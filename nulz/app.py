@@ -35,6 +35,7 @@ from tools.can_dashboard import settings as dashboard_settings
 from tools.can_dashboard.feed_dialog import FeedDialog
 from tools.can_dashboard.hero_picker import HeroChoice, HeroPicker
 from tools.can_dashboard.model import (
+    BASE_TICK_SECONDS,
     DEFAULT_BITRATE,
     DEFAULT_CAN_ID,
     DashboardModel,
@@ -53,8 +54,12 @@ from tools.can_dashboard.replay import (
     next_speed,
 )
 from tools.can_dashboard.sources import (
+    CALIBRATION_REQUEST,
+    CALIBRATION_REQUEST_ID,
+    IDENTIFY_ECU,
     ControlRequest,
     ControlStatus,
+    EcuIdentity,
     PcanConfiguration,
     SourceStatus,
     run_demo,
@@ -245,7 +250,7 @@ HEALTH_FIELDS = (
 @dataclass(frozen=True)
 class SourceEnvelope:
     generation: int
-    event: SourceStatus | ControlStatus | FrameRecord | ReplayLoaded
+    event: SourceStatus | ControlStatus | EcuIdentity | FrameRecord | ReplayLoaded
 
 
 def _parse_standard_can_id(value: str) -> int:
@@ -1155,21 +1160,42 @@ def load_configuration_frames(path):
 def offered_configurations(labels, frames):
     """The labels of the configurations that the page menu offers: the
     default and every configuration that the command frames install. A
-    historical configuration of the schema has no frames; without loaded
-    frames the menu offers every label and a request reports the missing
-    frames."""
-    if not isinstance(frames, dict):
-        return dict(labels)
+    historical configuration of the schema has no frames."""
+    if frames is None:
+        return {}
     installed = {
-        row.get("id")
+        row["id"]
         for row in frames.get("configurations", ())
-        if isinstance(row, dict)
+        if isinstance(row, dict) and type(row.get("id")) is int
     }
     return {
         configuration_id: label
         for configuration_id, label in labels.items()
         if configuration_id == 0 or configuration_id in installed
     }
+
+
+def identified_rom(document, calibration_ids):
+    """Match full ECU-reported calibration IDs to one exact frame document."""
+    if not isinstance(document, dict):
+        return None
+    version = document.get("schema_version")
+    if version == 2:
+        targets = document.get("targets")
+        if not isinstance(targets, dict):
+            return None
+        roms = targets.keys()
+    else:
+        roms = (document.get("rom"),)
+    matches = []
+    for rom in roms:
+        target = can_telemetry_schema.configuration_target(document, rom)
+        if target is None:
+            continue
+        known = target.get("calibration_ids", [rom] if version == 1 else [])
+        if isinstance(known, list) and any(value in known for value in calibration_ids):
+            matches.append(rom)
+    return matches[0] if len(matches) == 1 else None
 
 
 class DashboardApp:
@@ -1180,9 +1206,15 @@ class DashboardApp:
     # the operator on this source, the producer run and the configuration
     # of the previous snapshot, and a restart whose page is not verified.
     page_memory = None
+    page_memory_rom = None
     page_run = None
     page_echoed = None
     page_restart = False
+    demo_source = False
+    page_rom = None
+    page_identity_pending = False
+    page_identity_valid = None
+    page_resend_pending = False
     # The final page frames that the connection queued and that its source
     # consumed, sent or failed.
     page_finals_queued = 0
@@ -2295,7 +2327,7 @@ class DashboardApp:
                 self.events.put_nowait(envelope)
             except queue.Full:
                 self.source_drops += 1
-                if isinstance(event, SourceStatus):
+                if isinstance(event, (SourceStatus, EcuIdentity)):
                     try:
                         self.events.get_nowait()
                         self.events.put_nowait(envelope)
@@ -2335,6 +2367,7 @@ class DashboardApp:
         self.page_finals_queued = 0
         self.page_finals_done = 0
         self.page_memory = None
+        self.page_memory_rom = None
         self.page_run = None
         self.page_echoed = None
         self.page_restart = False
@@ -2458,9 +2491,18 @@ class DashboardApp:
 
     def open_page_menu(self):
         menu = tk.Menu(self.root, tearoff=False)
+        frames = self._matching_page_frames()
+        if not self.demo_source:
+            label = "Verify ECU ROM"
+            if frames is not None:
+                label += f" ({frames['rom']})"
+            menu.add_command(
+                label=label,
+                command=self.verify_page_identity,
+            )
         for configuration_id, label in sorted(
             offered_configurations(
-                self.model.configuration_labels, self.configuration_frames
+                self.model.configuration_labels, frames
             ).items()
         ):
             menu.add_command(
@@ -2494,21 +2536,97 @@ class DashboardApp:
         state = "on" if enabled else "off"
         self.control_var.set(f"Control: restart resend {state}")
 
+    def _current_page_profile(self):
+        decoder = self.model.decoder
+        last = self.model.last_snapshot_monotonic
+        timeout = max(1.0, 3 * self.model.tick_divisor * BASE_TICK_SECONDS)
+        return (
+            last is not None
+            and time.monotonic() - last <= timeout
+            and decoder.schema_verified
+            and decoder.reported_identity == decoder.expected_identity
+        )
+
+    def _matching_page_frames(self):
+        if self.demo_source:
+            rom = "JK08A"
+        elif (
+            self.page_identity_valid is not None
+            and self.page_identity_valid.is_set()
+            and self._current_page_profile()
+        ):
+            rom = self.page_rom
+        else:
+            return None
+        frames = can_telemetry_schema.configuration_target(self.configuration_frames, rom)
+        if frames is not None and frames.get("profile") == self.model.decoder.profile["name"]:
+            return frames
+        return None
+
+    def _clear_page_identity(self):
+        if self.page_identity_valid is not None:
+            self.page_identity_valid.clear()
+        self.page_identity_valid = None
+        self.page_rom = None
+        self.page_identity_pending = False
+        self.page_resend_pending = False
+
+    def verify_page_identity(self):
+        if not self._control_ready() or self.page_identity_pending:
+            return False
+        if self.page_run is None or not self._current_page_profile():
+            self.control_var.set("Control error: start the current telemetry profile before verifying ECU ROM")
+            return False
+        try:
+            self.control_requests.put_nowait(ControlRequest(
+                IDENTIFY_ECU, CALIBRATION_REQUEST_ID, CALIBRATION_REQUEST,
+                identity_run=self.page_run,
+            ))
+        except queue.Full:
+            self.control_var.set("Control error: command queue is full")
+            return False
+        self._clear_page_identity()
+        self.page_identity_pending = True
+        self.control_var.set("Control: reading ECU calibration identity")
+        return True
+
+    def _note_ecu_identity(self, identity):
+        if not self.page_identity_pending or identity.run != self.page_run:
+            return
+        self.page_identity_pending = False
+        resend, self.page_resend_pending = self.page_resend_pending, False
+        if not self._current_page_profile():
+            self.control_var.set("Control error: current telemetry identity was lost")
+            return
+        rom = identified_rom(self.configuration_frames, identity.calibration_ids)
+        if rom is None:
+            detail = ", ".join(identity.calibration_ids)
+            self.control_var.set(
+                f"Control error: no page configurations match ECU calibration {detail}"
+                if detail else "Control error: ECU calibration identity unavailable"
+            )
+            return
+        self.page_rom = rom
+        self.page_identity_valid = threading.Event()
+        self.page_identity_valid.set()
+        self.control_var.set(f"Control: ECU ROM {rom} verified")
+        if resend and self.page_memory_rom == rom and self.settings.page_resend:
+            self.send_page_configuration(self.page_memory, resent=True)
+
     def send_page_configuration(self, configuration_id, *, resent=False):
         """Queue the frames that install one configuration of the dynamic
         page; the configuration byte of the page confirms it. ``resent``
         marks the configuration that an ECU restart reset."""
-        if configuration_id == 0:
-            # The operator chose the default page, so a restart restores
-            # nothing.
-            self.page_memory = None
         if not self._control_ready():
             return
         try:
             if self.configuration_frames is None:
                 raise ValueError("the configuration frames are not loaded")
+            document = self._matching_page_frames()
+            if document is None:
+                raise ValueError("no page configurations match a verified ECU ROM")
             can_id, frames = can_telemetry_schema.configuration_commands(
-                self.configuration_frames,
+                document,
                 self.model.decoder.profile,
                 self.model.can_id,
                 configuration_id,
@@ -2520,9 +2638,15 @@ class DashboardApp:
         if free < len(frames):
             self.control_var.set("Control error: command queue is full")
             return
+        if configuration_id == 0:
+            self.page_memory = None
+            self.page_memory_rom = None
         for command, payload in frames:
             self.control_requests.put_nowait(
-                ControlRequest(command, can_id, payload, PAGE_FRAME_SPACING)
+                ControlRequest(
+                    command, can_id, payload, PAGE_FRAME_SPACING,
+                    identity_valid=self.page_identity_valid,
+                )
             )
         self.page_finals_queued += 1
         self.page_request = PageRequest(
@@ -2585,6 +2709,7 @@ class DashboardApp:
             self.page_request = replace(request, echoed=True)
             if request.configuration_id:
                 self.page_memory = request.configuration_id
+                self.page_memory_rom = self.page_rom
 
     def _note_page_restart(self, snapshot):
         """Send the remembered configuration again when the first verified
@@ -2596,6 +2721,8 @@ class DashboardApp:
         """
         run, self.page_run = self.page_run, snapshot.run
         if run is not None and snapshot.run != run:
+            self._clear_page_identity()
+            self.page_request = None
             self.page_restart = True
         echoed = self.model.page_configuration_id
         if echoed is None:
@@ -2618,7 +2745,10 @@ class DashboardApp:
                 " restart resend is off"
             )
             return
-        self.send_page_configuration(self.page_memory, resent=True)
+        if self.demo_source:
+            self.send_page_configuration(self.page_memory, resent=True)
+        elif self.page_memory_rom is not None:
+            self.page_resend_pending = self.verify_page_identity()
 
     def _report_page_echo(self, now):
         state = self.page_echo(now)
@@ -2665,6 +2795,7 @@ class DashboardApp:
         if can_id is None:
             return
         self._new_model(can_id)
+        self.demo_source = True
         self.stop_event = threading.Event()
         self.control_requests = queue.Queue(maxsize=CONTROL_QUEUE_SIZE)
         self.control_active = True
@@ -3025,6 +3156,8 @@ class DashboardApp:
         self.player = None
         self._sync_replay_bar()
         self.source_generation += 1
+        self._clear_page_identity()
+        self.demo_source = False
         if self.stop_event is not None:
             self.stop_event.set()
         if self.worker is not None and self.worker.is_alive():
@@ -3093,7 +3226,10 @@ class DashboardApp:
                     # tells a controller start from a running stream.
                     self.model.clock = FrameClock(now)
                 if event.state in {"stopped", "error"}:
+                    self._clear_page_identity()
                     self.stop_recording()
+            elif isinstance(event, EcuIdentity):
+                self._note_ecu_identity(event)
             elif isinstance(event, ControlStatus):
                 sent = event.state == "sent"
                 prefix = "Control" if sent else "Control error"
@@ -3112,10 +3248,12 @@ class DashboardApp:
                 self._open_replay(event.timeline)
             elif isinstance(event, FrameRecord):
                 snapshot = self.model.process_frame(event)
+                if self.page_identity_valid is not None and not self._current_page_profile():
+                    self._clear_page_identity()
                 if snapshot is not None:
                     new_snapshot = True
-                    self._note_page_snapshot()
                     self._note_page_restart(snapshot)
+                    self._note_page_snapshot()
                     self._record_snapshot(event, now)
         if self.player is not None:
             new_snapshot = self._advance_replay(now) or new_snapshot

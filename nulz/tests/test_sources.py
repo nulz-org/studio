@@ -555,7 +555,7 @@ class DemoPageTest(unittest.TestCase):
 
     FRAMES = app.load_configuration_frames(
         app.can_telemetry.DEFAULT_CONFIGURATION_FRAMES
-    )
+    )["targets"]["JK08A"]
 
     def commands(self, generator, configuration_id):
         can_id, frames = app.can_telemetry_schema.configuration_commands(
@@ -714,6 +714,7 @@ class PageResendTest(unittest.TestCase):
         dashboard.worker = types.SimpleNamespace(is_alive=lambda: True)
         dashboard.control_active = True
         dashboard.model = model.DashboardModel("tuning", 0x6F0, 1)
+        dashboard.demo_source = True
         dashboard.configuration_frames = app.load_configuration_frames(
             app.can_telemetry.DEFAULT_CONFIGURATION_FRAMES
         )
@@ -812,7 +813,7 @@ class PageResendTest(unittest.TestCase):
         # DEFAULT that the host did not send does.
         _can_id, ((_command, default),) = (
             app.can_telemetry_schema.configuration_commands(
-                self.dashboard.configuration_frames,
+                self.dashboard._matching_page_frames(),
                 self.generator.profile, 0x6F0, 0,
             )
         )
@@ -951,6 +952,7 @@ class DashboardPresentationTest(unittest.TestCase):
         dashboard.worker = types.SimpleNamespace(is_alive=lambda: True)
         dashboard.control_active = True
         dashboard.model = model.DashboardModel("tuning", 0x6F0, 1)
+        dashboard.demo_source = True
         dashboard.configuration_frames = app.load_configuration_frames(
             app.can_telemetry.DEFAULT_CONFIGURATION_FRAMES
         )
@@ -963,10 +965,10 @@ class DashboardPresentationTest(unittest.TestCase):
         labels = dashboard.model.configuration_labels
         self.assertEqual(sorted(labels), [0, 1, 2, 3, 4, 5, 6])
         self.assertEqual(
-            sorted(app.offered_configurations(labels, dashboard.configuration_frames)),
+            sorted(app.offered_configurations(labels, dashboard._matching_page_frames())),
             [0, 3, 4, 5, 6],
         )
-        self.assertEqual(app.offered_configurations(labels, None), labels)
+        self.assertEqual(app.offered_configurations(labels, None), {})
 
     def test_a_page_configuration_queues_its_spaced_frames(self):
         dashboard, values = self.page_dashboard()
@@ -1414,6 +1416,159 @@ class DashboardPresentationTest(unittest.TestCase):
                 "replay speed must be positive",
             ):
                 app.main(["--replay-speed", value, "--no-auto-connect"])
+
+
+class PageIdentityTest(unittest.TestCase):
+    def setUp(self):
+        self.dashboard, self.status = DashboardPresentationTest.page_dashboard()
+        self.dashboard.demo_source = False
+        self.dashboard.page_run = 1
+        model = self.dashboard.model
+        model.last_snapshot_monotonic = app.time.monotonic()
+        model.decoder._schema_verified = True
+        model.decoder.reported_identity = model.decoder.expected_identity
+
+    def verify(self, *calibration_ids):
+        dashboard = self.dashboard
+        self.assertTrue(dashboard.verify_page_identity())
+        request = dashboard.control_requests.get_nowait()
+        self.assertEqual(request.command, sources.IDENTIFY_ECU)
+        self.assertEqual(request.can_id, 0x7E0)
+        self.assertEqual(request.payload, bytes.fromhex("02 09 04 00 00 00 00 00"))
+        dashboard._note_ecu_identity(sources.EcuIdentity(request.identity_run, calibration_ids))
+
+    def test_only_the_reported_rom_supplies_frames(self):
+        dashboard = self.dashboard
+        dashboard.send_page_configuration(0)
+        dashboard.send_page_configuration(3)
+        self.assertTrue(dashboard.control_requests.empty())
+        self.verify("1JK00D")
+        self.assertEqual(dashboard._matching_page_frames()["rom"], "JK00D")
+        self.assertEqual(app.offered_configurations(
+            dashboard.model.configuration_labels, dashboard._matching_page_frames(),
+        ), {0: "Default"})
+        dashboard.send_page_configuration(3)
+        self.assertTrue(dashboard.control_requests.empty())
+        dashboard.send_page_configuration(0)
+        self.assertEqual(dashboard.control_requests.get_nowait().command, "page-default")
+
+        self.verify("1JK08A")
+        dashboard.send_page_configuration(3)
+        frames = dashboard._matching_page_frames()["configurations"][0]["frames"]
+        self.assertEqual(
+            [dashboard.control_requests.get_nowait().payload for _ in frames],
+            [bytes.fromhex(frame) for frame in frames],
+        )
+
+    def test_unknown_ambiguous_or_missing_documents_refuse_even_default(self):
+        dashboard = self.dashboard
+        for ids in ((), ("UNKNOWN",), ("prefix-JK08A",), ("JK08A", "JK00D")):
+            with self.subTest(ids=ids):
+                self.verify(*ids)
+                dashboard.send_page_configuration(0)
+                self.assertTrue(dashboard.control_requests.empty())
+        dashboard.configuration_frames = dashboard.configuration_frames["targets"]["JK08A"]
+        self.verify("JK00D")
+        dashboard.send_page_configuration(0)
+        self.assertTrue(dashboard.control_requests.empty())
+        self.verify("JK08A")
+        self.assertEqual(dashboard._matching_page_frames()["rom"], "JK08A")
+
+    def test_wire_mismatch_and_a_stale_snapshot_block_transmission(self):
+        self.verify("JK08A")
+        dashboard = self.dashboard
+        decoder = dashboard.model.decoder
+        decoder.reported_identity = (0, 0, 0)
+        dashboard.send_page_configuration(3)
+        self.assertTrue(dashboard.control_requests.empty())
+        decoder.reported_identity = decoder.expected_identity
+        dashboard.model.last_snapshot_monotonic -= 2
+        dashboard.send_page_configuration(3)
+        self.assertTrue(dashboard.control_requests.empty())
+
+    def test_restart_revokes_pending_frames_and_resends_only_to_the_same_rom(self):
+        dashboard = self.dashboard
+        dashboard.settings = app.dashboard_settings.Settings()
+        self.verify("JK08A")
+        dashboard.send_page_configuration(3)
+        queued = dashboard.control_requests.get_nowait()
+        while not dashboard.control_requests.empty():
+            dashboard.control_requests.get_nowait()
+        dashboard.page_memory, dashboard.page_memory_rom = 3, "JK08A"
+        dashboard.model.schema_verified = True
+        dashboard.model.page_configuration = 0
+        dashboard._note_page_restart(types.SimpleNamespace(run=2))
+        self.assertFalse(queued.identity_valid.is_set())
+        self.assertIsNone(dashboard.page_request)
+        self.assertEqual(dashboard.control_requests.get_nowait().identity_run, 2)
+        dashboard._note_ecu_identity(sources.EcuIdentity(1, ("JK08A",)))
+        self.assertIsNone(dashboard.page_rom)
+        dashboard._note_ecu_identity(sources.EcuIdentity(2, ("JK00D",)))
+        self.assertTrue(dashboard.control_requests.empty())
+
+        dashboard._note_page_restart(types.SimpleNamespace(run=3))
+        self.assertEqual(dashboard.control_requests.get_nowait().identity_run, 3)
+        dashboard._note_ecu_identity(sources.EcuIdentity(3, ("JK08A",)))
+        self.assertTrue(dashboard.page_request.resent)
+        self.assertGreater(dashboard.control_requests.qsize(), 1)
+
+
+class CalibrationReadTest(unittest.TestCase):
+    def setUp(self):
+        self.now = 10.0
+        self.pacing = sources.ControlPacing(clock=lambda: self.now)
+        self.bus = mock.Mock()
+        self.can = types.SimpleNamespace(Message=types.SimpleNamespace, CanError=OSError)
+        self.events = []
+        self.requests = sources.queue.Queue()
+
+    def send(self, *, listen_only=False):
+        sources._send_control_requests(
+            self.bus, self.can, sources.PcanConfiguration(listen_only=listen_only),
+            self.requests, self.events.append, self.pacing,
+        )
+
+    def identify(self, *, listen_only=False):
+        self.requests.put(sources.ControlRequest(
+            sources.IDENTIFY_ECU, 0x7E0, sources.CALIBRATION_REQUEST, identity_run=2,
+        ))
+        self.send(listen_only=listen_only)
+
+    def receive(self, payload, can_id=0x7E8, **flags):
+        frame = model.FrameRecord(can_id, bytes.fromhex(payload), **flags) if payload else None
+        sources._read_calibration(self.bus, self.can, frame, self.events.append, self.pacing)
+
+    def test_the_physical_id_and_iso_tp_sequence_bind_a_complete_response(self):
+        self.identify()
+        self.receive("10 13 49 04 01 31 4A 4B", can_id=0x7E9)
+        self.receive("10 13 49 04 01 31 4A 4B", is_extended_id=True)
+        self.assertEqual(self.bus.send.call_count, 1)
+        self.receive("10 13 49 04 01 31 4A 4B")
+        flow = self.bus.send.call_args.args[0]
+        self.assertEqual((flow.arbitration_id, flow.data), (0x7E0, sources.CALIBRATION_FLOW_CONTROL))
+        self.receive("21 30 38 41 00 00 00 00")
+        self.assertEqual(self.events, [])
+        self.receive("22 00 00 00 00 00 00 00")
+        self.assertEqual(self.events, [sources.EcuIdentity(2, ("1JK08A",))])
+
+    def test_timeout_negative_response_and_bad_sequence_leave_identity_unavailable(self):
+        self.identify()
+        self.receive("03 7F 09 11 00 00 00 00")
+        self.identify()
+        self.receive("10 13 49 04 01 31 4A 4B")
+        self.receive("22 00 00 00 00 00 00 00")
+        self.identify()
+        self.now += sources.CALIBRATION_TIMEOUT
+        self.receive(None)
+        self.assertEqual(self.events, [sources.EcuIdentity(2)] * 3)
+
+    def test_passive_connection_and_revoked_page_frames_do_not_transmit(self):
+        self.identify(listen_only=True)
+        active = threading.Event()
+        self.requests.put(sources.ControlRequest("page-default", 0x6F1, bytes(8), identity_valid=active))
+        self.send()
+        self.bus.send.assert_not_called()
+        self.assertEqual([event.state for event in self.events], ["error", "error"])
 
 
 if __name__ == "__main__":

@@ -1,9 +1,9 @@
 # VQ CAN telemetry dashboard
 
 This Tkinter application displays and records VQ custom CAN telemetry from a
-PEAK PCAN-USB adapter on Windows or macOS. The host application is ROM-agnostic:
-it loads the selected wire-schema JSON and never imports a firmware manifest,
-checks a ROM identity, or uses producer RAM addresses. The bundled schema
+PEAK PCAN-USB adapter on Windows or macOS. Display and recording use the
+selected ROM-neutral wire-schema JSON. Dynamic page control uses a separate
+command catalog indexed by ROM. The bundled schema
 provides the incompatible schema-2 `tuning` profile with these defaults:
 
 - PCAN channel `PCAN_USBBUS1`;
@@ -16,10 +16,11 @@ The fixed dashboard presentation targets the semantic field names in the
 `tuning` profile. Any ROM-specific producer may implement that wire contract;
 producer hooks, RAM addresses, and mailbox ownership stay outside the host
 schema. `--schema` selects another compatible schema file. In active/ACK mode
-the adapter acknowledges bus frames, and the only application frames sent by
-the dashboard are the schema-declared START, STOP, AUTOSTART_ON, and
-AUTOSTART_OFF commands of the `STREAM` and `AUTO` buttons and the dynamic page
-commands of the `PAGE` button. The firmware keeps startup streaming disabled by
+the adapter acknowledges bus frames. The dashboard sends the schema-declared
+START, STOP, AUTOSTART_ON, and AUTOSTART_OFF commands of the `STREAM` and `AUTO`
+buttons, the dynamic page commands of the `PAGE` button, and the read-only OBD
+calibration query used to verify the target for page control. The firmware
+keeps startup streaming disabled by
 default in EEPROM, so `START` begins a session on demand and `AUTO` persists
 stream-on-start in ECU EEPROM (`telemetry_status` bits 4 and 5 confirm enabled
 and saved state). Listen-only mode suppresses CAN
@@ -180,10 +181,15 @@ in a recording is not offered, and sends the selected one on the control ID:
 DEFAULT for configuration 0, or
 a SET frame for every slot and a COMMIT frame. The frames go out at least
 20 ms apart because the ECU consumes one control frame per 10.24 ms tick.
-The frames come from `patches/can-telemetry-configurations.json`, the
-generated JK08A slot addresses; `--configurations` selects another file of
-the same form. The button requires an active/ACK PCAN connection or the demo
-source.
+The frames come from `patches/can-telemetry-configurations.json`.
+`--configurations` selects a different catalog or a single-ROM command file.
+On an active/ACK PCAN connection, start the current telemetry profile and
+choose `Verify ECU ROM` in the `PAGE` menu. The dashboard sends the read-only
+OBD calibration-ID request (`09 04` on `0x7E0`) and selects the document by an
+exact match with the engine ECU's response on `0x7E8`. Entry labels show the
+configurations available on that ROM. If the ECU has no matching identity,
+the dashboard sends no page commands, including DEFAULT. The demo uses the
+JK08A document.
 
 The protocol has no response frame. The `Dynamic` tab places `Page configuration`
 in a compact top strip and gives the full main area to the multi-column
@@ -203,8 +209,9 @@ The ECU installs Default at every start. The dashboard remembers the last
 configuration other than Default that the page echoed for a request on the
 current source. A Default request clears it, and a request that the page does
 not echo keeps it. A new producer run of the stream marks an ECU restart: when
-the first verified snapshot after it echoes Default, the dashboard sends the
-remembered configuration once more and reports its echo. The control status
+the first verified snapshot after it echoes Default, the dashboard checks the
+live ROM identity again. It resends the remembered configuration once if the
+same ROM is verified, and reports its echo. The control status
 names the reset, `Requested configuration` marks the configuration
 `resent after restart`, and `Restart resend` shows `off`, `on`, or the
 configuration that a restart sends. Default within a run, which a failing slot

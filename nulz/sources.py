@@ -20,6 +20,12 @@ from tools.logs.can_telemetry_schema import PAGE_COMMANDS
 
 # The application owns one PCAN source, including its asynchronous cleanup.
 _PCAN_SESSION = threading.Lock()
+CALIBRATION_REQUEST_ID = 0x7E0
+CALIBRATION_RESPONSE_ID = 0x7E8
+CALIBRATION_REQUEST = bytes.fromhex("02 09 04 00 00 00 00 00")
+CALIBRATION_FLOW_CONTROL = bytes.fromhex("30 00 00 00 00 00 00 00")
+CALIBRATION_TIMEOUT = 1.0
+IDENTIFY_ECU = "identify-ecu"
 
 
 @dataclass(frozen=True)
@@ -36,6 +42,47 @@ class ControlStatus:
 
 
 @dataclass(frozen=True)
+class EcuIdentity:
+    run: int
+    calibration_ids: tuple[str, ...] = ()
+
+
+class CalibrationRead:
+    """Receive the engine ECU's ISO-TP response to OBD service 09 PID 04."""
+
+    def __init__(self, run, deadline):
+        self.run = run
+        self.deadline = deadline
+        self.length = 0
+        self.payload = bytearray()
+        self.sequence = 1
+
+    def receive(self, data):
+        """Return (flow control needed, completed calibration IDs)."""
+        if len(data) != 8:
+            raise ValueError("invalid calibration response length")
+        if not self.length:
+            length = (data[0] & 0x0F) << 8 | data[1]
+            count = data[4]
+            if (data[0] >> 4 != 1 or data[2:4] != b"\x49\x04" or not count
+                    or length != 3 + 16 * count):
+                raise ValueError("ECU did not return calibration IDs")
+            self.length = length
+            self.payload.extend(data[2:])
+            return True, None
+        if data[0] != (0x20 | self.sequence):
+            raise ValueError("invalid calibration response sequence")
+        self.sequence = (self.sequence + 1) & 0x0F
+        self.payload.extend(data[1:1 + min(7, self.length - len(self.payload))])
+        if len(self.payload) < self.length:
+            return False, None
+        return False, tuple(
+            self.payload[offset:offset + 16].rstrip(b"\0").decode("ascii")
+            for offset in range(3, self.length, 16)
+        )
+
+
+@dataclass(frozen=True)
 class ControlRequest:
     command: str
     can_id: int
@@ -44,6 +91,8 @@ class ControlRequest:
     # consumes at most one control frame per 10.24 ms tick from a mailbox
     # that does not overwrite, so frames of one configuration keep a spacing.
     spacing: float = 0.0
+    identity_run: int | None = None
+    identity_valid: threading.Event | None = None
 
 
 class ControlPacing:
@@ -54,6 +103,7 @@ class ControlPacing:
         self.clock = clock
         self.pending = None
         self.last_sent = None
+        self.calibration_read = None
 
     def wait(self, limit):
         """The receive timeout that wakes the sender when the pending
@@ -128,6 +178,11 @@ def _send_control_requests(bus, can_module, config, requests, emit, pacing=None)
                 request.command,
             ))
             continue
+        if request.identity_valid is not None and not request.identity_valid.is_set():
+            emit(ControlStatus("error", "ECU identity was lost", request.command))
+            continue
+        if request.command == IDENTIFY_ECU:
+            pacing.calibration_read = None
         try:
             message = can_module.Message(
                 arbitration_id=request.can_id,
@@ -138,17 +193,50 @@ def _send_control_requests(bus, can_module, config, requests, emit, pacing=None)
             bus.send(message, timeout=0.1)
             pacing.last_sent = pacing.clock()
         except Exception as error:
+            if request.command == IDENTIFY_ECU:
+                emit(EcuIdentity(request.identity_run))
             emit(ControlStatus(
                 "error",
                 f"telemetry {request.command.upper()} failed: {error}",
                 request.command,
             ))
             continue
+        if request.command == IDENTIFY_ECU:
+            pacing.calibration_read = CalibrationRead(
+                request.identity_run, pacing.last_sent + CALIBRATION_TIMEOUT
+            )
+            continue
         emit(ControlStatus(
             "sent",
             f"telemetry {request.command.upper()} sent on 0x{request.can_id:03X}",
             request.command,
         ))
+
+
+def _read_calibration(bus, can_module, frame, emit, pacing):
+    read = pacing.calibration_read
+    if read is None:
+        return
+    if pacing.clock() >= read.deadline:
+        pacing.calibration_read = None
+        emit(EcuIdentity(read.run))
+        return
+    if (frame is None or frame.arbitration_id != CALIBRATION_RESPONSE_ID
+            or frame.is_extended_id or frame.is_error_frame or frame.is_remote_frame):
+        return
+    try:
+        flow, ids = read.receive(frame.data)
+        if flow:
+            bus.send(can_module.Message(
+                arbitration_id=CALIBRATION_REQUEST_ID,
+                data=CALIBRATION_FLOW_CONTROL,
+                is_extended_id=False,
+            ), timeout=0.1)
+    except (ValueError, can_module.CanError):
+        ids = ()
+    if ids is not None:
+        pacing.calibration_read = None
+        emit(EcuIdentity(read.run, ids))
 
 
 def run_pcan(config, stop_event, emit, control_requests=None, capture=None):
@@ -225,6 +313,7 @@ def _run_pcan(config, stop_event, emit, control_requests, capture=None):
                 terminal_error = f"PCAN receive failed: {error}"
                 break
             if message is None:
+                _read_calibration(bus, can, None, emit, pacing)
                 continue
             frame = FrameRecord(
                 arbitration_id=message.arbitration_id,
@@ -236,6 +325,7 @@ def _run_pcan(config, stop_event, emit, control_requests, capture=None):
                 is_error_frame=message.is_error_frame,
                 dlc=getattr(message, "dlc", None),
             )
+            _read_calibration(bus, can, frame, emit, pacing)
             if capture is not None:
                 frame = capture(frame)
             if not frame.is_error_frame and (
