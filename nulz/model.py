@@ -1141,8 +1141,8 @@ class DemoGenerator:
             # IDLE names its first failed gate: CANCEL is not held.
             "rolling_launch_abort_reason": 0 if launch else 8,
             "battery_voltage_raw": 175,
-            "front_af_sensor_b1_word_raw": 440 + 12 * math.sin(elapsed * 2.1),
-            "front_af_sensor_b2_word_raw": 438 + 11 * math.sin(elapsed * 2.0 + 0.2),
+            "measured_afr_b1_raw": (14.70 - 2.2 * wave + 0.12 * math.sin(elapsed * 2.1)) * 500,
+            "measured_afr_b2_raw": (14.72 - 2.2 * wave + 0.11 * math.sin(elapsed * 2.0 + 0.2)) * 500,
             "af_adjustment_b1_raw": round(60 * math.sin(elapsed)),
             "secondary_tps_b1_raw": 98 + 722 * wave,
             "secondary_tps_b2_raw": 102 + 718 * wave,
