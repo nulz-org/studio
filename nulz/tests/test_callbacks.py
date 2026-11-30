@@ -128,7 +128,7 @@ class SmokeFailureTest(unittest.TestCase):
 
         root.mainloop = mainloop
         dashboard = types.SimpleNamespace(
-            model=types.SimpleNamespace(stats=lambda _now: types.SimpleNamespace(completed_groups=groups)),
+            completed_groups=lambda: groups,
             close=mock.Mock(),
         )
         stderr = io.StringIO()

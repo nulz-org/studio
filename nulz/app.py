@@ -4,14 +4,10 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, replace
-import json
-import math
+from dataclasses import dataclass
 from pathlib import Path
-import queue
 import signal
 import sys
-import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -49,50 +45,33 @@ from tools.can_dashboard.controller import (
     PAGE_ECHO_TIMEOUT,
     PAGE_FINAL_COMMANDS,
     PAGE_FRAME_SPACING,
+    PAGE_METRICS,
+    RUN_METRICS,
+    TELEMETRY_MAP_SOURCE,
     DashboardController,
     PageRequest,
+    ViewSnapshot,
+    default_recording_name,
+    format_metric,
+    format_replay_time,
+    hero_catalog,
     identified_rom,
     load_configuration_frames,
     offered_configurations,
+    schema_status,
 )
 from tools.can_dashboard import excerpt as replay_excerpt
 from tools.can_dashboard import logfile as dashboard_log
-from tools.can_dashboard import presentation as dashboard_presentation
 from tools.can_dashboard import settings as dashboard_settings
 from tools.can_dashboard.feed_dialog import FeedDialog
-from tools.can_dashboard.hero_picker import HeroChoice, HeroPicker
+from tools.can_dashboard.hero_picker import HeroPicker
 from tools.can_dashboard.inbox import LegacyInbox, SourceEnvelope
 from tools.can_dashboard.model import (
-    BASE_TICK_SECONDS,
-    DEFAULT_BITRATE,
-    DEFAULT_CAN_ID,
-    DashboardModel,
     FrameClock,
     FrameRecord,
-    SnapshotRecord,
 )
-from tools.can_dashboard.live_feed import LiveFeed, feed_channels, parse_endpoint
 from tools.can_dashboard.presentation import Metric
-from tools.can_dashboard.recording import TelemetryMlgRecorder, recover_recording
-from tools.can_dashboard.raw_log import BusRecording
-from tools.can_dashboard.replay import (
-    ReplayLoaded,
-    ReplayPlayer,
-    load_replay,
-    next_speed,
-)
-from tools.can_dashboard.sources import (
-    CALIBRATION_REQUEST,
-    CALIBRATION_REQUEST_ID,
-    IDENTIFY_ECU,
-    ControlRequest,
-    ControlStatus,
-    EcuIdentity,
-    PcanConfiguration,
-    SourceStatus,
-    run_demo,
-    run_pcan,
-)
+from tools.can_dashboard.sources import run_demo
 from tools.can_dashboard.widgets import (
     Cluster,
     FlowBar,
@@ -278,45 +257,6 @@ HEALTH_FIELDS = (
 _parse_standard_can_id = dashboard_cli.parse_standard_can_id
 
 
-RUN_METRICS = {"zero_to_100_s": "0-100", "hundred_to_200_s": "100-200"}
-# The code metrics of the configuration of the dynamic page.
-PAGE_METRICS = frozenset({
-    "page_configuration", "page_group", "page_request", "page_echo",
-    "page_resend", "page_undecoded",
-})
-TELEMETRY_MAP_SOURCE = "the map index of the telemetry stream"
-
-
-def hero_catalog(layout):
-    """Every metric a hero card can show, the dedicated hero metrics first,
-    and the choices of the hero picker in that order."""
-    metrics = {metric.key: metric for metric in layout.hero}
-    choices = [
-        HeroChoice(
-            metric.key,
-            metric.label.title(),
-            "Summary",
-            layout.describe(metric.key),
-        )
-        for metric in layout.hero
-    ]
-    for _tab, panels in layout.tabs:
-        for title, panel_metrics in panels:
-            for metric in panel_metrics:
-                if metric.key in metrics:
-                    continue
-                metrics[metric.key] = metric
-                choices.append(
-                    HeroChoice(
-                        metric.key,
-                        metric.label,
-                        title,
-                        layout.describe(metric.key),
-                    )
-                )
-    return metrics, tuple(choices)
-
-
 class Sparkline(tk.Canvas):
     """Lightweight rolling trace updated in-place without recreating items."""
 
@@ -356,6 +296,15 @@ class Sparkline(tk.Canvas):
             current = time.monotonic() if now is None else now
             if current - self._last_draw >= SPARKLINE_REDRAW_INTERVAL:
                 self.redraw(now=current, force=True)
+
+    def set_series(self, values, now=None):
+        if tuple(self.values) == values:
+            return
+        self.values = deque(values, maxlen=180)
+        self._dirty = True
+        current = time.monotonic() if now is None else now
+        if current - self._last_draw >= SPARKLINE_REDRAW_INTERVAL:
+            self.redraw(now=current, force=True)
 
     def redraw(self, *, now=None, force=False):
         if not force and not self._dirty:
@@ -588,11 +537,13 @@ class HeroCard(tk.Frame):
             self._shown_value = shown
             self.value_label.configure(text=shown)
 
-    def update_value(self, text, numeric=None, now=None):
+    def update_value(self, text, numeric=None, now=None, *, series=None):
         if text != self._value:
             self._value = text
             self._show_value()
-        if numeric is not None:
+        if series is not None:
+            self.sparkline.set_series(series, now=now)
+        elif numeric is not None:
             self.sparkline.push(numeric, now=now)
 
 
@@ -1107,86 +1058,47 @@ RUN_TOOLTIPS = {
 }
 
 
-def schema_status(model):
-    """Show the verified profile or both sides of a wire identity mismatch."""
-    if not model.schema_verified:
-        received = model.decoder.reported_identity
-        expected = model.decoder.expected_identity
-        if received is not None and received not in model.decoder.accepted_identities:
-            def describe(identity):
-                version, profile, crc = identity
-                return f"v{version}/profile {profile}/CRC {crc:04X}"
-            return (
-                f"Schema: MISMATCH, received {describe(received)}; "
-                f"expected {describe(expected)}"
-            )
-        return "Schema: waiting"
-    if model.profile_id is None:
-        return "Schema: VERIFIED"
-    return f"Schema: VERIFIED, profile {model.profile_id}"
-
-
-def format_replay_time(seconds):
-    """Minutes and seconds to a tenth, as m:ss.s."""
-    minutes, rest = divmod(round(max(0.0, seconds), 1), 60.0)
-    return f"{int(minutes)}:{rest:04.1f}"
-
-
 class DashboardApp:
-    player = None
-
-    def __init__(self, root, args):
+    def __init__(self, root, args, *, controller=None):
         self.root = root
         self.args = args
         self.closed = False
-        initial_model = DashboardModel(
-            args.profile,
-            args.can_id,
-            args.tick_divisor,
-            args.schema,
+        self.controller = (
+            DashboardController(
+                profile=args.profile,
+                can_id=args.can_id,
+                tick_divisor=args.tick_divisor,
+                schema=args.schema,
+                configurations=getattr(
+                    args,
+                    "configurations",
+                    can_telemetry.DEFAULT_CONFIGURATION_FRAMES,
+                ),
+                bitrate=args.bitrate,
+                reset_channel=args.reset_channel,
+                replay_speed=getattr(args, "replay_speed", 1.0),
+                replay_loop=getattr(args, "replay_loop", False),
+                publish_udp=getattr(args, "publish_udp", None),
+                settings_path=getattr(args, "settings", None),
+                inbox=LegacyInbox(),
+                log=LOG,
+                on_source_status=self._on_source_status_changed,
+                on_control_status=self._on_control_status_changed,
+                on_stream_command=self._on_stream_command_changed,
+                on_autostart_reset=self._on_autostart_reset,
+                on_record_status=self._on_record_status_changed,
+                on_raw_record_status=self._on_raw_record_status_changed,
+                on_record_state=self._on_record_state_changed,
+                on_feed_status=self._on_feed_status_changed,
+                on_replay_bar=self._sync_replay_bar,
+                on_replay_controls=self._sync_replay_controls,
+                on_replay_note=self._on_replay_note_changed,
+            )
+            if controller is None
+            else controller
         )
-        self.presentation = dashboard_presentation.build(
-            initial_model.decoder.profile
-        )
-        self.hero_catalog, self.hero_choices = hero_catalog(self.presentation)
-        self.feed_channels = feed_channels(initial_model.decoder.profile)
-        settings_path = getattr(args, "settings", None)
-        initial_settings = dashboard_settings.load(
-            settings_path,
-            catalog=self.hero_catalog,
-            default_hero=self.presentation.default_hero,
-        )
-        self.controller = DashboardController(
-            profile=args.profile,
-            can_id=args.can_id,
-            tick_divisor=args.tick_divisor,
-            schema=args.schema,
-            configurations=getattr(
-                args,
-                "configurations",
-                can_telemetry.DEFAULT_CONFIGURATION_FRAMES,
-            ),
-            bitrate=args.bitrate,
-            reset_channel=args.reset_channel,
-            settings=initial_settings,
-            settings_path=settings_path,
-            inbox=LegacyInbox(),
-            model=initial_model,
-            log=LOG,
-            on_source_status=self._on_source_status_changed,
-            on_control_status=self._on_control_status_changed,
-            on_stream_command=self._on_stream_command_changed,
-            on_autostart_reset=self._on_autostart_reset,
-        )
-        self.recorder = None
-        self.recording_clock = None
-        self.bus_recording = BusRecording()
-        self.feed = None
-        self.last_ui_group = 0
         self.source_button_active = None
-        self.feed_settings = self._launch_feed_settings()
         self.palette = PALETTES[self.settings.theme]
-        self.hero_history = {}
         self.hero_cards = {}
         self.data_panels = []
         self.tab_panels = []
@@ -1794,14 +1706,7 @@ class DashboardApp:
 
     def _describe(self, key):
         """What a metric means; the selected map adds its source."""
-        text = self.presentation.describe(key)
-        if key == "selected_map":
-            if self.model.telemetry_map is None:
-                source = f"Last observation: {self.model.drive.map.reason}."
-            else:
-                source = f"Source: {TELEMETRY_MAP_SOURCE}."
-            text = f"{text}\n\n{source}"
-        return text
+        return self.controller.describe_metric(key)
 
     def _timeline_bounds(self):
         width = self.timeline_canvas.winfo_width()
@@ -1881,24 +1786,30 @@ class DashboardApp:
         )
         self._draw_timeline()
 
-    def _refresh_timers(self):
+    def _refresh_timers(self, runs=None):
         if not self.settings.timer:
             return
         palette = self.palette
-        for run in self.model.drive.acceleration.runs:
-            elapsed = run.elapsed()
+        if runs is None:
+            runs = tuple(
+                (run.name, run.elapsed(), None if run.last is None else run.last.seconds, None if run.best is None else run.best.seconds)
+                for run in self.model.drive.acceleration.runs
+            )
+        else:
+            runs = tuple((run.name, run.elapsed, run.last, run.best) for run in runs)
+        for name, elapsed, last_s, best_s in runs:
             if elapsed is not None:
                 text, color = f"{elapsed:.2f} s", palette.amber
-            elif run.last is not None:
-                text, color = f"{run.last.seconds:.2f} s", palette.text
+            elif last_s is not None:
+                text, color = f"{last_s:.2f} s", palette.text
             else:
                 text, color = "--", palette.muted
-            self.run_value_vars[run.name].set(text)
-            if color != self.run_colors.get(run.name):
-                self.run_colors[run.name] = color
-                self.run_value_labels[run.name].configure(fg=color)
-            best = "--" if run.best is None else f"{run.best.seconds:.2f} s"
-            self.run_best_vars[run.name].set(f"best {best}")
+            self.run_value_vars[name].set(text)
+            if color != self.run_colors.get(name):
+                self.run_colors[name] = color
+                self.run_value_labels[name].configure(fg=color)
+            best = "--" if best_s is None else f"{best_s:.2f} s"
+            self.run_best_vars[name].set(f"best {best}")
 
     def _build_content(self):
         palette = self.palette
@@ -2003,9 +1914,6 @@ class DashboardApp:
         for card in self.hero_cards.values():
             card.destroy()
         keys = self.settings.hero
-        self.hero_history = {
-            key: self.hero_history.get(key, deque(maxlen=180)) for key in keys
-        }
         traces = self.palette.traces
         self.hero_cards = {
             key: HeroCard(
@@ -2013,7 +1921,7 @@ class DashboardApp:
                 self.hero_catalog[key],
                 traces[index % len(traces)],
                 self.palette,
-                self.hero_history[key],
+                deque(self.controller.hero_history.get(key, ()), maxlen=180),
                 lambda key=key: self._describe(key),
                 fonts=self.fonts,
             )
@@ -2055,6 +1963,22 @@ class DashboardApp:
         self.controller.model = value
 
     @property
+    def presentation(self):
+        return self.controller.presentation
+
+    @property
+    def hero_catalog(self):
+        return self.controller.hero_catalog
+
+    @property
+    def hero_choices(self):
+        return self.controller.hero_choices
+
+    @property
+    def feed_channels(self):
+        return self.controller.feed_channels
+
+    @property
     def settings(self):
         return self.controller.settings
 
@@ -2082,6 +2006,53 @@ class DashboardApp:
     def source_detail(self, value):
         self.controller.source_detail = value
 
+    @property
+    def player(self):
+        return self.controller.player
+
+    @player.setter
+    def player(self, value):
+        self.controller.player = value
+
+    @property
+    def recorder(self):
+        return self.controller.recorder
+
+    @recorder.setter
+    def recorder(self, value):
+        self.controller.recorder = value
+
+    @property
+    def recording_clock(self):
+        return self.controller.recording_clock
+
+    @recording_clock.setter
+    def recording_clock(self, value):
+        self.controller.recording_clock = value
+
+    @property
+    def bus_recording(self):
+        return self.controller.bus_recording
+
+    @property
+    def feed(self):
+        return self.controller.feed
+
+    @feed.setter
+    def feed(self, value):
+        self.controller.feed = value
+
+    @property
+    def feed_settings(self):
+        return self.controller.feed_settings
+
+    def _warn_settings_error(self, error):
+        if error is not None:
+            messagebox.showwarning(
+                "Settings were not saved",
+                f"{self.controller.settings_path}\n{error}",
+            )
+
     def _on_source_status_changed(self, _state, detail):
         source_var = getattr(self, "source_var", None)
         if source_var is not None:
@@ -2104,26 +2075,43 @@ class DashboardApp:
         self._autostart_face = None
         self._sync_autostart_button()
 
+    def _on_record_status_changed(self, text):
+        record_var = getattr(self, "record_var", None)
+        if record_var is not None:
+            record_var.set(text)
+
+    def _on_raw_record_status_changed(self, text):
+        raw_var = getattr(self, "raw_record_var", None)
+        if raw_var is not None:
+            self._set_var(raw_var, text)
+
+    def _on_record_state_changed(self, _active):
+        if getattr(self, "record_button", None) is not None:
+            self._sync_record_button()
+
+    def _on_feed_status_changed(self, text):
+        feed_var = getattr(self, "feed_var", None)
+        if feed_var is not None:
+            feed_var.set(text)
+
+    def _on_replay_note_changed(self, text):
+        note_var = getattr(self, "replay_note_var", None)
+        if note_var is not None:
+            note_var.set(text)
+            self._sync_replay_note()
+
     def _store_settings(self, **changes):
         """Adopt changed settings and write them when a file is configured."""
-        error = self.controller.store_settings(**changes)
-        if error is not None:
-            messagebox.showwarning(
-                "Settings were not saved",
-                f"{self.controller.settings_path}\n{error}",
-            )
+        self._warn_settings_error(self.controller.store_settings(**changes))
 
     def toggle_record_trc(self):
-        enabled = not self.settings.record_trc
-        self._store_settings(record_trc=enabled)
+        enabled, error = self.controller.toggle_record_trc()
+        self._warn_settings_error(error)
         self.trc_button.configure(lit=enabled)
-        if self.bus_recording.writer is None or self.bus_recording.writer.done.is_set():
-            if self.bus_recording.writer is None or self.bus_recording.writer.error is None:
-                self._set_var(self.raw_record_var, "TRC: idle" if enabled else "TRC: off")
 
     def toggle_theme(self):
-        name = "light" if self.palette.name == "dark" else "dark"
-        self._store_settings(theme=name)
+        name, error = self.controller.toggle_theme()
+        self._warn_settings_error(error)
         self.palette = PALETTES[name]
         self._build_window()
 
@@ -2132,7 +2120,7 @@ class DashboardApp:
         self.active_button.configure(lit=self.active_var.get())
 
     def toggle_timer(self):
-        self._store_settings(timer=not self.settings.timer)
+        self._warn_settings_error(self.controller.toggle_timer())
         self._sync_timer_bar()
         self._sync_replay_bar()
 
@@ -2168,30 +2156,8 @@ class DashboardApp:
             tooltip_options=palette.tooltip_options(),
         )
 
-    def _launch_feed_settings(self):
-        """Stored feed settings with the command-line overrides of this run."""
-        feed = self.settings.feed
-        if self.args.publish_udp is not None:
-            host, port = self.args.publish_udp
-            feed = replace(feed, enabled=True, host=host, port=port)
-        return feed
-
     def _restart_feed(self):
-        if self.feed is not None:
-            self.feed.close()
-            self.feed = None
-        feed = self.feed_settings
-        if not feed.enabled:
-            self.feed_var.set("Feed: off")
-            return
-        try:
-            self.feed = LiveFeed(
-                feed.host, feed.port, channels=self.feed_channels
-            )
-        except OSError as error:
-            self.feed_var.set(f"Feed: {error}")
-            return
-        self.feed_var.set(f"Feed: {self.feed.status()}")
+        self.controller.restart_feed()
 
     def open_feed_dialog(self):
         if self.feed_dialog is not None and self.feed_dialog.winfo_exists():
@@ -2226,14 +2192,11 @@ class DashboardApp:
 
     def apply_feed(self, feed):
         """Run the feed as the dialog set it and remember the choice."""
-        self.feed_settings = feed
-        self._store_settings(feed=feed)
-        self._restart_feed()
+        self._warn_settings_error(self.controller.apply_feed(feed))
         self._build_window()
 
     def apply_hero_keys(self, keys):
-        keys = dashboard_settings.normalize_hero(keys, self.hero_catalog)
-        self._store_settings(hero=keys)
+        self._warn_settings_error(self.controller.apply_hero_keys(keys))
         self._build_hero_cards()
 
     def _layout_panel_grids(self, event):
@@ -2285,18 +2248,10 @@ class DashboardApp:
         return group
 
     def _source_capture(self):
-        generation = self.controller.inbox.generation
-
-        def capture(frame):
-            if generation != self.controller.inbox.generation:
-                return frame
-            return self.bus_recording.capture(frame)
-
-        return capture
+        return self.controller.source_capture()
 
     def _new_model(self, can_id):
         self.controller.new_model(can_id)
-        self.last_ui_group = 0
 
     def toggle_source(self):
         if self.source_is_active():
@@ -2305,7 +2260,7 @@ class DashboardApp:
             self.start_pcan()
 
     def source_is_active(self):
-        return self.controller.source_is_active(has_player=self.player is not None)
+        return self.controller.source_is_active()
 
     def _sync_source_button(self):
         active = self.source_is_active()
@@ -2324,19 +2279,11 @@ class DashboardApp:
             lit=recording,
         )
 
-    def _clear_player(self):
-        self.player = None
-        self._sync_replay_bar()
-
     def start_pcan(self):
         self.controller.start_pcan(
             self.channel_var.get(),
             self.can_id_var.get(),
             listen_only=not self.active_var.get(),
-            capture=self._source_capture(),
-            on_stop_recording=self.stop_recording,
-            on_clear_player=self._clear_player,
-            on_new_model=self._new_model,
         )
 
     def toggle_stream(self):
@@ -2345,14 +2292,14 @@ class DashboardApp:
     def toggle_autostart(self):
         self.controller.toggle_autostart()
 
-    def _sync_autostart_button(self):
+    def _sync_autostart_button(self, face=None):
         button = getattr(self, "autostart_button", None)
         if button is None:
             return
-        face = self.controller.autostart_face()
-        if face != getattr(self, "_autostart_face", None):
-            self._autostart_face = face
-            text, lit = face
+        resolved = self.controller.autostart_face() if face is None else face
+        if resolved != getattr(self, "_autostart_face", None):
+            self._autostart_face = resolved
+            text, lit = resolved
             button.configure(text=text, lit=lit)
 
     def open_page_menu(self):
@@ -2398,12 +2345,7 @@ class DashboardApp:
     def set_page_resend(self, enabled):
         """Store whether an ECU restart sends the remembered configuration
         again."""
-        error = self.controller.set_page_resend(enabled)
-        if error is not None:
-            messagebox.showwarning(
-                "Settings were not saved",
-                f"{self.controller.settings_path}\n{error}",
-            )
+        self._warn_settings_error(self.controller.set_page_resend(enabled))
 
     def verify_page_identity(self):
         return self.controller.verify_page_identity()
@@ -2421,13 +2363,7 @@ class DashboardApp:
         return self.controller.send_stream_command(command)
 
     def start_demo(self):
-        self.controller.start_demo(
-            self.can_id_var.get(),
-            capture=self._source_capture(),
-            on_stop_recording=self.stop_recording,
-            on_clear_player=self._clear_player,
-            on_new_model=self._new_model,
-        )
+        self.controller.start_demo(self.can_id_var.get())
 
     def select_replay(self):
         path = filedialog.askopenfilename(
@@ -2439,124 +2375,28 @@ class DashboardApp:
 
     def start_replay(self, path):
         """Load a replay file in the background, then play it."""
-        self.controller.start_replay(
-            Path(path),
-            self.can_id_var.get(),
-            on_stop_recording=self.stop_recording,
-            on_clear_player=self._clear_player,
-            on_new_model=self._new_model,
-        )
+        self.controller.start_replay(Path(path), self.can_id_var.get())
 
     def _open_replay(self, timeline):
-        self.player = ReplayPlayer(
-            timeline,
-            self.args.replay_speed,
-            loop=getattr(self.args, "replay_loop", False),
-        )
-        self.replay_note_var.set("")
-        self._sync_replay_note()
-        self._replay_seek(0.0, keep_recording=True)
-        self.player.play(time.monotonic())
-        tail = timeline.incomplete_tail
-        self._set_source_status(
-            "connected",
-            f"replay {timeline.path.name}, {timeline.kind}, "
-            f"{format_replay_time(timeline.duration)}"
-            + ("" if tail is None else
-               f", incomplete last row {tail.line_number} excluded"),
-        )
-        self._sync_replay_bar()
-
-    def _process_item(self, item, now):
-        if isinstance(item, SnapshotRecord):
-            return self.model.process_record(item, now)
-        return self.model.process_frame(item, now)
+        self.controller.open_replay(timeline)
 
     def _replay_seek(self, target, keep_recording=False):
-        """Rebuild the model at a source time of the loaded replay.
-
-        A recording holds one continuous time line, so a seek ends it unless
-        the replay has just opened.
-        """
-        player = self.player
-        if player is None:
-            return
-        if not keep_recording:
-            self.stop_recording()
-        host = time.monotonic()
-        first, last = player.seek(target, host)
-        timeline = player.timeline
-        self._new_model(timeline.can_id)
-        self.model.drive = timeline.drive_at(first)
-        for index in range(first, last):
-            item_now = player.host_time(timeline.times[index], host)
-            self._process_item(timeline.item(index, item_now), item_now)
-        for history in self.hero_history.values():
-            history.clear()
+        self.controller.replay_seek(target, keep_recording=keep_recording)
 
     def _advance_replay(self, now):
-        player = self.player
-        timeline = player.timeline
-        first, last, ended = player.advance(now)
-        new_snapshot = False
-        for index in range(first, last):
-            item_now = player.host_time(timeline.times[index], now)
-            item = timeline.item(index, item_now)
-            if isinstance(item, FrameRecord) and hasattr(self, "bus_recording"):
-                item = self.bus_recording.capture(item)
-            if self._process_item(item, item_now) is not None:
-                new_snapshot = True
-                self._record_snapshot(item, item_now)
-        if ended:
-            if player.loop:
-                self._replay_seek(player.region()[0])
-            else:
-                player.pause()
-                self._sync_replay_controls()
-        return new_snapshot
+        return self.controller.advance_replay(now)
 
     def toggle_play(self):
-        player = self.player
-        if player is None:
-            return
-        if player.playing:
-            player.pause()
-        else:
-            if player.at_stop():
-                self._replay_seek(player.region()[0])
-            player.play(time.monotonic())
-        self._sync_replay_controls()
+        self.controller.toggle_play()
 
     def toggle_loop(self):
-        player = self.player
-        if player is None:
-            return
-        player.loop = not player.loop
-        if player.loop and player.past_region():
-            # A loop turned on after the region plays the region, instead of
-            # running to the end of the replay first.
-            self._replay_seek(player.region()[0])
-        self._sync_replay_controls()
+        self.controller.toggle_loop()
 
     def toggle_loop_in(self):
-        player = self.player
-        if player is None:
-            return
-        if player.loop_in is None:
-            player.set_loop_in()
-        else:
-            player.loop_in = None
-        self._sync_replay_controls()
+        self.controller.toggle_loop_in()
 
     def toggle_loop_out(self):
-        player = self.player
-        if player is None:
-            return
-        if player.loop_out is None:
-            player.set_loop_out()
-        else:
-            player.loop_out = None
-        self._sync_replay_controls()
+        self.controller.toggle_loop_out()
 
     def save_loop(self, path=None):
         """Write the loop region of the replay to a file in its format."""
@@ -2589,37 +2429,16 @@ class DashboardApp:
             )
             if not force:
                 return
-        try:
-            saved = replay_excerpt.save_excerpt(
-                timeline, start, stop, output, force=force
-            )
-        except replay_excerpt.ExcerptError as error:
-            self.replay_note_var.set(f"loop not saved: {error}")
-            LOG.error("loop not saved: %s", error)
-        else:
-            self.replay_note_var.set(f"saved {output.name}")
-            LOG.info(
-                "loop %s..%s of %s saved to %s, %d records",
-                format_replay_time(start),
-                format_replay_time(stop),
-                timeline.path,
-                output,
-                saved.records,
-            )
-        self._sync_replay_note()
+        self.controller.save_loop(output, force=force)
 
     def cycle_speed(self):
-        player = self.player
-        if player is not None:
-            player.set_speed(next_speed(player.speed), time.monotonic())
-            self._sync_replay_controls()
+        self.controller.cycle_speed()
 
     def replay_step(self, seconds):
-        if self.player is not None:
-            self._replay_seek(self.player.position + seconds)
+        self.controller.replay_step(seconds)
 
     def reset_acceleration(self):
-        self.model.drive.acceleration.reset_results()
+        self.controller.reset_acceleration()
 
     @staticmethod
     def _typing(event):
@@ -2645,8 +2464,7 @@ class DashboardApp:
 
     @staticmethod
     def _default_recording_name():
-        timestamp = time.strftime("%Y-%m-%d_%H-%M-%S")
-        return f"{timestamp}_{PRODUCT_SLUG}-v{__version__}"
+        return default_recording_name()
 
     def toggle_recording(self):
         if self.recorder is None:
@@ -2668,94 +2486,27 @@ class DashboardApp:
             if not path:
                 return
         output = Path(path)
-        force = False
-        record_trc = self.settings.record_trc
-        raw_output = output.with_suffix(".trc")
-        if record_trc and (raw_output == output or raw_output.exists()):
-            self.record_var.set(f"Recording error: raw destination unavailable: {raw_output}")
+        preflight = self.controller.preflight_recording(
+            output,
+            interactive=interactive,
+        )
+        if preflight == "error":
             return
-        if output.exists():
-            if not interactive:
-                self.record_var.set(f"MLG error: {output.name} already exists")
-                return
+        force = False
+        if preflight == "confirm_overwrite":
             force = messagebox.askyesno(
                 "Replace MLVLG recording",
                 f"Replace existing file?\n{output}",
             )
             if not force:
                 return
-        try:
-            self.recorder = TelemetryMlgRecorder(
-                output,
-                self.args.profile,
-                time.time(),
-                force=force,
-                schema_path=self.args.schema,
-            )
-        except (OSError, ValueError) as error:
-            self.record_var.set(f"MLG error: {error}")
-            LOG.error("recording not started: %s", error)
-            return
-        if record_trc:
-            self.recording_clock = self.bus_recording.start(
-                raw_output, self.recorder.start_epoch, time.monotonic()
-            )
-            self._set_var(self.raw_record_var, self.bus_recording.status())
-        else:
-            self.recording_clock = FrameClock(time.monotonic())
-            self._set_var(self.raw_record_var, "TRC: off")
-        self._sync_record_button()
-        self.record_var.set(f"MLG: recording {output.name}")
-        LOG.info("recording to %s", output)
+        self.controller.start_recording(output, force=force)
 
     def stop_recording(self):
-        if hasattr(self, "bus_recording"):
-            self.bus_recording.stop()
-        if self.recorder is None:
-            return
-        recorder = self.recorder
-        self.recorder = None
-        self.recording_clock = None
-        self._sync_record_button()
-        try:
-            summary = recorder.close()
-        except (OSError, ValueError) as error:
-            self._recording_failed(recorder, error)
-            return
-        if summary.event_records:
-            self.record_var.set(
-                f"MLG: saved {summary.output.name}, "
-                f"{summary.event_records} snapshots"
-            )
-            LOG.info(
-                "recording saved: %s, %d snapshots",
-                summary.output,
-                summary.event_records,
-            )
-        else:
-            detail = (
-                "existing file unchanged"
-                if summary.output_existed
-                else "file not created"
-            )
-            self.record_var.set(f"MLG: no complete snapshots, {detail}")
-
-    def _recording_failed(self, recorder, error):
-        retained = recorder.abort()
-        if retained is None:
-            self.record_var.set(f"MLG error: {error}")
-            LOG.error("recording failed without retained data: %s", error)
-        else:
-            self.record_var.set(f"MLG incomplete: {retained}")
-            LOG.error("incomplete recording retained at %s: %s", retained, error)
-        if recorder.close_error is not None:
-            LOG.error("recording stream close failed: %s", recorder.close_error)
+        self.controller.stop_recording()
 
     def stop_source(self):
-        self.controller.stop_source(
-            on_stop_recording=self.stop_recording,
-            on_clear_player=self._clear_player,
-        )
+        self.controller.stop_source()
 
     def _set_source_status(self, state, detail):
         self.controller.set_source_status(state, detail)
@@ -2778,42 +2529,10 @@ class DashboardApp:
             self.root.report_callback_exception(type(error), error, error.__traceback__)
 
     def _poll_events(self):
-        new_snapshot = self.controller.pump(
-            on_stop_recording=self.stop_recording,
-            on_open_replay=self._open_replay,
-            on_record_snapshot=self._record_snapshot,
-            on_advance_replay=(
-                self._advance_replay if self.player is not None else None
-            ),
-            on_publish_feed=(
-                self.feed.publish if self.feed is not None else None
-            ),
-        )
-        if new_snapshot and self.feed is not None:
-            self.feed_var.set(f"Feed: {self.feed.status()}")
+        self.controller.pump()
 
     def _record_snapshot(self, item, now):
-        if self.recorder is None:
-            return
-        if (
-            isinstance(item, FrameRecord)
-            and item.recording_started == self.recording_clock.started
-        ):
-            elapsed = item.recording_elapsed
-        else:
-            elapsed = self.recording_clock.elapsed(item, now)
-        if elapsed is None:
-            return
-        try:
-            self.recorder.append(self.model, elapsed)
-        except (OSError, ValueError) as error:
-            recorder = self.recorder
-            self.recorder = None
-            self.recording_clock = None
-            if hasattr(self, "bus_recording"):
-                self.bus_recording.stop()
-            self._sync_record_button()
-            self._recording_failed(recorder, error)
+        self.controller.record_snapshot(item, now)
 
     def _refresh_tick(self):
         """Paint the window on a timer of its own.
@@ -2836,59 +2555,14 @@ class DashboardApp:
                 self.root.after(REFRESH_INTERVAL_MS, self._refresh_tick)
 
     def _metric_value(self, key):
-        if key == "selected_map":
-            return self.model.selected_map
-        if key in PAGE_METRICS:
-            return self._page_metric(key)
-        if key in RUN_METRICS:
-            run = self.model.drive.acceleration.run(RUN_METRICS[key])
-            return None if run.last is None else run.last.seconds
-        if key == "rpm":
-            return self.model.value("rpm", self.model.stock_rpm)
-        if key == "stock_rpm":
-            return self.model.stock_rpm
-        if key == "vehicle_speed_kmh":
-            return self.model.vehicle_speed_kmh
-        if key == "gear":
-            return self.model.gear
-        if key == "tcm_gear":
-            return self.model.tcm_gear
-        if key == "ascd_button":
-            return self.model.ascd_button
-        if key == "dashboard_state":
-            return self.model.dashboard_state
-        if key in {"gps_lat", "gps_lon", "gps_status"}:
-            return getattr(self.model, key)
-        if key == "injection_average_ms":
-            values = [
-                self.model.value(f"injection_{index}")
-                for index in range(6)
-            ]
-            values = [
-                value
-                for value in values
-                if isinstance(value, (int, float)) and math.isfinite(value)
-            ]
-            return sum(values) / len(values) if values else None
-        return self.model.value(key)
+        return self.controller.metric_value(key)
 
     def _page_metric(self, key):
         return self.controller.page_metric(key)
 
     @staticmethod
     def _format(metric, value):
-        if value is None:
-            return "--"
-        if isinstance(value, str):
-            return value
-        if isinstance(value, (int, float)) and not math.isfinite(value):
-            return "--"
-        if metric.hexadecimal:
-            width = 4 if value > 0xFF else 2
-            return f"0x{int(value):0{width}X}"
-        if metric.digits == 0:
-            return f"{value:.0f}"
-        return f"{value:.{metric.digits}f}"
+        return format_metric(metric, value)
 
     def _refresh_panels(self, index):
         """Write the current values into the panels of one tab."""
@@ -2911,80 +2585,39 @@ class DashboardApp:
             variable.set(value)
 
     def _refresh(self, now):
-        if hasattr(self, "bus_recording") and self.bus_recording.writer is not None:
-            self._set_var(self.raw_record_var, self.bus_recording.status())
-        stats = self.model.stats(now)
-        age = stats.last_snapshot_age
+        view = self.controller.snapshot(now)
         palette = self.palette
-        if self.source_state == "error":
-            state, color = "ERROR", palette.red
-        elif self.source_state not in {"connected"}:
-            state, color = self.source_state.upper(), palette.muted
-        elif self.player is not None and not self.player.playing:
-            state, color = "PAUSED", palette.amber
-        elif (
-            not self.model.schema_verified
-            and self.model.decoder.reported_identity is not None
-            and self.model.decoder.reported_identity
-            not in self.model.decoder.accepted_identities
-        ):
-            state, color = "SCHEMA MISMATCH", palette.red
-        elif age is None:
-            state, color = f"WAITING FOR 0x{self.model.can_id:03X}", palette.amber
-        elif age > 0.5:
-            state, color = f"STALE {age:.1f}s", palette.red
-        elif not self.model.schema_verified:
-            state, color = "WAITING FOR HEALTH CONTEXT", palette.amber
-        else:
-            state, color = "LIVE", palette.green
-        self._set_var(self.status_var, state)
+        if view.raw_record_text is not None:
+            self._set_var(self.raw_record_var, view.raw_record_text)
+        color = getattr(palette, view.status.role)
+        self._set_var(self.status_var, view.status.label)
         if color != self.status_dot_color:
             self.status_dot_color = color
             self.status_dot.configure(fg=color)
         self.status_field.set_foreground(color)
         self._sync_source_button()
-        self._sync_autostart_button()
-        self._set_var(self.schema_var, schema_status(self.model))
-        self._set_var(
-            self.rate_var,
-            f"Groups: {stats.snapshot_hz:5.1f} Hz | Frames: {stats.telemetry_frame_hz:6.1f} Hz",
-        )
-        self._set_var(
-            self.loss_var,
-            f"Loss: {stats.missed_snapshots} | Incomplete: {stats.incomplete_groups} | "
-            f"Malformed: {stats.malformed_frames} | Restarts: {stats.producer_restarts} | "
-            f"Source drops: {self.inbox.source_drops}",
-        )
+        self._sync_autostart_button(view.autostart_face)
+        self._set_var(self.schema_var, view.schema_text)
+        self._set_var(self.rate_var, view.rate_text)
+        self._set_var(self.loss_var, view.loss_text)
 
-        new_group = stats.completed_groups != self.last_ui_group
-        self.last_ui_group = stats.completed_groups
         for key, card in self.hero_cards.items():
             metric = card.metric
             value = self._metric_value(key)
             card.update_value(
                 self._format(metric, value),
-                value if new_group and isinstance(value, (int, float)) else None,
                 now=now,
+                series=view.series_for(key),
             )
-        self.controller.report_page_echo(now)
         self._refresh_panels(self.active_tab)
-        self._refresh_timers()
+        self._refresh_timers(view.runs)
         self._refresh_replay()
 
-        flags = self.model.telemetry_status_flags
-        active_flags = ",".join(
-            name for name, active in flags.items() if active
-        )
-        for key, value in (
-            ("tick", self.model.last_tick if self.model.last_tick is not None else "--"),
-            ("groups", stats.completed_groups),
-            ("mismatch", stats.schema_mismatches),
-            ("errors", stats.error_frames),
-            ("overrun", self.model.value("snapshot_overrun_count", "--")),
-            ("tx_abort", self.model.value("tx_abort_count", "--")),
-            ("flags", (active_flags or "none") if self.model.schema_verified else "--"),
-        ):
+        for key, value in view.health.items():
             self._set_var(self.health_vars[key], f"{key}={value}")
+
+    def completed_groups(self):
+        return self.controller.completed_groups()
 
     def close(self):
         """Save the recording, release the source and the feed, end the window.
@@ -2999,8 +2632,9 @@ class DashboardApp:
         self.closed = True
         LOG.info("window closed")
         self.stop_source()
-        if self.feed is not None:
-            self.feed.close()
+        if self.controller.feed is not None:
+            self.controller.feed.close()
+            self.controller.feed = None
         try:
             self.root.destroy()
         except tk.TclError:
@@ -3051,9 +2685,7 @@ def _launch_tk(plan: dashboard_cli.LaunchDashboard) -> int:
         root.withdraw()
         root.after(1500, root.quit)
         root.mainloop()
-        completed_groups = dashboard.model.stats(
-            time.monotonic()
-        ).completed_groups
+        completed_groups = dashboard.completed_groups()
         dashboard.close()
         return dashboard_cli.evaluate_smoke_result(
             unhandled_failed=unhandled_errors.failed,

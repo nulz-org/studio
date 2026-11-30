@@ -1,19 +1,25 @@
-"""Toolkit-free controller for CAN dashboard transport, PAGE, and session state."""
+"""Toolkit-free controller for CAN dashboard transport, sessions, and view state."""
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, replace
 import json
+import math
 from pathlib import Path
 import queue
 import threading
 import time
-from typing import Callable, Protocol
+from typing import Callable, Literal, Protocol
 
+from tools.can_dashboard import PRODUCT_SLUG, __version__
 from tools.can_dashboard import cli as dashboard_cli
+from tools.can_dashboard import excerpt as replay_excerpt
 from tools.can_dashboard import logfile as dashboard_log
+from tools.can_dashboard import presentation as dashboard_presentation
 from tools.can_dashboard import settings as dashboard_settings
 from tools.can_dashboard.inbox import LegacyInbox
+from tools.can_dashboard.live_feed import LiveFeed, feed_channels
 from tools.can_dashboard.model import (
     BASE_TICK_SECONDS,
     DEFAULT_BITRATE,
@@ -23,7 +29,15 @@ from tools.can_dashboard.model import (
     FrameRecord,
     SnapshotRecord,
 )
-from tools.can_dashboard.replay import ReplayLoaded, load_replay
+from tools.can_dashboard.raw_log import BusRecording
+from tools.can_dashboard.recording import TelemetryMlgRecorder
+from tools.can_dashboard.replay import (
+    ReplayLoaded,
+    ReplayPlayer,
+    load_replay,
+    next_speed,
+)
+from tools.can_dashboard.settings import HeroChoice
 from tools.can_dashboard.sources import (
     CALIBRATION_REQUEST,
     CALIBRATION_REQUEST_ID,
@@ -48,8 +62,24 @@ PAGE_ECHO_TIMEOUT = 1.0
 CONTROL_QUEUE_SIZE = 32
 # The commands of the frame that completes a page configuration.
 PAGE_FINAL_COMMANDS = frozenset({"page-commit", "page-default"})
+HERO_HISTORY_LIMIT = 180
+
+RUN_METRICS = {"zero_to_100_s": "0-100", "hundred_to_200_s": "100-200"}
+# The code metrics of the configuration of the dynamic page.
+PAGE_METRICS = frozenset({
+    "page_configuration",
+    "page_group",
+    "page_request",
+    "page_echo",
+    "page_resend",
+    "page_undecoded",
+})
+TELEMETRY_MAP_SOURCE = "the map index of the telemetry stream"
 
 LOG = dashboard_log.logger()
+
+StatusRole = Literal["green", "amber", "red", "muted"]
+RecordingPreflight = Literal["ready", "confirm_overwrite", "error"]
 
 
 class Clock(Protocol):
@@ -87,6 +117,146 @@ class PageRequest:
     committed: bool = False
     echoed: bool = False
     resent: bool = False
+
+
+@dataclass(frozen=True)
+class StatusBadge:
+    label: str
+    role: StatusRole
+
+
+@dataclass(frozen=True)
+class HealthCounters:
+    tick: object
+    groups: int
+    mismatch: int
+    errors: int
+    overrun: object
+    tx_abort: object
+    flags: str
+
+    def items(self) -> tuple[tuple[str, object], ...]:
+        return (
+            ("tick", self.tick),
+            ("groups", self.groups),
+            ("mismatch", self.mismatch),
+            ("errors", self.errors),
+            ("overrun", self.overrun),
+            ("tx_abort", self.tx_abort),
+            ("flags", self.flags),
+        )
+
+
+@dataclass(frozen=True)
+class RunSummary:
+    name: str
+    elapsed: float | None
+    last: float | None
+    best: float | None
+
+
+@dataclass(frozen=True)
+class ViewSnapshot:
+    """Immutable view snapshot produced on each paint tick."""
+
+    generated_at: float
+    source_active: bool
+    source_state: str
+    source_detail: str
+    status: StatusBadge
+    schema_text: str
+    rate_text: str
+    loss_text: str
+    raw_record_text: str | None
+    autostart_face: tuple[str, bool]
+    new_group: bool
+    completed_groups: int
+    health: HealthCounters
+    runs: tuple[RunSummary, ...]
+    hero_series: tuple[tuple[str, tuple[float, ...]], ...]
+
+    def series_for(self, key: str) -> tuple[float, ...]:
+        for name, values in self.hero_series:
+            if name == key:
+                return values
+        return ()
+
+
+def hero_catalog(layout):
+    """Every metric a hero card can show, the dedicated hero metrics first,
+    and the choices of the hero picker in that order."""
+    metrics = {metric.key: metric for metric in layout.hero}
+    choices = [
+        HeroChoice(
+            metric.key,
+            metric.label.title(),
+            "Summary",
+            layout.describe(metric.key),
+        )
+        for metric in layout.hero
+    ]
+    for _tab, panels in layout.tabs:
+        for title, panel_metrics in panels:
+            for metric in panel_metrics:
+                if metric.key in metrics:
+                    continue
+                metrics[metric.key] = metric
+                choices.append(
+                    HeroChoice(
+                        metric.key,
+                        metric.label,
+                        title,
+                        layout.describe(metric.key),
+                    )
+                )
+    return metrics, tuple(choices)
+
+
+def schema_status(model) -> str:
+    """Show the verified profile or both sides of a wire identity mismatch."""
+    if not model.schema_verified:
+        received = model.decoder.reported_identity
+        expected = model.decoder.expected_identity
+        if received is not None and received not in model.decoder.accepted_identities:
+            def describe(identity):
+                version, profile, crc = identity
+                return f"v{version}/profile {profile}/CRC {crc:04X}"
+
+            return (
+                f"Schema: MISMATCH, received {describe(received)}; "
+                f"expected {describe(expected)}"
+            )
+        return "Schema: waiting"
+    if model.profile_id is None:
+        return "Schema: VERIFIED"
+    return f"Schema: VERIFIED, profile {model.profile_id}"
+
+
+def format_replay_time(seconds: float) -> str:
+    """Minutes and seconds to a tenth, as m:ss.s."""
+    minutes, rest = divmod(round(max(0.0, seconds), 1), 60.0)
+    return f"{int(minutes)}:{rest:04.1f}"
+
+
+def format_metric(metric, value) -> str:
+    if value is None:
+        return "--"
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)) and not math.isfinite(value):
+        return "--"
+    if metric.hexadecimal:
+        width = 4 if value > 0xFF else 2
+        return f"0x{int(value):0{width}X}"
+    if metric.digits == 0:
+        return f"{value:.0f}"
+    return f"{value:.{metric.digits}f}"
+
+
+def default_recording_name(clock: Clock | None = None) -> str:
+    active_clock = SystemClock() if clock is None else clock
+    timestamp = active_clock.strftime("%Y-%m-%d_%H-%M-%S")
+    return f"{timestamp}_{PRODUCT_SLUG}-v{__version__}"
 
 
 def load_configuration_frames(path):
@@ -140,7 +310,7 @@ def identified_rom(document, calibration_ids):
 
 
 class DashboardController:
-    """Headless owner of dashboard transport, control/PAGE, and settings state."""
+    """Headless owner of dashboard transport, control/PAGE, sessions, and view state."""
 
     def __init__(
         self,
@@ -153,6 +323,9 @@ class DashboardController:
         configuration_frames=None,
         bitrate: int = DEFAULT_BITRATE,
         reset_channel: bool = False,
+        replay_speed: float = 1.0,
+        replay_loop: bool = False,
+        publish_udp: tuple[str, int] | None = None,
         settings: dashboard_settings.Settings | None = None,
         settings_path: Path | None = None,
         inbox: LegacyInbox | None = None,
@@ -160,23 +333,42 @@ class DashboardController:
         clock: Clock | None = None,
         log=None,
         thread_factory=threading.Thread,
+        feed_factory=LiveFeed,
         on_source_status: Callable[[str, str], None] | None = None,
         on_control_status: Callable[[str], None] | None = None,
         on_stream_command: Callable[[str], None] | None = None,
         on_autostart_reset: Callable[[], None] | None = None,
+        on_record_status: Callable[[str], None] | None = None,
+        on_raw_record_status: Callable[[str], None] | None = None,
+        on_record_state: Callable[[bool], None] | None = None,
+        on_feed_status: Callable[[str], None] | None = None,
+        on_replay_bar: Callable[[], None] | None = None,
+        on_replay_controls: Callable[[], None] | None = None,
+        on_replay_note: Callable[[str], None] | None = None,
     ) -> None:
         self.profile = profile
         self.tick_divisor = tick_divisor
         self.schema = schema
         self.bitrate = bitrate
         self.reset_channel = reset_channel
+        self.replay_speed = replay_speed
+        self.replay_loop = replay_loop
+        self.feed_override = publish_udp
         self.clock: Clock = SystemClock() if clock is None else clock
         self.log = LOG if log is None else log
         self.thread_factory = thread_factory
+        self.feed_factory = feed_factory
         self._on_source_status = on_source_status
         self._on_control_status = on_control_status
         self._on_stream_command = on_stream_command
         self._on_autostart_reset = on_autostart_reset
+        self._on_record_status = on_record_status
+        self._on_raw_record_status = on_raw_record_status
+        self._on_record_state = on_record_state
+        self._on_feed_status = on_feed_status
+        self._on_replay_bar = on_replay_bar
+        self._on_replay_controls = on_replay_controls
+        self._on_replay_note = on_replay_note
 
         self.inbox = LegacyInbox() if inbox is None else inbox
         self.model = (
@@ -184,6 +376,20 @@ class DashboardController:
             if model is None
             else model
         )
+        decoder = getattr(self.model, "decoder", None)
+        decoder_profile = getattr(decoder, "profile", None)
+        if decoder_profile is not None:
+            self.presentation = dashboard_presentation.build(decoder_profile)
+            self.hero_catalog, self.hero_choices = hero_catalog(self.presentation)
+            self.feed_channels = feed_channels(decoder_profile)
+            default_hero = self.presentation.default_hero
+        else:
+            self.presentation = None
+            self.hero_catalog = {}
+            self.hero_choices = ()
+            self.feed_channels = ()
+            default_hero = ()
+
         if configuration_frames is not None:
             self.configuration_frames = configuration_frames
         elif configurations is not None:
@@ -192,9 +398,20 @@ class DashboardController:
             self.configuration_frames = None
 
         self.settings_path = settings_path
-        self.settings = (
-            dashboard_settings.Settings() if settings is None else settings
-        )
+        if settings is not None:
+            self.settings = settings
+        elif self.presentation is not None:
+            self.settings = dashboard_settings.load(
+                self.settings_path,
+                catalog=self.hero_catalog,
+                default_hero=default_hero,
+            )
+        else:
+            self.settings = dashboard_settings.Settings()
+
+        self.feed_settings = self._launch_feed_settings()
+        self.feed: LiveFeed | None = None
+        self.feed_status = "Feed: off"
 
         self.stop_event: threading.Event | None = None
         self.worker = None
@@ -206,6 +423,20 @@ class DashboardController:
         self.stream_command = "start"
         self.autostart_desired = False
         self.demo_source = False
+
+        self.player: ReplayPlayer | None = None
+        self.replay_note = ""
+
+        self.recorder: TelemetryMlgRecorder | None = None
+        self.recording_clock: FrameClock | None = None
+        self.bus_recording = BusRecording()
+        self.record_status = "MLG: idle"
+        self.raw_record_status = "TRC: idle" if self.settings.record_trc else "TRC: off"
+
+        self.last_ui_group = 0
+        self.hero_history: dict[str, deque[float]] = {
+            key: deque(maxlen=HERO_HISTORY_LIMIT) for key in self.settings.hero
+        }
 
         self.page_request: PageRequest | None = None
         self.page_echo_reported: str | None = None
@@ -220,6 +451,14 @@ class DashboardController:
         self.page_resend_pending = False
         self.page_finals_queued = 0
         self.page_finals_done = 0
+
+    def _launch_feed_settings(self) -> dashboard_settings.FeedSettings:
+        """Stored feed settings with the command-line overrides of this run."""
+        feed = self.settings.feed
+        if self.feed_override is not None:
+            host, port = self.feed_override
+            feed = replace(feed, enabled=True, host=host, port=port)
+        return feed
 
     def store_settings(self, **changes) -> OSError | None:
         """Adopt changed settings and write them when a file is configured."""
@@ -259,6 +498,82 @@ class DashboardController:
         if self._on_stream_command is not None:
             self._on_stream_command(command)
 
+    def _set_record_status(self, text: str) -> None:
+        self.record_status = text
+        if self._on_record_status is not None:
+            self._on_record_status(text)
+
+    def _set_raw_record_status(self, text: str) -> None:
+        self.raw_record_status = text
+        if self._on_raw_record_status is not None:
+            self._on_raw_record_status(text)
+
+    def _notify_record_state(self) -> None:
+        if self._on_record_state is not None:
+            self._on_record_state(self.recorder is not None)
+
+    def _set_feed_status(self, text: str) -> None:
+        self.feed_status = text
+        if self._on_feed_status is not None:
+            self._on_feed_status(text)
+
+    def _set_replay_note(self, text: str) -> None:
+        self.replay_note = text
+        if self._on_replay_note is not None:
+            self._on_replay_note(text)
+
+    def restart_feed(self) -> str:
+        if self.feed is not None:
+            self.feed.close()
+            self.feed = None
+        feed = self.feed_settings
+        if not feed.enabled:
+            self._set_feed_status("Feed: off")
+            return self.feed_status
+        try:
+            self.feed = self.feed_factory(
+                feed.host,
+                feed.port,
+                channels=self.feed_channels,
+            )
+        except OSError as error:
+            self._set_feed_status(f"Feed: {error}")
+            return self.feed_status
+        self._set_feed_status(f"Feed: {self.feed.status()}")
+        return self.feed_status
+
+    def apply_feed(self, feed: dashboard_settings.FeedSettings) -> OSError | None:
+        """Run the feed as configured and persist the choice."""
+        self.feed_settings = feed
+        error = self.store_settings(feed=feed)
+        self.restart_feed()
+        return error
+
+    def apply_hero_keys(self, keys) -> OSError | None:
+        normalized = dashboard_settings.normalize_hero(keys, self.hero_catalog)
+        error = self.store_settings(hero=normalized)
+        self.hero_history = {
+            key: self.hero_history.get(key, deque(maxlen=HERO_HISTORY_LIMIT))
+            for key in normalized
+        }
+        return error
+
+    def toggle_theme(self) -> tuple[str, OSError | None]:
+        name = "light" if self.settings.theme == "dark" else "dark"
+        error = self.store_settings(theme=name)
+        return name, error
+
+    def toggle_timer(self) -> OSError | None:
+        return self.store_settings(timer=not self.settings.timer)
+
+    def toggle_record_trc(self) -> tuple[bool, OSError | None]:
+        enabled = not self.settings.record_trc
+        error = self.store_settings(record_trc=enabled)
+        writer = self.bus_recording.writer
+        if writer is None or (writer.done.is_set() and writer.error is None):
+            self._set_raw_record_status("TRC: idle" if enabled else "TRC: off")
+        return enabled, error
+
     def new_model(self, can_id: int) -> None:
         self.model = DashboardModel(
             self.profile,
@@ -266,6 +581,7 @@ class DashboardController:
             self.tick_divisor,
             self.schema,
         )
+        self.last_ui_group = 0
         self.inbox.reset_drops()
         self.page_request = None
         self.page_echo_reported = None
@@ -277,8 +593,19 @@ class DashboardController:
         self.page_echoed = None
         self.page_restart = False
 
-    def source_is_active(self, *, has_player: bool = False) -> bool:
-        return has_player or (
+    def source_capture(self) -> Callable[[FrameRecord], FrameRecord]:
+        generation = self.inbox.generation
+
+        def capture(frame: FrameRecord) -> FrameRecord:
+            if generation != self.inbox.generation:
+                return frame
+            return self.bus_recording.capture(frame)
+
+        return capture
+
+    def source_is_active(self, *, has_player: bool | None = None) -> bool:
+        player_active = self.player is not None if has_player is None else has_player
+        return player_active or (
             self.worker is not None and self.worker.is_alive()
         )
 
@@ -302,8 +629,13 @@ class DashboardController:
     ) -> None:
         if on_stop_recording is not None:
             on_stop_recording()
+        else:
+            self.stop_recording()
+        self.player = None
         if on_clear_player is not None:
             on_clear_player()
+        elif self._on_replay_bar is not None:
+            self._on_replay_bar()
         self.inbox.advance_generation()
         self.clear_page_identity()
         self.demo_source = False
@@ -366,7 +698,7 @@ class DashboardController:
                 self.stop_event,
                 self.inbox.emitter(),
                 self.control_requests,
-                capture,
+                self.source_capture() if capture is None else capture,
             ),
             daemon=True,
             name="pcan-reader",
@@ -407,7 +739,7 @@ class DashboardController:
                 self.inbox.emitter(),
                 self.profile,
                 self.schema,
-                capture,
+                self.source_capture() if capture is None else capture,
                 self.control_requests,
             ),
             daemon=True,
@@ -453,6 +785,296 @@ class DashboardController:
         self.set_source_status("connecting", f"loading {replay_path.name}")
         self.worker.start()
         return True
+
+    def open_replay(self, timeline) -> None:
+        self.player = ReplayPlayer(
+            timeline,
+            self.replay_speed,
+            loop=self.replay_loop,
+        )
+        self._set_replay_note("")
+        self.replay_seek(0.0, keep_recording=True)
+        self.player.play(self.clock.monotonic())
+        tail = timeline.incomplete_tail
+        self.set_source_status(
+            "connected",
+            f"replay {timeline.path.name}, {timeline.kind}, "
+            f"{format_replay_time(timeline.duration)}"
+            + (
+                ""
+                if tail is None
+                else f", incomplete last row {tail.line_number} excluded"
+            ),
+        )
+        if self._on_replay_bar is not None:
+            self._on_replay_bar()
+
+    def process_item(self, item, now: float):
+        if isinstance(item, SnapshotRecord):
+            return self.model.process_record(item, now)
+        return self.model.process_frame(item, now)
+
+    def replay_seek(self, target: float, *, keep_recording: bool = False) -> None:
+        """Rebuild the model at a source time of the loaded replay.
+
+        A recording holds one continuous time line, so a seek ends it unless
+        the replay has just opened.
+        """
+        player = self.player
+        if player is None:
+            return
+        if not keep_recording:
+            self.stop_recording()
+        host = self.clock.monotonic()
+        first, last = player.seek(target, host)
+        timeline = player.timeline
+        self.new_model(timeline.can_id)
+        self.model.drive = timeline.drive_at(first)
+        for index in range(first, last):
+            item_now = player.host_time(timeline.times[index], host)
+            self.process_item(timeline.item(index, item_now), item_now)
+        for history in self.hero_history.values():
+            history.clear()
+
+    def advance_replay(self, now: float) -> bool:
+        player = self.player
+        if player is None:
+            return False
+        timeline = player.timeline
+        first, last, ended = player.advance(now)
+        new_snapshot = False
+        for index in range(first, last):
+            item_now = player.host_time(timeline.times[index], now)
+            item = timeline.item(index, item_now)
+            if isinstance(item, FrameRecord):
+                item = self.bus_recording.capture(item)
+            if self.process_item(item, item_now) is not None:
+                new_snapshot = True
+                self.record_snapshot(item, item_now)
+        if ended:
+            if player.loop:
+                self.replay_seek(player.region()[0])
+            else:
+                player.pause()
+                if self._on_replay_controls is not None:
+                    self._on_replay_controls()
+        return new_snapshot
+
+    def toggle_play(self) -> None:
+        player = self.player
+        if player is None:
+            return
+        if player.playing:
+            player.pause()
+        else:
+            if player.at_stop():
+                self.replay_seek(player.region()[0])
+            player.play(self.clock.monotonic())
+        if self._on_replay_controls is not None:
+            self._on_replay_controls()
+
+    def toggle_loop(self) -> None:
+        player = self.player
+        if player is None:
+            return
+        player.loop = not player.loop
+        if player.loop and player.past_region():
+            # A loop turned on after the region plays the region, instead of
+            # running to the end of the replay first.
+            self.replay_seek(player.region()[0])
+        if self._on_replay_controls is not None:
+            self._on_replay_controls()
+
+    def toggle_loop_in(self) -> None:
+        player = self.player
+        if player is None:
+            return
+        if player.loop_in is None:
+            player.set_loop_in()
+        else:
+            player.loop_in = None
+        if self._on_replay_controls is not None:
+            self._on_replay_controls()
+
+    def toggle_loop_out(self) -> None:
+        player = self.player
+        if player is None:
+            return
+        if player.loop_out is None:
+            player.set_loop_out()
+        else:
+            player.loop_out = None
+        if self._on_replay_controls is not None:
+            self._on_replay_controls()
+
+    def cycle_speed(self) -> None:
+        player = self.player
+        if player is None:
+            return
+        player.set_speed(next_speed(player.speed), self.clock.monotonic())
+        if self._on_replay_controls is not None:
+            self._on_replay_controls()
+
+    def replay_step(self, seconds: float) -> None:
+        if self.player is not None:
+            self.replay_seek(self.player.position + seconds)
+
+    def save_loop(self, output: Path, *, force: bool = False) -> bool:
+        """Write the loop region of the replay to a file in its format."""
+        player = self.player
+        if player is None:
+            return False
+        timeline = player.timeline
+        start, stop = player.region()
+        target = Path(output)
+        try:
+            saved = replay_excerpt.save_excerpt(
+                timeline, start, stop, target, force=force
+            )
+        except replay_excerpt.ExcerptError as error:
+            self._set_replay_note(f"loop not saved: {error}")
+            self.log.error("loop not saved: %s", error)
+            return False
+        self._set_replay_note(f"saved {target.name}")
+        self.log.info(
+            "loop %s..%s of %s saved to %s, %d records",
+            format_replay_time(start),
+            format_replay_time(stop),
+            timeline.path,
+            target,
+            saved.records,
+        )
+        return True
+
+    def reset_acceleration(self) -> None:
+        self.model.drive.acceleration.reset_results()
+
+    def preflight_recording(
+        self,
+        output: Path,
+        *,
+        interactive: bool,
+    ) -> RecordingPreflight:
+        """Check destination conflicts before opening a recording.
+
+        Raw TRC collisions are rejected before offering MLG overwrite.
+        """
+        target = Path(output)
+        record_trc = self.settings.record_trc
+        raw_output = target.with_suffix(".trc")
+        if record_trc and (raw_output == target or raw_output.exists()):
+            self._set_record_status(
+                f"Recording error: raw destination unavailable: {raw_output}"
+            )
+            return "error"
+        if target.exists():
+            if not interactive:
+                self._set_record_status(f"MLG error: {target.name} already exists")
+                return "error"
+            return "confirm_overwrite"
+        return "ready"
+
+    def start_recording(self, output: Path, *, force: bool = False) -> bool:
+        if self.recorder is not None:
+            return False
+        target = Path(output)
+        record_trc = self.settings.record_trc
+        raw_output = target.with_suffix(".trc")
+        if record_trc and (raw_output == target or raw_output.exists()):
+            self._set_record_status(
+                f"Recording error: raw destination unavailable: {raw_output}"
+            )
+            return False
+        try:
+            self.recorder = TelemetryMlgRecorder(
+                target,
+                self.profile,
+                self.clock.wall_time(),
+                force=force,
+                schema_path=self.schema,
+            )
+        except (OSError, ValueError) as error:
+            self._set_record_status(f"MLG error: {error}")
+            self.log.error("recording not started: %s", error)
+            return False
+        if record_trc:
+            self.recording_clock = self.bus_recording.start(
+                raw_output,
+                self.recorder.start_epoch,
+                self.clock.monotonic(),
+            )
+            self._set_raw_record_status(self.bus_recording.status())
+        else:
+            self.recording_clock = FrameClock(self.clock.monotonic())
+            self._set_raw_record_status("TRC: off")
+        self._notify_record_state()
+        self._set_record_status(f"MLG: recording {target.name}")
+        self.log.info("recording to %s", target)
+        return True
+
+    def stop_recording(self) -> None:
+        self.bus_recording.stop()
+        if self.recorder is None:
+            return
+        recorder = self.recorder
+        self.recorder = None
+        self.recording_clock = None
+        self._notify_record_state()
+        try:
+            summary = recorder.close()
+        except (OSError, ValueError) as error:
+            self.recording_failed(recorder, error)
+            return
+        if summary.event_records:
+            self._set_record_status(
+                f"MLG: saved {summary.output.name}, "
+                f"{summary.event_records} snapshots"
+            )
+            self.log.info(
+                "recording saved: %s, %d snapshots",
+                summary.output,
+                summary.event_records,
+            )
+        else:
+            detail = (
+                "existing file unchanged"
+                if summary.output_existed
+                else "file not created"
+            )
+            self._set_record_status(f"MLG: no complete snapshots, {detail}")
+
+    def recording_failed(self, recorder, error: Exception) -> None:
+        retained = recorder.abort()
+        if retained is None:
+            self._set_record_status(f"MLG error: {error}")
+            self.log.error("recording failed without retained data: %s", error)
+        else:
+            self._set_record_status(f"MLG incomplete: {retained}")
+            self.log.error("incomplete recording retained at %s: %s", retained, error)
+        if recorder.close_error is not None:
+            self.log.error("recording stream close failed: %s", recorder.close_error)
+
+    def record_snapshot(self, item, now: float) -> None:
+        if self.recorder is None:
+            return
+        if (
+            isinstance(item, FrameRecord)
+            and item.recording_started == self.recording_clock.started
+        ):
+            elapsed = item.recording_elapsed
+        else:
+            elapsed = self.recording_clock.elapsed(item, now)
+        if elapsed is None:
+            return
+        try:
+            self.recorder.append(self.model, elapsed)
+        except (OSError, ValueError) as error:
+            recorder = self.recorder
+            self.recorder = None
+            self.recording_clock = None
+            self.bus_recording.stop()
+            self._notify_record_state()
+            self.recording_failed(recorder, error)
 
     def control_ready(self) -> bool:
         """Report whether an active PCAN connection or the demo source
@@ -789,6 +1411,156 @@ class DashboardController:
             return self.page_echo(current)
         return model.decoder.unknown_configurations
 
+    def metric_value(self, key: str, now: float | None = None):
+        if key == "selected_map":
+            return self.model.selected_map
+        if key in PAGE_METRICS:
+            return self.page_metric(key, now=now)
+        if key in RUN_METRICS:
+            run = self.model.drive.acceleration.run(RUN_METRICS[key])
+            return None if run.last is None else run.last.seconds
+        if key == "rpm":
+            return self.model.value("rpm", self.model.stock_rpm)
+        if key == "stock_rpm":
+            return self.model.stock_rpm
+        if key == "vehicle_speed_kmh":
+            return self.model.vehicle_speed_kmh
+        if key == "gear":
+            return self.model.gear
+        if key == "tcm_gear":
+            return self.model.tcm_gear
+        if key == "ascd_button":
+            return self.model.ascd_button
+        if key == "dashboard_state":
+            return self.model.dashboard_state
+        if key in {"gps_lat", "gps_lon", "gps_status"}:
+            return getattr(self.model, key)
+        if key == "injection_average_ms":
+            values = [
+                self.model.value(f"injection_{index}")
+                for index in range(6)
+            ]
+            values = [
+                value
+                for value in values
+                if isinstance(value, (int, float)) and math.isfinite(value)
+            ]
+            return sum(values) / len(values) if values else None
+        return self.model.value(key)
+
+    def describe_metric(self, key: str) -> str:
+        """What a metric means; the selected map adds its source."""
+        text = self.presentation.describe(key)
+        if key == "selected_map":
+            if self.model.telemetry_map is None:
+                source = f"Last observation: {self.model.drive.map.reason}."
+            else:
+                source = f"Source: {TELEMETRY_MAP_SOURCE}."
+            text = f"{text}\n\n{source}"
+        return text
+
+    def snapshot(self, now: float | None = None) -> ViewSnapshot:
+        """Build an immutable view snapshot and advance paint-tick state."""
+        current = self.clock.monotonic() if now is None else now
+        raw_text = None
+        if self.bus_recording.writer is not None:
+            raw_text = self.bus_recording.status()
+            self.raw_record_status = raw_text
+
+        stats = self.model.stats(current)
+        age = stats.last_snapshot_age
+        if self.source_state == "error":
+            status = StatusBadge("ERROR", "red")
+        elif self.source_state not in {"connected"}:
+            status = StatusBadge(self.source_state.upper(), "muted")
+        elif self.player is not None and not self.player.playing:
+            status = StatusBadge("PAUSED", "amber")
+        elif (
+            not self.model.schema_verified
+            and self.model.decoder.reported_identity is not None
+            and self.model.decoder.reported_identity
+            not in self.model.decoder.accepted_identities
+        ):
+            status = StatusBadge("SCHEMA MISMATCH", "red")
+        elif age is None:
+            status = StatusBadge(f"WAITING FOR 0x{self.model.can_id:03X}", "amber")
+        elif age > 0.5:
+            status = StatusBadge(f"STALE {age:.1f}s", "red")
+        elif not self.model.schema_verified:
+            status = StatusBadge("WAITING FOR HEALTH CONTEXT", "amber")
+        else:
+            status = StatusBadge("LIVE", "green")
+
+        new_group = stats.completed_groups != self.last_ui_group
+        self.last_ui_group = stats.completed_groups
+        hero_series = []
+        for key in self.settings.hero:
+            history = self.hero_history.get(key)
+            if history is None:
+                history = deque(maxlen=HERO_HISTORY_LIMIT)
+                self.hero_history[key] = history
+            if new_group:
+                value = self.metric_value(key, now=current)
+                if isinstance(value, (int, float)) and math.isfinite(value):
+                    history.append(float(value))
+            hero_series.append((key, tuple(history)))
+
+        self.report_page_echo(current)
+
+        flags = self.model.telemetry_status_flags
+        active_flags = ",".join(
+            name for name, active in flags.items() if active
+        )
+        health = HealthCounters(
+            tick=self.model.last_tick if self.model.last_tick is not None else "--",
+            groups=stats.completed_groups,
+            mismatch=stats.schema_mismatches,
+            errors=stats.error_frames,
+            overrun=self.model.value("snapshot_overrun_count", "--"),
+            tx_abort=self.model.value("tx_abort_count", "--"),
+            flags=(active_flags or "none") if self.model.schema_verified else "--",
+        )
+        runs = tuple(
+            RunSummary(
+                name=run.name,
+                elapsed=run.elapsed(),
+                last=None if run.last is None else run.last.seconds,
+                best=None if run.best is None else run.best.seconds,
+            )
+            for run in self.model.drive.acceleration.runs
+        )
+
+        return ViewSnapshot(
+            generated_at=current,
+            source_active=self.source_is_active(),
+            source_state=self.source_state,
+            source_detail=self.source_detail,
+            status=status,
+            schema_text=schema_status(self.model),
+            rate_text=(
+                f"Groups: {stats.snapshot_hz:5.1f} Hz | "
+                f"Frames: {stats.telemetry_frame_hz:6.1f} Hz"
+            ),
+            loss_text=(
+                f"Loss: {stats.missed_snapshots} | "
+                f"Incomplete: {stats.incomplete_groups} | "
+                f"Malformed: {stats.malformed_frames} | "
+                f"Restarts: {stats.producer_restarts} | "
+                f"Source drops: {self.inbox.source_drops}"
+            ),
+            raw_record_text=raw_text,
+            autostart_face=self.autostart_face(),
+            new_group=new_group,
+            completed_groups=stats.completed_groups,
+            health=health,
+            runs=runs,
+            hero_series=tuple(hero_series),
+        )
+
+    def completed_groups(self, now: float | None = None) -> int:
+        current = self.clock.monotonic() if now is None else now
+        return self.model.stats(current).completed_groups
+
     def pump(
         self,
         *,
@@ -801,6 +1573,15 @@ class DashboardController:
     ) -> bool:
         current = self.clock.monotonic() if now is None else now
         new_snapshot = False
+        stop_recording_fn = (
+            self.stop_recording if on_stop_recording is None else on_stop_recording
+        )
+        open_replay_fn = (
+            self.open_replay if on_open_replay is None else on_open_replay
+        )
+        record_snapshot_fn = (
+            self.record_snapshot if on_record_snapshot is None else on_record_snapshot
+        )
 
         def handle_event(event):
             nonlocal new_snapshot
@@ -813,8 +1594,7 @@ class DashboardController:
                     self.model.clock = FrameClock(current)
                 if event.state in {"stopped", "error"}:
                     self.clear_page_identity()
-                    if on_stop_recording is not None:
-                        on_stop_recording()
+                    stop_recording_fn()
             elif isinstance(event, EcuIdentity):
                 self.note_ecu_identity(event, now=current)
             elif isinstance(event, ControlStatus):
@@ -832,8 +1612,7 @@ class DashboardController:
                     )
                 self.note_page_frame(event.command, sent)
             elif isinstance(event, ReplayLoaded):
-                if on_open_replay is not None:
-                    on_open_replay(event.timeline)
+                open_replay_fn(event.timeline)
             elif isinstance(event, FrameRecord):
                 snapshot = self.model.process_frame(event)
                 if (
@@ -845,12 +1624,23 @@ class DashboardController:
                     new_snapshot = True
                     self.note_page_restart(snapshot, now=current)
                     self.note_page_snapshot()
-                    if on_record_snapshot is not None:
-                        on_record_snapshot(event, current)
+                    record_snapshot_fn(event, current)
 
         self.inbox.drain(handle_event)
         if on_advance_replay is not None:
             new_snapshot = on_advance_replay(current) or new_snapshot
-        if new_snapshot and on_publish_feed is not None:
-            on_publish_feed(self.model)
+        elif self.player is not None:
+            new_snapshot = self.advance_replay(current) or new_snapshot
+        if new_snapshot:
+            if on_publish_feed is not None:
+                on_publish_feed(self.model)
+            elif self.feed is not None:
+                self.feed.publish(self.model)
+                self._set_feed_status(f"Feed: {self.feed.status()}")
         return new_snapshot
+
+    def close(self) -> None:
+        self.stop_source()
+        if self.feed is not None:
+            self.feed.close()
+            self.feed = None

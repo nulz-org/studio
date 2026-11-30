@@ -28,14 +28,16 @@ class RecordingFailureUiTest(unittest.TestCase):
             abort=mock.Mock(return_value=retained), close_error=None,
         )
         dashboard = object.__new__(app.DashboardApp)
+        dashboard.record_var = types.SimpleNamespace(set=mock.Mock())
+        dashboard._sync_record_button = mock.Mock()
         dashboard.controller = app.DashboardController(
             model=object(),
             configurations=None,
+            on_record_status=dashboard.record_var.set,
+            on_record_state=lambda _active: dashboard._sync_record_button(),
         )
         dashboard.recorder = recorder
         dashboard.recording_clock = types.SimpleNamespace(elapsed=mock.Mock(return_value=0.1))
-        dashboard.record_var = types.SimpleNamespace(set=mock.Mock())
-        dashboard._sync_record_button = mock.Mock()
         return dashboard, recorder, retained
 
     def test_append_error_reports_the_retained_path_and_stops_recording(self):
