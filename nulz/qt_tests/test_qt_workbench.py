@@ -1,0 +1,327 @@
+"""Offscreen PySide6 tests for the workbench shell, 28..112 grid, docks, dialogs, and hooks."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtWidgets import QApplication, QLabel
+
+from tools.can_dashboard import cli, events, model, presets, recording, settings
+from tools.can_dashboard.extensions import (
+    DockRegistry,
+    DockSpec,
+    MenuContribution,
+    MenuItemSpec,
+    MenuRegistry,
+    WidgetRegistry,
+    default_dock_registry,
+    default_widget_registry,
+)
+from tools.can_dashboard.qt_ui.dialogs import (
+    DynamicPageDialog,
+    EventsDialog,
+    ExportLoopDialog,
+    LiveFeedDialog,
+    PresetsDialog,
+    ProtocolInfoDialog,
+    SettingsDialog,
+)
+from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetFactoryRegistry
+from tools.can_dashboard.qt_ui.icons import SVG_SHAPES, render_icon, render_pixmap
+from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, DAY_THEME, apply_theme, theme_tokens
+from tools.can_dashboard.workspace import WidgetSpec, Workspace
+
+
+def _ensure_app() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(["pytest"])
+    return app
+
+
+def _make_plan(settings_path: Path | None = None, *, demo: bool = False) -> cli.LaunchDashboard:
+    argv = ["--no-auto-connect", "--no-log-file"]
+    if demo:
+        argv.append("--demo")
+    if settings_path is not None:
+        argv.extend(["--settings", str(settings_path)])
+    plan = cli.parse_cli(argv)
+    assert isinstance(plan, cli.LaunchDashboard)
+    return plan
+
+
+class QtThemeAndIconsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = _ensure_app()
+
+    def test_theme_tokens_and_live_switch(self) -> None:
+        dark = apply_theme(self.app, "dark")
+        self.assertEqual(dark, DARK_THEME)
+        day = apply_theme(self.app, "light")
+        self.assertEqual(day, DAY_THEME)
+        self.assertEqual(theme_tokens("day").bg, "#ffffff")
+        self.assertEqual(theme_tokens("dark").bg, "#000000")
+
+    def test_every_svg_icon_renders_hidpi_pixmap(self) -> None:
+        for name in SVG_SHAPES:
+            with self.subTest(icon=name):
+                pm = render_pixmap(name, DARK_THEME.cyan, size=16, dpr=2.0)
+                self.assertFalse(pm.isNull())
+                self.assertEqual(pm.width(), 32)
+                self.assertEqual(pm.devicePixelRatio(), 2.0)
+                icon = render_icon(name, DAY_THEME.text, size=16)
+                self.assertFalse(icon.isNull())
+
+
+class QtWorkbenchShellTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = _ensure_app()
+
+    def test_shell_theme_ui_rate_empty_workspace_and_grid_operations(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            settings_path = Path(directory) / "settings.json"
+            win = DashboardMainWindow(_make_plan(settings_path))
+            try:
+                # Default built-in VQ HR Standard preset loads on first start.
+                self.assertEqual(len(win.workspace.tabs), 4)
+                self.assertEqual(win.workspace.tabs[0].name, "Street")
+
+                # Theme switch updates palette live and persists without CAN flags.
+                win.toggle_theme()
+                self.assertEqual(win.theme.name, "day")
+                self.assertEqual(win.controller.settings.theme, "day")
+                win.controller.wait_background(2.0)
+                saved_doc = json.loads(settings_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved_doc["theme"], "day")
+                for forbidden in settings.FORBIDDEN_PERSISTED_KEYS:
+                    self.assertNotIn(forbidden, saved_doc)
+
+                # Channel catalog dock toggles cleanly and filters channels.
+                self.assertFalse(win.dock_host.is_dock_visible("channels"))
+                win.toggle_channel_catalog()
+                self.assertTrue(win.dock_host.is_dock_visible("channels"))
+                win.channel_dock.search_input.setText("maf")
+                self.assertGreater(win.channel_dock.tree.topLevelItemCount(), 0)
+
+                # Drag-drop / add channel onto active tab creates a widget on the 28..112 grid.
+                before_count = len(win.workspace.active_tab.widgets)
+                win.add_channel_widget("coolant")
+                self.assertEqual(len(win.workspace.active_tab.widgets), before_count + 1)
+
+                # Tab reorder and duplicate.
+                first_id = win.workspace.tabs[0].id
+                win.reorder_tab(first_id, 2)
+                self.assertEqual(win.workspace.tabs[2].id, first_id)
+                win.duplicate_tab(first_id)
+                self.assertEqual(len(win.workspace.tabs), 5)
+
+                # Deleting every tab yields a valid persisted empty workspace + empty overlay.
+                for tab in list(win.workspace.tabs):
+                    win.delete_tab(tab.id)
+                self.assertEqual(len(win.workspace.tabs), 0)
+                self.assertIsNone(win.workspace.active_tab_id)
+                self.assertFalse(win.workspace_area.empty_state.isHidden())
+                self.assertTrue(win.workspace_area.scroll.isHidden())
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
+    def test_extension_hooks_mount_custom_widget_dock_and_menu(self) -> None:
+        class CustomRomCard(WidgetCardBase):
+            def __init__(self, spec: WidgetSpec, parent=None) -> None:
+                super().__init__(spec, parent)
+                self.custom_label = QLabel("ROM 3D Map", self.body)
+
+        w_reg = default_widget_registry()
+        d_reg = default_dock_registry()
+        d_reg.register(
+            DockSpec(
+                dock_id="rom_tree",
+                title="ROM Calibration Tree",
+                side="left",
+                default_width=260,
+                min_width=200,
+                max_width=420,
+            )
+        )
+        triggered = []
+        m_reg = MenuRegistry(
+            (
+                MenuContribution(
+                    menu_id="rom",
+                    title="ROM",
+                    order=45,
+                    items=(
+                        MenuItemSpec(
+                            item_id="rom.open",
+                            label="Open ROM (.bin)...",
+                            handler=lambda: triggered.append("open"),
+                        ),
+                    ),
+                ),
+            )
+        )
+        f_reg = WidgetFactoryRegistry(w_reg)
+        f_reg.register("instrument", lambda spec, parent: CustomRomCard(spec, parent))
+
+        win = DashboardMainWindow(
+            _make_plan(),
+            widget_registry=w_reg,
+            dock_registry=d_reg,
+            menu_registry=m_reg,
+            factory_registry=f_reg,
+        )
+        try:
+            rom_dock = QLabel("Calibration Tree")
+            win.dock_host.register_dock_widget("rom_tree", rom_dock, visible=True)
+            self.assertTrue(win.dock_host.is_dock_visible("rom_tree"))
+            self.assertIn("rom.open", win._menu_actions)
+            win._menu_actions["rom.open"].trigger()
+            self.assertEqual(triggered, ["open"])
+            first_inst = next(
+                w for w in win.workspace.active_tab.widgets if w.type == "instrument"
+            )
+            self.assertIsInstance(win.workspace_area.canvas.card(first_inst.id), CustomRomCard)
+        finally:
+            win.shutdown()
+            win.deleteLater()
+            self.app.processEvents()
+
+    def test_core_dialogs_replay_bar_and_settings_memory_only_invariant(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings_path = root / "settings.json"
+            mlg_path = root / "run.mlg"
+
+            # Create a small MLG with a manual marker for Replay + Events + ExportLoop.
+            gen = model.DemoGenerator()
+            src_model = model.DashboardModel("tuning", 0x6F0, 1)
+            rec = recording.TelemetryMlgRecorder(mlg_path, "tuning", 1_776_000_000)
+            for tick in range(1, 12):
+                elapsed = (tick - 1) * 0.1
+                for frame in gen.stock_context(tick, elapsed):
+                    src_model.process_frame(frame, now=elapsed)
+                for idx, frame in enumerate(gen.group(tick, elapsed)):
+                    src_model.process_frame(frame, now=elapsed + idx * 0.0002)
+                rec.append(src_model, elapsed)
+                if tick == 5:
+                    rec.append_marker("WOT Start", elapsed + 0.02)
+            rec.close()
+
+            win = DashboardMainWindow(_make_plan(settings_path))
+            try:
+                # SettingsDialog live preview & revert on Cancel, then Apply with 60 Hz.
+                dlg = SettingsDialog(
+                    theme="dark",
+                    ui_rate=30,
+                    channel="PCAN_USBBUS1",
+                    can_id=0x6F0,
+                    ack=True,
+                    demo=False,
+                    autostart=False,
+                    record_trc=False,
+                    on_preview_theme=win.apply_theme_name,
+                    parent=win,
+                )
+                dlg.day_radio.setChecked(True)
+                self.assertEqual(win.theme.name, "day")
+                dlg.reject()
+                self.assertEqual(win.theme.name, "dark")
+
+                dlg2 = SettingsDialog(
+                    theme="dark",
+                    ui_rate=30,
+                    channel="PCAN_USBBUS2",
+                    can_id=0x6F2,
+                    ack=False,
+                    demo=True,
+                    autostart=False,
+                    record_trc=True,
+                    parent=win,
+                )
+                idx60 = dlg2.ui_rate_combo.findData(60)
+                dlg2.ui_rate_combo.setCurrentIndex(idx60)
+                dlg2._on_apply()
+                self.assertIsNotNone(dlg2.result_value)
+                self.assertEqual(dlg2.result_value.ui_rate, 60)
+                self.assertEqual(dlg2.result_value.can_id, 0x6F2)
+
+                # Load replay and verify ReplayTransportBar + EventsDialog + ExportLoopDialog.
+                win.controller.start_replay(mlg_path, 0x6F0)
+                for _ in range(100):
+                    win._pump_tick()
+                    if win.controller.player is not None:
+                        break
+                    self.app.processEvents()
+                self.assertIsNotNone(win.controller.player)
+                win._paint_tick()
+                self.assertFalse(win.replay_bar.isHidden())
+                self.assertGreaterEqual(len(win.controller.events()), 1)
+
+                ev_dlg = EventsDialog(win.controller, parent=win)
+                self.assertGreaterEqual(ev_dlg.table.rowCount(), 1)
+                ev_dlg.close()
+
+                exp_dlg = ExportLoopDialog(win.controller, parent=win)
+                csv_out = root / "exported_loop.csv"
+                exp_dlg.csv_radio.setChecked(True)
+                exp_dlg.path_edit.setText(str(csv_out))
+                exp_dlg._export()
+                self.assertTrue(win.controller.wait_background(5.0))
+                self.assertTrue(csv_out.is_file())
+                self.assertIn("MAF AVG", csv_out.read_text(encoding="utf-8").splitlines()[0])
+
+                # DynamicPageDialog, LiveFeedDialog, ProtocolInfoDialog, PresetsDialog instantiate cleanly.
+                for dialog in (
+                    DynamicPageDialog(win.controller, parent=win),
+                    LiveFeedDialog(win.controller, parent=win),
+                    ProtocolInfoDialog(win.controller, channel="PCAN_USBBUS1", ack=True, parent=win),
+                    PresetsDialog(
+                        current_workspace=win.workspace,
+                        user_presets=(),
+                        widget_registry=win.widget_registry,
+                        on_load_workspace=lambda _ws, _name: None,
+                        on_presets_changed=lambda _ps: None,
+                        parent=win,
+                    ),
+                ):
+                    dialog.close()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
+    def test_cli_smoke_test_passes_with_expect_qpa_offscreen(self) -> None:
+        env = dict(os.environ)
+        env["QT_QPA_PLATFORM"] = "offscreen"
+        repo_root = Path(__file__).resolve().parents[3]
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(repo_root / "tools/can_dashboard/app.py"),
+                "--smoke-test",
+                "--expect-qpa",
+                "offscreen",
+            ],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr + result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

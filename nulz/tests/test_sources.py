@@ -1,13 +1,12 @@
 import sys
 import threading
+import time
 import types
 import unittest
 from unittest import mock
 
-from tools.can_dashboard import model, presentation, sources
-from tools.can_dashboard.tests.tk_support import application_for_tests
-
-app = application_for_tests()
+from tools.can_dashboard import app, cli, controller as dashboard_controller, inbox as dashboard_inbox, model, presentation, settings as dashboard_settings, sources
+from tools.logs import can_telemetry, can_telemetry_schema
 
 
 class PcanReconnectTest(unittest.TestCase):
@@ -66,20 +65,17 @@ class PcanReconnectTest(unittest.TestCase):
                 old_stop.set()
                 self.assertTrue(shutdown_entered.wait(1))
                 if stop_through_app:
-                    dashboard = object.__new__(app.DashboardApp)
-                    dashboard.controller = app.DashboardController(
-                        inbox=app.Inbox(),
+                    ctrl = app.DashboardController(
+                        inbox=dashboard_inbox.Inbox(),
                         configurations=None,
                         on_source_status=lambda _s, _d: None,
                         on_stream_command=lambda _c: None,
                     )
-                    dashboard.controller.generation = 1
-                    dashboard.controller.source_state = "connected"
-                    dashboard.controller.stop_event = old_stop
-                    dashboard.controller.worker = old
-                    dashboard.stop_recording = mock.Mock()
-                    dashboard._sync_replay_bar = mock.Mock()
-                    dashboard.stop_source()
+                    ctrl.generation = 1
+                    ctrl.source_state = "connected"
+                    ctrl.stop_event = old_stop
+                    ctrl.worker = old
+                    ctrl.stop_source()
                     self.assertTrue(old.is_alive())
                 new.start()
                 self.assertTrue(new_decision.wait(1))
@@ -216,36 +212,19 @@ class PcanFrameSelectionTest(unittest.TestCase):
             *generator.group(1, 0.0),
             model.FrameRecord(0x1FFFFFFF, b"", 0.1, is_extended_id=True, is_error_frame=True),
         ]
-        dashboard = object.__new__(app.DashboardApp)
-        dashboard.controller = app.DashboardController(
+        ctrl = app.DashboardController(
             model=model.DashboardModel("tuning", model.DEFAULT_CAN_ID, 1),
-            inbox=app.Inbox(),
+            inbox=dashboard_inbox.Inbox(),
             configurations=None,
         )
         for record in self.receive(records):
-            dashboard.model.process_frame(record)
-        self.assertEqual(dashboard.model.stats().error_frames, 2)
-        self.assertEqual(dashboard.model.stats().completed_groups, 1)
+            ctrl.model.process_frame(record)
+        self.assertEqual(ctrl.model.stats().error_frames, 2)
+        self.assertEqual(ctrl.model.stats().completed_groups, 1)
 
-        dashboard.palette = app.DARK
-        dashboard.source_state = "connected"
-        dashboard.status_dot_color = None
-        dashboard.status_dot = types.SimpleNamespace(configure=mock.Mock())
-        dashboard.status_field = types.SimpleNamespace(set_foreground=mock.Mock())
-        for name in ("status_var", "schema_var", "rate_var", "loss_var"):
-            setattr(dashboard, name, types.SimpleNamespace(set=mock.Mock()))
-        dashboard._sync_source_button = mock.Mock()
-        dashboard._refresh_panels = mock.Mock()
-        dashboard._refresh_timers = mock.Mock()
-        dashboard._refresh_replay = mock.Mock()
-        dashboard.last_ui_group = 0
-        dashboard.hero_cards = {}
-        dashboard.active_tab = 0
-        dashboard.health_vars = {
-            key: types.SimpleNamespace(set=mock.Mock()) for key, _title, _sample in app.HEALTH_FIELDS
-        }
-        dashboard._refresh(app.time.monotonic())
-        dashboard.health_vars["errors"].set.assert_called_once_with("errors=2")
+        ctrl.source_state = "connected"
+        view = ctrl.snapshot(time.monotonic())
+        self.assertEqual(view.health.errors, 2)
 
     def test_needed_standard_data_arrive_and_unrelated_data_stay_excluded(self):
         for can_id in (model.DEFAULT_CAN_ID, 0x6E0):
@@ -270,7 +249,7 @@ class ReplayOptionTest(unittest.TestCase):
     def test_invalid_replay_speed_is_rejected_before_the_window_opens(self):
         for speed in ("0", "-1", "nan", "inf"):
             with self.subTest(speed=speed), mock.patch.object(
-                app.tk, "Tk"
+                app, "_launch_qt"
             ) as window:
                 with self.assertRaises(SystemExit) as caught:
                     app.main(["--replay-speed", speed, "--no-log-file"])
@@ -531,7 +510,7 @@ class PcanSourceTest(unittest.TestCase):
         self.assertEqual(actions, ["loaded"])
 
     def test_macos_parser_defaults_to_channel_reset(self):
-        with mock.patch.object(app.sys, "platform", "darwin"):
+        with mock.patch.object(sys, "platform", "darwin"):
             args = app.build_parser().parse_args([])
         self.assertTrue(args.reset_channel)
 
@@ -551,7 +530,7 @@ class PcanSourceTest(unittest.TestCase):
             app.build_parser().parse_args(["--listen-only"]).listen_only
         )
         with self.assertRaises(SystemExit), mock.patch.object(
-            app.sys, "stderr"
+            sys, "stderr"
         ):
             app.build_parser().parse_args(["--active"])
 
@@ -560,11 +539,11 @@ class DemoPageTest(unittest.TestCase):
     """The demo source applies the page commands of the PAGE menu."""
 
     FRAMES = app.load_configuration_frames(
-        app.can_telemetry.DEFAULT_CONFIGURATION_FRAMES
+        can_telemetry.DEFAULT_CONFIGURATION_FRAMES
     )["targets"]["JK08A"]
 
     def commands(self, generator, configuration_id):
-        can_id, frames = app.can_telemetry_schema.configuration_commands(
+        can_id, frames = can_telemetry_schema.configuration_commands(
             self.FRAMES, generator.profile, generator.can_id, configuration_id
         )
         return [
@@ -703,7 +682,7 @@ class DemoPageTest(unittest.TestCase):
         )
         controller.start_demo(0x6F0, capture="capture", on_new_model=lambda _id: None)
         args = thread.call_args.kwargs["args"]
-        self.assertIs(thread.call_args.kwargs["target"], app.run_demo)
+        self.assertIs(thread.call_args.kwargs["target"], sources.run_demo)
         self.assertIs(args[-1], controller.control_requests)
         self.assertTrue(controller.control_active)
 
@@ -716,8 +695,8 @@ class PageResendTest(unittest.TestCase):
         self.values = []
         controller = app.DashboardController(
             model=model.DashboardModel("tuning", 0x6F0, 1),
-            configurations=app.can_telemetry.DEFAULT_CONFIGURATION_FRAMES,
-            settings=app.dashboard_settings.Settings(),
+            configurations=can_telemetry.DEFAULT_CONFIGURATION_FRAMES,
+            settings=dashboard_settings.Settings(),
             settings_path=None,
             on_control_status=self.values.append,
         )
@@ -778,12 +757,12 @@ class PageResendTest(unittest.TestCase):
         )
         self.assertEqual(self.commands.count("page-commit"), 2)
         self.assertEqual(controller.model.page_configuration_id, 5)
-        self.assertEqual(controller.page_echo(app.time.monotonic()), "confirmed")
+        self.assertEqual(controller.page_echo(time.monotonic()), "confirmed")
         self.assertEqual(
             controller.page_metric("page_request"),
             "Rolling Launch inputs, resent after restart",
         )
-        controller.report_page_echo(app.time.monotonic())
+        controller.report_page_echo(time.monotonic())
         self.assertEqual(
             self.values[-1],
             "Control: page configuration Rolling Launch inputs (resent) echoed",
@@ -819,7 +798,7 @@ class PageResendTest(unittest.TestCase):
         # A failing slot clears the configuration within the run, as a
         # DEFAULT that the host did not send does.
         _can_id, ((_command, default),) = (
-            app.can_telemetry_schema.configuration_commands(
+            can_telemetry_schema.configuration_commands(
                 self.controller.matching_page_frames(),
                 self.generator.profile, 0x6F0, 0,
             )
@@ -835,24 +814,9 @@ class PageResendTest(unittest.TestCase):
         )
 
     def test_the_page_menu_toggles_the_resend(self):
-        dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        dashboard.controller = self.controller
-        dashboard.root = None
-        dashboard.page_button = types.SimpleNamespace(
-            winfo_rootx=lambda: 0, winfo_rooty=lambda: 0, winfo_height=lambda: 0
-        )
-        with (
-            mock.patch.object(app.tk, "Menu") as menu,
-            mock.patch.object(app.tk, "BooleanVar") as variable,
-        ):
-            variable.return_value.get.return_value = False
-            dashboard.open_page_menu()
-        variable.assert_called_once_with(master=None, value=True)
-        options = menu.return_value.add_checkbutton.call_args.kwargs
-        self.assertEqual(options["label"], "Resend after ECU restart")
-        options["command"]()
-        self.assertFalse(dashboard.settings.page_resend)
-        self.assertEqual(dashboard._page_metric("page_resend"), "off")
+        self.controller.set_page_resend(False)
+        self.assertFalse(self.controller.settings.page_resend)
+        self.assertEqual(self.controller.page_metric("page_resend"), "off")
 
     def test_an_unechoed_request_keeps_the_confirmed_configuration(self):
         self.select(3)
@@ -940,7 +904,7 @@ class DashboardPresentationTest(unittest.TestCase):
             model=types.SimpleNamespace(
                 can_id=0x6F0,
                 decoder=types.SimpleNamespace(
-                    schema=app.can_telemetry.load_schema()[0]
+                    schema=can_telemetry.load_schema()[0]
                 ),
             ),
             configurations=None,
@@ -956,7 +920,7 @@ class DashboardPresentationTest(unittest.TestCase):
         values = []
         controller = app.DashboardController(
             model=model.DashboardModel("tuning", 0x6F0, 1),
-            configurations=app.can_telemetry.DEFAULT_CONFIGURATION_FRAMES,
+            configurations=can_telemetry.DEFAULT_CONFIGURATION_FRAMES,
             on_control_status=values.append,
         )
         controller.control_requests = sources.queue.Queue(
@@ -1118,69 +1082,16 @@ class DashboardPresentationTest(unittest.TestCase):
             "stop",
         )
 
-    def test_the_window_is_painted_on_a_timer_of_its_own(self):
-        """The queue drain must not carry the painting.
-
-        A toolkit rounds a timer up to the step of its own event loop, so a
-        painting driven from the drain lands on the first drain tick past the
-        painting interval and runs at a fraction of the rate that interval
-        names.
-        """
-        dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        dashboard.controller = app.DashboardController(
-            inbox=app.Inbox(),
+    def test_confirmed_stream_command_flips_the_stream_state(self):
+        commands = []
+        ctrl = app.DashboardController(
+            inbox=dashboard_inbox.Inbox(),
             model=object(),
             configurations=None,
+            on_stream_command=commands.append,
         )
-        dashboard.controller.generation = 1
-        delays = []
-        dashboard.root = types.SimpleNamespace(
-            after=lambda delay, _call: delays.append(delay)
-        )
-        dashboard._refresh = mock.Mock()
-
-        dashboard._poll()
-
-        dashboard._refresh.assert_not_called()
-        self.assertEqual(delays, [app.POLL_INTERVAL_MS])
-
-    def test_the_painting_timer_paints_and_renews_itself(self):
-        dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        calls = []
-        dashboard.root = types.SimpleNamespace(
-            after=lambda delay, call: calls.append((delay, call))
-        )
-        dashboard._refresh = mock.Mock()
-
-        dashboard._refresh_tick()
-
-        dashboard._refresh.assert_called_once()
-        self.assertEqual(
-            calls,
-            [(app.REFRESH_INTERVAL_MS, dashboard._refresh_tick)],
-        )
-
-    def test_confirmed_stream_command_flips_the_button(self):
-        dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        shown = []
-        lit = []
-
-        def configure(**options):
-            shown.append(options["icon"])
-            lit.append(options["lit"])
-
-        dashboard.stream_button = types.SimpleNamespace(configure=configure)
-        dashboard.control_var = types.SimpleNamespace(set=lambda text: None)
-        dashboard.controller = app.DashboardController(
-            inbox=app.Inbox(),
-            model=object(),
-            configurations=None,
-            on_control_status=dashboard._on_control_status_changed,
-            on_stream_command=dashboard._on_stream_command_changed,
-        )
-        dashboard.controller.generation = 3
-        dashboard.root = types.SimpleNamespace(after=lambda *arguments: None)
-        port = dashboard.controller.allocate_source_port()
+        ctrl.generation = 3
+        port = ctrl.allocate_source_port()
         port.post(
             sources.ControlStatus(
                 "sent",
@@ -1189,52 +1100,10 @@ class DashboardPresentationTest(unittest.TestCase):
             )
         )
 
-        dashboard._poll()
+        ctrl.pump()
 
-        self.assertEqual(dashboard.controller.stream_command, "stop")
-        self.assertEqual(shown, [app.STREAM_ICONS["stop"]])
-        self.assertEqual(lit, [True])
-
-    def test_source_toggle_connects_and_disconnects(self):
-        dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        dashboard.controller = app.DashboardController(
-            model=object(),
-            configurations=None,
-        )
-        dashboard.start_pcan = mock.Mock()
-        dashboard.stop_source = mock.Mock()
-
-        dashboard.toggle_source()
-        dashboard.controller.worker = types.SimpleNamespace(is_alive=lambda: True)
-        dashboard.toggle_source()
-
-        dashboard.start_pcan.assert_called_once_with()
-        dashboard.stop_source.assert_called_once_with()
-
-    def test_source_button_tracks_the_running_worker(self):
-        dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        dashboard.controller = app.DashboardController(
-            model=object(),
-            configurations=None,
-        )
-        texts = []
-        lit = []
-
-        def configure(**options):
-            texts.append(options["text"])
-            lit.append(options["lit"])
-
-        dashboard.source_button = types.SimpleNamespace(configure=configure)
-        dashboard.source_button_active = False
-        dashboard.controller.worker = types.SimpleNamespace(is_alive=lambda: True)
-
-        dashboard._sync_source_button()
-        dashboard._sync_source_button()
-        dashboard.controller.worker = None
-        dashboard._sync_source_button()
-
-        self.assertEqual(texts, ["DISCONNECT", "CONNECT"])
-        self.assertEqual(lit, [True, False])
+        self.assertEqual(ctrl.stream_command, "stop")
+        self.assertEqual(commands, ["stop"])
 
     def test_stream_control_requires_active_connection(self):
         controller, values = self.control_controller(active=False)
@@ -1262,11 +1131,11 @@ class DashboardPresentationTest(unittest.TestCase):
 
     def test_default_recording_name_is_generic_and_has_no_extension(self):
         with mock.patch.object(
-            app.time,
+            dashboard_controller.time,
             "strftime",
             return_value="2026-08-20_01-21-52",
         ):
-            name = app.DashboardApp._default_recording_name()
+            name = app.default_recording_name()
 
         self.assertEqual(
             name,
@@ -1275,13 +1144,13 @@ class DashboardPresentationTest(unittest.TestCase):
         self.assertFalse(name.endswith(".mlg"))
 
     def test_standard_can_id_parser_rejects_invalid_ui_values(self):
-        self.assertEqual(app._parse_standard_can_id("0x6f0"), 0x6F0)
+        self.assertEqual(cli.parse_standard_can_id("0x6f0"), 0x6F0)
         for value in ("", "invalid", "0", "0x7ff", "0x800"):
             with self.subTest(value=value), self.assertRaisesRegex(
                 ValueError,
                 "0x001..0x7FE",
             ):
-                app._parse_standard_can_id(value)
+                cli.parse_standard_can_id(value)
 
     def test_invalid_reconnect_stops_existing_source_before_error(self):
         statuses = []
@@ -1305,7 +1174,7 @@ class DashboardPresentationTest(unittest.TestCase):
         )
 
     def test_recording_ignores_frames_received_before_start(self):
-        clock = app.FrameClock(10.0)
+        clock = model.FrameClock(10.0)
         before = model.FrameRecord(
             0x6F0,
             bytes(8),
@@ -1326,7 +1195,7 @@ class DashboardPresentationTest(unittest.TestCase):
         self.assertAlmostEqual(clock.elapsed(later, 11.0), 0.40)
 
     def test_recording_separates_frames_dequeued_in_one_burst(self):
-        clock = app.FrameClock(10.0)
+        clock = model.FrameClock(10.0)
         burst = [
             model.FrameRecord(
                 0x6F0,
@@ -1357,7 +1226,7 @@ class DashboardPresentationTest(unittest.TestCase):
         self.assertEqual(len(set(ticks)), len(ticks))
 
     def test_recording_uses_the_host_clock_without_interface_time(self):
-        clock = app.FrameClock(10.0)
+        clock = model.FrameClock(10.0)
         first = model.FrameRecord(0x6F0, bytes(8), received_monotonic=10.5)
         second = model.FrameRecord(0x6F0, bytes(8), received_monotonic=10.53)
 
@@ -1366,7 +1235,7 @@ class DashboardPresentationTest(unittest.TestCase):
         self.assertFalse(clock.source_clock)
 
     def test_recording_abandons_a_stepping_interface_clock(self):
-        clock = app.FrameClock(10.0)
+        clock = model.FrameClock(10.0)
         first = model.FrameRecord(
             0x6F0,
             bytes(8),
@@ -1392,7 +1261,7 @@ class DashboardPresentationTest(unittest.TestCase):
         self.assertAlmostEqual(clock.elapsed(after, 11.0), 0.53)
 
     def test_recording_elapsed_never_decreases(self):
-        clock = app.FrameClock(10.0)
+        clock = model.FrameClock(10.0)
         frames = [
             model.FrameRecord(
                 0x6F0,
@@ -1423,7 +1292,7 @@ class DashboardPresentationTest(unittest.TestCase):
     def test_retired_source_events_stay_ordered_without_mutating_active_state(self):
         statuses = []
         controller = app.DashboardController(
-            inbox=app.Inbox(frame_limit=1),
+            inbox=dashboard_inbox.Inbox(frame_limit=1),
             configurations=None,
             on_source_status=lambda state, detail: statuses.append((state, detail)),
         )
@@ -1453,8 +1322,8 @@ class DashboardPresentationTest(unittest.TestCase):
         self.assertEqual(notices[0].detail, "old receive failed")
 
     def test_reliable_status_is_admitted_behind_full_frame_quota_without_eviction(self):
-        inbox = app.Inbox(frame_limit=1)
-        port = inbox.producer(app.Origin("source", 1, generation=2))
+        inbox = dashboard_inbox.Inbox(frame_limit=1)
+        port = inbox.producer(dashboard_inbox.Origin("source", 1, generation=2))
         frame = model.FrameRecord(0x6F0, bytes(8))
         status = sources.SourceStatus("error", "receive failed")
         self.assertEqual(port.post(frame), "accepted")
@@ -1468,9 +1337,9 @@ class DashboardPresentationTest(unittest.TestCase):
         self.assertEqual(inbox.try_stats(port).port_frame_limit_drops, 1)
 
     def test_nonfinite_values_render_as_missing(self):
-        metric = app.Metric("gps_lat", "GPS", "deg", 6)
-        self.assertEqual(app.DashboardApp._format(metric, float("nan")), "--")
-        self.assertEqual(app.DashboardApp._format(metric, float("inf")), "--")
+        metric = presentation.Metric("gps_lat", "GPS", "deg", 6)
+        self.assertEqual(app.format_metric(metric, float("nan")), "--")
+        self.assertEqual(app.format_metric(metric, float("inf")), "--")
 
     def test_cli_rejects_nonfinite_replay_speed_before_tk_initialization(self):
         for value in ("nan", "inf"):
@@ -1487,7 +1356,7 @@ class PageIdentityTest(unittest.TestCase):
         self.controller.demo_source = False
         self.controller.page_run = 1
         current_model = self.controller.model
-        current_model.last_snapshot_monotonic = app.time.monotonic()
+        current_model.last_snapshot_monotonic = time.monotonic()
         current_model.decoder._schema_verified = True
         current_model.decoder.reported_identity = current_model.decoder.expected_identity
 
@@ -1558,7 +1427,7 @@ class PageIdentityTest(unittest.TestCase):
 
     def test_restart_revokes_pending_frames_and_resends_only_to_the_same_rom(self):
         controller = self.controller
-        controller.settings = app.dashboard_settings.Settings()
+        controller.settings = dashboard_settings.Settings()
         self.verify("JK08A")
         controller.send_page_configuration(3)
         queued = controller.control_requests.get_nowait()

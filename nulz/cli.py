@@ -69,6 +69,7 @@ class LaunchDashboard:
     no_auto_connect: bool
     record: Path | None
     publish_udp: tuple[str, int] | None
+    expect_qpa: str | None = None
 
     def to_namespace(self) -> argparse.Namespace:
         return argparse.Namespace(
@@ -94,6 +95,7 @@ class LaunchDashboard:
             recover_recording=None,
             recovery_output=None,
             publish_udp=self.publish_udp,
+            expect_qpa=self.expect_qpa,
         )
 
 
@@ -175,6 +177,11 @@ def build_parser(
     parser.add_argument(
         "--smoke-test",
         action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--expect-qpa",
+        default=None,
         help=argparse.SUPPRESS,
     )
     parser.add_argument(
@@ -324,6 +331,7 @@ def parse_cli(
         no_auto_connect=no_auto_connect,
         record=args.record,
         publish_udp=publish_udp,
+        expect_qpa=args.expect_qpa,
     )
 
 
@@ -379,9 +387,9 @@ def run_plan(
 
 
 def _default_launch(plan: LaunchDashboard) -> int:
-    from tools.can_dashboard import app as dashboard_app
+    from tools.can_dashboard.qt_ui.launch import launch_qt
 
-    return dashboard_app._launch_tk(plan)
+    return launch_qt(plan)
 
 
 def main(

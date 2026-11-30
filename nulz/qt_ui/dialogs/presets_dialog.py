@@ -1,0 +1,181 @@
+"""Session presets dialog: load built-in/saved presets, save, delete, import/export JSON."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Callable
+
+from PySide6.QtWidgets import (
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from tools.can_dashboard import presets as dashboard_presets
+from tools.can_dashboard.extensions import WidgetRegistry
+from tools.can_dashboard.workspace import SessionPreset, Workspace
+
+
+class PresetsDialog(QDialog):
+    """Manage built-in and user-saved workbench session presets."""
+
+    def __init__(
+        self,
+        *,
+        current_workspace: Workspace,
+        user_presets: tuple[SessionPreset, ...],
+        widget_registry: WidgetRegistry,
+        on_load_workspace: Callable[[Workspace, str], None],
+        on_presets_changed: Callable[[tuple[SessionPreset, ...]], None],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Session Presets")
+        self.setMinimumSize(480, 360)
+        self._current = current_workspace
+        self._user_presets = list(user_presets)
+        self._builtin = list(dashboard_presets.builtin_presets())
+        self._registry = widget_registry
+        self._on_load = on_load_workspace
+        self._on_presets_changed = on_presets_changed
+
+        root = QVBoxLayout(self)
+        root.setSpacing(8)
+
+        self.list_widget = QListWidget(self)
+        self.list_widget.itemDoubleClicked.connect(lambda _item: self._load_selected())
+        self.list_widget.currentRowChanged.connect(lambda _row: self._sync_buttons())
+        root.addWidget(self.list_widget, 1)
+
+        self.error_label = QLabel("")
+        self.error_label.setStyleSheet("color: #ff5752;")
+        root.addWidget(self.error_label)
+
+        actions = QHBoxLayout()
+        self.load_btn = QPushButton("Load")
+        self.load_btn.setProperty("accent", "true")
+        self.load_btn.clicked.connect(self._load_selected)
+        actions.addWidget(self.load_btn)
+
+        self.save_btn = QPushButton("Save Current As...")
+        self.save_btn.clicked.connect(self._save_current)
+        actions.addWidget(self.save_btn)
+
+        self.delete_btn = QPushButton("Delete")
+        self.delete_btn.clicked.connect(self._delete_selected)
+        actions.addWidget(self.delete_btn)
+
+        actions.addStretch(1)
+
+        self.import_btn = QPushButton("Import JSON...")
+        self.import_btn.clicked.connect(self._import_json)
+        actions.addWidget(self.import_btn)
+
+        self.export_btn = QPushButton("Export JSON...")
+        self.export_btn.clicked.connect(self._export_json)
+        actions.addWidget(self.export_btn)
+
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        actions.addWidget(close_btn)
+        root.addLayout(actions)
+
+        self._rebuild()
+
+    def _all_entries(self) -> list[tuple[bool, SessionPreset]]:
+        return [(True, p) for p in self._builtin] + [(False, p) for p in self._user_presets]
+
+    def _rebuild(self) -> None:
+        self.list_widget.clear()
+        for is_builtin, preset in self._all_entries():
+            tag = " [Built-in]" if is_builtin else ""
+            item = QListWidgetItem(
+                f"{preset.name}{tag}  ({len(preset.workspace.tabs)} tabs)"
+            )
+            self.list_widget.addItem(item)
+        if self.list_widget.count() > 0:
+            self.list_widget.setCurrentRow(0)
+        self._sync_buttons()
+
+    def _selected_entry(self) -> tuple[bool, SessionPreset] | None:
+        row = self.list_widget.currentRow()
+        entries = self._all_entries()
+        if 0 <= row < len(entries):
+            return entries[row]
+        return None
+
+    def _sync_buttons(self) -> None:
+        entry = self._selected_entry()
+        self.load_btn.setEnabled(entry is not None)
+        self.delete_btn.setEnabled(entry is not None and not entry[0])
+
+    def _load_selected(self) -> None:
+        entry = self._selected_entry()
+        if entry is None:
+            return
+        _builtin, preset = entry
+        self._on_load(preset.workspace, preset.name)
+        self.accept()
+
+    def _save_current(self) -> None:
+        name, ok = QInputDialog.getText(self, "Save Session Preset", "Preset name:")
+        cleaned = name.strip()
+        if not ok or not cleaned:
+            return
+        slug = "".join(ch if ch.isalnum() else "-" for ch in cleaned.lower()).strip("-") or "preset"
+        preset_id = f"user-{slug}"
+        self._user_presets = [p for p in self._user_presets if p.id != preset_id and p.name != cleaned]
+        self._user_presets.append(
+            SessionPreset(id=preset_id, name=cleaned, workspace=self._current)
+        )
+        self._on_presets_changed(tuple(self._user_presets))
+        self._rebuild()
+
+    def _delete_selected(self) -> None:
+        entry = self._selected_entry()
+        if entry is None or entry[0]:
+            return
+        _, preset = entry
+        self._user_presets = [p for p in self._user_presets if p.id != preset.id]
+        self._on_presets_changed(tuple(self._user_presets))
+        self._rebuild()
+
+    def _import_json(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self, "Import Session JSON", "", "JSON files (*.json)"
+        )
+        if not chosen:
+            return
+        try:
+            raw = json.loads(Path(chosen).read_text(encoding="utf-8"))
+            workspace = Workspace.from_dict(raw, registry=self._registry)
+        except (OSError, UnicodeError, ValueError) as error:
+            self.error_label.setText(f"Invalid session JSON: {error}")
+            return
+        self.error_label.setText("")
+        self._on_load(workspace, Path(chosen).name)
+        self.accept()
+
+    def _export_json(self) -> None:
+        chosen, _ = QFileDialog.getSaveFileName(
+            self, "Export Session JSON", "VQ-session.json", "JSON files (*.json)"
+        )
+        if not chosen:
+            return
+        try:
+            Path(chosen).write_text(
+                json.dumps(self._current.to_dict(), indent=2) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as error:
+            self.error_label.setText(str(error))
+            return
+        self.error_label.setText("")
