@@ -17,6 +17,7 @@ def files(log):
         handler
         for handler in log.handlers
         if isinstance(handler, logging.FileHandler)
+        and not type(handler).__module__.startswith("_pytest.")
     ]
 
 
@@ -51,6 +52,7 @@ class DefaultPathTest(unittest.TestCase):
 
 class LogFileTest(unittest.TestCase):
     def setUp(self):
+        self.close()
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name) / "logs" / logfile.FILE_NAME
