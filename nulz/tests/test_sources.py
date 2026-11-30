@@ -71,8 +71,7 @@ class PcanReconnectTest(unittest.TestCase):
                     dashboard._sync_replay_bar = mock.Mock()
                     dashboard._set_stream_command = mock.Mock()
                     dashboard._set_source_status = mock.Mock()
-                    dashboard.events = app.queue.Queue()
-                    dashboard.source_generation = 1
+                    dashboard.inbox = app.LegacyInbox(generation=1)
                     dashboard.source_state = "connected"
                     dashboard.stop_event = old_stop
                     dashboard.worker = old
@@ -222,7 +221,7 @@ class PcanFrameSelectionTest(unittest.TestCase):
 
         dashboard.palette = app.DARK
         dashboard.source_state = "connected"
-        dashboard.source_drops = 0
+        dashboard.inbox = app.LegacyInbox()
         dashboard.status_dot_color = None
         dashboard.status_dot = types.SimpleNamespace(configure=mock.Mock())
         dashboard.status_field = types.SimpleNamespace(set_foreground=mock.Mock())
@@ -1103,8 +1102,7 @@ class DashboardPresentationTest(unittest.TestCase):
         names.
         """
         dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        dashboard.events = app.queue.Queue()
-        dashboard.source_generation = 1
+        dashboard.inbox = app.LegacyInbox(generation=1)
         dashboard.recorder = None
         dashboard.feed = None
         delays = []
@@ -1136,8 +1134,7 @@ class DashboardPresentationTest(unittest.TestCase):
 
     def test_confirmed_stream_command_flips_the_button(self):
         dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        dashboard.events = app.queue.Queue()
-        dashboard.source_generation = 3
+        dashboard.inbox = app.LegacyInbox(generation=3)
         dashboard.stream_command = "start"
         shown = []
         lit = []
@@ -1149,7 +1146,7 @@ class DashboardPresentationTest(unittest.TestCase):
         dashboard.stream_button = types.SimpleNamespace(configure=configure)
         dashboard.control_var = types.SimpleNamespace(set=lambda text: None)
         dashboard.root = types.SimpleNamespace(after=lambda *arguments: None)
-        dashboard.events.put(app.SourceEnvelope(
+        dashboard.inbox.queue.put(app.SourceEnvelope(
             3,
             sources.ControlStatus(
                 "sent",
@@ -1377,32 +1374,28 @@ class DashboardPresentationTest(unittest.TestCase):
 
     def test_source_emitter_rejects_events_after_generation_change(self):
         dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        dashboard.events = app.queue.Queue(maxsize=4)
-        dashboard.source_drops = 0
-        dashboard.source_generation = 7
+        dashboard.inbox = app.LegacyInbox(maxsize=4, generation=7)
         emit = dashboard._source_emitter()
         status = sources.SourceStatus("connected", "test")
         emit(status)
-        envelope = dashboard.events.get_nowait()
+        envelope = dashboard.inbox.queue.get_nowait()
         self.assertEqual(envelope, app.SourceEnvelope(7, status))
 
-        dashboard.source_generation = 8
+        dashboard.inbox.advance_generation()
         emit(sources.SourceStatus("stopped", "stale"))
-        self.assertTrue(dashboard.events.empty())
+        self.assertTrue(dashboard.inbox.queue.empty())
 
     def test_source_emitter_preserves_terminal_status_when_queue_is_full(self):
         dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        dashboard.events = app.queue.Queue(maxsize=1)
-        dashboard.source_drops = 0
-        dashboard.source_generation = 2
+        dashboard.inbox = app.LegacyInbox(maxsize=1, generation=2)
         emit = dashboard._source_emitter()
         emit(model.FrameRecord(0x6F0, bytes(8)))
         status = sources.SourceStatus("error", "receive failed")
         emit(status)
 
-        envelope = dashboard.events.get_nowait()
+        envelope = dashboard.inbox.queue.get_nowait()
         self.assertEqual(envelope, app.SourceEnvelope(2, status))
-        self.assertEqual(dashboard.source_drops, 1)
+        self.assertEqual(dashboard.inbox.source_drops, 1)
 
     def test_nonfinite_values_render_as_missing(self):
         metric = app.Metric("gps_lat", "GPS", "deg", 6)

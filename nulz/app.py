@@ -50,6 +50,7 @@ from tools.can_dashboard import presentation as dashboard_presentation
 from tools.can_dashboard import settings as dashboard_settings
 from tools.can_dashboard.feed_dialog import FeedDialog
 from tools.can_dashboard.hero_picker import HeroChoice, HeroPicker
+from tools.can_dashboard.inbox import LegacyInbox, SourceEnvelope
 from tools.can_dashboard.model import (
     BASE_TICK_SECONDS,
     DEFAULT_BITRATE,
@@ -261,12 +262,6 @@ HEALTH_FIELDS = (
     ("tx_abort", "Producer transmit aborts", "tx_abort=9999"),
     ("flags", "Telemetry status flags", "flags=overrun_latched,abort_latched"),
 )
-
-
-@dataclass(frozen=True)
-class SourceEnvelope:
-    generation: int
-    event: SourceStatus | ControlStatus | EcuIdentity | FrameRecord | ReplayLoaded
 
 
 _parse_standard_can_id = dashboard_cli.parse_standard_can_id
@@ -1232,15 +1227,13 @@ class DashboardApp:
     def __init__(self, root, args):
         self.root = root
         self.args = args
-        self.events = queue.Queue(maxsize=20_000)
-        self.source_drops = 0
+        self.inbox = LegacyInbox()
         self.stop_event = None
         self.worker = None
         self.control_requests = None
         # The source takes control frames: an active/ACK PCAN connection or
         # the demo source.
         self.control_active = False
-        self.source_generation = 0
         self.closed = False
         self.source_state = "stopped"
         self.source_detail = "not connected"
@@ -2326,30 +2319,13 @@ class DashboardApp:
         return group
 
     def _source_emitter(self):
-        generation = self.source_generation
-
-        def emit(event):
-            if generation != self.source_generation:
-                return
-            envelope = SourceEnvelope(generation, event)
-            try:
-                self.events.put_nowait(envelope)
-            except queue.Full:
-                self.source_drops += 1
-                if isinstance(event, (SourceStatus, EcuIdentity)):
-                    try:
-                        self.events.get_nowait()
-                        self.events.put_nowait(envelope)
-                    except (queue.Empty, queue.Full):
-                        pass
-
-        return emit
+        return self.inbox.emitter()
 
     def _source_capture(self):
-        generation = self.source_generation
+        generation = self.inbox.generation
 
         def capture(frame):
-            if generation != self.source_generation:
+            if generation != self.inbox.generation:
                 return frame
             return self.bus_recording.capture(frame)
 
@@ -2370,7 +2346,7 @@ class DashboardApp:
             self.args.schema,
         )
         self.last_ui_group = 0
-        self.source_drops = 0
+        self.inbox.reset_drops()
         self.page_request = None
         self.page_echo_reported = None
         self.page_finals_queued = 0
@@ -3164,18 +3140,14 @@ class DashboardApp:
         self.stop_recording()
         self.player = None
         self._sync_replay_bar()
-        self.source_generation += 1
+        self.inbox.advance_generation()
         self._clear_page_identity()
         self.demo_source = False
         if self.stop_event is not None:
             self.stop_event.set()
         if self.worker is not None and self.worker.is_alive():
             self.worker.join(timeout=0.3)
-        while True:
-            try:
-                self.events.get_nowait()
-            except queue.Empty:
-                break
+        self.inbox.discard_pending()
         self.stop_event = None
         self.worker = None
         self.control_requests = None
@@ -3214,19 +3186,10 @@ class DashboardApp:
 
     def _poll_events(self):
         now = time.monotonic()
-        processed = 0
         new_snapshot = False
-        while processed < 4000:
-            try:
-                envelope = self.events.get_nowait()
-            except queue.Empty:
-                break
-            processed += 1
-            if not isinstance(envelope, SourceEnvelope):
-                continue
-            if envelope.generation != self.source_generation:
-                continue
-            event = envelope.event
+
+        def handle_event(event):
+            nonlocal new_snapshot
             if isinstance(event, SourceStatus):
                 self._set_source_status(event.state, event.detail)
                 if event.state == "connected":
@@ -3264,6 +3227,8 @@ class DashboardApp:
                     self._note_page_restart(snapshot)
                     self._note_page_snapshot()
                     self._record_snapshot(event, now)
+
+        self.inbox.drain(handle_event)
         if self.player is not None:
             new_snapshot = self._advance_replay(now) or new_snapshot
         if new_snapshot and self.feed is not None:
@@ -3455,7 +3420,7 @@ class DashboardApp:
             self.loss_var,
             f"Loss: {stats.missed_snapshots} | Incomplete: {stats.incomplete_groups} | "
             f"Malformed: {stats.malformed_frames} | Restarts: {stats.producer_restarts} | "
-            f"Source drops: {self.source_drops}",
+            f"Source drops: {self.inbox.source_drops}",
         )
 
         new_group = stats.completed_groups != self.last_ui_group
