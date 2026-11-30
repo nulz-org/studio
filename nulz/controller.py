@@ -31,6 +31,7 @@ from tools.can_dashboard.inbox import (
     WriterReady,
     WriterSaved,
 )
+from tools.can_dashboard import live_feed
 from tools.can_dashboard.live_feed import LiveFeed, feed_channels
 from tools.can_dashboard.model import (
     BASE_TICK_SECONDS,
@@ -42,12 +43,27 @@ from tools.can_dashboard.model import (
     SnapshotRecord,
 )
 from tools.can_dashboard.raw_log import BusRecording
-from tools.can_dashboard.recording import TelemetryMlgRecorder
+from tools.can_dashboard.recording import (
+    FieldBinding,
+    TelemetryMlgRecorder,
+    build_bindings,
+    capture_row_values,
+)
 from tools.can_dashboard.replay import (
     ReplayLoaded,
     ReplayPlayer,
     load_replay,
     next_speed,
+)
+from tools.can_dashboard.runtime import (
+    AsyncFeedWorker,
+    AsyncMlgWriter,
+    AsyncSettingsWriter,
+    FeedGate,
+    FeedPacket,
+    MlgRow,
+    run_source_with_exit,
+    start_excerpt_worker,
 )
 from tools.can_dashboard.settings import HeroChoice
 from tools.can_dashboard.sources import (
@@ -369,7 +385,9 @@ class DashboardController:
         clock: Clock | None = None,
         log=None,
         thread_factory=threading.Thread,
-        feed_factory=LiveFeed,
+        feed_factory=None,
+        socket_factory=None,
+        recorder_factory=TelemetryMlgRecorder,
         on_source_status: Callable[[str, str], None] | None = None,
         on_control_status: Callable[[str], None] | None = None,
         on_stream_command: Callable[[str], None] | None = None,
@@ -381,6 +399,7 @@ class DashboardController:
         on_replay_bar: Callable[[], None] | None = None,
         on_replay_controls: Callable[[], None] | None = None,
         on_replay_note: Callable[[str], None] | None = None,
+        on_settings_error: Callable[[Path | None, str], None] | None = None,
     ) -> None:
         self.profile = profile
         self.tick_divisor = tick_divisor
@@ -394,6 +413,8 @@ class DashboardController:
         self.log = LOG if log is None else log
         self.thread_factory = thread_factory
         self.feed_factory = feed_factory
+        self.socket_factory = socket_factory
+        self.recorder_factory = recorder_factory
         self._on_source_status = on_source_status
         self._on_control_status = on_control_status
         self._on_stream_command = on_stream_command
@@ -405,6 +426,7 @@ class DashboardController:
         self._on_replay_bar = on_replay_bar
         self._on_replay_controls = on_replay_controls
         self._on_replay_note = on_replay_note
+        self._on_settings_error = on_settings_error
 
         self.inbox = Inbox(self.clock) if inbox is None else inbox
         self.generation = 0
@@ -415,6 +437,8 @@ class DashboardController:
         self._next_notice_id = 0
         self._notices: list[Notice] = []
         self._last_watermark: float | None = None
+        self._pending_resources: set[Origin] = set()
+        self.closing = False
         self.model = (
             DashboardModel(profile, can_id, tick_divisor, schema)
             if model is None
@@ -427,12 +451,18 @@ class DashboardController:
             self.hero_catalog, self.hero_choices = hero_catalog(self.presentation)
             self.feed_channels = feed_channels(decoder_profile)
             default_hero = self.presentation.default_hero
+            self._mlg_bindings: tuple[FieldBinding, ...] = (
+                build_bindings(profile, schema)
+                if schema is not None
+                else ()
+            )
         else:
             self.presentation = None
             self.hero_catalog = {}
             self.hero_choices = ()
             self.feed_channels = ()
             default_hero = ()
+            self._mlg_bindings = ()
 
         if configuration_frames is not None:
             self.configuration_frames = configuration_frames
@@ -452,9 +482,21 @@ class DashboardController:
             )
         else:
             self.settings = dashboard_settings.Settings()
+        self._settings_writer: AsyncSettingsWriter | None = None
 
         self.feed_settings = self._launch_feed_settings()
-        self.feed: LiveFeed | None = None
+        self._feed_id = 0
+        self._verification_epoch = 0
+        self._last_schema_verified = bool(getattr(self.model, "schema_verified", False))
+        self._feed_gate = GateHolder(
+            FeedGate(
+                feed_id=0,
+                generation=self.generation,
+                verification_epoch=0,
+                enabled=False,
+            )
+        )
+        self.feed: AsyncFeedWorker | LiveFeed | None = None
         self.feed_status = "Feed: off"
 
         self.stop_event: threading.Event | None = None
@@ -474,7 +516,11 @@ class DashboardController:
         self.player: ReplayPlayer | None = None
         self.replay_note = ""
 
-        self.recorder: TelemetryMlgRecorder | None = None
+        self._next_recording_id = 0
+        self._active_recording_id: int | None = None
+        self._active_recording_start_epoch: float = 0.0
+        self._deferred_mlg_row: MlgRow | None = None
+        self.recorder: AsyncMlgWriter | TelemetryMlgRecorder | None = None
         self.recording_clock: FrameClock | None = None
         self.bus_recording = BusRecording()
         self.record_status = "MLG: idle"
@@ -507,8 +553,20 @@ class DashboardController:
             feed = replace(feed, enabled=True, host=host, port=port)
         return feed
 
+    def _ensure_settings_writer(self) -> AsyncSettingsWriter:
+        if self._settings_writer is None:
+            self._next_instance_id += 1
+            origin = Origin("settings", self._next_instance_id)
+            port = self.inbox.producer(origin)
+            self._pending_resources.add(origin)
+            self._settings_writer = AsyncSettingsWriter(
+                port,
+                clock=self.clock.monotonic,
+            )
+        return self._settings_writer
+
     def store_settings(self, **changes) -> OSError | None:
-        """Adopt changed settings and write them when a file is configured."""
+        """Adopt changed settings and persist asynchronously when a file is configured."""
         self.settings = dashboard_settings.Settings(**{
             "theme": self.settings.theme,
             "hero": self.settings.hero,
@@ -520,10 +578,7 @@ class DashboardController:
         })
         if self.settings_path is None:
             return None
-        try:
-            dashboard_settings.save(self.settings_path, self.settings)
-        except OSError as error:
-            return error
+        self._ensure_settings_writer().submit(self.settings_path, self.settings)
         return None
 
     def set_source_status(self, state: str, detail: str) -> None:
@@ -569,24 +624,66 @@ class DashboardController:
         if self._on_replay_note is not None:
             self._on_replay_note(text)
 
+    def _publish_feed_gate(self, *, enabled: bool | None = None) -> None:
+        is_enabled = (
+            self.feed is not None and not self.closing
+            if enabled is None
+            else enabled
+        )
+        self._feed_gate.update(
+            FeedGate(
+                feed_id=self._feed_id,
+                generation=self.generation,
+                verification_epoch=self._verification_epoch,
+                enabled=is_enabled,
+            )
+        )
+
+    def _stop_current_feed(self) -> None:
+        current = self.feed
+        if current is None:
+            return
+        self.feed = None
+        self._publish_feed_gate(enabled=False)
+        if isinstance(current, AsyncFeedWorker):
+            current.request_stop()
+        else:
+            current.close()
+
     def restart_feed(self) -> str:
-        if self.feed is not None:
-            self.feed.close()
-            self.feed = None
+        self._stop_current_feed()
         feed = self.feed_settings
         if not feed.enabled:
             self._set_feed_status("Feed: off")
             return self.feed_status
-        try:
-            self.feed = self.feed_factory(
-                feed.host,
-                feed.port,
-                channels=self.feed_channels,
-            )
-        except OSError as error:
-            self._set_feed_status(f"Feed: {error}")
+        self._feed_id += 1
+        if self.feed_factory is not None:
+            try:
+                self.feed = self.feed_factory(
+                    feed.host,
+                    feed.port,
+                    channels=self.feed_channels,
+                )
+            except OSError as error:
+                self._set_feed_status(f"Feed: {error}")
+                return self.feed_status
+            self._publish_feed_gate(enabled=True)
+            self._set_feed_status(f"Feed: {self.feed.status()}")
             return self.feed_status
-        self._set_feed_status(f"Feed: {self.feed.status()}")
+        origin = Origin("feed", self._feed_id)
+        port = self.inbox.producer(origin)
+        self._pending_resources.add(origin)
+        self._publish_feed_gate(enabled=True)
+        self.feed = AsyncFeedWorker(
+            feed_id=self._feed_id,
+            host=feed.host,
+            port_number=feed.port,
+            port=port,
+            gate_holder=self._feed_gate,
+            clock=self.clock.monotonic,
+            socket_factory=self.socket_factory,
+        )
+        self._set_feed_status(f"Feed: udp {feed.host}:{feed.port}, 0 sent")
         return self.feed_status
 
     def apply_feed(self, feed: dashboard_settings.FeedSettings) -> OSError | None:
@@ -796,6 +893,9 @@ class DashboardController:
         elif self._on_replay_bar is not None:
             self._on_replay_bar()
         self.generation += 1
+        self._verification_epoch += 1
+        self._last_schema_verified = False
+        self._publish_feed_gate()
         if self.active_source_port is not None:
             self.active_source_port.seal_frames()
             self.active_source_port = None
@@ -805,8 +905,6 @@ class DashboardController:
         self.demo_source = False
         if self.stop_event is not None:
             self.stop_event.set()
-        if self.worker is not None and self.worker.is_alive():
-            self.worker.join(timeout=0.3)
         self.stop_event = None
         self.worker = None
         self.control_requests = None
@@ -818,6 +916,24 @@ class DashboardController:
             self._on_autostart_reset()
         if self.source_state not in {"stopped", "error"}:
             self.set_source_status("stopped", "source stopped")
+
+    def _spawn_source_worker(self, *, target, args: tuple, port: ProducerPort, name: str):
+        if isinstance(self.thread_factory, type) and issubclass(
+            self.thread_factory, threading.Thread
+        ):
+            self._pending_resources.add(port.origin)
+            return self.thread_factory(
+                target=run_source_with_exit,
+                args=(target, args, port, self.clock.monotonic),
+                daemon=True,
+                name=name,
+            )
+        return self.thread_factory(
+            target=target,
+            args=args,
+            daemon=True,
+            name=name,
+        )
 
     def start_pcan(
         self,
@@ -857,7 +973,7 @@ class DashboardController:
         self.control_active = not config.listen_only
         self.source_gate = GateHolder(SourceGate(generation=self.generation))
         port = self.allocate_source_port()
-        self.worker = self.thread_factory(
+        self.worker = self._spawn_source_worker(
             target=run_pcan,
             args=(
                 config,
@@ -867,7 +983,7 @@ class DashboardController:
                 self.source_capture() if capture is None else capture,
                 self.source_gate,
             ),
-            daemon=True,
+            port=port,
             name="pcan-reader",
         )
         self.set_source_status("connecting", f"opening {stripped}")
@@ -900,7 +1016,7 @@ class DashboardController:
         self.control_active = True
         self.source_gate = GateHolder(SourceGate(generation=self.generation))
         port = self.allocate_source_port()
-        self.worker = self.thread_factory(
+        self.worker = self._spawn_source_worker(
             target=run_demo,
             args=(
                 can_id,
@@ -911,7 +1027,7 @@ class DashboardController:
                 self.source_capture() if capture is None else capture,
                 self.control_requests,
             ),
-            daemon=True,
+            port=port,
             name="telemetry-demo",
         )
         self.worker.start()
@@ -940,7 +1056,7 @@ class DashboardController:
         replay_path = Path(path)
         self.stop_event = threading.Event()
         port = self.allocate_source_port()
-        self.worker = self.thread_factory(
+        self.worker = self._spawn_source_worker(
             target=load_replay,
             args=(
                 replay_path,
@@ -949,7 +1065,7 @@ class DashboardController:
                 self.schema,
                 port,
             ),
-            daemon=True,
+            port=port,
             name="replay-loader",
         )
         self.set_source_status("connecting", f"loading {replay_path.name}")
@@ -1090,29 +1206,25 @@ class DashboardController:
             self.replay_seek(self.player.position + seconds)
 
     def save_loop(self, output: Path, *, force: bool = False) -> bool:
-        """Write the loop region of the replay to a file in its format."""
+        """Write the loop region of the replay to a file asynchronously."""
         player = self.player
         if player is None:
             return False
         timeline = player.timeline
         start, stop = player.region()
         target = Path(output)
-        try:
-            saved = replay_excerpt.save_excerpt(
-                timeline, start, stop, target, force=force
-            )
-        except replay_excerpt.ExcerptError as error:
-            self._set_replay_note(f"loop not saved: {error}")
-            self.log.error("loop not saved: %s", error)
-            return False
-        self._set_replay_note(f"saved {target.name}")
-        self.log.info(
-            "loop %s..%s of %s saved to %s, %d records",
-            format_replay_time(start),
-            format_replay_time(stop),
-            timeline.path,
-            target,
-            saved.records,
+        self._next_instance_id += 1
+        origin = Origin("excerpt", self._next_instance_id, self.generation)
+        port = self.inbox.producer(origin)
+        self._pending_resources.add(origin)
+        self._set_replay_note(f"saving {target.name}...")
+        start_excerpt_worker(
+            timeline=timeline,
+            start=start,
+            stop=stop,
+            output=target,
+            force=force,
+            port=port,
         )
         return True
 
@@ -1155,27 +1267,67 @@ class DashboardController:
                 f"Recording error: raw destination unavailable: {raw_output}"
             )
             return False
-        try:
-            self.recorder = TelemetryMlgRecorder(
-                target,
-                self.profile,
-                self.clock.wall_time(),
-                force=force,
-                schema_path=self.schema,
-            )
-        except (OSError, ValueError) as error:
-            self._set_record_status(f"MLG error: {error}")
-            self.log.error("recording not started: %s", error)
-            return False
+        self._next_recording_id += 1
+        recording_id = self._next_recording_id
+        start_epoch = self.clock.wall_time()
+        started_mono = self.clock.monotonic()
+        bindings = self._mlg_bindings or build_bindings(self.profile, self.schema)
+        self._mlg_bindings = bindings
+
+        mlg_origin = Origin("mlg", recording_id, self.generation)
+        mlg_port = self.inbox.producer(mlg_origin)
+        self._pending_resources.add(mlg_origin)
+        self.recorder = AsyncMlgWriter(
+            recording_id=recording_id,
+            output=target,
+            profile=self.profile,
+            start_epoch=start_epoch,
+            force=force,
+            schema_path=self.schema,
+            bindings=bindings,
+            port=mlg_port,
+            recorder_factory=self.recorder_factory,
+        )
+        self._active_recording_id = recording_id
+        self._active_recording_start_epoch = start_epoch
+        self._deferred_mlg_row = None
+
         if record_trc:
+            trc_origin = Origin("trc", recording_id, self.generation)
+            trc_port = self.inbox.producer(trc_origin)
+            self._pending_resources.add(trc_origin)
+
+            def _on_trc_complete(writer):
+                if writer.error is not None:
+                    trc_port.post(
+                        WriterFailed(
+                            stage="append",
+                            detail=str(writer.error),
+                            output=writer.output,
+                            retained=writer.output,
+                            terminal=True,
+                        ),
+                        recording_id=recording_id,
+                    )
+                else:
+                    trc_port.post(
+                        WriterSaved(
+                            output=writer.output,
+                            records=writer.frames,
+                            empty=writer.frames == 0,
+                        ),
+                        recording_id=recording_id,
+                    )
+
             self.recording_clock = self.bus_recording.start(
                 raw_output,
-                self.recorder.start_epoch,
-                self.clock.monotonic(),
+                start_epoch,
+                started_mono,
+                on_complete=_on_trc_complete,
             )
             self._set_raw_record_status(self.bus_recording.status())
         else:
-            self.recording_clock = FrameClock(self.clock.monotonic())
+            self.recording_clock = FrameClock(started_mono)
             self._set_raw_record_status("TRC: off")
         self._notify_record_state()
         self._set_record_status(f"MLG: recording {target.name}")
@@ -1189,7 +1341,12 @@ class DashboardController:
         recorder = self.recorder
         self.recorder = None
         self.recording_clock = None
+        self._active_recording_id = None
+        self._deferred_mlg_row = None
         self._notify_record_state()
+        if isinstance(recorder, AsyncMlgWriter):
+            recorder.request_finish()
+            return
         try:
             summary = recorder.close()
         except (OSError, ValueError) as error:
@@ -1224,6 +1381,28 @@ class DashboardController:
         if recorder.close_error is not None:
             self.log.error("recording stream close failed: %s", recorder.close_error)
 
+    def _submit_mlg_row(self, row: MlgRow) -> bool:
+        recorder = self.recorder
+        if not isinstance(recorder, AsyncMlgWriter):
+            return True
+        if recorder.recording_id != row.recording_id:
+            return True
+        outcome = recorder.try_put(row)
+        if outcome == "accepted":
+            return True
+        if outcome == "busy":
+            self._deferred_mlg_row = row
+            return False
+        if outcome == "full":
+            recorder.request_abort("MLG backlog exhausted; capture is incomplete")
+        self.recorder = None
+        self.recording_clock = None
+        self._active_recording_id = None
+        self._deferred_mlg_row = None
+        self.bus_recording.stop()
+        self._notify_record_state()
+        return True
+
     def record_snapshot(self, item, now: float) -> None:
         if self.recorder is None:
             return
@@ -1235,6 +1414,20 @@ class DashboardController:
         else:
             elapsed = self.recording_clock.elapsed(item, now)
         if elapsed is None:
+            return
+        if isinstance(self.recorder, AsyncMlgWriter):
+            values = capture_row_values(
+                self.recorder.bindings,
+                self._active_recording_start_epoch,
+                self.model,
+                elapsed,
+            )
+            row = MlgRow(
+                recording_id=self.recorder.recording_id,
+                elapsed=elapsed,
+                values=values,
+            )
+            self._submit_mlg_row(row)
             return
         try:
             self.recorder.append(self.model, elapsed)
@@ -1882,6 +2075,230 @@ class DashboardController:
         if stats is not None and stats.port_frame_limit_drops is not None:
             self.source_drops = stats.port_frame_limit_drops
 
+    @property
+    def close_ready(self) -> bool:
+        return self.closing and not self._pending_resources
+
+    @property
+    def pending_resources(self) -> tuple[Origin, ...]:
+        return tuple(
+            sorted(
+                self._pending_resources,
+                key=lambda item: (item.resource, item.instance_id),
+            )
+        )
+
+    def _handle_worker_event(self, envelope: Envelope) -> None:
+        origin = envelope.origin
+        event = envelope.event
+        resource = origin.resource
+
+        if resource == "mlg":
+            active = origin.instance_id == self._active_recording_id
+            if isinstance(event, WriterReady):
+                return
+            if isinstance(event, WriterSaved):
+                self._pending_resources.discard(origin)
+                if active:
+                    self.recorder = None
+                    self.recording_clock = None
+                    self._active_recording_id = None
+                    self._notify_record_state()
+                if event.records:
+                    status = (
+                        f"MLG: saved {event.output.name}, {event.records} snapshots"
+                    )
+                    self.log.info(
+                        "recording saved: %s, %d snapshots",
+                        event.output,
+                        event.records,
+                    )
+                else:
+                    detail = (
+                        "existing file unchanged"
+                        if event.output_existed
+                        else "file not created"
+                    )
+                    status = f"MLG: no complete snapshots, {detail}"
+                if active or self.recorder is None:
+                    self._set_record_status(status)
+                self._emit_notice(
+                    origin_sequence=envelope.sequence,
+                    origin=origin,
+                    retired=not active and self.recorder is not None,
+                    kind="recording",
+                    severity="info",
+                    detail=status,
+                    retained=event.output if event.records else None,
+                )
+            elif isinstance(event, WriterFailed):
+                if event.terminal:
+                    self._pending_resources.discard(origin)
+                if active:
+                    self.recorder = None
+                    self.recording_clock = None
+                    self._active_recording_id = None
+                    self._deferred_mlg_row = None
+                    self.bus_recording.stop()
+                    self._notify_record_state()
+                if event.retained is None:
+                    status = f"MLG error: {event.detail}"
+                    self.log.error(
+                        "recording failed without retained data: %s",
+                        event.detail,
+                    )
+                else:
+                    status = f"MLG incomplete: {event.retained}"
+                    self.log.error(
+                        "incomplete recording retained at %s: %s",
+                        event.retained,
+                        event.detail,
+                    )
+                if event.close_error is not None:
+                    self.log.error(
+                        "recording stream close failed: %s",
+                        event.close_error,
+                    )
+                if active or self.recorder is None:
+                    self._set_record_status(status)
+                self._emit_notice(
+                    origin_sequence=envelope.sequence,
+                    origin=origin,
+                    retired=not active and self.recorder is not None,
+                    kind="recording",
+                    severity="error",
+                    detail=status,
+                    retained=event.retained,
+                )
+            return
+
+        if resource == "trc":
+            if isinstance(event, WriterSaved):
+                self._pending_resources.discard(origin)
+                if self.bus_recording.writer is not None:
+                    self._set_raw_record_status(self.bus_recording.status())
+            elif isinstance(event, WriterFailed):
+                if event.terminal:
+                    self._pending_resources.discard(origin)
+                if self.bus_recording.writer is not None:
+                    self._set_raw_record_status(self.bus_recording.status())
+                self._emit_notice(
+                    origin_sequence=envelope.sequence,
+                    origin=origin,
+                    retired=origin.instance_id != self._active_recording_id,
+                    kind="recording",
+                    severity="error",
+                    detail=event.detail,
+                    retained=event.retained,
+                )
+            return
+
+        if resource == "feed":
+            active = origin.instance_id == self._feed_id and self.feed is not None
+            if isinstance(event, WriterReady):
+                return
+            if isinstance(event, FeedProgress):
+                if active and isinstance(self.feed, AsyncFeedWorker):
+                    host, port_num = self.feed.endpoint
+                    if event.errors:
+                        text = (
+                            f"Feed: udp {host}:{port_num}, {event.sent} sent, "
+                            f"{event.errors} errors"
+                        )
+                    else:
+                        text = f"Feed: udp {host}:{port_num}, {event.sent} sent"
+                    self._set_feed_status(text)
+            elif isinstance(event, WriterFailed):
+                if event.terminal:
+                    self._pending_resources.discard(origin)
+                    if active:
+                        self.feed = None
+                        self._publish_feed_gate(enabled=False)
+                        self._set_feed_status(f"Feed: {event.detail}")
+                self._emit_notice(
+                    origin_sequence=envelope.sequence,
+                    origin=origin,
+                    retired=not active,
+                    kind="feed",
+                    severity="error",
+                    detail=event.detail,
+                )
+            elif isinstance(event, WorkerExited):
+                self._pending_resources.discard(origin)
+            return
+
+        if resource == "excerpt":
+            if isinstance(event, WriterSaved):
+                self._pending_resources.discard(origin)
+                name = event.output.name if event.output is not None else ""
+                self._set_replay_note(f"saved {name}")
+                self.log.info(
+                    "loop saved to %s, %d records",
+                    event.output,
+                    event.records,
+                )
+                self._emit_notice(
+                    origin_sequence=envelope.sequence,
+                    origin=origin,
+                    retired=False,
+                    kind="export",
+                    severity="info",
+                    detail=f"saved {name}",
+                    retained=event.output,
+                )
+            elif isinstance(event, WriterFailed):
+                if event.terminal:
+                    self._pending_resources.discard(origin)
+                self._set_replay_note(f"loop not saved: {event.detail}")
+                self.log.error("loop not saved: %s", event.detail)
+                self._emit_notice(
+                    origin_sequence=envelope.sequence,
+                    origin=origin,
+                    retired=False,
+                    kind="export",
+                    severity="error",
+                    detail=f"loop not saved: {event.detail}",
+                )
+            return
+
+        if resource == "settings":
+            if isinstance(event, WriterFailed):
+                self._emit_notice(
+                    origin_sequence=envelope.sequence,
+                    origin=origin,
+                    retired=False,
+                    kind="settings",
+                    severity="warning",
+                    detail=event.detail,
+                )
+                if self._on_settings_error is not None:
+                    self._on_settings_error(event.output, event.detail)
+            elif isinstance(event, WorkerExited):
+                self._pending_resources.discard(origin)
+
+    def _offer_feed_snapshot(self) -> None:
+        feed = self.feed
+        if feed is None:
+            return
+        if isinstance(feed, AsyncFeedWorker):
+            if not getattr(self.model, "schema_verified", False):
+                return
+            values = live_feed.feed_values(self.model, self.feed_channels)
+            if not values:
+                return
+            datagram = live_feed.encode(values)
+            feed.try_offer(
+                FeedPacket(
+                    feed_id=feed.feed_id,
+                    generation=self.generation,
+                    verification_epoch=self._verification_epoch,
+                    datagram=datagram,
+                )
+            )
+            return
+        feed.publish(self.model)
+        self._set_feed_status(f"Feed: {feed.status()}")
+
     def pump(
         self,
         *,
@@ -1905,6 +2322,12 @@ class DashboardController:
             self.record_snapshot if on_record_snapshot is None else on_record_snapshot
         )
 
+        if self._deferred_mlg_row is not None:
+            deferred = self._deferred_mlg_row
+            self._deferred_mlg_row = None
+            if not self._submit_mlg_row(deferred):
+                return False
+
         processed = 0
         while processed < max_events:
             pulled = self.inbox.try_pop()
@@ -1917,17 +2340,24 @@ class DashboardController:
                 break
             envelope = pulled.envelope
             processed += 1
-            if (
-                envelope.origin.resource == "source"
-                and envelope.origin.generation != self.generation
-            ):
-                if isinstance(envelope.event, FrameRecord):
+            if envelope.origin.resource != "source":
+                self._handle_worker_event(envelope)
+                self._last_watermark = envelope.accepted_at
+                self.evaluate_page_timeouts(envelope.accepted_at)
+                continue
+            if envelope.origin.generation != self.generation:
+                if isinstance(envelope.event, WorkerExited):
+                    self._pending_resources.discard(envelope.origin)
+                    self._handle_retired_source_event(envelope)
+                elif isinstance(envelope.event, FrameRecord):
                     self.stale_discards += 1
                 else:
                     self._handle_retired_source_event(envelope)
                 continue
             event = envelope.event
-            if isinstance(event, SourceStatus):
+            if isinstance(event, WorkerExited):
+                self._pending_resources.discard(envelope.origin)
+            elif isinstance(event, SourceStatus):
                 self.set_source_status(event.state, event.detail)
                 if event.state == "connected":
                     # Live frames carry source time from the moment the
@@ -1971,6 +2401,11 @@ class DashboardController:
                     else envelope.accepted_at
                 )
                 snapshot = self.model.process_frame(event, now=frame_now)
+                verified_now = bool(getattr(self.model, "schema_verified", False))
+                if verified_now != self._last_schema_verified:
+                    self._last_schema_verified = verified_now
+                    self._verification_epoch += 1
+                    self._publish_feed_gate()
                 if (
                     self.page_identity_valid is not None
                     and not self.current_page_profile(now=frame_now)
@@ -1996,13 +2431,49 @@ class DashboardController:
         if new_snapshot:
             if on_publish_feed is not None:
                 on_publish_feed(self.model)
-            elif self.feed is not None:
-                self.feed.publish(self.model)
-                self._set_feed_status(f"Feed: {self.feed.status()}")
+            else:
+                self._offer_feed_snapshot()
         return new_snapshot
 
-    def close(self) -> None:
+    def request_close(self) -> None:
+        """Idempotently request teardown of all active sources, writers, and feed."""
+        if self.closing:
+            return
+        self.closing = True
         self.stop_source()
-        if self.feed is not None:
-            self.feed.close()
-            self.feed = None
+        self._stop_current_feed()
+        if self._settings_writer is not None:
+            self._settings_writer.request_close()
+
+    def wait_background(self, timeout: float = 2.0) -> bool:
+        """Wait for queued settings writes and one-shot excerpt exports to settle."""
+        deadline = time.monotonic() + timeout
+        if self._settings_writer is not None:
+            remaining = max(0.0, deadline - time.monotonic())
+            if not self._settings_writer.wait_idle(remaining):
+                return False
+        while True:
+            self.pump()
+            has_excerpt = any(
+                origin.resource == "excerpt" for origin in self._pending_resources
+            )
+            if not has_excerpt:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.005)
+
+    def drain_until_idle(self, timeout: float = 2.0) -> bool:
+        """Pump inbox events until all pending resources report completion."""
+        deadline = time.monotonic() + timeout
+        while True:
+            self.pump()
+            if not self._pending_resources:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.005)
+
+    def close(self, *, timeout: float = 2.0) -> bool:
+        self.request_close()
+        return self.drain_until_idle(timeout=timeout)

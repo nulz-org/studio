@@ -63,6 +63,7 @@ SOURCE_FILES = (
     "tools/can_dashboard/recording.py",
     "tools/can_dashboard/raw_log.py",
     "tools/can_dashboard/replay.py",
+    "tools/can_dashboard/runtime.py",
     "tools/can_dashboard/selected_map.py",
     "tools/can_dashboard/settings.py",
     "tools/can_dashboard/sources.py",

@@ -276,6 +276,32 @@ def build_bindings(
     return tuple(bindings)
 
 
+def capture_row_values(
+    bindings: tuple[FieldBinding, ...],
+    start_epoch: float,
+    model,
+    elapsed: float,
+) -> tuple[int | float, ...]:
+    """Sample an immutable MLG row from the current model on the caller thread."""
+    values = []
+    for binding in bindings:
+        if binding.source_kind == "synthetic":
+            if binding.source == "date":
+                value = math.floor(start_epoch + elapsed + 1e-9)
+            elif binding.source == "elapsed":
+                value = elapsed
+            else:
+                raise AssertionError(binding.source)
+        elif binding.source_kind == "attribute":
+            value = getattr(model, binding.source, None)
+            if value is None:
+                value = math.nan
+        else:
+            value = model.raw.get(binding.source, math.nan)
+        values.append(value)
+    return tuple(values)
+
+
 class TelemetryMlgRecorder:
     """Write atomic MLVLG files from complete dashboard snapshots."""
 
@@ -328,23 +354,7 @@ class TelemetryMlgRecorder:
         self.close_error: OSError | None = None
 
     def _values(self, model, elapsed: float) -> tuple[int | float, ...]:
-        values = []
-        for binding in self.bindings:
-            if binding.source_kind == "synthetic":
-                if binding.source == "date":
-                    value = math.floor(self.start_epoch + elapsed + 1e-9)
-                elif binding.source == "elapsed":
-                    value = elapsed
-                else:
-                    raise AssertionError(binding.source)
-            elif binding.source_kind == "attribute":
-                value = getattr(model, binding.source, None)
-                if value is None:
-                    value = math.nan
-            else:
-                value = model.raw.get(binding.source, math.nan)
-            values.append(value)
-        return tuple(values)
+        return capture_row_values(self.bindings, self.start_epoch, model, elapsed)
 
     def _bridge_values(self, elapsed: float) -> tuple[int | float, ...]:
         if self._last_values is None:
@@ -355,6 +365,13 @@ class TelemetryMlgRecorder:
         return tuple(values)
 
     def append(self, model, elapsed: float) -> None:
+        self.append_values(self._values(model, elapsed), elapsed)
+
+    def append_values(
+        self,
+        values: tuple[int | float, ...],
+        elapsed: float,
+    ) -> None:
         if self._closed:
             raise ValueError("recording is already closed")
         if not math.isfinite(elapsed) or elapsed < 0:
@@ -364,12 +381,16 @@ class TelemetryMlgRecorder:
                 f"recording time decreased from {self._last_elapsed} to {elapsed}"
             )
         try:
-            self._append(model, elapsed)
+            self._append_values(values, elapsed)
         except (OSError, ValueError):
             self.abort()
             raise
 
-    def _append(self, model, elapsed: float) -> None:
+    def _append_values(
+        self,
+        values: tuple[int | float, ...],
+        elapsed: float,
+    ) -> None:
         if self._last_elapsed is not None:
             bridge_elapsed = self._last_elapsed + MAX_GAP_SECONDS
             while bridge_elapsed < elapsed - 1e-12:
@@ -379,7 +400,6 @@ class TelemetryMlgRecorder:
                 self.bridge_records += 1
                 bridge_elapsed += MAX_GAP_SECONDS
 
-        values = self._values(model, elapsed)
         self._writer.write(values, elapsed)
         self.event_records += 1
         self._last_elapsed = elapsed

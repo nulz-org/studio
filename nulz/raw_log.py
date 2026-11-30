@@ -56,7 +56,7 @@ class RawLogWriter:
     a non-daemon thread also drains them when the window closes.
     """
 
-    def __init__(self, output, start_epoch, *, backlog=BACKLOG_FRAMES):
+    def __init__(self, output, start_epoch, *, backlog=BACKLOG_FRAMES, on_complete=None):
         self.output = Path(output)
         self.start_epoch = start_epoch
         self.pending = queue.Queue(maxsize=backlog)
@@ -64,6 +64,7 @@ class RawLogWriter:
         self.done = threading.Event()
         self.error = None
         self.frames = 0
+        self._on_complete = on_complete
         self.thread = threading.Thread(target=self._run, name="raw-trc-writer", daemon=False)
         self.thread.start()
 
@@ -111,6 +112,8 @@ class RawLogWriter:
             if self.error is not None:
                 LOG.error("raw log incomplete at %s: %s", self.output, self.error)
             self.done.set()
+            if self._on_complete is not None:
+                self._on_complete(self)
 
 
 class BusRecording:
@@ -122,12 +125,12 @@ class BusRecording:
         self.writer = None
         self.retiring = []
 
-    def start(self, output, start_epoch, started):
+    def start(self, output, start_epoch, started, *, on_complete=None):
         with self._lock:
             if self.writer is not None:
                 self.retiring.append(self.writer)
             self.clock = FrameClock(started)
-            self.writer = RawLogWriter(output, start_epoch)
+            self.writer = RawLogWriter(output, start_epoch, on_complete=on_complete)
             return self.clock
 
     def capture(self, frame):

@@ -1093,6 +1093,7 @@ class DashboardApp:
                 on_replay_bar=self._sync_replay_bar,
                 on_replay_controls=self._sync_replay_controls,
                 on_replay_note=self._on_replay_note_changed,
+                on_settings_error=self._on_settings_error,
             )
             if controller is None
             else controller
@@ -2053,6 +2054,12 @@ class DashboardApp:
                 f"{self.controller.settings_path}\n{error}",
             )
 
+    def _on_settings_error(self, path, detail):
+        messagebox.showwarning(
+            "Settings were not saved",
+            f"{path or self.controller.settings_path}\n{detail}",
+        )
+
     def _on_source_status_changed(self, _state, detail):
         source_var = getattr(self, "source_var", None)
         if source_var is not None:
@@ -2632,9 +2639,8 @@ class DashboardApp:
         self.closed = True
         LOG.info("window closed")
         self.stop_source()
-        if self.controller.feed is not None:
-            self.controller.feed.close()
-            self.controller.feed = None
+        self.controller.request_close()
+        self.controller.drain_until_idle(timeout=2.0)
         try:
             self.root.destroy()
         except tk.TclError:

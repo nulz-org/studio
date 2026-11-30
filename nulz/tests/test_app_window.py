@@ -233,16 +233,15 @@ class DashboardWindowTest(unittest.TestCase):
         )
         args.publish_udp = publish_udp
         dashboard = app.DashboardApp(self.window, args)
-        self.addCleanup(self._close_feed, dashboard)
+        self._last_dashboard = dashboard
+        self.addCleanup(dashboard.controller.close)
         self.window.update_idletasks()
         return dashboard
 
-    @staticmethod
-    def _close_feed(dashboard):
-        if dashboard.feed is not None:
-            dashboard.feed.close()
-
     def stored(self):
+        dashboard = getattr(self, "_last_dashboard", None)
+        if dashboard is not None:
+            dashboard.controller.wait_background()
         return json.loads(self.path.read_text(encoding="utf-8"))
 
     def test_every_button_carries_an_icon(self):
@@ -570,7 +569,7 @@ class DashboardWindowTest(unittest.TestCase):
         dashboard.apply_feed(settings.FeedSettings(False, "127.0.0.1", 5000))
 
         self.assertIsNone(dashboard.feed)
-        self.assertEqual(running._socket.fileno(), -1)
+        self.assertTrue(running.done.wait(2.0))
         self.assertFalse(dashboard.feed_button.lit)
         self.assertEqual(dashboard.feed_var.get(), "Feed: off")
         self.assertFalse(self.stored()["feed"]["enabled"])
@@ -637,6 +636,7 @@ class DashboardReplayWindowTest(unittest.TestCase):
             str(self.directory / "settings.json"),
         ])
         self.dashboard = app.DashboardApp(self.window, args)
+        self.addCleanup(self.dashboard.controller.close)
         self.window.update_idletasks()
 
     def _close(self):
@@ -669,6 +669,7 @@ class DashboardReplayWindowTest(unittest.TestCase):
         raise KeyError(key)
 
     def stored(self):
+        self.dashboard.controller.wait_background()
         path = self.directory / "settings.json"
         return json.loads(path.read_text(encoding="utf-8"))
 
@@ -842,6 +843,7 @@ class DashboardReplayWindowTest(unittest.TestCase):
         dashboard.toggle_loop_out()
         output = self.directory / "loop.trc"
         dashboard.save_loop(output)
+        self.assertTrue(dashboard.controller.wait_background())
         self.assertEqual(dashboard.replay_note_var.get(), "saved loop.trc")
         self.assertEqual(dashboard.replay_note.winfo_manager(), "pack")
 
@@ -853,6 +855,7 @@ class DashboardReplayWindowTest(unittest.TestCase):
         )
 
         dashboard.save_loop(output)
+        self.assertTrue(dashboard.controller.wait_background())
         self.assertEqual(
             dashboard.replay_note_var.get(),
             "loop not saved: loop.trc already exists",
@@ -881,6 +884,7 @@ class DashboardReplayWindowTest(unittest.TestCase):
         self.assertEqual(options["initialdir"], str(timeline.path.parent))
         self.assertNotIn("filetypes", options)
         self.assertNotIn("defaultextension", options)
+        self.assertTrue(dashboard.controller.wait_background())
         self.assertEqual(dashboard.replay_note_var.get(), "saved excerpt.trc")
         self.assertTrue((self.directory / "excerpt.trc").is_file())
         self.assertFalse(chosen.exists())

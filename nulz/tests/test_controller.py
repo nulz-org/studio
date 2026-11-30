@@ -7,6 +7,8 @@ import queue
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -14,6 +16,8 @@ from unittest import mock
 from tools.can_dashboard import controller as dashboard_controller
 from tools.can_dashboard import model, replay, settings as dashboard_settings, sources
 from tools.can_dashboard.inbox import Inbox, Origin
+from tools.can_dashboard.model import DemoGenerator
+from tools.can_dashboard.sources import SourceStatus
 from tools.logs import can_telemetry
 
 
@@ -406,8 +410,10 @@ class ControllerSessionsAndSnapshotTest(unittest.TestCase):
             ctrl.toggle_loop_out()
             excerpt_path = root / "loop.trc"
             self.assertTrue(ctrl.save_loop(excerpt_path))
+            self.assertTrue(ctrl.wait_background())
             self.assertEqual(ctrl.replay_note, "saved loop.trc")
-            self.assertFalse(ctrl.save_loop(excerpt_path))
+            self.assertTrue(ctrl.save_loop(excerpt_path))
+            self.assertTrue(ctrl.wait_background())
             self.assertIn("already exists", ctrl.replay_note)
 
             saved = replay.load_timeline(excerpt_path, ctrl.model.can_id)
@@ -447,6 +453,7 @@ class ControllerSessionsAndSnapshotTest(unittest.TestCase):
                 "error",
             )
             self.assertIn("raw destination unavailable", ctrl.record_status)
+            self.assertTrue(ctrl.close())
 
     def test_feed_override_runs_without_persisting_and_closes_on_controller_close(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -502,9 +509,10 @@ class _BlockTk(importlib.abc.MetaPathFinder):
         return None
 
 sys.meta_path.insert(0, _BlockTk())
-from tools.can_dashboard import cli, controller, inbox
+from tools.can_dashboard import cli, controller, inbox, runtime
 assert cli.parse_standard_can_id("0x6F0") == 0x6F0
 assert inbox.Inbox().try_stats().last_sequence == 0
+assert runtime.DEFAULT_MLG_BACKLOG > 0
 assert controller.DashboardController(configurations=None).source_state == "stopped"
 """
         result = subprocess.run(
@@ -513,6 +521,308 @@ assert controller.DashboardController(configurations=None).source_state == "stop
             text=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class AsyncRuntimeAndTeardownTest(unittest.TestCase):
+    def test_mlg_async_writer_lifecycle_publish_and_failure_retention(self):
+        clock = FakeClock(monotonic=10.0)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "session.mlg"
+            ctrl = dashboard_controller.DashboardController(clock=clock)
+            self.assertTrue(ctrl.start_recording(output))
+            self.assertIsNotNone(ctrl.recorder)
+
+            gen = DemoGenerator()
+            port = ctrl.inbox.producer(Origin("source", 1, generation=ctrl.generation))
+            for frame in gen.stock_context(4) + gen.group(4):
+                port.post(frame)
+            self.assertTrue(ctrl.pump(now=10.04))
+            ctrl.stop_recording()
+            self.assertTrue(ctrl.drain_until_idle(timeout=2.0))
+            self.assertTrue(output.is_file())
+            self.assertIn("MLG: saved session.mlg, 1 snapshots", ctrl.record_status)
+
+            # Append failure retains partial file, reports close_error, and emits a Notice.
+            retained_file = root / "failed.mlg.part"
+
+            class FailingRecorder:
+                def __init__(self, out, *_args, **_kwargs):
+                    self.output = Path(out)
+                    self.close_error = OSError("close failed")
+
+                def append_values(self, _values, _elapsed):
+                    retained_file.write_bytes(b"partial")
+                    raise OSError("disk full")
+
+                def abort(self):
+                    return retained_file
+
+            ctrl2 = dashboard_controller.DashboardController(
+                clock=clock,
+                recorder_factory=FailingRecorder,
+            )
+            self.assertTrue(ctrl2.start_recording(root / "failed.mlg"))
+            port2 = ctrl2.inbox.producer(Origin("source", 1, generation=ctrl2.generation))
+            for frame in gen.stock_context(4) + gen.group(4):
+                port2.post(frame)
+            ctrl2.pump(now=10.05)
+            self.assertTrue(ctrl2.drain_until_idle(timeout=2.0))
+            self.assertIsNone(ctrl2.recorder)
+            self.assertIn("MLG incomplete:", ctrl2.record_status)
+            notices = ctrl2.drain_notices()
+            self.assertTrue(
+                any(
+                    notice.kind == "recording"
+                    and notice.severity == "error"
+                    and notice.retained == retained_file
+                    for notice in notices
+                )
+            )
+            self.assertTrue(ctrl.close())
+            self.assertTrue(ctrl2.close())
+
+    def test_mlg_deferred_row_on_busy_and_backlog_overflow_abort(self):
+        clock = FakeClock(monotonic=20.0)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gate = threading.Event()
+            appended = []
+
+            class BlockingRecorder:
+                def __init__(self, out, *_args, **_kwargs):
+                    self.output = Path(out)
+                    self.close_error = None
+
+                def append_values(self, values, elapsed):
+                    gate.wait(timeout=2.0)
+                    appended.append((elapsed, len(values)))
+
+                def abort(self):
+                    return self.output.with_suffix(".mlg.part")
+
+                def close(self):
+                    return type(
+                        "Summary",
+                        (),
+                        {
+                            "output": self.output,
+                            "event_records": len(appended),
+                            "bridge_records": 0,
+                            "output_existed": False,
+                        },
+                    )()
+
+            ctrl = dashboard_controller.DashboardController(
+                clock=clock,
+                recorder_factory=BlockingRecorder,
+            )
+            self.assertTrue(ctrl.start_recording(root / "busy.mlg"))
+            writer = ctrl.recorder
+            # Simulate contention on the writer lock: first try_put returns "busy"
+            # and defers the row instead of blocking the UI thread.
+            self.assertTrue(writer._lock.acquire(blocking=False))
+            try:
+                row = dashboard_controller.MlgRow(writer.recording_id, 0.1, (1, 2))
+                self.assertFalse(ctrl._submit_mlg_row(row))
+                self.assertEqual(ctrl._deferred_mlg_row, row)
+            finally:
+                writer._lock.release()
+            self.assertFalse(ctrl.pump(now=20.1))
+            self.assertIsNone(ctrl._deferred_mlg_row)
+
+            # Force backlog exhaustion on the same writer.
+            writer._backlog = 1
+            row2 = dashboard_controller.MlgRow(writer.recording_id, 0.2, (1, 2))
+            row3 = dashboard_controller.MlgRow(writer.recording_id, 0.3, (1, 2))
+            ctrl._submit_mlg_row(row2)
+            ctrl._submit_mlg_row(row3)
+            self.assertIsNone(ctrl.recorder)
+            gate.set()
+            self.assertTrue(ctrl.drain_until_idle(timeout=2.0))
+            self.assertIn("MLG incomplete:", ctrl.record_status)
+            self.assertTrue(ctrl.close())
+
+    def test_retired_recording_failure_emits_retired_notice_without_stopping_new_session(self):
+        clock = FakeClock(monotonic=30.0)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            release_first = threading.Event()
+            calls = {"count": 0}
+
+            class TwoStageRecorder:
+                def __init__(self, out, *_args, **_kwargs):
+                    calls["count"] += 1
+                    self.index = calls["count"]
+                    self.output = Path(out)
+                    self.close_error = None
+
+                def append_values(self, _values, _elapsed):
+                    pass
+
+                def abort(self):
+                    return self.output.with_suffix(".mlg.part")
+
+                def close(self):
+                    if self.index == 1:
+                        release_first.wait(timeout=2.0)
+                        raise OSError("rename failed")
+                    return type(
+                        "Summary",
+                        (),
+                        {
+                            "output": self.output,
+                            "event_records": 0,
+                            "bridge_records": 0,
+                            "output_existed": False,
+                        },
+                    )()
+
+            ctrl = dashboard_controller.DashboardController(
+                clock=clock,
+                recorder_factory=TwoStageRecorder,
+            )
+            self.assertTrue(ctrl.start_recording(root / "first.mlg"))
+            ctrl.stop_recording()
+            self.assertTrue(ctrl.start_recording(root / "second.mlg"))
+            active_recorder = ctrl.recorder
+            release_first.set()
+            deadline = time.monotonic() + 2.0
+            retired_notices = []
+            while time.monotonic() < deadline and not retired_notices:
+                ctrl.pump(now=30.1)
+                retired_notices = [
+                    n for n in ctrl.drain_notices() if n.retired and n.kind == "recording"
+                ]
+                if not retired_notices:
+                    time.sleep(0.005)
+            self.assertEqual(len(retired_notices), 1)
+            self.assertEqual(retired_notices[0].severity, "error")
+            self.assertIs(ctrl.recorder, active_recorder)
+            self.assertIn("recording second.mlg", ctrl.record_status)
+            self.assertTrue(ctrl.close())
+
+    def test_async_feed_worker_gate_rejection_error_episodes_and_close(self):
+        clock = FakeClock(monotonic=40.0)
+        sent_packets = []
+        fail_state = {"fail": False}
+        closed_flag = {"closed": False}
+
+        class FakeUdpSocket:
+            def sendto(self, data, addr):
+                if fail_state["fail"]:
+                    raise OSError("network unreachable")
+                sent_packets.append((data, addr))
+                return len(data)
+
+            def close(self):
+                closed_flag["closed"] = True
+
+        ctrl = dashboard_controller.DashboardController(
+            clock=clock,
+            publish_udp=("127.0.0.1", 5055),
+            socket_factory=lambda _h, _p: FakeUdpSocket(),
+        )
+        ctrl.restart_feed()
+        worker = ctrl.feed
+        self.assertIsNotNone(worker)
+
+        # Feed publishes verified snapshots through the async worker.
+        gen = DemoGenerator()
+        port = ctrl.inbox.producer(Origin("source", 1, generation=ctrl.generation))
+        for frame in gen.stock_context(4) + gen.group(4):
+            port.post(frame)
+        self.assertTrue(ctrl.pump(now=40.04))
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and "1 sent" not in ctrl.feed_status:
+            ctrl.pump(now=40.05)
+            time.sleep(0.005)
+        self.assertIn("1 sent", ctrl.feed_status)
+        self.assertEqual(len(sent_packets), 1)
+
+        # A packet carrying a stale verification epoch is rejected by FeedGate before sendto.
+        worker.try_offer(
+            dashboard_controller.FeedPacket(
+                feed_id=worker.feed_id,
+                generation=ctrl.generation,
+                verification_epoch=ctrl._verification_epoch + 99,
+                datagram=b"stale",
+            )
+        )
+        time.sleep(0.03)
+        self.assertEqual(len(sent_packets), 1)
+
+        # Repeated send errors emit one WriterFailed notice per error episode.
+        fail_state["fail"] = True
+        for tick in (9, 14):
+            for frame in gen.group(tick):
+                port.post(frame)
+            ctrl.pump(now=40.0 + tick * 0.01)
+            time.sleep(0.02)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and "2 errors" not in ctrl.feed_status:
+            ctrl.pump(now=40.2)
+            time.sleep(0.005)
+        feed_notices = [n for n in ctrl.drain_notices() if n.kind == "feed"]
+        self.assertEqual(len(feed_notices), 1)
+        self.assertIn("network unreachable", feed_notices[0].detail)
+
+        # Closing stops the worker and closes the socket on the worker thread.
+        self.assertTrue(ctrl.close())
+        self.assertTrue(worker.done.is_set())
+        self.assertTrue(closed_flag["closed"])
+        self.assertTrue(ctrl.close_ready)
+
+    def test_async_settings_error_callback_and_close_ready_waits_for_all_resources(self):
+        clock = FakeClock(monotonic=60.0)
+        settings_errors = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Point settings_path at a directory so atomic write fails deterministically.
+            bad_settings_path = root / "dir_not_file"
+            bad_settings_path.mkdir()
+            ctrl = dashboard_controller.DashboardController(
+                clock=clock,
+                settings_path=bad_settings_path,
+                on_settings_error=lambda path, detail: settings_errors.append((path, detail)),
+            )
+            ctrl.toggle_theme()
+            self.assertTrue(ctrl.wait_background())
+            self.assertEqual(len(settings_errors), 1)
+            self.assertEqual(settings_errors[0][0], bad_settings_path)
+
+            # Register a custom source worker that blocks until released; stop_source
+            # must return immediately without joining, and close_ready stays False
+            # until the worker posts WorkerExited.
+            source_release = threading.Event()
+            joined = {"called": False}
+
+            class NoJoinThread(threading.Thread):
+                def join(self, timeout=None):
+                    joined["called"] = True
+                    super().join(timeout=timeout)
+
+            ctrl.thread_factory = NoJoinThread
+
+            def fake_run_demo(_can_id, stop_event, port, *_args):
+                port.post(SourceStatus("connected", "demo"))
+                while not stop_event.is_set():
+                    time.sleep(0.005)
+                source_release.wait(timeout=2.0)
+
+            with mock.patch.object(dashboard_controller, "run_demo", side_effect=fake_run_demo):
+                ctrl.start_demo("0x6F0")
+            self.assertIsNotNone(ctrl.worker)
+            ctrl.request_close()
+            # Idempotent second call does nothing.
+            ctrl.request_close()
+            self.assertFalse(joined["called"])
+            ctrl.pump(now=60.1)
+            self.assertFalse(ctrl.close_ready)
+
+            source_release.set()
+            self.assertTrue(ctrl.drain_until_idle(timeout=2.0))
+            self.assertTrue(ctrl.close_ready)
 
 
 if __name__ == "__main__":
