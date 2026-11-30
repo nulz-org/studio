@@ -317,10 +317,10 @@ class DriveObserver:
     observer at a seek target, so everything it keeps is plain state.
     """
 
-    def __init__(self, can_id=DEFAULT_CAN_ID):
+    def __init__(self, can_id=DEFAULT_CAN_ID, timer_ranges=None):
         self.can_id = can_id
         self.map = MapTracker()
-        self.acceleration = AccelerationTimer()
+        self.acceleration = AccelerationTimer(timer_ranges)
 
     def frame(self, time, can_id, data):
         self.map.activity(time)
@@ -392,6 +392,7 @@ class DashboardModel:
         can_id=DEFAULT_CAN_ID,
         tick_divisor=1,
         schema_path=can_telemetry.DEFAULT_SCHEMA,
+        timer_ranges=None,
     ):
         if type(tick_divisor) is not int or not 1 <= tick_divisor <= 0xFF:
             raise ValueError("tick_divisor must be in 1..255")
@@ -428,7 +429,7 @@ class DashboardModel:
         self.gps_lat = None
         self.gps_lon = None
         self.gps_status = "not observed on primary CAN"
-        self.drive = DriveObserver(can_id)
+        self.drive = DriveObserver(can_id, timer_ranges=timer_ranges)
         self.clock = None
         self.recorded_groups = 0
         self._record_tick = None
@@ -766,6 +767,40 @@ class DashboardModel:
             return self.engineering[key]
         name = self._raw_keys.get(key)
         return default if name is None else self.raw.get(name, default)
+
+    def numeric_values(self) -> dict[str, float]:
+        """Return a flat dict of finite numeric channel values by canonical key."""
+        out: dict[str, float] = {}
+        if self.schema_verified:
+            for key, val in self.engineering.items():
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                    out[key] = float(val)
+            for key, raw_name in self._raw_keys.items():
+                val = self.raw.get(raw_name)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                    out[key] = float(val)
+            inj_vals = [
+                out[f"injection_{index}"]
+                for index in range(6)
+                if f"injection_{index}" in out
+            ]
+            if inj_vals:
+                out["injection_average_ms"] = sum(inj_vals) / len(inj_vals)
+        if _finite(self.stock_rpm):
+            out["stock_rpm"] = float(self.stock_rpm)
+            out.setdefault("rpm", float(self.stock_rpm))
+        if _finite(self.vehicle_speed_kmh):
+            out["vehicle_speed_kmh"] = float(self.vehicle_speed_kmh)
+        if _finite(self.tcm_gear):
+            out["tcm_gear"] = float(self.tcm_gear)
+        selected = self.selected_map
+        if isinstance(selected, int):
+            out["selected_map"] = float(selected)
+        for field in stock.FIELDS:
+            val = getattr(self, field.key, None)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                out[field.key] = float(val)
+        return out
 
     @property
     def engine_speed_counts(self):

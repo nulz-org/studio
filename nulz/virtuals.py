@@ -749,6 +749,32 @@ class VirtualEngine:
     def compiled_for(self, key: str) -> CompiledFormula | None:
         return self._compiled.get(key)
 
+    @property
+    def keys(self) -> tuple[str, ...]:
+        return tuple(self._by_key.keys())
+
+    def transitive_dependencies(self, key: str) -> tuple[str, ...]:
+        """Return all non-virtual base channel keys transitively required by ``key``."""
+        seen: set[str] = set()
+        base: list[str] = []
+
+        def _visit(current: str) -> None:
+            if current in seen:
+                return
+            seen.add(current)
+            compiled = self._compiled.get(current)
+            if compiled is None:
+                return
+            for dep in compiled.dependencies:
+                if dep in self._by_key:
+                    _visit(dep)
+                elif dep not in seen:
+                    seen.add(dep)
+                    base.append(dep)
+
+        _visit(key)
+        return tuple(base)
+
     def inactive_dynamic_page(
         self,
         key: str,

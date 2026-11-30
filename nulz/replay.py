@@ -18,10 +18,25 @@ import math
 from pathlib import Path
 import struct
 
+from tools.can_dashboard import events as dashboard_events
 from tools.can_dashboard import recording
+from tools.can_dashboard.acceleration import DEFAULT_RANGES
+from tools.can_dashboard.events import (
+    ChannelStats,
+    EventDetector,
+    EventRecord,
+    SeriesWindow,
+    compute_stats,
+    decimate_minmax,
+    detect_gaps,
+    load_sidecar,
+    merge_events,
+    save_sidecar,
+)
 from tools.can_dashboard.sources import SourceStatus
 from tools.can_dashboard.model import (
     OBSERVED_IDS,
+    DashboardModel,
     DriveObserver,
     FrameRecord,
     SnapshotRecord,
@@ -65,6 +80,137 @@ class AdvancePlan:
     at_stop: bool
 
 
+class ReplaySeries:
+    """Compact decoded numeric columns of one loaded timeline for fast window queries."""
+
+    def __init__(
+        self,
+        times: array,
+        columns: dict[str, array],
+        gaps: tuple[tuple[float, float], ...],
+        page_configs: array | None = None,
+    ) -> None:
+        self.times = times
+        self.columns = columns
+        self.gaps = gaps
+        self.page_configs = page_configs
+
+    def __len__(self) -> int:
+        return len(self.times)
+
+    @property
+    def channel_keys(self) -> tuple[str, ...]:
+        return tuple(self.columns.keys())
+
+    def query(
+        self,
+        channel_keys,
+        t_start: float,
+        t_end: float,
+        *,
+        virtual_engine=None,
+        max_points: int | None = None,
+    ) -> SeriesWindow:
+        keys = tuple(channel_keys)
+        if not len(self.times) or t_end < t_start:
+            return SeriesWindow(
+                times=(),
+                series={key: () for key in keys},
+                gaps=(),
+                t_start=t_start,
+                t_end=t_end,
+            )
+        lo = bisect_left(self.times, t_start)
+        hi = bisect_right(self.times, t_end)
+        win_times = tuple(self.times[lo:hi])
+        win_gaps = tuple(
+            (max(g0, t_start), min(g1, t_end))
+            for g0, g1 in self.gaps
+            if g1 >= t_start and g0 <= t_end
+        )
+        n = hi - lo
+        base_needed: set[str] = set()
+        virtual_keys: list[str] = []
+        for key in keys:
+            if virtual_engine is not None and key.startswith("fx:"):
+                virtual_keys.append(key)
+                base_needed.update(virtual_engine.transitive_dependencies(key))
+            else:
+                base_needed.add(key)
+
+        raw_slices: dict[str, list[float | None]] = {}
+        for key in base_needed:
+            col = self.columns.get(key)
+            if col is None:
+                raw_slices[key] = [None] * n
+            else:
+                raw_slices[key] = [
+                    None if math.isnan(col[idx]) else float(col[idx])
+                    for idx in range(lo, hi)
+                ]
+
+        series: dict[str, tuple[float | None, ...]] = {}
+        for key in keys:
+            if key in virtual_keys and virtual_engine is not None:
+                evaluated: list[float | None] = []
+                for pos in range(n):
+                    page_cfg = None
+                    if self.page_configs is not None:
+                        raw_cfg = self.page_configs[lo + pos]
+                        page_cfg = None if raw_cfg < 0 else int(raw_cfg)
+                    row_map = {
+                        dep: raw_slices[dep][pos]
+                        for dep in base_needed
+                        if raw_slices[dep][pos] is not None
+                    }
+                    evaluated.append(
+                        virtual_engine.evaluate(
+                            key,
+                            row_map.get,
+                            active_config_id=page_cfg,
+                            check_dynamic_page=page_cfg is not None,
+                        )
+                    )
+                series[key] = tuple(evaluated)
+            else:
+                series[key] = tuple(raw_slices.get(key, [None] * n))
+
+        if max_points is not None and len(win_times) > max_points > 0 and len(keys) == 1:
+            only = keys[0]
+            dec_t, dec_v = decimate_minmax(win_times, series[only], max_points)
+            return SeriesWindow(
+                times=dec_t,
+                series={only: dec_v},
+                gaps=win_gaps,
+                t_start=t_start,
+                t_end=t_end,
+            )
+
+        return SeriesWindow(
+            times=win_times,
+            series=series,
+            gaps=win_gaps,
+            t_start=t_start,
+            t_end=t_end,
+        )
+
+    def stats(
+        self,
+        channel_keys,
+        t_start: float,
+        t_end: float,
+        *,
+        virtual_engine=None,
+    ) -> dict[str, ChannelStats]:
+        window = self.query(
+            channel_keys,
+            t_start,
+            t_end,
+            virtual_engine=virtual_engine,
+        )
+        return {key: compute_stats(values) for key, values in window.series.items()}
+
+
 class Timeline:
     """Replay items of one file in non-decreasing source-time order.
 
@@ -82,6 +228,13 @@ class Timeline:
         self.can_id = can_id
         self._checkpoints = []
         self._checkpoint_indices = []
+        self._timer_ranges: tuple[tuple[float, float], ...] = DEFAULT_RANGES
+        self.mlg_markers: tuple[EventRecord, ...] = ()
+        self.sidecar_markers: tuple[EventRecord, ...] = ()
+        self.sidecar_renames: dict[str, str] = {}
+        self.auto_events: tuple[EventRecord, ...] = ()
+        self.events: tuple[EventRecord, ...] = ()
+        self.series: ReplaySeries | None = None
 
     def __len__(self):
         return len(self.times)
@@ -101,8 +254,15 @@ class Timeline:
     def observe(self, drive, index):
         raise NotImplementedError
 
-    def build_checkpoints(self):
-        drive = DriveObserver(self.can_id)
+    def build_checkpoints(self, timer_ranges=None):
+        if timer_ranges is not None:
+            merged_ranges: list[tuple[float, float]] = list(DEFAULT_RANGES)
+            for pair in timer_ranges:
+                normalized = (float(pair[0]), float(pair[1]))
+                if normalized not in merged_ranges:
+                    merged_ranges.append(normalized)
+            self._timer_ranges = tuple(merged_ranges)
+        drive = DriveObserver(self.can_id, timer_ranges=self._timer_ranges)
         checkpoints = []
         due = -math.inf
         for index in range(len(self)):
@@ -114,11 +274,24 @@ class Timeline:
         self._checkpoints = checkpoints
         self._checkpoint_indices = [index for index, _drive in checkpoints]
 
+    def ensure_timer_ranges(self, ranges) -> bool:
+        """Rebuild checkpoints when new acceleration timer ranges are requested."""
+        existing = set(self._timer_ranges)
+        additions = [
+            (float(start), float(end))
+            for start, end in ranges
+            if (float(start), float(end)) not in existing
+        ]
+        if not additions:
+            return False
+        self.build_checkpoints(timer_ranges=(*self._timer_ranges, *additions))
+        return True
+
     def checkpoint_before(self, index):
         """Return the checkpoint index and DriveObserver copy at or before index."""
         position = bisect_right(self._checkpoint_indices, index) - 1
         if position < 0:
-            return 0, DriveObserver(self.can_id)
+            return 0, DriveObserver(self.can_id, timer_ranges=self._timer_ranges)
         start, saved = self._checkpoints[position]
         return start, copy.deepcopy(saved)
 
@@ -128,6 +301,60 @@ class Timeline:
         for item in range(start, index):
             self.observe(drive, item)
         return drive
+
+    def rebuild_events(self) -> tuple[EventRecord, ...]:
+        self.events = merge_events(
+            mlg_markers=self.mlg_markers,
+            sidecar_markers=self.sidecar_markers,
+            auto_events=self.auto_events,
+            renames=self.sidecar_renames,
+        )
+        return self.events
+
+    def rename_marker(
+        self,
+        event: EventRecord,
+        new_label: str,
+        *,
+        persist: bool = True,
+    ) -> EventRecord | None:
+        cleaned = str(new_label).strip()
+        if not event.is_manual or not cleaned:
+            return None
+        if event.source == "sidecar":
+            updated: list[EventRecord] = []
+            matched = False
+            for item in self.sidecar_markers:
+                if (
+                    not matched
+                    and abs(item.time - event.time) <= 1e-6
+                    and item.rename_key == event.rename_key
+                ):
+                    updated.append(
+                        EventRecord(
+                            time=item.time,
+                            kind="Manual",
+                            label=cleaned,
+                            source="sidecar",
+                            original_label=cleaned,
+                        )
+                    )
+                    matched = True
+                else:
+                    updated.append(item)
+            if not matched:
+                return None
+            self.sidecar_markers = tuple(updated)
+            self.sidecar_renames.pop(event.rename_key, None)
+        else:
+            self.sidecar_renames[event.rename_key] = cleaned
+        if persist and self.path.parent.exists():
+            save_sidecar(self.path, self.sidecar_markers, self.sidecar_renames)
+        self.rebuild_events()
+        for item in self.events:
+            if item.is_manual and abs(item.time - event.time) <= 1e-6 and item.label == cleaned:
+                return item
+        return None
 
 
 class FrameTimeline(Timeline):
@@ -278,26 +505,140 @@ def _load_mlg(path, can_id, profile, schema_path):
     header = MLG_HEADER.unpack_from(data)
     data_begin, record_length = header[4], header[5]
     times = array("d")
+    mlg_markers: list[EventRecord] = []
     offset = data_begin
     last_tick = None
+    last_data_elapsed: float | None = None
+    last_data_ticks: int | None = None
+    pending_early_markers: list[tuple[int, str]] = []
     while offset < len(data):
         if data[offset] != 0:
+            _counter, marker_ticks, message = mlvlg.decode_marker_block(
+                data[offset : offset + 4 + mlvlg.MLG_MARKER_MESSAGE_SIZE]
+            )
             offset += 4 + mlvlg.MLG_MARKER_MESSAGE_SIZE
+            if last_data_elapsed is None or last_data_ticks is None:
+                pending_early_markers.append((marker_ticks, message))
+            else:
+                delta_ticks = (marker_ticks - last_data_ticks) & 0xFFFF
+                marker_time = last_data_elapsed + delta_ticks / mlvlg.TIMESTAMP_TICKS_PER_SECOND
+                mlg_markers.append(
+                    EventRecord(
+                        time=marker_time,
+                        kind="Manual",
+                        label=message or "Marker",
+                        source="mlg",
+                        original_label=message or "Marker",
+                    )
+                )
             continue
+        data_ticks = struct.unpack_from(">H", data, offset + 2)[0]
         values = record.unpack_from(data, offset + 4)
         offset += 4 + record_length + 1
+        time = float(values[elapsed_position])
+        if last_data_elapsed is not None and time < last_data_elapsed:
+            time = last_data_elapsed
+        if pending_early_markers:
+            for marker_ticks, message in pending_early_markers:
+                marker_time = min(time, marker_ticks / mlvlg.TIMESTAMP_TICKS_PER_SECOND)
+                mlg_markers.append(
+                    EventRecord(
+                        time=marker_time,
+                        kind="Manual",
+                        label=message or "Marker",
+                        source="mlg",
+                        original_label=message or "Marker",
+                    )
+                )
+            pending_early_markers.clear()
+        # Clamp any marker recorded right before this data block so timestamp
+        # wrap over a long silent gap cannot place a marker past the next block.
+        if mlg_markers and mlg_markers[-1].time > time:
+            clamped_t = last_data_elapsed if last_data_elapsed is not None else time
+            prev = mlg_markers[-1]
+            mlg_markers[-1] = EventRecord(
+                time=clamped_t,
+                kind=prev.kind,
+                label=prev.label,
+                source=prev.source,
+                original_label=prev.original_label,
+            )
+        last_data_elapsed = time
+        last_data_ticks = data_ticks
         tick = values[tick_position]
         if tick == last_tick:
             # A bridge record repeats the last snapshot across a gap.
             continue
         last_tick = tick
-        time = float(values[elapsed_position])
         if times and time < times[-1]:
             time = times[-1]
         times.append(time)
         for position, column in kept:
             column.append(values[position])
-    return RecordTimeline(path, times, columns, can_id)
+    timeline = RecordTimeline(path, times, columns, can_id)
+    timeline.mlg_markers = tuple(mlg_markers)
+    return timeline
+
+
+def build_analysis(
+    timeline: Timeline,
+    *,
+    profile: str = "tuning",
+    schema_path: Path = can_telemetry.DEFAULT_SCHEMA,
+) -> tuple[tuple[EventRecord, ...], ReplaySeries]:
+    """Single linear pass producing deterministic auto-events and ReplaySeries."""
+    replay_model = DashboardModel(
+        profile,
+        timeline.can_id,
+        1,
+        schema_path,
+        timer_ranges=timeline._timer_ranges,
+    )
+    detector = EventDetector()
+    auto_events: list[EventRecord] = []
+    series_times = array("d")
+    page_configs = array("h")
+    columns: dict[str, array] = {}
+
+    def _record_row(sample_time: float) -> None:
+        numeric = replay_model.numeric_values()
+        sample_index = len(series_times)
+        series_times.append(sample_time)
+        cfg = replay_model.page_configuration_id
+        page_configs.append(-1 if cfg is None else int(cfg))
+        for key, col in columns.items():
+            val = numeric.get(key)
+            col.append(math.nan if val is None else val)
+        for key, val in numeric.items():
+            if key not in columns:
+                col = array("f", [math.nan] * sample_index)
+                col.append(val)
+                columns[key] = col
+
+    is_record = isinstance(timeline, RecordTimeline)
+    last_stock_sample = -math.inf
+    saw_snapshot = False
+    for index in range(len(timeline)):
+        t = timeline.times[index]
+        item = timeline.item(index, t)
+        if is_record:
+            snap = replay_model.process_record(item, t)
+        else:
+            snap = replay_model.process_frame(item, t)
+        if snap is not None:
+            saw_snapshot = True
+            auto_events.extend(detector.observe(t, replay_model))
+            _record_row(t)
+        elif not saw_snapshot and (t - last_stock_sample) >= 0.02:
+            # Capture stock-only traces (e.g. TRC without telemetry frames).
+            numeric = replay_model.numeric_values()
+            if numeric:
+                last_stock_sample = t
+                auto_events.extend(detector.observe(t, replay_model))
+                _record_row(t)
+
+    gaps = detect_gaps(series_times)
+    return tuple(auto_events), ReplaySeries(series_times, columns, gaps, page_configs)
 
 
 def load_timeline(
@@ -327,6 +668,16 @@ def load_timeline(
     if not len(timeline):
         raise ReplayError(f"{path.name} holds nothing to replay")
     timeline.build_checkpoints()
+    if schema_path is not None and Path(schema_path).is_file():
+        timeline.auto_events, timeline.series = build_analysis(
+            timeline,
+            profile=profile,
+            schema_path=schema_path,
+        )
+    sidecar_markers, sidecar_renames = load_sidecar(path)
+    timeline.sidecar_markers = sidecar_markers
+    timeline.sidecar_renames = sidecar_renames
+    timeline.rebuild_events()
     return timeline
 
 

@@ -36,6 +36,7 @@ class RecordingSummary:
     bridge_records: int
     record_length: int
     output_size: int
+    marker_records: int = 0
 
     @property
     def records(self) -> int:
@@ -347,6 +348,7 @@ class TelemetryMlgRecorder:
         self._writer = writer
         self.event_records = 0
         self.bridge_records = 0
+        self.marker_records = 0
         self._last_elapsed: float | None = None
         self._last_values: tuple[int | float, ...] | None = None
         self._closed = False
@@ -366,6 +368,31 @@ class TelemetryMlgRecorder:
 
     def append(self, model, elapsed: float) -> None:
         self.append_values(self._values(model, elapsed), elapsed)
+
+    def append_marker(self, message: str, elapsed: float) -> None:
+        if self._closed:
+            raise ValueError("recording is already closed")
+        if not math.isfinite(elapsed) or elapsed < 0:
+            raise ValueError(f"invalid marker elapsed time: {elapsed!r}")
+        effective = elapsed
+        if self._last_elapsed is not None and effective < self._last_elapsed:
+            effective = self._last_elapsed
+        try:
+            if self._last_elapsed is not None and self._last_values is not None:
+                bridge_elapsed = self._last_elapsed + MAX_GAP_SECONDS
+                while bridge_elapsed < effective - 1e-12:
+                    self._writer.write(
+                        self._bridge_values(bridge_elapsed), bridge_elapsed
+                    )
+                    self.bridge_records += 1
+                    bridge_elapsed += MAX_GAP_SECONDS
+            self._writer.write_marker(message, effective)
+            self.marker_records += 1
+            self._last_elapsed = effective
+            self._stream.flush()
+        except (OSError, ValueError):
+            self.abort()
+            raise
 
     def append_values(
         self,
@@ -391,7 +418,7 @@ class TelemetryMlgRecorder:
         values: tuple[int | float, ...],
         elapsed: float,
     ) -> None:
-        if self._last_elapsed is not None:
+        if self._last_elapsed is not None and self._last_values is not None:
             bridge_elapsed = self._last_elapsed + MAX_GAP_SECONDS
             while bridge_elapsed < elapsed - 1e-12:
                 self._writer.write(
@@ -435,6 +462,7 @@ class TelemetryMlgRecorder:
                     if self.output.exists()
                     else 0
                 ),
+                marker_records=0,
             )
 
         try:
@@ -451,6 +479,10 @@ class TelemetryMlgRecorder:
                 raise mlvlg.MlvlgError(
                     "validated MLVLG record count differs from the writer"
                 )
+            if validation.marker_records != self._writer.marker_records:
+                raise mlvlg.MlvlgError(
+                    "validated MLVLG marker count differs from the writer"
+                )
             _publish_recording(self.temporary, self.output, force=self.force)
             self.retained_path = self.output.absolute()
         except Exception:
@@ -465,6 +497,7 @@ class TelemetryMlgRecorder:
             bridge_records=self.bridge_records,
             record_length=self._writer.record_length,
             output_size=self.output.stat().st_size,
+            marker_records=self.marker_records,
         )
 
     def abort(self) -> Path | None:

@@ -14,7 +14,9 @@ at zero where its first record lies:
   the first kept snapshot, and the header start moved forward by the whole
   seconds of that time. The `Date` channel keeps the recorded wall-clock
   second, a hold-last bridge record is kept only behind a kept snapshot, and
-  marker blocks are not copied.
+  in-range marker blocks keep their relative timestamps and rolling counters;
+* a CSV export writes decoded engineering channels together with active
+  virtual (`fx`) parameters for the selected time region.
 
 The region selects records by the replay time the loader assigns, so an
 excerpt holds the items that the replay plays between the two points.
@@ -32,6 +34,7 @@ The command line cuts one or more files with the region start as the origin:
 from __future__ import annotations
 
 import argparse
+import csv
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -43,6 +46,9 @@ import struct
 import sys
 import tempfile
 
+from tools.can_dashboard import channels as dashboard_channels
+from tools.can_dashboard import events as dashboard_events
+from tools.can_dashboard import virtuals as dashboard_virtuals
 from tools.logs import can_telemetry, mlvlg, peak_trc_audit
 
 
@@ -296,21 +302,39 @@ def _write_mlg(timeline, start, stop, stream, origin=None):
     header = MLG_HEADER.unpack_from(data)
     start_timestamp, data_begin, record_length = header[2], header[4], header[5]
     blocks = []
+    data_count = 0
     previous = None
     last_time = None
+    last_ticks = None
     first = last = None
+    base = 0.0
     offset = data_begin
     while offset < len(data):
         if data[offset] != 0:
-            # A marker block carries no elapsed time of its own.
+            _counter, marker_ticks, message = mlvlg.decode_marker_block(
+                data[offset : offset + 4 + mlvlg.MLG_MARKER_MESSAGE_SIZE]
+            )
             offset += 4 + mlvlg.MLG_MARKER_MESSAGE_SIZE
+            if last_time is None or last_ticks is None:
+                marker_time = marker_ticks / mlvlg.TIMESTAMP_TICKS_PER_SECOND
+            else:
+                delta_ticks = (marker_ticks - last_ticks) & 0xFFFF
+                marker_time = last_time + delta_ticks / mlvlg.TIMESTAMP_TICKS_PER_SECOND
+            if first is not None and start <= marker_time <= stop:
+                blocks.append(
+                    mlvlg.encode_marker_block(
+                        message, len(blocks), max(0.0, marker_time - base)
+                    )
+                )
             continue
+        data_ticks = struct.unpack_from(">H", data, offset + 2)[0]
         payload = data[offset + 4:offset + 4 + record_length]
         offset += 4 + record_length + 1
         time = float(struct.unpack_from(">f", payload, elapsed_offset)[0])
         if last_time is not None and time < last_time:
             time = last_time
         last_time = time
+        last_ticks = data_ticks
         masked = without_time(payload)
         bridge = masked == previous
         previous = masked
@@ -327,8 +351,9 @@ def _write_mlg(timeline, start, stop, stream, origin=None):
         blocks.append(
             mlvlg.encode_payload_block(bytes(moved), len(blocks), time - base)
         )
-    if not blocks:
-        return 0, 0.0
+        data_count += 1
+    if not data_count:
+        return 0, 0.0, 0.0
     moved_header = bytearray(data[:data_begin])
     struct.pack_into(
         ">I",
@@ -338,7 +363,116 @@ def _write_mlg(timeline, start, stop, stream, origin=None):
     )
     stream.write(bytes(moved_header))
     stream.write(b"".join(blocks))
-    return len(blocks), last - base
+    return data_count, last - base, base
+
+
+def _write_csv(
+    timeline,
+    start,
+    stop,
+    stream,
+    origin=None,
+    *,
+    virtuals=(),
+    profile="tuning",
+    schema_path=None,
+):
+    effective_schema = (
+        can_telemetry.DEFAULT_SCHEMA if schema_path is None else Path(schema_path)
+    )
+    series = getattr(timeline, "series", None)
+    if series is None:
+        from tools.can_dashboard import replay as dashboard_replay
+
+        loaded = dashboard_replay.load_timeline(
+            timeline.path,
+            getattr(timeline, "can_id", 0x6F0),
+            profile=profile,
+            schema_path=effective_schema,
+        )
+        series = loaded.series
+    if series is None or not len(series):
+        return 0, 0.0, 0.0
+
+    _doc, profiles = can_telemetry.load_schema(effective_schema)
+    profile_doc = profiles.get(profile)
+    base_catalog = (
+        dashboard_channels.ChannelCatalog.from_profile(profile_doc)
+        if profile_doc is not None
+        else None
+    )
+    engine = (
+        dashboard_virtuals.VirtualEngine(base_catalog, virtuals)
+        if base_catalog is not None and virtuals
+        else None
+    )
+    catalog = engine.catalog if engine is not None else base_catalog
+
+    base_keys = list(series.channel_keys)
+    virtual_keys = [
+        item.key
+        for item in virtuals
+        if getattr(item, "key", None) and item.key not in base_keys
+    ]
+    all_keys = [*base_keys, *virtual_keys]
+    window = series.query(all_keys, start, stop, virtual_engine=engine)
+    if not window.times:
+        return 0, 0.0, 0.0
+
+    base = window.times[0] if origin is None else float(origin)
+    headers = ["time_s"]
+    used_names = {"time_s"}
+    digits_by_key: dict[str, int] = {}
+    for key in all_keys:
+        spec = catalog.get(key) if catalog is not None else None
+        digits_by_key[key] = spec.digits if spec is not None else 3
+        label = spec.label if spec is not None else key
+        if label in used_names:
+            label = key
+        used_names.add(label)
+        headers.append(label)
+
+    writer = csv.writer(stream, lineterminator="\n")
+    writer.writerow(headers)
+    for row_index, t in enumerate(window.times):
+        row = [f"{max(0.0, t - base):.4f}"]
+        for key in all_keys:
+            val = window.series[key][row_index]
+            if val is None or not math.isfinite(val):
+                row.append("")
+            else:
+                digits = digits_by_key[key]
+                row.append(f"{val:.0f}" if digits == 0 else f"{val:.{digits}f}")
+        writer.writerow(row)
+    return len(window.times), window.times[-1] - base, base
+
+
+def _export_sidecar_if_present(timeline, start, stop, base, output: Path) -> None:
+    source_markers = getattr(timeline, "sidecar_markers", None)
+    source_renames = getattr(timeline, "sidecar_renames", None)
+    if source_markers is None and source_renames is None:
+        source_markers, source_renames = dashboard_events.load_sidecar(timeline.path)
+    kept_markers = [
+        dashboard_events.EventRecord(
+            time=max(0.0, item.time - base),
+            kind="Manual",
+            label=item.label,
+            source="sidecar",
+            original_label=item.label,
+        )
+        for item in (source_markers or ())
+        if start <= item.time <= stop
+    ]
+    kept_renames: dict[str, str] = {}
+    mlg_markers = getattr(timeline, "mlg_markers", ())
+    if source_renames and mlg_markers:
+        for item in mlg_markers:
+            if start <= item.time <= stop and item.rename_key in source_renames:
+                orig = item.original_label if item.original_label is not None else item.label
+                shifted_key = dashboard_events.marker_key(max(0.0, item.time - base), orig)
+                kept_renames[shifted_key] = source_renames[item.rename_key]
+    if kept_markers or kept_renames:
+        dashboard_events.save_sidecar(output, kept_markers, kept_renames)
 
 
 def _validate(kind, path):
@@ -349,13 +483,23 @@ def _validate(kind, path):
         mlvlg.validate_mlg(path)
 
 
-def save_excerpt(timeline, start, stop, output, force=False, origin=None):
+def save_excerpt(
+    timeline,
+    start,
+    stop,
+    output,
+    force=False,
+    origin=None,
+    *,
+    virtuals=(),
+    profile="tuning",
+    schema_path=None,
+):
     """Write the records of the replay time region start..stop to output.
 
-    The output keeps the format of the timeline source and is replaced only
-    with force; a failed excerpt leaves no file behind. TRC and MLG time
-    drops by `origin`, by default the time of the first kept record; a
-    candump excerpt keeps its lines.
+    Supports preserving the source format (MLG, TRC, candump) or exporting a
+    decoded ``.csv`` table with active virtual (``fx``) channels. The output is
+    replaced only with ``force``; a failed excerpt leaves no file behind.
     """
     if origin is not None and origin > start:
         raise ExcerptError("the origin lies after the region start")
@@ -363,7 +507,8 @@ def save_excerpt(timeline, start, stop, output, force=False, origin=None):
     source = timeline.path
     if output.resolve() == source.resolve():
         raise ExcerptError("an excerpt cannot replace its source")
-    if _reader_kind(output) != timeline.kind:
+    is_csv = output.suffix.lower() == ".csv"
+    if not is_csv and _reader_kind(output) != timeline.kind:
         raise ExcerptError(
             f"{output.name} would not be read as {timeline.kind}; "
             f"keep the {source.suffix} suffix"
@@ -371,7 +516,7 @@ def save_excerpt(timeline, start, stop, output, force=False, origin=None):
     if output.exists() and not force:
         raise ExcerptError(f"{output.name} already exists")
     writers = {"TRC": _write_trc, "candump": _write_candump, "MLG": _write_mlg}
-    binary = timeline.kind == "MLG"
+    binary = (not is_csv) and timeline.kind == "MLG"
     output.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{output.name}.",
@@ -379,20 +524,48 @@ def save_excerpt(timeline, start, stop, output, force=False, origin=None):
         dir=output.parent,
     )
     temporary = Path(temporary_name)
+    base_shift = start if origin is None else float(origin)
     try:
         if binary:
             stream = os.fdopen(descriptor, "wb")
         else:
-            encoding = TRC_ENCODING if timeline.kind == "TRC" else "utf-8"
+            encoding = (
+                TRC_ENCODING
+                if (not is_csv and timeline.kind == "TRC")
+                else "utf-8"
+            )
             stream = os.fdopen(descriptor, "w", encoding=encoding, newline="")
         with stream:
-            records, duration = writers[timeline.kind](
-                timeline, start, stop, stream, origin
-            )
+            if is_csv:
+                records, duration, base_shift = _write_csv(
+                    timeline,
+                    start,
+                    stop,
+                    stream,
+                    origin,
+                    virtuals=virtuals,
+                    profile=profile,
+                    schema_path=schema_path,
+                )
+            elif timeline.kind == "MLG":
+                records, duration, base_shift = _write_mlg(
+                    timeline, start, stop, stream, origin
+                )
+            else:
+                records, duration = writers[timeline.kind](
+                    timeline, start, stop, stream, origin
+                )
+                if origin is None and hasattr(timeline, "times") and hasattr(timeline, "index_at"):
+                    idx = timeline.index_at(start)
+                    if idx < len(timeline.times):
+                        base_shift = float(timeline.times[idx])
         if not records:
             raise ExcerptError("the region holds no records")
-        _validate(timeline.kind, temporary)
+        if not is_csv:
+            _validate(timeline.kind, temporary)
         os.replace(temporary, output)
+        if not is_csv:
+            _export_sidecar_if_present(timeline, start, stop, base_shift, output)
     except (
         OSError,
         UnicodeError,

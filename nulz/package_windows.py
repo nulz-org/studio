@@ -52,6 +52,7 @@ SOURCE_FILES = (
     "tools/can_dashboard/cli.py",
     "tools/can_dashboard/controller.py",
     "tools/can_dashboard/descriptions.py",
+    "tools/can_dashboard/events.py",
     "tools/can_dashboard/excerpt.py",
     "tools/can_dashboard/extensions.py",
     "tools/can_dashboard/feed_dialog.py",

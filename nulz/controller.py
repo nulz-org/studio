@@ -13,11 +13,23 @@ import time
 from typing import Callable, Literal, Protocol
 
 from tools.can_dashboard import PRODUCT_SLUG, __version__
+from tools.can_dashboard import channels as dashboard_channels
 from tools.can_dashboard import cli as dashboard_cli
+from tools.can_dashboard import events as dashboard_events
 from tools.can_dashboard import excerpt as replay_excerpt
 from tools.can_dashboard import logfile as dashboard_log
 from tools.can_dashboard import presentation as dashboard_presentation
 from tools.can_dashboard import settings as dashboard_settings
+from tools.can_dashboard import virtuals as dashboard_virtuals
+from tools.can_dashboard import workspace as dashboard_workspace
+from tools.can_dashboard.acceleration import DEFAULT_RANGES
+from tools.can_dashboard.events import (
+    ChannelStats,
+    EventDetector,
+    EventRecord,
+    SeriesWindow,
+    TimeSeriesBuffer,
+)
 from tools.can_dashboard.inbox import (
     DEFAULT_DRAIN_LIMIT,
     Envelope,
@@ -63,6 +75,7 @@ from tools.can_dashboard.runtime import (
     AsyncSettingsWriter,
     FeedGate,
     FeedPacket,
+    MlgMarker,
     MlgRow,
     run_source_with_exit,
     start_excerpt_worker,
@@ -570,12 +583,26 @@ class DashboardController:
         self._next_recording_id = 0
         self._active_recording_id: int | None = None
         self._active_recording_start_epoch: float = 0.0
-        self._deferred_mlg_row: MlgRow | None = None
+        self._last_recording_elapsed: float = 0.0
+        self._deferred_mlg_row: MlgRow | MlgMarker | None = None
         self.recorder: AsyncMlgWriter | TelemetryMlgRecorder | None = None
         self.recording_clock: FrameClock | None = None
         self.bus_recording = BusRecording()
         self.record_status = "MLG: idle"
         self.raw_record_status = "TRC: idle" if self.settings.record_trc else "TRC: off"
+
+        self._timer_ranges: tuple[tuple[float, float], ...] = DEFAULT_RANGES
+        self.catalog: dashboard_channels.ChannelCatalog | None = None
+        self.virtual_engine: dashboard_virtuals.VirtualEngine | None = None
+        self.history = TimeSeriesBuffer()
+        self._live_time_origin: float | None = None
+        self._live_event_detector = EventDetector()
+        self.live_events: list[EventRecord] = []
+        self._live_manual_markers: list[EventRecord] = []
+        self._live_marker_renames: dict[str, str] = {}
+        self._live_mlg_path: Path | None = None
+        self._live_trc_path: Path | None = None
+        self.sync_workspace_runtime()
 
         self.last_ui_group = 0
         self.hero_history: dict[str, deque[float]] = {
@@ -619,10 +646,64 @@ class DashboardController:
     def store_settings(self, **changes) -> OSError | None:
         """Adopt changed settings and persist asynchronously when a file is configured."""
         self.settings = replace(self.settings, **changes)
+        if "workspace" in changes:
+            self.sync_workspace_runtime()
         if self.settings_path is None:
             return None
         self._ensure_settings_writer().submit(self.settings_path, self.settings)
         return None
+
+    def sync_workspace_runtime(self) -> None:
+        """Rebuild channel catalog, virtual engine, and custom timer ranges from settings."""
+        decoder = getattr(self.model, "decoder", None)
+        decoder_profile = getattr(decoder, "profile", None)
+        workspace = dashboard_settings.effective_workspace(self.settings)
+        virtuals = workspace.virtuals if workspace is not None else ()
+        if decoder_profile is not None:
+            base_catalog = dashboard_channels.ChannelCatalog.from_profile(decoder_profile)
+            self.virtual_engine = dashboard_virtuals.VirtualEngine(
+                base_catalog,
+                virtuals,
+            )
+            self.catalog = self.virtual_engine.catalog
+        else:
+            self.catalog = None
+            self.virtual_engine = None
+        ranges: list[tuple[float, float]] = list(DEFAULT_RANGES)
+        if workspace is not None:
+            for tab in workspace.tabs:
+                for widget in tab.widgets:
+                    if widget.type == "timers":
+                        for tr in dashboard_workspace.sanitize_timer_ranges(
+                            widget.options.get("ranges")
+                        ):
+                            pair = (float(tr.from_kph), float(tr.to_kph))
+                            if pair not in ranges:
+                                ranges.append(pair)
+        self.ensure_timer_ranges(ranges)
+
+    def ensure_timer_ranges(self, ranges) -> bool:
+        """Ensure every ``(from_kph, to_kph)`` acceleration range is tracked."""
+        current = list(self._timer_ranges)
+        changed = False
+        for start_kph, end_kph in ranges:
+            pair = (float(start_kph), float(end_kph))
+            if pair not in current:
+                current.append(pair)
+                changed = True
+        if changed:
+            self._timer_ranges = tuple(current)
+        drive = getattr(self.model, "drive", None)
+        accel = getattr(drive, "acceleration", None)
+        model_added = (
+            accel.ensure_ranges(self._timer_ranges)
+            if accel is not None and hasattr(accel, "ensure_ranges")
+            else False
+        )
+        replay_added = False
+        if self.player is not None:
+            replay_added = self.player.timeline.ensure_timer_ranges(self._timer_ranges)
+        return changed or model_added or replay_added
 
     def set_source_status(self, state: str, detail: str) -> None:
         if (state, detail) != (self.source_state, self.source_detail):
@@ -767,7 +848,11 @@ class DashboardController:
             can_id,
             self.tick_divisor,
             self.schema,
+            timer_ranges=self._timer_ranges,
         )
+        self.history.clear()
+        self._live_time_origin = None
+        self._live_event_detector.reset()
         self.data_epoch += 1
         self.last_ui_group = 0
         self.source_drops = 0
@@ -1119,6 +1204,8 @@ class DashboardController:
 
     def open_replay(self, timeline) -> None:
         self._pending_seek = None
+        timeline.ensure_timer_ranges(self._timer_ranges)
+        self.history.clear()
         self.player = ReplayPlayer(
             timeline,
             self.replay_speed,
@@ -1194,6 +1281,7 @@ class DashboardController:
             timeline.can_id,
             self.tick_divisor,
             self.schema,
+            timer_ranges=timeline._timer_ranges,
         )
         obs_index, candidate.drive = timeline.checkpoint_before(warmup_first)
         phase: Literal["observe", "warmup"] = (
@@ -1468,7 +1556,13 @@ class DashboardController:
             )
             self.replay_seek(base + seconds)
 
-    def save_loop(self, output: Path, *, force: bool = False) -> bool:
+    def save_loop(
+        self,
+        output: Path,
+        *,
+        force: bool = False,
+        virtuals=None,
+    ) -> bool:
         """Write the loop region of the replay to a file asynchronously."""
         player = self.player
         if player is None or self._pending_seek is not None:
@@ -1476,6 +1570,11 @@ class DashboardController:
         timeline = player.timeline
         start, stop = player.region()
         target = Path(output)
+        if virtuals is None:
+            workspace = dashboard_settings.effective_workspace(self.settings)
+            active_virtuals = workspace.virtuals if workspace is not None else ()
+        else:
+            active_virtuals = tuple(virtuals)
         self._next_instance_id += 1
         origin = Origin("excerpt", self._next_instance_id, self.generation)
         port = self.inbox.producer(origin)
@@ -1488,11 +1587,14 @@ class DashboardController:
             output=target,
             force=force,
             port=port,
+            virtuals=active_virtuals,
+            profile=self.profile,
+            schema_path=self.schema,
         )
         return True
 
-    def reset_acceleration(self) -> None:
-        self.model.drive.acceleration.reset_results()
+    def reset_acceleration(self, names=None) -> None:
+        self.model.drive.acceleration.reset_results(names)
 
     def preflight_recording(
         self,
@@ -1553,7 +1655,14 @@ class DashboardController:
         )
         self._active_recording_id = recording_id
         self._active_recording_start_epoch = start_epoch
+        self._last_recording_elapsed = 0.0
         self._deferred_mlg_row = None
+        self._live_mlg_path = target
+        self._live_trc_path = raw_output if record_trc else None
+        self._live_event_detector.reset()
+        self.live_events = []
+        self._live_manual_markers = []
+        self._live_marker_renames = {}
 
         if record_trc:
             trc_origin = Origin("trc", recording_id, self.generation)
@@ -1644,7 +1753,7 @@ class DashboardController:
         if recorder.close_error is not None:
             self.log.error("recording stream close failed: %s", recorder.close_error)
 
-    def _submit_mlg_row(self, row: MlgRow) -> bool:
+    def _submit_mlg_row(self, row: MlgRow | MlgMarker) -> bool:
         recorder = self.recorder
         if not isinstance(recorder, AsyncMlgWriter):
             return True
@@ -1678,6 +1787,11 @@ class DashboardController:
             elapsed = self.recording_clock.elapsed(item, now)
         if elapsed is None:
             return
+        elapsed = max(self._last_recording_elapsed, float(elapsed))
+        self._last_recording_elapsed = elapsed
+        detected = self._live_event_detector.observe(elapsed, self.model)
+        if detected:
+            self.live_events.extend(detected)
         if isinstance(self.recorder, AsyncMlgWriter):
             values = capture_row_values(
                 self.recorder.bindings,
@@ -1701,6 +1815,183 @@ class DashboardController:
             self.bus_recording.stop()
             self._notify_record_state()
             self.recording_failed(recorder, error)
+
+    def mark_now(self, label: str | None = None, *, now: float | None = None) -> EventRecord | None:
+        """Insert a manual recording marker into the active MLG stream and TRC sidecar."""
+        if self.recorder is None or self.player is not None:
+            return None
+        current = self.clock.monotonic() if now is None else now
+        if self.recording_clock is not None:
+            elapsed = max(
+                self._last_recording_elapsed,
+                max(0.0, current - self.recording_clock.started),
+            )
+        else:
+            elapsed = self._last_recording_elapsed
+        self._last_recording_elapsed = elapsed
+        manual_index = 1 + len(self._live_manual_markers)
+        text = (str(label).strip() if label is not None else "") or f"Marker {manual_index}"
+        record = EventRecord(
+            time=elapsed,
+            kind="Manual",
+            label=text,
+            source="mlg",
+            original_label=text,
+        )
+        if isinstance(self.recorder, AsyncMlgWriter):
+            marker = MlgMarker(
+                recording_id=self.recorder.recording_id,
+                elapsed=elapsed,
+                message=text,
+            )
+            self._submit_mlg_row(marker)
+        else:
+            try:
+                self.recorder.append_marker(text, elapsed)
+            except (OSError, ValueError) as error:
+                recorder = self.recorder
+                self.recorder = None
+                self.recording_clock = None
+                self.bus_recording.stop()
+                self._notify_record_state()
+                self.recording_failed(recorder, error)
+                return None
+        self._live_manual_markers.append(record)
+        self.live_events.append(record)
+        if self._live_trc_path is not None:
+            try:
+                dashboard_events.save_sidecar(
+                    self._live_trc_path,
+                    self._live_manual_markers,
+                    self._live_marker_renames,
+                )
+            except OSError as error:
+                self.log.warning("failed to persist TRC marker sidecar: %s", error)
+        return record
+
+    def events(self) -> tuple[EventRecord, ...]:
+        """Return events for the active replay or the current/most-recent live capture."""
+        if self.player is not None:
+            return self.player.timeline.events
+        return tuple(self.live_events)
+
+    def rename_marker(self, event: EventRecord, new_label: str) -> EventRecord | None:
+        """Rename a manual marker and persist via sidecar JSON without mutating raw logs."""
+        cleaned = str(new_label).strip()
+        if not event.is_manual or not cleaned:
+            return None
+        if self.player is not None:
+            return self.player.timeline.rename_marker(event, cleaned)
+        updated: EventRecord | None = None
+        for idx, item in enumerate(self.live_events):
+            if (
+                item.is_manual
+                and abs(item.time - event.time) <= 1e-6
+                and item.rename_key == event.rename_key
+            ):
+                updated = EventRecord(
+                    time=item.time,
+                    kind="Manual",
+                    label=cleaned,
+                    source=item.source,
+                    original_label=item.original_label,
+                )
+                self.live_events[idx] = updated
+                break
+        if updated is None:
+            return None
+        for idx, item in enumerate(self._live_manual_markers):
+            if abs(item.time - event.time) <= 1e-6 and item.rename_key == event.rename_key:
+                self._live_manual_markers[idx] = updated
+                break
+        self._live_marker_renames[event.rename_key] = cleaned
+        target_path = self._live_trc_path or self._live_mlg_path
+        if target_path is not None and target_path.parent.exists():
+            try:
+                dashboard_events.save_sidecar(
+                    target_path,
+                    self._live_manual_markers,
+                    self._live_marker_renames,
+                )
+            except OSError as error:
+                self.log.warning("failed to persist renamed marker sidecar: %s", error)
+        return updated
+
+    def _record_live_sample(self, now: float) -> None:
+        if self.player is not None:
+            return
+        if not hasattr(self.model, "numeric_values"):
+            return
+        if self._live_time_origin is None:
+            self._live_time_origin = now
+        sample_time = max(0.0, now - self._live_time_origin)
+        numeric = self.model.numeric_values()
+        if self.virtual_engine is not None and self.virtual_engine.keys:
+            active_cfg = getattr(self.model, "page_configuration_id", None)
+            evaluated = self.virtual_engine.evaluate_all(
+                numeric.get,
+                active_config_id=active_cfg,
+                check_dynamic_page=active_cfg is not None,
+            )
+            for vkey, val in evaluated.items():
+                if val is not None and math.isfinite(val):
+                    numeric[vkey] = val
+        self.history.append(sample_time, numeric)
+
+    def series_window(
+        self,
+        channel_keys,
+        t_start: float | None = None,
+        t_end: float | None = None,
+        *,
+        window_seconds: float = 30.0,
+        max_points: int | None = None,
+    ) -> SeriesWindow:
+        """Query a time-aligned window of channels from replay or live history."""
+        keys = tuple(channel_keys)
+        if self.player is not None:
+            series = self.player.timeline.series
+            hi = self.player.position if t_end is None else float(t_end)
+            lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
+            if series is None:
+                return SeriesWindow(
+                    times=(),
+                    series={key: () for key in keys},
+                    gaps=(),
+                    t_start=lo,
+                    t_end=hi,
+                )
+            return series.query(
+                keys,
+                lo,
+                hi,
+                virtual_engine=self.virtual_engine,
+                max_points=max_points,
+            )
+        latest = self.history.latest_time
+        hi = (0.0 if latest is None else latest) if t_end is None else float(t_end)
+        lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
+        return self.history.query(keys, lo, hi, max_points=max_points)
+
+    def range_stats(
+        self,
+        channel_keys,
+        t_start: float | None = None,
+        t_end: float | None = None,
+        *,
+        window_seconds: float = 30.0,
+    ) -> dict[str, ChannelStats]:
+        """Compute Min/Max/Mean statistics for channels over the active window."""
+        window = self.series_window(
+            channel_keys,
+            t_start,
+            t_end,
+            window_seconds=window_seconds,
+        )
+        return {
+            key: dashboard_events.compute_stats(values)
+            for key, values in window.series.items()
+        }
 
     def control_ready(self) -> bool:
         """Report whether an active PCAN connection or the demo source
@@ -2182,6 +2473,15 @@ class DashboardController:
         return model.decoder.unknown_configurations
 
     def metric_value(self, key: str, now: float | None = None):
+        if key.startswith("fx:") and self.virtual_engine is not None:
+            numeric = self.model.numeric_values()
+            active_cfg = getattr(self.model, "page_configuration_id", None)
+            return self.virtual_engine.evaluate(
+                key,
+                numeric.get,
+                active_config_id=active_cfg,
+                check_dynamic_page=active_cfg is not None,
+            )
         if key == "selected_map":
             return self.model.selected_map
         if key in PAGE_METRICS:
@@ -2700,6 +3000,7 @@ class DashboardController:
                         sequence=envelope.sequence,
                         accepted_at=envelope.accepted_at,
                     )
+                    self._record_live_sample(frame_now)
                     record_snapshot_fn(event, frame_now)
             self._last_watermark = envelope.accepted_at
             self.evaluate_page_timeouts(envelope.accepted_at)

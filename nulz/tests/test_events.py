@@ -1,0 +1,261 @@
+"""Tests for MLG markers, event detection, sidecars, custom timers, history, and CSV export."""
+
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+import tempfile
+import unittest
+
+from tools.can_dashboard import (
+    acceleration,
+    controller,
+    events,
+    excerpt,
+    model,
+    presets,
+    recording,
+    replay,
+    settings,
+)
+from tools.logs import mlvlg
+
+
+def _feed_group(dashboard, group, base_time):
+    snapshot = None
+    for idx, frame in enumerate(group):
+        res = dashboard.process_frame(frame, now=base_time + idx * 0.00025)
+        if res is not None:
+            snapshot = res
+    return snapshot
+
+
+class FakeClock:
+    def __init__(self, now: float = 100.0, wall: float = 1_776_000_000.0) -> None:
+        self._now = now
+        self._wall = wall
+
+    def monotonic(self) -> float:
+        return self._now
+
+    def wall_time(self) -> float:
+        return self._wall
+
+    def strftime(self, fmt: str) -> str:
+        return "2026-12-01_00-00-00"
+
+    def advance(self, seconds: float) -> float:
+        self._now += seconds
+        self._wall += seconds
+        return self._now
+
+
+class EventsAndSidecarTest(unittest.TestCase):
+    def test_sidecar_round_trip_and_merge_dedup_with_renames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rec_path = Path(directory) / "drive.trc"
+            mlg_m = events.EventRecord(1.25, "Manual", "Marker 1", source="mlg", original_label="Marker 1")
+            side_dup = events.EventRecord(1.255, "Manual", "Marker 1", source="sidecar", original_label="Marker 1")
+            side_extra = events.EventRecord(3.5, "Manual", "Pull 2", source="sidecar", original_label="Pull 2")
+            auto = events.EventRecord(2.0, "MAP", "MAP 1 to MAP 2", source="auto")
+
+            saved = events.save_sidecar(
+                rec_path,
+                [side_dup, side_extra],
+                {mlg_m.rename_key: "Renamed Pull 1"},
+            )
+            self.assertEqual(saved, Path(directory) / "drive.events.json")
+            loaded_markers, loaded_renames = events.load_sidecar(rec_path)
+            self.assertEqual(len(loaded_markers), 2)
+            self.assertEqual(loaded_renames[mlg_m.rename_key], "Renamed Pull 1")
+
+            merged = events.merge_events(
+                mlg_markers=[mlg_m],
+                sidecar_markers=loaded_markers,
+                auto_events=[auto],
+                renames=loaded_renames,
+            )
+            self.assertEqual(len(merged), 3)
+            self.assertEqual(merged[0].label, "Renamed Pull 1")
+            self.assertEqual(merged[0].source, "mlg")
+            self.assertEqual(merged[1].kind, "MAP")
+            self.assertEqual(merged[2].label, "Pull 2")
+
+    def test_time_series_buffer_window_stats_and_minmax_decimation(self):
+        buf = events.TimeSeriesBuffer(window_seconds=10.0, max_samples=500)
+        for idx in range(100):
+            t = idx * 0.2  # 0..19.8s, trims older than 9.8s
+            val = 1000.0 + (500.0 if idx == 70 else idx)
+            buf.append(t, {"rpm": val})
+        self.assertGreaterEqual(buf.earliest_time, 9.7)
+        win = buf.query(["rpm"], 10.0, 20.0, max_points=10)
+        self.assertLessEqual(len(win.times), 10)
+        # Peak at idx=70 (1500.0) must survive min/max decimation.
+        self.assertIn(1500.0, win.series["rpm"])
+        stats = buf.stats(["rpm"], 10.0, 20.0)
+        self.assertEqual(stats["rpm"].maximum, 1500.0)
+        self.assertGreater(stats["rpm"].count, 40)
+
+
+class CustomAccelerationRangesTest(unittest.TestCase):
+    def test_custom_range_60_130_and_selective_reset(self):
+        timer = acceleration.AccelerationTimer(((0.0, 100.0), (60.0, 130.0)))
+        t = 0.0
+        while t <= 16.0:
+            speed = 0.0 if t < 1.0 else min(150.0, (t - 1.0) * 10.0)
+            timer.speed(t, speed)
+            t = round(t + 0.02, 6)
+        run_60_130 = timer.run("60-130")
+        self.assertIsNotNone(run_60_130.last)
+        self.assertAlmostEqual(run_60_130.last.seconds, 7.0, places=2)
+        self.assertIsNotNone(timer.run("0-100").last)
+
+        timer.reset_results(names=("60-130",))
+        self.assertIsNone(timer.run("60-130").last)
+        self.assertIsNotNone(timer.run("0-100").last)
+
+        added = timer.ensure_ranges(((80.0, 160.0),))
+        self.assertTrue(added)
+        self.assertEqual(timer.run("80-160").start_kmh, 80.0)
+        self.assertEqual(timer.run("80-160").end_kmh, 160.0)
+
+
+class LiveMarkerReplayAndCsvExportTest(unittest.TestCase):
+    def _write_demo_mlg_with_markers_and_events(self, path: Path) -> None:
+        generator = model.DemoGenerator()
+        source = model.DashboardModel("tuning", 0x6F0, 1)
+        rec = recording.TelemetryMlgRecorder(path, "tuning", 1_776_000_000)
+        # Span 8 seconds (wave goes > 0.97 around t ~= 1.74s and 8.7s) to trigger
+        # both Knock and Rolling Launch auto-events in DemoGenerator.
+        for step in range(1, 51):
+            elapsed = (step - 1) * 0.1
+            for frame in generator.stock_context(step, elapsed):
+                source.process_frame(frame, now=elapsed)
+            _feed_group(source, generator.group(step, elapsed), elapsed)
+            rec.append(source, elapsed)
+            if step == 10:
+                rec.append_marker("Pull Start", elapsed + 0.02)
+            elif step == 30:
+                rec.append_marker("Mid Run", elapsed + 0.01)
+        summary = rec.close()
+        self.assertEqual(summary.marker_records, 2)
+
+    def test_mlg_markers_auto_events_excerpt_and_csv_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mlg_path = root / "session.mlg"
+            self._write_demo_mlg_with_markers_and_events(mlg_path)
+
+            timeline = replay.load_timeline(mlg_path, 0x6F0)
+            self.assertEqual(len(timeline.mlg_markers), 2)
+            self.assertEqual(timeline.mlg_markers[0].label, "Pull Start")
+            self.assertAlmostEqual(timeline.mlg_markers[0].time, 0.92, places=3)
+            self.assertEqual(timeline.mlg_markers[1].label, "Mid Run")
+            self.assertAlmostEqual(timeline.mlg_markers[1].time, 2.91, places=3)
+
+            kinds = {ev.kind for ev in timeline.events}
+            self.assertIn("Manual", kinds)
+            self.assertIn("Knock", kinds)
+            self.assertIn("Rolling Launch", kinds)
+
+            # Rename a marker via sidecar without mutating the .mlg file.
+            before_bytes = mlg_path.read_bytes()
+            renamed = timeline.rename_marker(timeline.mlg_markers[0], "3rd Gear WOT")
+            self.assertIsNotNone(renamed)
+            self.assertEqual(mlg_path.read_bytes(), before_bytes)
+            reloaded = replay.load_timeline(mlg_path, 0x6F0)
+            manual_labels = [ev.label for ev in reloaded.events if ev.is_manual]
+            self.assertEqual(manual_labels, ["3rd Gear WOT", "Mid Run"])
+
+            # Cut an MLG loop excerpt containing both markers; verify markers & rename survive.
+            loop_mlg = root / "loop.mlg"
+            saved_mlg = excerpt.save_excerpt(reloaded, 0.5, 3.5, loop_mlg, origin=0.5)
+            self.assertGreater(saved_mlg.records, 0)
+            loop_tl = replay.load_timeline(loop_mlg, 0x6F0)
+            self.assertEqual(len(loop_tl.mlg_markers), 2)
+            self.assertAlmostEqual(loop_tl.mlg_markers[0].time, 0.42, places=3)
+            self.assertEqual(
+                [ev.label for ev in loop_tl.events if ev.is_manual],
+                ["3rd Gear WOT", "Mid Run"],
+            )
+
+            # Export CSV loop with virtual (fx) parameters evaluated.
+            loop_csv = root / "loop.csv"
+            virtuals = presets.default_virtuals()
+            saved_csv = excerpt.save_excerpt(
+                reloaded,
+                0.5,
+                3.5,
+                loop_csv,
+                origin=0.5,
+                virtuals=virtuals,
+            )
+            self.assertGreater(saved_csv.records, 0)
+            with loop_csv.open("r", encoding="utf-8", newline="") as handle:
+                rows = list(csv.reader(handle))
+            header = rows[0]
+            self.assertEqual(header[0], "time_s")
+            self.assertIn("MAF AVG", header)
+            self.assertIn("MAF Delta", header)
+            maf_avg_idx = header.index("MAF AVG")
+            # At least one row should carry a finite numeric MAF AVG value.
+            self.assertTrue(any(row[maf_avg_idx] != "" for row in rows[1:]))
+
+    def test_controller_live_mark_now_writes_mlg_and_trc_sidecar_and_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            clock = FakeClock()
+            ctrl = controller.DashboardController(
+                clock=clock,
+                settings=settings.Settings(record_trc=True),
+            )
+            mlg_out = root / "live.mlg"
+            self.assertTrue(ctrl.start_recording(mlg_out))
+
+            generator = model.DemoGenerator()
+            origin = controller.Origin("source", 1, ctrl.generation)
+            port = ctrl.inbox.producer(origin)
+            ctrl.active_source_port = port
+            ctrl.set_source_status("connected", "test")
+            ctrl.model.clock = model.FrameClock(clock.monotonic())
+
+            for tick in range(1, 15):
+                elapsed = (tick - 1) * 0.1
+                now = clock.advance(0.1)
+                for frame in generator.stock_context(tick, elapsed):
+                    port.post(model.FrameRecord(
+                        frame.arbitration_id, frame.data, elapsed, now
+                    ))
+                for frame in generator.group(tick, elapsed):
+                    port.post(model.FrameRecord(
+                        frame.arbitration_id, frame.data, elapsed, now
+                    ))
+                ctrl.pump(now=now)
+                if tick == 6:
+                    marker = ctrl.mark_now("Peak boost")
+                    self.assertIsNotNone(marker)
+                    self.assertEqual(marker.label, "Peak boost")
+
+            # Live 30s history includes decoded and virtual fx channels.
+            win = ctrl.series_window(["rpm", "fx:maf_avg"], window_seconds=30.0)
+            self.assertGreater(len(win.times), 0)
+            self.assertTrue(any(v is not None for v in win.series["fx:maf_avg"]))
+            stats = ctrl.range_stats(["rpm"], window_seconds=30.0)
+            self.assertGreater(stats["rpm"].count, 0)
+
+            ctrl.stop_recording()
+            self.assertTrue(ctrl.drain_until_idle(timeout=5.0))
+            ctrl.close(timeout=5.0)
+
+            # Both MLG native marker and TRC sidecar JSON must exist and match.
+            self.assertTrue(mlg_out.is_file())
+            sidecar = events.sidecar_path(mlg_out.with_suffix(".trc"))
+            self.assertTrue(sidecar.is_file())
+            loaded_markers, _ = events.load_sidecar(sidecar)
+            self.assertEqual([m.label for m in loaded_markers], ["Peak boost"])
+            tl = replay.load_timeline(mlg_out, 0x6F0)
+            self.assertEqual([m.label for m in tl.mlg_markers], ["Peak boost"])
+
+
+if __name__ == "__main__":
+    unittest.main()

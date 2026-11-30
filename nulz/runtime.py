@@ -35,6 +35,13 @@ class MlgRow:
 
 
 @dataclass(frozen=True, slots=True)
+class MlgMarker:
+    recording_id: int
+    elapsed: float
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
 class FeedPacket:
     feed_id: int
     generation: int
@@ -80,7 +87,7 @@ class AsyncMlgWriter:
 
         self._lock = threading.Lock()
         self._wakeup = threading.Condition(self._lock)
-        self._rows: deque[MlgRow] = deque()
+        self._rows: deque[MlgRow | MlgMarker] = deque()
         self._finish_requested = False
         self._abort_requested = False
         self._abort_reason: str | None = None
@@ -94,7 +101,7 @@ class AsyncMlgWriter:
         )
         self.thread.start()
 
-    def try_put(self, row: MlgRow) -> TryOffer:
+    def try_put(self, row: MlgRow | MlgMarker) -> TryOffer:
         if not self._lock.acquire(blocking=False):
             return "busy"
         try:
@@ -107,6 +114,9 @@ class AsyncMlgWriter:
             return "accepted"
         finally:
             self._lock.release()
+
+    def try_put_marker(self, marker: MlgMarker) -> TryOffer:
+        return self.try_put(marker)
 
     def request_finish(self) -> None:
         with self._lock:
@@ -186,7 +196,10 @@ class AsyncMlgWriter:
                     else:
                         continue
                 try:
-                    recorder.append_values(row.values, row.elapsed)
+                    if isinstance(row, MlgMarker):
+                        recorder.append_marker(row.message, row.elapsed)
+                    else:
+                        recorder.append_values(row.values, row.elapsed)
                 except (OSError, ValueError) as error:
                     with self._lock:
                         self._closed = True
@@ -409,14 +422,24 @@ def start_excerpt_worker(
     output: Path,
     force: bool,
     port: ProducerPort,
+    virtuals: tuple = (),
+    profile: str = "tuning",
+    schema_path: Path | None = None,
 ) -> threading.Thread:
-    """Run replay excerpt export on a non-daemon worker thread."""
+    """Run replay excerpt export (MLG, TRC, candump, or CSV) on a non-daemon thread."""
 
     def _run() -> None:
         target = Path(output)
         try:
             saved = replay_excerpt.save_excerpt(
-                timeline, start, stop, target, force=force
+                timeline,
+                start,
+                stop,
+                target,
+                force=force,
+                virtuals=virtuals,
+                profile=profile,
+                schema_path=schema_path,
             )
         except (replay_excerpt.ExcerptError, OSError, ValueError) as error:
             port.post(

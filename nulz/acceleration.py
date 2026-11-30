@@ -12,11 +12,56 @@ for 2 s, exceeds its time limit, or meets a gap in the samples is discarded.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+from typing import Iterable, Sequence
 
 
 DROP_KMH = 2.0
 STALL_SECONDS = 2.0
 MAX_SAMPLE_GAP_SECONDS = 0.5
+DEFAULT_RANGES: tuple[tuple[float, float], ...] = ((0.0, 100.0), (100.0, 200.0))
+
+
+def _format_speed(value: float) -> str:
+    numeric = float(value)
+    if numeric.is_integer():
+        return str(int(numeric))
+    return f"{numeric:g}"
+
+
+def range_name(from_kmh: float, to_kmh: float) -> str:
+    """Canonical timer range label, e.g. ``0-100`` or ``60-130``."""
+    return f"{_format_speed(from_kmh)}-{_format_speed(to_kmh)}"
+
+
+def make_speed_run(
+    from_kmh: float,
+    to_kmh: float,
+    *,
+    name: str | None = None,
+    arm_below_kmh: float | None = None,
+    max_seconds: float | None = None,
+) -> "SpeedRun":
+    """Construct a SpeedRun for an arbitrary ``from_kmh < to_kmh`` interval."""
+    start = float(from_kmh)
+    end = float(to_kmh)
+    if not (math.isfinite(start) and math.isfinite(end)) or start < 0.0 or end <= start:
+        raise ValueError(f"invalid speed range: {from_kmh!r}..{to_kmh!r}")
+    label = range_name(start, end) if name is None else str(name)
+    if arm_below_kmh is None:
+        arm_below = 0.0 if start == 0.0 else max(0.0, start - 3.0)
+    else:
+        arm_below = float(arm_below_kmh)
+    if max_seconds is None:
+        if start == 0.0 and end == 100.0:
+            limit = 30.0
+        elif start == 100.0 and end == 200.0:
+            limit = 60.0
+        else:
+            limit = max(30.0, (end - start) * 0.6)
+    else:
+        limit = float(max_seconds)
+    return SpeedRun(label, start, end, arm_below, limit)
 
 
 @dataclass(frozen=True)
@@ -121,21 +166,48 @@ class SpeedRun:
 
 
 class AccelerationTimer:
-    """Run the 0-100 and 100-200 km/h timers on one speed stream."""
+    """Run arbitrary speed-interval timers on one speed stream."""
 
-    def __init__(self):
-        self.runs = (
-            SpeedRun("0-100", 0.0, 100.0, 0.0, 30.0),
-            SpeedRun("100-200", 100.0, 200.0, 97.0, 60.0),
-        )
+    def __init__(self, ranges: Sequence[tuple[float, float]] | None = None):
+        specs = DEFAULT_RANGES if ranges is None else tuple(ranges)
+        seen: set[str] = set()
+        runs: list[SpeedRun] = []
+        for start_kmh, end_kmh in specs:
+            item = make_speed_run(start_kmh, end_kmh)
+            if item.name in seen:
+                continue
+            seen.add(item.name)
+            runs.append(item)
+        self.runs: tuple[SpeedRun, ...] = tuple(runs)
+
+    @property
+    def ranges(self) -> tuple[tuple[float, float], ...]:
+        return tuple((run.start_kmh, run.end_kmh) for run in self.runs)
+
+    def ensure_ranges(self, ranges: Iterable[tuple[float, float]]) -> bool:
+        """Add any missing ``(from_kmh, to_kmh)`` intervals without resetting existing runs."""
+        existing = {run.name for run in self.runs}
+        added: list[SpeedRun] = []
+        for start_kmh, end_kmh in ranges:
+            item = make_speed_run(start_kmh, end_kmh)
+            if item.name in existing:
+                continue
+            existing.add(item.name)
+            added.append(item)
+        if not added:
+            return False
+        self.runs = (*self.runs, *added)
+        return True
 
     def speed(self, time, kmh):
         for run in self.runs:
             run.update(time, kmh)
 
-    def reset_results(self):
+    def reset_results(self, names: Iterable[str] | None = None):
+        selected = None if names is None else set(names)
         for run in self.runs:
-            run.reset_results()
+            if selected is None or run.name in selected:
+                run.reset_results()
 
     def run(self, name):
         for run in self.runs:
