@@ -1,0 +1,193 @@
+"""Toolkit-free tests for the live ROM map telemetry tracker (#224)."""
+
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+import time
+import unittest
+
+from tools.can_dashboard.controller import DashboardController
+from tools.can_dashboard.rom import (
+    RomLiveTracker,
+    RomSession,
+    default_definition_pack_path,
+    interpolate_map_output,
+    load_definition_pack,
+    project_axis,
+)
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+def _stock_rom_path(rom_label: str) -> Path:
+    registry = ROOT / "rom-images/roms.csv"
+    with registry.open(newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            if row.get("rom") == rom_label:
+                return registry.parent / row["path"]
+    raise KeyError(rom_label)
+
+
+class AxisProjectionTest(unittest.TestCase):
+    def test_ascending_axis_projects_and_clamps(self):
+        bp = [1000.0, 2000.0, 3000.0, 4000.0]
+        self.assertEqual(project_axis(500.0, bp), (0.0, 0))
+        self.assertEqual(project_axis(5000.0, bp), (3.0, 3))
+        fx, idx = project_axis(2250.0, bp)
+        self.assertAlmostEqual(fx, 1.25)
+        self.assertEqual(idx, 1)
+        fx2, idx2 = project_axis(2750.0, bp)
+        self.assertAlmostEqual(fx2, 1.75)
+        self.assertEqual(idx2, 2)
+
+    def test_descending_axis_projects_and_clamps(self):
+        bp = [100.0, 60.0, 20.0, -20.0]
+        self.assertEqual(project_axis(120.0, bp), (0.0, 0))
+        self.assertEqual(project_axis(-50.0, bp), (3.0, 3))
+        fx, idx = project_axis(40.0, bp)
+        self.assertAlmostEqual(fx, 1.5)
+        self.assertEqual(idx, 2)
+
+    def test_bilinear_map_output_interpolation(self):
+        mat = [
+            [10.0, 20.0],
+            [30.0, 50.0],
+        ]
+        self.assertAlmostEqual(interpolate_map_output(mat, 0.5, 0.5), 27.5)
+        self.assertAlmostEqual(interpolate_map_output(mat, 0.0, 0.25), 12.5)
+        self.assertAlmostEqual(interpolate_map_output(mat, 10.0, -5.0), 30.0)
+
+
+class RomLiveTrackerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.pack = load_definition_pack(default_definition_pack_path())
+        cls.jk08a_stock = _stock_rom_path("JK08A")
+
+    def test_trail_hits_overlay_and_selective_reset(self):
+        session = RomSession.open_image(self.jk08a_stock, self.pack)
+        tbl = session.definition.table_by_name("Map 1 - Exhaust CVTC Target - Main")
+        assert tbl is not None
+        tracker = RomLiveTracker(
+            session,
+            trail_length=12,
+            move_threshold=0.05,
+            hit_mode="cadence",
+            hit_interval_s=0.1,
+            default_overlay_channel="knock_timing_state",
+        )
+        tracker.watch_table(tbl.id)
+
+        x_vals = [float(v) for v in session.read_axis_values(tbl.id, "x")]
+        y_vals = [float(v) for v in session.read_axis_values(tbl.id, "y")]
+        mid_x = x_vals[4]
+        mid_y = y_vals[5]
+
+        # Feed 20 samples moving across X; bounded trail must cap at 12.
+        for i in range(20):
+            xv = x_vals[0] + (x_vals[-1] - x_vals[0]) * (i / 19.0)
+            tracker.observe(
+                {
+                    "normalized_load": xv,
+                    "stock_rpm": mid_y,
+                    "knock_timing_state": -2.0,
+                },
+                timestamp=i * 0.15,
+            )
+        state = tracker.state_for(tbl.id)
+        self.assertEqual(len(state.trail), 12)
+        self.assertIsNotNone(state.interpolated_output)
+
+        # Hold on cell (5, 4) with two distinct knock readings.
+        tracker.observe(
+            {"normalized_load": mid_x, "stock_rpm": mid_y, "knock_timing_state": -1.0},
+            timestamp=10.0,
+        )
+        tracker.observe(
+            {"normalized_load": mid_x, "stock_rpm": mid_y, "knock_timing_state": -3.0},
+            timestamp=10.2,
+        )
+        self.assertGreaterEqual(state.hits[5][4], 2)
+        self.assertAlmostEqual(state.overlay_mean(5, 4), -2.0)
+
+        # Reset trail only keeps hits & overlay intact.
+        tracker.reset(tbl.id, scope="trail")
+        self.assertEqual(len(state.trail), 0)
+        self.assertGreaterEqual(state.hits[5][4], 2)
+        self.assertAlmostEqual(state.overlay_mean(5, 4), -2.0)
+
+        # Reset hits clears hits & overlay while keeping trail if any.
+        tracker.observe(
+            {"normalized_load": mid_x, "stock_rpm": mid_y, "knock_timing_state": -1.0},
+            timestamp=11.0,
+        )
+        self.assertEqual(len(state.trail), 1)
+        tracker.reset(tbl.id, scope="hits")
+        self.assertEqual(len(state.trail), 1)
+        self.assertEqual(state.hits[5][4], 0)
+        self.assertIsNone(state.overlay_mean(5, 4))
+
+        # Seek clears trail before appending the seek target point.
+        tracker.observe(
+            {"normalized_load": x_vals[1], "stock_rpm": y_vals[1]},
+            timestamp=5.0,
+            is_seek=True,
+        )
+        self.assertEqual(len(state.trail), 1)
+        self.assertEqual((state.active_r, state.active_c), (1, 1))
+
+    def test_on_entry_hit_mode_and_custom_binding(self):
+        session = RomSession.open_image(self.jk08a_stock, self.pack)
+        tbl = session.definition.table_by_name("Map 1 - Exhaust CVTC Target - Main")
+        assert tbl is not None
+        tracker = RomLiveTracker(session, hit_mode="on_entry")
+        tracker.watch_table(tbl.id)
+        tracker.set_binding(
+            tbl.id,
+            x_channel="fx:custom_load",
+            y_channel="stock_rpm",
+            overlay_channel="knock_timing_state",
+        )
+        x_vals = [float(v) for v in session.read_axis_values(tbl.id, "x")]
+        y_vals = [float(v) for v in session.read_axis_values(tbl.id, "y")]
+        for t in (0.1, 0.2, 0.3):
+            tracker.observe(
+                {"fx:custom_load": x_vals[2], "stock_rpm": y_vals[3]},
+                timestamp=t,
+            )
+        state = tracker.state_for(tbl.id)
+        self.assertEqual(state.hits[3][2], 1)
+
+    def test_controller_live_demo_drives_tracker_without_blocking(self):
+        session = RomSession.open_image(self.jk08a_stock, self.pack)
+        tbl = session.definition.table_by_name("Map 1 - Exhaust CVTC Target - Main")
+        assert tbl is not None
+        tracker = RomLiveTracker(session)
+        tracker.watch_table(tbl.id)
+
+        controller = DashboardController(
+            profile="tuning",
+            can_id=0x6F0,
+            tick_divisor=1,
+            settings_path=None,
+        )
+        tracker.attach_controller(controller)
+        try:
+            controller.start_demo(0x6F0)
+            deadline = time.monotonic() + 2.0
+            state = tracker.state_for(tbl.id)
+            while time.monotonic() < deadline and state.active_r is None:
+                controller.pump()
+                time.sleep(0.01)
+            self.assertIsNotNone(state.active_r)
+            self.assertIsNotNone(state.active_c)
+            self.assertGreaterEqual(len(state.trail), 1)
+            self.assertGreater(state.max_hits(), 0)
+        finally:
+            tracker.detach_controller()
+            controller.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

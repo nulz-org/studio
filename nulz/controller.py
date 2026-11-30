@@ -487,6 +487,9 @@ class DashboardController:
         self._on_replay_controls = on_replay_controls
         self._on_replay_note = on_replay_note
         self._on_settings_error = on_settings_error
+        self._snapshot_listeners: list[
+            Callable[[dict[str, float], float, bool], None]
+        ] = []
 
         self.inbox = Inbox(self.clock) if inbox is None else inbox
         self.generation = 0
@@ -1380,6 +1383,10 @@ class DashboardController:
             for history in self.hero_history.values():
                 history.clear()
             self._pending_seek = None
+            if self._snapshot_listeners:
+                self._notify_snapshot_listeners(
+                    self._current_numeric_values(), pending.target, is_seek=True
+                )
             if self._on_replay_controls is not None:
                 self._on_replay_controls()
             return consumed, False, True
@@ -1431,6 +1438,12 @@ class DashboardController:
             if self.process_item(item, item_now) is not None:
                 new_snapshot = True
                 self.record_snapshot(item, item_now)
+                if self._snapshot_listeners:
+                    self._notify_snapshot_listeners(
+                        self._current_numeric_values(),
+                        timeline.times[index],
+                        is_seek=False,
+                    )
             consumed += 1
             consumed_end = index + 1
             if self._deferred_mlg_row is not None:
@@ -1917,14 +1930,22 @@ class DashboardController:
                 self.log.warning("failed to persist renamed marker sidecar: %s", error)
         return updated
 
-    def _record_live_sample(self, now: float) -> None:
-        if self.player is not None:
-            return
+    def add_snapshot_listener(
+        self, listener: Callable[[dict[str, float], float, bool], None]
+    ) -> None:
+        """Register a toolkit-free listener invoked on live snapshots, replay steps, and seeks."""
+        if listener not in self._snapshot_listeners:
+            self._snapshot_listeners.append(listener)
+
+    def remove_snapshot_listener(
+        self, listener: Callable[[dict[str, float], float, bool], None]
+    ) -> None:
+        if listener in self._snapshot_listeners:
+            self._snapshot_listeners.remove(listener)
+
+    def _current_numeric_values(self) -> dict[str, float]:
         if not hasattr(self.model, "numeric_values"):
-            return
-        if self._live_time_origin is None:
-            self._live_time_origin = now
-        sample_time = max(0.0, now - self._live_time_origin)
+            return {}
         numeric = self.model.numeric_values()
         if self.virtual_engine is not None and self.virtual_engine.keys:
             active_cfg = getattr(self.model, "page_configuration_id", None)
@@ -1936,7 +1957,26 @@ class DashboardController:
             for vkey, val in evaluated.items():
                 if val is not None and math.isfinite(val):
                     numeric[vkey] = val
+        return numeric
+
+    def _notify_snapshot_listeners(
+        self, values: dict[str, float], timestamp: float, *, is_seek: bool = False
+    ) -> None:
+        for listener in tuple(self._snapshot_listeners):
+            listener(values, timestamp, is_seek)
+
+    def _record_live_sample(self, now: float) -> None:
+        if self.player is not None:
+            return
+        if not hasattr(self.model, "numeric_values"):
+            return
+        if self._live_time_origin is None:
+            self._live_time_origin = now
+        sample_time = max(0.0, now - self._live_time_origin)
+        numeric = self._current_numeric_values()
         self.history.append(sample_time, numeric)
+        if self._snapshot_listeners:
+            self._notify_snapshot_listeners(numeric, sample_time, is_seek=False)
 
     def series_window(
         self,

@@ -1,0 +1,442 @@
+"""Toolkit-free live telemetry map tracker: crosshair, snake trail, hit counts, log average."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+import math
+from typing import Literal, Mapping, Sequence
+
+from tools.can_dashboard.rom.engine import RomSession
+
+TRAIL_LENGTH_CHOICES: tuple[int, ...] = (12, 24, 48)
+DEFAULT_TRAIL_LENGTH = 24
+DEFAULT_MOVE_THRESHOLD = 0.08
+ResetScope = Literal["trail", "hits", "all"]
+HitMode = Literal["cadence", "on_entry"]
+
+
+def project_axis(value: float, breakpoints: Sequence[float]) -> tuple[float, int]:
+    """Project ``value`` onto monotonic ascending or descending ``breakpoints``.
+
+    Returns ``(fractional_index, nearest_cell_index)`` clamped cleanly to
+    ``[0, len(breakpoints) - 1]``.
+    """
+    n = len(breakpoints)
+    if n == 0:
+        return 0.0, 0
+    if n == 1:
+        return 0.0, 0
+
+    first = float(breakpoints[0])
+    last = float(breakpoints[-1])
+    descending = last < first
+
+    if not descending:
+        if value <= first:
+            return 0.0, 0
+        if value >= last:
+            return float(n - 1), n - 1
+        for idx in range(n - 1):
+            a = float(breakpoints[idx])
+            b = float(breakpoints[idx + 1])
+            if a <= value <= b:
+                span = b - a
+                frac = 0.0 if abs(span) < 1e-12 else (value - a) / span
+                coord = idx + max(0.0, min(1.0, frac))
+                return coord, int(round(coord))
+    else:
+        if value >= first:
+            return 0.0, 0
+        if value <= last:
+            return float(n - 1), n - 1
+        for idx in range(n - 1):
+            a = float(breakpoints[idx])
+            b = float(breakpoints[idx + 1])
+            if a >= value >= b:
+                span = b - a
+                frac = 0.0 if abs(span) < 1e-12 else (value - a) / span
+                coord = idx + max(0.0, min(1.0, frac))
+                return coord, int(round(coord))
+
+    # Fallback for non-monotonic axis: pick nearest breakpoint.
+    best_idx = min(range(n), key=lambda i: abs(float(breakpoints[i]) - value))
+    return float(best_idx), best_idx
+
+
+def interpolate_map_output(
+    matrix: Sequence[Sequence[float]], fy: float, fx: float
+) -> float | None:
+    """Bilinearly (3D) or linearly (2D) interpolate ``matrix`` at ``(fy, fx)``."""
+    rows = len(matrix)
+    if rows == 0:
+        return None
+    cols = len(matrix[0])
+    if cols == 0:
+        return None
+
+    cx = max(0.0, min(float(cols - 1), float(fx)))
+    cy = max(0.0, min(float(rows - 1), float(fy)))
+    c0 = int(math.floor(cx))
+    c1 = min(cols - 1, c0 + 1)
+    r0 = int(math.floor(cy))
+    r1 = min(rows - 1, r0 + 1)
+    tx = cx - c0
+    ty = cy - r0
+
+    v00 = float(matrix[r0][c0])
+    v01 = float(matrix[r0][c1])
+    v10 = float(matrix[r1][c0])
+    v11 = float(matrix[r1][c1])
+    top = v00 + tx * (v01 - v00)
+    bot = v10 + tx * (v11 - v10)
+    return top + ty * (bot - top)
+
+
+@dataclass(frozen=True)
+class TrailPoint:
+    fx: float
+    fy: float
+    timestamp: float
+    x_val: float
+    y_val: float
+
+
+@dataclass
+class MapAxisBinding:
+    x_channel: str | None = None
+    y_channel: str | None = None
+    overlay_channel: str | None = None
+
+
+@dataclass
+class MapTrackingState:
+    table_id: str
+    rows: int
+    cols: int
+    trail_length: int = DEFAULT_TRAIL_LENGTH
+    fx: float | None = None
+    fy: float | None = None
+    x_val: float | None = None
+    y_val: float | None = None
+    active_r: int | None = None
+    active_c: int | None = None
+    interpolated_output: float | None = None
+    trail: deque[TrailPoint] = field(default_factory=lambda: deque(maxlen=DEFAULT_TRAIL_LENGTH))
+    hits: list[list[int]] = field(default_factory=list)
+    overlay_sum: list[list[float]] = field(default_factory=list)
+    overlay_count: list[list[int]] = field(default_factory=list)
+    _last_hit_time: float | None = None
+    _last_hit_cell: tuple[int, int] | None = None
+
+    def __post_init__(self) -> None:
+        if self.trail.maxlen != self.trail_length:
+            self.trail = deque(self.trail, maxlen=self.trail_length)
+        if not self.hits:
+            self.hits = [[0 for _ in range(self.cols)] for _ in range(self.rows)]
+        if not self.overlay_sum:
+            self.overlay_sum = [[0.0 for _ in range(self.cols)] for _ in range(self.rows)]
+        if not self.overlay_count:
+            self.overlay_count = [[0 for _ in range(self.cols)] for _ in range(self.rows)]
+
+    def resize_trail(self, length: int) -> None:
+        self.trail_length = max(1, int(length))
+        self.trail = deque(self.trail, maxlen=self.trail_length)
+
+    def overlay_mean(self, row: int, col: int) -> float | None:
+        count = self.overlay_count[row][col]
+        if count <= 0:
+            return None
+        return self.overlay_sum[row][col] / float(count)
+
+    def max_hits(self) -> int:
+        best = 0
+        for row in self.hits:
+            for val in row:
+                if val > best:
+                    best = val
+        return best
+
+    def reset_trail(self) -> None:
+        self.trail.clear()
+
+    def reset_hits(self) -> None:
+        for r in range(self.rows):
+            for c in range(self.cols):
+                self.hits[r][c] = 0
+                self.overlay_sum[r][c] = 0.0
+                self.overlay_count[r][c] = 0
+        self._last_hit_time = None
+        self._last_hit_cell = None
+
+
+class RomLiveTracker:
+    """Projects live CAN and Replay telemetry onto active 3D and 2D ROM maps."""
+
+    def __init__(
+        self,
+        session: RomSession | None = None,
+        *,
+        trail_length: int = DEFAULT_TRAIL_LENGTH,
+        move_threshold: float = DEFAULT_MOVE_THRESHOLD,
+        hit_mode: HitMode = "cadence",
+        hit_interval_s: float = 0.05,
+        default_overlay_channel: str | None = "knock_timing_state",
+    ) -> None:
+        self._session: RomSession | None = None
+        self._trail_length = max(1, int(trail_length))
+        self._move_threshold = max(0.0, float(move_threshold))
+        self._hit_mode: HitMode = hit_mode
+        self._hit_interval_s = max(0.0, float(hit_interval_s))
+        self._default_overlay_channel = default_overlay_channel
+        self._bindings: dict[str, MapAxisBinding] = {}
+        self._states: dict[str, MapTrackingState] = {}
+        self._tracked_tables: set[str] = set()
+        self._controller = None
+        if session is not None:
+            self.set_session(session)
+
+    @property
+    def session(self) -> RomSession | None:
+        return self._session
+
+    @property
+    def trail_length(self) -> int:
+        return self._trail_length
+
+    @property
+    def hit_mode(self) -> HitMode:
+        return self._hit_mode
+
+    def set_session(self, session: RomSession | None) -> None:
+        self._session = session
+        self._states.clear()
+        self._tracked_tables.clear()
+        self._bindings.clear()
+        if session is None:
+            return
+        for tbl in session.definition.tables:
+            if not (tbl.is_3d or tbl.is_2d):
+                continue
+            x_ch = tbl.x_axis.channel_key if tbl.x_axis is not None else None
+            y_ch = tbl.y_axis.channel_key if (tbl.is_3d and tbl.y_axis is not None) else None
+            self._bindings[tbl.id] = MapAxisBinding(
+                x_channel=x_ch,
+                y_channel=y_ch,
+                overlay_channel=self._default_overlay_channel,
+            )
+
+    def watch_table(self, table_id: str) -> MapTrackingState:
+        """Ensure ``table_id`` is actively tracked and return its state."""
+        self._tracked_tables.add(table_id)
+        return self.state_for(table_id)
+
+    def unwatch_table(self, table_id: str) -> None:
+        self._tracked_tables.discard(table_id)
+
+    def tracked_table_ids(self) -> tuple[str, ...]:
+        return tuple(sorted(self._tracked_tables))
+
+    def binding_for(self, table_id: str) -> MapAxisBinding:
+        binding = self._bindings.get(table_id)
+        if binding is None:
+            binding = MapAxisBinding(overlay_channel=self._default_overlay_channel)
+            self._bindings[table_id] = binding
+        return binding
+
+    def set_binding(
+        self,
+        table_id: str,
+        *,
+        x_channel: str | None = None,
+        y_channel: str | None = None,
+        overlay_channel: str | None = None,
+        keep_unset: bool = False,
+    ) -> MapAxisBinding:
+        cur = self.binding_for(table_id)
+        if keep_unset:
+            updated = MapAxisBinding(
+                x_channel=cur.x_channel if x_channel is None else x_channel,
+                y_channel=cur.y_channel if y_channel is None else y_channel,
+                overlay_channel=(
+                    cur.overlay_channel if overlay_channel is None else overlay_channel
+                ),
+            )
+        else:
+            updated = MapAxisBinding(
+                x_channel=x_channel,
+                y_channel=y_channel,
+                overlay_channel=overlay_channel,
+            )
+        self._bindings[table_id] = updated
+        if table_id in self._states:
+            self._states[table_id].reset_trail()
+            self._states[table_id].reset_hits()
+        return updated
+
+    def set_trail_length(self, length: int) -> None:
+        self._trail_length = max(1, int(length))
+        for state in self._states.values():
+            state.resize_trail(self._trail_length)
+
+    def set_hit_mode(self, mode: HitMode, *, interval_s: float | None = None) -> None:
+        self._hit_mode = mode
+        if interval_s is not None:
+            self._hit_interval_s = max(0.0, float(interval_s))
+
+    def state_for(self, table_id: str) -> MapTrackingState:
+        state = self._states.get(table_id)
+        if state is not None:
+            return state
+        if self._session is None:
+            raise ValueError("no ROM session is attached to RomLiveTracker")
+        tbl = self._session.table(table_id)
+        state = MapTrackingState(
+            table_id=table_id,
+            rows=tbl.rows,
+            cols=tbl.cols,
+            trail_length=self._trail_length,
+        )
+        self._states[table_id] = state
+        return state
+
+    def attach_controller(self, controller) -> None:
+        """Subscribe to a toolkit-free DashboardController for live/replay updates."""
+        if self._controller is controller:
+            return
+        self.detach_controller()
+        self._controller = controller
+        controller.add_snapshot_listener(self._on_controller_snapshot)
+
+    def detach_controller(self) -> None:
+        if self._controller is not None:
+            self._controller.remove_snapshot_listener(self._on_controller_snapshot)
+            self._controller = None
+
+    def _on_controller_snapshot(
+        self, values: dict[str, float], timestamp: float, is_seek: bool
+    ) -> None:
+        self.observe(values, timestamp, is_seek=is_seek)
+
+    def _numeric_breakpoints(
+        self, table_id: str, axis: Literal["x", "y"]
+    ) -> list[float] | None:
+        assert self._session is not None
+        raw = self._session.read_axis_values(table_id, axis)
+        try:
+            nums = [float(v) for v in raw]
+        except (TypeError, ValueError):
+            return None
+        if not nums or not all(math.isfinite(v) for v in nums):
+            return None
+        return nums
+
+    def observe(
+        self,
+        values: Mapping[str, float],
+        timestamp: float,
+        *,
+        is_seek: bool = False,
+        table_ids: Sequence[str] | None = None,
+    ) -> None:
+        """Update operating point, trail, hit counts, and overlay averages."""
+        if self._session is None:
+            return
+        targets = tuple(table_ids) if table_ids is not None else tuple(self._tracked_tables)
+        for table_id in targets:
+            tbl = self._session.table(table_id)
+            if not (tbl.is_3d or tbl.is_2d):
+                continue
+            state = self.state_for(table_id)
+            if is_seek:
+                state.reset_trail()
+                state._last_hit_time = None
+                state._last_hit_cell = None
+            binding = self.binding_for(table_id)
+            x_ch = binding.x_channel
+            if not x_ch or x_ch not in values:
+                continue
+            x_val = float(values[x_ch])
+            if not math.isfinite(x_val):
+                continue
+            x_bp = self._numeric_breakpoints(table_id, "x")
+            if x_bp is None:
+                continue
+            fx, active_c = project_axis(x_val, x_bp)
+
+            if tbl.is_3d:
+                y_ch = binding.y_channel
+                if not y_ch or y_ch not in values:
+                    continue
+                y_val = float(values[y_ch])
+                if not math.isfinite(y_val):
+                    continue
+                y_bp = self._numeric_breakpoints(table_id, "y")
+                if y_bp is None:
+                    continue
+                fy, active_r = project_axis(y_val, y_bp)
+            else:
+                y_val = 0.0
+                fy = 0.0
+                active_r = 0
+
+            matrix = self._session.read_table_matrix(table_id)
+            interp = interpolate_map_output(matrix, fy, fx)
+
+            state.fx = fx
+            state.fy = fy
+            state.x_val = x_val
+            state.y_val = y_val
+            state.active_r = active_r
+            state.active_c = active_c
+            state.interpolated_output = interp
+
+            # Append to bounded snake trail when moved beyond threshold.
+            if not state.trail:
+                state.trail.append(TrailPoint(fx, fy, timestamp, x_val, y_val))
+            else:
+                prev = state.trail[-1]
+                if math.hypot(fx - prev.fx, fy - prev.fy) >= self._move_threshold:
+                    state.trail.append(TrailPoint(fx, fy, timestamp, x_val, y_val))
+
+            # Hit counter and logged overlay average.
+            cell = (active_r, active_c)
+            record_hit = False
+            if self._hit_mode == "on_entry":
+                record_hit = cell != state._last_hit_cell
+            else:
+                if state._last_hit_time is None:
+                    record_hit = True
+                elif timestamp < state._last_hit_time:
+                    record_hit = True
+                elif (timestamp - state._last_hit_time) >= self._hit_interval_s:
+                    record_hit = True
+
+            if record_hit:
+                state.hits[active_r][active_c] += 1
+                state._last_hit_time = timestamp
+                state._last_hit_cell = cell
+                ov_ch = binding.overlay_channel
+                if ov_ch and ov_ch in values:
+                    ov_val = float(values[ov_ch])
+                    if math.isfinite(ov_val):
+                        state.overlay_sum[active_r][active_c] += ov_val
+                        state.overlay_count[active_r][active_c] += 1
+
+    def reset(
+        self,
+        table_id: str | None = None,
+        *,
+        scope: ResetScope = "all",
+    ) -> None:
+        """Reset trail, hits/overlay, or both for one table or globally."""
+        targets = (
+            [self._states[table_id]]
+            if table_id is not None and table_id in self._states
+            else list(self._states.values())
+        )
+        for state in targets:
+            if scope in ("trail", "all"):
+                state.reset_trail()
+            if scope in ("hits", "all"):
+                state.reset_hits()
