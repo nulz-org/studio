@@ -39,10 +39,13 @@ class CallbackTimerTest(unittest.TestCase):
     def dashboard(self):
         dashboard = object.__new__(app.DashboardApp)
         dashboard.closed = False
-        dashboard.inbox = app.LegacyInbox(generation=1)
+        dashboard.controller = app.DashboardController(
+            inbox=app.LegacyInbox(generation=1),
+            model=types.SimpleNamespace(process_frame=mock.Mock()),
+            configurations=None,
+        )
         dashboard.feed = None
         dashboard.recorder = None
-        dashboard.model = types.SimpleNamespace(process_frame=mock.Mock())
         dashboard.error_var = types.SimpleNamespace(set=mock.Mock())
         dashboard.root = types.SimpleNamespace(
             after=mock.Mock(), report_callback_exception=mock.Mock(),

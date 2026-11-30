@@ -44,6 +44,17 @@ from tools.can_dashboard import (
     __version__,
 )
 from tools.can_dashboard import cli as dashboard_cli
+from tools.can_dashboard.controller import (
+    CONTROL_QUEUE_SIZE,
+    PAGE_ECHO_TIMEOUT,
+    PAGE_FINAL_COMMANDS,
+    PAGE_FRAME_SPACING,
+    DashboardController,
+    PageRequest,
+    identified_rom,
+    load_configuration_frames,
+    offered_configurations,
+)
 from tools.can_dashboard import excerpt as replay_excerpt
 from tools.can_dashboard import logfile as dashboard_log
 from tools.can_dashboard import presentation as dashboard_presentation
@@ -1074,13 +1085,6 @@ THEME_ICONS = {"dark": "sun", "light": "moon"}
 PLAY_CAPTIONS = {False: "PLAY", True: "PAUSE"}
 PLAY_ICONS = {False: "play", True: "pause"}
 TAB_ICONS = {"Primary": "gauge", "Extended": "list", "Dynamic": "broadcast"}
-# The spacing of the frames of one dynamic page configuration: the ECU
-# consumes at most one control frame per 10.24 ms tick.
-PAGE_FRAME_SPACING = 0.02
-# How long after its last frame is due a configuration may take to appear in
-# the configuration byte of the dynamic page.
-PAGE_ECHO_TIMEOUT = 1.0
-CONTROL_QUEUE_SIZE = 32
 REPLAY_STEP_SECONDS = 5.0
 REPLAY_NOTE_CHARACTERS = 28
 REPLAY_FILETYPES = (
@@ -1128,146 +1132,58 @@ def format_replay_time(seconds):
     return f"{int(minutes)}:{rest:04.1f}"
 
 
-# The commands of the frame that completes a page configuration.
-PAGE_FINAL_COMMANDS = frozenset({"page-commit", "page-default"})
-
-
-@dataclass(frozen=True)
-class PageRequest:
-    """A queued configuration of the dynamic page and the monotonic time by
-    which the page must echo it.
-
-    ``final_index`` places its final frame among the final page frames that
-    the connection queues. ``committed`` marks that frame sent, and
-    ``echoed`` a snapshot after it whose configuration byte names the
-    configuration. ``resent`` marks the dashboard sending it again after an
-    ECU restart.
-    """
-
-    configuration_id: int
-    deadline: float
-    final_index: int = 0
-    committed: bool = False
-    echoed: bool = False
-    resent: bool = False
-
-
-def load_configuration_frames(path):
-    """The command frames of the dynamic page configurations, or None when
-    the file cannot be read."""
-    try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
-        return None
-
-
-def offered_configurations(labels, frames):
-    """The labels of the configurations that the page menu offers: the
-    default and every configuration that the command frames install. A
-    historical configuration of the schema has no frames."""
-    if frames is None:
-        return {}
-    installed = {
-        row["id"]
-        for row in frames.get("configurations", ())
-        if isinstance(row, dict) and type(row.get("id")) is int
-    }
-    return {
-        configuration_id: label
-        for configuration_id, label in labels.items()
-        if configuration_id == 0 or configuration_id in installed
-    }
-
-
-def identified_rom(document, calibration_ids):
-    """Match full ECU-reported calibration IDs to one exact frame document."""
-    if not isinstance(document, dict):
-        return None
-    version = document.get("schema_version")
-    if version == 2:
-        targets = document.get("targets")
-        if not isinstance(targets, dict):
-            return None
-        roms = targets.keys()
-    else:
-        roms = (document.get("rom"),)
-    matches = []
-    for rom in roms:
-        target = can_telemetry_schema.configuration_target(document, rom)
-        if target is None:
-            continue
-        known = target.get("calibration_ids", [rom] if version == 1 else [])
-        if isinstance(known, list) and any(value in known for value in calibration_ids):
-            matches.append(rom)
-    return matches[0] if len(matches) == 1 else None
-
-
 class DashboardApp:
     player = None
-    page_request = None
-    page_echo_reported = None
-    # The last nonzero configuration that the page echoed for a request of
-    # the operator on this source, the producer run and the configuration
-    # of the previous snapshot, and a restart whose page is not verified.
-    page_memory = None
-    page_memory_rom = None
-    page_run = None
-    page_echoed = None
-    page_restart = False
-    demo_source = False
-    page_rom = None
-    page_identity_pending = False
-    page_identity_valid = None
-    page_resend_pending = False
-    # The final page frames that the connection queued and that its source
-    # consumed, sent or failed.
-    page_finals_queued = 0
-    page_finals_done = 0
 
     def __init__(self, root, args):
         self.root = root
         self.args = args
-        self.inbox = LegacyInbox()
-        self.stop_event = None
-        self.worker = None
-        self.control_requests = None
-        # The source takes control frames: an active/ACK PCAN connection or
-        # the demo source.
-        self.control_active = False
         self.closed = False
-        self.source_state = "stopped"
-        self.source_detail = "not connected"
-        self.model = DashboardModel(
+        initial_model = DashboardModel(
             args.profile,
             args.can_id,
             args.tick_divisor,
             args.schema,
         )
         self.presentation = dashboard_presentation.build(
-            self.model.decoder.profile
+            initial_model.decoder.profile
         )
         self.hero_catalog, self.hero_choices = hero_catalog(self.presentation)
-        self.feed_channels = feed_channels(self.model.decoder.profile)
-        self.configuration_frames = load_configuration_frames(
-            getattr(
+        self.feed_channels = feed_channels(initial_model.decoder.profile)
+        settings_path = getattr(args, "settings", None)
+        initial_settings = dashboard_settings.load(
+            settings_path,
+            catalog=self.hero_catalog,
+            default_hero=self.presentation.default_hero,
+        )
+        self.controller = DashboardController(
+            profile=args.profile,
+            can_id=args.can_id,
+            tick_divisor=args.tick_divisor,
+            schema=args.schema,
+            configurations=getattr(
                 args,
                 "configurations",
                 can_telemetry.DEFAULT_CONFIGURATION_FRAMES,
-            )
+            ),
+            bitrate=args.bitrate,
+            reset_channel=args.reset_channel,
+            settings=initial_settings,
+            settings_path=settings_path,
+            inbox=LegacyInbox(),
+            model=initial_model,
+            log=LOG,
+            on_source_status=self._on_source_status_changed,
+            on_control_status=self._on_control_status_changed,
+            on_stream_command=self._on_stream_command_changed,
+            on_autostart_reset=self._on_autostart_reset,
         )
         self.recorder = None
         self.recording_clock = None
         self.bus_recording = BusRecording()
         self.feed = None
         self.last_ui_group = 0
-        self.stream_command = "start"
         self.source_button_active = None
-        self.settings_path = getattr(args, "settings", None)
-        self.settings = dashboard_settings.load(
-            self.settings_path,
-            catalog=self.hero_catalog,
-            default_hero=self.presentation.default_hero,
-        )
         self.feed_settings = self._launch_feed_settings()
         self.palette = PALETTES[self.settings.theme]
         self.hero_history = {}
@@ -1518,8 +1434,8 @@ class DashboardApp:
             "STREAM",
             self.toggle_stream,
             "Send START or STOP to the ECU telemetry stream",
-            icon=STREAM_ICONS[self.stream_command],
-            lit=self.stream_command == "stop",
+            icon=STREAM_ICONS[self.controller.stream_command],
+            lit=self.controller.stream_command == "stop",
         )
         header.add(self.stream_button, align="right")
         self.autostart_button = self._tool_button(
@@ -2126,25 +2042,75 @@ class DashboardApp:
         if index < len(self.tab_panels):
             self._refresh_panels(index)
 
+    @property
+    def inbox(self):
+        return self.controller.inbox
+
+    @property
+    def model(self):
+        return self.controller.model
+
+    @model.setter
+    def model(self, value):
+        self.controller.model = value
+
+    @property
+    def settings(self):
+        return self.controller.settings
+
+    @settings.setter
+    def settings(self, value):
+        self.controller.settings = value
+
+    @property
+    def settings_path(self):
+        return self.controller.settings_path
+
+    @property
+    def source_state(self):
+        return self.controller.source_state
+
+    @source_state.setter
+    def source_state(self, value):
+        self.controller.source_state = value
+
+    @property
+    def source_detail(self):
+        return self.controller.source_detail
+
+    @source_detail.setter
+    def source_detail(self, value):
+        self.controller.source_detail = value
+
+    def _on_source_status_changed(self, _state, detail):
+        source_var = getattr(self, "source_var", None)
+        if source_var is not None:
+            source_var.set(f"Source: {detail}")
+
+    def _on_control_status_changed(self, text):
+        control_var = getattr(self, "control_var", None)
+        if control_var is not None:
+            control_var.set(text)
+
+    def _on_stream_command_changed(self, command):
+        button = getattr(self, "stream_button", None)
+        if button is not None:
+            button.configure(
+                icon=STREAM_ICONS[command],
+                lit=command == "stop",
+            )
+
+    def _on_autostart_reset(self):
+        self._autostart_face = None
+        self._sync_autostart_button()
+
     def _store_settings(self, **changes):
         """Adopt changed settings and write them when a file is configured."""
-        self.settings = dashboard_settings.Settings(**{
-            "theme": self.settings.theme,
-            "hero": self.settings.hero,
-            "feed": self.settings.feed,
-            "timer": self.settings.timer,
-            "page_resend": self.settings.page_resend,
-            "record_trc": self.settings.record_trc,
-            **changes,
-        })
-        if self.settings_path is None:
-            return
-        try:
-            dashboard_settings.save(self.settings_path, self.settings)
-        except OSError as error:
+        error = self.controller.store_settings(**changes)
+        if error is not None:
             messagebox.showwarning(
                 "Settings were not saved",
-                f"{self.settings_path}\n{error}",
+                f"{self.controller.settings_path}\n{error}",
             )
 
     def toggle_record_trc(self):
@@ -2318,44 +2284,19 @@ class DashboardApp:
         ).pack(side="left", ipady=2)
         return group
 
-    def _source_emitter(self):
-        return self.inbox.emitter()
-
     def _source_capture(self):
-        generation = self.inbox.generation
+        generation = self.controller.inbox.generation
 
         def capture(frame):
-            if generation != self.inbox.generation:
+            if generation != self.controller.inbox.generation:
                 return frame
             return self.bus_recording.capture(frame)
 
         return capture
 
-    def _selected_can_id(self):
-        try:
-            return _parse_standard_can_id(self.can_id_var.get())
-        except ValueError as error:
-            self._set_source_status("error", str(error))
-            return None
-
     def _new_model(self, can_id):
-        self.model = DashboardModel(
-            self.args.profile,
-            can_id,
-            self.args.tick_divisor,
-            self.args.schema,
-        )
+        self.controller.new_model(can_id)
         self.last_ui_group = 0
-        self.inbox.reset_drops()
-        self.page_request = None
-        self.page_echo_reported = None
-        self.page_finals_queued = 0
-        self.page_finals_done = 0
-        self.page_memory = None
-        self.page_memory_rom = None
-        self.page_run = None
-        self.page_echoed = None
-        self.page_restart = False
 
     def toggle_source(self):
         if self.source_is_active():
@@ -2364,9 +2305,7 @@ class DashboardApp:
             self.start_pcan()
 
     def source_is_active(self):
-        return self.player is not None or (
-            self.worker is not None and self.worker.is_alive()
-        )
+        return self.controller.source_is_active(has_player=self.player is not None)
 
     def _sync_source_button(self):
         active = self.source_is_active()
@@ -2385,99 +2324,41 @@ class DashboardApp:
             lit=recording,
         )
 
+    def _clear_player(self):
+        self.player = None
+        self._sync_replay_bar()
+
     def start_pcan(self):
-        self.stop_source()
-        can_id = self._selected_can_id()
-        if can_id is None:
-            return
-        channel = self.channel_var.get().strip()
-        if not channel:
-            self._set_source_status("error", "PCAN channel is empty")
-            return
-        self._new_model(can_id)
-        config = PcanConfiguration(
-            channel=channel,
-            bitrate=self.args.bitrate,
-            can_id=can_id,
+        self.controller.start_pcan(
+            self.channel_var.get(),
+            self.can_id_var.get(),
             listen_only=not self.active_var.get(),
-            reset_channel=self.args.reset_channel,
+            capture=self._source_capture(),
+            on_stop_recording=self.stop_recording,
+            on_clear_player=self._clear_player,
+            on_new_model=self._new_model,
         )
-        self.stop_event = threading.Event()
-        self.control_requests = queue.Queue(maxsize=CONTROL_QUEUE_SIZE)
-        self.control_active = not config.listen_only
-        self.worker = threading.Thread(
-            target=run_pcan,
-            args=(
-                config,
-                self.stop_event,
-                self._source_emitter(),
-                self.control_requests,
-                self._source_capture(),
-            ),
-            daemon=True,
-            name="pcan-reader",
-        )
-        self._set_source_status("connecting", f"opening {channel}")
-        self.worker.start()
 
     def toggle_stream(self):
-        self.send_stream_command(self.stream_command)
+        self.controller.toggle_stream()
 
     def toggle_autostart(self):
-        enabled = self.model.telemetry_autostart_enabled
-        if enabled is None:
-            enabled = getattr(self, "_autostart_desired", False)
-        command = "autostart_off" if enabled else "autostart_on"
-        self._autostart_desired = not enabled
-        self.send_stream_command(command)
+        self.controller.toggle_autostart()
 
     def _sync_autostart_button(self):
         button = getattr(self, "autostart_button", None)
         if button is None:
             return
-        enabled = self.model.telemetry_autostart_enabled
-        saved = self.model.telemetry_autostart_saved
-        if enabled is None or saved is None:
-            text, lit = "AUTO", False
-        elif enabled:
-            text, lit = ("AUTO ON" if saved else "AUTO..."), True
-        else:
-            text, lit = ("AUTO OFF" if saved else "AUTO..."), False
-        face = (text, lit)
+        face = self.controller.autostart_face()
         if face != getattr(self, "_autostart_face", None):
             self._autostart_face = face
+            text, lit = face
             button.configure(text=text, lit=lit)
-
-    def _set_stream_command(self, command):
-        self.stream_command = command
-        self.stream_button.configure(
-            icon=STREAM_ICONS[command],
-            lit=command == "stop",
-        )
-
-    def _control_ready(self):
-        """Report whether an active PCAN connection or the demo source
-        takes control frames."""
-        if (
-            self.control_requests is None
-            or self.worker is None
-            or not self.worker.is_alive()
-        ):
-            self.control_var.set(
-                "Control error: connect PCAN or start DEMO first"
-            )
-            return False
-        if not self.control_active:
-            self.control_var.set(
-                "Control error: reconnect with ACK enabled"
-            )
-            return False
-        return True
 
     def open_page_menu(self):
         menu = tk.Menu(self.root, tearoff=False)
-        frames = self._matching_page_frames()
-        if not self.demo_source:
+        frames = self.controller.matching_page_frames()
+        if not self.controller.demo_source:
             label = "Verify ECU ROM"
             if frames is not None:
                 label += f" ({frames['rom']})"
@@ -2487,7 +2368,7 @@ class DashboardApp:
             )
         for configuration_id, label in sorted(
             offered_configurations(
-                self.model.configuration_labels, frames
+                self.controller.model.configuration_labels, frames
             ).items()
         ):
             menu.add_command(
@@ -2498,7 +2379,7 @@ class DashboardApp:
             )
         menu.add_separator()
         self.page_resend_var = tk.BooleanVar(
-            master=self.root, value=self.settings.page_resend
+            master=self.root, value=self.controller.settings.page_resend
         )
         menu.add_checkbutton(
             label="Resend after ECU restart",
@@ -2517,288 +2398,36 @@ class DashboardApp:
     def set_page_resend(self, enabled):
         """Store whether an ECU restart sends the remembered configuration
         again."""
-        self._store_settings(page_resend=bool(enabled))
-        state = "on" if enabled else "off"
-        self.control_var.set(f"Control: restart resend {state}")
-
-    def _current_page_profile(self):
-        decoder = self.model.decoder
-        last = self.model.last_snapshot_monotonic
-        timeout = max(1.0, 3 * self.model.tick_divisor * BASE_TICK_SECONDS)
-        return (
-            last is not None
-            and time.monotonic() - last <= timeout
-            and decoder.schema_verified
-            and decoder.reported_identity == decoder.expected_identity
-        )
-
-    def _matching_page_frames(self):
-        if self.demo_source:
-            rom = "JK08A"
-        elif (
-            self.page_identity_valid is not None
-            and self.page_identity_valid.is_set()
-            and self._current_page_profile()
-        ):
-            rom = self.page_rom
-        else:
-            return None
-        frames = can_telemetry_schema.configuration_target(self.configuration_frames, rom)
-        if frames is not None and frames.get("profile") == self.model.decoder.profile["name"]:
-            return frames
-        return None
-
-    def _clear_page_identity(self):
-        if self.page_identity_valid is not None:
-            self.page_identity_valid.clear()
-        self.page_identity_valid = None
-        self.page_rom = None
-        self.page_identity_pending = False
-        self.page_resend_pending = False
+        error = self.controller.set_page_resend(enabled)
+        if error is not None:
+            messagebox.showwarning(
+                "Settings were not saved",
+                f"{self.controller.settings_path}\n{error}",
+            )
 
     def verify_page_identity(self):
-        if not self._control_ready() or self.page_identity_pending:
-            return False
-        if self.page_run is None or not self._current_page_profile():
-            self.control_var.set("Control error: start the current telemetry profile before verifying ECU ROM")
-            return False
-        try:
-            self.control_requests.put_nowait(ControlRequest(
-                IDENTIFY_ECU, CALIBRATION_REQUEST_ID, CALIBRATION_REQUEST,
-                identity_run=self.page_run,
-            ))
-        except queue.Full:
-            self.control_var.set("Control error: command queue is full")
-            return False
-        self._clear_page_identity()
-        self.page_identity_pending = True
-        self.control_var.set("Control: reading ECU calibration identity")
-        return True
-
-    def _note_ecu_identity(self, identity):
-        if not self.page_identity_pending or identity.run != self.page_run:
-            return
-        self.page_identity_pending = False
-        resend, self.page_resend_pending = self.page_resend_pending, False
-        if not self._current_page_profile():
-            self.control_var.set("Control error: current telemetry identity was lost")
-            return
-        rom = identified_rom(self.configuration_frames, identity.calibration_ids)
-        if rom is None:
-            detail = ", ".join(identity.calibration_ids)
-            self.control_var.set(
-                f"Control error: no page configurations match ECU calibration {detail}"
-                if detail else "Control error: ECU calibration identity unavailable"
-            )
-            return
-        self.page_rom = rom
-        self.page_identity_valid = threading.Event()
-        self.page_identity_valid.set()
-        self.control_var.set(f"Control: ECU ROM {rom} verified")
-        if resend and self.page_memory_rom == rom and self.settings.page_resend:
-            self.send_page_configuration(self.page_memory, resent=True)
+        return self.controller.verify_page_identity()
 
     def send_page_configuration(self, configuration_id, *, resent=False):
-        """Queue the frames that install one configuration of the dynamic
-        page; the configuration byte of the page confirms it. ``resent``
-        marks the configuration that an ECU restart reset."""
-        if not self._control_ready():
-            return
-        try:
-            if self.configuration_frames is None:
-                raise ValueError("the configuration frames are not loaded")
-            document = self._matching_page_frames()
-            if document is None:
-                raise ValueError("no page configurations match a verified ECU ROM")
-            can_id, frames = can_telemetry_schema.configuration_commands(
-                document,
-                self.model.decoder.profile,
-                self.model.can_id,
-                configuration_id,
-            )
-        except ValueError as error:
-            self.control_var.set(f"Control error: {error}")
-            return
-        free = self.control_requests.maxsize - self.control_requests.qsize()
-        if free < len(frames):
-            self.control_var.set("Control error: command queue is full")
-            return
-        if configuration_id == 0:
-            self.page_memory = None
-            self.page_memory_rom = None
-        for command, payload in frames:
-            self.control_requests.put_nowait(
-                ControlRequest(
-                    command, can_id, payload, PAGE_FRAME_SPACING,
-                    identity_valid=self.page_identity_valid,
-                )
-            )
-        self.page_finals_queued += 1
-        self.page_request = PageRequest(
+        return self.controller.send_page_configuration(
             configuration_id,
-            time.monotonic()
-            + len(frames) * PAGE_FRAME_SPACING
-            + PAGE_ECHO_TIMEOUT,
-            self.page_finals_queued,
             resent=resent,
         )
-        self.page_echo_reported = None
-        label = self.model.configuration_labels[configuration_id]
-        if resent:
-            self.control_var.set(
-                f"Control: an ECU restart reset the page to Default;"
-                f" page configuration {label} resent"
-            )
-        else:
-            self.control_var.set(f"Control: page configuration {label} queued")
 
     def page_echo(self, now):
-        """The state of the requested configuration: confirmed once a
-        snapshot after its final frame echoes it, not echoed after its
-        deadline, else waiting."""
-        request = self.page_request
-        if request is None:
-            return None
-        if request.echoed:
-            return "confirmed"
-        return "not echoed" if now > request.deadline else "waiting"
-
-    def _note_page_frame(self, command, sent):
-        """Count a final page frame that the source consumed; the frame
-        commits the request whose final frame it is once it is sent.
-
-        The source reports a frame after it leaves and before the frames it
-        receives later, so a snapshot after the report follows the frame.
-        """
-        if command not in PAGE_FINAL_COMMANDS:
-            return
-        self.page_finals_done += 1
-        request = self.page_request
-        if (
-            sent
-            and request is not None
-            and request.final_index == self.page_finals_done
-        ):
-            self.page_request = replace(request, committed=True)
-
-    def _note_page_snapshot(self):
-        """Mark the committed request echoed when the configuration byte of
-        the snapshot names it."""
-        request = self.page_request
-        if (
-            request is not None
-            and request.committed
-            and not request.echoed
-            and self.model.page_configuration_id == request.configuration_id
-        ):
-            self.page_request = replace(request, echoed=True)
-            if request.configuration_id:
-                self.page_memory = request.configuration_id
-                self.page_memory_rom = self.page_rom
-
-    def _note_page_restart(self, snapshot):
-        """Send the remembered configuration again when the first verified
-        snapshot after an ECU restart echoes Default.
-
-        The ECU installs Default at every start, and a new producer run of
-        the stream marks the restart. Default within a run, which a failing
-        slot causes, is reported and not sent again.
-        """
-        run, self.page_run = self.page_run, snapshot.run
-        if run is not None and snapshot.run != run:
-            self._clear_page_identity()
-            self.page_request = None
-            self.page_restart = True
-        echoed = self.model.page_configuration_id
-        if echoed is None:
-            return
-        restarted, self.page_restart = self.page_restart, False
-        previous, self.page_echoed = self.page_echoed, echoed
-        if echoed != 0 or self.page_memory is None:
-            return
-        label = self.model.configuration_labels[self.page_memory]
-        if not restarted:
-            if previous:
-                self.control_var.set(
-                    "Control error: the ECU reset the page to Default"
-                    f" without a restart; {label} is not resent"
-                )
-            return
-        if not self.settings.page_resend:
-            self.control_var.set(
-                "Control: an ECU restart reset the page to Default;"
-                " restart resend is off"
-            )
-            return
-        if self.demo_source:
-            self.send_page_configuration(self.page_memory, resent=True)
-        elif self.page_memory_rom is not None:
-            self.page_resend_pending = self.verify_page_identity()
-
-    def _report_page_echo(self, now):
-        state = self.page_echo(now)
-        if state in (None, "waiting") or state == self.page_echo_reported:
-            return
-        self.page_echo_reported = state
-        label = self.model.configuration_labels[
-            self.page_request.configuration_id
-        ]
-        if self.page_request.resent:
-            label = f"{label} (resent)"
-        if state == "confirmed":
-            self.control_var.set(f"Control: page configuration {label} echoed")
-        else:
-            self.control_var.set(
-                f"Control error: page configuration {label} not echoed"
-            )
+        return self.controller.page_echo(now)
 
     def send_stream_command(self, command):
-        if not self._control_ready():
-            return
-        try:
-            can_id, payload = can_telemetry_schema.control_frame(
-                self.model.decoder.schema,
-                self.model.can_id,
-                command,
-            )
-            self.control_requests.put_nowait(
-                ControlRequest(command, can_id, payload)
-            )
-        except queue.Full:
-            detail = "command queue is full"
-            self.control_var.set(f"Control error: {detail}")
-            return
-        except ValueError as error:
-            detail = str(error)
-            self.control_var.set(f"Control error: {detail}")
-            return
-        self.control_var.set(f"Control: {command.upper()} queued")
+        return self.controller.send_stream_command(command)
 
     def start_demo(self):
-        self.stop_source()
-        can_id = self._selected_can_id()
-        if can_id is None:
-            return
-        self._new_model(can_id)
-        self.demo_source = True
-        self.stop_event = threading.Event()
-        self.control_requests = queue.Queue(maxsize=CONTROL_QUEUE_SIZE)
-        self.control_active = True
-        self.worker = threading.Thread(
-            target=run_demo,
-            args=(
-                can_id,
-                self.stop_event,
-                self._source_emitter(),
-                self.args.profile,
-                self.args.schema,
-                self._source_capture(),
-                self.control_requests,
-            ),
-            daemon=True,
-            name="telemetry-demo",
+        self.controller.start_demo(
+            self.can_id_var.get(),
+            capture=self._source_capture(),
+            on_stop_recording=self.stop_recording,
+            on_clear_player=self._clear_player,
+            on_new_model=self._new_model,
         )
-        self.worker.start()
 
     def select_replay(self):
         path = filedialog.askopenfilename(
@@ -2810,27 +2439,13 @@ class DashboardApp:
 
     def start_replay(self, path):
         """Load a replay file in the background, then play it."""
-        self.stop_source()
-        can_id = self._selected_can_id()
-        if can_id is None:
-            return
-        self._new_model(can_id)
-        path = Path(path)
-        self.stop_event = threading.Event()
-        self.worker = threading.Thread(
-            target=load_replay,
-            args=(
-                path,
-                can_id,
-                self.args.profile,
-                self.args.schema,
-                self._source_emitter(),
-            ),
-            daemon=True,
-            name="replay-loader",
+        self.controller.start_replay(
+            Path(path),
+            self.can_id_var.get(),
+            on_stop_recording=self.stop_recording,
+            on_clear_player=self._clear_player,
+            on_new_model=self._new_model,
         )
-        self._set_source_status("connecting", f"loading {path.name}")
-        self.worker.start()
 
     def _open_replay(self, timeline):
         self.player = ReplayPlayer(
@@ -3137,35 +2752,13 @@ class DashboardApp:
             LOG.error("recording stream close failed: %s", recorder.close_error)
 
     def stop_source(self):
-        self.stop_recording()
-        self.player = None
-        self._sync_replay_bar()
-        self.inbox.advance_generation()
-        self._clear_page_identity()
-        self.demo_source = False
-        if self.stop_event is not None:
-            self.stop_event.set()
-        if self.worker is not None and self.worker.is_alive():
-            self.worker.join(timeout=0.3)
-        self.inbox.discard_pending()
-        self.stop_event = None
-        self.worker = None
-        self.control_requests = None
-        self.control_active = False
-        self._set_stream_command("start")
-        self._autostart_desired = False
-        self._autostart_face = None
-        self._sync_autostart_button()
-        if self.source_state not in {"stopped", "error"}:
-            self._set_source_status("stopped", "source stopped")
+        self.controller.stop_source(
+            on_stop_recording=self.stop_recording,
+            on_clear_player=self._clear_player,
+        )
 
     def _set_source_status(self, state, detail):
-        if (state, detail) != (self.source_state, self.source_detail):
-            log = LOG.error if state == "error" else LOG.info
-            log("source %s: %s", state, detail)
-        self.source_state = state
-        self.source_detail = detail
-        self.source_var.set(f"Source: {detail}")
+        self.controller.set_source_status(state, detail)
 
     def _poll(self):
         if getattr(self, "closed", False):
@@ -3185,54 +2778,18 @@ class DashboardApp:
             self.root.report_callback_exception(type(error), error, error.__traceback__)
 
     def _poll_events(self):
-        now = time.monotonic()
-        new_snapshot = False
-
-        def handle_event(event):
-            nonlocal new_snapshot
-            if isinstance(event, SourceStatus):
-                self._set_source_status(event.state, event.detail)
-                if event.state == "connected":
-                    # Live frames carry source time from the moment the
-                    # source opened; the bus silence before the first frame
-                    # tells a controller start from a running stream.
-                    self.model.clock = FrameClock(now)
-                if event.state in {"stopped", "error"}:
-                    self._clear_page_identity()
-                    self.stop_recording()
-            elif isinstance(event, EcuIdentity):
-                self._note_ecu_identity(event)
-            elif isinstance(event, ControlStatus):
-                sent = event.state == "sent"
-                prefix = "Control" if sent else "Control error"
-                self.control_var.set(f"{prefix}: {event.detail}")
-                (LOG.info if sent else LOG.error)(
-                    "control %s: %s",
-                    event.command,
-                    event.detail,
-                )
-                if sent and event.command in {"start", "stop"}:
-                    self._set_stream_command(
-                        "stop" if event.command == "start" else "start"
-                    )
-                self._note_page_frame(event.command, sent)
-            elif isinstance(event, ReplayLoaded):
-                self._open_replay(event.timeline)
-            elif isinstance(event, FrameRecord):
-                snapshot = self.model.process_frame(event)
-                if self.page_identity_valid is not None and not self._current_page_profile():
-                    self._clear_page_identity()
-                if snapshot is not None:
-                    new_snapshot = True
-                    self._note_page_restart(snapshot)
-                    self._note_page_snapshot()
-                    self._record_snapshot(event, now)
-
-        self.inbox.drain(handle_event)
-        if self.player is not None:
-            new_snapshot = self._advance_replay(now) or new_snapshot
+        new_snapshot = self.controller.pump(
+            on_stop_recording=self.stop_recording,
+            on_open_replay=self._open_replay,
+            on_record_snapshot=self._record_snapshot,
+            on_advance_replay=(
+                self._advance_replay if self.player is not None else None
+            ),
+            on_publish_feed=(
+                self.feed.publish if self.feed is not None else None
+            ),
+        )
         if new_snapshot and self.feed is not None:
-            self.feed.publish(self.model)
             self.feed_var.set(f"Feed: {self.feed.status()}")
 
     def _record_snapshot(self, item, now):
@@ -3316,31 +2873,7 @@ class DashboardApp:
         return self.model.value(key)
 
     def _page_metric(self, key):
-        model = self.model
-        if key == "page_configuration":
-            return model.page_configuration_label
-        if key == "page_group":
-            if model.page_configuration_id is None:
-                return None
-            return model.page_configuration >> 7
-        if key == "page_request":
-            if self.page_request is None:
-                return None
-            label = model.configuration_labels[
-                self.page_request.configuration_id
-            ]
-            if self.page_request.resent:
-                return f"{label}, resent after restart"
-            return label
-        if key == "page_resend":
-            if not self.settings.page_resend:
-                return "off"
-            if self.page_memory is None:
-                return "on"
-            return f"on: {model.configuration_labels[self.page_memory]}"
-        if key == "page_echo":
-            return self.page_echo(time.monotonic())
-        return model.decoder.unknown_configurations
+        return self.controller.page_metric(key)
 
     @staticmethod
     def _format(metric, value):
@@ -3433,7 +2966,7 @@ class DashboardApp:
                 value if new_group and isinstance(value, (int, float)) else None,
                 now=now,
             )
-        self._report_page_echo(now)
+        self.controller.report_page_echo(now)
         self._refresh_panels(self.active_tab)
         self._refresh_timers()
         self._refresh_replay()

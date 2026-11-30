@@ -28,11 +28,14 @@ class RecordingFailureUiTest(unittest.TestCase):
             abort=mock.Mock(return_value=retained), close_error=None,
         )
         dashboard = object.__new__(app.DashboardApp)
+        dashboard.controller = app.DashboardController(
+            model=object(),
+            configurations=None,
+        )
         dashboard.recorder = recorder
         dashboard.recording_clock = types.SimpleNamespace(elapsed=mock.Mock(return_value=0.1))
         dashboard.record_var = types.SimpleNamespace(set=mock.Mock())
         dashboard._sync_record_button = mock.Mock()
-        dashboard.model = object()
         return dashboard, recorder, retained
 
     def test_append_error_reports_the_retained_path_and_stops_recording(self):
@@ -78,9 +81,12 @@ class ReceiveClockUiTest(unittest.TestCase):
                 snapshot = capture.capture(FrameRecord(0x6F0, bytes(8), 1000.01, 10.1))
                 capture.capture(FrameRecord(0x123, b"", 1000.02, 10.1))
                 dashboard = object.__new__(app.DashboardApp)
+                dashboard.controller = app.DashboardController(
+                    model=object(),
+                    configurations=None,
+                )
                 dashboard.recorder = types.SimpleNamespace(append=mock.Mock())
                 dashboard.recording_clock = clock
-                dashboard.model = object()
                 dashboard._record_snapshot(snapshot, 11.0)
                 dashboard.recorder.append.assert_called_once()
                 self.assertAlmostEqual(dashboard.recorder.append.call_args.args[1], 0.11)

@@ -67,14 +67,17 @@ class PcanReconnectTest(unittest.TestCase):
                 self.assertTrue(shutdown_entered.wait(1))
                 if stop_through_app:
                     dashboard = object.__new__(app.DashboardApp)
+                    dashboard.controller = app.DashboardController(
+                        inbox=app.LegacyInbox(generation=1),
+                        configurations=None,
+                        on_source_status=lambda _s, _d: None,
+                        on_stream_command=lambda _c: None,
+                    )
+                    dashboard.controller.source_state = "connected"
+                    dashboard.controller.stop_event = old_stop
+                    dashboard.controller.worker = old
                     dashboard.stop_recording = mock.Mock()
                     dashboard._sync_replay_bar = mock.Mock()
-                    dashboard._set_stream_command = mock.Mock()
-                    dashboard._set_source_status = mock.Mock()
-                    dashboard.inbox = app.LegacyInbox(generation=1)
-                    dashboard.source_state = "connected"
-                    dashboard.stop_event = old_stop
-                    dashboard.worker = old
                     dashboard.stop_source()
                     self.assertTrue(old.is_alive())
                 new.start()
@@ -213,7 +216,11 @@ class PcanFrameSelectionTest(unittest.TestCase):
             model.FrameRecord(0x1FFFFFFF, b"", 0.1, is_extended_id=True, is_error_frame=True),
         ]
         dashboard = object.__new__(app.DashboardApp)
-        dashboard.model = model.DashboardModel("tuning", model.DEFAULT_CAN_ID, 1)
+        dashboard.controller = app.DashboardController(
+            model=model.DashboardModel("tuning", model.DEFAULT_CAN_ID, 1),
+            inbox=app.LegacyInbox(),
+            configurations=None,
+        )
         for record in self.receive(records):
             dashboard.model.process_frame(record)
         self.assertEqual(dashboard.model.stats().error_frames, 2)
@@ -221,7 +228,6 @@ class PcanFrameSelectionTest(unittest.TestCase):
 
         dashboard.palette = app.DARK
         dashboard.source_state = "connected"
-        dashboard.inbox = app.LegacyInbox()
         dashboard.status_dot_color = None
         dashboard.status_dot = types.SimpleNamespace(configure=mock.Mock())
         dashboard.status_field = types.SimpleNamespace(set_foreground=mock.Mock())
@@ -686,19 +692,19 @@ class DemoPageTest(unittest.TestCase):
         )
 
     def test_the_demo_takes_page_control(self):
-        dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        dashboard.args = types.SimpleNamespace(profile="tuning", schema=None)
-        dashboard.stop_source = mock.Mock()
-        dashboard._selected_can_id = lambda: 0x6F0
-        dashboard._new_model = mock.Mock()
-        dashboard._source_emitter = lambda: "emit"
-        dashboard._source_capture = lambda: "capture"
-        with mock.patch.object(app.threading, "Thread") as thread:
-            dashboard.start_demo()
+        thread = mock.Mock()
+        controller = app.DashboardController(
+            profile="tuning",
+            schema=None,
+            configurations=None,
+            model=object(),
+            thread_factory=thread,
+        )
+        controller.start_demo(0x6F0, capture="capture", on_new_model=lambda _id: None)
         args = thread.call_args.kwargs["args"]
         self.assertIs(thread.call_args.kwargs["target"], app.run_demo)
-        self.assertIs(args[-1], dashboard.control_requests)
-        self.assertTrue(dashboard.control_active)
+        self.assertIs(args[-1], controller.control_requests)
+        self.assertTrue(controller.control_active)
 
 
 class PageResendTest(unittest.TestCase):
@@ -706,44 +712,45 @@ class PageResendTest(unittest.TestCase):
     again after an ECU restart of the demo source."""
 
     def setUp(self):
-        dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        dashboard.control_requests = sources.queue.Queue(
+        self.values = []
+        controller = app.DashboardController(
+            model=model.DashboardModel("tuning", 0x6F0, 1),
+            configurations=app.can_telemetry.DEFAULT_CONFIGURATION_FRAMES,
+            settings=app.dashboard_settings.Settings(),
+            settings_path=None,
+            on_control_status=self.values.append,
+        )
+        controller.control_requests = sources.queue.Queue(
             maxsize=app.CONTROL_QUEUE_SIZE
         )
-        dashboard.worker = types.SimpleNamespace(is_alive=lambda: True)
-        dashboard.control_active = True
-        dashboard.model = model.DashboardModel("tuning", 0x6F0, 1)
-        dashboard.demo_source = True
-        dashboard.configuration_frames = app.load_configuration_frames(
-            app.can_telemetry.DEFAULT_CONFIGURATION_FRAMES
-        )
-        dashboard.settings = app.dashboard_settings.Settings()
-        dashboard.settings_path = None
-        self.values = []
-        dashboard.control_var = types.SimpleNamespace(set=self.values.append)
-        self.dashboard = dashboard
+        controller.worker = types.SimpleNamespace(is_alive=lambda: True)
+        controller.control_active = True
+        controller.demo_source = True
+        self.controller = controller
         self.generator = model.DemoGenerator()
         self.tick = 0
         self.now = 0.0
         self.commands = []
 
     def run_ticks(self, ticks):
-        """Step the demo source and the dashboard handling of its control
+        """Step the demo source and the controller handling of its control
         reports and snapshots."""
-        dashboard = self.dashboard
+        controller = self.controller
         for _index in range(ticks):
             self.tick += 1
             self.now += model.BASE_TICK_SECONDS
             events = []
-            sources._demo_control(self.generator, dashboard.control_requests, events.append)
+            sources._demo_control(
+                self.generator, controller.control_requests, events.append
+            )
             for event in events:
                 self.commands.append(event.command)
-                dashboard._note_page_frame(event.command, event.state == "sent")
+                controller.note_page_frame(event.command, event.state == "sent")
             for frame in self.generator.group(self.tick, self.now):
-                snapshot = dashboard.model.process_frame(frame, now=self.now)
+                snapshot = controller.model.process_frame(frame, now=self.now)
                 if snapshot is not None:
-                    dashboard._note_page_snapshot()
-                    dashboard._note_page_restart(snapshot)
+                    controller.note_page_restart(snapshot)
+                    controller.note_page_snapshot()
 
     def restart(self):
         """Restart the ECU: Default on the page and a tick from the start."""
@@ -751,14 +758,14 @@ class PageResendTest(unittest.TestCase):
         self.tick = 0
 
     def select(self, configuration_id):
-        self.dashboard.send_page_configuration(configuration_id)
+        self.controller.send_page_configuration(configuration_id)
         self.run_ticks(20)
 
     def test_an_ecu_restart_sends_the_confirmed_configuration_once(self):
-        dashboard = self.dashboard
+        controller = self.controller
         self.select(5)
-        self.assertEqual(dashboard.page_memory, 5)
-        self.assertEqual(dashboard._page_metric("page_resend"), "on: Rolling Launch inputs")
+        self.assertEqual(controller.page_memory, 5)
+        self.assertEqual(controller.page_metric("page_resend"), "on: Rolling Launch inputs")
 
         self.restart()
         self.run_ticks(40)
@@ -769,13 +776,13 @@ class PageResendTest(unittest.TestCase):
             self.values,
         )
         self.assertEqual(self.commands.count("page-commit"), 2)
-        self.assertEqual(dashboard.model.page_configuration_id, 5)
-        self.assertEqual(dashboard.page_echo(app.time.monotonic()), "confirmed")
+        self.assertEqual(controller.model.page_configuration_id, 5)
+        self.assertEqual(controller.page_echo(app.time.monotonic()), "confirmed")
         self.assertEqual(
-            dashboard._page_metric("page_request"),
+            controller.page_metric("page_request"),
             "Rolling Launch inputs, resent after restart",
         )
-        dashboard._report_page_echo(app.time.monotonic())
+        controller.report_page_echo(app.time.monotonic())
         self.assertEqual(
             self.values[-1],
             "Control: page configuration Rolling Launch inputs (resent) echoed",
@@ -784,16 +791,16 @@ class PageResendTest(unittest.TestCase):
     def test_a_default_selection_sends_nothing_after_a_restart(self):
         self.select(4)
         self.select(0)
-        self.assertIsNone(self.dashboard.page_memory)
+        self.assertIsNone(self.controller.page_memory)
         self.restart()
         self.run_ticks(40)
         self.assertEqual(self.commands.count("page-commit"), 1)
         self.assertEqual(self.commands.count("page-default"), 1)
-        self.assertEqual(self.dashboard.model.page_configuration_id, 0)
-        self.assertEqual(self.dashboard._page_metric("page_resend"), "on")
+        self.assertEqual(self.controller.model.page_configuration_id, 0)
+        self.assertEqual(self.controller.page_metric("page_resend"), "on")
 
     def test_a_disabled_resend_reports_the_reset(self):
-        self.dashboard.set_page_resend(False)
+        self.controller.set_page_resend(False)
         self.assertEqual(self.values[-1], "Control: restart resend off")
         self.select(4)
         self.restart()
@@ -804,7 +811,7 @@ class PageResendTest(unittest.TestCase):
             "Control: an ECU restart reset the page to Default;"
             " restart resend is off",
         )
-        self.assertEqual(self.dashboard._page_metric("page_resend"), "off")
+        self.assertEqual(self.controller.page_metric("page_resend"), "off")
 
     def test_default_without_a_restart_is_reported_and_not_resent(self):
         self.select(3)
@@ -812,13 +819,13 @@ class PageResendTest(unittest.TestCase):
         # DEFAULT that the host did not send does.
         _can_id, ((_command, default),) = (
             app.can_telemetry_schema.configuration_commands(
-                self.dashboard._matching_page_frames(),
+                self.controller.matching_page_frames(),
                 self.generator.profile, 0x6F0, 0,
             )
         )
         self.generator.control(default)
         self.run_ticks(20)
-        self.assertEqual(self.dashboard.model.page_configuration_id, 0)
+        self.assertEqual(self.controller.model.page_configuration_id, 0)
         self.assertEqual(self.commands.count("page-commit"), 1)
         self.assertIn(
             "Control error: the ECU reset the page to Default without a"
@@ -827,7 +834,8 @@ class PageResendTest(unittest.TestCase):
         )
 
     def test_the_page_menu_toggles_the_resend(self):
-        dashboard = self.dashboard
+        dashboard = app.DashboardApp.__new__(app.DashboardApp)
+        dashboard.controller = self.controller
         dashboard.root = None
         dashboard.page_button = types.SimpleNamespace(
             winfo_rootx=lambda: 0, winfo_rooty=lambda: 0, winfo_height=lambda: 0
@@ -847,15 +855,15 @@ class PageResendTest(unittest.TestCase):
 
     def test_an_unechoed_request_keeps_the_confirmed_configuration(self):
         self.select(3)
-        self.dashboard.send_page_configuration(4)
+        self.controller.send_page_configuration(4)
         # The frames never reach the ECU, so the page keeps configuration 3.
-        while not self.dashboard.control_requests.empty():
-            self.dashboard.control_requests.get_nowait()
+        while not self.controller.control_requests.empty():
+            self.controller.control_requests.get_nowait()
         self.run_ticks(20)
-        self.assertEqual(self.dashboard.page_memory, 3)
+        self.assertEqual(self.controller.page_memory, 3)
         self.restart()
         self.run_ticks(40)
-        self.assertEqual(self.dashboard.model.page_configuration_id, 3)
+        self.assertEqual(self.controller.model.page_configuration_id, 3)
 
 
 class ControlPacingTest(unittest.TestCase):
@@ -925,58 +933,59 @@ class ControlPacingTest(unittest.TestCase):
 
 class DashboardPresentationTest(unittest.TestCase):
     @staticmethod
-    def control_dashboard(*, active):
-        dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        dashboard.control_requests = sources.queue.Queue(maxsize=8)
-        dashboard.worker = types.SimpleNamespace(is_alive=lambda: True)
-        dashboard.control_active = active
-        dashboard.model = types.SimpleNamespace(
-            can_id=0x6F0,
-            decoder=types.SimpleNamespace(
-                schema=app.can_telemetry.load_schema()[0]
-            ),
-        )
+    def control_controller(*, active):
         values = []
-        dashboard.control_var = types.SimpleNamespace(set=values.append)
-        return dashboard, values
+        controller = app.DashboardController(
+            model=types.SimpleNamespace(
+                can_id=0x6F0,
+                decoder=types.SimpleNamespace(
+                    schema=app.can_telemetry.load_schema()[0]
+                ),
+            ),
+            configurations=None,
+            on_control_status=values.append,
+        )
+        controller.control_requests = sources.queue.Queue(maxsize=8)
+        controller.worker = types.SimpleNamespace(is_alive=lambda: True)
+        controller.control_active = active
+        return controller, values
 
     @staticmethod
-    def page_dashboard(*, queued=0):
-        dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        dashboard.control_requests = sources.queue.Queue(
+    def page_controller(*, queued=0):
+        values = []
+        controller = app.DashboardController(
+            model=model.DashboardModel("tuning", 0x6F0, 1),
+            configurations=app.can_telemetry.DEFAULT_CONFIGURATION_FRAMES,
+            on_control_status=values.append,
+        )
+        controller.control_requests = sources.queue.Queue(
             maxsize=app.CONTROL_QUEUE_SIZE
         )
         for _index in range(queued):
-            dashboard.control_requests.put_nowait(None)
-        dashboard.worker = types.SimpleNamespace(is_alive=lambda: True)
-        dashboard.control_active = True
-        dashboard.model = model.DashboardModel("tuning", 0x6F0, 1)
-        dashboard.demo_source = True
-        dashboard.configuration_frames = app.load_configuration_frames(
-            app.can_telemetry.DEFAULT_CONFIGURATION_FRAMES
-        )
-        values = []
-        dashboard.control_var = types.SimpleNamespace(set=values.append)
-        return dashboard, values
+            controller.control_requests.put_nowait(None)
+        controller.worker = types.SimpleNamespace(is_alive=lambda: True)
+        controller.control_active = True
+        controller.demo_source = True
+        return controller, values
 
     def test_the_menu_offers_the_configurations_with_frames(self):
-        dashboard, _values = self.page_dashboard()
-        labels = dashboard.model.configuration_labels
+        controller, _values = self.page_controller()
+        labels = controller.model.configuration_labels
         self.assertEqual(sorted(labels), [0, 1, 2, 3, 4, 5, 6])
         self.assertEqual(
-            sorted(app.offered_configurations(labels, dashboard._matching_page_frames())),
+            sorted(app.offered_configurations(labels, controller.matching_page_frames())),
             [0, 3, 4, 5, 6],
         )
         self.assertEqual(app.offered_configurations(labels, None), {})
 
     def test_a_page_configuration_queues_its_spaced_frames(self):
-        dashboard, values = self.page_dashboard()
+        controller, values = self.page_controller()
 
-        dashboard.send_page_configuration(3)
+        controller.send_page_configuration(3)
 
         requests = []
-        while not dashboard.control_requests.empty():
-            requests.append(dashboard.control_requests.get_nowait())
+        while not controller.control_requests.empty():
+            requests.append(controller.control_requests.get_nowait())
         self.assertEqual(
             [request.command for request in requests],
             ["page-set"] * 4 + ["page-commit"],
@@ -989,34 +998,34 @@ class DashboardPresentationTest(unittest.TestCase):
         self.assertEqual(
             values[-1], "Control: page configuration Rolling Launch regulator queued"
         )
-        self.assertEqual(dashboard.page_request.configuration_id, 3)
+        self.assertEqual(controller.page_request.configuration_id, 3)
 
     def test_only_the_final_frame_of_the_request_commits_it(self):
-        dashboard, _values = self.page_dashboard()
-        dashboard.send_page_configuration(3)
-        dashboard.send_page_configuration(4)
-        dashboard.model.schema_verified = True
-        dashboard.model.page_configuration = 0x04
+        controller, _values = self.page_controller()
+        controller.send_page_configuration(3)
+        controller.send_page_configuration(4)
+        controller.model.schema_verified = True
+        controller.model.page_configuration = 0x04
         # The final frame of the superseded request commits nothing.
-        dashboard._note_page_frame("page-commit", True)
-        dashboard._note_page_snapshot()
-        self.assertEqual(dashboard.page_echo(0.0), "waiting")
+        controller.note_page_frame("page-commit", True)
+        controller.note_page_snapshot()
+        self.assertEqual(controller.page_echo(0.0), "waiting")
         # A final frame that fails to leave commits nothing either.
-        dashboard._note_page_frame("page-commit", False)
-        dashboard._note_page_snapshot()
-        self.assertFalse(dashboard.page_request.committed)
-        dashboard.send_page_configuration(4)
-        dashboard._note_page_frame("page-commit", True)
-        dashboard._note_page_snapshot()
-        self.assertEqual(dashboard.page_echo(0.0), "confirmed")
+        controller.note_page_frame("page-commit", False)
+        controller.note_page_snapshot()
+        self.assertFalse(controller.page_request.committed)
+        controller.send_page_configuration(4)
+        controller.note_page_frame("page-commit", True)
+        controller.note_page_snapshot()
+        self.assertEqual(controller.page_echo(0.0), "confirmed")
 
     def test_a_page_configuration_is_confirmed_by_its_echo(self):
-        dashboard, values = self.page_dashboard()
-        dashboard.send_page_configuration(4)
-        deadline = dashboard.page_request.deadline
-        self.assertEqual(dashboard.page_echo(deadline - 0.5), "waiting")
-        self.assertEqual(dashboard.page_echo(deadline + 0.1), "not echoed")
-        dashboard._report_page_echo(deadline + 0.1)
+        controller, values = self.page_controller()
+        controller.send_page_configuration(4)
+        deadline = controller.page_request.deadline
+        self.assertEqual(controller.page_echo(deadline - 0.5), "waiting")
+        self.assertEqual(controller.page_echo(deadline + 0.1), "not echoed")
+        controller.report_page_echo(deadline + 0.1)
         self.assertEqual(
             values[-1],
             "Control error: page configuration Rolling Launch actuation "
@@ -1024,53 +1033,53 @@ class DashboardPresentationTest(unittest.TestCase):
         )
         # The byte of a snapshot before the final frame leaves confirms
         # nothing.
-        dashboard.model.schema_verified = True
-        dashboard.model.page_configuration = 0x84
-        dashboard._note_page_snapshot()
-        self.assertEqual(dashboard.page_echo(deadline + 0.2), "not echoed")
+        controller.model.schema_verified = True
+        controller.model.page_configuration = 0x84
+        controller.note_page_snapshot()
+        self.assertEqual(controller.page_echo(deadline + 0.2), "not echoed")
         for _index in range(6):
-            dashboard._note_page_frame("page-set", True)
-        dashboard._note_page_frame("page-commit", True)
-        dashboard._note_page_snapshot()
-        self.assertEqual(dashboard.page_echo(deadline + 0.2), "confirmed")
-        dashboard._report_page_echo(deadline + 0.2)
+            controller.note_page_frame("page-set", True)
+        controller.note_page_frame("page-commit", True)
+        controller.note_page_snapshot()
+        self.assertEqual(controller.page_echo(deadline + 0.2), "confirmed")
+        controller.report_page_echo(deadline + 0.2)
         self.assertEqual(
             values[-1],
             "Control: page configuration Rolling Launch actuation echoed",
         )
-        self.assertEqual(dashboard._page_metric("page_group"), 1)
+        self.assertEqual(controller.page_metric("page_group"), 1)
         self.assertEqual(
-            dashboard._page_metric("page_configuration"),
+            controller.page_metric("page_configuration"),
             "Rolling Launch actuation",
         )
 
     def test_a_page_configuration_needs_room_frames_and_a_defined_id(self):
-        dashboard, values = self.page_dashboard(queued=app.CONTROL_QUEUE_SIZE - 4)
-        dashboard.send_page_configuration(3)
+        controller, values = self.page_controller(queued=app.CONTROL_QUEUE_SIZE - 4)
+        controller.send_page_configuration(3)
         self.assertEqual(values[-1], "Control error: command queue is full")
-        self.assertIsNone(dashboard.page_request)
+        self.assertIsNone(controller.page_request)
 
-        dashboard, values = self.page_dashboard()
-        dashboard.send_page_configuration(9)
+        controller, values = self.page_controller()
+        controller.send_page_configuration(9)
         self.assertEqual(values[-1], "Control error: configuration 9 is undefined")
         # A historical configuration decodes but has no frames to install.
-        dashboard.send_page_configuration(1)
+        controller.send_page_configuration(1)
         self.assertEqual(values[-1], "Control error: configuration 1 is undefined")
 
-        dashboard.configuration_frames = None
-        dashboard.send_page_configuration(3)
+        controller.configuration_frames = None
+        controller.send_page_configuration(3)
         self.assertEqual(
             values[-1], "Control error: the configuration frames are not loaded"
         )
-        self.assertTrue(dashboard.control_requests.empty())
+        self.assertTrue(controller.control_requests.empty())
 
     def test_stream_start_queues_schema_declared_control_frame(self):
-        dashboard, values = self.control_dashboard(active=True)
+        controller, values = self.control_controller(active=True)
 
-        dashboard.send_stream_command("start")
+        controller.send_stream_command("start")
 
         self.assertEqual(
-            dashboard.control_requests.get_nowait(),
+            controller.control_requests.get_nowait(),
             sources.ControlRequest(
                 "start",
                 0x6F1,
@@ -1080,16 +1089,13 @@ class DashboardPresentationTest(unittest.TestCase):
         self.assertEqual(values[-1], "Control: START queued")
 
     def test_stream_toggle_sends_the_pending_command(self):
-        dashboard, _values = self.control_dashboard(active=True)
-        dashboard.stream_command = "stop"
-        dashboard.stream_button = types.SimpleNamespace(
-            configure=lambda **options: None
-        )
+        controller, _values = self.control_controller(active=True)
+        controller.stream_command = "stop"
 
-        dashboard.toggle_stream()
+        controller.toggle_stream()
 
         self.assertEqual(
-            dashboard.control_requests.get_nowait().command,
+            controller.control_requests.get_nowait().command,
             "stop",
         )
 
@@ -1102,7 +1108,11 @@ class DashboardPresentationTest(unittest.TestCase):
         names.
         """
         dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        dashboard.inbox = app.LegacyInbox(generation=1)
+        dashboard.controller = app.DashboardController(
+            inbox=app.LegacyInbox(generation=1),
+            model=object(),
+            configurations=None,
+        )
         dashboard.recorder = None
         dashboard.feed = None
         delays = []
@@ -1134,8 +1144,6 @@ class DashboardPresentationTest(unittest.TestCase):
 
     def test_confirmed_stream_command_flips_the_button(self):
         dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        dashboard.inbox = app.LegacyInbox(generation=3)
-        dashboard.stream_command = "start"
         shown = []
         lit = []
 
@@ -1145,6 +1153,14 @@ class DashboardPresentationTest(unittest.TestCase):
 
         dashboard.stream_button = types.SimpleNamespace(configure=configure)
         dashboard.control_var = types.SimpleNamespace(set=lambda text: None)
+        dashboard.controller = app.DashboardController(
+            inbox=app.LegacyInbox(generation=3),
+            model=object(),
+            configurations=None,
+            on_control_status=dashboard._on_control_status_changed,
+            on_stream_command=dashboard._on_stream_command_changed,
+        )
+        dashboard.feed = None
         dashboard.root = types.SimpleNamespace(after=lambda *arguments: None)
         dashboard.inbox.queue.put(app.SourceEnvelope(
             3,
@@ -1157,18 +1173,21 @@ class DashboardPresentationTest(unittest.TestCase):
 
         dashboard._poll()
 
-        self.assertEqual(dashboard.stream_command, "stop")
+        self.assertEqual(dashboard.controller.stream_command, "stop")
         self.assertEqual(shown, [app.STREAM_ICONS["stop"]])
         self.assertEqual(lit, [True])
 
     def test_source_toggle_connects_and_disconnects(self):
         dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        dashboard.worker = None
+        dashboard.controller = app.DashboardController(
+            model=object(),
+            configurations=None,
+        )
         dashboard.start_pcan = mock.Mock()
         dashboard.stop_source = mock.Mock()
 
         dashboard.toggle_source()
-        dashboard.worker = types.SimpleNamespace(is_alive=lambda: True)
+        dashboard.controller.worker = types.SimpleNamespace(is_alive=lambda: True)
         dashboard.toggle_source()
 
         dashboard.start_pcan.assert_called_once_with()
@@ -1176,6 +1195,10 @@ class DashboardPresentationTest(unittest.TestCase):
 
     def test_source_button_tracks_the_running_worker(self):
         dashboard = app.DashboardApp.__new__(app.DashboardApp)
+        dashboard.controller = app.DashboardController(
+            model=object(),
+            configurations=None,
+        )
         texts = []
         lit = []
 
@@ -1185,22 +1208,22 @@ class DashboardPresentationTest(unittest.TestCase):
 
         dashboard.source_button = types.SimpleNamespace(configure=configure)
         dashboard.source_button_active = False
-        dashboard.worker = types.SimpleNamespace(is_alive=lambda: True)
+        dashboard.controller.worker = types.SimpleNamespace(is_alive=lambda: True)
 
         dashboard._sync_source_button()
         dashboard._sync_source_button()
-        dashboard.worker = None
+        dashboard.controller.worker = None
         dashboard._sync_source_button()
 
         self.assertEqual(texts, ["DISCONNECT", "CONNECT"])
         self.assertEqual(lit, [True, False])
 
     def test_stream_control_requires_active_connection(self):
-        dashboard, values = self.control_dashboard(active=False)
+        controller, values = self.control_controller(active=False)
 
-        dashboard.send_stream_command("stop")
+        controller.send_stream_command("stop")
 
-        self.assertTrue(dashboard.control_requests.empty())
+        self.assertTrue(controller.control_requests.empty())
         self.assertIn("ACK enabled", values[-1])
 
     def test_cvtc_target_labels_match_recovered_roles(self):
@@ -1243,17 +1266,24 @@ class DashboardPresentationTest(unittest.TestCase):
                 app._parse_standard_can_id(value)
 
     def test_invalid_reconnect_stops_existing_source_before_error(self):
-        dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        dashboard.can_id_var = types.SimpleNamespace(get=lambda: "invalid")
-        dashboard.stop_source = mock.Mock()
-        dashboard._set_source_status = mock.Mock()
+        statuses = []
+        controller = app.DashboardController(
+            model=object(),
+            configurations=None,
+            on_source_status=lambda state, detail: statuses.append((state, detail)),
+        )
+        stop_recording = mock.Mock()
+        controller.start_pcan(
+            "PCAN_USBBUS1",
+            "invalid",
+            listen_only=False,
+            on_stop_recording=stop_recording,
+        )
 
-        dashboard.start_pcan()
-
-        dashboard.stop_source.assert_called_once_with()
-        dashboard._set_source_status.assert_called_once_with(
-            "error",
-            "data CAN ID must be in 0x001..0x7FE",
+        stop_recording.assert_called_once_with()
+        self.assertEqual(
+            statuses[-1],
+            ("error", "data CAN ID must be in 0x001..0x7FE"),
         )
 
     def test_recording_ignores_frames_received_before_start(self):
@@ -1373,29 +1403,27 @@ class DashboardPresentationTest(unittest.TestCase):
         self.assertAlmostEqual(elapsed[2], 0.54)
 
     def test_source_emitter_rejects_events_after_generation_change(self):
-        dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        dashboard.inbox = app.LegacyInbox(maxsize=4, generation=7)
-        emit = dashboard._source_emitter()
+        inbox = app.LegacyInbox(maxsize=4, generation=7)
+        emit = inbox.emitter()
         status = sources.SourceStatus("connected", "test")
         emit(status)
-        envelope = dashboard.inbox.queue.get_nowait()
+        envelope = inbox.queue.get_nowait()
         self.assertEqual(envelope, app.SourceEnvelope(7, status))
 
-        dashboard.inbox.advance_generation()
+        inbox.advance_generation()
         emit(sources.SourceStatus("stopped", "stale"))
-        self.assertTrue(dashboard.inbox.queue.empty())
+        self.assertTrue(inbox.queue.empty())
 
     def test_source_emitter_preserves_terminal_status_when_queue_is_full(self):
-        dashboard = app.DashboardApp.__new__(app.DashboardApp)
-        dashboard.inbox = app.LegacyInbox(maxsize=1, generation=2)
-        emit = dashboard._source_emitter()
+        inbox = app.LegacyInbox(maxsize=1, generation=2)
+        emit = inbox.emitter()
         emit(model.FrameRecord(0x6F0, bytes(8)))
         status = sources.SourceStatus("error", "receive failed")
         emit(status)
 
-        envelope = dashboard.inbox.queue.get_nowait()
+        envelope = inbox.queue.get_nowait()
         self.assertEqual(envelope, app.SourceEnvelope(2, status))
-        self.assertEqual(dashboard.inbox.source_drops, 1)
+        self.assertEqual(inbox.source_drops, 1)
 
     def test_nonfinite_values_render_as_missing(self):
         metric = app.Metric("gps_lat", "GPS", "deg", 6)
@@ -1413,97 +1441,99 @@ class DashboardPresentationTest(unittest.TestCase):
 
 class PageIdentityTest(unittest.TestCase):
     def setUp(self):
-        self.dashboard, self.status = DashboardPresentationTest.page_dashboard()
-        self.dashboard.demo_source = False
-        self.dashboard.page_run = 1
-        model = self.dashboard.model
-        model.last_snapshot_monotonic = app.time.monotonic()
-        model.decoder._schema_verified = True
-        model.decoder.reported_identity = model.decoder.expected_identity
+        self.controller, self.status = DashboardPresentationTest.page_controller()
+        self.controller.demo_source = False
+        self.controller.page_run = 1
+        current_model = self.controller.model
+        current_model.last_snapshot_monotonic = app.time.monotonic()
+        current_model.decoder._schema_verified = True
+        current_model.decoder.reported_identity = current_model.decoder.expected_identity
 
     def verify(self, *calibration_ids):
-        dashboard = self.dashboard
-        self.assertTrue(dashboard.verify_page_identity())
-        request = dashboard.control_requests.get_nowait()
+        controller = self.controller
+        self.assertTrue(controller.verify_page_identity())
+        request = controller.control_requests.get_nowait()
         self.assertEqual(request.command, sources.IDENTIFY_ECU)
         self.assertEqual(request.can_id, 0x7E0)
         self.assertEqual(request.payload, bytes.fromhex("02 09 04 00 00 00 00 00"))
-        dashboard._note_ecu_identity(sources.EcuIdentity(request.identity_run, calibration_ids))
+        controller.note_ecu_identity(
+            sources.EcuIdentity(request.identity_run, calibration_ids)
+        )
 
     def test_only_the_reported_rom_supplies_frames(self):
-        dashboard = self.dashboard
-        dashboard.send_page_configuration(0)
-        dashboard.send_page_configuration(3)
-        self.assertTrue(dashboard.control_requests.empty())
+        controller = self.controller
+        controller.send_page_configuration(0)
+        controller.send_page_configuration(3)
+        self.assertTrue(controller.control_requests.empty())
         self.verify("1JK00D")
-        self.assertEqual(dashboard._matching_page_frames()["rom"], "JK00D")
+        self.assertEqual(controller.matching_page_frames()["rom"], "JK00D")
         self.assertEqual(app.offered_configurations(
-            dashboard.model.configuration_labels, dashboard._matching_page_frames(),
+            controller.model.configuration_labels, controller.matching_page_frames(),
         ), {0: "Default"})
-        dashboard.send_page_configuration(3)
-        self.assertTrue(dashboard.control_requests.empty())
-        dashboard.send_page_configuration(0)
-        self.assertEqual(dashboard.control_requests.get_nowait().command, "page-default")
+        controller.send_page_configuration(3)
+        self.assertTrue(controller.control_requests.empty())
+        controller.send_page_configuration(0)
+        self.assertEqual(controller.control_requests.get_nowait().command, "page-default")
 
         self.verify("1JK08A")
-        dashboard.send_page_configuration(3)
-        frames = dashboard._matching_page_frames()["configurations"][0]["frames"]
+        controller.send_page_configuration(3)
+        frames = controller.matching_page_frames()["configurations"][0]["frames"]
         self.assertEqual(
-            [dashboard.control_requests.get_nowait().payload for _ in frames],
+            [controller.control_requests.get_nowait().payload for _ in frames],
             [bytes.fromhex(frame) for frame in frames],
         )
 
     def test_unknown_ambiguous_or_missing_documents_refuse_even_default(self):
-        dashboard = self.dashboard
+        controller = self.controller
         for ids in ((), ("UNKNOWN",), ("prefix-JK08A",), ("JK08A", "JK00D")):
             with self.subTest(ids=ids):
                 self.verify(*ids)
-                dashboard.send_page_configuration(0)
-                self.assertTrue(dashboard.control_requests.empty())
-        dashboard.configuration_frames = dashboard.configuration_frames["targets"]["JK08A"]
+                controller.send_page_configuration(0)
+                self.assertTrue(controller.control_requests.empty())
+        controller.configuration_frames = controller.configuration_frames["targets"]["JK08A"]
         self.verify("JK00D")
-        dashboard.send_page_configuration(0)
-        self.assertTrue(dashboard.control_requests.empty())
+        controller.send_page_configuration(0)
+        self.assertTrue(controller.control_requests.empty())
         self.verify("JK08A")
-        self.assertEqual(dashboard._matching_page_frames()["rom"], "JK08A")
+        self.assertEqual(controller.matching_page_frames()["rom"], "JK08A")
 
     def test_wire_mismatch_and_a_stale_snapshot_block_transmission(self):
         self.verify("JK08A")
-        dashboard = self.dashboard
-        decoder = dashboard.model.decoder
+        controller = self.controller
+        decoder = controller.model.decoder
         decoder.reported_identity = (0, 0, 0)
-        dashboard.send_page_configuration(3)
-        self.assertTrue(dashboard.control_requests.empty())
+        controller.send_page_configuration(3)
+        self.assertTrue(controller.control_requests.empty())
         decoder.reported_identity = decoder.expected_identity
-        dashboard.model.last_snapshot_monotonic -= 2
-        dashboard.send_page_configuration(3)
-        self.assertTrue(dashboard.control_requests.empty())
+        controller.model.last_snapshot_monotonic -= 2
+        controller.send_page_configuration(3)
+        self.assertTrue(controller.control_requests.empty())
 
     def test_restart_revokes_pending_frames_and_resends_only_to_the_same_rom(self):
-        dashboard = self.dashboard
-        dashboard.settings = app.dashboard_settings.Settings()
+        controller = self.controller
+        controller.settings = app.dashboard_settings.Settings()
         self.verify("JK08A")
-        dashboard.send_page_configuration(3)
-        queued = dashboard.control_requests.get_nowait()
-        while not dashboard.control_requests.empty():
-            dashboard.control_requests.get_nowait()
-        dashboard.page_memory, dashboard.page_memory_rom = 3, "JK08A"
-        dashboard.model.schema_verified = True
-        dashboard.model.page_configuration = 0
-        dashboard._note_page_restart(types.SimpleNamespace(run=2))
+        controller.send_page_configuration(3)
+        queued = controller.control_requests.get_nowait()
+        while not controller.control_requests.empty():
+            controller.control_requests.get_nowait()
+        controller.page_memory, controller.page_memory_rom = 3, "JK08A"
+        controller.model.schema_verified = True
+        controller.model.page_configuration = 0
+        controller.note_page_restart(types.SimpleNamespace(run=2))
         self.assertFalse(queued.identity_valid.is_set())
-        self.assertIsNone(dashboard.page_request)
-        self.assertEqual(dashboard.control_requests.get_nowait().identity_run, 2)
-        dashboard._note_ecu_identity(sources.EcuIdentity(1, ("JK08A",)))
-        self.assertIsNone(dashboard.page_rom)
-        dashboard._note_ecu_identity(sources.EcuIdentity(2, ("JK00D",)))
-        self.assertTrue(dashboard.control_requests.empty())
+        self.assertIsNone(controller.page_request)
+        self.assertEqual(controller.control_requests.get_nowait().identity_run, 2)
+        controller.note_ecu_identity(sources.EcuIdentity(1, ("JK08A",)))
+        self.assertIsNone(controller.page_rom)
+        controller.note_ecu_identity(sources.EcuIdentity(2, ("JK00D",)))
+        self.assertTrue(controller.control_requests.empty())
 
-        dashboard._note_page_restart(types.SimpleNamespace(run=3))
-        self.assertEqual(dashboard.control_requests.get_nowait().identity_run, 3)
-        dashboard._note_ecu_identity(sources.EcuIdentity(3, ("JK08A",)))
-        self.assertTrue(dashboard.page_request.resent)
-        self.assertGreater(dashboard.control_requests.qsize(), 1)
+        controller.note_page_restart(types.SimpleNamespace(run=3))
+        self.assertEqual(controller.control_requests.get_nowait().identity_run, 3)
+        controller.note_ecu_identity(sources.EcuIdentity(3, ("JK08A",)))
+        self.assertTrue(controller.page_request.resent)
+        self.assertGreater(controller.control_requests.qsize(), 1)
 
 
 class CalibrationReadTest(unittest.TestCase):
