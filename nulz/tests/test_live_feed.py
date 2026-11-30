@@ -6,11 +6,8 @@ import tempfile
 import types
 import unittest
 
-from tools.can_dashboard import live_feed, model
-from tools.can_dashboard.tests.tk_support import application_for_tests
+from tools.can_dashboard import cli, live_feed, model
 from tools.logs import can_telemetry
-
-app = application_for_tests()
 
 
 def verified_model():
@@ -384,12 +381,12 @@ class PluginFileTest(unittest.TestCase):
 
 class DashboardArgumentsTest(unittest.TestCase):
     def test_feed_is_off_by_default(self):
-        args = app.build_parser().parse_args([])
+        args = cli.build_parser().parse_args([])
         self.assertIsNone(args.publish_udp)
 
     def test_the_load_reference_is_not_an_argument(self):
         with self.assertRaises(SystemExit):
-            app.build_parser().parse_args(["--bfs-reference", "27226"])
+            cli.build_parser().parse_args(["--bfs-reference", "27226"])
 
     def test_invalid_overrides_are_rejected_before_the_window_opens(self):
         for argv in (
@@ -397,7 +394,7 @@ class DashboardArgumentsTest(unittest.TestCase):
             ["--publish-udp", "host:"],
         ):
             with self.assertRaises(SystemExit):
-                app.main(argv)
+                cli.main(argv, launch=lambda _plan: self.fail("GUI should not launch"))
 
 
 if __name__ == "__main__":

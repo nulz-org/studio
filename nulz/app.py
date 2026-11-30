@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 from collections import deque
 from dataclasses import dataclass, replace
 import json
@@ -14,13 +13,29 @@ import signal
 import sys
 import threading
 import time
-import tkinter as tk
-from tkinter import filedialog, font as tkfont, messagebox, ttk
-
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+if __name__ == "__main__":
+    from tools.can_dashboard import cli as dashboard_cli
+
+    def _launch_from_main(plan):
+        from tools.can_dashboard import app as dashboard_app
+
+        return dashboard_app._launch_tk(plan)
+
+    raise SystemExit(
+        dashboard_cli.main(
+            launch=_launch_from_main,
+            platform=sys.platform,
+            description=__doc__,
+        )
+    )
+
+import tkinter as tk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 from tools.can_dashboard import (
     PRODUCT_NAME,
@@ -28,6 +43,7 @@ from tools.can_dashboard import (
     PRODUCT_SLUG,
     __version__,
 )
+from tools.can_dashboard import cli as dashboard_cli
 from tools.can_dashboard import excerpt as replay_excerpt
 from tools.can_dashboard import logfile as dashboard_log
 from tools.can_dashboard import presentation as dashboard_presentation
@@ -253,14 +269,7 @@ class SourceEnvelope:
     event: SourceStatus | ControlStatus | EcuIdentity | FrameRecord | ReplayLoaded
 
 
-def _parse_standard_can_id(value: str) -> int:
-    try:
-        can_id = int(value, 0)
-    except (TypeError, ValueError) as error:
-        raise ValueError("data CAN ID must be in 0x001..0x7FE") from error
-    if not 1 <= can_id <= 0x7FE:
-        raise ValueError("data CAN ID must be in 0x001..0x7FE")
-    return can_id
+_parse_standard_can_id = dashboard_cli.parse_standard_can_id
 
 
 RUN_METRICS = {"zero_to_100_s": "0-100", "hundred_to_200_s": "100-200"}
@@ -3519,162 +3528,14 @@ def install_close_signals(root, dashboard):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--version",
-        action="version",
-        version=f"%(prog)s {__version__}",
+    return dashboard_cli.build_parser(
+        platform=sys.platform,
+        description=__doc__,
     )
-    parser.add_argument("--channel", default="PCAN_USBBUS1")
-    parser.add_argument("--bitrate", type=int, default=DEFAULT_BITRATE)
-    parser.add_argument("--can-id", type=lambda value: int(value, 0), default=DEFAULT_CAN_ID)
-    parser.add_argument(
-        "--schema",
-        type=Path,
-        default=can_telemetry.DEFAULT_SCHEMA,
-        help="ROM-neutral telemetry wire-schema JSON",
-    )
-    parser.add_argument(
-        "--configurations",
-        type=Path,
-        default=can_telemetry.DEFAULT_CONFIGURATION_FRAMES,
-        help="command frames of the dynamic page configurations of the ROM",
-    )
-    parser.add_argument("--profile", default="tuning")
-    parser.add_argument("--tick-divisor", type=int, default=1)
-    parser.add_argument(
-        "--listen-only",
-        action="store_true",
-        help="open PCAN without transmission or ACK participation",
-    )
-    parser.add_argument(
-        "--reset-channel",
-        action=argparse.BooleanOptionalAction,
-        default=sys.platform == "darwin",
-        help="release the PCAN-Basic channel before and after use (default on macOS)",
-    )
-    parser.add_argument("--demo", action="store_true")
-    parser.add_argument(
-        "--smoke-test",
-        action="store_true",
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        "--pcan-driver-check",
-        action="store_true",
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        "--settings",
-        type=Path,
-        help="presentation settings file (default: the per-user file)",
-    )
-    parser.add_argument(
-        "--log-file",
-        type=Path,
-        help="log file of this run (default: the per-user file beside the "
-        "settings file)",
-    )
-    parser.add_argument(
-        "--no-log-file",
-        action="store_true",
-        help="run without a log file",
-    )
-    parser.add_argument("--replay", type=Path)
-    parser.add_argument("--replay-speed", type=float, default=1.0)
-    parser.add_argument(
-        "--replay-loop",
-        action="store_true",
-        help="repeat the replay from its start when it ends",
-    )
-    parser.add_argument("--no-auto-connect", action="store_true")
-    parser.add_argument(
-        "--record",
-        type=Path,
-        help="start MLVLG recording to this new file",
-    )
-    parser.add_argument(
-        "--recover-recording", type=Path,
-        help="recover the validated prefix of an unfinished MLVLG recording without opening the dashboard",
-    )
-    parser.add_argument(
-        "--recovery-output", type=Path,
-        help="new destination for --recover-recording; the source is retained",
-    )
-    parser.add_argument(
-        "--publish-udp",
-        metavar="[HOST:]PORT",
-        help="send live engineering values to this UDP endpoint in this run, "
-        "whatever the stored feed setting says",
-    )
-    return parser
 
 
-def main(argv=None):
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    if (args.recover_recording is None) != (args.recovery_output is None):
-        parser.error("--recover-recording and --recovery-output are required together")
-    if args.recover_recording is not None and (
-        args.record is not None or args.replay is not None or args.demo or args.publish_udp is not None
-        or args.pcan_driver_check or args.smoke_test
-    ):
-        parser.error("recording recovery cannot be combined with live, replay or diagnostic modes")
-    if args.bitrate <= 0:
-        raise SystemExit("bitrate must be positive")
-    if not 1 <= args.can_id <= 0x7FE:
-        raise SystemExit("data CAN ID must be in 0x001..0x7FE")
-    if not 1 <= args.tick_divisor <= 0xFF:
-        raise SystemExit("tick divisor must be in 1..255")
-    if not math.isfinite(args.replay_speed) or args.replay_speed <= 0:
-        raise SystemExit("replay speed must be positive")
-    try:
-        if args.publish_udp is not None:
-            args.publish_udp = parse_endpoint(args.publish_udp)
-    except ValueError as error:
-        raise SystemExit(str(error)) from error
-    if args.pcan_driver_check:
-        from tools.can_dashboard.sources import _check_pcan_driver
-
-        _check_pcan_driver()
-        return 0
-    if args.smoke_test:
-        args.demo = True
-        args.no_auto_connect = True
-        args.settings = None
-        args.no_log_file = True
-    elif args.settings is None:
-        args.settings = dashboard_settings.default_path(
-            PRODUCT_NAME,
-            PRODUCT_SLUG,
-        )
-    if args.no_log_file:
-        args.log_file = None
-    else:
-        if args.log_file is None:
-            args.log_file = dashboard_log.default_path(
-                PRODUCT_NAME,
-                PRODUCT_SLUG,
-            )
-        dashboard_log.configure(args.log_file)
-    if args.recover_recording is not None:
-        try:
-            recovered = recover_recording(args.recover_recording, args.recovery_output)
-        except (OSError, ValueError) as error:
-            LOG.error("recovery failed; source retained at %s: %s", args.recover_recording, error)
-            raise SystemExit(str(error)) from error
-        detail = (
-            f"{recovered.excluded_bytes} damaged trailing bytes excluded"
-            if recovered.tail_error is not None
-            else "capture completeness is unknown"
-        )
-        message = (
-            f"Recovered prefix: {recovered.validation.data_records} valid records to {recovered.output}; "
-            f"{detail}; source retained at {recovered.source}"
-        )
-        LOG.warning(message)
-        print(message)
-        return 0
+def _launch_tk(plan: dashboard_cli.LaunchDashboard) -> int:
+    args = plan.to_namespace()
     root = tk.Tk()
     unhandled_errors = dashboard_log.install_hooks(LOG, root)
     LOG.info(
@@ -3696,15 +3557,20 @@ def main(argv=None):
             time.monotonic()
         ).completed_groups
         dashboard.close()
-        if unhandled_errors.failed:
-            raise SystemExit("dashboard smoke test reported an unhandled exception")
-        if completed_groups == 0:
-            raise SystemExit("dashboard smoke test received no complete groups")
-        return 0
+        return dashboard_cli.evaluate_smoke_result(
+            unhandled_failed=unhandled_errors.failed,
+            completed_groups=completed_groups,
+        )
     root.mainloop()
     dashboard.close()
     return 0
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+def main(argv=None):
+    return dashboard_cli.main(
+        argv,
+        launch=_launch_tk,
+        platform=sys.platform,
+        description=__doc__,
+        log=LOG,
+    )
