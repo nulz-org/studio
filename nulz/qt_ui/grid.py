@@ -428,6 +428,8 @@ class WorkspaceGridCanvas(QWidget):
     channel_dropped_on_widget = Signal(str, str, QPoint)
     channel_dropped_on_canvas = Signal(str, int, int)
     widget_options_updated = Signal(str, dict)
+    color_pick_requested = Signal(str)
+    plot_seek_requested = Signal(float)
 
     def __init__(
         self,
@@ -503,6 +505,10 @@ class WorkspaceGridCanvas(QWidget):
             card.selected_changed.connect(self.select_widget)
             card.channel_dropped.connect(self.channel_dropped_on_widget.emit)
             card.options_updated.connect(self.widget_options_updated.emit)
+            if hasattr(card, "color_pick_requested"):
+                card.color_pick_requested.connect(self.color_pick_requested.emit)
+            if hasattr(card, "seek_requested"):
+                card.seek_requested.connect(self.plot_seek_requested.emit)
             card.show()
             self._cards[spec.id] = card
         if self._selected_id not in keep_ids:

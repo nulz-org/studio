@@ -1,0 +1,335 @@
+"""Two-pane Virtual Parameters (fx) editor dialog with live formula validation and preview."""
+
+from __future__ import annotations
+
+import uuid
+
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QSpinBox,
+    QSplitter,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from tools.can_dashboard.channels import ChannelCatalog, sanitize_alias
+from tools.can_dashboard.controller import DashboardController
+from tools.can_dashboard.virtuals import (
+    VirtualEngine,
+    VirtualParam,
+    evaluate_compiled,
+)
+
+OPERATOR_CHIPS: tuple[tuple[str, str], ...] = (
+    ("abs()", "abs()"),
+    ("avg(a, b)", "avg(, )"),
+    ("min(a, b)", "min(, )"),
+    ("max(a, b)", "max(, )"),
+    ("clamp(x, lo, hi)", "clamp(, 0, 100)"),
+    ("if(c, a, b)", "if( > 0, , )"),
+    ("B1 - B2", "( - )"),
+)
+
+
+class VirtualsDialog(QDialog):
+    """Two-pane editor for ``fx:`` virtual parameters with live validation and preview."""
+
+    def __init__(
+        self,
+        *,
+        controller: DashboardController,
+        base_catalog: ChannelCatalog,
+        virtuals: tuple[VirtualParam, ...],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Virtual Parameters (fx)")
+        self.setMinimumSize(720, 480)
+        self._controller = controller
+        self._base_catalog = base_catalog
+        self._params: list[VirtualParam] = list(virtuals)
+        self._current_index: int = -1
+        self._loading_form = False
+        self.result_virtuals: tuple[VirtualParam, ...] | None = None
+
+        root = QVBoxLayout(self)
+        root.setSpacing(8)
+
+        splitter = QSplitter(self)
+        # Left pane: list + CRUD buttons
+        left = QWidget(splitter)
+        lbox = QVBoxLayout(left)
+        lbox.setContentsMargins(0, 0, 4, 0)
+        lbox.addWidget(QLabel("Virtual Parameters"))
+        self.list_widget = QListWidget(left)
+        self.list_widget.currentRowChanged.connect(self._on_select_row)
+        lbox.addWidget(self.list_widget, 1)
+
+        lbtns = QHBoxLayout()
+        self.add_btn = QPushButton("Add")
+        self.add_btn.clicked.connect(self._add_param)
+        self.dup_btn = QPushButton("Duplicate")
+        self.dup_btn.clicked.connect(self._duplicate_param)
+        self.del_btn = QPushButton("Delete")
+        self.del_btn.clicked.connect(self._delete_param)
+        lbtns.addWidget(self.add_btn)
+        lbtns.addWidget(self.dup_btn)
+        lbtns.addWidget(self.del_btn)
+        lbox.addLayout(lbtns)
+
+        # Right pane: form + operator chips + alias picker + live preview
+        right = QWidget(splitter)
+        rbox = QVBoxLayout(right)
+        rbox.setContentsMargins(6, 0, 0, 0)
+        rbox.setSpacing(6)
+
+        form = QFormLayout()
+        self.name_edit = QLineEdit()
+        self.alias_edit = QLineEdit()
+        self.unit_edit = QLineEdit()
+        self.digits_spin = QSpinBox()
+        self.digits_spin.setRange(0, 6)
+        self.desc_edit = QLineEdit()
+        form.addRow("Name", self.name_edit)
+        form.addRow("Alias (fx:<alias>)", self.alias_edit)
+        form.addRow("Unit", self.unit_edit)
+        form.addRow("Digits", self.digits_spin)
+        form.addRow("Description", self.desc_edit)
+        rbox.addLayout(form)
+
+        # Channel alias insert picker
+        insert_row = QHBoxLayout()
+        insert_row.addWidget(QLabel("Insert channel"))
+        self.channel_picker = QComboBox()
+        for spec in base_catalog:
+            if spec.numeric:
+                self.channel_picker.addItem(f"{spec.label} [{spec.alias}]", spec.alias)
+        insert_row.addWidget(self.channel_picker, 1)
+        insert_btn = QPushButton("Insert")
+        insert_btn.clicked.connect(self._insert_selected_channel)
+        insert_row.addWidget(insert_btn)
+        rbox.addLayout(insert_row)
+
+        # Operator / template chips
+        chips_row = QHBoxLayout()
+        chips_row.setSpacing(4)
+        for caption, snippet in OPERATOR_CHIPS:
+            chip = QPushButton(caption)
+            chip.setFixedHeight(22)
+            chip.clicked.connect(lambda _c=False, sn=snippet: self._insert_snippet(sn))
+            chips_row.addWidget(chip)
+        chips_row.addStretch(1)
+        rbox.addLayout(chips_row)
+
+        rbox.addWidget(QLabel("Formula"))
+        self.formula_edit = QTextEdit()
+        self.formula_edit.setMaximumHeight(90)
+        self.formula_edit.setPlaceholderText("e.g. (mafb1 + mafb2) / 2")
+        rbox.addWidget(self.formula_edit)
+
+        self.validation_label = QLabel("")
+        self.validation_label.setWordWrap(True)
+        rbox.addWidget(self.validation_label)
+
+        self.preview_label = QLabel("")
+        self.preview_label.setWordWrap(True)
+        self.preview_label.setProperty("role", "muted")
+        rbox.addWidget(self.preview_label)
+        rbox.addStretch(1)
+
+        splitter.addWidget(left)
+        splitter.addWidget(right)
+        splitter.setSizes([220, 480])
+        root.addWidget(splitter, 1)
+
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        self.save_btn = QPushButton("Save & Apply")
+        self.save_btn.setProperty("accent", "true")
+        self.save_btn.clicked.connect(self._on_save)
+        footer.addWidget(cancel_btn)
+        footer.addWidget(self.save_btn)
+        root.addLayout(footer)
+
+        for widget in (self.name_edit, self.alias_edit, self.unit_edit, self.desc_edit):
+            widget.textChanged.connect(self._on_form_edited)
+        self.digits_spin.valueChanged.connect(self._on_form_edited)
+        self.formula_edit.textChanged.connect(self._on_form_edited)
+
+        self._rebuild_list(select_row=0 if self._params else -1)
+
+    def _rebuild_list(self, select_row: int) -> None:
+        self.list_widget.blockSignals(True)
+        self.list_widget.clear()
+        for param in self._params:
+            self.list_widget.addItem(QListWidgetItem(f"{param.name}  ({param.key})"))
+        self.list_widget.blockSignals(False)
+        if 0 <= select_row < len(self._params):
+            self.list_widget.setCurrentRow(select_row)
+            self._load_param(select_row)
+        else:
+            self._current_index = -1
+            self._clear_form()
+
+    def _clear_form(self) -> None:
+        self._loading_form = True
+        self.name_edit.setText("")
+        self.alias_edit.setText("")
+        self.unit_edit.setText("")
+        self.digits_spin.setValue(2)
+        self.desc_edit.setText("")
+        self.formula_edit.setPlainText("")
+        self.validation_label.setText("Click Add to create a virtual parameter.")
+        self.preview_label.setText("")
+        self._loading_form = False
+
+    def _load_param(self, index: int) -> None:
+        self._current_index = index
+        param = self._params[index]
+        self._loading_form = True
+        self.name_edit.setText(param.name)
+        self.alias_edit.setText(param.effective_alias)
+        self.unit_edit.setText(param.unit)
+        self.digits_spin.setValue(param.digits)
+        self.desc_edit.setText(param.description)
+        self.formula_edit.setPlainText(param.formula)
+        self._loading_form = False
+        self._validate_and_preview()
+
+    def _on_select_row(self, row: int) -> None:
+        if 0 <= row < len(self._params):
+            self._load_param(row)
+        else:
+            self._current_index = -1
+            self._clear_form()
+
+    def _on_form_edited(self) -> None:
+        if self._loading_form or not (0 <= self._current_index < len(self._params)):
+            return
+        cur = self._params[self._current_index]
+        name = self.name_edit.text().strip() or cur.name
+        alias_raw = self.alias_edit.text().strip() or sanitize_alias(name)
+        alias = sanitize_alias(alias_raw)
+        updated = VirtualParam(
+            id=cur.id,
+            name=name,
+            formula=self.formula_edit.toPlainText().strip(),
+            alias=alias,
+            unit=self.unit_edit.text().strip(),
+            digits=int(self.digits_spin.value()),
+            description=self.desc_edit.text().strip(),
+        )
+        self._params[self._current_index] = updated
+        item = self.list_widget.item(self._current_index)
+        if item is not None:
+            item.setText(f"{updated.name}  ({updated.key})")
+        self._validate_and_preview()
+
+    def _insert_selected_channel(self) -> None:
+        alias = self.channel_picker.currentData()
+        if isinstance(alias, str) and alias:
+            self._insert_snippet(alias)
+
+    def _insert_snippet(self, snippet: str) -> None:
+        cursor = self.formula_edit.textCursor()
+        cursor.insertText(snippet)
+        self.formula_edit.setFocus()
+
+    def _validate_and_preview(self) -> bool:
+        if not (0 <= self._current_index < len(self._params)):
+            return True
+        current = self._params[self._current_index]
+        engine = VirtualEngine(self._base_catalog, self._params)
+        validation = engine.validate_candidate(
+            current.formula,
+            self_key=current.key,
+            extra_params=self._params,
+        )
+        if not validation.ok or validation.compiled is None:
+            self.validation_label.setStyleSheet("color: #ff5752;")
+            self.validation_label.setText(f"Error: {validation.error}")
+            self.preview_label.setText("")
+            return False
+
+        self.validation_label.setStyleSheet("color: #62ca63;")
+        deps_text = ", ".join(validation.dependencies) if validation.dependencies else "none"
+        self.validation_label.setText(f"Valid formula · Dependencies: {deps_text}")
+
+        numeric = self._controller.model.numeric_values()
+        # Include other evaluated virtuals for previewing chained formulas.
+        for k, v in engine.evaluate_all(numeric.get).items():
+            if v is not None:
+                numeric[k] = v
+        val = evaluate_compiled(validation.compiled, numeric.get)
+        unit = f" {current.unit}" if current.unit else ""
+        if val is None:
+            preview_val = "--"
+        else:
+            preview_val = f"{val:.0f}" if current.digits == 0 else f"{val:.{current.digits}f}"
+        dep_readouts = [
+            f"{d}={numeric[d]:.2f}" if d in numeric else f"{d}=--"
+            for d in validation.dependencies[:6]
+        ]
+        self.preview_label.setText(
+            f"Live preview: {preview_val}{unit}"
+            + (f"   ({', '.join(dep_readouts)})" if dep_readouts else "")
+        )
+        return True
+
+    def _add_param(self) -> None:
+        idx = len(self._params) + 1
+        param = VirtualParam(
+            id=f"vp-{uuid.uuid4().hex[:8]}",
+            name=f"Virtual {idx}",
+            formula="rpm",
+            alias=f"virtual_{idx}",
+            unit="",
+            digits=2,
+            description="",
+        )
+        self._params.append(param)
+        self._rebuild_list(select_row=len(self._params) - 1)
+
+    def _duplicate_param(self) -> None:
+        if not (0 <= self._current_index < len(self._params)):
+            return
+        src = self._params[self._current_index]
+        copy_param = VirtualParam(
+            id=f"vp-{uuid.uuid4().hex[:8]}",
+            name=f"{src.name} Copy",
+            formula=src.formula,
+            alias=f"{src.effective_alias}_2",
+            unit=src.unit,
+            digits=src.digits,
+            description=src.description,
+        )
+        self._params.append(copy_param)
+        self._rebuild_list(select_row=len(self._params) - 1)
+
+    def _delete_param(self) -> None:
+        if not (0 <= self._current_index < len(self._params)):
+            return
+        self._params.pop(self._current_index)
+        next_row = min(self._current_index, len(self._params) - 1)
+        self._rebuild_list(select_row=next_row)
+
+    def _on_save(self) -> None:
+        engine = VirtualEngine(self._base_catalog, self._params)
+        for idx, param in enumerate(self._params):
+            val = engine.validate_candidate(param.formula, self_key=param.key, extra_params=self._params)
+            if not val.ok:
+                self._rebuild_list(select_row=idx)
+                return
+        self.result_virtuals = tuple(self._params)
+        self.accept()

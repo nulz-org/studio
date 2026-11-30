@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 from tools.can_dashboard import PRODUCT_NAME, __version__
 from tools.can_dashboard import presets as dashboard_presets
 from tools.can_dashboard import settings as dashboard_settings
-from tools.can_dashboard.channels import assign_workspace_colors
+from tools.can_dashboard.channels import ChannelCatalog, assign_workspace_colors
 from tools.can_dashboard.cli import LaunchDashboard
 from tools.can_dashboard.controller import (
     DashboardController,
@@ -45,6 +45,8 @@ from tools.can_dashboard.extensions import (
     default_widget_registry,
 )
 from tools.can_dashboard.qt_ui.dialogs import (
+    ColorPickerDialog,
+    ColorsDialog,
     DynamicPageDialog,
     EventsDialog,
     ExportLoopDialog,
@@ -52,6 +54,8 @@ from tools.can_dashboard.qt_ui.dialogs import (
     PresetsDialog,
     ProtocolInfoDialog,
     SettingsDialog,
+    VirtualsDialog,
+    WidgetEditorDialog,
 )
 from tools.can_dashboard.qt_ui.docks import ChannelCatalogDock, DockHost
 from tools.can_dashboard.qt_ui.grid import (
@@ -62,6 +66,7 @@ from tools.can_dashboard.qt_ui.grid import (
 from tools.can_dashboard.qt_ui.icons import render_icon
 from tools.can_dashboard.qt_ui.replay_bar import ReplayTransportBar
 from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens, apply_theme, theme_tokens
+from tools.can_dashboard.qt_ui.widgets import register_telemetry_widgets
 from tools.can_dashboard.workspace import (
     TabSpec,
     WidgetSpec,
@@ -229,7 +234,11 @@ class DashboardMainWindow(QMainWindow):
         self.widget_registry = widget_registry or default_widget_registry()
         self.dock_registry = dock_registry or default_dock_registry()
         self.menu_registry = menu_registry or MenuRegistry()
-        self.factory_registry = factory_registry or WidgetFactoryRegistry(self.widget_registry)
+        self.factory_registry = (
+            factory_registry
+            if factory_registry is not None
+            else register_telemetry_widgets(WidgetFactoryRegistry(self.widget_registry))
+        )
         self._widget_editor_opener = widget_editor_opener
         self._virtuals_dialog_opener = virtuals_dialog_opener
         self._colors_dialog_opener = colors_dialog_opener
@@ -380,6 +389,8 @@ class DashboardMainWindow(QMainWindow):
         canvas.channel_dropped_on_canvas.connect(self._on_channel_dropped_on_canvas)
         canvas.channel_dropped_on_widget.connect(self._on_channel_dropped_on_widget)
         canvas.widget_options_updated.connect(self._on_widget_options_updated)
+        canvas.color_pick_requested.connect(self.open_channel_color_picker)
+        canvas.plot_seek_requested.connect(self._on_replay_seek)
 
         self.dock_host = DockHost(
             self.workspace_area,
@@ -1241,29 +1252,130 @@ class DashboardMainWindow(QMainWindow):
         if self._widget_editor_opener is not None:
             self._widget_editor_opener(target)
             return
-        # Fallback when no specialized editor is wired: prompt for channel key.
+        if self.controller.catalog is None:
+            return
+        colors = assign_workspace_colors(
+            self._workspace.tabs,
+            self.controller.catalog,
+            color_mode=self._workspace.color_mode,
+            overrides=self._workspace.colors,
+        ).effective
+        dlg = WidgetEditorDialog(
+            widget=target,
+            catalog=self.controller.catalog,
+            widget_registry=self.widget_registry,
+            colors=colors,
+            theme=self._theme,
+            parent=self,
+        )
+        if dlg.exec() != dlg.DialogCode.Accepted or dlg.result_spec is None:
+            return
+        spec = dlg.result_spec
+        if active is None:
+            tid = f"tab-{uuid.uuid4().hex[:8]}"
+            active = TabSpec(id=tid, name="Tab 1", widgets=())
+            self._workspace = Workspace(
+                version=self._workspace.version,
+                tabs=(active,),
+                active_tab_id=tid,
+                virtuals=self._workspace.virtuals,
+                colors=dict(self._workspace.colors),
+                color_mode=self._workspace.color_mode,
+            )
         if target is None:
-            self.add_channel_widget("rpm")
+            rect = find_free_rect(
+                active.widgets, spec.w, spec.h, max_cols=self.workspace_area.canvas.cols
+            )
+            if rect is not None:
+                spec = spec.with_rect(rect)
+            self._replace_active_tab_widgets((*active.widgets, spec))
+        else:
+            updated = tuple(spec if w.id == target.id else w for w in active.widgets)
+            self._replace_active_tab_widgets(updated)
 
     def open_virtuals_dialog(self) -> None:
         if self._virtuals_dialog_opener is not None:
             self._virtuals_dialog_opener()
             return
-        QMessageBox.information(
-            self,
-            "Virtual Parameters (fx)",
-            "Virtual parameter editor is registered by the telemetry widget suite.",
+        decoder = getattr(self.controller.model, "decoder", None)
+        profile_doc = getattr(decoder, "profile", None)
+        if profile_doc is None:
+            return
+        base_catalog = ChannelCatalog.from_profile(profile_doc)
+        dlg = VirtualsDialog(
+            controller=self.controller,
+            base_catalog=base_catalog,
+            virtuals=self._workspace.virtuals,
+            parent=self,
         )
+        if dlg.exec() != dlg.DialogCode.Accepted or dlg.result_virtuals is None:
+            return
+        ws = Workspace(
+            version=self._workspace.version,
+            tabs=self._workspace.tabs,
+            active_tab_id=self._workspace.active_tab_id,
+            virtuals=dlg.result_virtuals,
+            colors=dict(self._workspace.colors),
+            color_mode=self._workspace.color_mode,
+        )
+        self.commit_workspace(ws, notice=f"Updated virtual parameters ({len(dlg.result_virtuals)})")
 
     def open_colors_dialog(self) -> None:
         if self._colors_dialog_opener is not None:
             self._colors_dialog_opener()
             return
-        QMessageBox.information(
-            self,
-            "Channel Colors",
-            "Channel color configuration is registered by the telemetry widget suite.",
+        if self.controller.catalog is None:
+            return
+        dlg = ColorsDialog(
+            workspace=self._workspace,
+            catalog=self.controller.catalog,
+            theme=self._theme,
+            parent=self,
         )
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+        ws = Workspace(
+            version=self._workspace.version,
+            tabs=self._workspace.tabs,
+            active_tab_id=self._workspace.active_tab_id,
+            virtuals=self._workspace.virtuals,
+            colors=dict(dlg.overrides),
+            color_mode=dlg.color_mode,
+        )
+        self.commit_workspace(ws, notice="Updated channel colors")
+
+    def open_channel_color_picker(self, channel_key: str) -> None:
+        if self.controller.catalog is None:
+            return
+        assignment = assign_workspace_colors(
+            self._workspace.tabs,
+            self.controller.catalog,
+            color_mode=self._workspace.color_mode,
+            overrides=self._workspace.colors,
+        )
+        dlg = ColorPickerDialog(
+            channel_label=self.controller.catalog.label_for(channel_key),
+            current_override=self._workspace.colors.get(channel_key),
+            auto_spec=assignment.auto.get(channel_key, "neutral"),
+            theme=self._theme,
+            parent=self,
+        )
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+        updated_colors = dict(self._workspace.colors)
+        if dlg.reset_to_auto:
+            updated_colors.pop(channel_key, None)
+        elif dlg.chosen_override is not None:
+            updated_colors[channel_key] = dlg.chosen_override
+        ws = Workspace(
+            version=self._workspace.version,
+            tabs=self._workspace.tabs,
+            active_tab_id=self._workspace.active_tab_id,
+            virtuals=self._workspace.virtuals,
+            colors=updated_colors,
+            color_mode=self._workspace.color_mode,
+        )
+        self.commit_workspace(ws)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

@@ -1,0 +1,523 @@
+"""Multi-pane pure CPU-raster QPainter Time plot widget with min/max decimation, Dual-Y, normalized 0-100%, gap shading, alert thresholds, synchronized hover crosshair, clickable legend, and per-pane channel drop."""
+
+from __future__ import annotations
+
+from bisect import bisect_left
+import math
+
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
+
+from tools.can_dashboard.channels import parse_numeric
+from tools.can_dashboard.events import SeriesWindow, decimate_minmax
+from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens
+from tools.can_dashboard.workspace import (
+    WidgetSpec,
+    group_ids_by_unit,
+    resolve_plot_panes,
+)
+
+
+class _TimePlotCanvas(QWidget):
+    """Pure QPainter multi-pane plot surface with pixel-column min/max decimation."""
+
+    seek_requested = Signal(float)
+    legend_channel_clicked = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self._theme: ThemeTokens = DARK_THEME
+        self._window: SeriesWindow | None = None
+        self._panes: tuple[tuple[str, ...], ...] = ()
+        self._colors: dict[str, QColor] = {}
+        self._labels: dict[str, str] = {}
+        self._units: dict[str, str] = {}
+        self._digits: dict[str, int] = {}
+        self._inactive: dict[str, str] = {}
+        self._thresholds: dict[str, tuple[float, ...]] = {}
+        self._y_mode: str = "auto"  # "auto" | "dual" | "normalized"
+        self._replay_active: bool = False
+        self._replay_pos: float | None = None
+        self._hover_pos: QPointF | None = None
+        self._pane_rects: list[QRectF] = []
+        self._legend_hits: list[tuple[QRectF, str]] = []
+
+    def set_theme(self, theme: ThemeTokens) -> None:
+        self._theme = theme
+        self.update()
+
+    def set_state(
+        self,
+        *,
+        window: SeriesWindow,
+        panes: tuple[tuple[str, ...], ...],
+        colors: dict[str, QColor],
+        labels: dict[str, str],
+        units: dict[str, str],
+        digits: dict[str, int],
+        inactive: dict[str, str],
+        thresholds: dict[str, tuple[float, ...]],
+        y_mode: str,
+        replay_active: bool,
+        replay_pos: float | None,
+    ) -> None:
+        self._window = window
+        self._panes = panes
+        self._colors = colors
+        self._labels = labels
+        self._units = units
+        self._digits = digits
+        self._inactive = inactive
+        self._thresholds = thresholds
+        self._y_mode = y_mode if y_mode in ("auto", "dual", "normalized") else "auto"
+        self._replay_active = replay_active
+        self._replay_pos = replay_pos
+        self.update()
+
+    def pane_index_at(self, local_y: float) -> int:
+        for idx, rect in enumerate(self._pane_rects):
+            if rect.top() - 18.0 <= local_y <= rect.bottom() + 6.0:
+                return idx
+        return max(0, len(self._pane_rects) - 1)
+
+    def _time_to_x(self, t_val: float, rect: QRectF) -> float:
+        win = self._window
+        if win is None or win.t_end <= win.t_start:
+            return rect.left()
+        frac = (t_val - win.t_start) / (win.t_end - win.t_start)
+        return rect.left() + max(0.0, min(1.0, frac)) * rect.width()
+
+    def _x_to_time(self, x: float, rect: QRectF) -> float:
+        win = self._window
+        if win is None or rect.width() <= 0.0:
+            return 0.0
+        frac = max(0.0, min(1.0, (x - rect.left()) / rect.width()))
+        return win.t_start + frac * (win.t_end - win.t_start)
+
+    def _series_bounds(self, keys: tuple[str, ...]) -> tuple[float, float]:
+        win = self._window
+        lo = math.inf
+        hi = -math.inf
+        if win is not None:
+            for key in keys:
+                if key in self._inactive:
+                    continue
+                for v in win.series.get(key, ()):
+                    if v is not None and math.isfinite(v):
+                        if v < lo:
+                            lo = v
+                        if v > hi:
+                            hi = v
+                for th in self._thresholds.get(key, ()):
+                    if th < lo:
+                        lo = th
+                    if th > hi:
+                        hi = th
+        if not math.isfinite(lo) or not math.isfinite(hi):
+            return 0.0, 1.0
+        if hi <= lo:
+            pad = max(1.0, abs(lo) * 0.1)
+            return lo - pad, hi + pad
+        pad = (hi - lo) * 0.06
+        return lo - pad, hi + pad
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        t = self._theme
+        w, h = self.width(), self.height()
+        painter.fillRect(self.rect(), QColor(t.cell))
+        self._pane_rects = []
+        self._legend_hits = []
+        if not self._panes or w <= 24 or h <= 24:
+            painter.setPen(QColor(t.muted))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Drop channels here to plot")
+            painter.end()
+            return
+
+        win = self._window
+        pane_count = len(self._panes)
+        bottom_axis_h = 16.0
+        pane_gap = 6.0
+        legend_h = 16.0
+        left_pad = 44.0
+        right_pad = 44.0 if self._y_mode == "dual" else 10.0
+        usable_h = max(24.0, h - bottom_axis_h - pane_gap * (pane_count - 1))
+        pane_total_h = usable_h / pane_count
+
+        font_small = QFont()
+        font_small.setPixelSize(9)
+        painter.setFont(font_small)
+
+        hover_time: float | None = None
+        hover_x: float | None = None
+
+        for p_idx, pane_keys in enumerate(self._panes):
+            top_y = p_idx * (pane_total_h + pane_gap)
+            plot_rect = QRectF(
+                left_pad,
+                top_y + legend_h,
+                max(20.0, w - left_pad - right_pad),
+                max(16.0, pane_total_h - legend_h - 2.0),
+            )
+            self._pane_rects.append(plot_rect)
+
+            if hover_time is None and self._hover_pos is not None:
+                if plot_rect.left() <= self._hover_pos.x() <= plot_rect.right():
+                    hover_x = self._hover_pos.x()
+                    hover_time = self._x_to_time(hover_x, plot_rect)
+
+            # Clickable legend row above pane.
+            lx = left_pad
+            for key in pane_keys:
+                col = self._colors.get(key, QColor(t.cyan))
+                lbl = self._labels.get(key, key)
+                if key in self._inactive:
+                    lbl = f"{lbl} (N/A · {self._inactive[key]})"
+                tw = painter.fontMetrics().horizontalAdvance(lbl)
+                hit_rect = QRectF(lx, top_y + 1.0, tw + 14.0, legend_h - 2.0)
+                if hit_rect.right() > w - 4.0:
+                    break
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(col)
+                painter.drawRoundedRect(QRectF(lx, top_y + 5.0, 8.0, 6.0), 1.5, 1.5)
+                painter.setPen(QColor(t.amber if key in self._inactive else t.soft))
+                painter.drawText(
+                    QRectF(lx + 11.0, top_y, tw + 4.0, legend_h),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    lbl,
+                )
+                self._legend_hits.append((hit_rect, key))
+                lx += tw + 20.0
+
+            # Pane border & subtle horizontal grid.
+            painter.setPen(QPen(QColor(t.thin), 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(plot_rect)
+            for frac in (0.25, 0.5, 0.75):
+                gy = plot_rect.top() + frac * plot_rect.height()
+                painter.drawLine(QPointF(plot_rect.left(), gy), QPointF(plot_rect.right(), gy))
+
+            if win is None:
+                continue
+
+            # Gap shading.
+            gap_col = QColor(t.amber)
+            gap_col.setAlpha(36)
+            for g0, g1 in win.gaps:
+                gx0 = self._time_to_x(g0, plot_rect)
+                gx1 = self._time_to_x(g1, plot_rect)
+                if gx1 > gx0:
+                    painter.fillRect(QRectF(gx0, plot_rect.top(), gx1 - gx0, plot_rect.height()), gap_col)
+
+            # Determine Y bounds per channel according to y_mode.
+            shared_bounds = self._series_bounds(pane_keys)
+            bounds_by_key: dict[str, tuple[float, float]] = {}
+            if self._y_mode == "normalized":
+                for key in pane_keys:
+                    bounds_by_key[key] = self._series_bounds((key,))
+            elif self._y_mode == "dual" and len(pane_keys) >= 2:
+                bounds_by_key[pane_keys[0]] = self._series_bounds((pane_keys[0],))
+                right_bounds = self._series_bounds(pane_keys[1:])
+                for key in pane_keys[1:]:
+                    bounds_by_key[key] = right_bounds
+            else:
+                for key in pane_keys:
+                    bounds_by_key[key] = shared_bounds
+
+            # Draw Y axis ticks.
+            painter.setPen(QColor(t.muted))
+            if self._y_mode == "normalized":
+                painter.drawText(QRectF(2, plot_rect.top() - 4, left_pad - 5, 12), Qt.AlignmentFlag.AlignRight, "100%")
+                painter.drawText(QRectF(2, plot_rect.bottom() - 8, left_pad - 5, 12), Qt.AlignmentFlag.AlignRight, "0%")
+            else:
+                l_lo, l_hi = bounds_by_key[pane_keys[0]]
+                painter.drawText(QRectF(2, plot_rect.top() - 4, left_pad - 5, 12), Qt.AlignmentFlag.AlignRight, f"{l_hi:.4g}")
+                painter.drawText(QRectF(2, plot_rect.bottom() - 8, left_pad - 5, 12), Qt.AlignmentFlag.AlignRight, f"{l_lo:.4g}")
+                if self._y_mode == "dual" and len(pane_keys) >= 2:
+                    r_lo, r_hi = bounds_by_key[pane_keys[1]]
+                    painter.drawText(QRectF(plot_rect.right() + 3, plot_rect.top() - 4, right_pad - 4, 12), Qt.AlignmentFlag.AlignLeft, f"{r_hi:.4g}")
+                    painter.drawText(QRectF(plot_rect.right() + 3, plot_rect.bottom() - 8, right_pad - 4, 12), Qt.AlignmentFlag.AlignLeft, f"{r_lo:.4g}")
+
+            # Draw traces using pixel-column min/max decimation.
+            max_pts = max(32, int(plot_rect.width()) * 2)
+            for key in pane_keys:
+                if key in self._inactive:
+                    continue
+                vals = win.series.get(key, ())
+                lo, hi = bounds_by_key[key]
+                span = hi - lo if hi > lo else 1.0
+
+                # Red dashed alert threshold lines.
+                for th in self._thresholds.get(key, ()):
+                    if lo <= th <= hi:
+                        ty = plot_rect.bottom() - ((th - lo) / span) * plot_rect.height()
+                        painter.setPen(QPen(QColor(t.red), 1.1, Qt.PenStyle.DashLine))
+                        painter.drawLine(QPointF(plot_rect.left(), ty), QPointF(plot_rect.right(), ty))
+
+                if not vals or not win.times:
+                    continue
+                dec_t, dec_v = decimate_minmax(win.times, vals, max_pts)
+                path = QPainterPath()
+                started = False
+                for ts, val in zip(dec_t, dec_v):
+                    if val is None or not math.isfinite(val):
+                        started = False
+                        continue
+                    px = self._time_to_x(ts, plot_rect)
+                    py = plot_rect.bottom() - max(0.0, min(1.0, (val - lo) / span)) * plot_rect.height()
+                    if not started:
+                        path.moveTo(px, py)
+                        started = True
+                    else:
+                        path.lineTo(px, py)
+                painter.setPen(QPen(self._colors.get(key, QColor(t.cyan)), 1.5))
+                painter.drawPath(path)
+
+            # Replay cursor line.
+            if self._replay_active and self._replay_pos is not None:
+                rx = self._time_to_x(self._replay_pos, plot_rect)
+                painter.setPen(QPen(QColor(t.cyan), 1.3))
+                painter.drawLine(QPointF(rx, plot_rect.top()), QPointF(rx, plot_rect.bottom()))
+
+            # Synchronized hover crosshair across every pane.
+            if hover_x is not None:
+                painter.setPen(QPen(QColor(t.muted), 1.0, Qt.PenStyle.DotLine))
+                painter.drawLine(QPointF(hover_x, plot_rect.top()), QPointF(hover_x, plot_rect.bottom()))
+
+        # Bottom time axis labels.
+        if win is not None and self._pane_rects:
+            last_rect = self._pane_rects[-1]
+            painter.setPen(QColor(t.muted))
+            painter.drawText(
+                QRectF(last_rect.left(), last_rect.bottom() + 2, 70, 14),
+                Qt.AlignmentFlag.AlignLeft,
+                f"{win.t_start:.1f}s",
+            )
+            painter.drawText(
+                QRectF(last_rect.right() - 70, last_rect.bottom() + 2, 70, 14),
+                Qt.AlignmentFlag.AlignRight,
+                f"{win.t_end:.1f}s",
+            )
+
+        # Floating hover tooltip with nearest values across all panes.
+        if hover_x is not None and hover_time is not None and win is not None and win.times:
+            self._paint_hover_tooltip(painter, hover_x, hover_time, win)
+
+        painter.end()
+
+    def _paint_hover_tooltip(
+        self,
+        painter: QPainter,
+        hover_x: float,
+        hover_time: float,
+        win: SeriesWindow,
+    ) -> None:
+        t = self._theme
+        idx = bisect_left(win.times, hover_time)
+        if idx >= len(win.times):
+            idx = len(win.times) - 1
+        elif idx > 0 and abs(win.times[idx - 1] - hover_time) < abs(win.times[idx] - hover_time):
+            idx -= 1
+
+        lines: list[tuple[QColor, str]] = [(QColor(t.cyan), f"t = {win.times[idx]:.2f} s")]
+        for pane_keys in self._panes:
+            for key in pane_keys:
+                lbl = self._labels.get(key, key)
+                if key in self._inactive:
+                    lines.append((QColor(t.amber), f"{lbl}: N/A"))
+                    continue
+                vals = win.series.get(key, ())
+                val = vals[idx] if idx < len(vals) else None
+                digits = self._digits.get(key, 2)
+                unit = self._units.get(key, "")
+                vtext = "--" if val is None else (f"{val:.0f}" if digits <= 0 else f"{val:.{digits}f}")
+                lines.append(
+                    (self._colors.get(key, QColor(t.text)), f"{lbl}: {vtext}" + (f" {unit}" if unit and vtext != "--" else ""))
+                )
+
+        fm = painter.fontMetrics()
+        box_w = max(fm.horizontalAdvance(text) for _c, text in lines) + 16.0
+        line_h = 13.0
+        box_h = len(lines) * line_h + 10.0
+        tx = hover_x + 10.0
+        if tx + box_w > self.width() - 6.0:
+            tx = max(6.0, hover_x - box_w - 10.0)
+        ty = 18.0
+        box = QRectF(tx, ty, box_w, box_h)
+        bg = QColor(t.raised)
+        bg.setAlpha(235)
+        painter.setBrush(bg)
+        painter.setPen(QPen(QColor(t.line), 1.0))
+        painter.drawRoundedRect(box, 4.0, 4.0)
+        for i, (col, text) in enumerate(lines):
+            painter.setPen(col)
+            painter.drawText(
+                QRectF(box.left() + 8.0, box.top() + 5.0 + i * line_h, box_w - 12.0, line_h),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                text,
+            )
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        self._hover_pos = event.position()
+        self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hover_pos = None
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position()
+            for rect, key in self._legend_hits:
+                if rect.contains(pos):
+                    self.legend_channel_clicked.emit(key)
+                    event.accept()
+                    return
+            if self._replay_active and self._pane_rects:
+                for rect in self._pane_rects:
+                    if rect.contains(pos):
+                        self.seek_requested.emit(self._x_to_time(pos.x(), rect))
+                        event.accept()
+                        return
+        super().mousePressEvent(event)
+
+
+class TimePlotWidgetCard(WidgetCardBase):
+    """Multi-pane Time plot widget with click-to-seek, clickable legend color picker, and pane D&D."""
+
+    color_pick_requested = Signal(str)
+    seek_requested = Signal(float)
+
+    def __init__(self, spec: WidgetSpec, parent: QWidget | None = None) -> None:
+        super().__init__(spec, parent)
+        self._catalog = None
+        layout = QVBoxLayout(self.body)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self._canvas = _TimePlotCanvas(self.body)
+        self._canvas.seek_requested.connect(self.seek_requested.emit)
+        self._canvas.legend_channel_clicked.connect(self.color_pick_requested.emit)
+        layout.addWidget(self._canvas)
+
+    def set_theme(self, theme: ThemeTokens) -> None:
+        super().set_theme(theme)
+        self._canvas.set_theme(theme)
+
+    def extra_menu_actions(self, menu: QMenu) -> None:
+        menu.addAction("Combine All Into 1 Pane", self._combine_panes)
+        menu.addAction("Separate Into Individual Panes", self._separate_panes)
+        menu.addAction("Group Panes by Unit", self._group_by_unit)
+        menu.addSeparator()
+        for mode, label in (
+            ("auto", "Y-Axis: Shared Auto"),
+            ("dual", "Y-Axis: Dual-Y"),
+            ("normalized", "Y-Axis: Normalized 0-100%"),
+        ):
+            menu.addAction(label, lambda m=mode: self._set_y_mode(m))
+
+    def _combine_panes(self) -> None:
+        opts = dict(self.spec.options)
+        opts["panes"] = [list(self.spec.ids)] if self.spec.ids else []
+        self.options_updated.emit(self.spec.id, opts)
+
+    def _separate_panes(self) -> None:
+        opts = dict(self.spec.options)
+        opts["panes"] = [[k] for k in self.spec.ids]
+        self.options_updated.emit(self.spec.id, opts)
+
+    def _group_by_unit(self) -> None:
+        opts = dict(self.spec.options)
+        if self._catalog is not None:
+            groups = group_ids_by_unit(self.spec.ids, self._catalog)
+            opts["panes"] = [list(g) for g in groups]
+        self.options_updated.emit(self.spec.id, opts)
+
+    def _set_y_mode(self, mode: str) -> None:
+        opts = dict(self.spec.options)
+        opts["yMode"] = mode
+        self.options_updated.emit(self.spec.id, opts)
+
+    def handle_channel_drop_options(
+        self,
+        options: dict,
+        channel_key: str,
+        local_pos: QPoint,
+    ) -> dict:
+        """Route a dropped channel into the exact sub-pane under ``local_pos``."""
+        panes = (
+            [list(p) for p in resolve_plot_panes(self.spec, self._catalog)]
+            if self._catalog is not None
+            else ([list(self.spec.ids)] if self.spec.ids else [])
+        )
+        if not panes:
+            panes = [[channel_key]]
+        else:
+            canvas_y = max(0.0, float(local_pos.y() - self._header.height() - 6))
+            pane_idx = self._canvas.pane_index_at(canvas_y)
+            pane_idx = max(0, min(len(panes) - 1, pane_idx))
+            for pane in panes:
+                if channel_key in pane:
+                    pane.remove(channel_key)
+            panes[pane_idx].append(channel_key)
+            panes = [p for p in panes if p]
+        updated = dict(options)
+        updated["panes"] = panes
+        return updated
+
+    def refresh(self, ctx: WidgetRenderContext) -> None:
+        self._catalog = ctx.catalog
+        alert = self.evaluate_alerts(ctx)
+        self.set_alert_active(alert)
+        raw_panes = (
+            resolve_plot_panes(self.spec, ctx.catalog)
+            if ctx.catalog is not None
+            else ([list(self.spec.ids)] if self.spec.ids else [])
+        )
+        panes = tuple(tuple(p) for p in raw_panes if p)
+        all_keys = tuple(dict.fromkeys(k for pane in panes for k in pane))
+        window_s = float(self.spec.options.get("windowSeconds", 30.0))
+        window = ctx.controller.series_window(all_keys, window_seconds=window_s)
+
+        colors: dict[str, QColor] = {}
+        labels: dict[str, str] = {}
+        units: dict[str, str] = {}
+        digits: dict[str, int] = {}
+        inactive: dict[str, str] = {}
+        thresholds: dict[str, tuple[float, ...]] = {}
+        alerts = self.spec.alerts
+
+        for key in all_keys:
+            spec = ctx.catalog.get(key) if ctx.catalog is not None else None
+            colors[key] = ctx.theme.trace_color(ctx.colors.get(key))
+            labels[key] = spec.label if spec is not None else key
+            units[key] = spec.unit if spec is not None else ""
+            digits[key] = spec.digits if spec is not None else 2
+            inact = ctx.catalog.inactive_dynamic_page(key, ctx.active_page_id) if ctx.catalog else None
+            if inact is not None:
+                inactive[key] = inact
+            thresholds[key] = tuple(
+                num
+                for rule in alerts
+                if rule.channel in ("*", key) and (num := parse_numeric(rule.value)) is not None
+            )
+
+        y_mode = str(self.spec.options.get("yMode", self.spec.options.get("y_mode", "auto")))
+        replay_pos = ctx.controller.player.position if ctx.controller.player is not None else None
+        self._canvas.set_state(
+            window=window,
+            panes=panes,
+            colors=colors,
+            labels=labels,
+            units=units,
+            digits=digits,
+            inactive=inactive,
+            thresholds=thresholds,
+            y_mode=y_mode,
+            replay_active=ctx.replay_active,
+            replay_pos=replay_pos,
+        )

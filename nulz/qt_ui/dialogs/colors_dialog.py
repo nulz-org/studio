@@ -1,0 +1,305 @@
+"""Channel color management dialogs: ColorsDialog (workspace mode/overrides) and ColorPickerDialog."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (
+    QColorDialog,
+    QComboBox,
+    QDialog,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from tools.can_dashboard.channels import (
+    AUTO_TRACE_PALETTE,
+    COLOR_MODES,
+    ChannelCatalog,
+    assign_workspace_colors,
+    normalize_color_spec,
+)
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens
+from tools.can_dashboard.workspace import Workspace
+
+PALETTE_PRESETS = ("neutral", *AUTO_TRACE_PALETTE)
+
+
+class ColorPickerDialog(QDialog):
+    """Pick a palette preset token, custom hex color, or reset to Auto for one channel."""
+
+    def __init__(
+        self,
+        *,
+        channel_label: str,
+        current_override: str | None,
+        auto_spec: str,
+        theme: ThemeTokens = DARK_THEME,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Channel Color - {channel_label}")
+        self.setMinimumWidth(340)
+        self._theme = theme
+        self.chosen_override: str | None = current_override
+        self.reset_to_auto: bool = False
+
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+
+        info = QLabel(f"Channel: {channel_label}  (Auto: {auto_spec})")
+        info.setProperty("role", "muted")
+        root.addWidget(info)
+
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        for idx, token in enumerate(PALETTE_PRESETS):
+            btn = QPushButton(token.title())
+            qcol = theme.trace_color(token)
+            btn.setStyleSheet(
+                f"border-left: 10px solid {qcol.name()}; text-align: left; padding-left: 8px;"
+            )
+            btn.clicked.connect(lambda _checked=False, tok=token: self._select_token(tok))
+            grid.addWidget(btn, idx // 2, idx % 2)
+        root.addLayout(grid)
+
+        hex_row = QHBoxLayout()
+        hex_row.addWidget(QLabel("Custom Hex"))
+        self.hex_edit = QLineEdit(current_override if (current_override or "").startswith("#") else "")
+        self.hex_edit.setPlaceholderText("#429aff")
+        hex_row.addWidget(self.hex_edit, 1)
+        pick_btn = QPushButton("Pick...")
+        pick_btn.clicked.connect(self._open_qcolor)
+        hex_row.addWidget(pick_btn)
+        apply_hex_btn = QPushButton("Use Hex")
+        apply_hex_btn.clicked.connect(self._apply_hex)
+        hex_row.addWidget(apply_hex_btn)
+        root.addLayout(hex_row)
+
+        self.error_label = QLabel("")
+        self.error_label.setStyleSheet("color: #ff5752;")
+        root.addWidget(self.error_label)
+
+        footer = QHBoxLayout()
+        reset_btn = QPushButton("Reset to Auto")
+        reset_btn.clicked.connect(self._reset_auto)
+        footer.addWidget(reset_btn)
+        footer.addStretch(1)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        footer.addWidget(cancel_btn)
+        root.addLayout(footer)
+
+    def _select_token(self, token: str) -> None:
+        self.chosen_override = token
+        self.reset_to_auto = False
+        self.accept()
+
+    def _open_qcolor(self) -> None:
+        initial = self._theme.trace_color(self.chosen_override or "blue")
+        color = QColorDialog.getColor(initial, self, "Pick Channel Color")
+        if color.isValid():
+            self.hex_edit.setText(color.name())
+
+    def _apply_hex(self) -> None:
+        normalized = normalize_color_spec(self.hex_edit.text().strip())
+        if normalized is None:
+            self.error_label.setText("Enter a valid hex color (#RRGGBB) or palette token.")
+            return
+        self.chosen_override = normalized
+        self.reset_to_auto = False
+        self.accept()
+
+    def _reset_auto(self) -> None:
+        self.chosen_override = None
+        self.reset_to_auto = True
+        self.accept()
+
+
+class ColorsDialog(QDialog):
+    """Configure workspace auto-assignment mode and per-channel manual color overrides."""
+
+    def __init__(
+        self,
+        *,
+        workspace: Workspace,
+        catalog: ChannelCatalog,
+        theme: ThemeTokens = DARK_THEME,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Channel Colors")
+        self.setMinimumSize(580, 440)
+        self._workspace = workspace
+        self._catalog = catalog
+        self._theme = theme
+        self.color_mode: str = workspace.color_mode
+        self.overrides: dict[str, str] = dict(workspace.colors)
+        self._visible_keys: list[str] = []
+
+        root = QVBoxLayout(self)
+        root.setSpacing(8)
+
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Auto-assignment"))
+        self.mode_combo = QComboBox()
+        mode_labels = {
+            "significant": "Significant + Plots",
+            "plots": "Plots & Instruments Only",
+            "all": "All Channels",
+        }
+        for mode in COLOR_MODES:
+            self.mode_combo.addItem(mode_labels.get(mode, mode), mode)
+        idx = self.mode_combo.findData(self.color_mode)
+        if idx >= 0:
+            self.mode_combo.setCurrentIndex(idx)
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        top.addWidget(self.mode_combo)
+
+        top.addWidget(QLabel("Scope"))
+        self.scope_combo = QComboBox()
+        self.scope_combo.addItem("Active Tab", "tab")
+        self.scope_combo.addItem("All Channels", "all")
+        self.scope_combo.addItem("Custom Overrides", "custom")
+        self.scope_combo.currentIndexChanged.connect(self._rebuild_table)
+        top.addWidget(self.scope_combo)
+
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Filter...")
+        self.search_edit.textChanged.connect(self._rebuild_table)
+        top.addWidget(self.search_edit, 1)
+        root.addLayout(top)
+
+        self.table = QTableWidget(0, 4, self)
+        self.table.setHorizontalHeaderLabels(["Channel", "Group", "Color", "Source"])
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        self.table.itemDoubleClicked.connect(lambda _item: self._edit_selected())
+        root.addWidget(self.table, 1)
+
+        footer = QHBoxLayout()
+        edit_btn = QPushButton("Edit Color...")
+        edit_btn.clicked.connect(self._edit_selected)
+        footer.addWidget(edit_btn)
+
+        reset_one_btn = QPushButton("Reset Selected")
+        reset_one_btn.clicked.connect(self._reset_selected)
+        footer.addWidget(reset_one_btn)
+
+        reset_all_btn = QPushButton("Reset All Overrides")
+        reset_all_btn.clicked.connect(self._reset_all)
+        footer.addWidget(reset_all_btn)
+
+        footer.addStretch(1)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        apply_btn = QPushButton("Apply")
+        apply_btn.setProperty("accent", "true")
+        apply_btn.clicked.connect(self.accept)
+        footer.addWidget(cancel_btn)
+        footer.addWidget(apply_btn)
+        root.addLayout(footer)
+
+        self._rebuild_table()
+
+    def _on_mode_changed(self) -> None:
+        self.color_mode = str(self.mode_combo.currentData())
+        self._rebuild_table()
+
+    def _active_tab_keys(self) -> set[str]:
+        active = self._workspace.active_tab
+        if active is None:
+            return set()
+        return {k for w in active.widgets for k in w.ids}
+
+    def _rebuild_table(self) -> None:
+        assignment = assign_workspace_colors(
+            self._workspace.tabs,
+            self._catalog,
+            color_mode=self.color_mode,
+            overrides=self.overrides,
+        )
+        scope = str(self.scope_combo.currentData())
+        tab_keys = self._active_tab_keys()
+        needle = self.search_edit.text().strip().lower()
+
+        rows: list[str] = []
+        for spec in self._catalog:
+            if scope == "tab" and spec.key not in tab_keys:
+                continue
+            if scope == "custom" and spec.key not in self.overrides:
+                continue
+            if needle and needle not in spec.label.lower() and needle not in spec.key.lower():
+                continue
+            rows.append(spec.key)
+        self._visible_keys = rows
+        self.table.setRowCount(len(rows))
+        for r_idx, key in enumerate(rows):
+            spec = self._catalog.require(key)
+            eff = assignment.effective.get(key, "neutral")
+            qcol = self._theme.trace_color(eff)
+            self.table.setItem(r_idx, 0, QTableWidgetItem(spec.label))
+            self.table.setItem(r_idx, 1, QTableWidgetItem(spec.group))
+            color_item = QTableWidgetItem(f"■ {eff}")
+            color_item.setForeground(qcol)
+            self.table.setItem(r_idx, 2, color_item)
+            self.table.setItem(
+                r_idx,
+                3,
+                QTableWidgetItem("Custom" if key in self.overrides else "Auto"),
+            )
+
+    def _selected_key(self) -> str | None:
+        row = self.table.currentRow()
+        if 0 <= row < len(self._visible_keys):
+            return self._visible_keys[row]
+        return None
+
+    def _edit_selected(self) -> None:
+        key = self._selected_key()
+        if key is None:
+            return
+        assignment = assign_workspace_colors(
+            self._workspace.tabs,
+            self._catalog,
+            color_mode=self.color_mode,
+            overrides=self.overrides,
+        )
+        dlg = ColorPickerDialog(
+            channel_label=self._catalog.label_for(key),
+            current_override=self.overrides.get(key),
+            auto_spec=assignment.auto.get(key, "neutral"),
+            theme=self._theme,
+            parent=self,
+        )
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+        if dlg.reset_to_auto:
+            self.overrides.pop(key, None)
+        elif dlg.chosen_override is not None:
+            self.overrides[key] = dlg.chosen_override
+        self._rebuild_table()
+
+    def _reset_selected(self) -> None:
+        key = self._selected_key()
+        if key is not None and key in self.overrides:
+            self.overrides.pop(key, None)
+            self._rebuild_table()
+
+    def _reset_all(self) -> None:
+        self.overrides.clear()
+        self._rebuild_table()
