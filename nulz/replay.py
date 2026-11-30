@@ -54,6 +54,17 @@ class ReplayLoaded:
     timeline: object
 
 
+@dataclass(frozen=True, slots=True)
+class AdvancePlan:
+    """Non-mutating range of replay items due at a given host time."""
+
+    first: int
+    due_end: int
+    target_s: float
+    stop_s: float
+    at_stop: bool
+
+
 class Timeline:
     """Replay items of one file in non-decreasing source-time order.
 
@@ -103,14 +114,17 @@ class Timeline:
         self._checkpoints = checkpoints
         self._checkpoint_indices = [index for index, _drive in checkpoints]
 
-    def drive_at(self, index):
-        """Return a drive observer that has seen every item before index."""
+    def checkpoint_before(self, index):
+        """Return the checkpoint index and DriveObserver copy at or before index."""
         position = bisect_right(self._checkpoint_indices, index) - 1
         if position < 0:
-            start, drive = 0, DriveObserver(self.can_id)
-        else:
-            start, saved = self._checkpoints[position]
-            drive = copy.deepcopy(saved)
+            return 0, DriveObserver(self.can_id)
+        start, saved = self._checkpoints[position]
+        return start, copy.deepcopy(saved)
+
+    def drive_at(self, index):
+        """Return a drive observer that has seen every item before index."""
+        start, drive = self.checkpoint_before(index)
         for item in range(start, index):
             self.observe(drive, item)
         return drive
@@ -391,13 +405,27 @@ class ReplayPlayer:
             self._anchor_host + (time - self._anchor_position) / self.speed,
         )
 
+    def seek_bounds(self, target):
+        """Clamped target and (warmup_first, warmup_last) indices without mutating cursor."""
+        clamped = min(max(target, 0.0), self.duration)
+        last = self.timeline.index_after(clamped)
+        first = self.timeline.index_at(clamped - WARMUP_SECONDS)
+        return clamped, first, last
+
+    def apply_seek(self, target, host_now):
+        """Atomically commit a seek position, index, and host anchor."""
+        clamped = min(max(target, 0.0), self.duration)
+        self.position = clamped
+        self.index = self.timeline.index_after(clamped)
+        self._anchor(host_now)
+
     def seek(self, target, host_now):
         """Move to target and return the index range that warms a new model."""
-        target = min(max(target, 0.0), self.duration)
-        self.position = target
-        self.index = self.timeline.index_after(target)
+        clamped, first, last = self.seek_bounds(target)
+        self.position = clamped
+        self.index = last
         self._anchor(host_now)
-        return self.timeline.index_at(target - WARMUP_SECONDS), self.index
+        return first, last
 
     def play(self, host_now):
         self.playing = True
@@ -420,30 +448,58 @@ class ReplayPlayer:
         if self.loop_in is not None and self.loop_in >= self.loop_out:
             self.loop_in = None
 
-    def advance(self, host_now):
-        """Return the item range due now and whether playback hit its stop."""
+    def plan_advance(self, host_now):
+        """Return the due item range at host_now without mutating the cursor."""
         first = self.index
+        stop = self._stop()
         if not self.playing or self._anchor_host is None:
-            return first, first, False
+            return AdvancePlan(
+                first=first,
+                due_end=first,
+                target_s=self.position,
+                stop_s=stop,
+                at_stop=False,
+            )
         target = (
             self._anchor_position
             + (host_now - self._anchor_host) * self.speed
         )
-        stop = self._stop()
-        ended = target >= stop
-        if ended:
+        at_stop = target >= stop
+        if at_stop:
             target = stop
-        last = self.timeline.index_after(target)
-        if last - first > MAX_ITEMS_PER_STEP:
-            # Fall behind the window clock rather than skip items.
-            last = first + MAX_ITEMS_PER_STEP
-            target = self.timeline.times[last - 1]
-            ended = False
-            self._anchor_host = host_now
-            self._anchor_position = target
-        self.index = last
-        self.position = max(self.position, target)
-        return first, last, ended
+        due_end = self.timeline.index_after(target)
+        return AdvancePlan(
+            first=first,
+            due_end=due_end,
+            target_s=target,
+            stop_s=stop,
+            at_stop=at_stop,
+        )
+
+    def commit_advance(self, plan, consumed_end, host_now):
+        """Commit the consumed prefix of plan and return whether stop was reached."""
+        consumed = max(plan.first, min(consumed_end, plan.due_end))
+        if consumed < plan.due_end:
+            self.index = consumed
+            if consumed > plan.first:
+                # Fall behind the window clock rather than skipping items.
+                last_time = self.timeline.times[consumed - 1]
+                self.position = max(self.position, last_time)
+                self._anchor_host = host_now
+                self._anchor_position = last_time
+            return False
+        self.index = plan.due_end
+        self.position = max(self.position, plan.target_s)
+        return plan.at_stop
+
+    def advance(self, host_now):
+        """Return the item range due now and whether playback hit its stop."""
+        plan = self.plan_advance(host_now)
+        if not self.playing or self._anchor_host is None:
+            return plan.first, plan.first, False
+        consumed_end = min(plan.due_end, plan.first + MAX_ITEMS_PER_STEP)
+        ended = self.commit_advance(plan, consumed_end, host_now)
+        return plan.first, consumed_end, ended
 
 
 def next_speed(speed):

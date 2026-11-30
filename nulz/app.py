@@ -2521,13 +2521,15 @@ class DashboardApp:
     def _poll(self):
         if getattr(self, "closed", False):
             return
+        more_work = False
         try:
-            self._poll_events()
+            more_work = bool(self._poll_events())
         except Exception as error:
             self._report_callback_error("event processing", error)
         finally:
             if not getattr(self, "closed", False):
-                self.root.after(POLL_INTERVAL_MS, self._poll)
+                delay = 1 if more_work else POLL_INTERVAL_MS
+                self.root.after(delay, self._poll)
 
     def _report_callback_error(self, context, error):
         try:
@@ -2536,7 +2538,7 @@ class DashboardApp:
             self.root.report_callback_exception(type(error), error, error.__traceback__)
 
     def _poll_events(self):
-        self.controller.pump()
+        return self.controller.pump_step(consume_notices=False).more_work
 
     def _record_snapshot(self, item, now):
         self.controller.record_snapshot(item, now)

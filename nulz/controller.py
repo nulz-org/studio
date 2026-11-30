@@ -50,6 +50,8 @@ from tools.can_dashboard.recording import (
     capture_row_values,
 )
 from tools.can_dashboard.replay import (
+    AdvancePlan,
+    MAX_ITEMS_PER_STEP,
     ReplayLoaded,
     ReplayPlayer,
     load_replay,
@@ -94,6 +96,8 @@ CONTROL_QUEUE_SIZE = 32
 # The commands of the frame that completes a page configuration.
 PAGE_FINAL_COMMANDS = frozenset({"page-commit", "page-default"})
 HERO_HISTORY_LIMIT = 180
+DEFAULT_REPLAY_BUDGET = 256
+DEFAULT_PUMP_BUDGET_NS = 3_000_000
 
 RUN_METRICS = {"zero_to_100_s": "0-100", "hundred_to_200_s": "100-200"}
 # The code metrics of the configuration of the dynamic page.
@@ -128,6 +132,49 @@ class SystemClock:
 
     def strftime(self, fmt: str) -> str:
         return time.strftime(fmt)
+
+
+@dataclass(frozen=True, slots=True)
+class PumpBudget:
+    """Bounded per-pump work limits for inbox events, replay items, and wall time."""
+
+    max_events: int = DEFAULT_DRAIN_LIMIT
+    max_replay_items: int = DEFAULT_REPLAY_BUDGET
+    max_ns: int = DEFAULT_PUMP_BUDGET_NS
+
+
+@dataclass(frozen=True, slots=True)
+class PumpResult:
+    """Outcome of one bounded pump_step() turn."""
+
+    new_snapshot: bool
+    notices: tuple[Notice, ...]
+    more_work: bool
+    close_ready: bool
+    consumed_events: int
+    consumed_replay_items: int
+
+
+@dataclass(frozen=True, slots=True)
+class SeekToken:
+    """Fence identifying one pending seek request within a source generation."""
+
+    generation: int
+    serial: int
+
+
+@dataclass
+class _PendingSeek:
+    token: SeekToken
+    timeline: object
+    target: float
+    anchor_host: float
+    warmup_first: int
+    warmup_last: int
+    obs_index: int
+    warmup_index: int
+    candidate_model: DashboardModel
+    phase: Literal["observe", "warmup"]
 
 
 PagePhase = Literal[
@@ -515,6 +562,10 @@ class DashboardController:
 
         self.player: ReplayPlayer | None = None
         self.replay_note = ""
+        self._next_seek_serial = 0
+        self._pending_seek: _PendingSeek | None = None
+        self.data_epoch = 0
+        self.last_pump_result: PumpResult | None = None
 
         self._next_recording_id = 0
         self._active_recording_id: int | None = None
@@ -725,6 +776,7 @@ class DashboardController:
             self.tick_divisor,
             self.schema,
         )
+        self.data_epoch += 1
         self.last_ui_group = 0
         self.source_drops = 0
         self.page_request = None
@@ -888,6 +940,7 @@ class DashboardController:
         else:
             self.stop_recording()
         self.player = None
+        self._pending_seek = None
         if on_clear_player is not None:
             on_clear_player()
         elif self._on_replay_bar is not None:
@@ -1073,6 +1126,7 @@ class DashboardController:
         return True
 
     def open_replay(self, timeline) -> None:
+        self._pending_seek = None
         self.player = ReplayPlayer(
             timeline,
             self.replay_speed,
@@ -1095,41 +1149,201 @@ class DashboardController:
         if self._on_replay_bar is not None:
             self._on_replay_bar()
 
-    def process_item(self, item, now: float):
-        if isinstance(item, SnapshotRecord):
-            return self.model.process_record(item, now)
-        return self.model.process_frame(item, now)
+    @property
+    def replay_seeking(self) -> bool:
+        return self._pending_seek is not None
 
-    def replay_seek(self, target: float, *, keep_recording: bool = False) -> None:
-        """Rebuild the model at a source time of the loaded replay.
+    @property
+    def replay_seek_target(self) -> float | None:
+        return None if self._pending_seek is None else self._pending_seek.target
+
+    @property
+    def replay_phase(self) -> Literal["playing", "paused", "seeking"] | None:
+        if self.player is None:
+            return None
+        if self._pending_seek is not None:
+            return "seeking"
+        return "playing" if self.player.playing else "paused"
+
+    @staticmethod
+    def _process_model_item(target_model: DashboardModel, item, now: float):
+        if isinstance(item, SnapshotRecord):
+            return target_model.process_record(item, now)
+        return target_model.process_frame(item, now)
+
+    def process_item(self, item, now: float):
+        return self._process_model_item(self.model, item, now)
+
+    def start_seek(
+        self,
+        target: float,
+        *,
+        keep_recording: bool = False,
+        now: float | None = None,
+    ) -> SeekToken | None:
+        """Start a budgeted, token-fenced seek without mutating the live model.
 
         A recording holds one continuous time line, so a seek ends it unless
-        the replay has just opened.
+        the replay has just opened. Calling start_seek() supersedes any earlier
+        pending seek immediately.
         """
         player = self.player
         if player is None:
-            return
+            return None
         if not keep_recording:
             self.stop_recording()
-        host = self.clock.monotonic()
-        first, last = player.seek(target, host)
+        host = self.clock.monotonic() if now is None else now
         timeline = player.timeline
-        self.new_model(timeline.can_id)
-        self.model.drive = timeline.drive_at(first)
-        for index in range(first, last):
-            item_now = player.host_time(timeline.times[index], host)
-            self.process_item(timeline.item(index, item_now), item_now)
-        for history in self.hero_history.values():
-            history.clear()
+        clamped, warmup_first, warmup_last = player.seek_bounds(target)
+        self._next_seek_serial += 1
+        token = SeekToken(generation=self.generation, serial=self._next_seek_serial)
+        candidate = DashboardModel(
+            self.profile,
+            timeline.can_id,
+            self.tick_divisor,
+            self.schema,
+        )
+        obs_index, candidate.drive = timeline.checkpoint_before(warmup_first)
+        phase: Literal["observe", "warmup"] = (
+            "observe" if obs_index < warmup_first else "warmup"
+        )
+        self._pending_seek = _PendingSeek(
+            token=token,
+            timeline=timeline,
+            target=clamped,
+            anchor_host=host,
+            warmup_first=warmup_first,
+            warmup_last=warmup_last,
+            obs_index=obs_index,
+            warmup_index=warmup_first,
+            candidate_model=candidate,
+            phase=phase,
+        )
+        return token
 
-    def advance_replay(self, now: float) -> bool:
+    @staticmethod
+    def _budget_exhausted(start_ns: int, max_ns: int) -> bool:
+        return max_ns > 0 and (time.perf_counter_ns() - start_ns) >= max_ns
+
+    def _step_pending_seek(
+        self,
+        *,
+        max_items: int,
+        start_ns: int,
+        max_ns: int,
+        host_now: float,
+    ) -> tuple[int, bool, bool]:
+        pending = self._pending_seek
+        if pending is None:
+            return 0, False, False
         player = self.player
-        if player is None:
-            return False
+        if (
+            pending.token.generation != self.generation
+            or player is None
+            or player.timeline is not pending.timeline
+        ):
+            self._pending_seek = None
+            return 0, False, False
+
+        timeline = pending.timeline
+        consumed = 0
+        limit = max(1, max_items)
+        while consumed < limit:
+            if consumed > 0 and self._budget_exhausted(start_ns, max_ns):
+                break
+            if pending.phase == "observe":
+                if pending.obs_index < pending.warmup_first:
+                    timeline.observe(pending.candidate_model.drive, pending.obs_index)
+                    pending.obs_index += 1
+                    consumed += 1
+                else:
+                    pending.phase = "warmup"
+            else:
+                if pending.warmup_index < pending.warmup_last:
+                    idx = pending.warmup_index
+                    item_now = min(
+                        pending.anchor_host,
+                        pending.anchor_host
+                        + (timeline.times[idx] - pending.target) / player.speed,
+                    )
+                    self._process_model_item(
+                        pending.candidate_model,
+                        timeline.item(idx, item_now),
+                        item_now,
+                    )
+                    pending.warmup_index += 1
+                    consumed += 1
+                else:
+                    break
+
+        if pending.phase == "observe" and pending.obs_index >= pending.warmup_first:
+            pending.phase = "warmup"
+
+        if pending.phase == "warmup" and pending.warmup_index >= pending.warmup_last:
+            if (
+                self._pending_seek is not pending
+                or pending.token.generation != self.generation
+                or self.player is not player
+                or player.timeline is not pending.timeline
+            ):
+                return consumed, False, False
+            self.model = pending.candidate_model
+            self.data_epoch += 1
+            self.last_ui_group = 0
+            self.source_drops = 0
+            self._last_schema_verified = bool(
+                getattr(self.model, "schema_verified", False)
+            )
+            self._verification_epoch += 1
+            self._publish_feed_gate()
+            player.apply_seek(pending.target, host_now)
+            for history in self.hero_history.values():
+                history.clear()
+            self._pending_seek = None
+            if self._on_replay_controls is not None:
+                self._on_replay_controls()
+            return consumed, False, True
+
+        return consumed, True, False
+
+    def replay_seek(self, target: float, *, keep_recording: bool = False) -> None:
+        """Start a seek and run one bounded slice; long seeks finish via pump_step()."""
+        host = self.clock.monotonic()
+        token = self.start_seek(target, keep_recording=keep_recording, now=host)
+        if token is None:
+            return
+        self._step_pending_seek(
+            max_items=DEFAULT_REPLAY_BUDGET,
+            start_ns=0,
+            max_ns=0,
+            host_now=host,
+        )
+
+    def _advance_replay_budgeted(
+        self,
+        now: float,
+        *,
+        max_items: int,
+        start_ns: int,
+        max_ns: int,
+    ) -> tuple[bool, int, bool]:
+        player = self.player
+        if player is None or self._pending_seek is not None:
+            return False, 0, self._pending_seek is not None
         timeline = player.timeline
-        first, last, ended = player.advance(now)
+        plan: AdvancePlan = player.plan_advance(now)
+        if not player.playing or plan.first == plan.due_end and not plan.at_stop:
+            return False, 0, False
+
+        limit = max(1, min(max_items, MAX_ITEMS_PER_STEP))
+        consumed_end = plan.first
+        consumed = 0
         new_snapshot = False
-        for index in range(first, last):
+        for index in range(plan.first, plan.due_end):
+            if consumed >= limit:
+                break
+            if consumed > 0 and self._budget_exhausted(start_ns, max_ns):
+                break
             item_now = player.host_time(timeline.times[index], now)
             item = timeline.item(index, item_now)
             if isinstance(item, FrameRecord):
@@ -1137,20 +1351,67 @@ class DashboardController:
             if self.process_item(item, item_now) is not None:
                 new_snapshot = True
                 self.record_snapshot(item, item_now)
+            consumed += 1
+            consumed_end = index + 1
+            if self._deferred_mlg_row is not None:
+                break
+
+        ended = player.commit_advance(plan, consumed_end, now)
+        more_work = (
+            self._deferred_mlg_row is not None
+            or (
+                consumed_end < plan.due_end
+                and (
+                    consumed_end == plan.first
+                    or timeline.times[consumed_end] <= timeline.times[consumed_end - 1]
+                )
+            )
+        )
         if ended:
             if player.loop:
-                self.replay_seek(player.region()[0])
+                self.start_seek(player.region()[0], now=now)
+                remaining = limit - consumed
+                if remaining > 0 and not self._budget_exhausted(start_ns, max_ns):
+                    stepped, seek_more, _committed = self._step_pending_seek(
+                        max_items=remaining,
+                        start_ns=start_ns,
+                        max_ns=max_ns,
+                        host_now=now,
+                    )
+                    consumed += stepped
+                    more_work = seek_more
+                else:
+                    more_work = True
             else:
                 player.pause()
                 if self._on_replay_controls is not None:
                     self._on_replay_controls()
+        return new_snapshot, consumed, more_work
+
+    def advance_replay(self, now: float) -> bool:
+        if self._pending_seek is not None:
+            self._step_pending_seek(
+                max_items=DEFAULT_REPLAY_BUDGET,
+                start_ns=0,
+                max_ns=0,
+                host_now=now,
+            )
+            return False
+        new_snapshot, _consumed, _more = self._advance_replay_budgeted(
+            now,
+            max_items=MAX_ITEMS_PER_STEP,
+            start_ns=0,
+            max_ns=0,
+        )
         return new_snapshot
 
     def toggle_play(self) -> None:
         player = self.player
         if player is None:
             return
-        if player.playing:
+        if self._pending_seek is not None:
+            player.playing = not player.playing
+        elif player.playing:
             player.pause()
         else:
             if player.at_stop():
@@ -1164,51 +1425,61 @@ class DashboardController:
         if player is None:
             return
         player.loop = not player.loop
-        if player.loop and player.past_region():
+        if player.loop and self._pending_seek is None and player.past_region():
             # A loop turned on after the region plays the region, instead of
             # running to the end of the replay first.
             self.replay_seek(player.region()[0])
         if self._on_replay_controls is not None:
             self._on_replay_controls()
 
-    def toggle_loop_in(self) -> None:
+    def toggle_loop_in(self) -> bool:
         player = self.player
-        if player is None:
-            return
+        if player is None or self._pending_seek is not None:
+            return False
         if player.loop_in is None:
             player.set_loop_in()
         else:
             player.loop_in = None
         if self._on_replay_controls is not None:
             self._on_replay_controls()
+        return True
 
-    def toggle_loop_out(self) -> None:
+    def toggle_loop_out(self) -> bool:
         player = self.player
-        if player is None:
-            return
+        if player is None or self._pending_seek is not None:
+            return False
         if player.loop_out is None:
             player.set_loop_out()
         else:
             player.loop_out = None
         if self._on_replay_controls is not None:
             self._on_replay_controls()
+        return True
 
     def cycle_speed(self) -> None:
         player = self.player
         if player is None:
             return
-        player.set_speed(next_speed(player.speed), self.clock.monotonic())
+        if self._pending_seek is not None:
+            player.speed = next_speed(player.speed)
+        else:
+            player.set_speed(next_speed(player.speed), self.clock.monotonic())
         if self._on_replay_controls is not None:
             self._on_replay_controls()
 
     def replay_step(self, seconds: float) -> None:
         if self.player is not None:
-            self.replay_seek(self.player.position + seconds)
+            base = (
+                self._pending_seek.target
+                if self._pending_seek is not None
+                else self.player.position
+            )
+            self.replay_seek(base + seconds)
 
     def save_loop(self, output: Path, *, force: bool = False) -> bool:
         """Write the loop region of the replay to a file asynchronously."""
         player = self.player
-        if player is None:
+        if player is None or self._pending_seek is not None:
             return False
         timeline = player.timeline
         start, stop = player.region()
@@ -2299,8 +2570,9 @@ class DashboardController:
         feed.publish(self.model)
         self._set_feed_status(f"Feed: {feed.status()}")
 
-    def pump(
+    def pump_step(
         self,
+        budget: PumpBudget | None = None,
         *,
         on_stop_recording: Callable[[], None] | None = None,
         on_open_replay: Callable[[object], None] | None = None,
@@ -2308,8 +2580,11 @@ class DashboardController:
         on_advance_replay: Callable[[float], bool] | None = None,
         on_publish_feed: Callable[[DashboardModel], None] | None = None,
         now: float | None = None,
-        max_events: int = DEFAULT_DRAIN_LIMIT,
-    ) -> bool:
+        consume_notices: bool = True,
+    ) -> PumpResult:
+        """Process one bounded slice of inbox events and replay work."""
+        effective = PumpBudget() if budget is None else budget
+        start_ns = time.perf_counter_ns()
         current = self.clock.monotonic() if now is None else now
         new_snapshot = False
         stop_recording_fn = (
@@ -2326,12 +2601,26 @@ class DashboardController:
             deferred = self._deferred_mlg_row
             self._deferred_mlg_row = None
             if not self._submit_mlg_row(deferred):
-                return False
+                result = PumpResult(
+                    new_snapshot=False,
+                    notices=self.drain_notices() if consume_notices else (),
+                    more_work=True,
+                    close_ready=self.close_ready,
+                    consumed_events=0,
+                    consumed_replay_items=0,
+                )
+                self.last_pump_result = result
+                return result
 
         processed = 0
-        while processed < max_events:
+        inbox_more = False
+        while processed < effective.max_events:
+            if processed > 0 and self._budget_exhausted(start_ns, effective.max_ns):
+                inbox_more = True
+                break
             pulled = self.inbox.try_pop()
             if pulled.kind == "busy":
+                inbox_more = True
                 break
             if pulled.kind == "empty":
                 self._last_watermark = pulled.observed_at
@@ -2422,18 +2711,84 @@ class DashboardController:
                     record_snapshot_fn(event, frame_now)
             self._last_watermark = envelope.accepted_at
             self.evaluate_page_timeouts(envelope.accepted_at)
+            if self._deferred_mlg_row is not None:
+                inbox_more = True
+                break
+        else:
+            if effective.max_events > 0:
+                inbox_more = True
 
         self._sync_drop_stats()
+        consumed_replay = 0
+        replay_more = False
         if on_advance_replay is not None:
             new_snapshot = on_advance_replay(current) or new_snapshot
-        elif self.player is not None:
-            new_snapshot = self.advance_replay(current) or new_snapshot
+        elif self._pending_seek is not None:
+            stepped, seek_more, _committed = self._step_pending_seek(
+                max_items=effective.max_replay_items,
+                start_ns=start_ns,
+                max_ns=effective.max_ns,
+                host_now=current,
+            )
+            consumed_replay += stepped
+            replay_more = seek_more
+        elif self.player is not None and self._deferred_mlg_row is None:
+            snap, stepped, more = self._advance_replay_budgeted(
+                current,
+                max_items=effective.max_replay_items,
+                start_ns=start_ns,
+                max_ns=effective.max_ns,
+            )
+            new_snapshot = snap or new_snapshot
+            consumed_replay += stepped
+            replay_more = more
         if new_snapshot:
             if on_publish_feed is not None:
                 on_publish_feed(self.model)
             else:
                 self._offer_feed_snapshot()
-        return new_snapshot
+        result = PumpResult(
+            new_snapshot=new_snapshot,
+            notices=self.drain_notices() if consume_notices else (),
+            more_work=(
+                inbox_more
+                or replay_more
+                or self._deferred_mlg_row is not None
+                or self._pending_seek is not None
+            ),
+            close_ready=self.close_ready,
+            consumed_events=processed,
+            consumed_replay_items=consumed_replay,
+        )
+        self.last_pump_result = result
+        return result
+
+    def pump(
+        self,
+        *,
+        on_stop_recording: Callable[[], None] | None = None,
+        on_open_replay: Callable[[object], None] | None = None,
+        on_record_snapshot: Callable[[FrameRecord, float], None] | None = None,
+        on_advance_replay: Callable[[float], bool] | None = None,
+        on_publish_feed: Callable[[DashboardModel], None] | None = None,
+        now: float | None = None,
+        max_events: int = DEFAULT_DRAIN_LIMIT,
+    ) -> bool:
+        result = self.pump_step(
+            PumpBudget(
+                max_events=max_events,
+                max_replay_items=MAX_ITEMS_PER_STEP,
+                max_ns=0,
+            ),
+            on_stop_recording=on_stop_recording,
+            on_open_replay=on_open_replay,
+            on_record_snapshot=on_record_snapshot,
+            on_advance_replay=on_advance_replay,
+            on_publish_feed=on_publish_feed,
+            now=now,
+            consume_notices=False,
+        )
+        return result.new_snapshot
 
     def request_close(self) -> None:
         """Idempotently request teardown of all active sources, writers, and feed."""

@@ -825,5 +825,267 @@ class AsyncRuntimeAndTeardownTest(unittest.TestCase):
             self.assertTrue(ctrl.close_ready)
 
 
+class BudgetedReplayAndSeekTokenTest(unittest.TestCase):
+    @staticmethod
+    def _write_trace(path: Path, entries: list[tuple[float, int, bytes]]) -> Path:
+        lines = [";$FILEVERSION=1.1", ";$STARTTIME=46250.0", ";"]
+        for number, (seconds, can_id, data) in enumerate(entries, start=1):
+            payload = " ".join(f"{byte:02X}" for byte in data)
+            lines.append(
+                f"{number:6d}) {seconds * 1000.0:11.1f}  Rx         "
+                f"{can_id:04X}  {len(data)}  {payload}"
+            )
+        path.write_text("\n".join(lines) + "\n", encoding="ascii")
+        return path
+
+    @staticmethod
+    def _speed_frame(kmh: float) -> bytes:
+        raw = int(round(kmh * 100.0))
+        return bytes([0, 0, 0, 0, (raw >> 8) & 0xFF, raw & 0xFF, 0, 0])
+
+    def test_budgeted_replay_advance_at_8x_and_duplicate_timestamps_at_stop(self):
+        clock = FakeClock(monotonic=100.0)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Three distinct timestamps plus three duplicate timestamps right at stop (0.3s).
+            entries = [
+                (0.0, 0x280, self._speed_frame(10.0)),
+                (0.1, 0x280, self._speed_frame(20.0)),
+                (0.2, 0x280, self._speed_frame(30.0)),
+                (0.3, 0x280, self._speed_frame(40.0)),
+                (0.3, 0x280, self._speed_frame(50.0)),
+                (0.3, 0x280, self._speed_frame(60.0)),
+            ]
+            trace = self._write_trace(root / "dup_stop.trc", entries)
+            ctrl = dashboard_controller.DashboardController(
+                clock=clock,
+                replay_speed=8.0,
+            )
+            timeline = replay.load_timeline(trace, ctrl.model.can_id)
+            ctrl.open_replay(timeline)
+            # open_replay consumed t=0.0 (index 0..1); 5 items remain (indices 1..6).
+            self.assertEqual(ctrl.player.index, 1)
+
+            seen_speeds = []
+            orig_process = ctrl.process_item
+
+            def record_process(item, now):
+                result = orig_process(item, now)
+                if ctrl.model.vehicle_speed_kmh is not None:
+                    seen_speeds.append(ctrl.model.vehicle_speed_kmh)
+                return result
+
+            ctrl.process_item = record_process
+            # Jump host clock well past EOF at 8x, but step with a tiny 2-item budget.
+            clock.advance(1.0)
+            tiny = dashboard_controller.PumpBudget(
+                max_events=16,
+                max_replay_items=2,
+                max_ns=0,
+            )
+
+            r1 = ctrl.pump_step(tiny)
+            self.assertEqual(r1.consumed_replay_items, 2)
+            # Anchor moved to last consumed source time (0.2 s), so playback fell
+            # behind rather than skipping; t=0.3 s is not due again until time advances.
+            self.assertFalse(r1.more_work)
+            self.assertTrue(ctrl.player.playing)
+            self.assertEqual(ctrl.player.index, 3)
+            self.assertAlmostEqual(ctrl.player.position, 0.2)
+
+            # Advance host time by 20 ms (0.16 s at 8x -> reaches stop at 0.3 s).
+            clock.advance(0.02)
+            r2 = ctrl.pump_step(tiny)
+            self.assertEqual(r2.consumed_replay_items, 2)
+            # One equal-timestamp item remains at stop (t=0.3 s): must stay
+            # playing and report more_work immediately at the same host time.
+            self.assertTrue(r2.more_work)
+            self.assertTrue(ctrl.player.playing)
+            self.assertEqual(ctrl.player.index, 5)
+
+            r3 = ctrl.pump_step(tiny)
+            self.assertEqual(r3.consumed_replay_items, 1)
+            self.assertFalse(r3.more_work)
+            self.assertFalse(ctrl.player.playing)
+            self.assertEqual(ctrl.player.index, 6)
+            self.assertEqual(seen_speeds, [20.0, 30.0, 40.0, 50.0, 60.0])
+            self.assertTrue(ctrl.close())
+
+    def test_budgeted_seek_checkpoint_and_warmup_is_atomic_with_no_side_effects(self):
+        clock = FakeClock(monotonic=200.0)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # 5.0 seconds of frames every 0.1 s (51 frames) so seek to 4.5s has both
+            # checkpoint-observer catch-up (1.0s..1.5s) and 3.0s warmup (1.5s..4.5s).
+            entries = [
+                (i * 0.1, 0x280, self._speed_frame(float(i)))
+                for i in range(51)
+            ]
+            # Include a valid telemetry group inside the warmup window to verify
+            # warmup never leaks into feed or recording.
+            gen = DemoGenerator()
+            for frame in gen.stock_context(4) + gen.group(4):
+                entries.append((4.4, frame.arbitration_id, frame.data))
+            entries.sort(key=lambda item: item[0])
+            trace = self._write_trace(root / "long.trc", entries)
+
+            published_feed = []
+
+            class SpyFeed:
+                def __init__(self, host, port, *, channels):
+                    self.endpoint = (host, port)
+
+                def status(self):
+                    return "spy"
+
+                def publish(self, _model):
+                    published_feed.append(True)
+
+                def close(self):
+                    pass
+
+            ctrl = dashboard_controller.DashboardController(
+                clock=clock,
+                publish_udp=("127.0.0.1", 5099),
+                feed_factory=SpyFeed,
+            )
+            ctrl.restart_feed()
+            timeline = replay.load_timeline(trace, ctrl.model.can_id)
+            ctrl.open_replay(timeline)
+            ctrl.toggle_play()  # Pause at 0.0
+            ctrl.hero_history[next(iter(ctrl.hero_history))].append(12.3)
+
+            start_epoch = ctrl.data_epoch
+            start_model = ctrl.model
+            token = ctrl.start_seek(4.5)
+            self.assertIsNotNone(token)
+            self.assertTrue(ctrl.replay_seeking)
+            self.assertEqual(ctrl.replay_phase, "seeking")
+            self.assertEqual(ctrl.replay_seek_target, 4.5)
+            # Uncommitted cursor and model remain untouched; loop/export refuse while busy.
+            self.assertEqual(ctrl.player.position, 0.0)
+            self.assertIs(ctrl.model, start_model)
+            self.assertFalse(ctrl.toggle_loop_in())
+            self.assertFalse(ctrl.toggle_loop_out())
+            self.assertFalse(ctrl.save_loop(root / "busy.trc"))
+            self.assertIsNone(ctrl.player.loop_in)
+            self.assertIsNone(ctrl.player.loop_out)
+
+            tiny = dashboard_controller.PumpBudget(
+                max_events=16,
+                max_replay_items=4,
+                max_ns=0,
+            )
+            slices = 0
+            while ctrl.replay_seeking:
+                res = ctrl.pump_step(tiny)
+                slices += 1
+                self.assertFalse(res.new_snapshot)
+                if ctrl.replay_seeking:
+                    self.assertTrue(res.more_work)
+                    self.assertIs(ctrl.model, start_model)
+                    self.assertEqual(ctrl.player.position, 0.0)
+                else:
+                    self.assertFalse(res.more_work)
+            self.assertGreater(slices, 2)
+            self.assertEqual(ctrl.player.position, 4.5)
+            self.assertIsNot(ctrl.model, start_model)
+            self.assertEqual(ctrl.data_epoch, start_epoch + 1)
+            self.assertEqual(ctrl.model.vehicle_speed_kmh, 45.0)
+            # Hero history was cleared atomically on seek commit.
+            self.assertTrue(all(len(h) == 0 for h in ctrl.hero_history.values()))
+            # Warmup emitted zero feed publications.
+            self.assertEqual(published_feed, [])
+            # Now IN/OUT work again against the committed cursor.
+            self.assertTrue(ctrl.toggle_loop_in())
+            self.assertEqual(ctrl.player.loop_in, 4.5)
+            self.assertTrue(ctrl.close())
+
+    def test_rapid_superseding_seeks_play_speed_intent_and_source_switch_mid_seek(self):
+        clock = FakeClock(monotonic=300.0)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entries = [
+                (i * 0.1, 0x280, self._speed_frame(float(i * 2)))
+                for i in range(41)
+            ]
+            trace = self._write_trace(root / "supersede.trc", entries)
+            ctrl = dashboard_controller.DashboardController(clock=clock)
+            timeline = replay.load_timeline(trace, ctrl.model.can_id)
+            ctrl.open_replay(timeline)
+            self.assertTrue(ctrl.player.playing)
+
+            t1 = ctrl.start_seek(3.5)
+            tiny = dashboard_controller.PumpBudget(
+                max_events=16,
+                max_replay_items=2,
+                max_ns=0,
+            )
+            ctrl.pump_step(tiny)
+            self.assertTrue(ctrl.replay_seeking)
+
+            # Supersede with a newer seek and toggle pause + speed while seeking.
+            t2 = ctrl.start_seek(1.5)
+            self.assertNotEqual(t1, t2)
+            ctrl.toggle_play()  # Pause intent during seek
+            ctrl.cycle_speed()  # 1.0x -> 2.0x during seek
+            while ctrl.replay_seeking:
+                ctrl.pump_step(tiny)
+
+            self.assertEqual(ctrl.player.position, 1.5)
+            self.assertEqual(ctrl.model.vehicle_speed_kmh, 30.0)
+            self.assertFalse(ctrl.player.playing)
+            self.assertEqual(ctrl.player.speed, 2.0)
+
+            # Start another seek and replace/stop the source mid-seek.
+            ctrl.start_seek(3.8)
+            ctrl.pump_step(tiny)
+            self.assertTrue(ctrl.replay_seeking)
+            ctrl.stop_source()
+            self.assertFalse(ctrl.replay_seeking)
+            self.assertIsNone(ctrl.player)
+            res = ctrl.pump_step(tiny)
+            self.assertFalse(res.more_work)
+            self.assertIsNone(ctrl.player)
+            self.assertTrue(ctrl.close())
+
+    def test_replay_loop_wrap_under_tiny_budget_uses_pending_seek(self):
+        clock = FakeClock(monotonic=400.0)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entries = [
+                (0.0, 0x280, self._speed_frame(5.0)),
+                (0.1, 0x280, self._speed_frame(15.0)),
+                (0.2, 0x280, self._speed_frame(25.0)),
+            ]
+            trace = self._write_trace(root / "loop.trc", entries)
+            ctrl = dashboard_controller.DashboardController(
+                clock=clock,
+                replay_loop=True,
+            )
+            timeline = replay.load_timeline(trace, ctrl.model.can_id)
+            ctrl.open_replay(timeline)
+            clock.advance(1.0)
+            # Budget of 2 consumes indices 1 and 2 (reaching EOF); remaining budget
+            # is 0 so the loop wrap schedules a pending seek for the next turn.
+            tiny = dashboard_controller.PumpBudget(
+                max_events=16,
+                max_replay_items=2,
+                max_ns=0,
+            )
+            r1 = ctrl.pump_step(tiny)
+            self.assertEqual(r1.consumed_replay_items, 2)
+            self.assertTrue(r1.more_work)
+            self.assertTrue(ctrl.replay_seeking)
+            self.assertEqual(ctrl.replay_seek_target, 0.0)
+
+            r2 = ctrl.pump_step(tiny)
+            self.assertFalse(ctrl.replay_seeking)
+            self.assertFalse(r2.more_work)
+            self.assertEqual(ctrl.player.position, 0.0)
+            self.assertTrue(ctrl.player.playing)
+            self.assertTrue(ctrl.close())
+
+
 if __name__ == "__main__":
     unittest.main()
