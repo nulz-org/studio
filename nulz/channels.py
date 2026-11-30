@@ -1,0 +1,829 @@
+"""Unified telemetry channel catalog, alert evaluation, and graph coloring.
+
+All canonical keys originate from the wire schema (fixed, rotating context,
+and dynamic-page fields), stock CAN decoders, drive observers, dynamic-page
+status metrics, and registered virtual (fx) parameters. Display labels, units,
+short aliases, and dynamic-page ownership are resolved deterministically
+without importing any GUI toolkit.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import math
+import re
+from typing import Any, Iterable, Mapping
+
+from tools.can_dashboard import descriptions
+from tools.can_dashboard import stock
+from tools.logs import can_telemetry
+
+
+AUTO_TRACE_PALETTE: tuple[str, ...] = (
+    "green",
+    "yellow",
+    "blue",
+    "orange",
+    "cyan",
+    "violet",
+)
+COLOR_PRESETS: tuple[tuple[str, str], ...] = (
+    ("neutral", "Neutral"),
+    ("green", "Green"),
+    ("yellow", "Yellow"),
+    ("blue", "Blue"),
+    ("orange", "Orange"),
+    ("cyan", "Cyan"),
+    ("violet", "Violet"),
+    ("red", "Red"),
+)
+COLOR_TOKEN_SET: frozenset[str] = frozenset(
+    {"neutral", "white", *AUTO_TRACE_PALETTE, "red"}
+)
+COLOR_MODES: tuple[str, ...] = ("significant", "plots", "all")
+HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+ALERT_OPS: tuple[str, ...] = ("<", "<=", ">", ">=", "==", "!=")
+NUMERIC_ALERT_OPS: frozenset[str] = frozenset({"<", "<=", ">", ">="})
+
+RESERVED_FORMULA_IDENTIFIERS: frozenset[str] = frozenset({
+    "abs",
+    "min",
+    "max",
+    "avg",
+    "clamp",
+    "sqrt",
+    "pow",
+    "round",
+    "if",
+    "and",
+    "or",
+    "not",
+})
+
+SIGNIFICANT_UNITS: frozenset[str] = frozenset({
+    "RPM",
+    "rpm",
+    "km/h",
+    "%",
+    "V",
+    "ms",
+    "degBTDC",
+    "degCA",
+    "degC",
+    "g/s",
+    "s",
+    "AFR",
+    "deg",
+    "ratio",
+})
+
+# Fields whose values are formatted as strings by code in model.py even when
+# their wire scale has no explicit enumeration/bits metadata.
+_CODE_STRING_FIELDS: frozenset[str] = frozenset({
+    "fuel_inhibit_mask",
+    "knock_channel_mask_latched",
+    "knock_surface_state",
+})
+
+# Short, ergonomic formula aliases keyed by canonical channel key.
+EXPLICIT_ALIASES: dict[str, str] = {
+    "rpm": "rpm",
+    "stock_rpm": "can_rpm",
+    "vehicle_speed_kmh": "vss",
+    "vehicle_speed_284_kmh": "vss284",
+    "maf_b1": "mafb1",
+    "maf_b2": "mafb2",
+    "maf_total": "maf_total",
+    "calculated_load": "load",
+    "normalized_load": "eng_load",
+    "final_timing": "ign",
+    "apc_command": "apc",
+    "injection_average_ms": "inj",
+    "injection_0": "inj0",
+    "injection_1": "inj1",
+    "coolant": "ect",
+    "iat": "iat",
+    "fuel_temperature_did_source": "fuel_t",
+    "oil_temperature_did_source": "oil_t",
+    "battery_voltage": "vbat",
+    "bfs": "bfs",
+    "measured_afr_b1": "afr1",
+    "measured_afr_b2": "afr2",
+    "af_state_factor": "af_state",
+    "af_adjustment_b1": "afadj1",
+    "af_adjustment_b2": "afadj2",
+    "stft_b1": "stft1",
+    "stft_b2": "stft2",
+    "ltft_b1": "ltft1",
+    "ltft_b2": "ltft2",
+    "ltft_learned_b1": "ltft_l1",
+    "ltft_learned_b2": "ltft_l2",
+    "ltft_adjustment_b1": "ltft_a1",
+    "ltft_adjustment_b2": "ltft_a2",
+    "tps_b1": "tps1",
+    "tps_b2": "tps2",
+    "secondary_tps_b1": "tps2_b1",
+    "secondary_tps_b2": "tps2_b2",
+    "absolute_throttle": "tps",
+    "app1": "app1",
+    "app2": "app2",
+    "intake_cvtc_actual_b1": "cvtc_in1",
+    "intake_cvtc_actual_b2": "cvtc_in2",
+    "intake_cvtc_target": "cvtc_in_tgt",
+    "exhaust_cvtc_actual_b1": "cvtc_ex1",
+    "exhaust_cvtc_actual_b2": "cvtc_ex2",
+    "exhaust_cvtc_target": "cvtc_ex_tgt",
+    "intake_cvtc_duty_b1": "cvtc_duty1",
+    "intake_cvtc_duty_b2": "cvtc_duty2",
+    "knock_timing_state": "knock_ret",
+    "knock_count_latched": "knock_cnt",
+    "tcm_gear": "gear",
+    "gear": "selector",
+    "selected_map": "map",
+    "engine_torque_state": "trq_gross",
+    "throttle_request_bounded": "trq_req",
+    "throttle_target_channel_0": "thr_tgt1",
+    "throttle_target_channel_1": "thr_tgt2",
+    "ignition_dwell_angle": "dwell",
+}
+
+_BANK_KEY_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
+    (re.compile(r"^(.+)_b([12])$"), 0),
+    (re.compile(r"^(.+_channel)_([01])$"), 1),
+    (re.compile(r"^(injection)_([01])$"), 1),
+    (re.compile(r"^(app)([12])$"), 0),
+)
+_BANK_LABEL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(.+?)\s+bank\s+([12])$", re.IGNORECASE),
+    re.compile(r"^(.+?)\s+B([12])$"),
+)
+
+
+@dataclass(frozen=True)
+class ChannelSpec:
+    """Descriptor of one selectable dashboard channel."""
+
+    key: str
+    label: str
+    group: str
+    unit: str = ""
+    digits: int = 1
+    alias: str = ""
+    numeric: bool = True
+    hexadecimal: bool = False
+    description: str = ""
+    source: str = "telemetry"
+    raw_name: str = ""
+    dynamic_config_ids: tuple[int, ...] = ()
+    dynamic_page_labels: tuple[str, ...] = ()
+    is_virtual: bool = False
+    formula: str = ""
+    depends_on: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AlertRule:
+    """Threshold or text-match alert attached to a widget."""
+
+    channel: str
+    op: str
+    value: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"channel": self.channel, "op": self.op, "value": self.value}
+
+
+@dataclass(frozen=True)
+class ColorAssignment:
+    """Effective and automatic channel color specs for one workspace."""
+
+    effective: dict[str, str]
+    auto: dict[str, str]
+
+    def color_for(self, key: str) -> str:
+        return self.effective.get(key, "neutral")
+
+    def auto_for(self, key: str) -> str:
+        return self.auto.get(key, "neutral")
+
+
+def sanitize_alias(name: str) -> str:
+    """Convert any channel key or name into a deterministic identifier alias."""
+    base = re.sub(r"[^a-z0-9]+", "_", str(name or "").lower()).strip("_")
+    if not base or base[0].isdigit():
+        base = f"ch_{base}" if base else "ch"
+    if base in RESERVED_FORMULA_IDENTIFIERS:
+        base = f"{base}_ch"
+    return base[:28]
+
+
+def is_valid_color_spec(spec: Any) -> bool:
+    """Return True if spec is a palette token or 6-digit hex color."""
+    if not isinstance(spec, str):
+        return False
+    return spec in COLOR_TOKEN_SET or bool(HEX_COLOR_RE.fullmatch(spec))
+
+
+def normalize_color_spec(spec: Any) -> str | None:
+    """Normalize a color spec ('white' -> 'neutral', lowercase hex), or None."""
+    if not isinstance(spec, str):
+        return None
+    stripped = spec.strip()
+    if stripped == "white":
+        return "neutral"
+    if stripped in COLOR_TOKEN_SET:
+        return stripped
+    if HEX_COLOR_RE.fullmatch(stripped):
+        return stripped.lower()
+    return None
+
+
+def parse_numeric(value: Any) -> float | None:
+    """Convert a value to a finite float, rejecting booleans and blank text."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        result = float(value)
+        return result if math.isfinite(result) else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            result = float(text)
+        except ValueError:
+            return None
+        return result if math.isfinite(result) else None
+    return None
+
+
+def sanitize_alerts(raw_list: Any) -> tuple[AlertRule, ...]:
+    """Keep structurally valid alert rules from a decoded JSON list."""
+    if not isinstance(raw_list, (list, tuple)):
+        return ()
+    result: list[AlertRule] = []
+    for item in raw_list:
+        if isinstance(item, AlertRule):
+            channel = item.channel.strip()
+            op = item.op
+            value = item.value.strip()
+        elif isinstance(item, Mapping):
+            raw_channel = item.get("channel")
+            op = item.get("op")
+            raw_value = item.get("value")
+            if not isinstance(raw_channel, str) or raw_value is None:
+                continue
+            channel = raw_channel.strip()
+            value = str(raw_value).strip()
+        else:
+            continue
+        if not channel or op not in ALERT_OPS or not value:
+            continue
+        if op in NUMERIC_ALERT_OPS and parse_numeric(value) is None:
+            continue
+        result.append(AlertRule(channel=channel, op=op, value=value))
+    return tuple(result)
+
+
+def eval_alert_rule(rule: AlertRule, raw: Any) -> bool:
+    """Evaluate one alert rule against a live or replayed channel value."""
+    if raw is None or raw == "":
+        return False
+    num = parse_numeric(raw)
+    target = parse_numeric(rule.value)
+    if rule.op in NUMERIC_ALERT_OPS:
+        if num is None or target is None:
+            return False
+        if rule.op == "<":
+            return num < target
+        if rule.op == "<=":
+            return num <= target
+        if rule.op == ">":
+            return num > target
+        return num >= target
+    if num is not None and target is not None:
+        equal = abs(num - target) < 1e-9
+        return equal if rule.op == "==" else not equal
+    left = str(raw).strip().lower()
+    right = rule.value.strip().lower()
+    return (left == right) if rule.op == "==" else (left != right)
+
+
+def alert_rules_for(
+    rules: Iterable[AlertRule], channel_key: str
+) -> tuple[AlertRule, ...]:
+    """Return rules targeting channel_key directly or via wildcard '*'."""
+    return tuple(
+        rule for rule in rules if rule.channel in ("*", channel_key)
+    )
+
+
+def is_channel_alerted(
+    rules: Iterable[AlertRule], channel_key: str, raw: Any
+) -> bool:
+    """Return True if any applicable alert rule triggers for raw."""
+    return any(
+        eval_alert_rule(rule, raw)
+        for rule in alert_rules_for(rules, channel_key)
+    )
+
+
+def numeric_alert_thresholds(
+    rules: Iterable[AlertRule], channel_key: str
+) -> tuple[tuple[AlertRule, float], ...]:
+    """Return (rule, threshold) pairs for numeric comparison rules."""
+    thresholds: list[tuple[AlertRule, float]] = []
+    for rule in alert_rules_for(rules, channel_key):
+        if rule.op not in NUMERIC_ALERT_OPS:
+            continue
+        num = parse_numeric(rule.value)
+        if num is not None:
+            thresholds.append((rule, num))
+    return tuple(thresholds)
+
+
+def bank_part(key: str, label: str | None = None) -> tuple[str, int] | None:
+    """Return (base_name, bank_1_or_2) when a channel belongs to bank 1 or 2."""
+    for pattern, offset in _BANK_KEY_PATTERNS:
+        match = pattern.fullmatch(key)
+        if match is not None:
+            return match.group(1), int(match.group(2)) + offset
+    if label:
+        for pattern in _BANK_LABEL_PATTERNS:
+            match = pattern.fullmatch(label.strip())
+            if match is not None:
+                return match.group(1).strip().lower(), int(match.group(2))
+    return None
+
+
+def _is_field_numeric(field: Mapping[str, Any]) -> bool:
+    if field["name"] in _CODE_STRING_FIELDS:
+        return False
+    if "conversion" in field:
+        return True
+    if any(tag in field for tag in ("values", "bits", "field")):
+        return False
+    return True
+
+
+def _code_channels() -> tuple[ChannelSpec, ...]:
+    """Canonical code, stock, drive-observer, and dynamic-page status channels."""
+    core: tuple[tuple[str, str, str, str, int, bool, str], ...] = (
+        ("rpm", "Engine speed", "Engine", "RPM", 0, True, "stock"),
+        ("vehicle_speed_kmh", "Vehicle speed", "Vehicle", "km/h", 1, True, "stock"),
+        ("injection_average_ms", "Injection average", "Injection", "ms", 2, True, "derived"),
+        ("stock_rpm", "Stock CAN RPM", "Stock CAN", "RPM", 0, True, "stock"),
+        ("gear", "Selector", "Transmission", "", 0, False, "stock"),
+        ("tcm_gear", "Gear", "Transmission", "", 0, True, "stock"),
+        ("selected_map", "Selected map", "Context", "", 0, True, "observer"),
+        ("ascd_button", "ASCD input", "Context", "", 0, False, "stock"),
+        ("dashboard_state", "Dashboard state", "Context", "", 0, False, "stock"),
+        ("zero_to_100_s", "0-100 km/h", "Performance", "s", 2, True, "observer"),
+        ("hundred_to_200_s", "100-200 km/h", "Performance", "s", 2, True, "observer"),
+        ("gps_lat", "GPS latitude", "Context", "deg", 6, True, "gps"),
+        ("gps_lon", "GPS longitude", "Context", "deg", 6, True, "gps"),
+        ("gps_status", "GPS source", "Context", "", 0, False, "gps"),
+        ("page_configuration", "Active configuration", "Dynamic page", "", 0, False, "page"),
+        ("page_group", "Page group", "Dynamic page", "", 0, True, "page"),
+        ("page_request", "Requested configuration", "Dynamic page", "", 0, False, "page"),
+        ("page_echo", "Page echo", "Dynamic page", "", 0, False, "page"),
+        ("page_resend", "Restart resend", "Dynamic page", "", 0, False, "page"),
+        ("page_undecoded", "Undecoded pages", "Dynamic page", "", 0, True, "page"),
+    )
+    items: list[ChannelSpec] = [
+        ChannelSpec(
+            key=key,
+            label=label,
+            group=group,
+            unit=unit,
+            digits=digits,
+            numeric=numeric,
+            description=descriptions.describe(key),
+            source=source,
+        )
+        for key, label, group, unit, digits, numeric, source in core
+    ]
+    for field in stock.FIELDS:
+        items.append(
+            ChannelSpec(
+                key=field.key,
+                label=field.label,
+                group="Stock CAN",
+                unit=field.unit,
+                digits=field.digits,
+                numeric=True,
+                description=descriptions.describe(field.key),
+                source="stock",
+            )
+        )
+    return tuple(items)
+
+
+def _dynamic_membership(
+    profile: Mapping[str, Any],
+) -> tuple[dict[str, tuple[int, ...]], dict[int, str]]:
+    """Map raw field names on the dynamic page to the config IDs that carry them."""
+    labels = can_telemetry.configuration_labels(profile)
+    dynamic = profile.get("dynamic")
+    if dynamic is None:
+        return {}, labels
+    membership: dict[str, list[int]] = {}
+    for field in profile["fields"]:
+        if (
+            field["page"] == dynamic["page"]
+            and field["offset"] < dynamic["configuration_offset"]
+        ):
+            membership.setdefault(field["name"], []).append(0)
+    for row in profile.get("configurations", ()):
+        cfg_id = row["id"]
+        seen_in_cfg: set[str] = set()
+        for group in row["groups"]:
+            for name in group:
+                if name not in seen_in_cfg:
+                    seen_in_cfg.add(name)
+                    membership.setdefault(name, []).append(cfg_id)
+    return (
+        {name: tuple(ids) for name, ids in membership.items()},
+        labels,
+    )
+
+
+class ChannelCatalog:
+    """Immutable catalog of telemetry, stock, observer, and virtual channels."""
+
+    def __init__(
+        self,
+        channels: Iterable[ChannelSpec],
+        *,
+        config_labels: Mapping[int, str] | None = None,
+    ) -> None:
+        self._config_labels: dict[int, str] = dict(config_labels or {})
+        raw_list = list(channels)
+        # Assign deterministic, collision-free aliases: base channels first,
+        # then virtual channels.
+        used_aliases: set[str] = set(RESERVED_FORMULA_IDENTIFIERS)
+        assigned: list[ChannelSpec] = []
+        base_items = [ch for ch in raw_list if not ch.is_virtual]
+        virtual_items = [ch for ch in raw_list if ch.is_virtual]
+        by_key: dict[str, ChannelSpec] = {}
+        by_alias: dict[str, str] = {}
+        by_label: dict[str, str] = {}
+
+        def _claim_alias(preferred: str) -> str:
+            alias = sanitize_alias(preferred)
+            if alias in used_aliases:
+                n = 2
+                while f"{alias}_{n}" in used_aliases:
+                    n += 1
+                alias = f"{alias}_{n}"
+            used_aliases.add(alias)
+            return alias
+
+        for item in base_items:
+            if item.key in by_key:
+                continue
+            preferred = item.alias or EXPLICIT_ALIASES.get(item.key) or item.key
+            alias = _claim_alias(preferred)
+            spec = replace(item, alias=alias)
+            by_key[spec.key] = spec
+            by_alias[alias.lower()] = spec.key
+            by_label.setdefault(spec.label.lower(), spec.key)
+            assigned.append(spec)
+
+        for item in virtual_items:
+            if item.key in by_key:
+                continue
+            preferred = item.alias or item.key.removeprefix("fx:")
+            alias = _claim_alias(preferred)
+            spec = replace(item, alias=alias)
+            by_key[spec.key] = spec
+            by_alias[alias.lower()] = spec.key
+            by_label.setdefault(spec.label.lower(), spec.key)
+            assigned.append(spec)
+
+        self._ordered: tuple[ChannelSpec, ...] = tuple(assigned)
+        self._by_key: dict[str, ChannelSpec] = by_key
+        self._by_alias: dict[str, str] = by_alias
+        self._by_label: dict[str, str] = by_label
+
+    @classmethod
+    def from_profile(cls, profile: Mapping[str, Any] | None = None) -> ChannelCatalog:
+        """Build the catalog from a parsed wire-schema profile (default: tuning)."""
+        if profile is None:
+            _doc, profiles = can_telemetry.load_schema(can_telemetry.DEFAULT_SCHEMA)
+            profile = profiles["tuning"]
+        dyn_membership, cfg_labels = _dynamic_membership(profile)
+        specs: list[ChannelSpec] = list(_code_channels())
+        seen_keys = {spec.key for spec in specs}
+        for field in can_telemetry.profile_fields(profile):
+            raw_name = field["name"]
+            key = can_telemetry.engineering_key(raw_name)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            dashboard = field.get("dashboard") or {}
+            label = dashboard.get("panel_label") or dashboard.get("label") or key
+            group = dashboard.get("group") or "Telemetry"
+            unit = can_telemetry.display_unit(field)
+            digits = dashboard.get("digits", 0)
+            hexadecimal = bool(dashboard.get("hexadecimal", False))
+            description = dashboard.get("description") or descriptions.describe(key)
+            cfg_ids = dyn_membership.get(raw_name, ())
+            cfg_names = tuple(
+                cfg_labels.get(cfg_id, f"Config {cfg_id}") for cfg_id in cfg_ids
+            )
+            if cfg_ids and cfg_ids != (0,):
+                group = "Dynamic page"
+            specs.append(
+                ChannelSpec(
+                    key=key,
+                    label=label,
+                    group=group,
+                    unit=unit,
+                    digits=digits,
+                    numeric=_is_field_numeric(field),
+                    hexadecimal=hexadecimal,
+                    description=description,
+                    source="dynamic" if cfg_ids else "telemetry",
+                    raw_name=raw_name,
+                    dynamic_config_ids=cfg_ids,
+                    dynamic_page_labels=cfg_names,
+                )
+            )
+        return cls(specs, config_labels=cfg_labels)
+
+    def with_virtuals(self, virtual_specs: Iterable[ChannelSpec]) -> ChannelCatalog:
+        """Return a new catalog replacing any existing virtual channels."""
+        base = [spec for spec in self._ordered if not spec.is_virtual]
+        virtuals = [replace(spec, is_virtual=True, group="Virtual (fx)") for spec in virtual_specs]
+        return ChannelCatalog(
+            (*base, *virtuals),
+            config_labels=self._config_labels,
+        )
+
+    @property
+    def config_labels(self) -> dict[int, str]:
+        return dict(self._config_labels)
+
+    def __len__(self) -> int:
+        return len(self._ordered)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._by_key
+
+    def __iter__(self):
+        return iter(self._ordered)
+
+    def keys(self) -> tuple[str, ...]:
+        return tuple(spec.key for spec in self._ordered)
+
+    def get(self, key: str) -> ChannelSpec | None:
+        return self._by_key.get(key)
+
+    def require(self, key: str) -> ChannelSpec:
+        spec = self._by_key.get(key)
+        if spec is None:
+            raise KeyError(f"unknown channel {key!r}")
+        return spec
+
+    def alias_for(self, key: str) -> str:
+        spec = self._by_key.get(key)
+        if spec is not None:
+            return spec.alias
+        return sanitize_alias(key)
+
+    def label_for(self, key: str) -> str:
+        spec = self._by_key.get(key)
+        return spec.label if spec is not None else key
+
+    def unit_for(self, key: str) -> str:
+        spec = self._by_key.get(key)
+        return spec.unit if spec is not None else ""
+
+    def resolve_key(self, token: str, *, prefer_exact: bool = False) -> str | None:
+        """Resolve a canonical key, short alias, or display label to a channel key."""
+        cleaned = token.strip()
+        if not cleaned:
+            return None
+        if cleaned in self._by_key:
+            return cleaned
+        low = cleaned.lower()
+        if prefer_exact:
+            for key in self._by_key:
+                if key.lower() == low:
+                    return key
+            if low in self._by_label:
+                return self._by_label[low]
+            return self._by_alias.get(low)
+        if low in self._by_alias:
+            return self._by_alias[low]
+        for key in self._by_key:
+            if key.lower() == low:
+                return key
+        return self._by_label.get(low)
+
+    def is_significant(self, key: str) -> bool:
+        """Return True if the channel gets automatic color in 'significant' mode."""
+        spec = self._by_key.get(key)
+        if spec is None:
+            return False
+        if spec.is_virtual:
+            return True
+        if not spec.numeric:
+            return False
+        if spec.unit in SIGNIFICANT_UNITS:
+            return True
+        return 0 < spec.digits <= 3
+
+    def inactive_dynamic_page(
+        self,
+        key: str,
+        active_config_id: int | None,
+        *,
+        _seen: set[str] | None = None,
+    ) -> str | None:
+        """Return the required dynamic-page label if key is inactive, else None.
+
+        Non-dynamic channels always return None. Dynamic channels return None
+        when active_config_id is in their dynamic_config_ids; otherwise they
+        return the human-readable configuration label required to stream them.
+        Virtual channels propagate inactivity transitively through depends_on.
+        """
+        spec = self._by_key.get(key)
+        if spec is None:
+            return None
+        if spec.dynamic_config_ids:
+            if active_config_id in spec.dynamic_config_ids:
+                return None
+            if spec.dynamic_page_labels:
+                return spec.dynamic_page_labels[0]
+            return self._config_labels.get(
+                spec.dynamic_config_ids[0],
+                f"Config {spec.dynamic_config_ids[0]}",
+            )
+        if spec.is_virtual and spec.depends_on:
+            visited = _seen if _seen is not None else set()
+            if key in visited:
+                return None
+            visited.add(key)
+            for dep in spec.depends_on:
+                req = self.inactive_dynamic_page(
+                    dep, active_config_id, _seen=visited
+                )
+                if req is not None:
+                    return req
+        return None
+
+    def dynamic_groups(self) -> dict[int, tuple[str, ...]]:
+        """Group dynamic channel keys by configuration ID."""
+        grouped: dict[int, list[str]] = {}
+        for spec in self._ordered:
+            for cfg_id in spec.dynamic_config_ids:
+                grouped.setdefault(cfg_id, []).append(spec.key)
+        return {cfg_id: tuple(keys) for cfg_id, keys in grouped.items()}
+
+
+def assign_workspace_colors(
+    tabs: Iterable[Any],
+    catalog: ChannelCatalog,
+    *,
+    color_mode: str = "significant",
+    overrides: Mapping[str, str] | None = None,
+) -> ColorAssignment:
+    """Assign distinct trace colors minimizing collisions among neighboring signals.
+
+    ``tabs`` is any iterable of objects exposing ``.widgets`` where each widget
+    exposes ``.type``, ``.ids``, ``.x``, ``.y``, and ``.options``.
+    """
+    mode = color_mode if color_mode in COLOR_MODES else "significant"
+    neighbors: dict[str, set[str]] = {}
+    visual_ids: set[str] = set()
+    ordered_ids: list[str] = []
+    seen: set[str] = set()
+
+    def enqueue(key: str) -> None:
+        if key and key not in seen:
+            seen.add(key)
+            ordered_ids.append(key)
+
+    def adjacent(a: str, b: str) -> None:
+        if not a or not b or a == b:
+            return
+        neighbors.setdefault(a, set()).add(b)
+        neighbors.setdefault(b, set()).add(a)
+
+    def sequence(ids: Iterable[str]) -> None:
+        prev: str | None = None
+        for item in ids:
+            if prev is not None:
+                adjacent(prev, item)
+            prev = item
+
+    def clique(ids: list[str] | tuple[str, ...]) -> None:
+        for i in range(len(ids)):
+            for j in range(i + 1, len(ids)):
+                adjacent(ids[i], ids[j])
+
+    def connect_banks(ids: Iterable[str]) -> None:
+        by_base: dict[str, list[str]] = {}
+        for key in ids:
+            part = bank_part(key, catalog.label_for(key))
+            if part is None:
+                continue
+            by_base.setdefault(part[0], []).append(key)
+        for pair in by_base.values():
+            clique(pair)
+
+    tab_list = list(tabs)
+
+    # 1. Plots and combined bars form cliques and always participate visually.
+    for tab in tab_list:
+        for widget in tab.widgets:
+            if widget.type in ("plot", "bars"):
+                for key in widget.ids:
+                    visual_ids.add(key)
+                    enqueue(key)
+                clique(list(widget.ids))
+
+    # 2. Compact instruments and scale tiles form top-to-bottom, left-to-right sequences.
+    for tab in tab_list:
+        instruments = sorted(
+            (w for w in tab.widgets if w.type in ("instrument", "scale") and w.ids),
+            key=lambda item: (item.y, item.x),
+        )
+        first_ids = [w.ids[0] for w in instruments]
+        for key in first_ids:
+            visual_ids.add(key)
+            enqueue(key)
+        sequence(first_ids)
+
+    # 3. Tables connect consecutive rows and bank pairs.
+    for tab in tab_list:
+        for widget in tab.widgets:
+            if widget.type == "table":
+                for key in widget.ids:
+                    enqueue(key)
+                sequence(widget.ids)
+                connect_banks(widget.ids)
+                if widget.options.get("paired"):
+                    for bank_num in (1, 2):
+                        bank_ids = [
+                            key
+                            for key in widget.ids
+                            if (part := bank_part(key, catalog.label_for(key))) is not None
+                            and part[1] == bank_num
+                        ]
+                        sequence(bank_ids)
+
+    # 4. Dynamic-page groups and full catalog tail.
+    for keys in catalog.dynamic_groups().values():
+        for key in keys:
+            enqueue(key)
+        sequence(keys)
+        connect_banks(keys)
+    for key in catalog.keys():
+        enqueue(key)
+    connect_banks(ordered_ids)
+
+    def should_auto_color(key: str) -> bool:
+        if mode == "all":
+            return True
+        if mode == "plots":
+            return key in visual_ids
+        return key in visual_ids or catalog.is_significant(key)
+
+    effective: dict[str, str] = {}
+    auto: dict[str, str] = {}
+    for key, spec in (overrides or {}).items():
+        normalized = normalize_color_spec(spec)
+        if normalized is not None:
+            effective[key] = normalized
+
+    next_slot = 0
+    palette_len = len(AUTO_TRACE_PALETTE)
+    for key in ordered_ids:
+        auto_spec = "neutral"
+        if should_auto_color(key):
+            counts: dict[str, int] = {}
+            for other in neighbors.get(key, ()):
+                color = effective.get(other) or auto.get(other)
+                if color and color != "neutral":
+                    counts[color] = counts.get(color, 0) + 1
+            best = next_slot
+            best_used = counts.get(AUTO_TRACE_PALETTE[best], 0)
+            for offset in range(palette_len):
+                slot = (next_slot + offset) % palette_len
+                used = counts.get(AUTO_TRACE_PALETTE[slot], 0)
+                if used < best_used:
+                    best = slot
+                    best_used = used
+                if used == 0:
+                    break
+            auto_spec = AUTO_TRACE_PALETTE[best]
+            next_slot = (best + 1) % palette_len
+        auto[key] = auto_spec
+        if key not in effective:
+            effective[key] = auto_spec
+
+    return ColorAssignment(effective=effective, auto=auto)

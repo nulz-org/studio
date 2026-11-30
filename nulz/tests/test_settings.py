@@ -4,7 +4,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+from tools.can_dashboard import presets
 from tools.can_dashboard import settings
+from tools.can_dashboard.workspace import SessionPreset, TabSpec, WidgetSpec, Workspace
 
 
 CATALOG = ("rpm", "speed", "load", "gear", "stft_b1")
@@ -106,12 +108,22 @@ class NormalizeTest(unittest.TestCase):
     def test_an_empty_hero_list_is_a_choice_and_stays_empty(self):
         self.assertEqual(
             settings.normalize(
-                {"theme": "light", "hero": []},
+                {"theme": "day", "hero": []},
                 catalog=CATALOG,
                 default_hero=DEFAULT_HERO,
             ),
-            settings.Settings("light", ()),
+            settings.Settings("day", ()),
         )
+
+    def test_legacy_v1_light_theme_migrates_to_day(self):
+        result = settings.normalize(
+            {"version": 1, "theme": "light", "hero": ["rpm"]},
+            catalog=CATALOG,
+            default_hero=DEFAULT_HERO,
+        )
+        self.assertEqual(result.theme, "day")
+        self.assertEqual(result.hero, ("rpm",))
+        self.assertIsNone(result.workspace)
 
     def test_an_unknown_theme_falls_back_to_dark(self):
         result = settings.normalize(
@@ -156,6 +168,23 @@ class NormalizeTest(unittest.TestCase):
                     default_hero=DEFAULT_HERO,
                 )
                 self.assertIs(result.record_trc, enabled)
+
+    def test_ui_rate_accepts_allowed_values_and_rejects_others(self):
+        for rate in settings.UI_RATES:
+            result = settings.normalize({"ui_rate": rate})
+            self.assertEqual(result.ui_rate, rate)
+        for bad in (0, 15, 120, True, "60", None):
+            result = settings.normalize({"ui_rate": bad})
+            self.assertEqual(result.ui_rate, settings.DEFAULT_UI_RATE)
+
+    def test_dock_widths_clamp_to_valid_bounds(self):
+        result = settings.normalize(
+            {"dock_widths": {"channels": 900, "rom_tree": 50, "bad": "200", "ack": 300}}
+        )
+        self.assertEqual(result.dock_widths["channels"], 580)
+        self.assertEqual(result.dock_widths["rom_tree"], 180)
+        self.assertNotIn("bad", result.dock_widths)
+        self.assertNotIn("ack", result.dock_widths)
 
     def test_the_feed_is_off_on_loopback_by_default(self):
         self.assertEqual(
@@ -205,6 +234,34 @@ class NormalizeTest(unittest.TestCase):
             settings.FeedSettings(True, "127.0.0.1", 47809),
         )
 
+    def test_can_bus_and_connection_flags_are_never_persisted(self):
+        injected = {
+            "version": 2,
+            "theme": "day",
+            "channel": "PCAN_USBBUS2",
+            "can_id": "0x6F0",
+            "bitrate": 500000,
+            "ack": True,
+            "listen_only": False,
+            "demo": True,
+            "auto": True,
+            "trc": "capture.trc",
+        }
+        parsed = settings.normalize(injected)
+        doc = settings.to_document(parsed)
+        self.assertEqual(doc["theme"], "day")
+        for forbidden in settings.FORBIDDEN_PERSISTED_KEYS:
+            self.assertNotIn(forbidden, doc)
+
+    def test_effective_workspace_uses_builtin_preset_only_when_none(self):
+        default_ws = settings.effective_workspace(settings.Settings())
+        self.assertEqual(len(default_ws.tabs), 4)
+        empty_ws = Workspace(tabs=(), active_tab_id=None)
+        self.assertEqual(
+            settings.effective_workspace(settings.Settings(workspace=empty_ws)),
+            empty_ws,
+        )
+
 
 class FileTest(unittest.TestCase):
     def setUp(self):
@@ -226,42 +283,96 @@ class FileTest(unittest.TestCase):
         path.write_text("{ not json", encoding="utf-8")
         self.assertEqual(load(path), settings.Settings("dark", DEFAULT_HERO))
 
-    def test_saved_settings_load_back(self):
+    def test_saved_v2_settings_round_trip_workspace_and_presets(self):
         path = self.directory / "nested" / "settings.json"
+        custom_ws = Workspace(
+            active_tab_id="tab-1",
+            tabs=(
+                TabSpec(
+                    id="tab-1",
+                    name="Track",
+                    widgets=(
+                        WidgetSpec(
+                            id="w-1",
+                            type="instrument",
+                            title="Engine speed",
+                            ids=("rpm",),
+                            x=0,
+                            y=0,
+                            w=4,
+                            h=3,
+                            options={"face": "history"},
+                        ),
+                    ),
+                ),
+            ),
+            color_mode="plots",
+            colors={"rpm": "#50d934"},
+            virtuals=presets.default_virtuals()[:1],
+        )
+        saved_preset = SessionPreset(
+            id="preset-track",
+            name="Track Day",
+            workspace=custom_ws,
+            description="Minimal track setup",
+        )
         chosen = settings.Settings(
-            "light",
-            ("gear", "rpm"),
-            settings.FeedSettings(True, "127.0.0.1", 5000),
+            theme="day",
+            hero=("gear", "rpm"),
+            feed=settings.FeedSettings(True, "127.0.0.1", 5000),
             timer=True,
             page_resend=False,
             record_trc=True,
+            ui_rate=60,
+            dock_widths={"channels": 310},
+            workspace=custom_ws,
+            presets=(saved_preset,),
         )
 
         self.assertEqual(settings.save(path, chosen), path)
-
         self.assertEqual(load(path), chosen)
+
         document = json.loads(path.read_text(encoding="utf-8"))
-        self.assertEqual(
-            document,
-            {
-                "version": settings.SETTINGS_VERSION,
-                "theme": "light",
-                "hero": ["gear", "rpm"],
-                "feed": {
-                    "enabled": True,
-                    "host": "127.0.0.1",
-                    "port": 5000,
-                },
-                "timer": True,
-                "page_resend": False,
-                "record_trc": True,
-            },
+        self.assertEqual(document["version"], settings.SETTINGS_VERSION)
+        self.assertEqual(document["theme"], "day")
+        self.assertEqual(document["ui_rate"], 60)
+        self.assertEqual(document["dock_widths"], {"channels": 310})
+        self.assertEqual(document["workspace"]["active"], "tab-1")
+        self.assertEqual(len(document["presets"]), 1)
+        for forbidden in settings.FORBIDDEN_PERSISTED_KEYS:
+            self.assertNotIn(forbidden, document)
+
+    def test_saving_empty_workspace_persists_empty_not_none(self):
+        path = self.directory / "settings.json"
+        empty = Workspace(tabs=(), active_tab_id=None)
+        chosen = settings.Settings(workspace=empty)
+        settings.save(path, chosen)
+        reloaded = settings.load(path)
+        self.assertIsNotNone(reloaded.workspace)
+        self.assertTrue(reloaded.workspace.is_empty)
+
+    def test_corrupt_workspace_inside_valid_settings_falls_back_cleanly(self):
+        path = self.directory / "settings.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "theme": "day",
+                    "ui_rate": 30,
+                    "workspace": {"version": 999, "tabs": "broken"},
+                }
+            ),
+            encoding="utf-8",
         )
+        loaded = settings.load(path)
+        self.assertEqual(loaded.theme, "day")
+        self.assertEqual(loaded.ui_rate, 30)
+        self.assertIsNone(loaded.workspace)
 
     def test_saving_leaves_no_temporary_file(self):
         path = self.directory / "settings.json"
         settings.save(path, settings.Settings("dark", ("rpm",)))
-        settings.save(path, settings.Settings("light", ()))
+        settings.save(path, settings.Settings("day", ()))
         self.assertEqual(
             sorted(item.name for item in self.directory.iterdir()),
             ["settings.json"],
@@ -269,7 +380,7 @@ class FileTest(unittest.TestCase):
 
     def test_a_failed_write_keeps_the_previous_file(self):
         path = self.directory / "settings.json"
-        previous = settings.Settings("light", ("rpm",))
+        previous = settings.Settings("day", ("rpm",))
         settings.save(path, previous)
 
         with mock.patch.object(

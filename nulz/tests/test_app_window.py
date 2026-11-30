@@ -201,7 +201,7 @@ class PaletteTest(unittest.TestCase):
                 )
 
     def test_theme_captions_name_the_other_theme(self):
-        self.assertEqual(app.THEME_CAPTIONS, {"dark": "LIGHT", "light": "DARK"})
+        self.assertEqual(app.THEME_CAPTIONS, {"dark": "LIGHT", "day": "DARK"})
 
 
 class SettingsArgumentTest(unittest.TestCase):
@@ -421,12 +421,12 @@ class DashboardWindowTest(unittest.TestCase):
         self.assertEqual(dashboard.theme_button.cget("text"), "DARK")
         self.assertEqual(dashboard.source_var.get(), "Source: demo")
         self.assertEqual(tuple(dashboard.hero_cards), ("rpm", "gear"))
-        self.assertEqual(self.stored()["theme"], "light")
+        self.assertEqual(self.stored()["theme"], "day")
 
     def test_stored_choices_return_on_the_next_start(self):
         settings.save(
             self.path,
-            settings.Settings("light", ("coolant", "gear")),
+            settings.Settings("day", ("coolant", "gear")),
         )
         dashboard = self.dashboard()
         self.assertEqual(dashboard.palette, app.LIGHT)
@@ -582,7 +582,7 @@ class DashboardWindowTest(unittest.TestCase):
         self.assertIs(dashboard.feed, running)
         self.assertTrue(dashboard.feed_button.lit)
         self.assertEqual(self.stored()["feed"]["port"], 5000)
-        self.assertEqual(self.stored()["theme"], "light")
+        self.assertEqual(self.stored()["theme"], "day")
 
     def test_the_command_line_endpoint_runs_without_being_stored(self):
         dashboard = self.dashboard(publish_udp=("127.0.0.1", 5001))

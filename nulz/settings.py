@@ -1,28 +1,63 @@
-"""Persistent presentation settings of the telemetry dashboard.
+"""Persistent presentation and workbench settings of the telemetry dashboard.
 
-The file holds what the operator chose in the window: the color theme, the
-ordered metric keys of the hero row, the live value feed, and whether the
-acceleration timer bar is shown. It never holds CAN connection parameters or
-anything that changes what is sent to the bus.
+The file holds operator presentation choices: the color theme, UI refresh rate,
+dock widths, Live Feed configuration, recording flags, active workbench layout,
+and saved session presets. It never holds CAN connection parameters or anything
+that changes bus transport or transmit behavior.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+from typing import Any, Mapping
 
 from tools.can_dashboard import live_feed
+from tools.can_dashboard import presets as dashboard_presets
+from tools.can_dashboard.extensions import (
+    DockRegistry,
+    WidgetRegistry,
+    default_dock_registry,
+    default_widget_registry,
+)
+from tools.can_dashboard.workspace import (
+    MAX_PRESETS,
+    SessionPreset,
+    Workspace,
+)
 
 
-SETTINGS_VERSION = 1
-THEMES = ("dark", "light")
+SETTINGS_VERSION = 2
+THEMES = ("dark", "day")
+THEME_ALIASES = {"light": "day"}
 DEFAULT_THEME = "dark"
+UI_RATES = (10, 20, 30, 60)
+DEFAULT_UI_RATE = 20
 HERO_LIMIT = 12
 FILE_NAME = "settings.json"
+DEFAULT_DOCK_WIDTHS: dict[str, int] = {"channels": 244}
+
+# CAN connection and bus-control keys that must never be persisted to disk.
+FORBIDDEN_PERSISTED_KEYS: frozenset[str] = frozenset({
+    "channel",
+    "can_id",
+    "bitrate",
+    "ack",
+    "listen_only",
+    "demo",
+    "auto",
+    "autostart",
+    "trc",
+    "replay",
+    "profile",
+    "tick_divisor",
+    "schema",
+    "configurations",
+})
 
 
 @dataclass(frozen=True)
@@ -108,6 +143,16 @@ class Settings:
     page_resend: bool = True
     # Parallel raw bus .trc capture alongside .mlg recording.
     record_trc: bool = False
+    # Target UI redraw rate in Hz.
+    ui_rate: int = DEFAULT_UI_RATE
+    # Persisted side dock widths in pixels by dock_id.
+    dock_widths: dict[str, int] = field(
+        default_factory=lambda: dict(DEFAULT_DOCK_WIDTHS)
+    )
+    # Active workbench layout; None means first launch (load built-in preset).
+    workspace: Workspace | None = None
+    # User-saved session presets.
+    presets: tuple[SessionPreset, ...] = ()
 
 
 def default_path(product_name, product_slug, *, platform=None, environ=None):
@@ -124,6 +169,56 @@ def default_path(product_name, product_slug, *, platform=None, environ=None):
     base = environ.get("XDG_CONFIG_HOME")
     root = Path(base) if base else home / ".config"
     return root / product_slug / FILE_NAME
+
+
+def effective_workspace(settings: Settings) -> Workspace:
+    """Return the saved workspace, or the built-in VQ HR preset on first start."""
+    if settings.workspace is not None:
+        return settings.workspace
+    return dashboard_presets.default_workspace()
+
+
+def normalize_theme(raw: Any) -> str:
+    """Normalize a stored theme name, migrating legacy v1 'light' to 'day'."""
+    if isinstance(raw, str):
+        mapped = THEME_ALIASES.get(raw, raw)
+        if mapped in THEMES:
+            return mapped
+    return DEFAULT_THEME
+
+
+def normalize_ui_rate(raw: Any) -> int:
+    """Normalize UI refresh rate against the allowed set {10, 20, 30, 60}."""
+    if type(raw) is int and raw in UI_RATES:
+        return raw
+    return DEFAULT_UI_RATE
+
+
+def normalize_dock_widths(
+    raw: Any,
+    *,
+    dock_registry: DockRegistry | None = None,
+) -> dict[str, int]:
+    """Build clamped dock widths from a decoded JSON value of any shape."""
+    reg = dock_registry or default_dock_registry()
+    widths: dict[str, int] = {
+        spec.dock_id: spec.default_width for spec in reg.all()
+    }
+    if not widths:
+        widths = dict(DEFAULT_DOCK_WIDTHS)
+    if not isinstance(raw, Mapping):
+        return widths
+    for key, value in raw.items():
+        if (
+            not isinstance(key, str)
+            or not key.strip()
+            or len(key) > 40
+            or key in FORBIDDEN_PERSISTED_KEYS
+            or type(value) is not int
+        ):
+            continue
+        widths[key] = reg.clamp_width(key, value)
+    return widths
 
 
 def normalize_hero(keys, catalog, *, limit=HERO_LIMIT):
@@ -156,27 +251,86 @@ def normalize_feed(document):
     )
 
 
-def normalize(document, *, catalog, default_hero, limit=HERO_LIMIT):
+def normalize_workspace(
+    document: Any,
+    *,
+    registry: WidgetRegistry | None = None,
+) -> Workspace | None:
+    """Decode a stored workspace or return None when absent or invalid."""
+    if document is None or not isinstance(document, Mapping):
+        return None
+    try:
+        return Workspace.from_dict(document, registry=registry)
+    except ValueError:
+        return None
+
+
+def normalize_presets(
+    document: Any,
+    *,
+    registry: WidgetRegistry | None = None,
+) -> tuple[SessionPreset, ...]:
+    """Decode user presets, skipping invalid entries and duplicate IDs."""
+    if not isinstance(document, list):
+        return ()
+    result: list[SessionPreset] = []
+    seen_ids: set[str] = set()
+    for item in document:
+        if len(result) >= MAX_PRESETS:
+            break
+        try:
+            preset = SessionPreset.from_dict(item, registry=registry)
+        except ValueError:
+            continue
+        if preset.id in seen_ids:
+            continue
+        seen_ids.add(preset.id)
+        result.append(preset)
+    return tuple(result)
+
+
+def normalize(
+    document,
+    *,
+    catalog=(),
+    default_hero=(),
+    limit=HERO_LIMIT,
+    registry: WidgetRegistry | None = None,
+    dock_registry: DockRegistry | None = None,
+):
     """Build settings from a decoded JSON document of any shape."""
     if not isinstance(document, dict):
         document = {}
-    theme = document.get("theme")
-    if theme not in THEMES:
-        theme = DEFAULT_THEME
+    theme = normalize_theme(document.get("theme"))
     hero = document.get("hero")
     if not isinstance(hero, list):
         hero = default_hero
+    reg = registry or default_widget_registry()
     return Settings(
-        theme,
-        normalize_hero(hero, catalog, limit=limit),
-        normalize_feed(document.get("feed")),
+        theme=theme,
+        hero=normalize_hero(hero, catalog, limit=limit),
+        feed=normalize_feed(document.get("feed")),
         timer=document.get("timer") is True,
         page_resend=document.get("page_resend") is not False,
         record_trc=document.get("record_trc") is True,
+        ui_rate=normalize_ui_rate(document.get("ui_rate")),
+        dock_widths=normalize_dock_widths(
+            document.get("dock_widths"), dock_registry=dock_registry
+        ),
+        workspace=normalize_workspace(document.get("workspace"), registry=reg),
+        presets=normalize_presets(document.get("presets"), registry=reg),
     )
 
 
-def load(path, *, catalog, default_hero, limit=HERO_LIMIT):
+def load(
+    path,
+    *,
+    catalog=(),
+    default_hero=(),
+    limit=HERO_LIMIT,
+    registry: WidgetRegistry | None = None,
+    dock_registry: DockRegistry | None = None,
+):
     """Read the settings file; a missing or damaged file gives the defaults."""
     document = None
     if path is not None:
@@ -189,16 +343,16 @@ def load(path, *, catalog, default_hero, limit=HERO_LIMIT):
         catalog=catalog,
         default_hero=default_hero,
         limit=limit,
+        registry=registry,
+        dock_registry=dock_registry,
     )
 
 
-def save(path, settings):
-    """Replace the settings file atomically."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    document = {
+def to_document(settings: Settings) -> dict[str, Any]:
+    """Serialize Settings to a v2 JSON dictionary without any CAN parameters."""
+    return {
         "version": SETTINGS_VERSION,
-        "theme": settings.theme,
+        "theme": normalize_theme(settings.theme),
         "hero": list(settings.hero),
         "feed": {
             "enabled": settings.feed.enabled,
@@ -208,7 +362,22 @@ def save(path, settings):
         "timer": settings.timer,
         "page_resend": settings.page_resend,
         "record_trc": settings.record_trc,
+        "ui_rate": normalize_ui_rate(settings.ui_rate),
+        "dock_widths": dict(settings.dock_widths),
+        "workspace": (
+            settings.workspace.to_dict()
+            if settings.workspace is not None
+            else None
+        ),
+        "presets": [preset.to_dict() for preset in settings.presets],
     }
+
+
+def save(path, settings):
+    """Replace the settings file atomically."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document = to_document(settings)
     handle, temporary = tempfile.mkstemp(
         prefix=path.name + ".",
         suffix=".tmp",

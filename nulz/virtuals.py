@@ -1,0 +1,894 @@
+"""Safe virtual parameter (fx) formula parser, validator, and evaluator.
+
+Formulas are preprocessed to support ``[Full Name]`` channel references,
+``^`` exponentiation, ``&&`` / ``||`` / ``!`` logical operators, and
+``if(cond, a, b)``, then parsed with ``ast.parse(..., mode="eval")`` and
+checked against an explicit AST node and function whitelist.
+"""
+
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass
+import math
+import re
+from typing import Any, Callable, Iterable, Mapping
+
+from tools.can_dashboard.channels import (
+    ChannelCatalog,
+    ChannelSpec,
+    parse_numeric,
+    sanitize_alias,
+)
+
+
+MAX_FORMULA_LENGTH = 500
+MAX_AST_NODES = 256
+MAX_AST_DEPTH = 32
+MAX_POWER_EXPONENT = 100.0
+MAX_VIRTUAL_PARAMS = 100
+
+_ID_RE = re.compile(r"^[\w-]{1,80}$")
+_IF_PLACEHOLDER = "__vq_if__"
+_REF_PREFIX = "__vq_ref_"
+
+
+class FormulaError(ValueError):
+    """Raised when a virtual parameter formula has invalid syntax or references."""
+
+    def __init__(self, message: str, position: int | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.position = position
+
+
+@dataclass(frozen=True)
+class VirtualParam:
+    """User-defined or built-in virtual telemetry channel (fx)."""
+
+    id: str
+    name: str
+    formula: str
+    alias: str = ""
+    unit: str = ""
+    digits: int = 2
+    description: str = ""
+
+    @property
+    def effective_alias(self) -> str:
+        return sanitize_alias(self.alias or self.name)
+
+    @property
+    def key(self) -> str:
+        return f"fx:{self.effective_alias}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "alias": self.effective_alias,
+            "formula": self.formula,
+            "unit": self.unit,
+            "digits": self.digits,
+            "description": self.description,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> VirtualParam:
+        if not isinstance(data, Mapping):
+            raise ValueError("virtual parameter must be an object")
+        raw_id = data.get("id")
+        raw_name = data.get("name")
+        raw_formula = data.get("formula")
+        raw_alias = data.get("alias", "")
+        raw_unit = data.get("unit", "")
+        raw_digits = data.get("digits", 2)
+        raw_desc = data.get("description", "")
+        if not isinstance(raw_name, str) or not raw_name.strip() or len(raw_name.strip()) > 64:
+            raise ValueError("virtual parameter name must be 1..64 characters")
+        name = raw_name.strip()
+        if raw_id is None:
+            param_id = f"vp-{sanitize_alias(name)}"
+        elif isinstance(raw_id, str) and _ID_RE.fullmatch(raw_id):
+            param_id = raw_id
+        else:
+            raise ValueError(f"invalid virtual parameter id {raw_id!r}")
+        if not isinstance(raw_formula, str) or len(raw_formula) > MAX_FORMULA_LENGTH:
+            raise ValueError("virtual parameter formula must be a string <= 500 chars")
+        if not isinstance(raw_alias, str) or len(raw_alias) > 32:
+            raise ValueError("virtual parameter alias must be <= 32 characters")
+        if not isinstance(raw_unit, str) or len(raw_unit) > 16:
+            raise ValueError("virtual parameter unit must be <= 16 characters")
+        if type(raw_digits) is not int or not 0 <= raw_digits <= 6:
+            raise ValueError("virtual parameter digits must be an integer in 0..6")
+        if not isinstance(raw_desc, str) or len(raw_desc) > 256:
+            raise ValueError("virtual parameter description must be <= 256 characters")
+        alias = sanitize_alias(raw_alias.strip() or name)
+        return cls(
+            id=param_id,
+            name=name,
+            formula=raw_formula,
+            alias=alias,
+            unit=raw_unit.strip(),
+            digits=raw_digits,
+            description=raw_desc.strip(),
+        )
+
+
+@dataclass(frozen=True)
+class FormulaValidation:
+    """Outcome of parsing, binding, and cycle-checking a formula."""
+
+    ok: bool
+    dependencies: tuple[str, ...] = ()
+    error: str = ""
+    compiled: CompiledFormula | None = None
+
+
+@dataclass(frozen=True)
+class CompiledFormula:
+    """Validated AST bound to canonical channel keys."""
+
+    source: str
+    tree: ast.Expression
+    bindings: dict[str, str]
+    dependencies: tuple[str, ...]
+
+
+def _fn_abs(args: list[float]) -> float:
+    return abs(args[0])
+
+
+def _fn_min(args: list[float]) -> float:
+    return min(args)
+
+
+def _fn_max(args: list[float]) -> float:
+    return max(args)
+
+
+def _fn_avg(args: list[float]) -> float:
+    return sum(args) / len(args)
+
+
+def _fn_clamp(args: list[float]) -> float:
+    x, lo, hi = args
+    return min(hi, max(lo, x))
+
+
+def _fn_sqrt(args: list[float]) -> float | None:
+    if args[0] < 0.0:
+        return None
+    return math.sqrt(args[0])
+
+
+def _safe_pow(base: float, exp: float) -> float | None:
+    if not (math.isfinite(base) and math.isfinite(exp)):
+        return None
+    if abs(exp) > MAX_POWER_EXPONENT:
+        return None
+    if base == 0.0 and exp < 0.0:
+        return None
+    if base < 0.0 and exp != math.trunc(exp):
+        return None
+    try:
+        value = math.pow(base, exp)
+    except (OverflowError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _fn_pow(args: list[float]) -> float | None:
+    return _safe_pow(args[0], args[1])
+
+
+def _fn_round(args: list[float]) -> float:
+    x = args[0]
+    digits = 0 if len(args) == 1 else int(max(0, min(6, round(args[1]))))
+    return round(x, digits)
+
+
+_ALLOWED_FUNCTIONS: dict[str, tuple[int, int, Callable[[list[float]], float | None]]] = {
+    "abs": (1, 1, _fn_abs),
+    "min": (2, 16, _fn_min),
+    "max": (2, 16, _fn_max),
+    "avg": (1, 16, _fn_avg),
+    "clamp": (3, 3, _fn_clamp),
+    "sqrt": (1, 1, _fn_sqrt),
+    "pow": (2, 2, _fn_pow),
+    "round": (1, 2, _fn_round),
+}
+
+
+def _preprocess_formula(source: str) -> tuple[str, dict[str, tuple[str, bool]]]:
+    """Translate user formula syntax into a restricted Python expression string.
+
+    Returns ``(expr_text, placeholder_map)`` where ``placeholder_map`` maps
+    each synthetic ``__vq_ref_N__`` identifier to ``(raw_token, bracketed)``.
+    """
+    if not isinstance(source, str):
+        raise FormulaError("Formula must be a string.", 0)
+    trimmed = source.strip()
+    if not trimmed:
+        raise FormulaError("Enter a formula expression.", 0)
+    if len(trimmed) > MAX_FORMULA_LENGTH:
+        raise FormulaError(
+            f"Formula exceeds maximum length of {MAX_FORMULA_LENGTH} characters.",
+            MAX_FORMULA_LENGTH,
+        )
+
+    out: list[str] = []
+    placeholders: dict[str, tuple[str, bool]] = {}
+    i = 0
+    n = len(trimmed)
+
+    while i < n:
+        ch = trimmed[i]
+        if ch.isspace():
+            out.append(" ")
+            i += 1
+            continue
+
+        if ch == "[":
+            start = i
+            i += 1
+            buf: list[str] = []
+            while i < n and trimmed[i] != "]":
+                if trimmed[i] == "[":
+                    raise FormulaError('Nested "[" in channel reference.', i)
+                buf.append(trimmed[i])
+                i += 1
+            if i >= n or trimmed[i] != "]":
+                raise FormulaError('Unclosed "[" channel reference.', start)
+            i += 1
+            raw_ref = "".join(buf).strip()
+            if not raw_ref:
+                raise FormulaError("Empty channel reference [].", start)
+            placeholder = f"{_REF_PREFIX}{len(placeholders)}__"
+            placeholders[placeholder] = (raw_ref, True)
+            out.append(placeholder)
+            continue
+
+        if ch.isdigit() or (ch == "." and i + 1 < n and trimmed[i + 1].isdigit()):
+            start = i
+            has_dot = False
+            while i < n and (trimmed[i].isdigit() or trimmed[i] == "."):
+                if trimmed[i] == ".":
+                    if has_dot:
+                        raise FormulaError("Invalid number literal.", i)
+                    has_dot = True
+                i += 1
+            if i < n and trimmed[i] in ("e", "E"):
+                exp_pos = i
+                i += 1
+                if i < n and trimmed[i] in ("+", "-"):
+                    i += 1
+                digits_start = i
+                while i < n and trimmed[i].isdigit():
+                    i += 1
+                if i == digits_start:
+                    raise FormulaError("Invalid exponent in number literal.", exp_pos)
+            raw_num = trimmed[start:i]
+            try:
+                val = float(raw_num)
+            except ValueError as error:
+                raise FormulaError(f'Invalid number "{raw_num}".', start) from error
+            if not math.isfinite(val):
+                raise FormulaError(f'Invalid number "{raw_num}".', start)
+            out.append(raw_num)
+            continue
+
+        if ch.isalpha() or ch == "_":
+            start = i
+            while i < n and (trimmed[i].isalnum() or trimmed[i] == "_"):
+                i += 1
+            ident = trimmed[start:i]
+            if ident.startswith("__"):
+                raise FormulaError(f'Disallowed identifier "{ident}".', start)
+            lower = ident.lower()
+            if lower in ("and", "or", "not"):
+                out.append(f" {lower} ")
+            elif lower == "if":
+                # Peek past whitespace to see if this is an if(...) call.
+                j = i
+                while j < n and trimmed[j].isspace():
+                    j += 1
+                if j < n and trimmed[j] == "(":
+                    out.append(_IF_PLACEHOLDER)
+                else:
+                    raise FormulaError('Unexpected keyword "if" without "(".', start)
+            else:
+                out.append(ident)
+            continue
+
+        two = trimmed[i : i + 2]
+        if two in ("<=", ">=", "==", "!=", "**"):
+            out.append(two)
+            i += 2
+            continue
+        if two == "&&":
+            out.append(" and ")
+            i += 2
+            continue
+        if two == "||":
+            out.append(" or ")
+            i += 2
+            continue
+
+        if ch == "^":
+            out.append(" ** ")
+            i += 1
+            continue
+        if ch == "!":
+            out.append(" not ")
+            i += 1
+            continue
+        if ch in "+-*/%<>(),":
+            out.append(ch)
+            i += 1
+            continue
+
+        raise FormulaError(f'Unexpected character "{ch}".', i)
+
+    return "".join(out).strip(), placeholders
+
+
+def _check_ast_and_bind(
+    tree: ast.Expression,
+    placeholders: Mapping[str, tuple[str, bool]],
+    resolver: Callable[[str, bool], str | None],
+) -> tuple[dict[str, str], tuple[str, ...]]:
+    """Validate AST against the strict whitelist and bind all channel names."""
+    bindings: dict[str, str] = {}
+    deps: list[str] = []
+    seen_deps: set[str] = set()
+    unknown: list[str] = []
+    node_count = 0
+
+    def walk(node: ast.AST, depth: int) -> None:
+        nonlocal node_count
+        node_count += 1
+        if node_count > MAX_AST_NODES:
+            raise FormulaError("Formula is too complex.")
+        if depth > MAX_AST_DEPTH:
+            raise FormulaError("Formula nesting depth is too deep.")
+
+        if isinstance(node, ast.Expression):
+            walk(node.body, depth + 1)
+            return
+
+        if isinstance(node, ast.Constant):
+            if type(node.value) not in (int, float) or not math.isfinite(
+                float(node.value)
+            ):
+                raise FormulaError("Only finite numeric literals are allowed.")
+            return
+
+        if isinstance(node, ast.Name):
+            if not isinstance(node.ctx, ast.Load):
+                raise FormulaError("Invalid reference context.")
+            if node.id == _IF_PLACEHOLDER:
+                raise FormulaError('Unexpected use of "if".')
+            if node.id in placeholders:
+                raw_ref, bracketed = placeholders[node.id]
+            else:
+                raw_ref, bracketed = node.id, False
+            target = resolver(raw_ref, bracketed)
+            if target is None:
+                unknown.append(f"[{raw_ref}]" if bracketed else raw_ref)
+            else:
+                bindings[node.id] = target
+                if target not in seen_deps:
+                    seen_deps.add(target)
+                    deps.append(target)
+            return
+
+        if isinstance(node, ast.UnaryOp):
+            if not isinstance(node.op, (ast.UAdd, ast.USub, ast.Not)):
+                raise FormulaError("Unsupported unary operator.")
+            walk(node.operand, depth + 1)
+            return
+
+        if isinstance(node, ast.BinOp):
+            if not isinstance(
+                node.op,
+                (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Mod, ast.Pow),
+            ):
+                raise FormulaError("Unsupported binary operator.")
+            walk(node.left, depth + 1)
+            walk(node.right, depth + 1)
+            return
+
+        if isinstance(node, ast.BoolOp):
+            if not isinstance(node.op, (ast.And, ast.Or)):
+                raise FormulaError("Unsupported boolean operator.")
+            for value in node.values:
+                walk(value, depth + 1)
+            return
+
+        if isinstance(node, ast.Compare):
+            for op in node.ops:
+                if not isinstance(
+                    op,
+                    (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq),
+                ):
+                    raise FormulaError("Unsupported comparison operator.")
+            walk(node.left, depth + 1)
+            for comparator in node.comparators:
+                walk(comparator, depth + 1)
+            return
+
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name):
+                raise FormulaError("Only direct function calls are allowed.")
+            if node.keywords:
+                raise FormulaError("Keyword arguments are not supported in formulas.")
+            for arg in node.args:
+                if isinstance(arg, ast.Starred):
+                    raise FormulaError("Starred arguments are not supported.")
+            raw_fn = node.func.id
+            if raw_fn == _IF_PLACEHOLDER:
+                if len(node.args) != 3:
+                    raise FormulaError("if() expects 3 arguments.")
+            else:
+                fn_name = raw_fn.lower()
+                if fn_name not in _ALLOWED_FUNCTIONS:
+                    raise FormulaError(f'Unknown function "{raw_fn}()".')
+                min_args, max_args, _fn = _ALLOWED_FUNCTIONS[fn_name]
+                if not min_args <= len(node.args) <= max_args:
+                    expected = (
+                        str(min_args)
+                        if min_args == max_args
+                        else f"{min_args}..{max_args}"
+                    )
+                    raise FormulaError(
+                        f"{fn_name}() expects {expected} arguments."
+                    )
+            for arg in node.args:
+                walk(arg, depth + 1)
+            return
+
+        raise FormulaError(f"Unsupported expression construct: {type(node).__name__}.")
+
+    walk(tree, 0)
+    if unknown:
+        formatted = ", ".join(f'"{item}"' for item in unknown)
+        raise FormulaError(f"Unknown channel {formatted}.")
+    return bindings, tuple(deps)
+
+
+def _eval_node(
+    node: ast.AST,
+    bindings: Mapping[str, str],
+    read_value: Callable[[str], Any],
+) -> float | None:
+    if isinstance(node, ast.Expression):
+        return _eval_node(node.body, bindings, read_value)
+
+    if isinstance(node, ast.Constant):
+        return float(node.value)
+
+    if isinstance(node, ast.Name):
+        channel_key = bindings.get(node.id)
+        if channel_key is None:
+            return None
+        return parse_numeric(read_value(channel_key))
+
+    if isinstance(node, ast.UnaryOp):
+        val = _eval_node(node.operand, bindings, read_value)
+        if val is None:
+            return None
+        if isinstance(node.op, ast.UAdd):
+            return +val
+        if isinstance(node.op, ast.USub):
+            return -val
+        if isinstance(node.op, ast.Not):
+            return 0.0 if val != 0.0 else 1.0
+        return None
+
+    if isinstance(node, ast.BinOp):
+        left = _eval_node(node.left, bindings, read_value)
+        right = _eval_node(node.right, bindings, read_value)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            out = left + right
+        elif isinstance(node.op, ast.Sub):
+            out = left - right
+        elif isinstance(node.op, ast.Mult):
+            out = left * right
+        elif isinstance(node.op, ast.Div):
+            if right == 0.0:
+                return None
+            out = left / right
+        elif isinstance(node.op, ast.Mod):
+            if right == 0.0:
+                return None
+            out = left % right
+        elif isinstance(node.op, ast.Pow):
+            return _safe_pow(left, right)
+        else:
+            return None
+        return out if math.isfinite(out) else None
+
+    if isinstance(node, ast.BoolOp):
+        # Match strict missing-value propagation across operands.
+        values: list[float] = []
+        for item in node.values:
+            val = _eval_node(item, bindings, read_value)
+            if val is None:
+                return None
+            values.append(val)
+        if isinstance(node.op, ast.And):
+            return 1.0 if all(v != 0.0 for v in values) else 0.0
+        if isinstance(node.op, ast.Or):
+            return 1.0 if any(v != 0.0 for v in values) else 0.0
+        return None
+
+    if isinstance(node, ast.Compare):
+        left = _eval_node(node.left, bindings, read_value)
+        if left is None:
+            return None
+        current = left
+        all_true = True
+        for op, comparator in zip(node.ops, node.comparators):
+            right = _eval_node(comparator, bindings, read_value)
+            if right is None:
+                return None
+            if all_true:
+                if isinstance(op, ast.Lt):
+                    all_true = current < right
+                elif isinstance(op, ast.LtE):
+                    all_true = current <= right
+                elif isinstance(op, ast.Gt):
+                    all_true = current > right
+                elif isinstance(op, ast.GtE):
+                    all_true = current >= right
+                elif isinstance(op, ast.Eq):
+                    all_true = current == right
+                elif isinstance(op, ast.NotEq):
+                    all_true = current != right
+                else:
+                    return None
+            current = right
+        return 1.0 if all_true else 0.0
+
+    if isinstance(node, ast.Call):
+        raw_fn = node.func.id  # validated to be ast.Name
+        if raw_fn == _IF_PLACEHOLDER:
+            cond = _eval_node(node.args[0], bindings, read_value)
+            if cond is None:
+                return None
+            branch = node.args[1] if cond != 0.0 else node.args[2]
+            return _eval_node(branch, bindings, read_value)
+        fn_name = raw_fn.lower()
+        _min_a, _max_a, impl = _ALLOWED_FUNCTIONS[fn_name]
+        args: list[float] = []
+        for arg in node.args:
+            val = _eval_node(arg, bindings, read_value)
+            if val is None:
+                return None
+            args.append(val)
+        out = impl(args)
+        if out is None or not math.isfinite(out):
+            return None
+        return float(out)
+
+    return None
+
+
+def compile_formula(
+    source: str,
+    catalog: ChannelCatalog,
+) -> CompiledFormula:
+    """Parse, validate, and bind one formula against ``catalog``."""
+    expr_text, placeholders = _preprocess_formula(source)
+    try:
+        tree = ast.parse(expr_text, mode="eval")
+    except SyntaxError as error:
+        raise FormulaError(
+            f"Syntax error in formula: {error.msg}.",
+            error.offset,
+        ) from error
+
+    def resolver(token: str, bracketed: bool) -> str | None:
+        return catalog.resolve_key(token, prefer_exact=bracketed)
+
+    bindings, deps = _check_ast_and_bind(tree, placeholders, resolver)
+    return CompiledFormula(
+        source=source.strip(),
+        tree=tree,
+        bindings=bindings,
+        dependencies=deps,
+    )
+
+
+def evaluate_compiled(
+    compiled: CompiledFormula,
+    read_value: Callable[[str], Any],
+) -> float | None:
+    """Evaluate a pre-compiled formula using ``read_value(channel_key)``."""
+    result = _eval_node(compiled.tree, compiled.bindings, read_value)
+    if result is None or not math.isfinite(result):
+        return None
+    return result
+
+
+def detect_cycle(
+    target_key: str,
+    direct_deps: Iterable[str],
+    dependency_graph: Mapping[str, Iterable[str]],
+) -> tuple[str, ...] | None:
+    """Return the cycle path starting at target_key, or None if acyclic."""
+    graph: dict[str, tuple[str, ...]] = {
+        key: tuple(deps) for key, deps in dependency_graph.items()
+    }
+    graph[target_key] = tuple(direct_deps)
+
+    visiting: set[str] = set()
+    visited: set[str] = set()
+    path: list[str] = []
+
+    def dfs(node: str) -> tuple[str, ...] | None:
+        if node in visiting:
+            idx = path.index(node)
+            return tuple([*path[idx:], node])
+        if node in visited or node not in graph:
+            return None
+        visiting.add(node)
+        path.append(node)
+        for nxt in graph[node]:
+            cyc = dfs(nxt)
+            if cyc is not None:
+                return cyc
+        path.pop()
+        visiting.remove(node)
+        visited.add(node)
+        return None
+
+    return dfs(target_key)
+
+
+class VirtualEngine:
+    """Compiled collection of virtual parameters bound to a channel catalog."""
+
+    def __init__(
+        self,
+        base_catalog: ChannelCatalog,
+        params: Iterable[VirtualParam] = (),
+    ) -> None:
+        self._base_catalog = base_catalog
+        self._params: tuple[VirtualParam, ...] = tuple(params)
+        self._by_key: dict[str, VirtualParam] = {}
+        self._compiled: dict[str, CompiledFormula] = {}
+        self._errors: dict[str, str] = {}
+
+        # First pass: register virtual channel specs so cross-virtual refs resolve.
+        initial_specs: list[ChannelSpec] = []
+        for param in self._params:
+            key = param.key
+            if key in self._by_key:
+                continue
+            self._by_key[key] = param
+            initial_specs.append(
+                ChannelSpec(
+                    key=key,
+                    label=param.name,
+                    group="Virtual (fx)",
+                    unit=param.unit,
+                    digits=param.digits,
+                    alias=param.effective_alias,
+                    numeric=True,
+                    description=param.description,
+                    source="virtual",
+                    is_virtual=True,
+                    formula=param.formula,
+                )
+            )
+        prelim_catalog = base_catalog.with_virtuals(initial_specs)
+
+        # Second pass: compile every formula and gather raw dependency graph.
+        raw_compiled: dict[str, CompiledFormula] = {}
+        dep_graph: dict[str, tuple[str, ...]] = {}
+        for key, param in self._by_key.items():
+            try:
+                compiled = compile_formula(param.formula, prelim_catalog)
+            except FormulaError as error:
+                self._errors[key] = error.message
+                dep_graph[key] = ()
+            else:
+                raw_compiled[key] = compiled
+                dep_graph[key] = compiled.dependencies
+
+        # Third pass: reject cycles and finalize catalog with exact depends_on.
+        final_specs: list[ChannelSpec] = []
+        for spec in initial_specs:
+            key = spec.key
+            compiled = raw_compiled.get(key)
+            if compiled is not None:
+                cycle = detect_cycle(key, compiled.dependencies, dep_graph)
+                if cycle is not None:
+                    self._errors[key] = (
+                        "Circular reference: " + " -> ".join(cycle) + "."
+                    )
+                    deps: tuple[str, ...] = ()
+                else:
+                    self._compiled[key] = compiled
+                    deps = compiled.dependencies
+            else:
+                deps = ()
+            final_specs.append(
+                ChannelSpec(
+                    key=spec.key,
+                    label=spec.label,
+                    group="Virtual (fx)",
+                    unit=spec.unit,
+                    digits=spec.digits,
+                    alias=spec.alias,
+                    numeric=True,
+                    description=spec.description,
+                    source="virtual",
+                    is_virtual=True,
+                    formula=spec.formula,
+                    depends_on=deps,
+                )
+            )
+        self._catalog = base_catalog.with_virtuals(final_specs)
+
+    @property
+    def catalog(self) -> ChannelCatalog:
+        return self._catalog
+
+    @property
+    def params(self) -> tuple[VirtualParam, ...]:
+        return self._params
+
+    def error_for(self, key: str) -> str | None:
+        return self._errors.get(key)
+
+    def compiled_for(self, key: str) -> CompiledFormula | None:
+        return self._compiled.get(key)
+
+    def inactive_dynamic_page(
+        self,
+        key: str,
+        active_config_id: int | None,
+    ) -> str | None:
+        """Return the required dynamic page label if key or any dep is inactive."""
+        return self._catalog.inactive_dynamic_page(key, active_config_id)
+
+    def validate_candidate(
+        self,
+        formula: str,
+        *,
+        self_key: str | None = None,
+        extra_params: Iterable[VirtualParam] = (),
+    ) -> FormulaValidation:
+        """Validate a formula draft against current and candidate virtuals."""
+        all_params: list[VirtualParam] = [
+            param for param in self._params if param.key != self_key
+        ]
+        all_params.extend(extra_params)
+        if self_key is not None and not any(p.key == self_key for p in all_params):
+            all_params.append(
+                VirtualParam(
+                    id="vp-draft",
+                    name=self_key.removeprefix("fx:"),
+                    alias=self_key.removeprefix("fx:"),
+                    formula=formula,
+                )
+            )
+        preview_specs = [
+            ChannelSpec(
+                key=param.key,
+                label=param.name,
+                group="Virtual (fx)",
+                unit=param.unit,
+                digits=param.digits,
+                alias=param.effective_alias,
+                numeric=True,
+                description=param.description,
+                source="virtual",
+                is_virtual=True,
+                formula=param.formula,
+            )
+            for param in all_params
+        ]
+        preview_catalog = self._base_catalog.with_virtuals(preview_specs)
+        try:
+            compiled = compile_formula(formula, preview_catalog)
+        except FormulaError as error:
+            return FormulaValidation(ok=False, error=error.message)
+
+        if self_key is not None:
+            dep_graph: dict[str, tuple[str, ...]] = {}
+            for param in all_params:
+                if param.key == self_key:
+                    dep_graph[param.key] = compiled.dependencies
+                    continue
+                try:
+                    other = compile_formula(param.formula, preview_catalog)
+                except FormulaError:
+                    dep_graph[param.key] = ()
+                else:
+                    dep_graph[param.key] = other.dependencies
+            cycle = detect_cycle(self_key, compiled.dependencies, dep_graph)
+            if cycle is not None:
+                return FormulaValidation(
+                    ok=False,
+                    error="Circular reference: " + " -> ".join(cycle) + ".",
+                )
+        return FormulaValidation(
+            ok=True,
+            dependencies=compiled.dependencies,
+            compiled=compiled,
+        )
+
+    def evaluate(
+        self,
+        key: str,
+        read_value: Callable[[str], Any],
+        *,
+        active_config_id: int | None = None,
+        check_dynamic_page: bool = False,
+        _memo: dict[str, float | None] | None = None,
+        _stack: set[str] | None = None,
+    ) -> float | None:
+        """Evaluate one virtual parameter over live values or a replay row."""
+        if _memo is not None and key in _memo:
+            return _memo[key]
+        compiled = self._compiled.get(key)
+        if compiled is None:
+            return None
+        if check_dynamic_page and self.inactive_dynamic_page(
+            key, active_config_id
+        ) is not None:
+            if _memo is not None:
+                _memo[key] = None
+            return None
+        stack = _stack if _stack is not None else set()
+        if key in stack:
+            return None
+        stack.add(key)
+        try:
+            def resolve_dep(dep_key: str) -> Any:
+                if dep_key in self._by_key:
+                    return self.evaluate(
+                        dep_key,
+                        read_value,
+                        active_config_id=active_config_id,
+                        check_dynamic_page=check_dynamic_page,
+                        _memo=_memo,
+                        _stack=stack,
+                    )
+                if check_dynamic_page and self._catalog.inactive_dynamic_page(
+                    dep_key, active_config_id
+                ) is not None:
+                    return None
+                return read_value(dep_key)
+
+            result = evaluate_compiled(compiled, resolve_dep)
+        finally:
+            stack.remove(key)
+        if _memo is not None:
+            _memo[key] = result
+        return result
+
+    def evaluate_all(
+        self,
+        read_value: Callable[[str], Any],
+        *,
+        active_config_id: int | None = None,
+        check_dynamic_page: bool = False,
+    ) -> dict[str, float | None]:
+        """Evaluate every registered virtual parameter with shared memoization."""
+        memo: dict[str, float | None] = {}
+        for key in self._by_key:
+            self.evaluate(
+                key,
+                read_value,
+                active_config_id=active_config_id,
+                check_dynamic_page=check_dynamic_page,
+                _memo=memo,
+            )
+        return memo

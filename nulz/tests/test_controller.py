@@ -490,7 +490,7 @@ class ControllerSessionsAndSnapshotTest(unittest.TestCase):
             self.assertFalse(ctrl.settings.feed.enabled)
 
             theme, err = ctrl.toggle_theme()
-            self.assertEqual(theme, "light")
+            self.assertEqual(theme, "day")
             self.assertIsNone(err)
             self.assertIs(ctrl.feed, fake_feeds[0])
             self.assertFalse(ctrl.settings.feed.enabled)

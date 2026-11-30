@@ -162,7 +162,7 @@ DARK = Palette(
     lit_text="#000000",
 )
 LIGHT = Palette(
-    name="light",
+    name="day",
     bg="#ffffff",
     panel="#f2f2f2",
     panel_alt="#e4e4e4",
@@ -1031,8 +1031,8 @@ STATUS_FIELDS = (
 # A transport button shows the icon of the action it takes next.
 STREAM_ICONS = {"start": "broadcast", "stop": "stop"}
 RECORD_ICONS = {False: "dot", True: "stop"}
-THEME_CAPTIONS = {"dark": "LIGHT", "light": "DARK"}
-THEME_ICONS = {"dark": "sun", "light": "moon"}
+THEME_CAPTIONS = {"dark": "LIGHT", "day": "DARK"}
+THEME_ICONS = {"dark": "sun", "day": "moon"}
 PLAY_CAPTIONS = {False: "PLAY", True: "PAUSE"}
 PLAY_ICONS = {False: "play", True: "pause"}
 TAB_ICONS = {"Primary": "gauge", "Extended": "list", "Dynamic": "broadcast"}

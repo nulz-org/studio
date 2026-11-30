@@ -618,15 +618,7 @@ class DashboardController:
 
     def store_settings(self, **changes) -> OSError | None:
         """Adopt changed settings and persist asynchronously when a file is configured."""
-        self.settings = dashboard_settings.Settings(**{
-            "theme": self.settings.theme,
-            "hero": self.settings.hero,
-            "feed": self.settings.feed,
-            "timer": self.settings.timer,
-            "page_resend": self.settings.page_resend,
-            "record_trc": self.settings.record_trc,
-            **changes,
-        })
+        self.settings = replace(self.settings, **changes)
         if self.settings_path is None:
             return None
         self._ensure_settings_writer().submit(self.settings_path, self.settings)
@@ -754,7 +746,7 @@ class DashboardController:
         return error
 
     def toggle_theme(self) -> tuple[str, OSError | None]:
-        name = "light" if self.settings.theme == "dark" else "dark"
+        name = "day" if self.settings.theme == "dark" else "dark"
         error = self.store_settings(theme=name)
         return name, error
 
