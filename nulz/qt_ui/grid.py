@@ -445,6 +445,7 @@ class WorkspaceGridCanvas(QWidget):
         self._widgets: list[WidgetSpec] = []
         self._cards: dict[str, WidgetCardBase] = {}
         self._selected_id: str | None = None
+        self._drop_handlers: dict[str, Callable[[bytes, int, int], None]] = {}
 
         self._drag_id: str | None = None
         self._drag_origin_global: QPoint | None = None
@@ -740,24 +741,50 @@ class WorkspaceGridCanvas(QWidget):
                     return
         super().keyPressEvent(event)
 
+    def register_drop_handler(
+        self, mime_type: str, handler: Callable[[bytes, int, int], None]
+    ) -> None:
+        """Register an extension drag-and-drop handler on the workspace grid."""
+        self._drop_handlers[mime_type] = handler
+
+    def select_widget(self, widget_id: str | None) -> None:
+        self._selected_id = widget_id
+        for wid, card in self._cards.items():
+            card.set_selected(wid == widget_id)
+        if widget_id and widget_id in self._cards:
+            self._scroll_area.ensureWidgetVisible(self._cards[widget_id])
+
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if event.mimeData().hasFormat(CHANNEL_MIME_TYPE):
+        mime = event.mimeData()
+        if mime.hasFormat(CHANNEL_MIME_TYPE) or any(
+            mime.hasFormat(fmt) for fmt in self._drop_handlers
+        ):
             event.acceptProposedAction()
             return
         super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event: QDragMoveEvent) -> None:
-        if event.mimeData().hasFormat(CHANNEL_MIME_TYPE):
+        mime = event.mimeData()
+        if mime.hasFormat(CHANNEL_MIME_TYPE) or any(
+            mime.hasFormat(fmt) for fmt in self._drop_handlers
+        ):
             event.acceptProposedAction()
             return
         super().dragMoveEvent(event)
 
     def dropEvent(self, event: QDropEvent) -> None:
-        if event.mimeData().hasFormat(CHANNEL_MIME_TYPE):
-            raw = bytes(event.mimeData().data(CHANNEL_MIME_TYPE)).decode("utf-8", "ignore")
+        mime = event.mimeData()
+        if mime.hasFormat(CHANNEL_MIME_TYPE):
+            raw = bytes(mime.data(CHANNEL_MIME_TYPE)).decode("utf-8", "ignore")
             if raw:
                 col, row = self._px_to_cell(event.position().toPoint())
                 self.channel_dropped_on_canvas.emit(raw, col, row)
+                event.acceptProposedAction()
+                return
+        for fmt, handler in self._drop_handlers.items():
+            if mime.hasFormat(fmt):
+                col, row = self._px_to_cell(event.position().toPoint())
+                handler(bytes(mime.data(fmt)), col, row)
                 event.acceptProposedAction()
                 return
         super().dropEvent(event)

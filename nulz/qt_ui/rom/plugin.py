@@ -1,0 +1,534 @@
+"""Workbench extension plugin attaching the ROM calibration editor via registries."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import uuid
+
+from PySide6.QtWidgets import QFileDialog, QMessageBox, QPushButton
+
+from tools.can_dashboard.extensions import (
+    DockSpec,
+    MenuContribution,
+    MenuItemSpec,
+    WidgetTypeSpec,
+)
+from tools.can_dashboard.qt_ui.rom.dialogs import (
+    RomDiffSummaryDialog,
+    RomInfoDialog,
+)
+from tools.can_dashboard.qt_ui.rom.tree_dock import (
+    ROM_TABLE_MIME_TYPE,
+    RomCalibrationTreeDock,
+)
+from tools.can_dashboard.qt_ui.rom.widgets import (
+    Rom2DWidgetCard,
+    Rom3DWidgetCard,
+    RomParamsWidgetCard,
+)
+from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
+from tools.can_dashboard.qt_ui.theme import ThemeTokens
+from tools.can_dashboard.rom.defs import (
+    RomDefinitionPack,
+    default_definition_pack_path,
+    load_definition_pack,
+)
+from tools.can_dashboard.rom.engine import RomSession
+from tools.can_dashboard.rom.tracker import RomLiveTracker
+from tools.can_dashboard.workspace import WidgetSpec
+
+ROM_DOCK_ID = "rom_tree"
+ROM_MENU_ID = "rom"
+
+ROM_WIDGET_SPECS: tuple[WidgetTypeSpec, ...] = (
+    WidgetTypeSpec(
+        type_id="rom3d",
+        label="ROM 3D Map",
+        category="calibration",
+        default_w=14,
+        default_h=10,
+        min_w=8,
+        min_h=6,
+        max_channels=0,
+        requires_channels=False,
+        supports_alerts=False,
+        compact=False,
+    ),
+    WidgetTypeSpec(
+        type_id="rom2d",
+        label="ROM 2D Map",
+        category="calibration",
+        default_w=12,
+        default_h=7,
+        min_w=6,
+        min_h=5,
+        max_channels=0,
+        requires_channels=False,
+        supports_alerts=False,
+        compact=False,
+    ),
+    WidgetTypeSpec(
+        type_id="romparams",
+        label="ROM Parameters",
+        category="calibration",
+        default_w=10,
+        default_h=9,
+        min_w=6,
+        min_h=5,
+        max_channels=0,
+        requires_channels=False,
+        supports_alerts=False,
+        compact=False,
+    ),
+)
+
+ROM_DOCK_SPEC = DockSpec(
+    dock_id=ROM_DOCK_ID,
+    title="ROM Calibration",
+    side="left",
+    default_width=276,
+    min_width=200,
+    max_width=580,
+    shortcut="Alt+M",
+    exclusive_group="left_dock",
+    order=20,
+)
+
+
+class RomWorkbenchPlugin:
+    """Self-contained ROM calibration plugin registered solely through workbench extensions."""
+
+    def __init__(self, window: DashboardMainWindow) -> None:
+        self.window = window
+        self.pack: RomDefinitionPack | None = None
+        self.session: RomSession | None = None
+        self.tracker = RomLiveTracker()
+        self.tracker.attach_controller(window.controller)
+
+        # Register calibration widget specs and Qt factories.
+        for spec in ROM_WIDGET_SPECS:
+            window.widget_registry.register(spec, replace=True)
+        window.factory_registry.register("rom3d", self._make_rom3d_card)
+        window.factory_registry.register("rom2d", self._make_rom2d_card)
+        window.factory_registry.register("romparams", self._make_romparams_card)
+
+        # Register ROM Calibration Tree side dock.
+        window.dock_registry.register(ROM_DOCK_SPEC, replace=True)
+        self.tree_dock = RomCalibrationTreeDock(window)
+        self.tree_dock.table_open_requested.connect(self.open_table_widget)
+        self.tree_dock.load_defs_requested.connect(self.prompt_load_defs)
+        self.tree_dock.open_rom_requested.connect(self.prompt_open_rom)
+        self.tree_dock.compare_rom_requested.connect(self.prompt_load_compare)
+        self.tree_dock.export_rom_requested.connect(self.prompt_export_rom)
+        self.tree_dock.open_params_requested.connect(self.open_params_widget)
+        self.tree_dock.close_requested.connect(
+            lambda: window.dock_host.set_dock_visible(ROM_DOCK_ID, False)
+        )
+        window.dock_host.register_dock_widget(ROM_DOCK_ID, self.tree_dock, visible=False)
+
+        # Register grid drag-and-drop handler for ROM tables.
+        window.workspace_area.canvas.register_drop_handler(
+            ROM_TABLE_MIME_TYPE, self._on_table_dropped
+        )
+
+        # Add compact ROM status pill to the top bar.
+        self.status_pill = QPushButton("ROM: None", window)
+        self.status_pill.setFlat(False)
+        self.status_pill.setFixedHeight(24)
+        self.status_pill.setToolTip("ROM session status (click for ROM Info or Open ROM)")
+        self.status_pill.clicked.connect(self._on_pill_clicked)
+        window.add_topbar_extension_widget(self.status_pill)
+
+        # Register top-level ROM menu contribution.
+        window.menu_registry.register(self._build_menu_contribution())
+        window.rebuild_menubar()
+
+        # Subscribe to theme changes and shutdown cleanup.
+        window.register_theme_listener(self._on_theme_changed)
+        window.register_shutdown_listener(self.tracker.detach_controller)
+
+        # Auto-load repository default JSON definition pack if present.
+        default_pack = default_definition_pack_path()
+        if default_pack is not None:
+            try:
+                self.load_definition_pack(default_pack)
+            except Exception:
+                pass
+        self._refresh_chrome()
+
+    def _build_menu_contribution(self) -> MenuContribution:
+        return MenuContribution(
+            menu_id=ROM_MENU_ID,
+            title="&ROM",
+            order=50,
+            items=(
+                MenuItemSpec(
+                    item_id="rom.load_defs",
+                    label="Load Definition Pack (.json / .zip)...",
+                    order=10,
+                    handler=self.prompt_load_defs,
+                ),
+                MenuItemSpec(
+                    item_id="rom.open",
+                    label="Open ROM (.bin)...",
+                    shortcut="Ctrl+Shift+O",
+                    order=20,
+                    handler=self.prompt_open_rom,
+                ),
+                MenuItemSpec(
+                    item_id="rom.compare",
+                    label="Load Compare ROM (.bin)...",
+                    order=30,
+                    handler=self.prompt_load_compare,
+                ),
+                MenuItemSpec(
+                    item_id="rom.clear_compare",
+                    label="Clear Compare ROM",
+                    order=35,
+                    handler=self.clear_compare,
+                ),
+                MenuItemSpec(
+                    item_id="rom.export",
+                    label="Export Modified ROM (.bin)...",
+                    shortcut="Ctrl+Shift+S",
+                    order=40,
+                    handler=self.prompt_export_rom,
+                ),
+                MenuItemSpec(
+                    item_id="rom.tree",
+                    label="ROM Calibration Tree",
+                    shortcut="Alt+M",
+                    separator_before=True,
+                    order=50,
+                    handler=self.toggle_tree_dock,
+                ),
+                MenuItemSpec(
+                    item_id="rom.params",
+                    label="Open Parameters Panel",
+                    order=55,
+                    handler=self.open_params_widget,
+                ),
+                MenuItemSpec(
+                    item_id="rom.undo",
+                    label="Undo ROM Edit",
+                    separator_before=True,
+                    order=60,
+                    handler=self.undo_edit,
+                ),
+                MenuItemSpec(
+                    item_id="rom.redo",
+                    label="Redo ROM Edit",
+                    order=65,
+                    handler=self.redo_edit,
+                ),
+                MenuItemSpec(
+                    item_id="rom.revert_all",
+                    label="Revert All ROM Changes to Stock",
+                    order=70,
+                    handler=self.revert_all,
+                ),
+                MenuItemSpec(
+                    item_id="rom.diff",
+                    label="ROM Diff Summary...",
+                    separator_before=True,
+                    order=80,
+                    handler=self.open_diff_dialog,
+                ),
+                MenuItemSpec(
+                    item_id="rom.info",
+                    label="ROM Info & Checksums...",
+                    order=85,
+                    handler=self.open_info_dialog,
+                ),
+                MenuItemSpec(
+                    item_id="rom.reset_trails",
+                    label="Reset All Live Trails",
+                    separator_before=True,
+                    order=90,
+                    handler=lambda: self.tracker.reset(scope="trail"),
+                ),
+                MenuItemSpec(
+                    item_id="rom.reset_hits",
+                    label="Reset All Hit Counts",
+                    order=95,
+                    handler=lambda: self.tracker.reset(scope="hits"),
+                ),
+            ),
+        )
+
+    def _make_rom3d_card(self, spec: WidgetSpec, parent) -> Rom3DWidgetCard:
+        return Rom3DWidgetCard(
+            spec,
+            get_session=lambda: self.session,
+            get_tracker=lambda: self.tracker,
+            get_catalog=lambda: self.window.controller.catalog,
+            on_rom_edited=self._on_rom_edited,
+            parent=parent,
+        )
+
+    def _make_rom2d_card(self, spec: WidgetSpec, parent) -> Rom2DWidgetCard:
+        return Rom2DWidgetCard(
+            spec,
+            get_session=lambda: self.session,
+            get_tracker=lambda: self.tracker,
+            get_catalog=lambda: self.window.controller.catalog,
+            on_rom_edited=self._on_rom_edited,
+            parent=parent,
+        )
+
+    def _make_romparams_card(self, spec: WidgetSpec, parent) -> RomParamsWidgetCard:
+        return RomParamsWidgetCard(
+            spec,
+            get_session=lambda: self.session,
+            on_rom_edited=self._on_rom_edited,
+            parent=parent,
+        )
+
+    def load_definition_pack(self, path: Path | str) -> RomDefinitionPack:
+        self.pack = load_definition_pack(path)
+        self.tree_dock.set_pack_summary(
+            f"Defs loaded: {len(self.pack.roms)} ROMs ({Path(path).name})"
+        )
+        self._refresh_chrome()
+        return self.pack
+
+    def open_rom(self, path: Path | str) -> RomSession:
+        if self.pack is None:
+            raise ValueError("Load a ROM definition pack (.json or .zip) first.")
+        self.session = RomSession.open_image(path, self.pack)
+        self.tracker.set_session(self.session)
+        self.tree_dock.set_session(self.session)
+        self._refresh_chrome()
+        self.window.dock_host.set_dock_visible(ROM_DOCK_ID, True)
+        self.window.toasts.push(
+            f"Loaded ROM {self.session.definition.rom_id.xmlid} · "
+            f"{len(self.session.definition.tables)} tables"
+        )
+        return self.session
+
+    def load_compare(self, path: Path | str) -> list[str]:
+        if self.session is None:
+            raise ValueError("Open a primary ROM (.bin) first.")
+        notes = self.session.load_compare(path)
+        self._refresh_chrome()
+        return notes
+
+    def clear_compare(self) -> None:
+        if self.session is not None:
+            self.session.clear_compare()
+            self._refresh_chrome()
+
+    def export_rom(self, path: Path | str) -> Path:
+        if self.session is None:
+            raise ValueError("No ROM is currently loaded.")
+        out = self.session.export_file(path, recalculate_checksums=True)
+        self.window.toasts.push(f"Exported verified ROM · {out.name}")
+        return out
+
+    def prompt_load_defs(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self.window,
+            "Load ROM Definition Pack",
+            "",
+            "ROM Definition Packs (*.json *.zip);;All files (*)",
+        )
+        if not chosen:
+            return
+        try:
+            pack = self.load_definition_pack(chosen)
+            self.window.toasts.push(f"Loaded {len(pack.roms)} ROM definitions")
+        except Exception as exc:
+            QMessageBox.warning(self.window, "Definition Pack Error", str(exc))
+
+    def prompt_open_rom(self) -> None:
+        if self.pack is None:
+            self.prompt_load_defs()
+            if self.pack is None:
+                return
+        chosen, _ = QFileDialog.getOpenFileName(
+            self.window,
+            "Open SH7058/SH7059 ROM Image",
+            "",
+            "ROM Images (*.bin);;All files (*)",
+        )
+        if not chosen:
+            return
+        try:
+            self.open_rom(chosen)
+        except Exception as exc:
+            QMessageBox.warning(self.window, "Open ROM Error", str(exc))
+
+    def prompt_load_compare(self) -> None:
+        if self.session is None:
+            QMessageBox.information(self.window, "Compare ROM", "Open a primary ROM (.bin) first.")
+            return
+        chosen, _ = QFileDialog.getOpenFileName(
+            self.window,
+            "Open Compare ROM Image",
+            "",
+            "ROM Images (*.bin);;All files (*)",
+        )
+        if not chosen:
+            return
+        try:
+            notes = self.load_compare(chosen)
+            if notes:
+                QMessageBox.warning(self.window, "Compare Warning", "\n".join(notes))
+        except Exception as exc:
+            QMessageBox.warning(self.window, "Compare Error", str(exc))
+
+    def prompt_export_rom(self) -> None:
+        if self.session is None:
+            return
+        default_name = (
+            f"{self.session.definition.rom_id.xmlid}-modified.bin"
+        )
+        chosen, _ = QFileDialog.getSaveFileName(
+            self.window,
+            "Export Modified ROM (.bin)",
+            default_name,
+            "ROM Images (*.bin)",
+        )
+        if not chosen:
+            return
+        try:
+            self.export_rom(chosen)
+        except Exception as exc:
+            QMessageBox.critical(self.window, "Export ROM Failed", str(exc))
+
+    def toggle_tree_dock(self) -> None:
+        visible = self.window.dock_host.is_dock_visible(ROM_DOCK_ID)
+        self.window.dock_host.set_dock_visible(ROM_DOCK_ID, not visible)
+
+    def open_table_widget(
+        self, table_id: str, *, col: int | None = None, row: int | None = None
+    ) -> WidgetSpec | None:
+        if self.session is None:
+            return None
+        tbl = self.session.table(table_id)
+        if tbl.is_param:
+            return self.open_params_widget()
+
+        # Focus existing widget for the same table if already placed on any tab.
+        for tab in self.window.workspace.tabs:
+            for w in tab.widgets:
+                if w.type in ("rom3d", "rom2d") and w.options.get("table_id") == table_id:
+                    self.window.focus_widget(w.id)
+                    return w
+
+        w_type = "rom3d" if tbl.is_3d else "rom2d"
+        type_spec = self.window.widget_registry.require(w_type)
+        spec = WidgetSpec(
+            id=f"w-{uuid.uuid4().hex[:8]}",
+            type=w_type,
+            title=tbl.name,
+            ids=(),
+            x=0 if col is None else max(0, col),
+            y=0 if row is None else max(0, row),
+            w=type_spec.default_w,
+            h=type_spec.default_h,
+            options={"table_id": table_id},
+        )
+        self.tracker.watch_table(table_id)
+        return self.window.add_widget_spec(spec, notice=f"Opened {tbl.name}")
+
+    def open_params_widget(self) -> WidgetSpec | None:
+        for tab in self.window.workspace.tabs:
+            for w in tab.widgets:
+                if w.type == "romparams":
+                    self.window.focus_widget(w.id)
+                    return w
+        type_spec = self.window.widget_registry.require("romparams")
+        spec = WidgetSpec(
+            id=f"w-{uuid.uuid4().hex[:8]}",
+            type="romparams",
+            title="ROM Parameters",
+            ids=(),
+            x=0,
+            y=0,
+            w=type_spec.default_w,
+            h=type_spec.default_h,
+            options={},
+        )
+        return self.window.add_widget_spec(spec, notice="Opened ROM Parameters")
+
+    def _on_table_dropped(self, payload: bytes, col: int, row: int) -> None:
+        table_id = payload.decode("utf-8", "ignore").strip()
+        if table_id:
+            self.open_table_widget(table_id, col=col, row=row)
+
+    def undo_edit(self) -> None:
+        if self.session is not None and self.session.undo() is not None:
+            self._on_rom_edited()
+
+    def redo_edit(self) -> None:
+        if self.session is not None and self.session.redo() is not None:
+            self._on_rom_edited()
+
+    def revert_all(self) -> None:
+        if self.session is not None and self.session.revert_all():
+            self._on_rom_edited()
+
+    def open_diff_dialog(self) -> None:
+        if self.session is None:
+            return
+        dlg = RomDiffSummaryDialog(
+            self.session,
+            on_jump=self.open_table_widget,
+            on_changed=self._on_rom_edited,
+            parent=self.window,
+        )
+        dlg.exec()
+
+    def open_info_dialog(self) -> None:
+        if self.session is None:
+            self.prompt_open_rom()
+            return
+        dlg = RomInfoDialog(self.session, parent=self.window)
+        dlg.exec()
+
+    def _on_pill_clicked(self) -> None:
+        if self.session is None:
+            self.prompt_open_rom()
+        else:
+            self.open_info_dialog()
+
+    def _on_rom_edited(self) -> None:
+        self._refresh_chrome()
+
+    def _on_theme_changed(self, theme: ThemeTokens) -> None:
+        self.tree_dock.set_theme(theme)
+        self._refresh_chrome()
+
+    def _refresh_chrome(self) -> None:
+        self.tree_dock.rebuild_tree()
+        t = self.window.theme
+        if self.session is None:
+            self.status_pill.setText("ROM: None")
+            self.status_pill.setStyleSheet(
+                f"color: {t.muted}; border: 1px solid {t.line}; "
+                "border-radius: 3px; padding: 1px 7px; font-size: 11px;"
+            )
+            return
+        rid = self.session.definition.rom_id.xmlid
+        mod_n = self.session.total_modified_cells()
+        parts = [f"ROM: {rid}"]
+        if mod_n > 0:
+            parts.append(f"*{mod_n}")
+        if self.session.compare_bytes is not None:
+            parts.append("CMP")
+        if self.session.warnings:
+            parts.append("WARN")
+        self.status_pill.setText(" · ".join(parts))
+        accent = t.amber if (self.session.warnings or mod_n > 0) else t.cyan
+        self.status_pill.setStyleSheet(
+            f"color: {accent}; border: 1px solid {accent}; "
+            "border-radius: 3px; padding: 1px 7px; font-size: 11px; font-weight: 600;"
+        )
+
+
+def install_rom_plugin(window: DashboardMainWindow) -> RomWorkbenchPlugin:
+    """Attach the ROM calibration editor plugin to ``window`` via extension registries."""
+    plugin = RomWorkbenchPlugin(window)
+    window.rom_plugin = plugin  # type: ignore[attr-defined]
+    return plugin

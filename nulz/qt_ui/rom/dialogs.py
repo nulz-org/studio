@@ -1,0 +1,526 @@
+"""ROM calibration dialogs: PCLink math, Axis Setup, Diff Summary, and ROM Info."""
+
+from __future__ import annotations
+
+from typing import Callable, Iterable
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from tools.can_dashboard.channels import ChannelCatalog
+from tools.can_dashboard.rom.defs import ScalingDef
+from tools.can_dashboard.rom.engine import RomSession
+from tools.can_dashboard.rom.ops import (
+    TableDiffSummary,
+    apply_pclink_math,
+    compute_diff_summary,
+    interpolate_axis,
+    preview_pclink_math,
+)
+from tools.can_dashboard.rom.tracker import RomLiveTracker
+
+
+class PclinkMathDialog(QDialog):
+    """Enter New Value dialog supporting PCLink math (=+-*/% and c/r/t scopes) with live preview."""
+
+    def __init__(
+        self,
+        session: RomSession,
+        table_id: str,
+        cells: Iterable[tuple[int, int]],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._session = session
+        self._table_id = table_id
+        self._cells = sorted(set(cells))
+        self._tbl = session.table(table_id)
+        self.applied_count = 0
+
+        self.setWindowTitle(f"Enter New Value — {self._tbl.name}")
+        self.resize(520, 420)
+
+        root = QVBoxLayout(self)
+        root.setSpacing(8)
+
+        hint = QLabel(
+            "Syntax:  =V (set)  |  +V / -V (offset)  |  *V / /V (scale)  |  "
+            "%V / +V% / -V% (percent)\n"
+            "Scopes:  c = selected cells (default)  |  r = selected rows  |  t = entire table"
+        )
+        hint.setWordWrap(True)
+        hint.setProperty("role", "muted")
+        root.addWidget(hint)
+
+        form = QHBoxLayout()
+        form.addWidget(QLabel("Expression:"))
+        self.expr_input = QLineEdit(self)
+        self.expr_input.setPlaceholderText("e.g. +1.5, -5%, *1.02r, =14.7t")
+        self.expr_input.textChanged.connect(self._update_preview)
+        form.addWidget(self.expr_input, 1)
+        root.addLayout(form)
+
+        self.status_label = QLabel("")
+        self.status_label.setProperty("role", "muted")
+        root.addWidget(self.status_label)
+
+        self.preview_table = QTableWidget(0, 4, self)
+        self.preview_table.setHorizontalHeaderLabels(["Cell", "Before", "After", "Delta"])
+        self.preview_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.preview_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        root.addWidget(self.preview_table, 1)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        self._ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self._ok_btn.setEnabled(False)
+        buttons.accepted.connect(self._apply_and_accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+        if self._cells:
+            r0, c0 = self._cells[0]
+            scaling = self._tbl.scaling or ScalingDef()
+            self.expr_input.setText(scaling.format_value(session.read_cell(table_id, r0, c0)))
+            self.expr_input.selectAll()
+
+    def _update_preview(self) -> None:
+        text = self.expr_input.text().strip()
+        self.preview_table.setRowCount(0)
+        if not text:
+            self.status_label.setText("Enter an expression to preview changes.")
+            self._ok_btn.setEnabled(False)
+            return
+        try:
+            preview = preview_pclink_math(self._session, self._table_id, self._cells, text)
+        except (ValueError, ZeroDivisionError) as exc:
+            self.status_label.setText(f"Invalid expression: {exc}")
+            self._ok_btn.setEnabled(False)
+            return
+        scaling = self._tbl.scaling or ScalingDef()
+        items = list(preview.items())
+        shown = items[:64]
+        self.preview_table.setRowCount(len(shown))
+        for idx, ((r, c), (before, after)) in enumerate(shown):
+            delta = after - before
+            self.preview_table.setItem(idx, 0, QTableWidgetItem(f"R{r}, C{c}"))
+            self.preview_table.setItem(idx, 1, QTableWidgetItem(scaling.format_value(before)))
+            self.preview_table.setItem(idx, 2, QTableWidgetItem(scaling.format_value(after)))
+            self.preview_table.setItem(idx, 3, QTableWidgetItem(f"{delta:+g}"))
+        extra = f" (showing first {len(shown)} of {len(items)})" if len(items) > len(shown) else ""
+        self.status_label.setText(f"Will update {len(items)} cell(s){extra}.")
+        self._ok_btn.setEnabled(bool(items))
+
+    def _apply_and_accept(self) -> None:
+        text = self.expr_input.text().strip()
+        try:
+            self.applied_count = apply_pclink_math(
+                self._session, self._table_id, self._cells, text
+            )
+        except (ValueError, ZeroDivisionError) as exc:
+            QMessageBox.warning(self, "Invalid Expression", str(exc))
+            return
+        self.accept()
+
+
+class AxisSetupDialog(QDialog):
+    """Configure live channel bindings and edit/interpolate ROM axis breakpoints."""
+
+    def __init__(
+        self,
+        session: RomSession,
+        tracker: RomLiveTracker,
+        table_id: str,
+        catalog: ChannelCatalog | None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._session = session
+        self._tracker = tracker
+        self._table_id = table_id
+        self._tbl = session.table(table_id)
+        self._catalog = catalog
+
+        self.setWindowTitle(f"Axis Setup — {self._tbl.name}")
+        self.resize(620, 480)
+
+        root = QVBoxLayout(self)
+        root.setSpacing(8)
+
+        # Channel bindings group.
+        bind_box = QGroupBox("Live Telemetry Channel Bindings", self)
+        bind_form = QFormLayout(bind_box)
+        binding = tracker.binding_for(table_id)
+
+        self.x_combo = self._channel_combo(binding.x_channel)
+        bind_form.addRow("X Axis Channel:", self.x_combo)
+
+        self.y_combo: QComboBox | None = None
+        if self._tbl.is_3d:
+            self.y_combo = self._channel_combo(binding.y_channel)
+            bind_form.addRow("Y Axis Channel:", self.y_combo)
+
+        self.overlay_combo = self._channel_combo(binding.overlay_channel)
+        bind_form.addRow("Logged Avg Overlay:", self.overlay_combo)
+        root.addWidget(bind_box)
+
+        # Axis breakpoints tables.
+        axes_row = QHBoxLayout()
+        self.x_table = self._build_axis_editor("x", axes_row)
+        self.y_table = self._build_axis_editor("y", axes_row) if self._tbl.is_3d else None
+        root.addLayout(axes_row, 1)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        buttons.accepted.connect(self._save_and_accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def _channel_combo(self, selected_key: str | None) -> QComboBox:
+        combo = QComboBox(self)
+        combo.addItem("(None)", None)
+        if self._catalog is not None:
+            for spec in self._catalog:
+                if spec.numeric:
+                    combo.addItem(f"{spec.label} ({spec.key})", spec.key)
+        if selected_key:
+            idx = combo.findData(selected_key)
+            if idx < 0:
+                combo.addItem(selected_key, selected_key)
+                idx = combo.count() - 1
+            combo.setCurrentIndex(idx)
+        return combo
+
+    def _build_axis_editor(
+        self, axis: str, container: QHBoxLayout
+    ) -> QTableWidget | None:
+        ax = self._tbl.x_axis if axis == "x" else self._tbl.y_axis
+        if ax is None:
+            return None
+        box = QGroupBox(f"{axis.upper()} Axis: {ax.name} ({ax.scaling.units})", self)
+        vbox = QVBoxLayout(box)
+
+        table = QTableWidget(ax.length, 2, box)
+        table.setHorizontalHeaderLabels(["Idx", "Value"])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        table.verticalHeader().setVisible(False)
+        values = self._session.read_axis_values(self._table_id, axis)  # type: ignore[arg-type]
+        for idx, val in enumerate(values):
+            idx_item = QTableWidgetItem(str(idx))
+            idx_item.setFlags(idx_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            table.setItem(idx, 0, idx_item)
+            text = (
+                ax.scaling.format_value(val)
+                if isinstance(val, (int, float))
+                else str(val)
+            )
+            val_item = QTableWidgetItem(text)
+            if not ax.is_editable:
+                val_item.setFlags(val_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            table.setItem(idx, 1, val_item)
+        vbox.addWidget(table, 1)
+
+        if ax.is_editable:
+            interp_btn = QPushButton("Interpolate Selected", box)
+            interp_btn.clicked.connect(
+                lambda _checked=False, a=axis, t=table: self._interp_axis(a, t)
+            )
+            vbox.addWidget(interp_btn)
+        else:
+            note = QLabel("Static read-only axis", box)
+            note.setProperty("role", "muted")
+            vbox.addWidget(note)
+
+        container.addWidget(box, 1)
+        return table
+
+    def _interp_axis(self, axis: str, table: QTableWidget) -> None:
+        rows = sorted({idx.row() for idx in table.selectedIndexes()})
+        if len(rows) < 3:
+            rows = list(range(table.rowCount()))
+        if len(rows) < 3:
+            return
+        try:
+            v0 = float(table.item(rows[0], 1).text())
+            v1 = float(table.item(rows[-1], 1).text())
+        except (AttributeError, ValueError):
+            return
+        ax = self._tbl.x_axis if axis == "x" else self._tbl.y_axis
+        assert ax is not None
+        for r in rows[1:-1]:
+            t = (r - rows[0]) / (rows[-1] - rows[0])
+            table.item(r, 1).setText(ax.scaling.format_value(v0 + t * (v1 - v0)))
+
+    def _save_and_accept(self) -> None:
+        # Commit channel bindings.
+        self._tracker.set_binding(
+            self._table_id,
+            x_channel=self.x_combo.currentData(),
+            y_channel=self.y_combo.currentData() if self.y_combo is not None else None,
+            overlay_channel=self.overlay_combo.currentData(),
+        )
+        # Commit editable ROM axis edits.
+        for axis, table in (("x", self.x_table), ("y", self.y_table)):
+            if table is None:
+                continue
+            ax = self._tbl.x_axis if axis == "x" else self._tbl.y_axis
+            if ax is None or not ax.is_editable:
+                continue
+            updates: dict[int, float] = {}
+            for r in range(table.rowCount()):
+                item = table.item(r, 1)
+                if item is None:
+                    continue
+                try:
+                    updates[r] = float(item.text())
+                except ValueError:
+                    QMessageBox.warning(
+                        self,
+                        "Invalid Breakpoint",
+                        f"{axis.upper()} axis row {r} has non-numeric value {item.text()!r}.",
+                    )
+                    return
+            self._session.write_axis_values(
+                self._table_id,
+                axis,  # type: ignore[arg-type]
+                updates,
+                label=f"Edit {axis.upper()} axis ({self._tbl.name})",
+            )
+        self.accept()
+
+
+class RomDiffSummaryDialog(QDialog):
+    """Table-by-table diff summary against Stock or Compare image with quick jump and revert."""
+
+    def __init__(
+        self,
+        session: RomSession,
+        *,
+        on_jump: Callable[[str], None] | None = None,
+        on_changed: Callable[[], None] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._session = session
+        self._on_jump = on_jump
+        self._on_changed = on_changed
+        self._rows: list[TableDiffSummary] = []
+
+        self.setWindowTitle(f"ROM Diff Summary — {session.definition.rom_id.xmlid}")
+        self.resize(740, 440)
+
+        root = QVBoxLayout(self)
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Compare against:"))
+        self.against_combo = QComboBox(self)
+        self.against_combo.addItem("Original Loaded Image (Stock)", "stock")
+        if session.compare_bytes is not None:
+            name = session.compare_path.name if session.compare_path else "Compare .bin"
+            self.against_combo.addItem(f"Compare ROM ({name})", "compare")
+        self.against_combo.currentIndexChanged.connect(self.refresh)
+        top.addWidget(self.against_combo)
+        top.addStretch(1)
+        self.summary_label = QLabel("")
+        self.summary_label.setProperty("role", "muted")
+        top.addWidget(self.summary_label)
+        root.addLayout(top)
+
+        self.table = QTableWidget(0, 7, self)
+        self.table.setHorizontalHeaderLabels(
+            ["Table", "Category", "Type", "Changed", "Min Δ", "Max Δ", "Mean Δ"]
+        )
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.cellDoubleClicked.connect(self._jump_selected)
+        root.addWidget(self.table, 1)
+
+        actions = QHBoxLayout()
+        self.jump_btn = QPushButton("Open Table", self)
+        self.jump_btn.clicked.connect(self._jump_selected)
+        actions.addWidget(self.jump_btn)
+
+        self.revert_table_btn = QPushButton("Revert Table to Stock", self)
+        self.revert_table_btn.clicked.connect(self._revert_selected)
+        actions.addWidget(self.revert_table_btn)
+
+        self.revert_all_btn = QPushButton("Revert All to Stock", self)
+        self.revert_all_btn.clicked.connect(self._revert_all)
+        actions.addWidget(self.revert_all_btn)
+
+        actions.addStretch(1)
+        close_btn = QPushButton("Close", self)
+        close_btn.clicked.connect(self.accept)
+        actions.addWidget(close_btn)
+        root.addLayout(actions)
+
+        self.refresh()
+
+    def refresh(self) -> None:
+        against = self.against_combo.currentData() or "stock"
+        self._rows = compute_diff_summary(self._session, against=against)
+        self.table.setRowCount(len(self._rows))
+        total_cells = 0
+        for i, item in enumerate(self._rows):
+            total_cells += item.changed_cells
+            self.table.setItem(i, 0, QTableWidgetItem(item.name))
+            self.table.setItem(i, 1, QTableWidgetItem(item.category))
+            self.table.setItem(i, 2, QTableWidgetItem(item.type))
+            self.table.setItem(
+                i, 3, QTableWidgetItem(f"{item.changed_cells} / {item.total_cells}")
+            )
+            self.table.setItem(
+                i, 4, QTableWidgetItem("--" if item.min_delta is None else f"{item.min_delta:+.3g}")
+            )
+            self.table.setItem(
+                i, 5, QTableWidgetItem("--" if item.max_delta is None else f"{item.max_delta:+.3g}")
+            )
+            self.table.setItem(
+                i, 6, QTableWidgetItem("--" if item.mean_delta is None else f"{item.mean_delta:+.3g}")
+            )
+        self.summary_label.setText(
+            f"{len(self._rows)} modified table(s) · {total_cells} cell(s)"
+        )
+
+    def _selected_summary(self) -> TableDiffSummary | None:
+        row = self.table.currentRow()
+        if 0 <= row < len(self._rows):
+            return self._rows[row]
+        return None
+
+    def _jump_selected(self) -> None:
+        item = self._selected_summary()
+        if item is not None and self._on_jump is not None:
+            self._on_jump(item.table_id)
+            self.accept()
+
+    def _revert_selected(self) -> None:
+        item = self._selected_summary()
+        if item is None:
+            return
+        if self._session.revert_table(item.table_id):
+            if self._on_changed is not None:
+                self._on_changed()
+            self.refresh()
+
+    def _revert_all(self) -> None:
+        if self._session.revert_all():
+            if self._on_changed is not None:
+                self._on_changed()
+            self.refresh()
+
+
+class RomInfoDialog(QDialog):
+    """Display ROM identity metadata, mismatch warnings, and live checksum domain status."""
+
+    def __init__(
+        self,
+        session: RomSession,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._session = session
+        rid = session.definition.rom_id
+
+        self.setWindowTitle(f"ROM Info & Checksums — {rid.xmlid}")
+        self.resize(620, 440)
+
+        root = QVBoxLayout(self)
+
+        meta_box = QGroupBox("ROM Identity", self)
+        form = QFormLayout(meta_box)
+        form.addRow("ROM ID / ECU ID:", QLabel(f"{rid.xmlid} / {rid.ecu_id or '--'}"))
+        form.addRow("Case / MCU:", QLabel(f"{rid.case_id or '--'} · {rid.memmodel} ({rid.endian})"))
+        form.addRow(
+            "Vehicle:",
+            QLabel(f"{rid.make} {rid.model} {rid.submodel} ({rid.market}, {rid.transmission})"),
+        )
+        form.addRow(
+            "Image:",
+            QLabel(
+                f"{session.source_path or '(in-memory)'} · {len(session.working):,} bytes "
+                f"· {session.modified_byte_count()} modified byte(s)"
+            ),
+        )
+        if session.warnings:
+            warn_lbl = QLabel("\n".join(session.warnings))
+            warn_lbl.setWordWrap(True)
+            warn_lbl.setStyleSheet("color: #f59e0b; font-weight: 600;")
+            form.addRow("Warnings:", warn_lbl)
+        root.addWidget(meta_box)
+
+        cs_box = QGroupBox("Checksum Verification", self)
+        cs_layout = QVBoxLayout(cs_box)
+        self.cs_status = QLabel("")
+        cs_layout.addWidget(self.cs_status)
+        self.cs_table = QTableWidget(0, 5, cs_box)
+        self.cs_table.setHorizontalHeaderLabels(
+            ["Domain", "Field", "Stored", "Calculated", "Status"]
+        )
+        self.cs_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.cs_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        cs_layout.addWidget(self.cs_table, 1)
+        root.addWidget(cs_box, 1)
+
+        btns = QHBoxLayout()
+        verify_export_btn = QPushButton("Verify Export Preview", self)
+        verify_export_btn.clicked.connect(self._verify_export_preview)
+        btns.addWidget(verify_export_btn)
+        btns.addStretch(1)
+        close_btn = QPushButton("Close", self)
+        close_btn.clicked.connect(self.accept)
+        btns.addWidget(close_btn)
+        root.addLayout(btns)
+
+        self._populate_checksums(recalculated=False)
+
+    def _populate_checksums(self, *, recalculated: bool) -> None:
+        layout = self._session.definition.checksum_layout
+        if layout is None:
+            self.cs_status.setText("No checksum layout declared for this ROM.")
+            self.cs_table.setRowCount(0)
+            return
+        if recalculated:
+            from tools.can_dashboard.rom.checksums import verify_checksums
+
+            exported = self._session.export_bytes(recalculate_checksums=True)
+            report = verify_checksums(exported, layout)
+            mode = "Export preview (recalculated)"
+        else:
+            report = self._session.verify_checksums()
+            mode = "Working buffer (before export recalculation)"
+        assert report is not None
+        verdict = "VALID" if report.valid else f"{len(report.mismatches)} domain(s) will be updated on export"
+        self.cs_status.setText(f"{mode} · layout={report.layout_key} · {verdict}")
+        self.cs_table.setRowCount(len(report.domains))
+        for i, dom in enumerate(report.domains):
+            self.cs_table.setItem(i, 0, QTableWidgetItem(dom.key))
+            self.cs_table.setItem(i, 1, QTableWidgetItem(f"0x{dom.field:06X}"))
+            self.cs_table.setItem(i, 2, QTableWidgetItem(f"0x{dom.stored:X}"))
+            self.cs_table.setItem(i, 3, QTableWidgetItem(f"0x{dom.calculated:X}"))
+            status = "RETAINED" if dom.retained else ("OK" if dom.valid else "PENDING")
+            self.cs_table.setItem(i, 4, QTableWidgetItem(status))
+
+    def _verify_export_preview(self) -> None:
+        self._populate_checksums(recalculated=True)

@@ -266,6 +266,8 @@ class DashboardMainWindow(QMainWindow):
         self._theme: ThemeTokens = theme_tokens(self.controller.settings.theme)
         self._menu_actions: dict[str, QAction] = {}
         self._extension_menus: list[QMenu] = []
+        self._theme_listeners: list[Callable[[ThemeTokens], None]] = []
+        self._shutdown_listeners: list[Callable[[], None]] = []
         self._active_feed_dialog: LiveFeedDialog | None = None
 
         self.setWindowTitle(f"{PRODUCT_NAME} v{__version__}")
@@ -346,6 +348,8 @@ class DashboardMainWindow(QMainWindow):
         self.schema_warn_badge.hide()
         top.addWidget(self.schema_warn_badge)
 
+        self._top_bar_layout = top
+        self._topbar_ext_anchor_index = top.count()
         top.addStretch(1)
 
         self.clock_label = QLabel("0:00.0")
@@ -562,6 +566,62 @@ class DashboardMainWindow(QMainWindow):
         if not self._focus_in_text_input() and self.controller.player is not None:
             self.controller.toggle_loop_out()
 
+    def add_topbar_extension_widget(self, widget: QWidget) -> None:
+        """Insert an extension status widget into the top bar before the right-hand spacer."""
+        self._top_bar_layout.insertWidget(self._topbar_ext_anchor_index, widget)
+        self._topbar_ext_anchor_index += 1
+
+    def register_theme_listener(self, callback: Callable[[ThemeTokens], None]) -> None:
+        if callback not in self._theme_listeners:
+            self._theme_listeners.append(callback)
+        callback(self._theme)
+
+    def register_shutdown_listener(self, callback: Callable[[], None]) -> None:
+        if callback not in self._shutdown_listeners:
+            self._shutdown_listeners.append(callback)
+
+    def rebuild_menubar(self) -> None:
+        """Rebuild the menu bar after an extension registers menu contributions."""
+        self._build_menubar()
+
+    def add_widget_spec(
+        self, spec: WidgetSpec, *, notice: str | None = None
+    ) -> WidgetSpec:
+        """Add ``spec`` to the active tab (creating one if empty) and return the placed spec."""
+        active = self._workspace.active_tab
+        if active is None:
+            tid = f"tab-{uuid.uuid4().hex[:8]}"
+            active = TabSpec(id=tid, name="Tuning", widgets=())
+            ws = Workspace(
+                version=self._workspace.version,
+                tabs=(active,),
+                active_tab_id=tid,
+                virtuals=self._workspace.virtuals,
+                colors=dict(self._workspace.colors),
+                color_mode=self._workspace.color_mode,
+            )
+            self.commit_workspace(ws)
+            active = self._workspace.active_tab
+            assert active is not None
+        placed = spec
+        if any(w.rect.overlaps(spec.rect) for w in active.widgets):
+            rect = find_free_rect(active.widgets, spec.w, spec.h)
+            placed = spec.with_rect(rect)
+        self._replace_active_tab_widgets((*active.widgets, placed))
+        if notice:
+            self.toasts.push(notice)
+        return placed
+
+    def focus_widget(self, widget_id: str) -> bool:
+        """Switch to the tab containing ``widget_id`` and select it on the grid."""
+        for tab in self._workspace.tabs:
+            if any(w.id == widget_id for w in tab.widgets):
+                if self._workspace.active_tab_id != tab.id:
+                    self.select_tab(tab.id)
+                self.workspace_area.canvas.select_widget(widget_id)
+                return True
+        return False
+
     def apply_theme_name(self, name: str) -> None:
         app = QApplication.instance()
         target = app if app is not None else self
@@ -571,6 +631,8 @@ class DashboardMainWindow(QMainWindow):
         self.replay_bar.set_theme(self._theme)
         self.footer.set_theme(self._theme)
         self._refresh_top_icons()
+        for listener in tuple(self._theme_listeners):
+            listener(self._theme)
 
     def _apply_ui_rate(self, rate_hz: int) -> None:
         interval = max(16, round(1000 / max(1, int(rate_hz))))
@@ -1390,6 +1452,8 @@ class DashboardMainWindow(QMainWindow):
         self.closed = True
         self._pump_timer.stop()
         self._paint_timer.stop()
+        for listener in tuple(self._shutdown_listeners):
+            listener()
         self.controller.request_close()
         self.controller.drain_until_idle(timeout=2.0)
 
