@@ -18,7 +18,19 @@ from tools.can_dashboard import excerpt as replay_excerpt
 from tools.can_dashboard import logfile as dashboard_log
 from tools.can_dashboard import presentation as dashboard_presentation
 from tools.can_dashboard import settings as dashboard_settings
-from tools.can_dashboard.inbox import LegacyInbox
+from tools.can_dashboard.inbox import (
+    DEFAULT_DRAIN_LIMIT,
+    Envelope,
+    FeedProgress,
+    Inbox,
+    Notice,
+    Origin,
+    ProducerPort,
+    WorkerExited,
+    WriterFailed,
+    WriterReady,
+    WriterSaved,
+)
 from tools.can_dashboard.live_feed import LiveFeed, feed_channels
 from tools.can_dashboard.model import (
     BASE_TICK_SECONDS,
@@ -328,7 +340,7 @@ class DashboardController:
         publish_udp: tuple[str, int] | None = None,
         settings: dashboard_settings.Settings | None = None,
         settings_path: Path | None = None,
-        inbox: LegacyInbox | None = None,
+        inbox: Inbox | None = None,
         model: DashboardModel | None = None,
         clock: Clock | None = None,
         log=None,
@@ -370,7 +382,15 @@ class DashboardController:
         self._on_replay_controls = on_replay_controls
         self._on_replay_note = on_replay_note
 
-        self.inbox = LegacyInbox() if inbox is None else inbox
+        self.inbox = Inbox(self.clock) if inbox is None else inbox
+        self.generation = 0
+        self._next_instance_id = 0
+        self.active_source_port: ProducerPort | None = None
+        self.source_drops = 0
+        self.stale_discards = 0
+        self._next_notice_id = 0
+        self._notices: list[Notice] = []
+        self._last_watermark: float | None = None
         self.model = (
             DashboardModel(profile, can_id, tick_divisor, schema)
             if model is None
@@ -582,7 +602,7 @@ class DashboardController:
             self.schema,
         )
         self.last_ui_group = 0
-        self.inbox.reset_drops()
+        self.source_drops = 0
         self.page_request = None
         self.page_echo_reported = None
         self.page_finals_queued = 0
@@ -593,11 +613,85 @@ class DashboardController:
         self.page_echoed = None
         self.page_restart = False
 
+    def allocate_source_port(self) -> ProducerPort:
+        self._next_instance_id += 1
+        port = self.inbox.producer(
+            Origin("source", self._next_instance_id, self.generation)
+        )
+        self.active_source_port = port
+        return port
+
+    def drain_notices(self) -> tuple[Notice, ...]:
+        if not self._notices:
+            return ()
+        notices = tuple(self._notices)
+        self._notices.clear()
+        return notices
+
+    def _emit_notice(
+        self,
+        *,
+        origin_sequence: int | None = None,
+        origin: Origin | None = None,
+        retired: bool = False,
+        kind: str,
+        severity: str,
+        detail: str,
+        retained: Path | None = None,
+    ) -> Notice:
+        self._next_notice_id += 1
+        notice = Notice(
+            id=self._next_notice_id,
+            origin_sequence=origin_sequence,
+            origin=origin,
+            retired=retired,
+            kind=kind,
+            severity=severity,
+            detail=detail,
+            retained=retained,
+        )
+        self._notices.append(notice)
+        return notice
+
+    def _handle_retired_source_event(self, envelope: Envelope) -> None:
+        event = envelope.event
+        if isinstance(event, SourceStatus):
+            severity = "error" if event.state == "error" else "info"
+            if event.state == "error":
+                self.log.error("retired source error: %s", event.detail)
+            self._emit_notice(
+                origin_sequence=envelope.sequence,
+                origin=envelope.origin,
+                retired=True,
+                kind="source",
+                severity=severity,
+                detail=event.detail,
+            )
+        elif isinstance(event, ControlStatus):
+            severity = "info" if event.state == "sent" else "error"
+            self._emit_notice(
+                origin_sequence=envelope.sequence,
+                origin=envelope.origin,
+                retired=True,
+                kind="control",
+                severity=severity,
+                detail=event.detail,
+            )
+        elif isinstance(event, WorkerExited) and event.detail:
+            self._emit_notice(
+                origin_sequence=envelope.sequence,
+                origin=envelope.origin,
+                retired=True,
+                kind="source",
+                severity="info",
+                detail=event.detail,
+            )
+
     def source_capture(self) -> Callable[[FrameRecord], FrameRecord]:
-        generation = self.inbox.generation
+        generation = self.generation
 
         def capture(frame: FrameRecord) -> FrameRecord:
-            if generation != self.inbox.generation:
+            if generation != self.generation:
                 return frame
             return self.bus_recording.capture(frame)
 
@@ -636,14 +730,16 @@ class DashboardController:
             on_clear_player()
         elif self._on_replay_bar is not None:
             self._on_replay_bar()
-        self.inbox.advance_generation()
+        self.generation += 1
+        if self.active_source_port is not None:
+            self.active_source_port.seal_frames()
+            self.active_source_port = None
         self.clear_page_identity()
         self.demo_source = False
         if self.stop_event is not None:
             self.stop_event.set()
         if self.worker is not None and self.worker.is_alive():
             self.worker.join(timeout=0.3)
-        self.inbox.discard_pending()
         self.stop_event = None
         self.worker = None
         self.control_requests = None
@@ -691,12 +787,13 @@ class DashboardController:
         self.stop_event = threading.Event()
         self.control_requests = queue.Queue(maxsize=CONTROL_QUEUE_SIZE)
         self.control_active = not config.listen_only
+        port = self.allocate_source_port()
         self.worker = self.thread_factory(
             target=run_pcan,
             args=(
                 config,
                 self.stop_event,
-                self.inbox.emitter(),
+                port,
                 self.control_requests,
                 self.source_capture() if capture is None else capture,
             ),
@@ -731,12 +828,13 @@ class DashboardController:
         self.stop_event = threading.Event()
         self.control_requests = queue.Queue(maxsize=CONTROL_QUEUE_SIZE)
         self.control_active = True
+        port = self.allocate_source_port()
         self.worker = self.thread_factory(
             target=run_demo,
             args=(
                 can_id,
                 self.stop_event,
-                self.inbox.emitter(),
+                port,
                 self.profile,
                 self.schema,
                 self.source_capture() if capture is None else capture,
@@ -770,6 +868,7 @@ class DashboardController:
             self.new_model(can_id)
         replay_path = Path(path)
         self.stop_event = threading.Event()
+        port = self.allocate_source_port()
         self.worker = self.thread_factory(
             target=load_replay,
             args=(
@@ -777,7 +876,7 @@ class DashboardController:
                 can_id,
                 self.profile,
                 self.schema,
-                self.inbox.emitter(),
+                port,
             ),
             daemon=True,
             name="replay-loader",
@@ -1546,7 +1645,7 @@ class DashboardController:
                 f"Incomplete: {stats.incomplete_groups} | "
                 f"Malformed: {stats.malformed_frames} | "
                 f"Restarts: {stats.producer_restarts} | "
-                f"Source drops: {self.inbox.source_drops}"
+                f"Source drops: {self.source_drops}"
             ),
             raw_record_text=raw_text,
             autostart_face=self.autostart_face(),
@@ -1561,6 +1660,13 @@ class DashboardController:
         current = self.clock.monotonic() if now is None else now
         return self.model.stats(current).completed_groups
 
+    def _sync_drop_stats(self) -> None:
+        if self.active_source_port is None:
+            return
+        stats = self.inbox.try_stats(self.active_source_port)
+        if stats is not None and stats.port_frame_limit_drops is not None:
+            self.source_drops = stats.port_frame_limit_drops
+
     def pump(
         self,
         *,
@@ -1570,6 +1676,7 @@ class DashboardController:
         on_advance_replay: Callable[[float], bool] | None = None,
         on_publish_feed: Callable[[DashboardModel], None] | None = None,
         now: float | None = None,
+        max_events: int = DEFAULT_DRAIN_LIMIT,
     ) -> bool:
         current = self.clock.monotonic() if now is None else now
         new_snapshot = False
@@ -1583,8 +1690,26 @@ class DashboardController:
             self.record_snapshot if on_record_snapshot is None else on_record_snapshot
         )
 
-        def handle_event(event):
-            nonlocal new_snapshot
+        processed = 0
+        while processed < max_events:
+            pulled = self.inbox.try_pop()
+            if pulled.kind == "busy":
+                break
+            if pulled.kind == "empty":
+                self._last_watermark = pulled.observed_at
+                break
+            envelope = pulled.envelope
+            processed += 1
+            if (
+                envelope.origin.resource == "source"
+                and envelope.origin.generation != self.generation
+            ):
+                if isinstance(envelope.event, FrameRecord):
+                    self.stale_discards += 1
+                else:
+                    self._handle_retired_source_event(envelope)
+                continue
+            event = envelope.event
             if isinstance(event, SourceStatus):
                 self.set_source_status(event.state, event.detail)
                 if event.state == "connected":
@@ -1626,7 +1751,7 @@ class DashboardController:
                     self.note_page_snapshot()
                     record_snapshot_fn(event, current)
 
-        self.inbox.drain(handle_event)
+        self._sync_drop_stats()
         if on_advance_replay is not None:
             new_snapshot = on_advance_replay(current) or new_snapshot
         elif self.player is not None:

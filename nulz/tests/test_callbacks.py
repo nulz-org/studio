@@ -40,12 +40,11 @@ class CallbackTimerTest(unittest.TestCase):
         dashboard = object.__new__(app.DashboardApp)
         dashboard.closed = False
         dashboard.controller = app.DashboardController(
-            inbox=app.LegacyInbox(generation=1),
+            inbox=app.Inbox(),
             model=types.SimpleNamespace(process_frame=mock.Mock()),
             configurations=None,
         )
-        dashboard.feed = None
-        dashboard.recorder = None
+        dashboard.controller.generation = 1
         dashboard.error_var = types.SimpleNamespace(set=mock.Mock())
         dashboard.root = types.SimpleNamespace(
             after=mock.Mock(), report_callback_exception=mock.Mock(),
@@ -56,10 +55,9 @@ class CallbackTimerTest(unittest.TestCase):
         dashboard = self.dashboard()
         error = ValueError("invalid event")
         dashboard.model.process_frame.side_effect = [error, None]
+        port = dashboard.controller.allocate_source_port()
         for index in range(2):
-            dashboard.inbox.queue.put(
-                app.SourceEnvelope(1, app.FrameRecord(0x6F0, bytes(8), index))
-            )
+            port.post(app.FrameRecord(0x6F0, bytes(8), index))
 
         dashboard._poll()
 
@@ -68,7 +66,7 @@ class CallbackTimerTest(unittest.TestCase):
         self.assertIs(dashboard.root.report_callback_exception.call_args.args[1], error)
         dashboard.root.after.call_args.args[1]()
         self.assertEqual(dashboard.model.process_frame.call_count, 2)
-        self.assertTrue(dashboard.inbox.queue.empty())
+        self.assertEqual(dashboard.inbox.try_stats().pending_frames, 0)
 
     def test_render_error_is_visible_and_the_next_tick_paints(self):
         dashboard = self.dashboard()

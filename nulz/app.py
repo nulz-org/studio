@@ -65,7 +65,7 @@ from tools.can_dashboard import logfile as dashboard_log
 from tools.can_dashboard import settings as dashboard_settings
 from tools.can_dashboard.feed_dialog import FeedDialog
 from tools.can_dashboard.hero_picker import HeroPicker
-from tools.can_dashboard.inbox import LegacyInbox, SourceEnvelope
+from tools.can_dashboard.inbox import Inbox, Origin
 from tools.can_dashboard.model import (
     FrameClock,
     FrameRecord,
@@ -1080,7 +1080,7 @@ class DashboardApp:
                 replay_loop=getattr(args, "replay_loop", False),
                 publish_udp=getattr(args, "publish_udp", None),
                 settings_path=getattr(args, "settings", None),
-                inbox=LegacyInbox(),
+                inbox=Inbox(),
                 log=LOG,
                 on_source_status=self._on_source_status_changed,
                 on_control_status=self._on_control_status_changed,

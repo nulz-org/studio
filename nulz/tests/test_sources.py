@@ -68,11 +68,12 @@ class PcanReconnectTest(unittest.TestCase):
                 if stop_through_app:
                     dashboard = object.__new__(app.DashboardApp)
                     dashboard.controller = app.DashboardController(
-                        inbox=app.LegacyInbox(generation=1),
+                        inbox=app.Inbox(),
                         configurations=None,
                         on_source_status=lambda _s, _d: None,
                         on_stream_command=lambda _c: None,
                     )
+                    dashboard.controller.generation = 1
                     dashboard.controller.source_state = "connected"
                     dashboard.controller.stop_event = old_stop
                     dashboard.controller.worker = old
@@ -218,7 +219,7 @@ class PcanFrameSelectionTest(unittest.TestCase):
         dashboard = object.__new__(app.DashboardApp)
         dashboard.controller = app.DashboardController(
             model=model.DashboardModel("tuning", model.DEFAULT_CAN_ID, 1),
-            inbox=app.LegacyInbox(),
+            inbox=app.Inbox(),
             configurations=None,
         )
         for record in self.receive(records):
@@ -1109,12 +1110,11 @@ class DashboardPresentationTest(unittest.TestCase):
         """
         dashboard = app.DashboardApp.__new__(app.DashboardApp)
         dashboard.controller = app.DashboardController(
-            inbox=app.LegacyInbox(generation=1),
+            inbox=app.Inbox(),
             model=object(),
             configurations=None,
         )
-        dashboard.recorder = None
-        dashboard.feed = None
+        dashboard.controller.generation = 1
         delays = []
         dashboard.root = types.SimpleNamespace(
             after=lambda delay, _call: delays.append(delay)
@@ -1154,22 +1154,22 @@ class DashboardPresentationTest(unittest.TestCase):
         dashboard.stream_button = types.SimpleNamespace(configure=configure)
         dashboard.control_var = types.SimpleNamespace(set=lambda text: None)
         dashboard.controller = app.DashboardController(
-            inbox=app.LegacyInbox(generation=3),
+            inbox=app.Inbox(),
             model=object(),
             configurations=None,
             on_control_status=dashboard._on_control_status_changed,
             on_stream_command=dashboard._on_stream_command_changed,
         )
-        dashboard.feed = None
+        dashboard.controller.generation = 3
         dashboard.root = types.SimpleNamespace(after=lambda *arguments: None)
-        dashboard.inbox.queue.put(app.SourceEnvelope(
-            3,
+        port = dashboard.controller.allocate_source_port()
+        port.post(
             sources.ControlStatus(
                 "sent",
                 "telemetry START sent on 0x6F1",
                 "start",
-            ),
-        ))
+            )
+        )
 
         dashboard._poll()
 
@@ -1402,28 +1402,52 @@ class DashboardPresentationTest(unittest.TestCase):
         self.assertAlmostEqual(elapsed[1], 0.52)
         self.assertAlmostEqual(elapsed[2], 0.54)
 
-    def test_source_emitter_rejects_events_after_generation_change(self):
-        inbox = app.LegacyInbox(maxsize=4, generation=7)
-        emit = inbox.emitter()
-        status = sources.SourceStatus("connected", "test")
-        emit(status)
-        envelope = inbox.queue.get_nowait()
-        self.assertEqual(envelope, app.SourceEnvelope(7, status))
+    def test_retired_source_events_stay_ordered_without_mutating_active_state(self):
+        statuses = []
+        controller = app.DashboardController(
+            inbox=app.Inbox(frame_limit=1),
+            configurations=None,
+            on_source_status=lambda state, detail: statuses.append((state, detail)),
+        )
+        old_port = controller.allocate_source_port()
+        old_port.post(sources.SourceStatus("connected", "old"))
+        controller.pump()
+        self.assertEqual(controller.source_state, "connected")
 
-        inbox.advance_generation()
-        emit(sources.SourceStatus("stopped", "stale"))
-        self.assertTrue(inbox.queue.empty())
+        controller.stop_source()
+        new_port = controller.allocate_source_port()
+        new_port.post(sources.SourceStatus("connected", "new"))
 
-    def test_source_emitter_preserves_terminal_status_when_queue_is_full(self):
-        inbox = app.LegacyInbox(maxsize=1, generation=2)
-        emit = inbox.emitter()
-        emit(model.FrameRecord(0x6F0, bytes(8)))
+        # Old port frame is sealed, but its terminal error still arrives as a retired notice.
+        self.assertEqual(old_port.post(model.FrameRecord(0x6F0, bytes(8))), "sealed")
+        self.assertEqual(
+            old_port.post(sources.SourceStatus("error", "old receive failed")),
+            "accepted",
+        )
+        controller.pump()
+
+        self.assertEqual(controller.source_state, "connected")
+        self.assertEqual(controller.source_detail, "new")
+        notices = controller.drain_notices()
+        self.assertEqual(len(notices), 1)
+        self.assertTrue(notices[0].retired)
+        self.assertEqual(notices[0].severity, "error")
+        self.assertEqual(notices[0].detail, "old receive failed")
+
+    def test_reliable_status_is_admitted_behind_full_frame_quota_without_eviction(self):
+        inbox = app.Inbox(frame_limit=1)
+        port = inbox.producer(app.Origin("source", 1, generation=2))
+        frame = model.FrameRecord(0x6F0, bytes(8))
         status = sources.SourceStatus("error", "receive failed")
-        emit(status)
+        self.assertEqual(port.post(frame), "accepted")
+        self.assertEqual(port.post(model.FrameRecord(0x6F0, b"\x01" * 8)), "frame_limit")
+        self.assertEqual(port.post(status), "accepted")
 
-        envelope = inbox.queue.get_nowait()
-        self.assertEqual(envelope, app.SourceEnvelope(2, status))
-        self.assertEqual(inbox.source_drops, 1)
+        first = inbox.try_pop()
+        second = inbox.try_pop()
+        self.assertEqual(first.envelope.event, frame)
+        self.assertEqual(second.envelope.event, status)
+        self.assertEqual(inbox.try_stats(port).port_frame_limit_drops, 1)
 
     def test_nonfinite_values_render_as_missing(self):
         metric = app.Metric("gps_lat", "GPS", "deg", 6)

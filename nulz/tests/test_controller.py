@@ -13,7 +13,7 @@ from unittest import mock
 
 from tools.can_dashboard import controller as dashboard_controller
 from tools.can_dashboard import model, replay, settings as dashboard_settings, sources
-from tools.can_dashboard.inbox import LegacyInbox, SourceEnvelope
+from tools.can_dashboard.inbox import Inbox, Origin
 from tools.logs import can_telemetry
 
 
@@ -48,17 +48,18 @@ class ControllerTransportAndPageTest(unittest.TestCase):
             model=model.DashboardModel("tuning", 0x6F0, 1),
             configurations=can_telemetry.DEFAULT_CONFIGURATION_FRAMES,
             settings=dashboard_settings.Settings(),
-            inbox=LegacyInbox(generation=1),
+            inbox=Inbox(used_clock),
             clock=used_clock,
             on_source_status=lambda state, detail: source_statuses.append((state, detail)),
             on_control_status=control_statuses.append,
             on_stream_command=stream_commands.append,
         )
+        ctrl.generation = 1
         return ctrl, used_clock, source_statuses, control_statuses, stream_commands
 
     def test_pump_initializes_frame_clock_on_connected_and_flips_stream_on_sent(self):
         ctrl, clock, source_statuses, control_statuses, stream_commands = self.make_controller()
-        emit = ctrl.inbox.emitter()
+        emit = ctrl.allocate_source_port()
         emit(sources.SourceStatus("connected", "PCAN_USBBUS1"))
         emit(sources.ControlStatus("sent", "telemetry START sent on 0x6F1", "start"))
 
@@ -119,7 +120,7 @@ class ControllerTransportAndPageTest(unittest.TestCase):
         ctrl.control_active = True
         ctrl.demo_source = True
         generator = model.DemoGenerator()
-        emit = ctrl.inbox.emitter()
+        emit = ctrl.allocate_source_port()
 
         self.assertTrue(ctrl.send_page_configuration(3))
         deadline = ctrl.page_request.deadline
@@ -152,15 +153,16 @@ class ControllerTransportAndPageTest(unittest.TestCase):
         ctrl.model = types.SimpleNamespace(
             process_frame=mock.Mock(side_effect=[ValueError("bad frame"), None])
         )
-        ctrl.inbox.queue.put(SourceEnvelope(1, model.FrameRecord(0x6F0, bytes(8), 1.0)))
-        ctrl.inbox.queue.put(SourceEnvelope(1, model.FrameRecord(0x6F0, bytes(8), 2.0)))
+        port = ctrl.allocate_source_port()
+        port.post(model.FrameRecord(0x6F0, bytes(8), 1.0))
+        port.post(model.FrameRecord(0x6F0, bytes(8), 2.0))
 
         with self.assertRaisesRegex(ValueError, "bad frame"):
             ctrl.pump()
 
-        self.assertFalse(ctrl.inbox.queue.empty())
+        self.assertEqual(ctrl.inbox.try_stats().pending_frames, 1)
         ctrl.pump()
-        self.assertTrue(ctrl.inbox.queue.empty())
+        self.assertEqual(ctrl.inbox.try_stats().pending_frames, 0)
         self.assertEqual(ctrl.model.process_frame.call_count, 2)
 
 
@@ -326,7 +328,7 @@ class _BlockTk(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, _BlockTk())
 from tools.can_dashboard import cli, controller, inbox
 assert cli.parse_standard_can_id("0x6F0") == 0x6F0
-assert inbox.LegacyInbox().generation == 0
+assert inbox.Inbox().try_stats().last_sequence == 0
 assert controller.DashboardController(configurations=None).source_state == "stopped"
 """
         result = subprocess.run(

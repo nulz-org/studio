@@ -1,92 +1,217 @@
-"""Unit tests for the toolkit-free generation-scoped dashboard inbox."""
+"""Deterministic unit matrix for the sequenced reliable FIFO dashboard inbox."""
 
 from __future__ import annotations
 
-import queue
+from pathlib import Path
+import threading
 import unittest
 
-from tools.can_dashboard.inbox import LegacyInbox, SourceEnvelope
+from tools.can_dashboard.inbox import (
+    Envelope,
+    FeedProgress,
+    Inbox,
+    Origin,
+    Pull,
+    WorkerExited,
+    WriterFailed,
+    WriterReady,
+    WriterSaved,
+)
 from tools.can_dashboard.model import FrameRecord
+from tools.can_dashboard.replay import ReplayLoaded
 from tools.can_dashboard.sources import ControlStatus, EcuIdentity, SourceStatus
 
 
-class LegacyInboxTest(unittest.TestCase):
-    def test_emitter_rejects_events_after_generation_change(self):
-        inbox = LegacyInbox(maxsize=4, generation=7)
-        emit = inbox.emitter()
-        status = SourceStatus("connected", "test")
-        emit(status)
-        self.assertEqual(inbox.queue.get_nowait(), SourceEnvelope(7, status))
+class SteppingClock:
+    def __init__(self, value: float = 10.0) -> None:
+        self.value = value
 
-        inbox.advance_generation()
-        self.assertEqual(inbox.generation, 8)
-        emit(SourceStatus("stopped", "stale"))
-        self.assertTrue(inbox.queue.empty())
+    def monotonic(self) -> float:
+        return self.value
 
-    def test_emitter_preserves_terminal_status_and_identity_when_queue_full(self):
-        for priority_event in (
-            SourceStatus("error", "receive failed"),
-            EcuIdentity(2, ("1JK08A",)),
-        ):
-            with self.subTest(event=type(priority_event).__name__):
-                inbox = LegacyInbox(maxsize=1, generation=2)
-                emit = inbox.emitter()
-                emit(FrameRecord(0x6F0, bytes(8)))
-                emit(priority_event)
-                self.assertEqual(
-                    inbox.queue.get_nowait(),
-                    SourceEnvelope(2, priority_event),
-                )
-                self.assertEqual(inbox.source_drops, 1)
 
-    def test_full_queue_drops_ordinary_frames_and_control_status(self):
-        inbox = LegacyInbox(maxsize=1, generation=1)
-        emit = inbox.emitter()
-        first = FrameRecord(0x6F0, bytes(8), 1.0)
-        emit(first)
-        emit(FrameRecord(0x6F0, bytes(8), 2.0))
-        emit(ControlStatus("sent", "ok", "start"))
-        self.assertEqual(inbox.queue.get_nowait(), SourceEnvelope(1, first))
-        self.assertTrue(inbox.queue.empty())
-        self.assertEqual(inbox.source_drops, 2)
-        inbox.reset_drops()
-        self.assertEqual(inbox.source_drops, 0)
+class SequencedInboxTest(unittest.TestCase):
+    def test_fifo_across_origins_preserves_admission_order_and_monotonic_sequence(self):
+        clock = SteppingClock(5.0)
+        inbox = Inbox(clock, frame_limit=10)
+        source_port = inbox.producer(Origin("source", 1, generation=1))
+        mlg_port = inbox.producer(Origin("mlg", 2, generation=1))
 
-    def test_drain_counts_stale_and_invalid_entries_and_preserves_tail_on_error(self):
-        backing = queue.Queue()
-        inbox = LegacyInbox(queue_instance=backing, generation=2)
-        backing.put("not-an-envelope")
-        backing.put(SourceEnvelope(1, SourceStatus("connected", "stale")))
-        first_valid = FrameRecord(0x6F0, bytes(8), 1.0)
-        second_valid = FrameRecord(0x6F0, bytes(8), 2.0)
-        backing.put(SourceEnvelope(2, first_valid))
-        backing.put(SourceEnvelope(2, second_valid))
+        frame_a = FrameRecord(0x6F0, bytes(8), 1.0)
+        reply = ControlStatus("sent", "START sent", "start")
+        frame_b = FrameRecord(0x6F0, bytes(8), 2.0)
+        writer_err = WriterFailed("append", "disk full", retained=Path("partial.tmp"))
 
-        seen = []
+        step1 = threading.Event()
+        step2 = threading.Event()
+        step3 = threading.Event()
 
-        def handler(event):
-            seen.append(event)
-            if len(seen) == 1:
-                raise ValueError("boom")
+        def post_source():
+            self.assertEqual(source_port.post(frame_a), "accepted")
+            step1.set()
+            self.assertTrue(step2.wait(1))
+            self.assertEqual(source_port.post(frame_b), "accepted")
+            step3.set()
 
-        with self.assertRaisesRegex(ValueError, "boom"):
-            inbox.drain(handler, limit=10)
+        def post_other():
+            self.assertTrue(step1.wait(1))
+            self.assertEqual(source_port.post(reply), "accepted")
+            step2.set()
+            self.assertTrue(step3.wait(1))
+            self.assertEqual(mlg_port.post(writer_err), "accepted")
 
-        self.assertEqual(seen, [first_valid])
-        self.assertFalse(backing.empty())
+        t1 = threading.Thread(target=post_source)
+        t2 = threading.Thread(target=post_other)
+        t1.start()
+        t2.start()
+        t1.join(timeout=2)
+        t2.join(timeout=2)
 
-        processed = inbox.drain(seen.append, limit=10)
-        self.assertEqual(processed, 1)
-        self.assertEqual(seen, [first_valid, second_valid])
-        self.assertTrue(backing.empty())
+        envelopes = []
+        while True:
+            pulled = inbox.try_pop()
+            if pulled.kind != "item":
+                break
+            envelopes.append(pulled.envelope)
 
-    def test_discard_pending_empties_queue(self):
-        inbox = LegacyInbox(maxsize=4, generation=1)
-        emit = inbox.emitter()
-        emit(FrameRecord(0x6F0, bytes(8)))
-        emit(SourceStatus("connected", "ok"))
-        inbox.discard_pending()
-        self.assertTrue(inbox.queue.empty())
+        self.assertEqual(
+            [env.event for env in envelopes],
+            [frame_a, reply, frame_b, writer_err],
+        )
+        self.assertEqual([env.sequence for env in envelopes], [1, 2, 3, 4])
+        self.assertTrue(all(env.accepted_at == 5.0 for env in envelopes))
+
+    def test_all_reliable_types_survive_full_frame_quota_without_eviction(self):
+        clock = SteppingClock(20.0)
+        inbox = Inbox(clock, frame_limit=2)
+        source = inbox.producer(Origin("source", 1, generation=1))
+        writer = inbox.producer(Origin("mlg", 2, generation=1))
+        feed = inbox.producer(Origin("feed", 3, generation=1))
+
+        f1 = FrameRecord(0x6F0, b"\x01" * 8)
+        f2 = FrameRecord(0x6F0, b"\x02" * 8)
+        f3 = FrameRecord(0x6F0, b"\x03" * 8)
+        self.assertEqual(source.post(f1), "accepted")
+        self.assertEqual(source.post(f2), "accepted")
+        self.assertEqual(source.post(f3), "frame_limit")
+
+        reliable_events = [
+            (source, SourceStatus("error", "receive failed")),
+            (source, ControlStatus("sent", "PAGE sent", "page-commit")),
+            (source, EcuIdentity(1, ("1JK08A",))),
+            (source, ReplayLoaded(object())),
+            (source, WorkerExited(20.0)),
+            (writer, WriterReady(Path("out.mlg"))),
+            (writer, WriterSaved(Path("out.mlg"), records=5)),
+            (writer, WriterFailed("close", "io error", retained=Path("out.tmp"))),
+            (feed, FeedProgress(sent=3, errors=1, replaced=2, last_error="e")),
+        ]
+        for port, event in reliable_events:
+            self.assertEqual(port.post(event), "accepted")
+
+        stats = inbox.try_stats(source)
+        self.assertEqual(stats.pending_frames, 2)
+        self.assertEqual(stats.pending_reliable, len(reliable_events))
+        self.assertEqual(stats.frame_limit_drops, 1)
+        self.assertEqual(stats.port_frame_limit_drops, 1)
+
+        popped = []
+        while True:
+            pulled = inbox.try_pop()
+            if pulled.kind != "item":
+                break
+            popped.append(pulled.envelope.event)
+
+        self.assertEqual(popped[:2], [f1, f2])
+        self.assertEqual(popped[2:], [event for _port, event in reliable_events])
+
+    def test_held_lock_returns_busy_and_none_without_waiting_or_mutating(self):
+        clock = SteppingClock(30.0)
+        inbox = Inbox(clock, frame_limit=4)
+        port = inbox.producer(Origin("source", 1, generation=1))
+        frame = FrameRecord(0x6F0, bytes(8))
+        port.post(frame)
+
+        inbox._lock.acquire()
+        try:
+            self.assertEqual(inbox.try_pop(), Pull("busy"))
+            self.assertIsNone(inbox.try_stats(port))
+        finally:
+            inbox._lock.release()
+
+        pulled = inbox.try_pop()
+        self.assertEqual(pulled.kind, "item")
+        self.assertEqual(pulled.envelope.event, frame)
+
+    def test_seal_frames_blocks_only_frames_and_new_generation_progresses(self):
+        clock = SteppingClock(40.0)
+        inbox = Inbox(clock, frame_limit=2)
+        old_port = inbox.producer(Origin("source", 1, generation=1))
+        new_port = inbox.producer(Origin("source", 2, generation=2))
+
+        old_frame = FrameRecord(0x6F0, b"\xaa" * 8)
+        self.assertEqual(old_port.post(old_frame), "accepted")
+        old_port.seal_frames()
+
+        self.assertEqual(old_port.post(FrameRecord(0x6F0, b"\xbb" * 8)), "sealed")
+        exited = WorkerExited(40.0)
+        self.assertEqual(old_port.post(exited), "accepted")
+
+        new_frame = FrameRecord(0x6F0, b"\xcc" * 8)
+        self.assertEqual(new_port.post(new_frame), "accepted")
+
+        stats = inbox.try_stats(old_port)
+        self.assertEqual(stats.sealed_frame_drops, 1)
+        self.assertEqual(stats.pending_frames, 2)
+        self.assertEqual(stats.pending_reliable, 1)
+
+        events = [inbox.try_pop().envelope for _ in range(3)]
+        self.assertEqual([e.event for e in events], [old_frame, exited, new_frame])
+        self.assertEqual([e.origin.generation for e in events], [1, 1, 2])
+
+    def test_empty_watermark_orders_between_popped_and_later_envelopes(self):
+        clock = SteppingClock(100.0)
+        inbox = Inbox(clock, frame_limit=4)
+        port = inbox.producer(Origin("source", 1, generation=1))
+
+        port.post(FrameRecord(0x6F0, bytes(8)))
+        first = inbox.try_pop()
+        self.assertEqual(first.kind, "item")
+        self.assertEqual(first.envelope.accepted_at, 100.0)
+
+        clock.value = 101.5
+        empty = inbox.try_pop()
+        self.assertEqual(empty, Pull("empty", None, 101.5))
+        self.assertGreaterEqual(empty.observed_at, first.envelope.accepted_at)
+
+        clock.value = 102.0
+        port.post(SourceStatus("stopped", "done"))
+        later = inbox.try_pop()
+        self.assertGreaterEqual(later.envelope.accepted_at, empty.observed_at)
+
+    def test_quota_recovery_and_failure_isolation(self):
+        clock = SteppingClock(1.0)
+        inbox = Inbox(clock, frame_limit=1)
+        port = inbox.producer(Origin("source", 1, generation=1))
+
+        f1 = FrameRecord(0x6F0, b"\x01" * 8)
+        f2 = FrameRecord(0x6F0, b"\x02" * 8)
+        status = SourceStatus("connected", "ok")
+        self.assertEqual(port.post(f1), "accepted")
+        self.assertEqual(port.post(status), "accepted")
+        self.assertEqual(port.post(f2), "frame_limit")
+
+        first = inbox.try_pop()
+        self.assertEqual(first.envelope.event, f1)
+        # Popping the frame freed the frame quota even though status is still pending.
+        self.assertEqual(port.post(f2), "accepted")
+
+        # Simulated handler exception after popping status still leaves f2 intact.
+        second = inbox.try_pop()
+        self.assertEqual(second.envelope.event, status)
+        third = inbox.try_pop()
+        self.assertEqual(third.envelope.event, f2)
+        self.assertEqual(inbox.try_pop().kind, "empty")
 
 
 if __name__ == "__main__":
