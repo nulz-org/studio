@@ -134,7 +134,9 @@ class ControllerTransportAndPageTest(unittest.TestCase):
         published = []
         for tick in range(1, 20):
             now = clock.advance(model.BASE_TICK_SECONDS)
-            sources._demo_control(generator, ctrl.control_requests, emit)
+            sources._demo_control(
+                generator, ctrl.control_requests, emit, clock=clock.monotonic
+            )
             for frame in generator.group(tick, now):
                 emit(frame)
             ctrl.pump(
