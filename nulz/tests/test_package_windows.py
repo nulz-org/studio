@@ -6,6 +6,7 @@ import zipfile
 
 from tools.can_dashboard import package_locks
 from tools.can_dashboard import package_windows
+from tools.can_dashboard import windows_launcher
 from tools.can_dashboard import __version__
 from tools.logs import can_telemetry
 
@@ -63,6 +64,7 @@ class WindowsPackageTest(unittest.TestCase):
                     prefix + "patches/can-telemetry-schema.json",
                     prefix + "patches/can-telemetry-configurations.json",
                     prefix + "tools/can_dashboard/app.py",
+                    prefix + "tools/can_dashboard/windows_launcher.py",
                     prefix + "tools/can_dashboard/qt_ui/launch.py",
                     prefix + "tools/can_dashboard/qt_ui/shell.py",
                     prefix + "tools/can_dashboard/qt_ui/grid.py",
@@ -152,6 +154,61 @@ class WindowsPackageTest(unittest.TestCase):
         self.assertTrue(lock.endswith("-r requirements.txt"))
         self.assertTrue(check.endswith("-m pip check"))
         self.assertNotIn("--upgrade", install)
+        self.assertIn("--noninteractive", install)
+        self.assertIn("struct.calcsize('P') * 8 == 64", install)
+        self.assertIn(
+            "-m tools.can_dashboard.windows_launcher", package_windows.RUN_CMD
+        )
+        self.assertIn("%*", package_windows.RUN_CMD)
+
+    def test_windows_launcher_writes_startup_log_and_shows_dialog_on_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cwd = Path(directory)
+            dialogs = []
+
+            def fake_fail(command, **kwargs):
+                kwargs["stdout"].write("qt.qpa.plugin: Could not load windows\n")
+                return type("Result", (), {"returncode": -1073741515})()
+
+            code = windows_launcher.run_supervised(
+                ["--demo"],
+                cwd=cwd,
+                executable="pythonw.exe",
+                runner=fake_fail,
+                dialog=lambda title, msg: dialogs.append((title, msg)),
+            )
+            self.assertEqual(code, -1073741515)
+            log_path = cwd / "startup.log"
+            self.assertTrue(log_path.is_file())
+            log_text = log_path.read_text(encoding="utf-8")
+            self.assertIn("qt.qpa.plugin: Could not load windows", log_text)
+            self.assertIn("0xC0000135", log_text)
+            self.assertEqual(len(dialogs), 1)
+            self.assertIn("0xC0000135", dialogs[0][1])
+            self.assertIn("startup.log", dialogs[0][1])
+
+    def test_windows_launcher_is_silent_on_clean_exit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cwd = Path(directory)
+            dialogs = []
+
+            def fake_ok(command, **kwargs):
+                self.assertEqual(
+                    command,
+                    ["pythonw.exe", "-m", "tools.can_dashboard.app", "--smoke-test"],
+                )
+                return type("Result", (), {"returncode": 0})()
+
+            code = windows_launcher.run_supervised(
+                ["--smoke-test"],
+                cwd=cwd,
+                executable="pythonw.exe",
+                runner=fake_ok,
+                dialog=lambda title, msg: dialogs.append((title, msg)),
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(dialogs, [])
+            self.assertTrue((cwd / "startup.log").is_file())
 
 
 if __name__ == "__main__":

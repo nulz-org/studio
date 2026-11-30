@@ -1,3 +1,4 @@
+import ast
 import os
 from contextlib import chdir
 from pathlib import Path
@@ -20,11 +21,15 @@ class MacosPackageTest(unittest.TestCase):
         executable = app / "Contents/MacOS" / package_macos.APP_NAME
         resources = app / "Contents/Resources"
         frameworks = app / "Contents/Frameworks"
+        plugins = frameworks / "PySide6/Qt/plugins/platforms"
         executable.parent.mkdir(parents=True)
         resources.mkdir(parents=True)
         frameworks.mkdir(parents=True)
+        plugins.mkdir(parents=True)
         executable.write_bytes(b"#!/bin/sh\nexit 0\n")
         executable.chmod(0o755)
+        (plugins / "libqcocoa.dylib").write_bytes(b"stub")
+        (plugins / "libqoffscreen.dylib").write_bytes(b"stub")
         (resources / "schema.json").write_text("{}\n", encoding="ascii")
         (frameworks / "schema.json").symlink_to("../Resources/schema.json")
         with (app / "Contents/Info.plist").open("wb") as destination:
@@ -35,24 +40,102 @@ class MacosPackageTest(unittest.TestCase):
                 "CFBundleName": package_macos.APP_NAME,
                 "CFBundleShortVersionString": __version__,
                 "CFBundleVersion": __version__,
+                "LSMinimumSystemVersion": package_macos.MACOSX_DEPLOYMENT_TARGET,
             }, destination)
         return app
 
-    def test_pyinstaller_contract_is_windowed_arm64_onedir(self):
+    def test_generated_spec_enforces_qt_plugin_allowlist_and_exclusions(self):
+        spec = package_macos.render_spec()
+        ast.parse(spec)
+        self.assertIn("pyside6_library_info.collect_plugins", spec)
+        self.assertIn("platforms/libqcocoa.dylib", spec)
+        self.assertIn("platforms/libqoffscreen.dylib", spec)
+        self.assertIn("tkinter", spec)
+        self.assertIn("PySide6.QtQml", spec)
+        self.assertIn("PySide6.QtWebEngine", spec)
+        self.assertIn("pyqtgraph", spec)
+        self.assertIn(package_macos.TARGET_ARCHITECTURE, spec)
+        self.assertIn(package_macos.BUNDLE_IDENTIFIER, spec)
+        self.assertIn("can.interfaces.pcan", spec)
+        self.assertIn(package_macos.MACOSX_DEPLOYMENT_TARGET, spec)
+        self.assertNotIn("tzdata", spec)
+        for source, destination in package_macos.DATA_FILES:
+            self.assertIn(repr((str(source), destination)), spec)
+
+    def test_pyinstaller_arguments_invoke_generated_spec(self):
         arguments = package_macos.pyinstaller_arguments(
             Path("dist"),
             Path("work"),
-            Path("spec"),
+            Path("spec/app.spec"),
         )
-        self.assertIn("--windowed", arguments)
-        self.assertIn("--onedir", arguments)
-        self.assertIn("--target-architecture", arguments)
-        self.assertIn(package_macos.TARGET_ARCHITECTURE, arguments)
-        self.assertIn(package_macos.BUNDLE_IDENTIFIER, arguments)
-        self.assertIn("can.interfaces.pcan", arguments)
-        self.assertNotIn("tzdata", arguments)
-        for source, destination in package_macos.DATA_FILES:
-            self.assertIn(f"{source}:{destination}", arguments)
+        self.assertIn("--clean", arguments)
+        self.assertIn("--noconfirm", arguments)
+        self.assertEqual(arguments[arguments.index("--distpath") + 1], "dist")
+        self.assertEqual(arguments[arguments.index("--workpath") + 1], "work")
+        self.assertEqual(arguments[-1], "spec/app.spec")
+
+    def test_qt_plugin_allowlist_accepts_exact_set_and_rejects_drift(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = self.create_app(Path(directory))
+            package_macos.validate_qt_plugins(app)
+            extra = (
+                app
+                / "Contents/Frameworks/PySide6/Qt/plugins/imageformats/libqgif.dylib"
+            )
+            extra.parent.mkdir(parents=True, exist_ok=True)
+            extra.write_bytes(b"extra")
+            with self.assertRaisesRegex(RuntimeError, "unexpected=.*libqgif.dylib"):
+                package_macos.validate_qt_plugins(app)
+            extra.unlink()
+            (
+                app
+                / "Contents/Frameworks/PySide6/Qt/plugins/platforms/libqoffscreen.dylib"
+            ).unlink()
+            with self.assertRaisesRegex(RuntimeError, "missing=.*libqoffscreen.dylib"):
+                package_macos.validate_qt_plugins(app)
+
+    def test_macho_closure_accepts_in_bundle_rpath_and_rejects_external_libs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = self.create_app(Path(directory))
+            executable = app / "Contents/MacOS" / package_macos.APP_NAME
+            qt_lib = app / "Contents/Frameworks/QtCore"
+            qt_lib.write_bytes(b"stub")
+            otool_l = (
+                f"{executable}:\n"
+                "\t/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation "
+                "(compatibility version 150.0.0, current version 1.0.0)\n"
+                "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\n"
+                "\t@rpath/QtCore (compatibility version 6.0.0, current version 6.11.3)\n"
+            )
+            otool_rpaths = (
+                "Load command 12\n"
+                "          cmd LC_RPATH\n"
+                "      cmdsize 40\n"
+                "         path @executable_path/../Frameworks (offset 12)\n"
+            )
+            deps = package_macos.parse_otool_dependencies(otool_l)
+            rpaths = package_macos.parse_otool_rpaths(otool_rpaths)
+            self.assertEqual(rpaths, ["@executable_path/../Frameworks"])
+            problems = package_macos.check_macho_dependencies(
+                executable,
+                app_bundle=app,
+                executable_dir=executable.parent,
+                dependencies=deps,
+                rpaths=rpaths,
+            )
+            self.assertEqual(problems, [])
+
+            bad_deps = [*deps, "/opt/homebrew/lib/libfoo.dylib", "@rpath/MissingQt"]
+            bad_problems = package_macos.check_macho_dependencies(
+                executable,
+                app_bundle=app,
+                executable_dir=executable.parent,
+                dependencies=bad_deps,
+                rpaths=rpaths,
+            )
+            self.assertEqual(len(bad_problems), 2)
+            self.assertIn("non-system absolute dependency", bad_problems[0])
+            self.assertIn("unresolved @rpath dependency", bad_problems[1])
 
     def test_the_build_environment_installs_the_lock_without_resolving(self):
         bootstrap, lock = package_macos.install_commands(
@@ -166,8 +249,12 @@ class MacosPackageTest(unittest.TestCase):
             info["CFBundleIdentifier"],
             package_macos.BUNDLE_IDENTIFIER,
         )
+        self.assertEqual(
+            info["LSMinimumSystemVersion"],
+            package_macos.MACOSX_DEPLOYMENT_TARGET,
+        )
 
-    def test_validation_resolves_relative_bundle_before_running_executable(self):
+    def test_validation_runs_offscreen_and_optional_native_smoke_tests(self):
         with tempfile.TemporaryDirectory() as directory:
             app = self.create_app(Path(directory))
             relative = Path(app.name)
@@ -179,13 +266,29 @@ class MacosPackageTest(unittest.TestCase):
             ), mock.patch.object(package_macos, "_run") as run:
                 package_macos._validate_app(
                     relative,
-                    run_smoke_test=False,
+                    run_smoke_test=True,
+                    run_native_smoke=True,
                 )
 
-        driver_check = run.call_args_list[-1].args[0]
-        self.assertTrue(Path(driver_check[0]).is_absolute())
+        calls = run.call_args_list
+        self.assertEqual(calls[0].args[0][0], "codesign")
+        driver_check = calls[1].args[0]
         self.assertEqual(Path(driver_check[0]), expected_executable)
         self.assertEqual(driver_check[-1], "--pcan-driver-check")
+
+        offscreen_call = calls[2]
+        self.assertEqual(
+            offscreen_call.args[0][1:],
+            ("--smoke-test", "--expect-qpa", "offscreen"),
+        )
+        self.assertEqual(offscreen_call.kwargs["env"]["QT_QPA_PLATFORM"], "offscreen")
+
+        native_call = calls[3]
+        self.assertEqual(
+            native_call.args[0][1:],
+            ("--smoke-test", "--expect-qpa", "cocoa"),
+        )
+        self.assertNotIn("QT_QPA_PLATFORM", native_call.kwargs["env"])
 
     def test_replace_app_preserves_symlink(self):
         with tempfile.TemporaryDirectory() as directory:

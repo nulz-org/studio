@@ -1,4 +1,6 @@
+PySide6-Essentials==6.11.3
 pip==26.2.2
 python-can[pcan]==4.6.1
 setuptools==84.2.1
+shiboken6==6.11.3
 tzdata==2026.3

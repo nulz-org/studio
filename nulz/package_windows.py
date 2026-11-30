@@ -24,10 +24,14 @@ LOCK_TARGET = TARGET_BY_NAME["windows"]
 SOURCE_BUILDS = ",".join(LOCK_TARGET.sources)
 
 PACKAGE_ROOT = f"{PRODUCT_SLUG}-v{__version__}"
-# The modules that the two launchers import, the wire schemas and the
+# The modules that the launchers import, the wire schemas and the
 # configuration frames they read, and the dashboard documentation. The
 # decoder loads the frozen schema of every historical endpoint at start.
-ENTRY_POINTS = ("tools/can_dashboard/app.py", "tools/logs/trc_to_mlg.py")
+ENTRY_POINTS = (
+    "tools/can_dashboard/app.py",
+    "tools/can_dashboard/windows_launcher.py",
+    "tools/logs/trc_to_mlg.py",
+)
 DATA_FILES = (
     "patches/can-telemetry-schema.json",
     *(
@@ -95,17 +99,26 @@ SOURCE_FILES = (
     "tools/can_dashboard/sources.py",
     "tools/can_dashboard/stock.py",
     "tools/can_dashboard/virtuals.py",
+    "tools/can_dashboard/windows_launcher.py",
     "tools/can_dashboard/workspace.py",
     "tools/can_dashboard/README.md",
 )
 
 INSTALL_CMD = rf"""@echo off
 setlocal
+set "NONINTERACTIVE=0"
+if /i "%~1"=="--noninteractive" set "NONINTERACTIVE=1"
 cd /d "%~dp0"
 where py >nul 2>nul
 if errorlevel 1 (
   echo Python launcher was not found. Install 64-bit Python {PYTHON_VERSION} from python.org.
-  pause
+  if "%NONINTERACTIVE%"=="0" pause
+  exit /b 1
+)
+py -{PYTHON_VERSION} -c "import struct, sys; raise SystemExit(0 if struct.calcsize('P') * 8 == 64 else 1)"
+if errorlevel 1 (
+  echo 64-bit Python {PYTHON_VERSION} is required. Install 64-bit Python {PYTHON_VERSION} from python.org.
+  if "%NONINTERACTIVE%"=="0" pause
   exit /b 1
 )
 py -{PYTHON_VERSION} -m venv .venv
@@ -118,12 +131,12 @@ if errorlevel 1 goto :failed
 if errorlevel 1 goto :failed
 echo.
 echo Installation complete. Run run-dashboard.cmd.
-pause
+if "%NONINTERACTIVE%"=="0" pause
 exit /b 0
 :failed
 echo.
 echo Installation failed.
-pause
+if "%NONINTERACTIVE%"=="0" pause
 exit /b 1
 """
 
@@ -135,7 +148,7 @@ if not exist ".venv\Scripts\pythonw.exe" (
   pause
   exit /b 1
 )
-start "{PRODUCT_NAME}" ".venv\Scripts\pythonw.exe" -m tools.can_dashboard.app --channel PCAN_USBBUS1 --bitrate 500000 --can-id 0x6F0 --profile tuning --tick-divisor 1
+start "{PRODUCT_NAME}" ".venv\Scripts\pythonw.exe" -m tools.can_dashboard.windows_launcher --channel PCAN_USBBUS1 --bitrate 500000 --can-id 0x6F0 --profile tuning --tick-divisor 1 %*
 """
 
 CONVERT_TRC_CMD = r"""@echo off

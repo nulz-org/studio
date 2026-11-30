@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import hashlib
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -28,6 +29,15 @@ if str(ROOT) not in sys.path:
 from tools.version_index import python_version
 
 WRITE_COMMAND = "python tools/can_dashboard/package_locks.py --write"
+MACOSX_DEPLOYMENT_TARGET = "13.0"
+QT_REQUIREMENTS = "tools/can_dashboard/requirements-qt.txt"
+QT_PACKAGES = ("pyside6-essentials", "shiboken6")
+FORBIDDEN_PACKAGES = frozenset({
+    "numpy",
+    "pyqtgraph",
+    "pyside6",
+    "pyside6-addons",
+})
 
 
 @dataclass(frozen=True)
@@ -64,6 +74,14 @@ TARGETS = (
         "aarch64-apple-darwin",
         ("setuptools",),
         ("uptime",),
+    ),
+    LockTarget(
+        "qt-test-linux",
+        QT_REQUIREMENTS,
+        "tools/can_dashboard/requirements-qt-test-linux.lock",
+        "x86_64-manylinux_2_34",
+        (),
+        (),
     ),
 )
 TARGET_BY_NAME = {target.name: target for target in TARGETS}
@@ -184,16 +202,66 @@ def check_lock(
     for name in target.sources:
         if name not in entries:
             problems.append(f"{target.lock} does not lock source build {name}")
+    for name in sorted(FORBIDDEN_PACKAGES):
+        if name in pins:
+            problems.append(f"{target.requirements} declares forbidden package {name}")
+        if name in entries:
+            problems.append(f"{target.lock} locks forbidden package {name}")
+    return problems
+
+
+def check_qt_parity(
+    requirements_by_path: dict[str, str], qt_requirements_text: str
+) -> list[str]:
+    """Require every target to match the shared Qt runtime pins exactly."""
+    problems = []
+    try:
+        qt_pins = declared_pins(qt_requirements_text)
+    except ValueError as error:
+        return [f"{QT_REQUIREMENTS}: {error}"]
+    for name in sorted(FORBIDDEN_PACKAGES):
+        if name in qt_pins:
+            problems.append(f"{QT_REQUIREMENTS} declares forbidden package {name}")
+    for name in QT_PACKAGES:
+        if name not in qt_pins:
+            problems.append(f"{QT_REQUIREMENTS} does not declare {name}")
+    if problems:
+        return problems
+    for path, text in requirements_by_path.items():
+        if path == QT_REQUIREMENTS:
+            continue
+        try:
+            pins = declared_pins(text)
+        except ValueError as error:
+            problems.append(f"{path}: {error}")
+            continue
+        for name in QT_PACKAGES:
+            expected = qt_pins[name]
+            actual = pins.get(name)
+            if actual is None:
+                problems.append(
+                    f"{path} does not declare {name}=={expected} from {QT_REQUIREMENTS}"
+                )
+            elif actual != expected:
+                problems.append(
+                    f"{path} declares {name}=={actual}, "
+                    f"{QT_REQUIREMENTS} declares {expected}"
+                )
     return problems
 
 
 def check_locks(python: str) -> list[str]:
     """Return the problems of every tracked lock against its requirements."""
     problems = []
+    requirements_by_path: dict[str, str] = {}
     for target in TARGETS:
+        req_text = _read(target.requirements)
+        requirements_by_path[target.requirements] = req_text
         problems.extend(
-            check_lock(target, _read(target.requirements), _read(target.lock), python)
+            check_lock(target, req_text, _read(target.lock), python)
         )
+    qt_text = requirements_by_path.get(QT_REQUIREMENTS) or _read(QT_REQUIREMENTS)
+    problems.extend(check_qt_parity(requirements_by_path, qt_text))
     return problems
 
 
@@ -224,10 +292,18 @@ def compile_command(target: LockTarget, python: str) -> list[str]:
     ]
 
 
+def compile_env(target: LockTarget, base_env: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if base_env is None else base_env)
+    if "darwin" in target.platform:
+        env["MACOSX_DEPLOYMENT_TARGET"] = MACOSX_DEPLOYMENT_TARGET
+    return env
+
+
 def write_lock(target: LockTarget, python: str) -> None:
     resolved = subprocess.run(
         compile_command(target, python),
         cwd=ROOT,
+        env=compile_env(target),
         check=True,
         capture_output=True,
         text=True,

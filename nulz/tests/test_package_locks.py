@@ -132,6 +132,56 @@ class LockTest(unittest.TestCase):
                 self.assertEqual(locks.main(["--check"]), 1)
         self.assertIn("was not generated for the current", stderr.getvalue())
 
+    def test_forbidden_packages_are_refused_in_requirements_and_locks(self):
+        for forbidden in ("PySide6", "PySide6-Addons", "pyqtgraph", "numpy"):
+            with self.subTest(forbidden=forbidden):
+                reqs = REQUIREMENTS + f"{forbidden}==1.0.0\n"
+                lock = lock_text(reqs) + f"{locks.normalize(forbidden)}==1.0.0 --hash={HASH_A}\n"
+                problems = locks.check_lock(TARGET, reqs, lock, "3.11")
+                self.assertTrue(any("forbidden package" in p for p in problems))
+
+    def test_qt_pin_parity_rejects_mismatched_target_version(self):
+        qt_reqs = "PySide6-Essentials==6.11.3\nshiboken6==6.11.3\n"
+        good = {
+            locks.QT_REQUIREMENTS: qt_reqs,
+            "tools/can_dashboard/requirements-windows.txt": (
+                "PySide6-Essentials==6.11.3\nshiboken6==6.11.3\npython-can[pcan]==4.6.1\n"
+            ),
+        }
+        self.assertEqual(locks.check_qt_parity(good, qt_reqs), [])
+        drifted = {
+            locks.QT_REQUIREMENTS: qt_reqs,
+            "tools/can_dashboard/requirements-windows.txt": (
+                "PySide6-Essentials==6.10.0\nshiboken6==6.11.3\n"
+            ),
+        }
+        problems = locks.check_qt_parity(drifted, qt_reqs)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("pyside6-essentials==6.10.0", problems[0])
+
+    def test_darwin_compile_env_sets_deployment_target(self):
+        mac_env = locks.compile_env(locks.TARGET_BY_NAME["macos-build"], {})
+        self.assertEqual(
+            mac_env.get("MACOSX_DEPLOYMENT_TARGET"), locks.MACOSX_DEPLOYMENT_TARGET
+        )
+        win_env = locks.compile_env(locks.TARGET_BY_NAME["windows"], {})
+        self.assertNotIn("MACOSX_DEPLOYMENT_TARGET", win_env)
+
+    def test_all_four_targets_lock_matching_pyside6_essentials_only(self):
+        self.assertEqual(
+            [target.name for target in locks.TARGETS],
+            ["windows", "macos", "macos-build", "qt-test-linux"],
+        )
+        qt_pins = locks.declared_pins(locks._read(locks.QT_REQUIREMENTS))
+        for target in locks.TARGETS:
+            entries = locks.parse_lock(locks._read(target.lock))
+            self.assertEqual(
+                entries["pyside6-essentials"].version, qt_pins["pyside6-essentials"]
+            )
+            self.assertEqual(entries["shiboken6"].version, qt_pins["shiboken6"])
+            for forbidden in locks.FORBIDDEN_PACKAGES:
+                self.assertNotIn(forbidden, entries)
+
 
 if __name__ == "__main__":
     unittest.main()

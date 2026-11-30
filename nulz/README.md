@@ -1,10 +1,10 @@
 # VQ CAN telemetry dashboard
 
-This Tkinter application displays and records VQ custom CAN telemetry from a
-PEAK PCAN-USB adapter on Windows or macOS. Display and recording use the
-selected ROM-neutral wire-schema JSON. Dynamic page control uses a separate
-command catalog indexed by ROM. The bundled schema
-provides the incompatible schema-2 `tuning` profile with these defaults:
+This PySide6 workbench displays, plots, analyzes, and records VQ custom CAN
+telemetry from a PEAK PCAN-USB adapter on Windows or macOS. Display and
+recording use the selected ROM-neutral wire-schema JSON. Dynamic page control
+uses a separate command catalog indexed by ROM. The bundled schema provides
+the incompatible schema-2 `tuning` profile with these defaults:
 
 - PCAN channel `PCAN_USBBUS1`;
 - classical CAN at `500000 bit/s`;
@@ -12,21 +12,21 @@ provides the incompatible schema-2 `tuning` profile with these defaults:
 - `tuning`, divisor 1;
 - active/ACK PCAN state.
 
-The fixed dashboard presentation targets the semantic field names in the
-`tuning` profile. Any ROM-specific producer may implement that wire contract;
-producer hooks, RAM addresses, and mailbox ownership stay outside the host
-schema. `--schema` selects another compatible schema file. In active/ACK mode
-the adapter acknowledges bus frames. The dashboard sends the schema-declared
-START, STOP, AUTOSTART_ON, and AUTOSTART_OFF commands of the `STREAM` and `AUTO`
-buttons, the dynamic page commands of the `PAGE` button, and the read-only OBD
-calibration query used to verify the target for page control. The firmware
-keeps startup streaming disabled by
-default in EEPROM, so `START` begins a session on demand and `AUTO` persists
-stream-on-start in ECU EEPROM (`telemetry_status` bits 4 and 5 confirm enabled
-and saved state). Listen-only mode suppresses CAN
-transmission and ACK participation. The application connects at start, so
-`--listen-only` selects that mode from the first connection; in the window,
-disconnect, switch the lit `ACK` button off, and connect again.
+The workbench widgets target the semantic field names in the `tuning` profile
+plus user-defined `fx` virtual channels. Any ROM-specific producer may
+implement that wire contract; producer hooks, RAM addresses, and mailbox
+ownership stay outside the host schema. `--schema` selects another compatible
+schema file. In active/ACK mode the adapter acknowledges bus frames. The
+dashboard sends the schema-declared START, STOP, AUTOSTART_ON, and
+AUTOSTART_OFF commands, the dynamic page commands of the `Page` dialog, and the
+read-only OBD calibration query used to verify the target for page control.
+The firmware keeps startup streaming disabled by default in EEPROM, so `Start`
+begins a session on demand and `Autostart` persists stream-on-start in ECU
+EEPROM (`telemetry_status` bits 4 and 5 confirm enabled and saved state).
+Listen-only mode suppresses CAN transmission and ACK participation. The
+application connects at start, so `--listen-only` selects that mode from the
+first connection; in the window, open `Settings`, change the bus mode, and
+reconnect.
 
 The version has one source in `tools/can_dashboard/__init__.py` and is
 published, with the pinned dependency versions, in the deployment table of
@@ -49,8 +49,9 @@ follows the proven Cansult connection sequence and releases the PCAN-Basic
 channel before opening it and after shutdown. This reset is enabled by default
 on macOS and can be disabled with `--no-reset-channel` when another process
 intentionally owns the channel. Close other PCAN clients before normal use.
-The native application embeds Python, Tk, `python-can`, and its data files;
-MacCAN remains a system driver and is not copied into the application.
+The native application embeds Python, `PySide6-Essentials`, `python-can`, and
+its data files; MacCAN remains a system driver and is not copied into the
+application.
 
 Each source run has a generation identifier. Reconnect, replay replacement,
 and source stop invalidate queued events from the retired worker before a new
@@ -65,23 +66,28 @@ the main status reports `SCHEMA MISMATCH`. A later matching health context resto
 the display using values received under that verified layout. Independently
 decoded stock CAN values remain available while telemetry is unverified.
 
-## Python and Tk
+## Python and PySide6
 
-Source execution requires Python 3.11 with `tkinter`, its `_tkinter` extension,
-Tcl/Tk 8.6 or newer, and a graphical display. The project's `requires-python`
-constraint and `uv sync` do not install Tk. A Linux distribution supplies it
-through the Python Tk package; the Windows Python installer offers Tcl/Tk as
-an installation component. The native macOS package embeds its Tk runtime.
+Source execution requires 64-bit Python 3.11 and the Qt essentials runtime
+pinned in `tools/can_dashboard/requirements-qt.txt` (`PySide6-Essentials` and
+`shiboken6`, without the `PySide6` metapackage, `PySide6-Addons`, `pyqtgraph`,
+or `numpy`). Every telemetry widget renders with pure CPU-raster `QPainter`
+inside `PySide6-Essentials`.
 
-Pure layout, selection, settings, and icon-geometry tests run without Tk.
-Tests that import GUI modules skip with an explicit reason when Tkinter is
-unavailable; window tests also require a display. Touchpad event tests check
-the event capability separately, so Tk 8.6 still exercises mouse-wheel
-behavior. Linux GUI checks can run under Xvfb:
+All telemetry decoding, file formats, replay, recording, virtual channels,
+workspace state, and settings modules are toolkit-free. Default `make test` and
+`make test-full` remain completely Qt-free and run `tools/can_dashboard/tests/`
+against the repository `uv` environment. Qt UI tests live in
+`tools/can_dashboard/qt_tests/` and run headless in an isolated virtual
+environment:
 
 ```bash
-xvfb-run -a python3 -m pytest -q tools/can_dashboard/tests
+make test-dashboard-qt
 ```
+
+`--expect-qpa <name>` verifies the active Qt platform plugin during
+`--smoke-test` (for example `QT_QPA_PLATFORM=offscreen ... --smoke-test --expect-qpa offscreen`,
+`--expect-qpa windows`, or `--expect-qpa cocoa`).
 
 ## Portable Windows package
 
@@ -93,32 +99,38 @@ make dashboard-package
 
 The target writes an ignored `tmp/` archive whose name carries the dashboard
 version. `CAN_DASHBOARD_OUTPUT=<path>` selects another path. The archive holds
-the modules that `app.py` and `trc_to_mlg.py` import, the wire schema, this
-document, the launchers, and the Windows lock `requirements-windows.lock` as
-`requirements.txt` with its pip and setuptools entries as
-`bootstrap-requirements.txt`.
+the modules that `app.py`, `windows_launcher.py`, and `trc_to_mlg.py` import,
+the wire schemas and configuration catalog, this document, the launchers, and
+the Windows lock `requirements-windows.lock` as `requirements.txt` with its
+`pip` and `setuptools` entries as `bootstrap-requirements.txt`.
 
-`package_locks.py --write` resolves the lock for 64-bit Windows and the project
-Python, with sha256 hashes for every distribution. The installer installs the
-bootstrap entries first and then the lock with `--require-hashes --no-deps`,
-so it resolves nothing beyond the lock. Every distribution is a wheel except
-the `uptime` source distribution, which the pinned setuptools builds without
-build isolation. The install from the lock has not been run on Windows
-itself: its selection is checked on macOS with `pip download --platform
-win_amd64` and the installer options.
+`package_locks.py --write` resolves all four hash-locked targets (`windows`,
+`macos`, `macos-build`, and `qt-test-linux`) with exact `PySide6-Essentials`
+and `shiboken6` parity and sha256 hashes for every distribution. The installer
+verifies 64-bit Python 3.11, installs the bootstrap entries first, and then
+installs the lock with `--require-hashes --no-deps`, so it resolves nothing
+beyond the lock. Every distribution is a wheel except the `uptime` source
+distribution, which the pinned `setuptools` builds without build isolation.
+`install.cmd --noninteractive` skips `pause` prompts for automated CI
+qualification on `windows-2025`.
 
 On the Windows laptop:
 
 1. Install the current PEAK PCAN-USB driver and verify the adapter with
    PCAN-View at `500 kbit/s`.
 2. Install 64-bit Python from python.org with the `py` launcher. `install.cmd`
-   names the required version and stops without it.
+   checks for 64-bit Python of the required version and stops without it.
 3. Extract the complete ZIP to a writable directory.
-4. Run `install.cmd` once. It creates `.venv`, installs the pinned pip and
-   setuptools, installs the locked distributions, and runs `pip check`.
-5. Run `run-dashboard.cmd`. It opens the adapter in active/ACK mode, which
-   START/STOP control requires and which gives an isolated ECU its CAN ACK.
-   The `DEMO` button runs the UI without CAN hardware.
+4. Run `install.cmd` once. It creates `.venv`, installs the pinned `pip` and
+   `setuptools`, installs the locked distributions (including
+   `PySide6-Essentials` and `shiboken6`), and runs `pip check`.
+5. Run `run-dashboard.cmd`. It invokes `windows_launcher.py` via `pythonw.exe`
+   and opens the adapter in active/ACK mode, which START/STOP control requires
+   and which gives an isolated ECU its CAN ACK. Any arguments passed to
+   `run-dashboard.cmd` are forwarded (`--demo`, `--replay`, `--listen-only`,
+   `--recover-recording`). If startup fails (such as a missing Qt DLL or QPA
+   plugin error), `windows_launcher.py` writes `startup.log` and displays a
+   Win32 error dialog pointing to the log instead of failing silently.
 
 The package also includes `convert-trc-to-mlg.cmd`. Pass one or more PEAK TRC
 1.1 paths to it after `install.cmd`; each result is written beside its source.
@@ -249,24 +261,32 @@ the arm64 architecture. `CAN_DASHBOARD_MACOS_APP_OUTPUT=<path>` and
 
 The target first creates the build environment
 `CAN_DASHBOARD_MACOS_BUILD_ENV`, by default an ignored `tmp/` directory, from
-`requirements-macos-build.lock` with `--require-hashes --no-deps`: the pinned
-setuptools installs first and builds the `uptime` source distribution without
-build isolation, and every other distribution is a wheel. The packager refuses
-an environment whose distributions differ from the lock. The build uses the
-PyInstaller of that lock in `onedir`, `windowed` mode. It embeds the tested
-Python/Tk runtime and all Python dependencies, preserves bundle symlinks in the ZIP, records the
-dashboard version in `Info.plist`, and applies an
-ad-hoc signature. The build gate verifies the arm64 architecture, deep code
-signature, complete bundle metadata, and a hidden deterministic UI/demo run.
-The same gate loads the frozen `python-can` PCAN backend and the installed
-MacCAN library without changing a channel's state. It extracts the completed
-ZIP and revalidates the archived application before accepting the package.
+`requirements-macos-build.lock` with `--require-hashes --no-deps` and
+`MACOSX_DEPLOYMENT_TARGET=13.0`: the pinned `setuptools` installs first and
+builds the `uptime` source distribution without build isolation, and every
+other distribution is a wheel. The packager refuses an environment whose
+distributions differ from the lock. The build generates a PyInstaller `.spec`
+file in `onedir`, `windowed` mode with an explicit Qt plugin filter on
+`pyside6_library_info.collect_plugins` allowing only
+`platforms/libqcocoa.dylib` and `platforms/libqoffscreen.dylib` and excluding
+`tkinter`, `QtQml`, `QtQuick`, `QtWebEngine*`, `QtMultimedia*`, `QtTest`, and
+other unused modules. It embeds Python, `PySide6-Essentials`, and `python-can`,
+preserves bundle symlinks in the ZIP, records the dashboard version and
+`LSMinimumSystemVersion=13.0` in `Info.plist`, and applies an ad-hoc signature.
+The build gate verifies the `arm64` architecture (`lipo -archs`), the exact Qt
+plugin allowlist, Mach-O dependency and `LC_RPATH` closure (`otool -L`/`-l`),
+deep code signature (`codesign --verify --deep --strict`), `--pcan-driver-check`
+against installed MacCAN without changing channel state, and an offscreen smoke
+run (`QT_QPA_PLATFORM=offscreen ... --smoke-test --expect-qpa offscreen`). Pass
+`--native-smoke` on an interactive Mac to also verify the native `cocoa` QPA
+backend. It extracts the completed ZIP and revalidates the archived application
+before accepting the package.
 
 On the target Mac, install MacCAN `libPCBUSB` 0.13, extract the ZIP, and open
 `VQ CAN Telemetry.app`. No Python installation or shell launcher is needed.
 The main source starts in active/ACK mode. For a listen-only connection,
-disconnect, switch the lit `ACK` button off, and connect again, or
-start the application with `open -a "VQ CAN Telemetry" --args --listen-only`. A downloaded
+open `Settings`, select listen-only mode, and reconnect, or start the
+application with `open -a "VQ CAN Telemetry" --args --listen-only`. A downloaded
 ad-hoc-signed build is not notarized, so the first launch may require Finder's
 Open action after the archive source and SHA-256 are verified.
 
@@ -694,7 +714,15 @@ record:
 | --- | --- |
 | PEAK TRC 1.1 | every record of the region, including the frames the dashboard does not read and the PEAK status rows, numbered again from 1; the offsets drop by the offset of the first kept record, `$STARTTIME` and the `Start time` comment move forward by the same amount, and a comment names the source and its offset range |
 | candump | the lines of the region, unchanged, because the replay counts candump time from the first line |
-| dashboard MLG | the data blocks of the region; `Elapsed` and the block timestamps drop by the elapsed time of the first kept snapshot and the header start moves forward by its whole seconds, `Date` keeps the recorded second, a bridge record is kept only after a kept snapshot, and marker blocks are left out |
+| dashboard MLG | the data blocks of the region and any in-range MLVLG v2 marker blocks (`block_type == 1`); `Elapsed` and the block timestamps drop by the elapsed time of the first kept snapshot and the header start moves forward by its whole seconds, `Date` keeps the recorded second, and a bridge record is kept only after a kept snapshot |
+| CSV loop export | RFC-4180 UTF-8 CSV containing `Elapsed` and all selected decoded channels plus evaluated `fx:` virtual channels over the `IN..OUT` loop region |
+
+Live and replay markers (`Mark`, shortcut `M`) write MLVLG v2 marker blocks
+(`block_type == 1`, 54 bytes, NUL-terminated ASCII, no CRC) during active MLG
+recording and persist manual markers for TRC/candump files in a
+`<stem>.events.json` sidecar beside the log. Auto-detected events (`Knock`,
+`MAP`, `Rolling Launch`) combine with manual markers in the `Events` jump-list
+and render as vertical ticks on the replay timeline.
 
 The excerpt is written to a temporary file in the output directory, checked
 by the validator of its format, and then renamed, so a failed save leaves no
@@ -809,101 +837,48 @@ the best result of the source. `RESET TIMES` on the timer bar clears both. A
 new source starts empty, and a replay position change restores the results
 the replay had reached at the target.
 
-## Window layout
+## Workbench layout
 
-The window opens inside the current screen and remains usable down to
-`560x460`. The source queue, the MLG recording, and the live value feed run on
-a 25 ms timer, and the window is painted on a 50 ms timer of its own. The two
-timers stay separate because a toolkit rounds a timer up to the step of its own
-event loop: a painting driven from the queue timer lands on the first queue tick
-past its interval, which on a platform whose step is coarser than the queue
-interval halves the rate the painting interval names. Only the selected panel
-set follows live values; the other set is written when its tab is selected. The header is one compact row: the short product name with the
-version as `VQCT vX.Y.Z`, source state, channel and data-ID entries, and the
-tool buttons; the title of the operating-system window carries the full
-product name. Header controls, status fields, and health counters flow into
-additional rows instead of leaving the window; a flow bar positions its items
-by coordinates inside itself, without row frames. The timer bar follows the
-status fields while the `0-100` button shows it, and a loaded replay adds its
-transport bar under the status fields or the timer bar. The card
-and panel area scrolls vertically when the remaining height is short.
-`PRIMARY`, `EXTENDED`, and `DYNAMIC` select the panel set. Every field of the
-current profile that carries a conversion has a panel row or a card.
+The PySide6 workbench opens inside the current screen (designed to remain crisp
+from 1366x768 on ThinkPad X220i up to HiDPI macOS Retina displays) with a
+native OS menu bar, a compact single-row toolbar, a tab strip of configurable
+grid canvases, collapsible `Channels` and `Health` side docks, a conditional
+replay transport bar, and a status bar.
 
-The detail panels of a set share one row and shrink with the window down
-to a `250 px` cell. A narrower window folds them into two rows of two, and a
-window below two such cells into one column; a folded grid fills its rows
-evenly and leaves no single panel on a row of its own. A shrinking panel takes
-width from its value column first, from 19 down to 13 characters, and then
-elides its labels in the middle, which keeps a trailing bank or channel suffix
-readable. Hover over a label reports its full text.
+The source queue, MLG recording, and live UDP feed drain on a 25 ms timer, and
+visible widgets repaint on a separate 50 ms UI timer. Each tab arranges
+widgets on a configurable 28..112 column grid with drag-move, 8-handle resize,
+collision push-down, swap, and channel drag-and-drop from the `Channels` dock
+directly onto widgets or individual `Time plot` panes.
 
-Tool buttons are flat, carry an icon and a lit state, and are drawn the same
-on every platform. A button is a canvas inside a frame whose background is the
-one-pixel border, and the border takes the focus color under keyboard focus.
-The canvas draws a vector icon of `icons.py` before the caption. The icon is
-1.1 em on a side, centered on the capital height of the caption, and drawn in
-the text color of the button, so it stays sharp at every display scale and
-follows the lit state; a button wider than its content centers the icon and
-the caption together. No label or button face of the window has a highlight
-ring of its own: macOS Tk 9 draws the ring of a label in the coordinates of
-its parent instead of the window, which shifts the ring by the offset of the
-parent and draws it across the text.
+Six pure CPU-raster `QPainter` widget types are built in and registered through
+`WidgetRegistry` (alongside `DockRegistry` and `MenuRegistry` extension
+points):
 
-| Button | Icon | Function | Lit |
-| --- | --- | --- | --- |
-| `ACK` | `exchange` | selects the active/ACK state for the next PCAN connection | active/ACK selected |
-| `CONNECT` / `DISCONNECT` | `plug` | one button that follows whether a source worker runs | source running |
-| `DEMO` | `flask` | replaces the running source with the demo source | never |
-| `REPLAY` | `folder` | replaces the running source with a replay file | never |
-| `STREAM` | `broadcast`; `stop` while STOP is offered | sends START, then STOP once START is confirmed | STOP offered |
-| `REC` | `dot`; `stop` while recording | starts and stops the MLG recording | recording |
-| `FEED` | `share` | opens the live value feed dialog | feed running |
-| `CARDS` | `grid` | opens the hero-row card dialog | never |
-| `0-100` | `stopwatch` | shows or hides the acceleration timer bar | timer bar shown |
-| `RESET TIMES` | `circular-arrow` | on the timer bar, clears the last and best 0-100 and 100-200 km/h times | never |
-| `LIGHT` / `DARK` | `sun` / `moon` | switches to the named color theme | never |
-| `PAGE` | `download` | on the tab row, lists the dynamic page configurations and sends the selected one; its `Resend after ECU restart` item turns the restart resend on or off | never |
+| Widget | Capabilities |
+| --- | --- |
+| `Number` | Big KPI readout, unit, min/max sparkband, threshold alert framing |
+| `Scale` | Linear horizontal/vertical bar with min/max bounds and warning/critical zones |
+| `Time plot` | Multi-pane stacked oscillograph (35 s live ring buffer or full replay series), Dual-Y or normalized 0-100% modes, pixel-column min/max decimation, gap shading, alert threshold lines, replay cursor and click-to-seek, synchronized hover crosshair/tooltip, clickable legend color picker |
+| `Channel table` | Dense telemetry table with sticky header, optional `Pair B1/B2` columns, 250 ms cached `Min`/`Max`/`Mean` stats, inline sparklines, row alerts, and `N/A + page` dynamic-page indicator |
+| `Combined bars` | Grouped vertical or horizontal bars with auto/fixed/per-channel scaling, bipolar zero line, and threshold lines |
+| `Acceleration timers` | Bound to `VEHICLE SPEED`, configurable arbitrary `(from, to)` km/h ranges, `Last`/`Best` times, `IDLE`/`ARMED`/`RUNNING` states, and per-widget `Reset` |
 
-A transport button shows the icon of the action it takes next. The replay bar
-uses `play` for `PLAY`, `pause` for `PAUSE`, `repeat` for `LOOP`, `mark-in`
-for `IN`, `mark-out` for `OUT`, `floppy` for `SAVE LOOP`, and `fast-forward`
-for the speed button, and the tabs use `gauge` for `PRIMARY`, `list` for
-`EXTENDED`, and `broadcast` for `DYNAMIC`. The dialogs use `plus` for `ADD`, `minus` for `REMOVE`, `up` for
-`UP`, `down` for `DOWN`, `circular-arrow` for `DEFAULTS`, `cross` for
-`CANCEL`, `check` for `APPLY`, `share` for `PUBLISH`, and `download` for
-`INSTALL PLUGIN`.
-
-### Hero row
-
-The top row shows the chosen metrics as cards with a value, a unit, and a
-trace of the last 180 snapshots. The cards always share one row: they split
-the width equally and shrink with the window. A narrowing card steps its value
-font down from 22 pt to 10 pt, drops the unit, and elides the title; hover over
-the title reports the full title, the unit, and the value.
-
-A card asks for a width of its own that its content cannot change: the title
-takes one character and the value row holds its size against its labels. The
-row is therefore laid out from the width of the row alone, and a value that
-does not fit is elided instead of widening every card of the row.
-
-`CARDS` opens a dialog with the available metrics on the left and the shown
-cards, left to right, on the right. Every metric of the panels can be a
-card, and the row holds 0 to 12 cards. `DEFAULTS` restores
-engine speed, vehicle speed, calculated load, timing command, total airflow,
-calculated injection, and coolant temperature. The selector position, the
-transmission gear, and the selected map are rows of the
-`Temperatures and context` panel and remain available as cards. The line
-under the lists describes the metric chosen last in either list.
+`fx` virtual channels evaluate safe AST expressions (`+`, `-`, `*`, `/`, `abs`,
+`min`, `max`, `clamp`, `round`, `avg`, `diff`, `scale`) over live, replay, and
+CSV-exported channels. Presets (`Tuning`, `Diagnostics`, `Rolling Launch`,
+`Minimal`) and user-saved custom presets switch the full tab/widget layout in
+one click.
 
 ### Themes and settings
 
-The dark theme is a black high-contrast scheme; the light theme is a white
-scheme for daylight. The theme button rebuilds the window in the other theme
-and leaves the source, the recording, and the displayed values in place.
+The dark theme is a high-contrast dark palette; the light theme is a daylight
+palette. Switching themes re-applies the QSS stylesheet and widget palettes
+without interrupting the running CAN source or MLG recording.
 
-The theme, the card list, the live value feed, and the timer bar choice
-persist in a per-user JSON file:
+The theme, workspace tabs and widgets, `fx` virtual channels, channel color
+overrides, dock visibility, live UDP feed settings, TRC toggle, and restart
+resend choice persist in a per-user `settings.json` v2 file:
 
 | Platform | File |
 | --- | --- |
@@ -911,23 +886,24 @@ persist in a per-user JSON file:
 | Windows | `%APPDATA%\VQ CAN Telemetry\settings.json` |
 | other | `$XDG_CONFIG_HOME/vq-can-telemetry/settings.json`, `~/.config` by default |
 
-`--settings PATH` selects another file. A missing or damaged file gives the
-defaults, unknown metric keys are dropped, and every change replaces the file
-atomically. The file holds presentation choices and the live value feed, and
-never CAN connection parameters. `--smoke-test` reads and writes no settings
-file.
+`--settings PATH` selects another file. A missing or damaged file falls back to
+defaults, unknown keys are dropped, and every save writes atomically. CAN
+connection and bus flags (`channel`, `can_id`, `bitrate`, `ack`, `listen_only`,
+`demo`, `auto`, `autostart`, `trc`, `replay`, `profile`, `tick_divisor`,
+`schema`, `configurations`) remain memory-only and are never persisted in
+`settings.json`. `--smoke-test` reads and writes no settings file.
 
 ### Log file
 
-The dashboard writes a text log of what an operator cannot read after the
-fact: the start of a run with its version, profile and CAN ID, every change of
-the telemetry source state, stream commands, recording start, save and
-failure, and every unhandled exception of the process, of a worker thread and
-of a Tk callback. Unhandled exceptions also reach stderr when a console is
-available, including when no log file is configured or the file cannot be
-opened. The Windows launcher runs the application through `pythonw.exe`,
-which has no console. Telemetry values are never written, so the log grows with
-events and not with the length of a run.
+The dashboard writes a text log of operational events: run start with version,
+profile, and CAN ID, telemetry source state transitions, stream and page
+commands, recording start/save/failure, and unhandled exceptions of the
+process, worker threads, and Qt event handlers. Unhandled exceptions also reach
+stderr when a console is available, including when no log file is configured or
+the file cannot be opened. On Windows, `run-dashboard.cmd` launches through
+`windows_launcher.py` (`pythonw.exe`), which writes `startup.log` and displays
+a Win32 `MessageBoxW` error dialog on any nonzero child exit. Telemetry values
+are never written, so the log grows with events rather than run duration.
 
 | Platform | File |
 | --- | --- |
@@ -943,37 +919,10 @@ the log occupies at most 1.5 MiB.
 file that cannot be opened leaves the run without a log instead of ending it,
 and `--smoke-test` writes no log file.
 
-An event-processing or rendering exception appears in the status fields as
-`Application error`, with the latest error retained for inspection and copying.
-The polling and rendering timers continue after an exception and stop scheduling
-when the window closes. A failing event is consumed; subsequent events remain
-available to the next poll. The smoke test fails after an unhandled callback or
-worker exception even if complete telemetry groups have already arrived.
-
-### Scrolling and status fields
-
-The card and panel area answers both a mouse wheel and a trackpad gesture
-anywhere over its content. Tk reports trackpad scrolling as its own event, so
-each input is bound separately, and the scrollbar keeps its stock bindings.
-
-The scroller holds the height of its content frame, so a panel or a card that
-needs more or less room changes what the content asks for without resizing
-that frame. The scroller re-measures what the content asks for on its own, and
-the scrollbar and the scrollable region follow it. The column of the scrollbar
-holds its width whether it is shown or not, so the content keeps one width in
-both states.
-
-Every status value carries a title, shortens to the available width with a
-trailing ellipsis, and reports its title and full text on hover. A click copies
-the untruncated text to the clipboard. Detail-panel values behave the same way,
-so a long value cannot widen its column. The health counters below the panels
-are separate fields: producer tick, completed groups, schema mismatches, CAN
-error frames, producer snapshot overruns, producer transmit aborts, and
-telemetry status flags.
-
-Status and health fields reserve the width of their usual value, so live
-values change in place instead of shifting the fields beside them. A value
-longer than its reserve is elided, and hover and click still report it in full.
+An event-processing or rendering exception appears in the status bar as
+`Application error`, with the latest error retained for inspection. The smoke
+test fails after an unhandled callback or worker exception even if complete
+telemetry groups have already arrived.
 
 ## Display semantics
 
