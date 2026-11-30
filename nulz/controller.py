@@ -54,10 +54,13 @@ from tools.can_dashboard.sources import (
     CALIBRATION_REQUEST,
     CALIBRATION_REQUEST_ID,
     IDENTIFY_ECU,
+    ControlMailbox,
     ControlRequest,
     ControlStatus,
     EcuIdentity,
+    GateHolder,
     PcanConfiguration,
+    SourceGate,
     SourceStatus,
     run_demo,
     run_pcan,
@@ -111,24 +114,45 @@ class SystemClock:
         return time.strftime(fmt)
 
 
+PagePhase = Literal[
+    "queued", "wait_echo", "confirmed", "not_echoed", "failed", "cancelled"
+]
+
+
 @dataclass(frozen=True)
-class PageRequest:
-    """A queued configuration of the dynamic page and the monotonic time by
-    which the page must echo it.
+class PageTx:
+    """Single active dynamic-page transaction tracked through send and echo."""
 
-    ``final_index`` places its final frame among the final page frames that
-    the connection queues. ``committed`` marks that frame sent, and
-    ``echoed`` a snapshot after it whose configuration byte names the
-    configuration. ``resent`` marks the dashboard sending it again after an
-    ECU restart.
-    """
-
+    request_id: int
+    generation: int
+    producer_run: int | None
+    lease_id: int | None
     configuration_id: int
-    deadline: float
-    final_index: int = 0
-    committed: bool = False
-    echoed: bool = False
-    resent: bool = False
+    resent: bool
+    admitted_at: float
+    dispatch_by: float
+    phase: PagePhase = "queued"
+    committed_sequence: int | None = None
+    echo_by: float | None = None
+
+    @property
+    def active(self) -> bool:
+        return self.phase in {"queued", "wait_echo"}
+
+    @property
+    def committed(self) -> bool:
+        return self.phase in {"wait_echo", "confirmed", "not_echoed"}
+
+    @property
+    def echoed(self) -> bool:
+        return self.phase == "confirmed"
+
+    @property
+    def deadline(self) -> float:
+        return self.dispatch_by if self.echo_by is None else self.echo_by
+
+
+PageRequest = PageTx
 
 
 @dataclass(frozen=True)
@@ -435,8 +459,11 @@ class DashboardController:
 
         self.stop_event: threading.Event | None = None
         self.worker = None
-        self.control_requests: queue.Queue | None = None
+        self.control_requests: ControlMailbox | queue.Queue | None = None
         self.control_active = False
+        self.source_gate = GateHolder(SourceGate(generation=self.generation))
+        self._next_request_id = 0
+        self._next_lease_id = 0
         self.source_state = "stopped"
         self.source_detail = "not connected"
         self.control_status = "Control: idle"
@@ -458,7 +485,7 @@ class DashboardController:
             key: deque(maxlen=HERO_HISTORY_LIMIT) for key in self.settings.hero
         }
 
-        self.page_request: PageRequest | None = None
+        self.page_request: PageTx | None = None
         self.page_echo_reported: str | None = None
         self.page_memory: int | None = None
         self.page_memory_rom: str | None = None
@@ -467,10 +494,10 @@ class DashboardController:
         self.page_restart = False
         self.page_rom: str | None = None
         self.page_identity_pending = False
+        self.page_identity_request_id: int | None = None
         self.page_identity_valid: threading.Event | None = None
+        self.page_lease_id: int | None = None
         self.page_resend_pending = False
-        self.page_finals_queued = 0
-        self.page_finals_done = 0
 
     def _launch_feed_settings(self) -> dashboard_settings.FeedSettings:
         """Stored feed settings with the command-line overrides of this run."""
@@ -605,13 +632,51 @@ class DashboardController:
         self.source_drops = 0
         self.page_request = None
         self.page_echo_reported = None
-        self.page_finals_queued = 0
-        self.page_finals_done = 0
         self.page_memory = None
         self.page_memory_rom = None
         self.page_run = None
         self.page_echoed = None
         self.page_restart = False
+        self._publish_source_gate()
+
+    def _allocate_request_id(self) -> int:
+        self._next_request_id += 1
+        return self._next_request_id
+
+    def _page_freshness_timeout(self) -> float:
+        return max(1.0, 3 * self.model.tick_divisor * BASE_TICK_SECONDS)
+
+    def _publish_source_gate(
+        self,
+        *,
+        stop_requested: bool = False,
+        page_tx_id: int | None = None,
+    ) -> None:
+        last = getattr(self.model, "last_snapshot_monotonic", None)
+        expires = (
+            None
+            if self.page_lease_id is None or last is None
+            else last + self._page_freshness_timeout()
+        )
+        active_tx = (
+            page_tx_id
+            if page_tx_id is not None
+            else (
+                self.page_request.request_id
+                if self.page_request is not None and self.page_request.active
+                else None
+            )
+        )
+        self.source_gate.update(
+            SourceGate(
+                generation=self.generation,
+                stop_requested=stop_requested,
+                producer_run=self.page_run,
+                lease_id=self.page_lease_id,
+                lease_expires_at=expires,
+                page_tx_id=active_tx,
+            )
+        )
 
     def allocate_source_port(self) -> ProducerPort:
         self._next_instance_id += 1
@@ -735,6 +800,8 @@ class DashboardController:
             self.active_source_port.seal_frames()
             self.active_source_port = None
         self.clear_page_identity()
+        self.page_request = None
+        self._publish_source_gate(stop_requested=True)
         self.demo_source = False
         if self.stop_event is not None:
             self.stop_event.set()
@@ -744,6 +811,7 @@ class DashboardController:
         self.worker = None
         self.control_requests = None
         self.control_active = False
+        self.source_gate = GateHolder(SourceGate(generation=self.generation))
         self.set_stream_command("start")
         self.autostart_desired = False
         if self._on_autostart_reset is not None:
@@ -785,8 +853,9 @@ class DashboardController:
             reset_channel=self.reset_channel,
         )
         self.stop_event = threading.Event()
-        self.control_requests = queue.Queue(maxsize=CONTROL_QUEUE_SIZE)
+        self.control_requests = ControlMailbox(capacity=CONTROL_QUEUE_SIZE)
         self.control_active = not config.listen_only
+        self.source_gate = GateHolder(SourceGate(generation=self.generation))
         port = self.allocate_source_port()
         self.worker = self.thread_factory(
             target=run_pcan,
@@ -796,6 +865,7 @@ class DashboardController:
                 port,
                 self.control_requests,
                 self.source_capture() if capture is None else capture,
+                self.source_gate,
             ),
             daemon=True,
             name="pcan-reader",
@@ -826,8 +896,9 @@ class DashboardController:
             self.new_model(can_id)
         self.demo_source = True
         self.stop_event = threading.Event()
-        self.control_requests = queue.Queue(maxsize=CONTROL_QUEUE_SIZE)
+        self.control_requests = ControlMailbox(capacity=CONTROL_QUEUE_SIZE)
         self.control_active = True
+        self.source_gate = GateHolder(SourceGate(generation=self.generation))
         port = self.allocate_source_port()
         self.worker = self.thread_factory(
             target=run_demo,
@@ -1194,16 +1265,39 @@ class DashboardController:
             return False
         return True
 
+    def _submit_control_batch(
+        self,
+        batch: tuple[ControlRequest, ...],
+        *,
+        before_publish: Callable[[], None] | None = None,
+    ) -> str:
+        requests = self.control_requests
+        if requests is None:
+            return "closed"
+        if isinstance(requests, ControlMailbox):
+            return requests.try_submit_batch(batch, before_publish=before_publish)
+        free = requests.maxsize - requests.qsize()
+        if free < len(batch):
+            return "full"
+        if before_publish is not None:
+            before_publish()
+        for item in batch:
+            requests.put_nowait(item)
+        return "accepted"
+
     def toggle_stream(self) -> bool:
         return self.send_stream_command(self.stream_command)
 
     def toggle_autostart(self) -> bool:
         enabled = self.model.telemetry_autostart_enabled
-        if enabled is None:
+        unknown = enabled is None
+        if unknown:
             enabled = self.autostart_desired
         command = "autostart_off" if enabled else "autostart_on"
-        self.autostart_desired = not enabled
-        return self.send_stream_command(command)
+        queued = self.send_stream_command(command)
+        if queued and unknown:
+            self.autostart_desired = not enabled
+        return queued
 
     def autostart_face(self) -> tuple[str, bool]:
         enabled = self.model.telemetry_autostart_enabled
@@ -1223,14 +1317,18 @@ class DashboardController:
                 self.model.can_id,
                 command,
             )
-            self.control_requests.put_nowait(
-                ControlRequest(command, can_id, payload)
-            )
-        except queue.Full:
-            self.set_control_status("Control error: command queue is full")
-            return False
         except ValueError as error:
             self.set_control_status(f"Control error: {error}")
+            return False
+        req_id = self._allocate_request_id()
+        result = self._submit_control_batch(
+            (ControlRequest(command, can_id, payload, request_id=req_id),)
+        )
+        if result == "full":
+            self.set_control_status("Control error: command queue is full")
+            return False
+        if result != "accepted":
+            self.set_control_status("Control error: command queue is busy")
             return False
         self.set_control_status(f"Control: {command.upper()} queued")
         return True
@@ -1244,7 +1342,7 @@ class DashboardController:
     def current_page_profile(self, now: float | None = None) -> bool:
         decoder = self.model.decoder
         last = self.model.last_snapshot_monotonic
-        timeout = max(1.0, 3 * self.model.tick_divisor * BASE_TICK_SECONDS)
+        timeout = self._page_freshness_timeout()
         current = self.clock.monotonic() if now is None else now
         return (
             last is not None
@@ -1275,32 +1373,47 @@ class DashboardController:
         if self.page_identity_valid is not None:
             self.page_identity_valid.clear()
         self.page_identity_valid = None
+        self.page_lease_id = None
         self.page_rom = None
         self.page_identity_pending = False
+        self.page_identity_request_id = None
         self.page_resend_pending = False
+        self._publish_source_gate()
 
     def verify_page_identity(self, now: float | None = None) -> bool:
         if not self.control_ready() or self.page_identity_pending:
+            return False
+        if self.page_request is not None and self.page_request.active:
+            self.set_control_status(
+                "Control error: wait for the active page request to finish"
+            )
             return False
         if self.page_run is None or not self.current_page_profile(now):
             self.set_control_status(
                 "Control error: start the current telemetry profile before verifying ECU ROM"
             )
             return False
-        try:
-            self.control_requests.put_nowait(
+        req_id = self._allocate_request_id()
+        result = self._submit_control_batch(
+            (
                 ControlRequest(
                     IDENTIFY_ECU,
                     CALIBRATION_REQUEST_ID,
                     CALIBRATION_REQUEST,
                     identity_run=self.page_run,
-                )
+                    request_id=req_id,
+                ),
             )
-        except queue.Full:
+        )
+        if result == "full":
             self.set_control_status("Control error: command queue is full")
+            return False
+        if result != "accepted":
+            self.set_control_status("Control error: command queue is busy")
             return False
         self.clear_page_identity()
         self.page_identity_pending = True
+        self.page_identity_request_id = req_id
         self.set_control_status("Control: reading ECU calibration identity")
         return True
 
@@ -1311,7 +1424,14 @@ class DashboardController:
     ) -> None:
         if not self.page_identity_pending or identity.run != self.page_run:
             return
+        if (
+            identity.request_id is not None
+            and self.page_identity_request_id is not None
+            and identity.request_id != self.page_identity_request_id
+        ):
+            return
         self.page_identity_pending = False
+        self.page_identity_request_id = None
         resend, self.page_resend_pending = self.page_resend_pending, False
         if not self.current_page_profile(now):
             self.set_control_status(
@@ -1330,6 +1450,9 @@ class DashboardController:
         self.page_rom = rom
         self.page_identity_valid = threading.Event()
         self.page_identity_valid.set()
+        self._next_lease_id += 1
+        self.page_lease_id = self._next_lease_id
+        self._publish_source_gate()
         self.set_control_status(f"Control: ECU ROM {rom} verified")
         if resend and self.page_memory_rom == rom and self.settings.page_resend:
             self.send_page_configuration(self.page_memory, resent=True, now=now)
@@ -1342,8 +1465,13 @@ class DashboardController:
         now: float | None = None,
     ) -> bool:
         """Queue the frames that install one configuration of the dynamic
-        page; the configuration byte of the page confirms it."""
+        page; one transaction is active at a time."""
         if not self.control_ready():
+            return False
+        if self.page_request is not None and self.page_request.active:
+            self.set_control_status(
+                "Control error: a page configuration request is already in progress"
+            )
             return False
         try:
             if self.configuration_frames is None:
@@ -1360,30 +1488,47 @@ class DashboardController:
         except ValueError as error:
             self.set_control_status(f"Control error: {error}")
             return False
-        free = self.control_requests.maxsize - self.control_requests.qsize()
-        if free < len(frames):
+        req_id = self._allocate_request_id()
+        lease_id = None if self.demo_source else self.page_lease_id
+        batch = tuple(
+            ControlRequest(
+                command,
+                can_id,
+                payload,
+                PAGE_FRAME_SPACING,
+                identity_run=self.page_run,
+                identity_valid=self.page_identity_valid,
+                request_id=req_id,
+                frame_index=index,
+                lease_id=lease_id,
+                final=(index == len(frames) - 1),
+            )
+            for index, (command, payload) in enumerate(frames)
+        )
+        result = self._submit_control_batch(
+            batch,
+            before_publish=lambda: self._publish_source_gate(page_tx_id=req_id),
+        )
+        if result == "full":
             self.set_control_status("Control error: command queue is full")
+            return False
+        if result != "accepted":
+            self.set_control_status("Control error: command queue is busy")
             return False
         if configuration_id == 0:
             self.page_memory = None
             self.page_memory_rom = None
-        for command, payload in frames:
-            self.control_requests.put_nowait(
-                ControlRequest(
-                    command,
-                    can_id,
-                    payload,
-                    PAGE_FRAME_SPACING,
-                    identity_valid=self.page_identity_valid,
-                )
-            )
-        self.page_finals_queued += 1
         current = self.clock.monotonic() if now is None else now
-        self.page_request = PageRequest(
-            configuration_id,
-            current + len(frames) * PAGE_FRAME_SPACING + PAGE_ECHO_TIMEOUT,
-            self.page_finals_queued,
+        self.page_request = PageTx(
+            request_id=req_id,
+            generation=self.generation,
+            producer_run=self.page_run,
+            lease_id=lease_id,
+            configuration_id=configuration_id,
             resent=resent,
+            admitted_at=current,
+            dispatch_by=current + len(frames) * PAGE_FRAME_SPACING + PAGE_ECHO_TIMEOUT,
+            phase="queued",
         )
         self.page_echo_reported = None
         label = self.model.configuration_labels[configuration_id]
@@ -1396,38 +1541,106 @@ class DashboardController:
             self.set_control_status(f"Control: page configuration {label} queued")
         return True
 
+    def evaluate_page_timeouts(self, watermark: float) -> None:
+        request = self.page_request
+        if request is None or not request.active:
+            return
+        if request.phase == "queued" and watermark > request.dispatch_by:
+            self.page_request = replace(request, phase="not_echoed")
+            self._publish_source_gate()
+        elif (
+            request.phase == "wait_echo"
+            and request.echo_by is not None
+            and watermark > request.echo_by
+        ):
+            self.page_request = replace(request, phase="not_echoed")
+            self._publish_source_gate()
+
     def page_echo(self, now: float) -> str | None:
         request = self.page_request
         if request is None:
             return None
-        if request.echoed:
+        if request.phase == "confirmed":
             return "confirmed"
-        return "not echoed" if now > request.deadline else "waiting"
+        if request.phase in {"not_echoed", "failed", "cancelled"}:
+            return "not echoed"
+        reference = now if self._last_watermark is None else self._last_watermark
+        return "not echoed" if reference > request.deadline else "waiting"
 
-    def note_page_frame(self, command: str, sent: bool) -> None:
+    def note_page_frame(
+        self,
+        command: str,
+        sent: bool,
+        *,
+        request_id: int | None = None,
+        sequence: int | None = None,
+        sent_at: float | None = None,
+        accepted_at: float | None = None,
+        state: str | None = None,
+    ) -> None:
+        request = self.page_request
+        if request is None or not request.active:
+            return
+        if request_id is not None and request_id != request.request_id:
+            return
+        if request_id is None and command not in PAGE_FINAL_COMMANDS and not command.startswith("page-"):
+            return
+        if not sent:
+            next_phase: PagePhase = "cancelled" if state == "cancelled" else "failed"
+            self.page_request = replace(request, phase=next_phase)
+            self._publish_source_gate()
+            return
         if command not in PAGE_FINAL_COMMANDS:
             return
-        self.page_finals_done += 1
-        request = self.page_request
-        if (
-            sent
-            and request is not None
-            and request.final_index == self.page_finals_done
-        ):
-            self.page_request = replace(request, committed=True)
+        anchor = (
+            sent_at
+            if sent_at is not None
+            else (accepted_at if accepted_at is not None else self.clock.monotonic())
+        )
+        self.page_request = replace(
+            request,
+            phase="wait_echo",
+            committed_sequence=sequence,
+            echo_by=anchor + PAGE_ECHO_TIMEOUT,
+        )
 
-    def note_page_snapshot(self) -> None:
+    def note_page_snapshot(
+        self,
+        snapshot=None,
+        *,
+        sequence: int | None = None,
+        accepted_at: float | None = None,
+    ) -> None:
         request = self.page_request
+        if request is None or request.phase != "wait_echo":
+            return
         if (
-            request is not None
-            and request.committed
-            and not request.echoed
-            and self.model.page_configuration_id == request.configuration_id
+            sequence is not None
+            and request.committed_sequence is not None
+            and sequence <= request.committed_sequence
         ):
-            self.page_request = replace(request, echoed=True)
-            if request.configuration_id:
-                self.page_memory = request.configuration_id
-                self.page_memory_rom = self.page_rom
+            return
+        if (
+            accepted_at is not None
+            and request.echo_by is not None
+            and accepted_at > request.echo_by
+        ):
+            return
+        if snapshot is not None:
+            if not getattr(snapshot, "schema_verified", False):
+                return
+            if request.producer_run is not None and snapshot.run != request.producer_run:
+                return
+            selector = snapshot.fields.get(self.model.configuration_field)
+            if selector is None or (selector & 0x7F) != request.configuration_id:
+                return
+        elif self.model.page_configuration_id != request.configuration_id:
+            return
+        self.page_request = replace(request, phase="confirmed")
+        if request.configuration_id:
+            self.page_memory = request.configuration_id
+            self.page_memory_rom = self.page_rom
+        self._publish_source_gate()
 
     def note_page_restart(
         self,
@@ -1436,9 +1649,11 @@ class DashboardController:
     ) -> None:
         run, self.page_run = self.page_run, snapshot.run
         if run is not None and snapshot.run != run:
-            self.clear_page_identity()
             self.page_request = None
+            self.clear_page_identity()
             self.page_restart = True
+        else:
+            self._publish_source_gate()
         echoed = self.model.page_configuration_id
         if echoed is None:
             return
@@ -1697,6 +1912,8 @@ class DashboardController:
                 break
             if pulled.kind == "empty":
                 self._last_watermark = pulled.observed_at
+                if pulled.observed_at is not None:
+                    self.evaluate_page_timeouts(pulled.observed_at)
                 break
             envelope = pulled.envelope
             processed += 1
@@ -1716,7 +1933,8 @@ class DashboardController:
                     # Live frames carry source time from the moment the
                     # source opened; the bus silence before the first frame
                     # tells a controller start from a running stream.
-                    self.model.clock = FrameClock(current)
+                    open_at = event.at if event.at is not None else current
+                    self.model.clock = FrameClock(open_at)
                 if event.state in {"stopped", "error"}:
                     self.clear_page_identity()
                     stop_recording_fn()
@@ -1735,21 +1953,40 @@ class DashboardController:
                     self.set_stream_command(
                         "stop" if event.command == "start" else "start"
                     )
-                self.note_page_frame(event.command, sent)
+                self.note_page_frame(
+                    event.command or "",
+                    sent,
+                    request_id=event.request_id,
+                    sequence=envelope.sequence,
+                    sent_at=event.sent_at,
+                    accepted_at=envelope.accepted_at,
+                    state=event.state,
+                )
             elif isinstance(event, ReplayLoaded):
                 open_replay_fn(event.timeline)
             elif isinstance(event, FrameRecord):
-                snapshot = self.model.process_frame(event)
+                frame_now = (
+                    event.received_monotonic
+                    if event.received_monotonic is not None
+                    else envelope.accepted_at
+                )
+                snapshot = self.model.process_frame(event, now=frame_now)
                 if (
                     self.page_identity_valid is not None
-                    and not self.current_page_profile(now=current)
+                    and not self.current_page_profile(now=frame_now)
                 ):
                     self.clear_page_identity()
                 if snapshot is not None:
                     new_snapshot = True
-                    self.note_page_restart(snapshot, now=current)
-                    self.note_page_snapshot()
-                    record_snapshot_fn(event, current)
+                    self.note_page_restart(snapshot, now=frame_now)
+                    self.note_page_snapshot(
+                        snapshot,
+                        sequence=envelope.sequence,
+                        accepted_at=envelope.accepted_at,
+                    )
+                    record_snapshot_fn(event, frame_now)
+            self._last_watermark = envelope.accepted_at
+            self.evaluate_page_timeouts(envelope.accepted_at)
 
         self._sync_drop_stats()
         if on_advance_replay is not None:

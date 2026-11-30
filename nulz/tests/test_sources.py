@@ -1001,49 +1001,53 @@ class DashboardPresentationTest(unittest.TestCase):
         )
         self.assertEqual(controller.page_request.configuration_id, 3)
 
-    def test_only_the_final_frame_of_the_request_commits_it(self):
-        controller, _values = self.page_controller()
-        controller.send_page_configuration(3)
-        controller.send_page_configuration(4)
+    def test_single_active_page_transaction_and_frame_failure_handling(self):
+        controller, values = self.page_controller()
+        self.assertTrue(controller.send_page_configuration(3))
+        first_tx = controller.page_request
+        # A second overlapping request is rejected while the first is active.
+        self.assertFalse(controller.send_page_configuration(4))
+        self.assertIn("already in progress", values[-1])
+        self.assertEqual(controller.page_request.request_id, first_tx.request_id)
+
         controller.model.schema_verified = True
-        controller.model.page_configuration = 0x04
-        # The final frame of the superseded request commits nothing.
-        controller.note_page_frame("page-commit", True)
+        controller.model.page_configuration = 0x03
+        # A frame status for a wrong request_id commits nothing.
+        controller.note_page_frame("page-commit", True, request_id=first_tx.request_id + 99)
         controller.note_page_snapshot()
         self.assertEqual(controller.page_echo(0.0), "waiting")
-        # A final frame that fails to leave commits nothing either.
-        controller.note_page_frame("page-commit", False)
+        # Any frame failure ends the transaction and blocks later commit.
+        controller.note_page_frame("page-set", False, request_id=first_tx.request_id)
+        self.assertEqual(controller.page_request.phase, "failed")
+        controller.note_page_frame("page-commit", True, request_id=first_tx.request_id)
         controller.note_page_snapshot()
-        self.assertFalse(controller.page_request.committed)
-        controller.send_page_configuration(4)
-        controller.note_page_frame("page-commit", True)
+        self.assertEqual(controller.page_echo(0.0), "not echoed")
+
+        # After failure, a new request is admitted and confirmed by final commit + echo.
+        self.assertTrue(controller.send_page_configuration(4))
+        second_tx = controller.page_request
+        controller.model.page_configuration = 0x04
+        controller.note_page_frame("page-commit", True, request_id=second_tx.request_id)
         controller.note_page_snapshot()
         self.assertEqual(controller.page_echo(0.0), "confirmed")
 
     def test_a_page_configuration_is_confirmed_by_its_echo(self):
         controller, values = self.page_controller()
-        controller.send_page_configuration(4)
-        deadline = controller.page_request.deadline
+        self.assertTrue(controller.send_page_configuration(4))
+        tx = controller.page_request
+        deadline = tx.deadline
         self.assertEqual(controller.page_echo(deadline - 0.5), "waiting")
-        self.assertEqual(controller.page_echo(deadline + 0.1), "not echoed")
-        controller.report_page_echo(deadline + 0.1)
-        self.assertEqual(
-            values[-1],
-            "Control error: page configuration Rolling Launch actuation "
-            "not echoed",
-        )
-        # The byte of a snapshot before the final frame leaves confirms
-        # nothing.
+        # A snapshot before the final frame leaves confirms nothing.
         controller.model.schema_verified = True
         controller.model.page_configuration = 0x84
         controller.note_page_snapshot()
-        self.assertEqual(controller.page_echo(deadline + 0.2), "not echoed")
+        self.assertEqual(controller.page_echo(deadline - 0.1), "waiting")
         for _index in range(6):
-            controller.note_page_frame("page-set", True)
-        controller.note_page_frame("page-commit", True)
+            controller.note_page_frame("page-set", True, request_id=tx.request_id)
+        controller.note_page_frame("page-commit", True, request_id=tx.request_id)
         controller.note_page_snapshot()
-        self.assertEqual(controller.page_echo(deadline + 0.2), "confirmed")
-        controller.report_page_echo(deadline + 0.2)
+        self.assertEqual(controller.page_echo(deadline), "confirmed")
+        controller.report_page_echo(deadline)
         self.assertEqual(
             values[-1],
             "Control: page configuration Rolling Launch actuation echoed",
@@ -1053,6 +1057,22 @@ class DashboardPresentationTest(unittest.TestCase):
             controller.page_metric("page_configuration"),
             "Rolling Launch actuation",
         )
+
+        # A timed-out request reports not echoed and cannot be unlocked late.
+        controller2, values2 = self.page_controller()
+        self.assertTrue(controller2.send_page_configuration(4))
+        deadline2 = controller2.page_request.deadline
+        controller2.evaluate_page_timeouts(deadline2 + 0.1)
+        self.assertEqual(controller2.page_echo(deadline2 + 0.1), "not echoed")
+        controller2.report_page_echo(deadline2 + 0.1)
+        self.assertEqual(
+            values2[-1],
+            "Control error: page configuration Rolling Launch actuation not echoed",
+        )
+        controller2.model.schema_verified = True
+        controller2.model.page_configuration = 0x84
+        controller2.note_page_snapshot()
+        self.assertEqual(controller2.page_echo(deadline2 + 0.2), "not echoed")
 
     def test_a_page_configuration_needs_room_frames_and_a_defined_id(self):
         controller, values = self.page_controller(queued=app.CONTROL_QUEUE_SIZE - 4)
@@ -1079,14 +1099,12 @@ class DashboardPresentationTest(unittest.TestCase):
 
         controller.send_stream_command("start")
 
+        queued = controller.control_requests.get_nowait()
         self.assertEqual(
-            controller.control_requests.get_nowait(),
-            sources.ControlRequest(
-                "start",
-                0x6F1,
-                bytes.fromhex("54454C320201B632"),
-            ),
+            (queued.command, queued.can_id, queued.payload),
+            ("start", 0x6F1, bytes.fromhex("54454C320201B632")),
         )
+        self.assertEqual(queued.request_id, 1)
         self.assertEqual(values[-1], "Control: START queued")
 
     def test_stream_toggle_sends_the_pending_command(self):
@@ -1497,7 +1515,12 @@ class PageIdentityTest(unittest.TestCase):
         controller.send_page_configuration(3)
         self.assertTrue(controller.control_requests.empty())
         controller.send_page_configuration(0)
-        self.assertEqual(controller.control_requests.get_nowait().command, "page-default")
+        req0 = controller.control_requests.get_nowait()
+        self.assertEqual(req0.command, "page-default")
+        controller.model.schema_verified = True
+        controller.model.page_configuration = 0
+        controller.note_page_frame("page-default", True, request_id=req0.request_id)
+        controller.note_page_snapshot()
 
         self.verify("1JK08A")
         controller.send_page_configuration(3)
@@ -1607,7 +1630,11 @@ class CalibrationReadTest(unittest.TestCase):
         self.identify()
         self.now += sources.CALIBRATION_TIMEOUT
         self.receive(None)
-        self.assertEqual(self.events, [sources.EcuIdentity(2)] * 3)
+        self.assertEqual(
+            [(event.run, event.calibration_ids) for event in self.events],
+            [(2, ())] * 3,
+        )
+        self.assertTrue(all(event.reason for event in self.events))
 
     def test_passive_connection_and_revoked_page_frames_do_not_transmit(self):
         self.identify(listen_only=True)

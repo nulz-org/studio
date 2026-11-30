@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 import queue
 import threading
 import time
+from typing import Callable, Literal
 
 from tools.can_dashboard.model import (
     BASE_TICK_SECONDS,
@@ -32,6 +34,7 @@ IDENTIFY_ECU = "identify-ecu"
 class SourceStatus:
     state: str
     detail: str
+    at: float | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -39,20 +42,50 @@ class ControlStatus:
     state: str
     detail: str
     command: str | None = None
+    request_id: int | None = None
+    frame_index: int = 0
+    sent_at: float | None = None
 
 
 @dataclass(frozen=True)
 class EcuIdentity:
     run: int
     calibration_ids: tuple[str, ...] = ()
+    request_id: int | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class SourceGate:
+    """Controller-owned immutable fence sampled by workers before I/O."""
+
+    generation: int = 0
+    stop_requested: bool = False
+    producer_run: int | None = None
+    lease_id: int | None = None
+    lease_expires_at: float | None = None
+    page_tx_id: int | None = None
+
+
+class GateHolder:
+    """Single-writer atomic reference to a frozen gate value."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, initial) -> None:
+        self.value = initial
+
+    def update(self, value) -> None:
+        self.value = value
 
 
 class CalibrationRead:
     """Receive the engine ECU's ISO-TP response to OBD service 09 PID 04."""
 
-    def __init__(self, run, deadline):
+    def __init__(self, run, deadline, *, request_id: int | None = None):
         self.run = run
         self.deadline = deadline
+        self.request_id = request_id
         self.length = 0
         self.payload = bytearray()
         self.sequence = 1
@@ -93,6 +126,102 @@ class ControlRequest:
     spacing: float = 0.0
     identity_run: int | None = None
     identity_valid: threading.Event | None = None
+    request_id: int | None = None
+    frame_index: int = 0
+    lease_id: int | None = None
+    final: bool = False
+
+
+TrySubmit = Literal["accepted", "busy", "full", "closed"]
+
+
+class ControlMailbox:
+    """Bounded control-frame queue accounting for one worker-held paced frame."""
+
+    def __init__(self, capacity: int = 32) -> None:
+        if capacity <= 0:
+            raise ValueError("capacity must be positive")
+        self.maxsize = capacity
+        self._lock = threading.Lock()
+        self._items: deque[ControlRequest] = deque()
+        self._held = False
+        self._closed = False
+
+    def qsize(self) -> int:
+        with self._lock:
+            return len(self._items) + (1 if self._held else 0)
+
+    def empty(self) -> bool:
+        with self._lock:
+            return not self._items and not self._held
+
+    def put_nowait(self, request: ControlRequest) -> None:
+        result = self.try_submit_batch((request,))
+        if result == "full":
+            raise queue.Full
+        if result != "accepted":
+            raise queue.Full
+
+    def get_nowait(self) -> ControlRequest:
+        with self._lock:
+            if not self._items:
+                raise queue.Empty
+            return self._items.popleft()
+
+    def try_submit_batch(
+        self,
+        batch: tuple[ControlRequest, ...],
+        *,
+        before_publish: Callable[[], None] | None = None,
+    ) -> TrySubmit:
+        if not self._lock.acquire(blocking=False):
+            return "busy"
+        try:
+            if self._closed:
+                return "closed"
+            used = len(self._items) + (1 if self._held else 0)
+            if used + len(batch) > self.maxsize:
+                return "full"
+            if before_publish is not None:
+                before_publish()
+            self._items.extend(batch)
+            return "accepted"
+        finally:
+            self._lock.release()
+
+    def pop_for_send(self) -> ControlRequest | None:
+        with self._lock:
+            if not self._items:
+                return None
+            self._held = True
+            return self._items.popleft()
+
+    def release_held(self) -> None:
+        with self._lock:
+            self._held = False
+
+    def cancel_request(self, request_id: int | None) -> list[ControlRequest]:
+        if request_id is None:
+            return []
+        cancelled: list[ControlRequest] = []
+        with self._lock:
+            kept: deque[ControlRequest] = deque()
+            while self._items:
+                item = self._items.popleft()
+                if item.request_id == request_id:
+                    cancelled.append(item)
+                else:
+                    kept.append(item)
+            self._items = kept
+        return cancelled
+
+    def close_and_drain(self) -> list[ControlRequest]:
+        with self._lock:
+            self._closed = True
+            self._held = False
+            drained = list(self._items)
+            self._items.clear()
+            return drained
 
 
 class ControlPacing:
@@ -149,7 +278,46 @@ def _check_pcan_driver():
     PCANBasic()
 
 
-def _send_control_requests(bus, can_module, config, requests, emit, pacing=None):
+def _cancel_remaining(requests, request_id, emit, reason):
+    if request_id is None or not isinstance(requests, ControlMailbox):
+        return
+    for item in requests.cancel_request(request_id):
+        emit(ControlStatus(
+            "cancelled",
+            reason,
+            item.command,
+            request_id=item.request_id,
+            frame_index=item.frame_index,
+        ))
+
+
+def _gate_rejects_request(request, gate_holder, now):
+    if gate_holder is None:
+        return None
+    gate = gate_holder.value
+    if gate.stop_requested:
+        return "source is stopping"
+    if request.lease_id is not None:
+        if gate.lease_id != request.lease_id:
+            return "ECU identity lease was revoked"
+        if request.identity_run is not None and gate.producer_run != request.identity_run:
+            return "ECU producer run changed"
+        if request.request_id is not None and gate.page_tx_id != request.request_id:
+            return "PAGE transaction was superseded or cancelled"
+        if gate.lease_expires_at is not None and now > gate.lease_expires_at:
+            return "ECU identity lease expired"
+    return None
+
+
+def _send_control_requests(
+    bus,
+    can_module,
+    config,
+    requests,
+    emit,
+    pacing=None,
+    gate_holder: GateHolder | None = None,
+):
     """Send the queued control frames in order, each no sooner than its
     spacing after the previous frame; a request whose spacing has not
     elapsed waits in ``pacing`` for a later call."""
@@ -157,60 +325,120 @@ def _send_control_requests(bus, can_module, config, requests, emit, pacing=None)
         return
     if pacing is None:
         pacing = ControlPacing()
+    is_mailbox = isinstance(requests, ControlMailbox)
     while True:
         request = pacing.pending
         if request is None:
-            try:
-                request = requests.get_nowait()
-            except queue.Empty:
-                return
+            if is_mailbox:
+                request = requests.pop_for_send()
+                if request is None:
+                    return
+            else:
+                try:
+                    request = requests.get_nowait()
+                except queue.Empty:
+                    return
+        now = pacing.clock()
         if (
             pacing.last_sent is not None
-            and pacing.clock() - pacing.last_sent < request.spacing
+            and now - pacing.last_sent < request.spacing
         ):
             pacing.pending = request
             return
         pacing.pending = None
-        if config.listen_only:
-            emit(ControlStatus(
-                "error",
-                "stream control requires an active/ACK connection",
-                request.command,
-            ))
-            continue
-        if request.identity_valid is not None and not request.identity_valid.is_set():
-            emit(ControlStatus("error", "ECU identity was lost", request.command))
-            continue
-        if request.command == IDENTIFY_ECU:
-            pacing.calibration_read = None
         try:
-            message = can_module.Message(
-                arbitration_id=request.can_id,
-                data=request.payload,
-                is_extended_id=False,
-                is_remote_frame=False,
-            )
-            bus.send(message, timeout=0.1)
-            pacing.last_sent = pacing.clock()
-        except Exception as error:
+            if config.listen_only:
+                emit(ControlStatus(
+                    "error",
+                    "stream control requires an active/ACK connection",
+                    request.command,
+                    request_id=request.request_id,
+                    frame_index=request.frame_index,
+                ))
+                _cancel_remaining(
+                    requests,
+                    request.request_id,
+                    emit,
+                    "cancelled after listen-only rejection",
+                )
+                continue
+            gate_reason = _gate_rejects_request(request, gate_holder, now)
+            if gate_reason is not None:
+                emit(ControlStatus(
+                    "cancelled",
+                    gate_reason,
+                    request.command,
+                    request_id=request.request_id,
+                    frame_index=request.frame_index,
+                ))
+                _cancel_remaining(requests, request.request_id, emit, gate_reason)
+                continue
+            if request.identity_valid is not None and not request.identity_valid.is_set():
+                emit(ControlStatus(
+                    "error",
+                    "ECU identity was lost",
+                    request.command,
+                    request_id=request.request_id,
+                    frame_index=request.frame_index,
+                ))
+                _cancel_remaining(
+                    requests,
+                    request.request_id,
+                    emit,
+                    "ECU identity was lost",
+                )
+                continue
             if request.command == IDENTIFY_ECU:
-                emit(EcuIdentity(request.identity_run))
+                pacing.calibration_read = None
+            try:
+                message = can_module.Message(
+                    arbitration_id=request.can_id,
+                    data=request.payload,
+                    is_extended_id=False,
+                    is_remote_frame=False,
+                )
+                bus.send(message, timeout=0.1)
+                sent_at = pacing.clock()
+                pacing.last_sent = sent_at
+            except Exception as error:
+                if request.command == IDENTIFY_ECU:
+                    emit(EcuIdentity(
+                        request.identity_run,
+                        request_id=request.request_id,
+                        reason=f"send failed: {error}",
+                    ))
+                emit(ControlStatus(
+                    "error",
+                    f"telemetry {request.command.upper()} failed: {error}",
+                    request.command,
+                    request_id=request.request_id,
+                    frame_index=request.frame_index,
+                ))
+                _cancel_remaining(
+                    requests,
+                    request.request_id,
+                    emit,
+                    f"cancelled after frame {request.frame_index} send failure",
+                )
+                continue
+            if request.command == IDENTIFY_ECU:
+                pacing.calibration_read = CalibrationRead(
+                    request.identity_run,
+                    sent_at + CALIBRATION_TIMEOUT,
+                    request_id=request.request_id,
+                )
+                continue
             emit(ControlStatus(
-                "error",
-                f"telemetry {request.command.upper()} failed: {error}",
+                "sent",
+                f"telemetry {request.command.upper()} sent on 0x{request.can_id:03X}",
                 request.command,
+                request_id=request.request_id,
+                frame_index=request.frame_index,
+                sent_at=sent_at,
             ))
-            continue
-        if request.command == IDENTIFY_ECU:
-            pacing.calibration_read = CalibrationRead(
-                request.identity_run, pacing.last_sent + CALIBRATION_TIMEOUT
-            )
-            continue
-        emit(ControlStatus(
-            "sent",
-            f"telemetry {request.command.upper()} sent on 0x{request.can_id:03X}",
-            request.command,
-        ))
+        finally:
+            if is_mailbox:
+                requests.release_held()
 
 
 def _read_calibration(bus, can_module, frame, emit, pacing):
@@ -219,11 +447,16 @@ def _read_calibration(bus, can_module, frame, emit, pacing):
         return
     if pacing.clock() >= read.deadline:
         pacing.calibration_read = None
-        emit(EcuIdentity(read.run))
+        emit(EcuIdentity(
+            read.run,
+            request_id=read.request_id,
+            reason="timeout",
+        ))
         return
     if (frame is None or frame.arbitration_id != CALIBRATION_RESPONSE_ID
             or frame.is_extended_id or frame.is_error_frame or frame.is_remote_frame):
         return
+    reason = None
     try:
         flow, ids = read.receive(frame.data)
         if flow:
@@ -232,41 +465,78 @@ def _read_calibration(bus, can_module, frame, emit, pacing):
                 data=CALIBRATION_FLOW_CONTROL,
                 is_extended_id=False,
             ), timeout=0.1)
-    except (ValueError, can_module.CanError):
+    except (ValueError, can_module.CanError) as error:
         ids = ()
+        reason = str(error)
     if ids is not None:
         pacing.calibration_read = None
-        emit(EcuIdentity(read.run, ids))
+        emit(EcuIdentity(
+            read.run,
+            ids,
+            request_id=read.request_id,
+            reason=reason,
+        ))
 
 
-def run_pcan(config, stop_event, emit, control_requests=None, capture=None):
+def _cancel_queued_on_exit(requests, emit, reason):
+    if requests is None or not isinstance(requests, ControlMailbox):
+        return
+    for item in requests.close_and_drain():
+        emit(ControlStatus(
+            "cancelled",
+            reason,
+            item.command,
+            request_id=item.request_id,
+            frame_index=item.frame_index,
+        ))
+
+
+def run_pcan(
+    config,
+    stop_event,
+    emit,
+    control_requests=None,
+    capture=None,
+    gate_holder: GateHolder | None = None,
+):
     """Serialize PCAN open, receive and complete cleanup across reconnects."""
     if stop_event.is_set():
-        emit(SourceStatus("stopped", "PCAN connection cancelled"))
+        _cancel_queued_on_exit(control_requests, emit, "PCAN connection cancelled")
+        emit(SourceStatus("stopped", "PCAN connection cancelled", at=time.monotonic()))
         return
     if not _PCAN_SESSION.acquire(blocking=False):
-        emit(SourceStatus("connecting", "waiting for previous PCAN source to close"))
+        emit(SourceStatus("connecting", "waiting for previous PCAN source to close", at=time.monotonic()))
         while not stop_event.is_set():
             if _PCAN_SESSION.acquire(timeout=0.1):
                 break
         else:
-            emit(SourceStatus("stopped", "PCAN connection cancelled"))
+            _cancel_queued_on_exit(control_requests, emit, "PCAN connection cancelled")
+            emit(SourceStatus("stopped", "PCAN connection cancelled", at=time.monotonic()))
             return
     try:
         if stop_event.is_set():
-            emit(SourceStatus("stopped", "PCAN connection cancelled"))
+            _cancel_queued_on_exit(control_requests, emit, "PCAN connection cancelled")
+            emit(SourceStatus("stopped", "PCAN connection cancelled", at=time.monotonic()))
             return
-        _run_pcan(config, stop_event, emit, control_requests, capture)
+        _run_pcan(config, stop_event, emit, control_requests, capture, gate_holder)
     finally:
         _PCAN_SESSION.release()
 
 
-def _run_pcan(config, stop_event, emit, control_requests, capture=None):
+def _run_pcan(
+    config,
+    stop_event,
+    emit,
+    control_requests,
+    capture=None,
+    gate_holder: GateHolder | None = None,
+):
     """Read selected frames through python-can's PCAN-Basic backend."""
     try:
         import can
     except ImportError:
-        emit(SourceStatus("error", "python-can is not installed"))
+        _cancel_queued_on_exit(control_requests, emit, "python-can is not installed")
+        emit(SourceStatus("error", "python-can is not installed", at=time.monotonic()))
         return
 
     data_ids = {config.can_id, *OBSERVED_IDS}
@@ -290,14 +560,19 @@ def _run_pcan(config, stop_event, emit, control_requests, capture=None):
                 _reset_pcan_channel(config.channel)
             except Exception:
                 pass
-        emit(SourceStatus("error", f"PCAN initialization failed: {error}"))
+        _cancel_queued_on_exit(control_requests, emit, f"PCAN initialization failed: {error}")
+        emit(SourceStatus("error", f"PCAN initialization failed: {error}", at=time.monotonic()))
         return
 
     mode = "listen-only" if config.listen_only else "active/ACK"
     terminal_error = None
     pacing = ControlPacing()
     try:
-        emit(SourceStatus("connected", f"{config.channel}, {config.bitrate} bit/s, {mode}"))
+        emit(SourceStatus(
+            "connected",
+            f"{config.channel}, {config.bitrate} bit/s, {mode}",
+            at=time.monotonic(),
+        ))
         while not stop_event.is_set():
             _send_control_requests(
                 bus,
@@ -306,6 +581,7 @@ def _run_pcan(config, stop_event, emit, control_requests, capture=None):
                 control_requests,
                 emit,
                 pacing,
+                gate_holder=gate_holder,
             )
             try:
                 message = bus.recv(timeout=pacing.wait(0.1))
@@ -334,6 +610,16 @@ def _run_pcan(config, stop_event, emit, control_requests, capture=None):
                 continue
             emit(frame)
     finally:
+        if pacing.pending is not None:
+            emit(ControlStatus(
+                "cancelled",
+                "PCAN channel closed",
+                pacing.pending.command,
+                request_id=pacing.pending.request_id,
+                frame_index=pacing.pending.frame_index,
+            ))
+            pacing.pending = None
+        _cancel_queued_on_exit(control_requests, emit, "PCAN channel closed")
         cleanup_errors = []
         try:
             bus.shutdown()
@@ -350,9 +636,9 @@ def _run_pcan(config, stop_event, emit, control_requests, capture=None):
                 f"{terminal_error}; {detail}" if terminal_error else detail
             )
         if terminal_error:
-            emit(SourceStatus("error", terminal_error))
+            emit(SourceStatus("error", terminal_error, at=time.monotonic()))
         else:
-            emit(SourceStatus("stopped", "PCAN channel closed"))
+            emit(SourceStatus("stopped", "PCAN channel closed", at=time.monotonic()))
 
 
 DEMO_CONTROL_COMMANDS = frozenset(PAGE_COMMANDS.values()) | {
@@ -361,7 +647,7 @@ DEMO_CONTROL_COMMANDS = frozenset(PAGE_COMMANDS.values()) | {
 }
 
 
-def _demo_control(generator, requests, emit):
+def _demo_control(generator, requests, emit, *, clock=time.monotonic):
     """Consume at most one queued control frame, as the ECU does per tick.
 
     A page frame or autostart command on the control ID reaches the generator
@@ -371,24 +657,45 @@ def _demo_control(generator, requests, emit):
     """
     if requests is None:
         return
+    is_mailbox = isinstance(requests, ControlMailbox)
+    if is_mailbox:
+        request = requests.pop_for_send()
+        if request is None:
+            return
+    else:
+        try:
+            request = requests.get_nowait()
+        except queue.Empty:
+            return
     try:
-        request = requests.get_nowait()
-    except queue.Empty:
-        return
-    if request.command not in DEMO_CONTROL_COMMANDS:
+        if request.command not in DEMO_CONTROL_COMMANDS:
+            emit(ControlStatus(
+                "error",
+                f"telemetry {request.command.upper()} has no demo counterpart",
+                request.command,
+                request_id=request.request_id,
+                frame_index=request.frame_index,
+            ))
+            _cancel_remaining(
+                requests,
+                request.request_id,
+                emit,
+                "cancelled after demo control error",
+            )
+            return
+        if request.can_id == generator.can_id + 1:
+            generator.control(request.payload)
         emit(ControlStatus(
-            "error",
-            f"telemetry {request.command.upper()} has no demo counterpart",
+            "sent",
+            f"telemetry {request.command.upper()} sent to the demo source",
             request.command,
+            request_id=request.request_id,
+            frame_index=request.frame_index,
+            sent_at=clock(),
         ))
-        return
-    if request.can_id == generator.can_id + 1:
-        generator.control(request.payload)
-    emit(ControlStatus(
-        "sent",
-        f"telemetry {request.command.upper()} sent to the demo source",
-        request.command,
-    ))
+    finally:
+        if is_mailbox:
+            requests.release_held()
 
 
 def run_demo(
@@ -404,9 +711,9 @@ def run_demo(
     if schema_path is not None:
         options["schema_path"] = schema_path
     generator = DemoGenerator(can_id, **options)
-    emit(SourceStatus("connected", "deterministic demo source"))
-    tick = 1
     started = time.monotonic()
+    emit(SourceStatus("connected", "deterministic demo source", at=started))
+    tick = 1
     deadline = started
     while not stop_event.is_set():
         now = time.monotonic()
@@ -437,5 +744,6 @@ def run_demo(
         deadline += BASE_TICK_SECONDS
         if now - deadline > 0.25:
             deadline = now + BASE_TICK_SECONDS
-    emit(SourceStatus("stopped", "demo source stopped"))
+    _cancel_queued_on_exit(control_requests, emit, "demo source stopped")
+    emit(SourceStatus("stopped", "demo source stopped", at=time.monotonic()))
 

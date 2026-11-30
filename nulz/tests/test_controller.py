@@ -165,6 +165,182 @@ class ControllerTransportAndPageTest(unittest.TestCase):
         self.assertEqual(ctrl.inbox.try_stats().pending_frames, 0)
         self.assertEqual(ctrl.model.process_frame.call_count, 2)
 
+    def test_control_mailbox_counts_worker_held_paced_frame_and_cancels_on_failure(self):
+        mailbox = sources.ControlMailbox(capacity=2)
+        req_a = sources.ControlRequest("page-set", 0x6F1, b"\x01" * 8, spacing=0.02, request_id=7, frame_index=0)
+        req_b = sources.ControlRequest("page-commit", 0x6F1, b"\x02" * 8, spacing=0.02, request_id=7, frame_index=1, final=True)
+        self.assertEqual(mailbox.try_submit_batch((req_a, req_b)), "accepted")
+
+        # Pop req_a as held; 1 queued + 1 held = 2, so capacity is still full.
+        popped = mailbox.pop_for_send()
+        self.assertEqual(popped, req_a)
+        self.assertEqual(mailbox.qsize(), 2)
+        self.assertEqual(
+            mailbox.try_submit_batch((sources.ControlRequest("start", 0x6F1, bytes(8)),)),
+            "full",
+        )
+
+        # Put req_a back via pacing and simulate a bus send error on req_a:
+        # req_b (same request_id) must be cancelled explicitly.
+        mailbox.release_held()
+        mailbox2 = sources.ControlMailbox(capacity=4)
+        self.assertEqual(mailbox2.try_submit_batch((req_a, req_b)), "accepted")
+        now = [10.0]
+        pacing = sources.ControlPacing(clock=lambda: now[0])
+        bus = mock.Mock()
+        bus.send.side_effect = OSError("tx failure")
+        can_mod = types.SimpleNamespace(Message=types.SimpleNamespace, CanError=OSError)
+        emitted = []
+        sources._send_control_requests(
+            bus,
+            can_mod,
+            sources.PcanConfiguration(),
+            mailbox2,
+            emitted.append,
+            pacing,
+        )
+        self.assertEqual([e.state for e in emitted], ["error", "cancelled"])
+        self.assertEqual([e.frame_index for e in emitted], [0, 1])
+        self.assertEqual([e.request_id for e in emitted], [7, 7])
+        self.assertTrue(mailbox2.empty())
+
+    def test_worker_gate_revokes_expired_or_stale_lease_before_send(self):
+        mailbox = sources.ControlMailbox(capacity=4)
+        req0 = sources.ControlRequest(
+            "page-set", 0x6F1, b"\x01" * 8, spacing=0.02,
+            identity_run=1, request_id=9, frame_index=0, lease_id=3,
+        )
+        req1 = sources.ControlRequest(
+            "page-commit", 0x6F1, b"\x02" * 8, spacing=0.02,
+            identity_run=1, request_id=9, frame_index=1, lease_id=3, final=True,
+        )
+        self.assertEqual(mailbox.try_submit_batch((req0, req1)), "accepted")
+
+        now = [20.0]
+        pacing = sources.ControlPacing(clock=lambda: now[0])
+        gate = sources.GateHolder(
+            sources.SourceGate(
+                generation=1, producer_run=1, lease_id=3,
+                lease_expires_at=20.01, page_tx_id=9,
+            )
+        )
+        bus = mock.Mock()
+        can_mod = types.SimpleNamespace(Message=types.SimpleNamespace, CanError=OSError)
+        emitted = []
+
+        # First frame sends while lease is fresh; second waits for spacing.
+        sources._send_control_requests(
+            bus, can_mod, sources.PcanConfiguration(), mailbox,
+            emitted.append, pacing, gate_holder=gate,
+        )
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(emitted[0].state, "sent")
+        self.assertEqual(emitted[0].sent_at, 20.0)
+
+        # Advance past spacing AND lease expiry -> second frame is cancelled, not sent.
+        now[0] = 20.05
+        sources._send_control_requests(
+            bus, can_mod, sources.PcanConfiguration(), mailbox,
+            emitted.append, pacing, gate_holder=gate,
+        )
+        self.assertEqual(bus.send.call_count, 1)
+        self.assertEqual([e.state for e in emitted], ["sent", "cancelled"])
+        self.assertIn("expired", emitted[1].detail)
+
+    def test_queued_timely_echo_survives_ui_backlog_and_late_echo_stays_timed_out(self):
+        ctrl, clock, _src, _ctl, _stream = self.make_controller()
+        ctrl.control_requests = sources.ControlMailbox(capacity=32)
+        ctrl.worker = types.SimpleNamespace(is_alive=lambda: True)
+        ctrl.control_active = True
+        ctrl.demo_source = True
+        port = ctrl.allocate_source_port()
+        generator = model.DemoGenerator()
+        # Prime schema verification with tick 4 (health context).
+        for frame in generator.group(4, clock.monotonic()):
+            port.post(frame)
+        ctrl.pump()
+        self.assertTrue(ctrl.model.schema_verified)
+
+        self.assertTrue(ctrl.send_page_configuration(3))
+        tx = ctrl.page_request
+        # Apply config 3 to demo generator and post final commit at t=100.1
+        while not ctrl.control_requests.empty():
+            req = ctrl.control_requests.pop_for_send()
+            generator.control(req.payload)
+            ctrl.control_requests.release_held()
+        clock.advance(0.1)
+        sent_at = clock.monotonic()
+        port.post(
+            sources.ControlStatus(
+                "sent",
+                "page-commit sent",
+                "page-commit",
+                request_id=tx.request_id,
+                frame_index=4,
+                sent_at=sent_at,
+            )
+        )
+        # Queue confirming group exactly at echo_by = sent_at + 1.0
+        clock._monotonic = sent_at + dashboard_controller.PAGE_ECHO_TIMEOUT
+        for frame in generator.group(5, clock.monotonic()):
+            port.post(frame)
+
+        # Simulate long UI stall: clock is now +5s past deadline before pump() runs.
+        clock.advance(5.0)
+        ctrl.pump()
+        self.assertEqual(ctrl.page_request.phase, "confirmed")
+        self.assertEqual(ctrl.page_echo(clock.monotonic()), "confirmed")
+
+        # Now test late echo: empty watermark past deadline times out and late echo cannot unlock.
+        self.assertTrue(ctrl.send_page_configuration(4))
+        tx2 = ctrl.page_request
+        while not ctrl.control_requests.empty():
+            req = ctrl.control_requests.pop_for_send()
+            generator.control(req.payload)
+            ctrl.control_requests.release_held()
+        sent2 = clock.advance(0.1)
+        port.post(
+            sources.ControlStatus(
+                "sent", "page-commit sent", "page-commit",
+                request_id=tx2.request_id, frame_index=6, sent_at=sent2,
+            )
+        )
+        ctrl.pump()
+        self.assertEqual(ctrl.page_request.phase, "wait_echo")
+
+        # Advance past echo_by and pump empty watermark -> times out.
+        clock._monotonic = sent2 + dashboard_controller.PAGE_ECHO_TIMEOUT + 0.05
+        ctrl.pump()
+        self.assertEqual(ctrl.page_request.phase, "not_echoed")
+
+        # Late confirming snapshot arrives after timeout -> remains not_echoed.
+        for frame in generator.group(6, clock.monotonic()):
+            port.post(frame)
+        ctrl.pump()
+        self.assertEqual(ctrl.page_request.phase, "not_echoed")
+
+    def test_stale_identity_request_id_in_same_run_cannot_grant_lease(self):
+        ctrl, clock, _src, _ctl, _stream = self.make_controller()
+        ctrl.control_requests = sources.ControlMailbox(capacity=32)
+        ctrl.worker = types.SimpleNamespace(is_alive=lambda: True)
+        ctrl.control_active = True
+        ctrl.page_run = 1
+        ctrl.model.last_snapshot_monotonic = clock.monotonic()
+        ctrl.model.decoder._schema_verified = True
+        ctrl.model.decoder.reported_identity = ctrl.model.decoder.expected_identity
+
+        self.assertTrue(ctrl.verify_page_identity())
+        req_id = ctrl.page_identity_request_id
+        # A late identity reply carrying an older request_id in the same run is ignored.
+        ctrl.note_ecu_identity(sources.EcuIdentity(1, ("1JK08A",), request_id=req_id - 1))
+        self.assertTrue(ctrl.page_identity_pending)
+        self.assertIsNone(ctrl.page_rom)
+
+        ctrl.note_ecu_identity(sources.EcuIdentity(1, ("1JK08A",), request_id=req_id))
+        self.assertFalse(ctrl.page_identity_pending)
+        self.assertEqual(ctrl.page_rom, "JK08A")
+        self.assertIsNotNone(ctrl.page_lease_id)
+
 
 class ControllerSessionsAndSnapshotTest(unittest.TestCase):
     @staticmethod

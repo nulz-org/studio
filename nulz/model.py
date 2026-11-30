@@ -643,6 +643,10 @@ class DashboardModel:
             self.engineering.pop(can_telemetry.engineering_key(name), None)
 
     @property
+    def configuration_field(self):
+        return self._configuration_field
+
+    @property
     def page_configuration_id(self):
         """The configuration ID that the verified dynamic page echoes, or
         None."""
