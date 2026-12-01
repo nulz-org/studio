@@ -313,7 +313,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
 
                 dlg2 = SettingsDialog(
                     theme="dark",
-                    ui_rate=30,
+                    logs_dir=str(root / "logs"),
+                    show_fps_overlay=False,
                     channel="PCAN_USBBUS2",
                     can_id=0x6F2,
                     ack=False,
@@ -322,11 +323,12 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     record_trc=True,
                     parent=win,
                 )
-                idx60 = dlg2.ui_rate_combo.findData(60)
-                dlg2.ui_rate_combo.setCurrentIndex(idx60)
+                dlg2.fps_check.setChecked(True)
                 dlg2._on_apply()
                 self.assertIsNotNone(dlg2.result_value)
                 self.assertEqual(dlg2.result_value.ui_rate, 60)
+                self.assertEqual(dlg2.result_value.logs_dir, str(root / "logs"))
+                self.assertTrue(dlg2.result_value.show_fps_overlay)
                 self.assertEqual(dlg2.result_value.can_id, 0x6F2)
 
                 # Load replay and verify ReplayTransportBar + EventsDialog + ExportLoopDialog.

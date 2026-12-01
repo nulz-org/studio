@@ -5,14 +5,17 @@ from __future__ import annotations
 import math
 from typing import Callable
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen, QPolygonF, QWheelEvent
 from PySide6.QtWidgets import (
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMenu,
     QPushButton,
+    QScrollArea,
     QStackedWidget,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -156,11 +159,11 @@ class _Rom3DSurfaceCanvas(QWidget):
         rz = cz * cos_p - ry * sin_p
         depth = cz * sin_p + ry * cos_p
 
-        scale = min(w, h) * 0.34 * self._zoom
+        scale = min(w, h) * 0.24 * self._zoom
         if self._projection == "persp":
             persp = 3.2 / max(1.2, 3.2 - depth * 0.85)
             scale *= persp
-        return QPointF(w * 0.5 + rx * scale, h * 0.56 - rz * scale)
+        return QPointF(w * 0.56 + rx * scale, h * 0.46 - rz * scale)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         dy = event.angleDelta().y()
@@ -351,8 +354,114 @@ class _Rom3DSurfaceCanvas(QWidget):
         vmin = min(vals) if vals else 0.0
         vmax = max(vals) if vals else 1.0
         vspan = (vmax - vmin) if abs(vmax - vmin) > 1e-9 else 1.0
+        scaling = tbl.scaling or ScalingDef()
+        unit = scaling.units or ""
+        x_vals = session.read_axis_values_cached(tbl.id, "x")
+        y_vals = session.read_axis_values_cached(tbl.id, "y")
+
+        def _fmt_ax(ax, values, idx: int) -> str:
+            if ax is not None and 0 <= idx < len(values) and isinstance(values[idx], (int, float)):
+                return ax.scaling.format_value(values[idx])
+            return str(idx)
 
         w, h = float(self.width()), float(self.height())
+        # Base floor grid (z = 0) matching prototype 3D surface stage.
+        floor_pen = QPen(QColor(t.thin), 0.9)
+        painter.setPen(floor_pen)
+        grid_steps = 4
+        for gi in range(grid_steps + 1):
+            gf = gi / grid_steps
+            painter.drawLine(
+                self._project_point(gf, 0.0, 0.0, w, h),
+                self._project_point(gf, 1.0, 0.0, w, h),
+            )
+            painter.drawLine(
+                self._project_point(0.0, gf, 0.0, w, h),
+                self._project_point(1.0, gf, 0.0, w, h),
+            )
+
+        # Colored 3D coordinate axes (Z neutral, Y orange, X cyan) with tick values and captions.
+        z0 = self._project_point(0.0, 0.0, 0.0, w, h)
+        z_mid = self._project_point(0.0, 0.0, 0.5, w, h)
+        z1 = self._project_point(0.0, 0.0, 1.0, w, h)
+        y1 = self._project_point(0.0, 1.0, 0.0, w, h)
+        x1 = self._project_point(1.0, 1.0, 0.0, w, h)
+
+        # Z axis vertical rule + 3 ticks.
+        painter.setPen(QPen(QColor(t.muted), 1.1))
+        painter.drawLine(z0, z1)
+        painter.setFont(rom_mono_font(9, bold=False))
+        z_mid_val = 0.5 * (vmin + vmax)
+        z_ticks = (
+            (z1, f"{scaling.format_value(vmax)} {unit}".strip()),
+            (z_mid, scaling.format_value(z_mid_val)),
+            (z0, scaling.format_value(vmin)),
+        )
+        for zpt, ztxt in z_ticks:
+            painter.setPen(QPen(QColor(t.muted), 1.0))
+            painter.drawLine(QPointF(zpt.x() - 4.0, zpt.y()), zpt)
+            painter.setPen(QColor(t.soft))
+            tw = painter.fontMetrics().horizontalAdvance(ztxt)
+            painter.drawText(
+                QRectF(zpt.x() - tw - 8.0, zpt.y() - 7.0, tw + 2.0, 14.0),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                ztxt,
+            )
+
+        # Orange Y axis (nx=0, ny=0..1, nz=0).
+        y_col = QColor(t.trace_orange)
+        painter.setPen(QPen(y_col, 1.6))
+        painter.drawLine(z0, y1)
+        y_mid_pt = self._project_point(0.0, 0.5, 0.0, w, h)
+        painter.setFont(rom_mono_font(9, bold=False))
+        painter.setPen(QColor(t.soft))
+        for ny_i, ypt in ((0, z0), (rows // 2, y_mid_pt), (rows - 1, y1)):
+            ytxt = _fmt_ax(tbl.y_axis, y_vals, ny_i)
+            tw = painter.fontMetrics().horizontalAdvance(ytxt)
+            painter.drawText(
+                QRectF(ypt.x() - tw - 6.0, ypt.y() + 2.0, tw + 4.0, 13.0),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                ytxt,
+            )
+        y_axis_name = tbl.y_axis.name if tbl.y_axis else "Y"
+        if tbl.y_axis and tbl.y_axis.scaling.units and tbl.y_axis.scaling.units not in y_axis_name:
+            y_axis_name = f"{y_axis_name} ({tbl.y_axis.scaling.units})"
+        painter.setFont(rom_mono_font(10, bold=True))
+        painter.setPen(y_col)
+        yw = painter.fontMetrics().horizontalAdvance(y_axis_name)
+        painter.drawText(
+            QRectF(y_mid_pt.x() - yw - 12.0, y_mid_pt.y() + 14.0, yw + 6.0, 15.0),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            y_axis_name,
+        )
+
+        # Cyan X axis (nx=0..1, ny=1, nz=0).
+        x_col = QColor(t.cyan)
+        painter.setPen(QPen(x_col, 1.6))
+        painter.drawLine(y1, x1)
+        x_mid_pt = self._project_point(0.5, 1.0, 0.0, w, h)
+        painter.setFont(rom_mono_font(9, bold=False))
+        painter.setPen(QColor(t.soft))
+        for nx_i, xpt in ((0, y1), (cols // 2, x_mid_pt), (cols - 1, x1)):
+            xtxt = _fmt_ax(tbl.x_axis, x_vals, nx_i)
+            tw = painter.fontMetrics().horizontalAdvance(xtxt)
+            painter.drawText(
+                QRectF(xpt.x() + 5.0, xpt.y() + 2.0, tw + 4.0, 13.0),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                xtxt,
+            )
+        x_axis_name = tbl.x_axis.name if tbl.x_axis else "X"
+        if tbl.x_axis and tbl.x_axis.scaling.units and tbl.x_axis.scaling.units not in x_axis_name:
+            x_axis_name = f"{x_axis_name} ({tbl.x_axis.scaling.units})"
+        painter.setFont(rom_mono_font(10, bold=True))
+        painter.setPen(x_col)
+        xw = painter.fontMetrics().horizontalAdvance(x_axis_name)
+        painter.drawText(
+            QRectF(x_mid_pt.x() + 10.0, x_mid_pt.y() + 14.0, xw + 6.0, 15.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            x_axis_name,
+        )
+
         pts: list[list[QPointF]] = []
         self._projected_nodes.clear()
         for r in range(rows):
@@ -384,15 +493,15 @@ class _Rom3DSurfaceCanvas(QWidget):
                 quads.append((sort_y, (avg_val - vmin) / vspan, poly))
         quads.sort(key=lambda item: item[0])
 
-        wire_pen = QPen(QColor(t.line), 0.8)
+        wire_pen = QPen(QColor("#181b20" if t.is_dark else t.line), 0.75)
         for _sy, norm_v, poly in quads:
             fill = heatmap_color(norm_v, t)
-            fill.setAlpha(215)
+            fill.setAlpha(225)
             painter.setBrush(fill)
             painter.setPen(wire_pen)
             painter.drawPolygon(poly)
 
-        # Draw selected and hovered vertices.
+        # Draw selected and hovered vertices (prototype blue-ring white handle).
         sel_cells = self._selected_set()
         anchor = self._anchor_cell()
         for cell in sel_cells:
@@ -400,20 +509,25 @@ class _Rom3DSurfaceCanvas(QWidget):
             if scr is None:
                 continue
             is_anchor = cell == anchor or cell == self._edit_node
-            painter.setPen(QPen(QColor(t.amber if is_anchor else t.cyan), 1.6))
-            painter.setBrush(QColor(t.amber if is_anchor else t.cyan))
-            r_px = 4.2 if is_anchor else 3.0
-            painter.drawEllipse(scr, r_px, r_px)
+            if is_anchor:
+                painter.setPen(QPen(QColor("#ffffff"), 1.8))
+                painter.setBrush(QColor(t.trace_blue))
+                painter.drawEllipse(scr, 4.8, 4.8)
+            else:
+                painter.setPen(QPen(QColor(t.cyan), 1.4))
+                painter.setBrush(QColor(t.cyan))
+                painter.drawEllipse(scr, 3.0, 3.0)
 
         if self._hover_node is not None and self._hover_node != self._edit_node:
             hscr = self._projected_nodes.get(self._hover_node)
             if hscr is not None:
-                painter.setPen(QPen(QColor(t.text), 1.6))
+                painter.setPen(QPen(QColor("#ffffff" if t.is_dark else t.text), 1.6))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawEllipse(hscr, 5.5, 5.5)
+                painter.drawEllipse(hscr, 6.0, 6.0)
 
+        # Live operating point + pink trail on the 3D surface.
         tracker = self._get_tracker()
-        hud = f"{self._projection.upper()} \u00b7 {self._mode.upper()} \u00b7 {int(round(self._zoom * 100))}% \u00b7 [{vmin:.1f} .. {vmax:.1f}]"
+        live_line = ""
         if tracker.session is session:
             state = tracker.state_for(tbl.id)
             if state.fx is not None and state.fy is not None and state.interpolated_output is not None:
@@ -424,35 +538,28 @@ class _Rom3DSurfaceCanvas(QWidget):
                     nz = (state.interpolated_output - vmin) / vspan
                     trail_pts.append(self._project_point(nx, ny, nz, w, h))
                 if len(trail_pts) >= 2:
-                    painter.setPen(QPen(QColor(t.cyan), 2.0))
+                    painter.setPen(QPen(QColor("#f46b92"), 2.0))
                     for i in range(len(trail_pts) - 1):
                         painter.drawLine(trail_pts[i], trail_pts[i + 1])
                 lx = state.fx / max(1, cols - 1)
                 ly = state.fy / max(1, rows - 1)
                 lz = (state.interpolated_output - vmin) / vspan
                 lp = self._project_point(lx, ly, lz, w, h)
-                painter.setPen(QPen(QColor(t.green), 2.0))
-                painter.setBrush(QColor(t.green))
-                painter.drawEllipse(lp, 4.5, 4.5)
-                hud += f" \u00b7 Live Z={state.interpolated_output:.2f}"
+                painter.setPen(QPen(QColor("#101216"), 1.6))
+                painter.setBrush(QColor(t.trace_cyan))
+                painter.drawEllipse(lp, 4.8, 4.8)
+                x_u = f" {tbl.x_axis.scaling.units}" if (tbl.x_axis and tbl.x_axis.scaling.units) else ""
+                y_u = f" {tbl.y_axis.scaling.units}" if (tbl.y_axis and tbl.y_axis.scaling.units) else ""
+                xv_s = f"{state.x_val:.0f}{x_u}" if state.x_val is not None else "--"
+                yv_s = f"{state.y_val:.1f}{y_u}" if state.y_val is not None else "--"
+                live_line = f"Live: {xv_s} \u00b7 {yv_s} -> {scaling.format_value(state.interpolated_output)}"
 
         # Floating drag tooltip near edited vertex.
         if self._edit_node is not None:
             er, ec = self._edit_node
             escr = self._projected_nodes.get(self._edit_node)
-            scaling = tbl.scaling or ScalingDef()
-            x_vals = session.read_axis_values_cached(tbl.id, "x")
-            y_vals = session.read_axis_values_cached(tbl.id, "y")
-            xv = (
-                tbl.x_axis.scaling.format_value(x_vals[ec])
-                if (tbl.x_axis and ec < len(x_vals) and isinstance(x_vals[ec], (int, float)))
-                else str(ec)
-            )
-            yv = (
-                tbl.y_axis.scaling.format_value(y_vals[er])
-                if (tbl.y_axis and er < len(y_vals) and isinstance(y_vals[er], (int, float)))
-                else str(er)
-            )
+            xv = _fmt_ax(tbl.x_axis, x_vals, ec)
+            yv = _fmt_ax(tbl.y_axis, y_vals, er)
             cur_v = mat[er][ec]
             n_cells = len(self._edit_start_vals)
             suffix = f" ({n_cells} cells)" if n_cells > 1 else ""
@@ -469,15 +576,45 @@ class _Rom3DSurfaceCanvas(QWidget):
                 painter.setPen(QColor(t.amber))
                 painter.drawText(trect, Qt.AlignmentFlag.AlignCenter, tip)
 
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setFont(rom_mono_font(9, bold=False))
-        painter.setPen(QColor(t.soft))
-        painter.drawText(QRectF(8, 4, w - 16, 18), Qt.AlignmentFlag.AlignLeft, hud)
+        # Prototype top-left inspector info box (Y, X, Value, Live).
+        focus_cell = self._edit_node or self._hover_node or anchor or (0, 0)
+        fr = max(0, min(rows - 1, focus_cell[0]))
+        fc = max(0, min(cols - 1, focus_cell[1]))
+        info_rows: list[tuple[QColor, str]] = [
+            (y_col, f"{y_axis_name}: {_fmt_ax(tbl.y_axis, y_vals, fr)}"),
+            (x_col, f"{x_axis_name}: {_fmt_ax(tbl.x_axis, x_vals, fc)}"),
+            (QColor(t.text), f"Value ({unit}): {scaling.format_value(mat[fr][fc])}" if unit else f"Value: {scaling.format_value(mat[fr][fc])}"),
+        ]
+        if live_line:
+            info_rows.append((QColor(t.trace_cyan), live_line))
+        painter.setFont(rom_mono_font(10, bold=True))
+        fm_info = painter.fontMetrics()
+        box_w = max(fm_info.horizontalAdvance(txt) for _c, txt in info_rows) + 18.0
+        box_h = len(info_rows) * 16.0 + 10.0
+        info_rect = QRectF(10.0, 8.0, min(box_w, max(120.0, w * 0.48)), box_h)
+        bg_box = QColor(t.bg)
+        bg_box.setAlpha(215)
+        painter.setBrush(bg_box)
+        painter.setPen(QPen(QColor(t.line), 1.0))
+        painter.drawRoundedRect(info_rect, 2.0, 2.0)
+        for i, (col, txt) in enumerate(info_rows):
+            painter.setPen(col)
+            painter.drawText(
+                QRectF(info_rect.left() + 8.0, info_rect.top() + 5.0 + i * 16.0, info_rect.width() - 14.0, 16.0),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                txt,
+            )
 
-        hint_txt = "Drag: Orbit \u00b7 Shift+Drag: Edit Z \u00b7 Wheel: Zoom \u00b7 P: Proj \u00b7 E: Mode \u00b7 DblClick: Math"
-        painter.setFont(rom_mono_font(8, bold=False))
+        # Prototype bottom-left bordered shortcut hint bar.
+        hint_txt = "Drag handle / Shift+drag edit \u00b7 Drag orbit \u00b7 Dbl-click math \u00b7 Wheel zoom \u00b7 P proj \u00b7 K table"
+        painter.setFont(rom_mono_font(9, bold=False))
+        hw = min(w - 20.0, painter.fontMetrics().horizontalAdvance(hint_txt) + 16.0)
+        hrect = QRectF(10.0, h - 25.0, hw, 18.0)
+        painter.setBrush(bg_box)
+        painter.setPen(QPen(QColor(t.line), 1.0))
+        painter.drawRoundedRect(hrect, 2.0, 2.0)
         painter.setPen(QColor(t.muted))
-        painter.drawText(QRectF(8, h - 16, w - 16, 14), Qt.AlignmentFlag.AlignRight, hint_txt)
+        painter.drawText(hrect.adjusted(7, 0, -7, 0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, hint_txt)
         painter.end()
 
 
@@ -500,9 +637,20 @@ class Rom3DWidgetCard(WidgetCardBase):
         self._get_catalog = get_catalog
         self._on_rom_edited = on_rom_edited
         self._table_id = str(spec.options.get("table_id", ""))
+        self._fit_to_card: bool = bool(spec.options.get("fit_to_card", False))
         self._hit_cycle = ("hits", "avg", "off")
         self._hit_idx = 0
         self._last_meta_sig: tuple | None = None
+
+        # Table help (?) badge next to card title (matching prototype).
+        self._title_help_btn = QPushButton("?", self._header)
+        self._title_help_btn.setFixedSize(15, 15)
+        self._title_help_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._title_help_btn.clicked.connect(self._show_table_help)
+        self._title_help_btn.hide()
+        hdr_layout = self._header.layout()
+        if hdr_layout is not None:
+            hdr_layout.insertWidget(1, self._title_help_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         vbox = QVBoxLayout(self.body)
         vbox.setContentsMargins(0, 0, 0, 0)
@@ -510,8 +658,8 @@ class Rom3DWidgetCard(WidgetCardBase):
 
         self._toolbar_wrap = QWidget(self.body)
         bar = QHBoxLayout(self._toolbar_wrap)
-        bar.setContentsMargins(6, 3, 6, 3)
-        bar.setSpacing(3)
+        bar.setContentsMargins(6, 4, 6, 4)
+        bar.setSpacing(4)
 
         self.surface_btn = QPushButton("3D", self._toolbar_wrap)
         self.surface_btn.setObjectName("RomTbBtn")
@@ -550,27 +698,13 @@ class Rom3DWidgetCard(WidgetCardBase):
         self.hits_btn.clicked.connect(self._cycle_hits)
         bar.addWidget(self.hits_btn)
 
-        self.proj_btn = QPushButton("Persp", self._toolbar_wrap)
-        self.proj_btn.setObjectName("RomTbBtn")
-        self.proj_btn.setCheckable(True)
-        self.proj_btn.setToolTip("Toggle Perspective / Isometric projection")
-        self.proj_btn.toggled.connect(self._on_proj_toggled)
-        self.proj_btn.hide()
-        bar.addWidget(self.proj_btn)
-
-        self.edit_mode_btn = QPushButton("Orbit", self._toolbar_wrap)
-        self.edit_mode_btn.setObjectName("RomTbBtn")
-        self.edit_mode_btn.setCheckable(True)
-        self.edit_mode_btn.setToolTip("Toggle Orbit / Edit Z drag mode (E)")
-        self.edit_mode_btn.toggled.connect(self._on_edit_mode_toggled)
-        self.edit_mode_btn.hide()
-        bar.addWidget(self.edit_mode_btn)
-
-        self.reset_cam_btn = QPushButton("Reset", self._toolbar_wrap)
-        self.reset_cam_btn.setObjectName("RomTbBtn")
-        self.reset_cam_btn.setToolTip("Reset 3D camera orbit and zoom (R)")
-        self.reset_cam_btn.hide()
-        bar.addWidget(self.reset_cam_btn)
+        self.fit_btn = QPushButton("Fit", self._toolbar_wrap)
+        self.fit_btn.setObjectName("RomTbBtn")
+        self.fit_btn.setCheckable(True)
+        self.fit_btn.setChecked(self._fit_to_card)
+        self.fit_btn.setToolTip("Scale table to fit card instead of scrolling")
+        self.fit_btn.toggled.connect(self._on_fit_toggled)
+        bar.addWidget(self.fit_btn)
 
         bar.addStretch(1)
 
@@ -593,22 +727,36 @@ class Rom3DWidgetCard(WidgetCardBase):
         self._caption_wrap = QWidget(self.body)
         cap = QHBoxLayout(self._caption_wrap)
         cap.setContentsMargins(8, 2, 8, 2)
-        cap.setSpacing(6)
+        cap.setSpacing(5)
         self._cap_left = QLabel("", self._caption_wrap)
         self._cap_right = QLabel("", self._caption_wrap)
+        self._x_help_btn = QPushButton("?", self._caption_wrap)
+        self._x_help_btn.setFixedSize(15, 15)
+        self._x_help_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._x_help_btn.clicked.connect(self._show_x_axis_help)
         cap.addWidget(self._cap_left, 1)
         cap.addWidget(self._cap_right)
+        cap.addWidget(self._x_help_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         vbox.addWidget(self._caption_wrap)
 
         self.stack = QStackedWidget(self.body)
-        self.table_canvas = _RomTableCanvas(get_session, get_tracker, self._table_id, self.stack)
+
+        # Table page wrapped in a QScrollArea for optional overscroll vs fit-to-card scaling.
+        self._table_scroll = QScrollArea(self.stack)
+        self._table_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._table_scroll.setWidgetResizable(self._fit_to_card)
+        self._table_scroll.viewport().installEventFilter(self)
+
+        self.table_canvas = _RomTableCanvas(get_session, get_tracker, self._table_id, self._table_scroll)
         self.table_canvas.edited.connect(self._handle_edited)
         self.table_canvas.math_requested.connect(self.open_math_dialog)
         self.table_canvas.axis_setup_requested.connect(self.open_axis_dialog)
         self.table_canvas.view_toggle_requested.connect(self._toggle_surface_view)
         self.table_canvas.projection_requested.connect(self._apply_projection_from_menu)
         self.table_canvas.overlay_changed.connect(self._sync_buttons_from_canvas)
+        self._table_scroll.setWidget(self.table_canvas)
 
+        # 3D Surface page with prototype top-right segmented overlay: [Orbit|Edit] [Persp|Iso] [Reset].
         self.surface_canvas = _Rom3DSurfaceCanvas(
             get_session,
             get_tracker,
@@ -626,15 +774,58 @@ class Rom3DWidgetCard(WidgetCardBase):
             lambda: self.edit_mode_btn.setChecked(not self.edit_mode_btn.isChecked())
         )
         self.surface_canvas.view_toggle_requested.connect(self._toggle_surface_view)
-        self.reset_cam_btn.clicked.connect(self.surface_canvas.reset_camera)
 
-        self.stack.addWidget(self.table_canvas)
+        self._cam_overlay = QWidget(self.surface_canvas)
+        cam_row = QHBoxLayout(self._cam_overlay)
+        cam_row.setContentsMargins(0, 0, 0, 0)
+        cam_row.setSpacing(6)
+
+        # Orbit | Edit segmented pair
+        mode_seg = QHBoxLayout()
+        mode_seg.setSpacing(0)
+        self._orbit_seg_btn = QPushButton("Orbit", self._cam_overlay)
+        self._orbit_seg_btn.setFixedHeight(22)
+        self._orbit_seg_btn.clicked.connect(lambda: self.edit_mode_btn.setChecked(False))
+        self.edit_mode_btn = QPushButton("Edit", self._cam_overlay)
+        self.edit_mode_btn.setCheckable(True)
+        self.edit_mode_btn.setFixedHeight(22)
+        self.edit_mode_btn.setToolTip("Toggle Orbit / Edit Z drag mode (E)")
+        self.edit_mode_btn.toggled.connect(self._on_edit_mode_toggled)
+        mode_seg.addWidget(self._orbit_seg_btn)
+        mode_seg.addWidget(self.edit_mode_btn)
+        cam_row.addLayout(mode_seg)
+
+        # Persp | Iso segmented pair
+        proj_seg = QHBoxLayout()
+        proj_seg.setSpacing(0)
+        self._persp_seg_btn = QPushButton("Persp", self._cam_overlay)
+        self._persp_seg_btn.setFixedHeight(22)
+        self._persp_seg_btn.clicked.connect(lambda: self.proj_btn.setChecked(False))
+        self.proj_btn = QPushButton("Iso", self._cam_overlay)
+        self.proj_btn.setCheckable(True)
+        self.proj_btn.setFixedHeight(22)
+        self.proj_btn.setToolTip("Toggle Perspective / Isometric projection (P)")
+        self.proj_btn.toggled.connect(self._on_proj_toggled)
+        proj_seg.addWidget(self._persp_seg_btn)
+        proj_seg.addWidget(self.proj_btn)
+        cam_row.addLayout(proj_seg)
+
+        self.reset_cam_btn = QPushButton("Reset", self._cam_overlay)
+        self.reset_cam_btn.setFixedHeight(22)
+        self.reset_cam_btn.setToolTip("Reset 3D camera orbit and zoom (R)")
+        self.reset_cam_btn.clicked.connect(self.surface_canvas.reset_camera)
+        cam_row.addWidget(self.reset_cam_btn)
+        self._cam_overlay.adjustSize()
+        self.surface_canvas.installEventFilter(self)
+
+        self.stack.addWidget(self._table_scroll)
         self.stack.addWidget(self.surface_canvas)
         vbox.addWidget(self.stack, 1)
 
         self._sync_tb_styles()
         self._ensure_watched()
         self._update_meta()
+        self._sync_table_canvas_size()
 
     def set_view_mode(self, mode: TableViewMode) -> None:
         self.table_canvas.set_view_mode(mode)
@@ -650,6 +841,7 @@ class Rom3DWidgetCard(WidgetCardBase):
             self._toggle_surface_view,
         )
         for label, checked, cb in (
+            ("Fit Table to Card (Scale)", self._fit_to_card, self.fit_btn.setChecked),
             ("Colour Gradient\tH", self.table_canvas._gradient, self.table_canvas.set_gradient),
             ("Reverse Load Axis", self.table_canvas._reverse_y, self.table_canvas.set_reverse_y),
             ("Logged Value Cross Hairs", self.table_canvas._crosshair, self.table_canvas.set_crosshair),
@@ -703,8 +895,78 @@ class Rom3DWidgetCard(WidgetCardBase):
         set_tb_active(self.cross_btn, self.cross_btn.isChecked())
         set_tb_active(self.trail_btn, self.trail_btn.isChecked())
         set_tb_active(self.hits_btn, self._hit_cycle[self._hit_idx] != "off")
-        set_tb_active(self.proj_btn, self.proj_btn.isChecked())
-        set_tb_active(self.edit_mode_btn, self.edit_mode_btn.isChecked())
+        set_tb_active(self.fit_btn, self.fit_btn.isChecked())
+        self._style_cam_overlay()
+
+    def _style_cam_overlay(self) -> None:
+        t = self._theme
+        is_edit = self.edit_mode_btn.isChecked()
+        is_iso = self.proj_btn.isChecked()
+
+        def _seg_css(active: bool) -> str:
+            bot = t.cyan if active else t.line
+            fg = t.cyan if active else t.muted
+            return (
+                f"background-color: {t.bg}; color: {fg}; border: 1px solid {t.line}; "
+                f"border-bottom: 2px solid {bot}; border-radius: 0; padding: 0 8px; "
+                f"font-family: {MONO_CSS}; font-size: 10px; font-weight: 600;"
+            )
+
+        self._orbit_seg_btn.setStyleSheet(_seg_css(not is_edit))
+        self.edit_mode_btn.setStyleSheet(_seg_css(is_edit))
+        self._persp_seg_btn.setStyleSheet(_seg_css(not is_iso))
+        self.proj_btn.setStyleSheet(_seg_css(is_iso))
+        self.reset_cam_btn.setStyleSheet(
+            f"background-color: {t.bg}; color: {t.text}; border: 1px solid {t.line}; "
+            f"border-radius: 2px; padding: 0 8px; font-family: {MONO_CSS}; font-size: 10px; font-weight: 600;"
+        )
+        self._cam_overlay.adjustSize()
+        self._position_cam_overlay()
+
+    def _position_cam_overlay(self) -> None:
+        w = self.surface_canvas.width()
+        ow = self._cam_overlay.width()
+        self._cam_overlay.move(max(8, w - ow - 10), 8)
+        self._cam_overlay.raise_()
+
+    def _on_fit_toggled(self, checked: bool) -> None:
+        self._fit_to_card = bool(checked)
+        self._table_scroll.setWidgetResizable(self._fit_to_card)
+        self._sync_table_canvas_size()
+        self._sync_tb_styles()
+        opts = dict(self.spec.options)
+        if opts.get("fit_to_card") != self._fit_to_card:
+            opts["fit_to_card"] = self._fit_to_card
+            self.options_updated.emit(self.spec.id, opts)
+
+    def _sync_table_canvas_size(self) -> None:
+        if self._fit_to_card:
+            self.table_canvas.setMinimumSize(0, 0)
+            self.table_canvas.setMaximumSize(16777215, 16777215)
+            return
+        vp = self._table_scroll.viewport()
+        pref_w, pref_h = self.table_canvas.preferred_size()
+        target_w = max(vp.width(), pref_w)
+        target_h = max(vp.height(), pref_h)
+        self.table_canvas.setFixedSize(target_w, target_h)
+
+    def eventFilter(self, obj, event) -> bool:
+        if event.type() == QEvent.Type.Resize:
+            if obj is self._table_scroll.viewport():
+                self._sync_table_canvas_size()
+            elif obj is self.surface_canvas:
+                self._position_cam_overlay()
+        return super().eventFilter(obj, event)
+
+    def _show_table_help(self) -> None:
+        tip = self._title_help_btn.toolTip()
+        if tip:
+            QToolTip.showText(self._title_help_btn.mapToGlobal(QPoint(0, 16)), tip, self._title_help_btn)
+
+    def _show_x_axis_help(self) -> None:
+        tip = self._x_help_btn.toolTip()
+        if tip:
+            QToolTip.showText(self._x_help_btn.mapToGlobal(QPoint(0, 16)), tip, self._x_help_btn)
 
     def _on_heat_toggled(self, checked: bool) -> None:
         self.table_canvas.set_gradient(checked)
@@ -727,13 +989,11 @@ class Rom3DWidgetCard(WidgetCardBase):
 
     def _on_proj_toggled(self, checked: bool) -> None:
         proj = "iso" if checked else "persp"
-        self.proj_btn.setText("Iso" if checked else "Persp")
         self.surface_canvas.set_projection(proj)
         self.table_canvas.set_projection_state(proj)
         self._sync_tb_styles()
 
     def _on_edit_mode_toggled(self, checked: bool) -> None:
-        self.edit_mode_btn.setText("Edit Z" if checked else "Orbit")
         self.surface_canvas.set_interaction_mode("edit" if checked else "orbit")
         self._sync_tb_styles()
 
@@ -750,12 +1010,12 @@ class Rom3DWidgetCard(WidgetCardBase):
         self.surface_btn.setText("Table" if checked else "3D")
         self.stack.setCurrentIndex(1 if checked else 0)
         self._caption_wrap.setVisible(not checked)
-        self.proj_btn.setVisible(checked)
-        self.edit_mode_btn.setVisible(checked)
-        self.reset_cam_btn.setVisible(checked)
+        self.fit_btn.setVisible(not checked)
         if checked:
+            self._position_cam_overlay()
             self.surface_canvas.setFocus()
         else:
+            self._sync_table_canvas_size()
             self.table_canvas.setFocus()
         self._sync_tb_styles()
 
@@ -813,6 +1073,35 @@ class Rom3DWidgetCard(WidgetCardBase):
             x_name = f"{x_name} ({tbl.x_axis.scaling.units})"
         self._cap_left.setText(cap_l)
         self._cap_right.setText(x_name)
+
+        # Populate table & X-axis (?) help tooltips.
+        tbl_parts = [f"{tbl.name} ({tbl.rows}x{tbl.cols} {tbl.storage_type})"]
+        if isinstance(tbl.address, int):
+            tbl_parts.append(f"ROM 0x{tbl.address:06X}" + (f" \u00b7 Unit: {unit}" if unit else ""))
+        if tbl.description:
+            tbl_parts.append(tbl.description)
+        self._title_help_btn.setToolTip("\n".join(tbl_parts))
+        self._title_help_btn.show()
+
+        if tbl.x_axis is not None:
+            ax = tbl.x_axis
+            x_parts = [f"X Axis: {ax.name}" + (f" ({ax.scaling.units})" if ax.scaling.units else "")]
+            ax_desc = getattr(ax, "description", "")
+            if ax_desc:
+                x_parts.append(ax_desc)
+            if ax.address is not None:
+                x_parts.append(f"ROM 0x{ax.address:06X} \u00b7 {ax.length} breakpoints ({ax.storage_type})")
+            else:
+                x_parts.append(f"Static axis \u00b7 {ax.length} breakpoints")
+            if tracker.session is session:
+                b = tracker.binding_for(tbl.id)
+                if b.x_channel:
+                    x_parts.append(f"Live channel: {b.x_channel}")
+            self._x_help_btn.setToolTip("\n".join(x_parts))
+            self._x_help_btn.show()
+        else:
+            self._x_help_btn.hide()
+        self._sync_table_canvas_size()
 
         if vm != "current":
             pill_txt = {"compare": "CMP", "delta": "DELTA", "pct_diff": "%DIFF"}.get(vm, vm)
@@ -874,6 +1163,13 @@ class Rom3DWidgetCard(WidgetCardBase):
         cap_style = f"color: {theme.soft}; font-family: {MONO_CSS}; font-size: 10px;"
         self._cap_left.setStyleSheet(cap_style)
         self._cap_right.setStyleSheet(cap_style)
+        help_css = (
+            f"color: {theme.muted}; border: 1px solid {theme.line}; border-radius: 7px; "
+            f"background: transparent; font-family: {MONO_CSS}; font-size: 9px; font-weight: 700; padding: 0;"
+        )
+        self._title_help_btn.setStyleSheet(help_css)
+        self._x_help_btn.setStyleSheet(help_css)
+        self._style_cam_overlay()
         self.table_canvas.set_theme(theme)
         self.surface_canvas.set_theme(theme)
         self._last_meta_sig = None

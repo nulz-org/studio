@@ -27,10 +27,13 @@ class ExportLoopDialog(QDialog):
     def __init__(
         self,
         controller: DashboardController,
+        *,
+        default_dir: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.controller = controller
+        self._default_dir = default_dir.strip()
         self.setWindowTitle("Export Loop")
         self.setMinimumWidth(480)
         self.exported_path: Path | None = None
@@ -109,7 +112,8 @@ class ExportLoopDialog(QDialog):
         name = Path(
             replay_excerpt.default_name(self._source_path, self._start, self._stop)
         ).with_suffix(suffix)
-        self.path_edit.setText(str(self._source_path.with_name(name.name)))
+        base_dir = Path(self._default_dir) if self._default_dir and Path(self._default_dir).exists() else self._source_path.parent
+        self.path_edit.setText(str(base_dir / name.name))
 
     def _browse(self) -> None:
         suffix = self.selected_suffix()

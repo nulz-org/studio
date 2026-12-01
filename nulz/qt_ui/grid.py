@@ -85,6 +85,7 @@ class WorkspaceGridCanvas(QWidget):
     edit_widget_requested = Signal(str)
     duplicate_widget_requested = Signal(str)
     remove_widget_requested = Signal(str)
+    quick_close_widget_requested = Signal(str)
     channel_dropped_on_widget = Signal(str, str, QPoint)
     channel_dropped_on_canvas = Signal(str, int, int)
     widget_options_updated = Signal(str, dict)
@@ -114,6 +115,7 @@ class WorkspaceGridCanvas(QWidget):
         self._drag_initial_widgets: list[WidgetSpec] = []
         self._drag_preview_rects: dict[str, GridRect] | None = None
         self._drag_mode: str = ""  # "move" | "resize"
+        self._resize_edge: str = "br"
         self._swap_target_id: str | None = None
         self._last_pointer_global: QPoint | None = None
 
@@ -186,6 +188,7 @@ class WorkspaceGridCanvas(QWidget):
             card.edit_requested.connect(self.edit_widget_requested.emit)
             card.duplicate_requested.connect(self.duplicate_widget_requested.emit)
             card.remove_requested.connect(self.remove_widget_requested.emit)
+            card.quick_close_requested.connect(self.quick_close_widget_requested.emit)
             card.selected_changed.connect(self.select_widget)
             card.channel_dropped.connect(self.channel_dropped_on_widget.emit)
             card.options_updated.connect(self.widget_options_updated.emit)
@@ -234,6 +237,15 @@ class WorkspaceGridCanvas(QWidget):
         row = max(0, min(GRID_MAX_ROWS - 1, int((pos.y() - GRID_PAD_Y) / rh)))
         return col, row
 
+    @property
+    def selected_widget_id(self) -> str | None:
+        return self._selected_id
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.select_widget(None)
+        super().mousePressEvent(event)
+
     def _relayout_cards(self) -> None:
         cw = self._cell_w()
         rh = self._row_h()
@@ -252,7 +264,9 @@ class WorkspaceGridCanvas(QWidget):
             max_right = max(max_right, rect.right)
         vp = self._scroll_area.viewport()
         content_w = 2 * GRID_PAD_X + int(round(max_right * cw))
-        content_h = 2 * GRID_PAD_Y + int(round(max_bottom * rh))
+        # Always keep 300px of vertical overscroll room below the lowest widget.
+        overscroll_y = 300 if self._widgets else 0
+        content_h = 2 * GRID_PAD_Y + int(round(max_bottom * rh)) + overscroll_y
         width = max(vp.width(), content_w)
         height = max(vp.height(), content_h)
         self.setMinimumSize(width, height)
@@ -350,9 +364,12 @@ class WorkspaceGridCanvas(QWidget):
             self._drag_preview_rects = moved
             self._relayout_cards()
 
-    def _on_resize_started(self, widget_id: str, global_pos: QPoint) -> None:
+    def _on_resize_started(
+        self, widget_id: str, global_pos: QPoint, edge: str = "br"
+    ) -> None:
         self._drag_id = widget_id
         self._drag_mode = "resize"
+        self._resize_edge = edge or "br"
         self._drag_origin_global = global_pos
         self._last_pointer_global = global_pos
         self._drag_initial_widgets = list(self._widgets)
@@ -365,25 +382,50 @@ class WorkspaceGridCanvas(QWidget):
         self._last_pointer_global = global_pos
         cw = max(1.0, self._cell_w())
         rh = max(1.0, self._row_h())
-        dw_cells = round((global_pos.x() - self._drag_origin_global.x()) / cw)
-        dh_cells = round((global_pos.y() - self._drag_origin_global.y()) / rh)
+        dx_cells = round((global_pos.x() - self._drag_origin_global.x()) / cw)
+        dy_cells = round((global_pos.y() - self._drag_origin_global.y()) / rh)
         initial = next((w for w in self._drag_initial_widgets if w.id == widget_id), None)
         if initial is None:
             return
         spec = self._factory_registry.widget_registry.get(initial.type)
         min_w = spec.min_w if spec is not None else 4
         min_h = spec.min_h if spec is not None else 3
-        target_w = max(min_w, min(GRID_MAX_COLS - initial.x, initial.w + dw_cells))
-        target_h = max(min_h, min(GRID_MAX_ROWS - initial.y, initial.h + dh_cells))
+        edge = self._resize_edge
+
+        nx, ny, nw, nh = initial.x, initial.y, initial.w, initial.h
+        if "r" in edge:
+            nw = max(min_w, min(GRID_MAX_COLS - initial.x, initial.w + dx_cells))
+        if "l" in edge:
+            right_edge = initial.x + initial.w
+            nx = max(0, min(right_edge - min_w, initial.x + dx_cells))
+            nw = right_edge - nx
+        if "b" in edge:
+            nh = max(min_h, min(GRID_MAX_ROWS - initial.y, initial.h + dy_cells))
+        if "t" in edge:
+            bottom_edge = initial.y + initial.h
+            ny = max(0, min(bottom_edge - min_h, initial.y + dy_cells))
+            nh = bottom_edge - ny
+
         initial_rects = {w.id: w.rect for w in self._drag_initial_widgets}
-        resized = compute_resize_layout(
-            initial,
-            target_w,
-            target_h,
-            initial_rects,
-            self._drag_initial_widgets,
-            registry=self._factory_registry.widget_registry,
-        )
+        if nx == initial.x and ny == initial.y:
+            resized = compute_resize_layout(
+                initial,
+                nw,
+                nh,
+                initial_rects,
+                self._drag_initial_widgets,
+                registry=self._factory_registry.widget_registry,
+            )
+        else:
+            candidate = initial.with_rect(GridRect(nx, ny, nw, nh))
+            mod_rects = dict(initial_rects)
+            mod_rects[widget_id] = candidate.rect
+            mod_widgets = [
+                candidate if w.id == widget_id else w for w in self._drag_initial_widgets
+            ]
+            resized = compute_move_layout(
+                candidate, nx, ny, mod_rects, mod_widgets
+            )
         if resized is not None:
             self._drag_preview_rects = resized
             self._relayout_cards()
@@ -526,10 +568,11 @@ class WorkspaceGridCanvas(QWidget):
 
 
 class WorkspaceArea(QWidget):
-    """QScrollArea-hosted 28..112 adaptive grid and empty-workspace prompt."""
+    """QScrollArea-hosted 28..112 adaptive grid and empty-workspace / empty-tab prompts."""
 
     load_preset_requested = Signal()
     new_tab_requested = Signal()
+    add_widget_requested = Signal()
 
     def __init__(
         self,
@@ -539,6 +582,8 @@ class WorkspaceArea(QWidget):
         tab_bar: WorkspaceTabBar | None = None,
     ) -> None:
         super().__init__(parent)
+        self._theme: ThemeTokens = DARK_THEME
+        self._empty_tab_active: bool = False
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(0)
@@ -556,6 +601,37 @@ class WorkspaceArea(QWidget):
         self.scroll.setWidget(self.canvas)
         self.scroll.viewport().installEventFilter(self)
         self._layout.addWidget(self.scroll, 1)
+
+        # Empty-tab dashed prompt card centered over the canvas (does not intercept drag-and-drop).
+        self.empty_tab_banner = QFrame(self.canvas)
+        self.empty_tab_banner.setObjectName("EmptyTabBanner")
+        self.empty_tab_banner.setAcceptDrops(False)
+        eb_layout = QVBoxLayout(self.empty_tab_banner)
+        eb_layout.setContentsMargins(28, 22, 28, 22)
+        eb_layout.setSpacing(8)
+        eb_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_tab_title = QLabel('No widgets on "Tab" yet', self.empty_tab_banner)
+        self._empty_tab_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_tab_title.setStyleSheet("font-size: 13px; font-weight: 700; border: none;")
+        self._empty_tab_desc = QLabel(
+            "Add a gauge, time plot, signal table, bar group, or drag a channel from the Channels panel.",
+            self.empty_tab_banner,
+        )
+        self._empty_tab_desc.setProperty("role", "muted")
+        self._empty_tab_desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_tab_desc.setWordWrap(True)
+        self._empty_tab_desc.setStyleSheet("border: none;")
+        self.empty_tab_add_btn = QPushButton("Add the first widget", self.empty_tab_banner)
+        self.empty_tab_add_btn.setProperty("accent", "true")
+        self.empty_tab_add_btn.clicked.connect(self.add_widget_requested.emit)
+        eb_layout.addWidget(self._empty_tab_title)
+        eb_layout.addWidget(self._empty_tab_desc)
+        eb_btn_row = QHBoxLayout()
+        eb_btn_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        eb_btn_row.addWidget(self.empty_tab_add_btn)
+        eb_layout.addLayout(eb_btn_row)
+        self.empty_tab_banner.setFixedSize(370, 146)
+        self.empty_tab_banner.hide()
 
         self.empty_state = QFrame(self)
         empty_layout = QVBoxLayout(self.empty_state)
@@ -585,19 +661,54 @@ class WorkspaceArea(QWidget):
         empty_layout.addLayout(btn_row)
         self.empty_state.hide()
         self._layout.addWidget(self.empty_state, 1)
+        self._apply_empty_banner_theme()
+
+    def _apply_empty_banner_theme(self) -> None:
+        t = self._theme
+        self.empty_tab_banner.setStyleSheet(
+            f"QFrame#EmptyTabBanner {{ background-color: {t.bg}; "
+            f"border: 1px dashed {t.line}; border-radius: 4px; }}"
+        )
+        self._empty_tab_title.setStyleSheet(
+            f"color: {t.text}; font-size: 13px; font-weight: 700; border: none; background: transparent;"
+        )
+        self._empty_tab_desc.setStyleSheet(
+            f"color: {t.muted}; font-size: 11px; border: none; background: transparent;"
+        )
+
+    def _position_empty_tab_banner(self) -> None:
+        if not self._empty_tab_active:
+            self.empty_tab_banner.hide()
+            return
+        vp = self.scroll.viewport()
+        vw = max(self.empty_tab_banner.width() + 24, vp.width())
+        vh = max(self.empty_tab_banner.height() + 24, vp.height())
+        if self.canvas.height() < vh:
+            self.canvas.setFixedHeight(vh)
+        x = max(12, (vw - self.empty_tab_banner.width()) // 2)
+        y = max(24, (vh - self.empty_tab_banner.height()) // 2)
+        self.empty_tab_banner.move(x, y)
+        self.empty_tab_banner.show()
+        self.empty_tab_banner.raise_()
 
     def eventFilter(self, obj, event) -> bool:
         if obj is self.scroll.viewport() and event.type() == QEvent.Type.Resize:
             self.canvas.set_viewport_width(self.scroll.viewport().width())
+            self._position_empty_tab_banner()
         return super().eventFilter(obj, event)
 
     def set_theme(self, theme: ThemeTokens) -> None:
+        self._theme = theme
         self.canvas.set_theme(theme)
+        self.tab_bar.set_theme(theme)
+        self._apply_empty_banner_theme()
 
     def sync_workspace(self, workspace: Workspace) -> None:
         self.tab_bar.set_tabs(workspace.tabs, workspace.active_tab_id)
         active = workspace.active_tab
         if active is None:
+            self._empty_tab_active = False
+            self.empty_tab_banner.hide()
             self.scroll.hide()
             self.empty_state.show()
             self.canvas.set_widgets(())
@@ -606,7 +717,12 @@ class WorkspaceArea(QWidget):
             self.scroll.show()
             self.canvas.set_widgets(active.widgets)
             self.canvas.set_viewport_width(self.scroll.viewport().width())
+            self._empty_tab_active = len(active.widgets) == 0
+            if self._empty_tab_active:
+                self._empty_tab_title.setText(f'No widgets on "{active.name}" yet')
+            self._position_empty_tab_banner()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self.canvas.set_viewport_width(self.scroll.viewport().width())
+        self._position_empty_tab_banner()

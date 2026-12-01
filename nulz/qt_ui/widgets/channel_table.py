@@ -125,6 +125,8 @@ class ChannelTableWidgetCard(WidgetCardBase):
         self._last_show_header: bool | None = None
         self._last_row_h: int = -1
         self._col_widths: dict[int, int] = {}
+        self._user_resized_cols: set[int] = set()
+        self._programmatic_resize: bool = False
         self._rows_plan_key: tuple | None = None
         self._rows_plan: list[tuple[str, str, str | None]] = []
         self._cell_cache: dict[tuple[int, int], tuple] = {}
@@ -148,11 +150,18 @@ class ChannelTableWidgetCard(WidgetCardBase):
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._on_table_context_menu)
         self.table.cellClicked.connect(self._on_cell_clicked)
+        self.table.horizontalHeader().sectionResized.connect(self._on_section_resized)
         self.table.setStyleSheet(
             "QTableWidget { border: none; background: transparent; } "
-            "QTableWidget::item { padding: 0 5px; border: none; }"
+            "QTableWidget::item { padding: 0 3px; border: none; }"
         )
         layout.addWidget(self.table)
+
+    def _on_section_resized(self, logical_index: int, _old: int, new_size: int) -> None:
+        if self._programmatic_resize:
+            return
+        self._user_resized_cols.add(logical_index)
+        self._col_widths[logical_index] = new_size
 
     def set_theme(self, theme: ThemeTokens) -> None:
         super().set_theme(theme)
@@ -281,26 +290,33 @@ class ChannelTableWidgetCard(WidgetCardBase):
             self._last_headers = headers
             self._cell_cache.clear()
             self._col_widths.clear()
+            self._user_resized_cols.clear()
+            self.table.clearContents()
             self.table.setColumnCount(len(headers))
             self.table.setHorizontalHeaderLabels(list(headers))
             hdr = self.table.horizontalHeader()
             hdr.setStretchLastSection(False)
+            hdr.setMinimumSectionSize(28)
             hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
             base_widths = {
-                "Value": 66,
-                "B1": 58,
-                "B2": 58,
-                "Min": 52,
-                "Max": 52,
-                "Mean": 52,
-                "Trend": 58,
-                "Unit": 44,
+                "Value": 60,
+                "B1": 54,
+                "B2": 54,
+                "Min": 48,
+                "Max": 48,
+                "Mean": 48,
+                "Trend": 60,
+                "Unit": 38,
             }
-            for col in range(1, len(headers)):
-                w_init = base_widths.get(headers[col], 56)
-                hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
-                self.table.setColumnWidth(col, w_init)
-                self._col_widths[col] = w_init
+            self._programmatic_resize = True
+            try:
+                for col in range(1, len(headers)):
+                    w_init = base_widths.get(headers[col], 52)
+                    hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+                    self.table.setColumnWidth(col, w_init)
+                    self._col_widths[col] = w_init
+            finally:
+                self._programmatic_resize = False
             self._last_show_header = None
         if self._last_show_header != show_header:
             self._last_show_header = show_header
@@ -342,6 +358,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
         self._cell_cache[(row, col)] = sig
         item = self._ensure_cell(row, col)
         item.setText(text)
+        item.setData(SPARKLINE_ROLE, None)
         item.setForeground(fg)
         if font is not None:
             item.setFont(font)
@@ -349,14 +366,18 @@ class ChannelTableWidgetCard(WidgetCardBase):
             item.setTextAlignment(align)
         if alert is not None:
             item.setData(ALERT_ROLE, alert)
-        # Grow fixed non-label columns lazily if a value or unit needs more room.
-        if col > 0 and text:
+        # Grow auto-sized non-label columns lazily unless the user manually resized them.
+        if col > 0 and text and col not in self._user_resized_cols:
             char_w = self._val_fm_w if font is self._val_font else self._unit_fm_w
-            needed = min(132, int(math.ceil(len(text) * char_w)) + 16)
+            needed = min(132, int(math.ceil(len(text) * char_w)) + 10)
             cur_w = self._col_widths.get(col, 0)
             if needed > cur_w:
                 self._col_widths[col] = needed
-                self.table.setColumnWidth(col, needed)
+                self._programmatic_resize = True
+                try:
+                    self.table.setColumnWidth(col, needed)
+                finally:
+                    self._programmatic_resize = False
 
     def refresh(self, ctx: WidgetRenderContext) -> None:
         alert = self.evaluate_alerts(ctx)
@@ -501,6 +522,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
                 if self._cell_cache.get((r_idx, col)) != sp_sig:
                     self._cell_cache[(r_idx, col)] = sp_sig
                     sp_item = self._ensure_cell(r_idx, col)
+                    sp_item.setText("")
                     sp_item.setData(SPARKLINE_ROLE, series)
                     sp_item.setData(COLOR_ROLE, c1)
                 col += 1

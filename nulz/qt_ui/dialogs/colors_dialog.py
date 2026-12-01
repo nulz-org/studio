@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Callable
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QColorDialog,
     QComboBox,
@@ -33,6 +33,21 @@ from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens
 from tools.can_dashboard.workspace import Workspace
 
 PALETTE_PRESETS = ("neutral", *AUTO_TRACE_PALETTE)
+
+
+def _swatch_icon(color: QColor, border: QColor, size: int = 12) -> QIcon:
+    """Render a crisp rounded HiDPI swatch icon without CSS border-left corner artifacts."""
+    scale = 2
+    px = QPixmap(size * scale, size * scale)
+    px.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(px)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setBrush(color)
+    painter.setPen(QPen(border, 1.2))
+    painter.drawRoundedRect(QRectF(1.0, 1.0, size * scale - 2.0, size * scale - 2.0), 4.0, 4.0)
+    painter.end()
+    px.setDevicePixelRatio(float(scale))
+    return QIcon(px)
 
 
 class ColorPickerDialog(QDialog):
@@ -67,11 +82,16 @@ class ColorPickerDialog(QDialog):
 
         grid = QGridLayout()
         grid.setSpacing(6)
+        swatch_border = QColor(theme.line)
         for idx, token in enumerate(PALETTE_PRESETS):
-            btn = QPushButton(token.title())
+            btn = QPushButton(f"  {token.title()}")
             qcol = theme.trace_color(token)
+            btn.setIcon(_swatch_icon(qcol, swatch_border, 12))
+            btn.setIconSize(QSize(12, 12))
+            is_cur = (current_override or "").strip().lower() == token
+            border_col = theme.cyan if is_cur else theme.line
             btn.setStyleSheet(
-                f"border-left: 10px solid {qcol.name()}; text-align: left; padding-left: 8px;"
+                f"text-align: left; padding: 4px 10px; border: 1px solid {border_col};"
             )
             btn.clicked.connect(lambda _checked=False, tok=token: self._select_token(tok))
             grid.addWidget(btn, idx // 2, idx % 2)

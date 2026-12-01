@@ -165,11 +165,16 @@ class RomWorkbenchPlugin:
         # or append the starter ROM Tuning tab to a fresh default workspace.
         self._init_starter_workspace()
 
-        # Auto-load repository default JSON definition pack if present.
-        default_pack = default_definition_pack_path()
-        if default_pack is not None:
+        # Auto-load the last user-selected definition pack first, then fall back to repo default.
+        saved_defs = window.controller.settings.last_defs_path.strip()
+        candidate_defs: Path | None = None
+        if saved_defs and Path(saved_defs).exists():
+            candidate_defs = Path(saved_defs)
+        else:
+            candidate_defs = default_definition_pack_path()
+        if candidate_defs is not None:
             try:
-                self.load_definition_pack(default_pack)
+                self.load_definition_pack(candidate_defs, persist=False)
             except Exception:
                 pass
         self._refresh_chrome()
@@ -386,12 +391,18 @@ class RomWorkbenchPlugin:
             parent=parent,
         )
 
-    def load_definition_pack(self, path: Path | str) -> RomDefinitionPack:
-        self.pack = load_definition_pack(path)
+    def load_definition_pack(
+        self, path: Path | str, *, persist: bool = True
+    ) -> RomDefinitionPack:
+        resolved = Path(path).resolve()
+        self.pack = load_definition_pack(resolved)
+        if persist:
+            self.window.controller.store_settings(last_defs_path=str(resolved))
         self.tree_dock.set_pack_summary(
-            f"Defs loaded: {len(self.pack.roms)} ROMs ({Path(path).name})"
+            f"Defs loaded: {len(self.pack.roms)} ROMs ({resolved.name})"
         )
         self._refresh_chrome()
+        self.window.update_ecu_identity_label()
         return self.pack
 
     def open_rom(self, path: Path | str) -> RomSession:
@@ -402,9 +413,10 @@ class RomWorkbenchPlugin:
         self.tree_dock.set_session(self.session)
         self._autobind_rom_placeholders()
         self._refresh_chrome()
+        self.window.update_ecu_identity_label()
         self.window.dock_host.set_dock_visible(ROM_DOCK_ID, True)
         self.window.toasts.push(
-            f"Loaded ROM {self.session.definition.rom_id.xmlid} · "
+            f"Loaded ROM {self.session.definition.rom_id.xmlid} \u00b7 "
             f"{len(self.session.definition.tables)} tables"
         )
         return self.session
@@ -432,13 +444,14 @@ class RomWorkbenchPlugin:
         chosen, _ = QFileDialog.getOpenFileName(
             self.window,
             "Load ROM Definition Pack",
-            "",
+            self.window.dialog_dir("defs"),
             "ROM Definition Packs (*.json *.zip);;All files (*)",
         )
         if not chosen:
             return
+        self.window.remember_dialog_dir("defs", chosen)
         try:
-            pack = self.load_definition_pack(chosen)
+            pack = self.load_definition_pack(chosen, persist=True)
             self.window.toasts.push(f"Loaded {len(pack.roms)} ROM definitions")
         except Exception as exc:
             QMessageBox.warning(self.window, "Definition Pack Error", str(exc))
@@ -451,11 +464,12 @@ class RomWorkbenchPlugin:
         chosen, _ = QFileDialog.getOpenFileName(
             self.window,
             "Open SH7058/SH7059 ROM Image",
-            "",
+            self.window.dialog_dir("rom"),
             "ROM Images (*.bin);;All files (*)",
         )
         if not chosen:
             return
+        self.window.remember_dialog_dir("rom", chosen)
         try:
             self.open_rom(chosen)
         except Exception as exc:
@@ -468,11 +482,12 @@ class RomWorkbenchPlugin:
         chosen, _ = QFileDialog.getOpenFileName(
             self.window,
             "Open Compare ROM Image",
-            "",
+            self.window.dialog_dir("compare_rom") or self.window.dialog_dir("rom"),
             "ROM Images (*.bin);;All files (*)",
         )
         if not chosen:
             return
+        self.window.remember_dialog_dir("compare_rom", chosen)
         try:
             notes = self.load_compare(chosen)
             if notes:
@@ -486,14 +501,17 @@ class RomWorkbenchPlugin:
         default_name = (
             f"{self.session.definition.rom_id.xmlid}-modified.bin"
         )
+        start_dir = self.window.dialog_dir("export_rom") or self.window.dialog_dir("rom")
+        initial = str(Path(start_dir) / default_name) if start_dir else default_name
         chosen, _ = QFileDialog.getSaveFileName(
             self.window,
             "Export Modified ROM (.bin)",
-            default_name,
+            initial,
             "ROM Images (*.bin)",
         )
         if not chosen:
             return
+        self.window.remember_dialog_dir("export_rom", chosen)
         try:
             self.export_rom(chosen)
         except Exception as exc:
@@ -748,17 +766,29 @@ class RomWorkbenchPlugin:
         return tab
 
     def open_table_widget(
-        self, table_id: str, *, col: int | None = None, row: int | None = None
+        self,
+        table_id: str,
+        *,
+        col: int | None = None,
+        row: int | None = None,
+        force_new: bool = False,
     ) -> WidgetSpec | None:
         if self.session is None:
             return None
         tbl = self.session.table(table_id)
         if tbl.is_param:
-            return self.open_params_widget()
+            return self.open_params_widget(
+                category=tbl.category,
+                focus_table_id=tbl.id,
+                col=col,
+                row=row,
+                force_new=force_new,
+            )
 
-        # Focus existing widget for the same table if already placed on any tab.
-        for tab in self.window.workspace.tabs:
-            for w in tab.widgets:
+        # Only focus an existing widget on the CURRENT active tab (never jump tabs on drop/dbl-click).
+        active = self.window.workspace.active_tab
+        if not force_new and active is not None:
+            for w in active.widgets:
                 if w.type in ("rom3d", "rom2d") and w.options.get("table_id") == table_id:
                     self.window.focus_widget(w.id)
                     return w
@@ -779,30 +809,50 @@ class RomWorkbenchPlugin:
         self.tracker.watch_table(table_id)
         return self.window.add_widget_spec(spec, notice=f"Opened {tbl.name}")
 
-    def open_params_widget(self) -> WidgetSpec | None:
-        for tab in self.window.workspace.tabs:
-            for w in tab.widgets:
-                if w.type == "romparams":
+    def open_params_widget(
+        self,
+        *,
+        category: str = "",
+        focus_table_id: str = "",
+        col: int | None = None,
+        row: int | None = None,
+        force_new: bool = False,
+    ) -> WidgetSpec | None:
+        cat = category.strip()
+        active = self.window.workspace.active_tab
+        if not force_new and active is not None:
+            for w in active.widgets:
+                if w.type == "romparams" and str(w.options.get("category", "")).strip() == cat:
                     self.window.focus_widget(w.id)
+                    if focus_table_id:
+                        card = self.window.workspace_area.canvas.card(w.id)
+                        if card is not None and hasattr(card, "focus_parameter"):
+                            card.focus_parameter(focus_table_id)
                     return w
         type_spec = self.window.widget_registry.require("romparams")
+        title = cat if cat else "ROM Parameters"
+        opts: dict = {}
+        if cat:
+            opts["category"] = cat
+        if focus_table_id:
+            opts["focus_table_id"] = focus_table_id
         spec = WidgetSpec(
             id=f"w-{uuid.uuid4().hex[:8]}",
             type="romparams",
-            title="ROM Parameters",
+            title=title,
             ids=(),
-            x=0,
-            y=0,
+            x=0 if col is None else max(0, col),
+            y=0 if row is None else max(0, row),
             w=type_spec.default_w,
             h=type_spec.default_h,
-            options={},
+            options=opts,
         )
-        return self.window.add_widget_spec(spec, notice="Opened ROM Parameters")
+        return self.window.add_widget_spec(spec, notice=f"Opened {title}")
 
     def _on_table_dropped(self, payload: bytes, col: int, row: int) -> None:
         table_id = payload.decode("utf-8", "ignore").strip()
         if table_id:
-            self.open_table_widget(table_id, col=col, row=row)
+            self.open_table_widget(table_id, col=col, row=row, force_new=True)
 
     def undo_edit(self) -> None:
         if self.session is not None and self.session.undo() is not None:

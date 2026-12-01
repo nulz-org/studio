@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QKeyEvent,
@@ -16,7 +16,7 @@ from PySide6.QtGui import (
     QPixmap,
     QPolygonF,
 )
-from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QWidget
+from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QToolTip, QWidget
 
 from tools.can_dashboard.qt_ui.rom.heatmap import (
     delta_color,
@@ -90,11 +90,54 @@ class _RomTableCanvas(QWidget):
         self._static_pixmap: QPixmap | None = None
         self._static_key: tuple | None = None
         self._heat_flags: list[list[bool]] = []
+        self._y_help_rect: QRectF = QRectF()
 
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMouseTracking(True)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._open_context_menu)
         self.setMinimumHeight(80)
+
+    def preferred_size(self) -> tuple[int, int]:
+        """Return comfortable minimum pixel dimensions for overscroll table mode."""
+        tbl = self._table_def()
+        if tbl is None:
+            return (320, 180)
+        left = int(self._rail_w + self._header_w) if tbl.is_3d else 4
+        top = int(self._header_h)
+        min_cell_w = 44 if tbl.is_3d else 48
+        min_cell_h = 22 if tbl.is_3d else 28
+        return (left + tbl.cols * min_cell_w + 2, top + tbl.rows * min_cell_h + 2)
+
+    def y_axis_tooltip(self) -> str:
+        tbl = self._table_def()
+        if tbl is None or tbl.y_axis is None:
+            return ""
+        ax = tbl.y_axis
+        parts = [f"Y Axis: {ax.name}" + (f" ({ax.scaling.units})" if ax.scaling.units else "")]
+        ax_desc = getattr(ax, "description", "")
+        if ax_desc:
+            parts.append(ax_desc)
+        if ax.address is not None:
+            parts.append(f"ROM 0x{ax.address:06X} \u00b7 {ax.length} breakpoints ({ax.storage_type})")
+        else:
+            parts.append(f"Static axis \u00b7 {ax.length} breakpoints")
+        tracker = self._get_tracker()
+        if tracker is not None:
+            binding = tracker.binding_for(tbl.id)
+            if binding.y_channel:
+                parts.append(f"Live channel: {binding.y_channel}")
+        return "\n".join(parts)
+
+    def event(self, ev: QEvent) -> bool:
+        if ev.type() == QEvent.Type.ToolTip and not self._y_help_rect.isNull():
+            pos = ev.pos()  # type: ignore[attr-defined]
+            if self._y_help_rect.contains(QPointF(pos)):
+                tip = self.y_axis_tooltip()
+                if tip:
+                    QToolTip.showText(ev.globalPos(), tip, self)  # type: ignore[attr-defined]
+                    return True
+        return super().event(ev)
 
     def _invalidate_static(self) -> None:
         self._static_key = None
@@ -252,6 +295,12 @@ class _RomTableCanvas(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            if not self._y_help_rect.isNull() and self._y_help_rect.contains(event.position()):
+                tip = self.y_axis_tooltip()
+                if tip:
+                    QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+                event.accept()
+                return
             cell = self._cell_at(event.position().toPoint())
             if cell is not None:
                 self.setFocus()
@@ -648,6 +697,14 @@ class _RomTableCanvas(QWidget):
             p.fillRect(QRectF(0, 0, rail_w, h), QColor(t.bg))
             p.setPen(QPen(QColor(t.thin), 1.0))
             p.drawLine(QPointF(rail_w, 0), QPointF(rail_w, h))
+            # Y-axis help (?) circle badge at top of vertical rail (matching prototype).
+            self._y_help_rect = QRectF(2.0, 3.0, rail_w - 4.0, 14.0)
+            p.setPen(QPen(QColor(t.muted), 1.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(rail_w * 0.5, 10.0), 6.0, 6.0)
+            p.setFont(rom_mono_font(8, bold=True))
+            p.drawText(self._y_help_rect, Qt.AlignmentFlag.AlignCenter, "?")
+
             y_title = tbl.y_axis.name if (tbl.y_axis is not None and tbl.y_axis.name) else "Y"
             if tbl.y_axis is not None and tbl.y_axis.scaling.units:
                 y_title = f"{y_title} ({tbl.y_axis.scaling.units})"
@@ -662,6 +719,8 @@ class _RomTableCanvas(QWidget):
                 y_title,
             )
             p.restore()
+        else:
+            self._y_help_rect = QRectF()
 
             corner = QRectF(rail_w, 0, left - rail_w, top)
             p.fillRect(corner, axis_bg)

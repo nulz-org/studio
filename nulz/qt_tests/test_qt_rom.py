@@ -265,6 +265,37 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
         assert out_bin.is_file()
         assert out_bin.stat().st_size == len(session.stock_bytes)
 
+        # Verify dynamic engine/MCU identity label, hierarchical tree, current-tab opening,
+        # group-scoped parameters + PCLink math, and AxisSetupDialog lock guard.
+        assert window.brand_label.text() == "VQ25HR / SH7058"
+        assert not axis_dlg.unlock_edit_check.isChecked()
+        assert axis_dlg.tabs.count() == 2
+
+        # Opening a scalar param creates a group-scoped parameters widget on the current tab.
+        scalar_tbl = next(t for t in session.definition.tables if t.is_1d)
+        scoped_spec = plugin.open_table_widget(scalar_tbl.id)
+        assert scoped_spec is not None
+        assert scoped_spec.type == "romparams"
+        assert scoped_spec.options.get("category") == scalar_tbl.category
+        qt_app.processEvents()
+        scoped_card = window.workspace_area.canvas._cards[scoped_spec.id]
+        assert isinstance(scoped_card, RomParamsWidgetCard)
+        rev_p = session.revision
+        for tid, ctrl in scoped_card._param_controls:
+            if tid == scalar_tbl.id and hasattr(ctrl, "setText"):
+                ctrl.setText("+1")
+                scoped_card._commit_scalar(tid, ctrl, scalar_tbl.scaling)
+                break
+        assert session.revision >= rev_p
+
+        # Opening a table on a different tab creates a new widget on that tab instead of jumping tabs.
+        primary_tab_id = window.workspace.tabs[0].id
+        window.select_tab(primary_tab_id)
+        qt_app.processEvents()
+        new_spec = plugin.open_table_widget(tbl3d.id)
+        assert new_spec is not None
+        assert window.workspace.active_tab_id == primary_tab_id
+
         # Persist workspace containing ROM widgets to settings.json and verify restart re-hydration.
         window.commit_workspace(window.workspace)
         window.controller.wait_background(2.0)

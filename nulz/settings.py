@@ -16,7 +16,7 @@ import sys
 import tempfile
 from typing import Any, Mapping
 
-from tools.can_dashboard import live_feed
+from tools.can_dashboard import PRODUCT_NAME, PRODUCT_SLUG, live_feed
 from tools.can_dashboard import presets as dashboard_presets
 from tools.can_dashboard.extensions import (
     DockRegistry,
@@ -36,10 +36,20 @@ THEMES = ("dark", "day")
 THEME_ALIASES = {"light": "day"}
 DEFAULT_THEME = "dark"
 UI_RATES = (10, 20, 30, 60)
-DEFAULT_UI_RATE = 20
+DEFAULT_UI_RATE = 60
 HERO_LIMIT = 12
 FILE_NAME = "settings.json"
 DEFAULT_DOCK_WIDTHS: dict[str, int] = {"channels": 244}
+LAST_DIR_KEYS: frozenset[str] = frozenset({
+    "replay",
+    "rom",
+    "compare_rom",
+    "defs",
+    "session",
+    "export_rom",
+    "export_loop",
+    "logs",
+})
 
 # CAN connection and bus-control keys that must never be persisted to disk.
 FORBIDDEN_PERSISTED_KEYS: frozenset[str] = frozenset({
@@ -153,6 +163,53 @@ class Settings:
     workspace: Workspace | None = None
     # User-saved session presets.
     presets: tuple[SessionPreset, ...] = ()
+    # Default directory where .mlg / .trc recordings are written automatically.
+    logs_dir: str = ""
+    # Last loaded ROM definition pack path (.json / .zip).
+    last_defs_path: str = ""
+    # Last visited directory per file-dialog category (replay, rom, defs, session, etc.).
+    last_dirs: dict[str, str] = field(default_factory=dict)
+    # Optional HUD showing live FPS and frame-time sparkline.
+    show_fps_overlay: bool = False
+
+
+def default_logs_dir(
+    product_name: str = PRODUCT_NAME,
+    *,
+    platform: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """Return the default per-user directory for automatic telemetry recordings."""
+    platform = sys.platform if platform is None else platform
+    environ = os.environ if environ is None else environ
+    home = Path(environ.get("HOME") or Path.home())
+    if platform == "darwin" or platform.startswith("win"):
+        return home / "Documents" / product_name / "Logs"
+    return home / f"{PRODUCT_SLUG}-logs"
+
+
+def normalize_path_str(raw: Any) -> str:
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if cleaned and len(cleaned) <= 1024:
+            return cleaned
+    return ""
+
+
+def normalize_last_dirs(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, Mapping):
+        return {}
+    result: dict[str, str] = {}
+    for key, value in raw.items():
+        if (
+            isinstance(key, str)
+            and key in LAST_DIR_KEYS
+            and key not in FORBIDDEN_PERSISTED_KEYS
+        ):
+            cleaned = normalize_path_str(value)
+            if cleaned:
+                result[key] = cleaned
+    return result
 
 
 def default_path(product_name, product_slug, *, platform=None, environ=None):
@@ -319,6 +376,10 @@ def normalize(
         ),
         workspace=normalize_workspace(document.get("workspace"), registry=reg),
         presets=normalize_presets(document.get("presets"), registry=reg),
+        logs_dir=normalize_path_str(document.get("logs_dir")),
+        last_defs_path=normalize_path_str(document.get("last_defs_path")),
+        last_dirs=normalize_last_dirs(document.get("last_dirs")),
+        show_fps_overlay=document.get("show_fps_overlay") is True,
     )
 
 
@@ -370,6 +431,10 @@ def to_document(settings: Settings) -> dict[str, Any]:
             else None
         ),
         "presets": [preset.to_dict() for preset in settings.presets],
+        "logs_dir": normalize_path_str(settings.logs_dir),
+        "last_defs_path": normalize_path_str(settings.last_defs_path),
+        "last_dirs": normalize_last_dirs(settings.last_dirs),
+        "show_fps_overlay": bool(settings.show_fps_overlay),
     }
 
 

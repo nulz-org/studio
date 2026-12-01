@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QMouseEvent
+from collections import deque
+import time
+
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QSizePolicy,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -15,7 +19,7 @@ from PySide6.QtWidgets import (
 
 from tools.can_dashboard.controller import ViewSnapshot
 from tools.can_dashboard.qt_ui.icons import render_icon, render_pixmap
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, MONO_FONT_FAMILIES, ThemeTokens
 
 
 class _ClickableLabel(QLabel):
@@ -66,6 +70,7 @@ class ProtocolFooter(QFrame):
 
         self.meta_label = _ClickableLabel("")
         self.meta_label.setTextFormat(Qt.TextFormat.RichText)
+        self.meta_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.meta_label.setCursor(Qt.CursorShape.PointingHandCursor)
         self.meta_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 10px;")
         self.meta_label.clicked.connect(self.info_requested.emit)
@@ -81,6 +86,7 @@ class ProtocolFooter(QFrame):
         outer.addLayout(row1)
 
         self.health_row = QLabel("")
+        self.health_row.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.health_row.setStyleSheet(
             f"font-family: {MONO_CSS}; font-size: 10px; padding-top: 3px;"
         )
@@ -201,6 +207,7 @@ class ProtocolFooter(QFrame):
             if health_txt != self._last_health_text:
                 self._last_health_text = health_txt
                 self.health_row.setText(health_txt)
+                self.health_row.setToolTip(health_txt)
 
 
 class ToastStack(QWidget):
@@ -252,3 +259,108 @@ class ToastStack(QWidget):
         y = max(48, parent.height() - self.height() - 36)
         self.move(x, y)
         self.raise_()
+
+
+class FpsOverlay(QWidget):
+    """Optional mouse-transparent HUD showing live UI FPS and a frametime sparkline."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._theme: ThemeTokens = DARK_THEME
+        self._frame_times_ms: deque[float] = deque(maxlen=60)
+        self._tick_stamps: deque[float] = deque(maxlen=64)
+        self._fps: float = 0.0
+        self._avg_ms: float = 0.0
+        self._last_repaint: float = 0.0
+        self.setFixedSize(142, 46)
+        self.hide()
+
+    def set_theme(self, theme: ThemeTokens) -> None:
+        self._theme = theme
+        if self.isVisible():
+            self.update()
+
+    def record_frame(self, work_ms: float, now_mono: float | None = None) -> None:
+        now = time.monotonic() if now_mono is None else now_mono
+        self._frame_times_ms.append(max(0.0, float(work_ms)))
+        self._tick_stamps.append(now)
+        if len(self._tick_stamps) >= 2:
+            span = self._tick_stamps[-1] - self._tick_stamps[0]
+            if span > 0.001:
+                self._fps = (len(self._tick_stamps) - 1) / span
+        if self._frame_times_ms:
+            self._avg_ms = sum(self._frame_times_ms) / len(self._frame_times_ms)
+        if self.isVisible() and (now - self._last_repaint >= 0.08):
+            self._last_repaint = now
+            self.update()
+
+    def reposition(self) -> None:
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        x = max(8, parent.width() - self.width() - 12)
+        y = 8
+        self.move(x, y)
+        self.raise_()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        t = self._theme
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        bg = QColor(t.dialog_bg if t.is_dark else t.surface)
+        bg.setAlpha(220)
+        painter.setBrush(bg)
+        painter.setPen(QPen(QColor(t.line), 1.0))
+        painter.drawRoundedRect(rect, 3.0, 3.0)
+
+        font = QFont(MONO_FONT_FAMILIES[0])
+        font.setStyleHint(QFont.StyleHint.Monospace)
+        font.setPixelSize(10)
+        font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+
+        fps_col = QColor(
+            t.green if self._fps >= 50.0 else (t.amber if self._fps >= 28.0 else t.red)
+        )
+        painter.setPen(fps_col)
+        painter.drawText(
+            QRectF(7.0, 3.0, 62.0, 14.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            f"{self._fps:4.1f} FPS",
+        )
+        painter.setPen(QColor(t.soft))
+        painter.drawText(
+            QRectF(68.0, 3.0, self.width() - 75.0, 14.0),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            f"{self._avg_ms:4.1f} ms",
+        )
+
+        # Frametime sparkline (0..25 ms ceiling, 16.7ms 60Hz reference dashed rule).
+        plot = QRectF(7.0, 19.0, self.width() - 14.0, self.height() - 24.0)
+        ceiling = max(20.0, max(self._frame_times_ms, default=16.7) * 1.15)
+        ref_y = plot.bottom() - (16.7 / ceiling) * plot.height()
+        ref_pen = QPen(QColor(t.muted), 1.0, Qt.PenStyle.DotLine)
+        painter.setPen(ref_pen)
+        painter.drawLine(QPointF(plot.left(), ref_y), QPointF(plot.right(), ref_y))
+
+        samples = list(self._frame_times_ms)
+        if len(samples) >= 2:
+            path = QPainterPath()
+            n = len(samples)
+            for i, ms in enumerate(samples):
+                px = plot.left() + (i / max(1, n - 1)) * plot.width()
+                py = plot.bottom() - min(1.0, ms / ceiling) * plot.height()
+                if i == 0:
+                    path.moveTo(px, py)
+                else:
+                    path.lineTo(px, py)
+            line_col = QColor(
+                t.green if self._avg_ms <= 8.0 else (t.amber if self._avg_ms <= 16.7 else t.red)
+            )
+            painter.setPen(QPen(line_col, 1.3))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+        painter.end()
+

@@ -15,12 +15,16 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QSizePolicy,
     QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -77,7 +81,7 @@ class WidgetEditorDialog(QDialog):
         self.action_taken: str = "save"  # "save" | "duplicate" | "remove"
 
         self.setWindowTitle("Edit Widget" if widget is not None else "Add Widget")
-        self.setMinimumSize(660, 560)
+        self.setMinimumWidth(620)
 
         self._selected_ids: list[str] = list(widget.ids) if widget is not None else []
         self._panes: list[list[str]] = (
@@ -166,6 +170,9 @@ class WidgetEditorDialog(QDialog):
         self.alert_op_combo = QComboBox()
         for op in ALERT_OPS:
             self.alert_op_combo.addItem(op, op)
+        gt_idx = self.alert_op_combo.findData(">")
+        if gt_idx >= 0:
+            self.alert_op_combo.setCurrentIndex(gt_idx)
         self.alert_val_edit = QLineEdit()
         self.alert_val_edit.setPlaceholderText("Threshold (e.g. 95 or ACTIVE)")
         add_alert_btn = QPushButton("Add Rule")
@@ -212,25 +219,37 @@ class WidgetEditorDialog(QDialog):
         # Page 0: Number / Scale
         num_page = QWidget()
         nbox = QHBoxLayout(num_page)
-        self.spark_check = QCheckBox("Show sparkline (Number)")
+        nbox.setContentsMargins(0, 4, 0, 4)
+        nbox.setSpacing(8)
+        self.spark_check = QCheckBox("Show sparkline")
         spark_on = opts.get("face", "history") != "plain" and bool(opts.get("sparkline", True))
         self.spark_check.setChecked(spark_on)
         nbox.addWidget(self.spark_check)
-        nbox.addWidget(QLabel("Scale Min"))
+        self._scale_min_lbl = QLabel("Scale Min")
+        nbox.addWidget(self._scale_min_lbl)
         self.scale_min_edit = QLineEdit("" if opts.get("min") is None else str(opts.get("min")))
         self.scale_min_edit.setPlaceholderText("auto")
+        self.scale_min_edit.setMaximumWidth(110)
         nbox.addWidget(self.scale_min_edit)
-        nbox.addWidget(QLabel("Max"))
+        self._scale_max_lbl = QLabel("Max")
+        nbox.addWidget(self._scale_max_lbl)
         self.scale_max_edit = QLineEdit("" if opts.get("max") is None else str(opts.get("max")))
         self.scale_max_edit.setPlaceholderText("auto")
+        self.scale_max_edit.setMaximumWidth(110)
         nbox.addWidget(self.scale_max_edit)
+        nbox.addStretch(1)
         self.options_stack.addWidget(num_page)
 
         # Page 1: Time plot
         plot_page = QWidget()
-        pbox = QVBoxLayout(plot_page)
+        pouter = QVBoxLayout(plot_page)
+        pouter.setContentsMargins(0, 2, 0, 2)
+        pbox_group = QGroupBox("Plot Layout && Panes", plot_page)
+        pbox = QVBoxLayout(pbox_group)
+        pbox.setSpacing(6)
         prow1 = QHBoxLayout()
-        prow1.addWidget(QLabel("Y-Axis Mode"))
+        prow1.setSpacing(6)
+        prow1.addWidget(QLabel("Y-Axis"))
         self.ymode_combo = QComboBox()
         for val, lbl in (("auto", "Shared Auto"), ("dual", "Dual-Y"), ("normalized", "Normalized 0-100%")):
             self.ymode_combo.addItem(lbl, val)
@@ -238,34 +257,32 @@ class WidgetEditorDialog(QDialog):
         if y_idx >= 0:
             self.ymode_combo.setCurrentIndex(y_idx)
         prow1.addWidget(self.ymode_combo)
-        combine_btn = QPushButton("Combine (1 Pane)")
+        prow1.addStretch(1)
+        combine_btn = QPushButton("1 Pane")
+        combine_btn.setToolTip("Combine all channels into a single pane")
         combine_btn.clicked.connect(self._panes_combine)
-        sep_btn = QPushButton("Separate Panes")
+        sep_btn = QPushButton("Split")
+        sep_btn.setToolTip("Place each channel in its own pane")
         sep_btn.clicked.connect(self._panes_separate)
-        unit_btn = QPushButton("Group by Unit")
+        unit_btn = QPushButton("By Unit")
+        unit_btn.setToolTip("Group channels that share the same unit into panes")
         unit_btn.clicked.connect(self._panes_by_unit)
         prow1.addWidget(combine_btn)
         prow1.addWidget(sep_btn)
         prow1.addWidget(unit_btn)
         pbox.addLayout(prow1)
 
-        prow2 = QHBoxLayout()
-        self.pane_items_list = QListWidget()
-        self.pane_items_list.setMaximumHeight(68)
-        prow2.addWidget(self.pane_items_list, 1)
-        pbtns = QVBoxLayout()
-        prev_pane_btn = QPushButton("Move Up Pane")
-        prev_pane_btn.clicked.connect(lambda: self._move_pane_channel(-1))
-        next_pane_btn = QPushButton("Move Down Pane")
-        next_pane_btn.clicked.connect(lambda: self._move_pane_channel(1))
-        pbtns.addWidget(prev_pane_btn)
-        pbtns.addWidget(next_pane_btn)
-        prow2.addLayout(pbtns)
-        pbox.addLayout(prow2)
-
-        self.panes_summary = QLabel("")
-        self.panes_summary.setProperty("role", "muted")
-        pbox.addWidget(self.panes_summary)
+        self.pane_table = QTableWidget(0, 2, pbox_group)
+        self.pane_table.setHorizontalHeaderLabels(["Channel", "Pane"])
+        self.pane_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.pane_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.pane_table.setColumnWidth(1, 124)
+        self.pane_table.verticalHeader().setVisible(False)
+        self.pane_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        self.pane_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.pane_table.setMaximumHeight(112)
+        pbox.addWidget(self.pane_table)
+        pouter.addWidget(pbox_group)
         self.options_stack.addWidget(plot_page)
 
         # Page 2: Channel table
@@ -367,6 +384,8 @@ class WidgetEditorDialog(QDialog):
         # Page 5: ROM calibration target (rom3d / rom2d / romparams)
         rom_page = QWidget()
         rbox = QVBoxLayout(rom_page)
+        rbox.setContentsMargins(0, 4, 0, 4)
+        rbox.setSpacing(6)
         self.rom_target_row = QWidget(rom_page)
         rt_layout = QHBoxLayout(self.rom_target_row)
         rt_layout.setContentsMargins(0, 0, 0, 0)
@@ -433,11 +452,34 @@ class WidgetEditorDialog(QDialog):
             "rom2d": 5,
             "romparams": 5,
         }
-        self.options_stack.setCurrentIndex(page_map.get(wtype, 0))
+        page_idx = page_map.get(wtype, 0)
+        self.options_stack.setCurrentIndex(page_idx)
+        # Keep stacked options tightly sized to the active page only (no ghost vertical gaps).
+        for idx in range(self.options_stack.count()):
+            page_w = self.options_stack.widget(idx)
+            if page_w is not None:
+                if idx == page_idx:
+                    page_w.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+                else:
+                    page_w.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        if wtype == "instrument":
+            self.spark_check.show()
+            self._scale_min_lbl.hide()
+            self.scale_min_edit.hide()
+            self._scale_max_lbl.hide()
+            self.scale_max_edit.hide()
+        elif wtype == "scale":
+            self.spark_check.hide()
+            self._scale_min_lbl.show()
+            self.scale_min_edit.show()
+            self._scale_max_lbl.show()
+            self.scale_max_edit.show()
         if wtype in ("rom3d", "rom2d", "romparams"):
             self._populate_rom_tables(wtype)
         self._update_panes_summary()
         self._rebuild_alert_channel_combo()
+        self.options_stack.updateGeometry()
+        self.adjustSize()
 
     def _pick_selected_channel_color(self) -> None:
         item = self.selected_list.currentItem() or self.avail_list.currentItem()
@@ -452,27 +494,14 @@ class WidgetEditorDialog(QDialog):
                 self._colors[key] = new_spec
                 self._rebuild_channel_lists()
 
-    def _move_pane_channel(self, delta: int) -> None:
-        row = self.pane_items_list.currentRow()
-        if row < 0:
-            return
-        item = self.pane_items_list.item(row)
-        if item is None:
-            return
-        payload = item.data(Qt.ItemDataRole.UserRole)
-        if not isinstance(payload, tuple) or len(payload) != 2:
-            return
-        pane_idx, ch_key = payload
-        if not (0 <= pane_idx < len(self._panes)) or ch_key not in self._panes[pane_idx]:
-            return
-        target_idx = pane_idx + delta
-        if target_idx < 0:
-            return
-        self._panes[pane_idx].remove(ch_key)
-        if target_idx >= len(self._panes):
+    def _assign_channel_pane(self, ch_key: str, target_pane: int) -> None:
+        for pane in self._panes:
+            if ch_key in pane:
+                pane.remove(ch_key)
+        if target_pane < 0 or target_pane >= len(self._panes):
             self._panes.append([ch_key])
         else:
-            self._panes[target_idx].append(ch_key)
+            self._panes[target_pane].append(ch_key)
         self._panes = [p for p in self._panes if p]
         self._update_panes_summary()
 
@@ -568,21 +597,37 @@ class WidgetEditorDialog(QDialog):
         self._update_panes_summary()
 
     def _update_panes_summary(self) -> None:
-        self.pane_items_list.clear()
-        if not self._panes:
-            self.panes_summary.setText("Panes: (none)")
+        self.pane_table.setRowCount(0)
+        if not self._selected_ids:
             return
-        parts = []
-        for i, pane in enumerate(self._panes):
-            parts.append(
-                f"Pane {i + 1}: " + ", ".join(self._catalog.label_for(k) for k in pane)
+        pane_lookup: dict[str, int] = {}
+        for idx, pane in enumerate(self._panes):
+            for key in pane:
+                pane_lookup[key] = idx
+        pane_count = max(1, len(self._panes))
+        self.pane_table.setRowCount(len(self._selected_ids))
+        for row, ch_key in enumerate(self._selected_ids):
+            cur_pane = pane_lookup.get(ch_key, 0)
+            spec = self._catalog.get(ch_key)
+            unit_sfx = f" ({spec.unit})" if (spec is not None and spec.unit) else ""
+            item = QTableWidgetItem(f"{self._catalog.label_for(ch_key)}{unit_sfx}")
+            item.setForeground(self._theme.trace_color(self._colors.get(ch_key)))
+            self.pane_table.setItem(row, 0, item)
+
+            combo = QComboBox(self.pane_table)
+            for p_idx in range(pane_count):
+                combo.addItem(f"Pane {p_idx + 1}", p_idx)
+            combo.addItem("+ New Pane", -1)
+            c_idx = combo.findData(cur_pane)
+            if c_idx >= 0:
+                combo.setCurrentIndex(c_idx)
+            combo.currentIndexChanged.connect(
+                lambda _i, k=ch_key, cb=combo: self._assign_channel_pane(k, int(cb.currentData()))
             )
-            for ch_key in pane:
-                item = QListWidgetItem(f"[Pane {i + 1}]  {self._catalog.label_for(ch_key)}")
-                item.setData(Qt.ItemDataRole.UserRole, (i, ch_key))
-                item.setForeground(self._theme.trace_color(self._colors.get(ch_key)))
-                self.pane_items_list.addItem(item)
-        self.panes_summary.setText(" | ".join(parts))
+            self.pane_table.setCellWidget(row, 1, combo)
+            self.pane_table.setRowHeight(row, 26)
+        visible_rows = min(4, max(1, len(self._selected_ids)))
+        self.pane_table.setFixedHeight(26 + visible_rows * 26 + 4)
 
     def _rebuild_ranges(self) -> None:
         self.ranges_list.clear()
@@ -605,10 +650,18 @@ class WidgetEditorDialog(QDialog):
             self._rebuild_ranges()
 
     def _rebuild_alert_channel_combo(self) -> None:
+        prev = self.alert_ch_combo.currentData()
         self.alert_ch_combo.clear()
-        self.alert_ch_combo.addItem("Any channel (*)", "*")
         for key in self._selected_ids:
             self.alert_ch_combo.addItem(self._catalog.label_for(key), key)
+        self.alert_ch_combo.addItem("Any channel (*)", "*")
+        if prev is not None and prev != "*":
+            idx = self.alert_ch_combo.findData(prev)
+            if idx >= 0:
+                self.alert_ch_combo.setCurrentIndex(idx)
+                return
+        if self._selected_ids:
+            self.alert_ch_combo.setCurrentIndex(0)
 
     def _rebuild_alerts(self) -> None:
         self.alerts_list.clear()

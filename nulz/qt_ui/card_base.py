@@ -13,8 +13,10 @@ from PySide6.QtGui import (
     QMouseEvent,
     QPainter,
     QPen,
+    QWheelEvent,
 )
 from PySide6.QtWidgets import (
+    QAbstractScrollArea,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -28,6 +30,7 @@ from PySide6.QtWidgets import (
 from tools.can_dashboard.channels import ChannelCatalog, eval_alert_rule
 from tools.can_dashboard.extensions import WidgetRegistry, default_widget_registry
 from tools.can_dashboard.qt_ui.docks import CHANNEL_MIME_TYPE
+from tools.can_dashboard.qt_ui.icons import render_icon
 from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
 from tools.can_dashboard.workspace import GRID_COLS, WidgetSpec
 
@@ -40,6 +43,58 @@ GRID_GAP_PX = 4
 GRID_PAD_X = 6
 GRID_PAD_Y = 3
 COMPACT_WIDGET_TYPES = frozenset({"instrument", "scale"})
+QUICK_CLOSE_WIDGET_TYPES = frozenset({"rom3d", "rom2d", "romparams"})
+
+
+class _EdgeResizeHandle(QWidget):
+    """Thin invisible resize handle along a card edge or corner."""
+
+    _CURSORS = {
+        "l": Qt.CursorShape.SizeHorCursor,
+        "r": Qt.CursorShape.SizeHorCursor,
+        "t": Qt.CursorShape.SizeVerCursor,
+        "b": Qt.CursorShape.SizeVerCursor,
+        "tl": Qt.CursorShape.SizeFDiagCursor,
+        "br": Qt.CursorShape.SizeFDiagCursor,
+        "tr": Qt.CursorShape.SizeBDiagCursor,
+        "bl": Qt.CursorShape.SizeBDiagCursor,
+    }
+
+    def __init__(self, card: WidgetCardBase, edge: str) -> None:
+        super().__init__(card)
+        self._card = card
+        self._edge = edge
+        self._active = False
+        self.setCursor(self._CURSORS[edge])
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._active = True
+            self._card.selected_changed.emit(self._card.spec.id)
+            self._card.resize_started.emit(
+                self._card.spec.id, event.globalPosition().toPoint(), self._edge
+            )
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._active:
+            self._card.resize_updated.emit(
+                self._card.spec.id, event.globalPosition().toPoint()
+            )
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._active:
+            self._active = False
+            self._card.resize_finished.emit(self._card.spec.id)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 @dataclass
@@ -60,12 +115,13 @@ class WidgetCardBase(QFrame):
     move_started = Signal(str, QPoint)
     move_updated = Signal(str, QPoint)
     move_finished = Signal(str)
-    resize_started = Signal(str, QPoint)
+    resize_started = Signal(str, QPoint, str)
     resize_updated = Signal(str, QPoint)
     resize_finished = Signal(str)
     edit_requested = Signal(str)
     duplicate_requested = Signal(str)
     remove_requested = Signal(str)
+    quick_close_requested = Signal(str)
     selected_changed = Signal(str)
     channel_dropped = Signal(str, str, QPoint)
     options_updated = Signal(str, dict)
@@ -96,14 +152,15 @@ class WidgetCardBase(QFrame):
         self._header = QWidget(self)
         self._header.setObjectName("WidgetHead")
         self._header.setProperty("compact", "true" if self._is_compact else "false")
-        self._header.setFixedHeight(19 if self._is_compact else 23)
+        self._header.setFixedHeight(20 if self._is_compact else 26)
         self._header.setCursor(Qt.CursorShape.OpenHandCursor)
 
         hbox = QHBoxLayout(self._header)
         hbox.setContentsMargins(8 if self._is_compact else 9, 0, 4, 0)
-        hbox.setSpacing(4)
+        hbox.setSpacing(3)
 
         self._title_label = QLabel(self._format_title(spec))
+        self._title_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self._title_label.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
         )
@@ -112,20 +169,34 @@ class WidgetCardBase(QFrame):
         self._menu_btn = QToolButton(self._header)
         self._menu_btn.setObjectName("WidgetMenuBtn")
         self._menu_btn.setText("\u00b7\u00b7\u00b7")
-        self._menu_btn.setFixedSize(20, 16)
+        self._menu_btn.setFixedSize(20, 18)
         self._menu_btn.setToolTip("Widget actions")
         self._menu_btn.clicked.connect(self._open_context_menu)
-        hbox.addWidget(self._menu_btn)
+        hbox.addWidget(self._menu_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._close_btn: QToolButton | None = None
+        if spec.type in QUICK_CLOSE_WIDGET_TYPES:
+            self._close_btn = QToolButton(self._header)
+            self._close_btn.setObjectName("WidgetMenuBtn")
+            self._close_btn.setFixedSize(18, 18)
+            self._close_btn.setToolTip("Close widget (Ctrl+W)")
+            self._close_btn.clicked.connect(
+                lambda _c=False: self.quick_close_requested.emit(self.spec.id)
+            )
+            hbox.addWidget(self._close_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._root.addWidget(self._header)
 
         self.body = QWidget(self)
         self._root.addWidget(self.body, 1)
 
-        self._grip = QLabel("", self)
-        self._grip.setFixedSize(11, 11)
-        self._grip.setCursor(Qt.CursorShape.SizeFDiagCursor)
-        self._grip.setToolTip("Drag to resize widget")
+        # All-edge + all-corner resize handles overlaid along the card perimeter.
+        self._resize_handles: dict[str, _EdgeResizeHandle] = {
+            edge: _EdgeResizeHandle(self, edge)
+            for edge in ("l", "r", "t", "b", "tl", "tr", "bl", "br")
+        }
+        self._grip = self._resize_handles["br"]
+        self._grip.setToolTip("Drag any edge or corner to resize widget")
 
         self._apply_title_style()
 
@@ -147,8 +218,10 @@ class WidgetCardBase(QFrame):
         else:
             color = self._theme.red if self._alert_active else self._theme.text
             self._title_label.setStyleSheet(
-                f"color: {color}; font-size: 12px; font-weight: 600;"
+                f"color: {color}; font-size: 13px; font-weight: 700; padding: 0; margin: 0;"
             )
+        if self._close_btn is not None:
+            self._close_btn.setIcon(render_icon("close", self._theme.muted, 11))
 
     def set_title_color(self, color_hex: str | None) -> None:
         if color_hex != self._title_accent:
@@ -221,11 +294,35 @@ class WidgetCardBase(QFrame):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self._grip.move(
-            self.width() - self._grip.width() - 1,
-            self.height() - self._grip.height() - 1,
-        )
-        self._grip.raise_()
+        w, h = self.width(), self.height()
+        e = 4
+        c = 11
+        self._resize_handles["l"].setGeometry(0, c, e, max(1, h - 2 * c))
+        self._resize_handles["r"].setGeometry(max(0, w - e), c, e, max(1, h - 2 * c))
+        self._resize_handles["t"].setGeometry(c, 0, max(1, w - 2 * c), e)
+        self._resize_handles["b"].setGeometry(c, max(0, h - e), max(1, w - 2 * c), e)
+        self._resize_handles["tl"].setGeometry(0, 0, c, c)
+        self._resize_handles["tr"].setGeometry(max(0, w - c), 0, c, c)
+        self._resize_handles["bl"].setGeometry(0, max(0, h - c), c, c)
+        self._resize_handles["br"].setGeometry(max(0, w - c), max(0, h - c), c, c)
+        for handle in self._resize_handles.values():
+            handle.raise_()
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        """Keep wheel scroll isolated inside cards that own scrollable content."""
+        pos = event.position().toPoint()
+        child = self.childAt(pos)
+        while child is not None and child is not self:
+            if isinstance(child, QAbstractScrollArea):
+                vbar = child.verticalScrollBar()
+                hbar = child.horizontalScrollBar()
+                if (vbar is not None and vbar.maximum() > vbar.minimum()) or (
+                    hbar is not None and hbar.maximum() > hbar.minimum()
+                ):
+                    event.accept()
+                    return
+            child = child.parentWidget()
+        super().wheelEvent(event)
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
@@ -244,7 +341,7 @@ class WidgetCardBase(QFrame):
             pos = event.position().toPoint()
             if pos.x() >= self.width() - 14 and pos.y() >= self.height() - 14:
                 self._resizing = True
-                self.resize_started.emit(self.spec.id, event.globalPosition().toPoint())
+                self.resize_started.emit(self.spec.id, event.globalPosition().toPoint(), "br")
                 event.accept()
                 return
             if pos.y() <= self._header.height() + 4:

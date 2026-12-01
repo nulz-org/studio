@@ -28,10 +28,13 @@ def build_menubar(window: DashboardMainWindow) -> None:
         *,
         shortcut: str | None = None,
         checkable: bool = False,
+        menu_role: QAction.MenuRole | None = None,
     ) -> QAction:
         action = QAction(text, window)
         if shortcut:
             action.setShortcut(QKeySequence(shortcut))
+        if menu_role is not None:
+            action.setMenuRole(menu_role)
         action.setCheckable(checkable)
         action.triggered.connect(lambda _checked=False: slot())
         menu.addAction(action)
@@ -41,12 +44,15 @@ def build_menubar(window: DashboardMainWindow) -> None:
     # File
     file_menu = mb.addMenu("&File")
     _act(file_menu, "file.open", "Open Recording...", window.open_replay_file_dialog, shortcut="Ctrl+O")
-    _act(file_menu, "file.last_recording", "Last Recording", window.open_last_recording)
+    _act(file_menu, "file.save_recording", "Save Recording...", window.save_recording_as, shortcut="Ctrl+S")
     _act(file_menu, "file.export_loop", "Export Loop...", window.open_export_loop_dialog)
+    _act(file_menu, "file.last_recording", "Last Recording", window.open_last_recording)
+    _act(file_menu, "file.demo_recording", "Demo Recording", window.open_demo_recording)
     file_menu.addSeparator()
-    _act(file_menu, "file.presets", "Session Presets...", window.open_presets_dialog)
-    _act(file_menu, "file.export_session", "Export Session (.json)...", window.export_session_json)
-    _act(file_menu, "file.import_session", "Import Session (.json)...", window.import_session_json)
+    _act(file_menu, "file.save_preset", "Save Session Preset...", window.save_session_preset)
+    _act(file_menu, "file.presets", "Load Session Preset...", window.open_presets_dialog)
+    _act(file_menu, "file.export_session", "Export Session...", window.export_session_json)
+    _act(file_menu, "file.import_session", "Import Session...", window.import_session_json)
     _act(
         file_menu,
         "file.restore_default",
@@ -54,7 +60,22 @@ def build_menubar(window: DashboardMainWindow) -> None:
         lambda: window.restore_default_workspace(confirm=True),
     )
     file_menu.addSeparator()
-    _act(file_menu, "file.settings", "Settings...", window.open_settings_dialog, shortcut="Ctrl+,")
+    # Keep "Settings..." visible inside File on macOS AND also provide the native app-menu Settings entry.
+    _act(
+        file_menu,
+        "file.settings",
+        "Settings...",
+        window.open_settings_dialog,
+        shortcut="Ctrl+,",
+        menu_role=QAction.MenuRole.NoRole,
+    )
+    _act(
+        file_menu,
+        "app.settings",
+        "Settings...",
+        window.open_settings_dialog,
+        menu_role=QAction.MenuRole.PreferencesRole,
+    )
     file_menu.addSeparator()
     _act(file_menu, "file.quit", "Quit", window.close, shortcut="Ctrl+Q")
 
@@ -115,6 +136,7 @@ def build_menubar(window: DashboardMainWindow) -> None:
     view_menu.addSeparator()
     _act(view_menu, "view.theme", "Toggle Dark / Daylight Theme", window.toggle_theme)
     _act(view_menu, "view.health", "Protocol Health Details", window.toggle_health_footer, checkable=True)
+    _act(view_menu, "view.fps_overlay", "Show FPS Overlay", window.toggle_fps_overlay, checkable=True)
 
     # Tools
     tools_menu = mb.addMenu("&Tools")
@@ -154,6 +176,9 @@ def sync_menu_states(window: DashboardMainWindow) -> None:
 
     a = window._menu_actions
 
+    if "file.save_recording" in a:
+        has_saveable = in_replay or (last_rec is not None and last_rec.exists())
+        a["file.save_recording"].setEnabled(has_saveable)
     if "file.last_recording" in a:
         has_last = last_rec is not None and last_rec.exists()
         a["file.last_recording"].setEnabled(has_last)
@@ -162,10 +187,12 @@ def sync_menu_states(window: DashboardMainWindow) -> None:
         )
     if "file.export_loop" in a:
         a["file.export_loop"].setEnabled(in_replay)
+    if "file.presets" in a:
+        a["file.presets"].setEnabled(True)
 
     if "conn.connect" in a:
         a["conn.connect"].setText("Disconnect" if connected else "Connect")
-        a["conn.connect"].setEnabled(not in_replay and not window._demo)
+        a["conn.connect"].setEnabled(not in_replay)
     if "conn.stream" in a:
         a["conn.stream"].setText("Stop Stream" if streaming else "Start Stream")
         a["conn.stream"].setEnabled(not in_replay and connected and window._ack)
@@ -210,6 +237,8 @@ def sync_menu_states(window: DashboardMainWindow) -> None:
 
     if "view.health" in a:
         a["view.health"].setChecked(window.footer.expanded)
+    if "view.fps_overlay" in a:
+        a["view.fps_overlay"].setChecked(bool(window.controller.settings.show_fps_overlay))
     if "tools.feed" in a:
         a["tools.feed"].setChecked(feed_on)
         a["tools.feed"].setText(

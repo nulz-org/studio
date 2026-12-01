@@ -5,10 +5,13 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
+import shutil
+import tempfile
+import time
 from typing import Callable
 import uuid
 
-from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -46,7 +49,7 @@ from tools.can_dashboard.extensions import (
     default_dock_registry,
     default_widget_registry,
 )
-from tools.can_dashboard.qt_ui.chrome import ProtocolFooter, ToastStack
+from tools.can_dashboard.qt_ui.chrome import FpsOverlay, ProtocolFooter, ToastStack
 from tools.can_dashboard.qt_ui.dialogs import (
     ColorPickerDialog,
     ColorsDialog,
@@ -61,6 +64,10 @@ from tools.can_dashboard.qt_ui.dialogs import (
     WidgetEditorDialog,
 )
 from tools.can_dashboard.qt_ui.docks import ChannelCatalogDock, DockHost
+from tools.can_dashboard.qt_ui.card_base import (
+    QUICK_CLOSE_WIDGET_TYPES,
+    WidgetCardBase,
+)
 from tools.can_dashboard.qt_ui.grid import (
     WidgetFactoryRegistry,
     WidgetRenderContext,
@@ -83,6 +90,7 @@ from tools.can_dashboard.qt_ui.theme import (
 )
 from tools.can_dashboard.qt_ui.widgets import register_telemetry_widgets
 from tools.can_dashboard.workspace import (
+    SessionPreset,
     TabSpec,
     WidgetSpec,
     Workspace,
@@ -115,6 +123,7 @@ class DashboardMainWindow(QMainWindow):
         self._ack = not plan.listen_only
         self._demo = plan.demo
         self._session_started_mono: float | None = None
+        self._record_started_mono: float | None = None
 
         self.widget_registry = widget_registry or default_widget_registry()
         self.dock_registry = dock_registry or default_dock_registry()
@@ -180,10 +189,10 @@ class DashboardMainWindow(QMainWindow):
         self._pump_timer.timeout.connect(self._pump_tick)
         self._pump_timer.start()
 
-        # Independent UI paint timer governed by persisted ui_rate (10/20/30/60 Hz).
+        # Fixed native 60 Hz UI paint timer.
         self._paint_timer = QTimer(self)
         self._paint_timer.timeout.connect(self._paint_tick)
-        self._apply_ui_rate(self.controller.settings.ui_rate)
+        self._paint_timer.setInterval(16)
         self._paint_timer.start()
 
         self.controller.restart_feed()
@@ -249,7 +258,7 @@ class DashboardMainWindow(QMainWindow):
         top.addWidget(self._make_vdivider())
         top.addSpacing(6)
 
-        self.brand_label = QLabel("VQ HR / SH7058")
+        self.brand_label = QLabel("VQ HR")
         self.brand_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
         top.addWidget(self.brand_label)
 
@@ -275,14 +284,17 @@ class DashboardMainWindow(QMainWindow):
 
         self.clock_icon_label = QLabel(self)
         self.clock_icon_label.setFixedSize(13, 13)
+        self.clock_icon_label.hide()
         top.addSpacing(4)
         top.addWidget(self.clock_icon_label)
 
-        self.clock_title_label = QLabel("SESSION")
+        self.clock_title_label = QLabel("REC")
+        self.clock_title_label.hide()
         top.addSpacing(2)
         top.addWidget(self.clock_title_label)
 
         self.clock_label = QLabel("00:00")
+        self.clock_label.hide()
         top.addSpacing(2)
         top.addWidget(self.clock_label)
         main_layout.addWidget(self.top_bar)
@@ -316,6 +328,7 @@ class DashboardMainWindow(QMainWindow):
         )
         self.workspace_area.load_preset_requested.connect(self.open_presets_dialog)
         self.workspace_area.new_tab_requested.connect(self.new_tab)
+        self.workspace_area.add_widget_requested.connect(lambda: self.open_widget_editor(None))
         self.tab_bar.tab_selected.connect(self.select_tab)
         self.tab_bar.tab_reordered.connect(self.reorder_tab)
         self.tab_bar.rename_tab_requested.connect(self.rename_tab)
@@ -331,6 +344,9 @@ class DashboardMainWindow(QMainWindow):
         canvas.edit_widget_requested.connect(self.open_widget_editor)
         canvas.duplicate_widget_requested.connect(self.duplicate_widget)
         canvas.remove_widget_requested.connect(lambda wid: self.remove_widget(wid, confirm=True))
+        canvas.quick_close_widget_requested.connect(
+            lambda wid: self.remove_widget(wid, confirm=False)
+        )
         canvas.channel_dropped_on_canvas.connect(self._on_channel_dropped_on_canvas)
         canvas.channel_dropped_on_widget.connect(self._on_channel_dropped_on_widget)
         canvas.widget_options_updated.connect(self._on_widget_options_updated)
@@ -362,6 +378,10 @@ class DashboardMainWindow(QMainWindow):
 
         # Toast stack overlay.
         self.toasts = ToastStack(self)
+
+        # Optional live FPS + frametime sparkline HUD overlay.
+        self.fps_overlay = FpsOverlay(self.workspace_area)
+        self.fps_overlay.setVisible(bool(self.controller.settings.show_fps_overlay))
 
     def _icon_button(self, tooltip: str, slot: Callable[[], None]) -> QToolButton:
         btn = QToolButton(self)
@@ -409,6 +429,44 @@ class DashboardMainWindow(QMainWindow):
         _bind("Ctrl+Z", self._shortcut_rom_undo)
         _bind("Ctrl+Y", self._shortcut_rom_redo)
         _bind("Ctrl+Shift+Z", self._shortcut_rom_redo)
+        _bind("Ctrl+W", self._shortcut_close_rom_widget)
+
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+
+    def eventFilter(self, obj, event) -> bool:
+        if (
+            not self.closed
+            and event.type() == QEvent.Type.MouseButtonPress
+            and isinstance(obj, QWidget)
+            and self.workspace_area.canvas.selected_widget_id is not None
+        ):
+            # Only act on clicks inside this main window (ignore dialogs/menus).
+            if obj.window() is self:
+                cursor: QWidget | None = obj
+                inside_card = False
+                while cursor is not None and cursor is not self:
+                    if isinstance(cursor, WidgetCardBase):
+                        inside_card = True
+                        break
+                    cursor = cursor.parentWidget()
+                if not inside_card:
+                    self.workspace_area.canvas.select_widget(None)
+        return super().eventFilter(obj, event)
+
+    def _shortcut_close_rom_widget(self) -> None:
+        if self._focus_in_text_input():
+            return
+        sel_id = self.workspace_area.canvas.selected_widget_id
+        if not sel_id:
+            return
+        active = self._workspace.active_tab
+        if active is None:
+            return
+        target = next((w for w in active.widgets if w.id == sel_id), None)
+        if target is not None and target.type in QUICK_CLOSE_WIDGET_TYPES:
+            self.remove_widget(sel_id, confirm=False)
 
     def _focus_in_text_input(self) -> bool:
         focus = QApplication.focusWidget()
@@ -510,6 +568,7 @@ class DashboardMainWindow(QMainWindow):
         self.workspace_area.set_theme(self._theme)
         self.replay_bar.set_theme(self._theme)
         self.footer.set_theme(self._theme)
+        self.fps_overlay.set_theme(self._theme)
         self._refresh_top_icons(force=True)
         for listener in tuple(self._theme_listeners):
             listener(self._theme)
@@ -530,7 +589,7 @@ class DashboardMainWindow(QMainWindow):
         recording = self.controller.recorder is not None
         in_replay = self.controller.player is not None
         streaming = self.controller.stream_command == "stop" and connected
-        conn_active = connected and not self._demo
+        conn_active = connected
         ch_open = self.dock_host.is_dock_visible("channels")
         sig = (t.name, connected, recording, in_replay, streaming, conn_active, ch_open)
         if not force and sig == self._last_icon_sig:
@@ -598,12 +657,52 @@ class DashboardMainWindow(QMainWindow):
     def _paint_tick(self) -> None:
         if self.closed:
             return
+        t0 = time.perf_counter()
         now = self.controller.clock.monotonic()
         view = self.controller.snapshot(now)
         self._sync_chrome(view, now)
         self._paint_active_widgets()
         if self._active_feed_dialog is not None and self._active_feed_dialog.isVisible():
             self._active_feed_dialog.refresh()
+        work_ms = (time.perf_counter() - t0) * 1000.0
+        self.fps_overlay.record_frame(work_ms, now)
+
+    def update_ecu_identity_label(self) -> None:
+        """Display the active engine/MCU identity from open ROM or CAN ECU ID."""
+        rom_plugin = getattr(self, "rom_plugin", None)
+        session = getattr(rom_plugin, "session", None)
+        label = "VQ HR"
+        tip = "No ROM or ECU identity loaded yet"
+        if session is not None:
+            rid = session.definition.rom_id
+            engine = (rid.submodel or rid.model or rid.xmlid).strip()
+            mcu = (rid.memmodel or "").strip()
+            label = f"{engine} / {mcu}" if (engine and mcu) else (engine or mcu or "VQ HR")
+            parts = [p for p in (rid.make, rid.model, rid.submodel, rid.memmodel, rid.xmlid) if p]
+            tip = " \u00b7 ".join(parts)
+        else:
+            page_rom = getattr(self.controller, "page_rom", None)
+            pack = getattr(rom_plugin, "pack", None)
+            if page_rom and pack is not None:
+                matched = next(
+                    (r for r in pack.roms if r.rom_id.xmlid.upper() == str(page_rom).upper()),
+                    None,
+                )
+                if matched is not None:
+                    rid = matched.rom_id
+                    engine = (rid.submodel or rid.model or rid.xmlid).strip()
+                    mcu = (rid.memmodel or "").strip()
+                    label = f"{engine} / {mcu}" if (engine and mcu) else (engine or mcu or "VQ HR")
+                    tip = f"ECU ROM {rid.xmlid} \u00b7 {rid.model}"
+                else:
+                    label = str(page_rom)
+                    tip = f"ECU ROM {page_rom}"
+            elif page_rom:
+                label = str(page_rom)
+                tip = f"ECU ROM {page_rom}"
+        if self.brand_label.text() != label:
+            self.brand_label.setText(label)
+            self.brand_label.setToolTip(tip)
 
     def _sync_chrome(self, view: ViewSnapshot, now: float) -> None:
         t = self._theme
@@ -611,10 +710,11 @@ class DashboardMainWindow(QMainWindow):
         recording = self.controller.recorder is not None
         connected = view.source_active and not in_replay
 
-        self.connect_btn.setEnabled(not in_replay and not self._demo)
+        self.connect_btn.setEnabled(not in_replay)
         self.stream_btn.setEnabled(not in_replay and connected and self._ack)
         self.rec_btn.setEnabled(not in_replay and (recording or connected))
         self.mark_btn.setEnabled(recording and not in_replay)
+        self.update_ecu_identity_label()
 
         if in_replay:
             src_label, dot_color, text_color = "REPLAY", t.amber, t.amber
@@ -659,8 +759,6 @@ class DashboardMainWindow(QMainWindow):
 
         if in_replay:
             player = self.controller.player
-            sec = max(0, int(player.position))
-            clock_pair = ("SESSION", f"{sec // 60:02d}:{sec % 60:02d}")
             self.replay_bar.show()
             self.replay_bar.sync(
                 filename=player.timeline.path.name,
@@ -676,14 +774,28 @@ class DashboardMainWindow(QMainWindow):
             )
         else:
             self.replay_bar.hide()
-            if self._session_started_mono is None:
-                self._session_started_mono = now
-            sec = max(0, int(now - self._session_started_mono))
-            clock_pair = ("REC TIME" if recording else "SESSION", f"{sec // 60:02d}:{sec % 60:02d}")
-        if clock_pair != self._last_clock_text:
-            self._last_clock_text = clock_pair
-            self.clock_title_label.setText(clock_pair[0])
-            self.clock_label.setText(clock_pair[1])
+
+        # Recording timer is shown only while an active recording is running.
+        if recording and not in_replay:
+            if self._record_started_mono is None:
+                self._record_started_mono = now
+            sec = max(0, int(now - self._record_started_mono))
+            clock_pair = ("REC", f"{sec // 60:02d}:{sec % 60:02d}")
+            if not self.clock_label.isVisible():
+                self.clock_icon_label.show()
+                self.clock_title_label.show()
+                self.clock_label.show()
+            if clock_pair != self._last_clock_text:
+                self._last_clock_text = clock_pair
+                self.clock_title_label.setText(clock_pair[0])
+                self.clock_label.setText(clock_pair[1])
+        else:
+            self._record_started_mono = None
+            if self.clock_label.isVisible():
+                self.clock_icon_label.hide()
+                self.clock_title_label.hide()
+                self.clock_label.hide()
+            self._last_clock_text = ("", "")
 
         self.channel_dock.set_active_page(self.controller.model.page_configuration_id)
         if self.dock_host.is_dock_visible("channels") and (
@@ -704,7 +816,7 @@ class DashboardMainWindow(QMainWindow):
             feed_status=self.controller.feed_status,
             source_short=source_short,
             can_id=self._can_id,
-            ui_rate=self.controller.settings.ui_rate,
+            ui_rate=dashboard_settings.DEFAULT_UI_RATE,
             page_label=page_label,
             profile_id=profile_id,
             profile_crc=profile_crc,
@@ -762,8 +874,44 @@ class DashboardMainWindow(QMainWindow):
 
     # --- Source, recording & replay actions ---
 
+    def dialog_dir(self, kind: str) -> str:
+        """Return the remembered starting directory for file dialogs of ``kind``."""
+        saved = self.controller.settings.last_dirs.get(kind, "")
+        if saved and Path(saved).exists():
+            return saved
+        if kind in ("replay", "logs", "export_loop"):
+            logs = self.resolved_logs_dir()
+            if logs.exists():
+                return str(logs)
+        return ""
+
+    def remember_dialog_dir(self, kind: str, path: str | Path) -> None:
+        """Persist the parent directory of ``path`` under dialog category ``kind``."""
+        p = Path(path)
+        folder = p if p.is_dir() else p.parent
+        folder_str = str(folder)
+        if not folder_str:
+            return
+        updated = dict(self.controller.settings.last_dirs)
+        if updated.get(kind) == folder_str:
+            return
+        updated[kind] = folder_str
+        self.controller.store_settings(last_dirs=updated)
+
+    def resolved_logs_dir(self) -> Path:
+        raw = self.controller.settings.logs_dir.strip()
+        if raw:
+            return Path(raw).expanduser()
+        return dashboard_settings.default_logs_dir(PRODUCT_NAME)
+
     def toggle_connect(self) -> None:
-        if self.controller.player is not None or self._demo:
+        if self.controller.player is not None:
+            return
+        if self._demo:
+            if self.controller.source_is_active():
+                self.controller.stop_source()
+            else:
+                self.controller.start_demo(self._can_id)
             return
         if self.controller.source_is_active():
             self.controller.stop_source()
@@ -803,20 +951,93 @@ class DashboardMainWindow(QMainWindow):
         if self.controller.recorder is not None:
             self.controller.stop_recording()
             return
-        default_file = f"{default_recording_name(self.controller.clock)}.mlg"
+        logs_dir = self.resolved_logs_dir()
+        try:
+            logs_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, "Recording Folder Error", f"Cannot create logs folder:\n{exc}")
+            return
+        path = logs_dir / f"{default_recording_name(self.controller.clock)}.mlg"
+        self._last_recording_path = path
+        self.controller.start_recording(path, force=True)
+        self.toasts.push(f"Recording started \u00b7 {path.name}")
+
+    def save_recording_as(self) -> None:
+        """Save a copy of the active replay file or the last recorded log to a chosen destination."""
+        src: Path | None = None
+        if self.controller.player is not None:
+            src = self.controller.player.timeline.path
+        elif self._last_recording_path is not None and self._last_recording_path.exists():
+            src = self._last_recording_path
+        if src is None or not src.exists():
+            self.toasts.push("No recording available to save")
+            return
+        start_dir = self.dialog_dir("logs")
+        initial = str(Path(start_dir) / src.name) if start_dir else src.name
         chosen, _ = QFileDialog.getSaveFileName(
             self,
-            "Start MLVLG Recording",
-            default_file,
-            "MegaLogViewer (*.mlg)",
+            "Save Recording As",
+            initial,
+            "Recordings (*.mlg *.trc);;All files (*)",
         )
         if not chosen:
             return
-        path = Path(chosen)
-        if path.suffix.lower() != ".mlg":
-            path = path.with_suffix(".mlg")
-        self._last_recording_path = path
-        self.controller.start_recording(path, force=True)
+        dst = Path(chosen)
+        if not dst.suffix:
+            dst = dst.with_suffix(src.suffix or ".mlg")
+        self.remember_dialog_dir("logs", dst)
+        try:
+            if src.resolve() != dst.resolve():
+                shutil.copy2(src, dst)
+        except OSError as exc:
+            QMessageBox.warning(self, "Save Recording Failed", str(exc))
+            return
+        self._last_recording_path = dst
+        self.toasts.push(f"Saved recording \u00b7 {dst.name}")
+
+    def open_demo_recording(self) -> None:
+        """Generate a deterministic 15-second demo .mlg recording and open it in Replay mode."""
+        from tools.can_dashboard.model import BASE_TICK_SECONDS, DashboardModel, DemoGenerator
+        from tools.can_dashboard.recording import TelemetryMlgRecorder
+
+        demo_path = Path(tempfile.gettempdir()) / "vq-demo-recording.mlg"
+        try:
+            if not demo_path.exists() or demo_path.stat().st_size == 0:
+                src_model = DashboardModel(
+                    self.controller.profile,
+                    self._can_id,
+                    self.controller.tick_divisor,
+                    self.controller.schema,
+                )
+                gen = DemoGenerator()
+                rec = TelemetryMlgRecorder(
+                    demo_path,
+                    self.controller.profile,
+                    int(time.time()),
+                    schema_path=self.controller.schema,
+                    force=True,
+                )
+                try:
+                    total_ticks = 150  # 15 seconds at 10 Hz step
+                    for tick in range(1, total_ticks + 1):
+                        elapsed = (tick - 1) * max(0.1, BASE_TICK_SECONDS * 5)
+                        for frame in gen.stock_context(tick, elapsed):
+                            src_model.process_frame(frame, now=elapsed)
+                        for idx, frame in enumerate(gen.group(tick, elapsed)):
+                            src_model.process_frame(frame, now=elapsed + idx * 0.0002)
+                        rec.append(src_model, elapsed)
+                        if tick == 45:
+                            rec.append_marker("Demo WOT Pull", elapsed + 0.02)
+                        elif tick == 105:
+                            rec.append_marker("Demo Shift", elapsed + 0.02)
+                finally:
+                    rec.close()
+        except Exception as exc:
+            QMessageBox.warning(self, "Demo Recording Error", str(exc))
+            return
+        self._last_recording_path = demo_path
+        self.controller.start_replay(demo_path, self._can_id)
+        self.toasts.push("Opened demo recording")
 
     def mark_now(self) -> None:
         marker = self.controller.mark_now()
@@ -849,11 +1070,12 @@ class DashboardMainWindow(QMainWindow):
         chosen, _ = QFileDialog.getOpenFileName(
             self,
             "Open Recording for Replay",
-            "",
+            self.dialog_dir("replay"),
             "Recordings (*.mlg *.trc *.log);;All files (*)",
         )
         if chosen:
             path = Path(chosen)
+            self.remember_dialog_dir("replay", path)
             self._last_recording_path = path
             self.controller.start_replay(path, self._can_id)
 
@@ -862,10 +1084,12 @@ class DashboardMainWindow(QMainWindow):
             self.controller.start_replay(self._last_recording_path, self._can_id)
 
     def export_session_json(self) -> None:
+        start_dir = self.dialog_dir("session")
+        initial = str(Path(start_dir) / "vq-session.json") if start_dir else "vq-session.json"
         chosen, _ = QFileDialog.getSaveFileName(
             self,
             "Export Session Layout",
-            "vq-session.json",
+            initial,
             "Session JSON (*.json)",
         )
         if not chosen:
@@ -873,6 +1097,7 @@ class DashboardMainWindow(QMainWindow):
         path = Path(chosen)
         if path.suffix.lower() != ".json":
             path = path.with_suffix(".json")
+        self.remember_dialog_dir("session", path)
         payload = json.dumps(self._workspace.to_dict(), indent=2) + "\n"
         path.write_text(payload, encoding="utf-8")
         self.toasts.push(f"Exported session \u00b7 {path.name}")
@@ -881,11 +1106,12 @@ class DashboardMainWindow(QMainWindow):
         chosen, _ = QFileDialog.getOpenFileName(
             self,
             "Import Session Layout",
-            "",
+            self.dialog_dir("session"),
             "Session JSON (*.json);;All files (*)",
         )
         if not chosen:
             return
+        self.remember_dialog_dir("session", chosen)
         try:
             data = json.loads(Path(chosen).read_text(encoding="utf-8"))
             ws = Workspace.from_dict(data, registry=self.widget_registry)
@@ -1290,10 +1516,36 @@ class DashboardMainWindow(QMainWindow):
         self.footer.set_expanded(not self.footer.expanded)
         self._sync_menu_states()
 
+    def toggle_fps_overlay(self) -> None:
+        enabled = not bool(self.controller.settings.show_fps_overlay)
+        self.controller.store_settings(show_fps_overlay=enabled)
+        self.fps_overlay.setVisible(enabled)
+        if enabled:
+            self.fps_overlay.reposition()
+        self._sync_menu_states()
+
+    def save_session_preset(self) -> None:
+        """Quickly save the current workspace as a named session preset."""
+        name, ok = QInputDialog.getText(self, "Save Session Preset", "Preset name:")
+        if not ok or not name.strip():
+            return
+        clean = name.strip()
+        existing = list(self.controller.settings.presets)
+        preset = SessionPreset(
+            id=f"preset-{uuid.uuid4().hex[:8]}",
+            name=clean,
+            workspace=self._workspace,
+        )
+        existing = [p for p in existing if p.name.lower() != clean.lower()]
+        existing.append(preset)
+        self.controller.store_settings(presets=tuple(existing))
+        self.toasts.push(f"Saved preset \u00b7 {clean}")
+
     def open_settings_dialog(self) -> None:
         dlg = SettingsDialog(
             theme=self.controller.settings.theme,
-            ui_rate=self.controller.settings.ui_rate,
+            logs_dir=self.controller.settings.logs_dir,
+            show_fps_overlay=self.controller.settings.show_fps_overlay,
             channel=self._channel,
             can_id=self._can_id,
             ack=self._ack,
@@ -1316,11 +1568,14 @@ class DashboardMainWindow(QMainWindow):
         # Persist ONLY display / recording preferences (never CAN flags).
         self.controller.store_settings(
             theme=res.theme,
-            ui_rate=res.ui_rate,
+            logs_dir=res.logs_dir,
+            show_fps_overlay=res.show_fps_overlay,
             record_trc=res.record_trc,
         )
         self.apply_theme_name(res.theme)
-        self._apply_ui_rate(res.ui_rate)
+        self.fps_overlay.setVisible(res.show_fps_overlay)
+        if res.show_fps_overlay:
+            self.fps_overlay.reposition()
 
         if self._demo != prev_demo:
             if self._demo:
@@ -1337,7 +1592,7 @@ class DashboardMainWindow(QMainWindow):
         if res.autostart != bool(self.controller.model.telemetry_autostart_enabled):
             self.controller.toggle_autostart()
         self.toasts.push(
-            f"Settings updated · {res.theme.title()} · {res.channel} (0x{res.can_id:03X}) · {res.ui_rate} Hz"
+            f"Settings updated \u00b7 {res.theme.title()} \u00b7 {res.channel} (0x{res.can_id:03X})"
         )
 
     def open_dynamic_page_dialog(self) -> None:
@@ -1375,9 +1630,14 @@ class DashboardMainWindow(QMainWindow):
     def open_export_loop_dialog(self) -> None:
         if self.controller.player is None:
             return
-        dlg = ExportLoopDialog(self.controller, parent=self)
+        dlg = ExportLoopDialog(
+            self.controller,
+            default_dir=self.dialog_dir("export_loop"),
+            parent=self,
+        )
         if dlg.exec() == dlg.DialogCode.Accepted and dlg.exported_path is not None:
-            self.toasts.push(f"Exporting loop · {dlg.exported_path.name}")
+            self.remember_dialog_dir("export_loop", dlg.exported_path)
+            self.toasts.push(f"Exporting loop \u00b7 {dlg.exported_path.name}")
 
     def open_presets_dialog(self) -> None:
         dlg = PresetsDialog(
@@ -1572,6 +1832,7 @@ class DashboardMainWindow(QMainWindow):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self.toasts.reposition()
+        self.fps_overlay.reposition()
 
     def completed_groups(self) -> int:
         return self.controller.completed_groups()
@@ -1580,6 +1841,9 @@ class DashboardMainWindow(QMainWindow):
         if self.closed:
             return
         self.closed = True
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
         self._pump_timer.stop()
         self._paint_timer.stop()
         for listener in tuple(self._shutdown_listeners):

@@ -161,7 +161,7 @@ class ChannelCatalogDock(QFrame):
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
         self.close_btn.setIcon(render_icon("close", theme.soft, 13))
-        self.dyn_page_btn.setIcon(render_icon("dynPage", theme.cyan, 14))
+        self.dyn_page_btn.setIcon(render_icon("dynPage", theme.soft, 14))
         self._rebuild_tree()
 
     def set_catalog(
@@ -234,11 +234,11 @@ class ChannelCatalogDock(QFrame):
                 parent.setToolTip(0, "Click to switch active ECU Dynamic Page (Alt+P)")
                 parent.setForeground(0, QColor(t.cyan if "[ON]" in title else t.amber))
             for spec in specs:
-                prefix = "[fx] " if spec.is_virtual else ""
-                child = QTreeWidgetItem([f"{prefix}{spec.label}", ""])
+                child = QTreeWidgetItem([spec.label, ""])
                 child.setData(0, Qt.ItemDataRole.UserRole, spec.key)
                 child.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 if spec.is_virtual:
+                    child.setIcon(0, render_icon("fx", t.cyan, 13))
                     child.setForeground(0, QColor(t.cyan))
                 child.setForeground(1, QColor(t.muted))
                 child.setToolTip(

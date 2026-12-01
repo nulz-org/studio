@@ -1,8 +1,8 @@
-"""QPainter replay scrubber with IN-OUT loop overlay and clickable event pins."""
+"""QPainter replay scrubber with inline event pins, IN-OUT loop overlay, and transport bar."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QComboBox,
@@ -34,15 +34,15 @@ def event_color(kind: str, theme: ThemeTokens) -> QColor:
 
 
 class ReplayScrubber(QWidget):
-    """Pure-QPainter timeline scrubber with IN-OUT range shading and event pins."""
+    """Single-rail QPainter timeline scrubber with inline event pins, progress fill, and IN-OUT marks."""
 
     seek_requested = Signal(float)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setMinimumHeight(30)
-        self.setMaximumHeight(34)
+        self.setFixedHeight(18)
         self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._theme: ThemeTokens = DARK_THEME
         self._duration: float = 0.0
         self._position: float = 0.0
@@ -83,8 +83,10 @@ class ReplayScrubber(QWidget):
         self.update()
 
     def _track_rect(self) -> QRectF:
-        pad = 6.0
-        return QRectF(pad, 6.0, max(1.0, self.width() - 2 * pad), 6.0)
+        pad = 4.0
+        track_h = 4.0
+        top = (self.height() - track_h) * 0.5
+        return QRectF(pad, top, max(1.0, self.width() - 2 * pad), track_h)
 
     def _time_to_x(self, t: float) -> float:
         rect = self._track_rect()
@@ -101,10 +103,10 @@ class ReplayScrubber(QWidget):
         return frac * self._duration
 
     def _pin_at(self, pos: QPointF) -> EventRecord | None:
-        if self._duration <= 0.0 or pos.y() < 12.0:
+        if self._duration <= 0.0:
             return None
         best: EventRecord | None = None
-        best_dist = 7.0
+        best_dist = 6.0
         for ev in self._events:
             px = self._time_to_x(ev.time)
             dist = abs(pos.x() - px)
@@ -118,46 +120,57 @@ class ReplayScrubber(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         t = self._theme
         track = self._track_rect()
+        cy = track.center().y()
 
-        # Base track.
+        # Base rail.
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(t.raised))
         painter.drawRoundedRect(track, 2.0, 2.0)
 
-        # Loop IN..OUT overlay.
-        if self._duration > 0.0 and (self._loop_in is not None or self._loop_out is not None):
+        # Loop IN..OUT shaded region.
+        has_loop = self._duration > 0.0 and (self._loop_in is not None or self._loop_out is not None)
+        if has_loop:
             in_t = 0.0 if self._loop_in is None else self._loop_in
             out_t = self._duration if self._loop_out is None else self._loop_out
             x0 = self._time_to_x(in_t)
             x1 = self._time_to_x(out_t)
             loop_color = QColor(t.cyan if self._loop_enabled else t.muted)
-            loop_color.setAlpha(65 if self._loop_enabled else 28)
+            loop_color.setAlpha(70 if self._loop_enabled else 32)
             painter.setBrush(loop_color)
-            painter.drawRect(QRectF(x0, track.top(), max(2.0, x1 - x0), track.height()))
-            painter.setPen(QPen(QColor(t.cyan if self._loop_enabled else t.muted), 1.2))
-            painter.drawLine(QPointF(x0, track.top() - 1.0), QPointF(x0, track.bottom() + 1.0))
-            painter.drawLine(QPointF(x1, track.top() - 1.0), QPointF(x1, track.bottom() + 1.0))
+            painter.drawRoundedRect(QRectF(x0, track.top(), max(2.0, x1 - x0), track.height()), 1.5, 1.5)
 
-        # Progress fill.
+        # Active cyan progress fill up to playhead.
         pos_x = self._time_to_x(self._position)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(t.line))
-        painter.drawRect(QRectF(track.left(), track.top(), max(0.0, pos_x - track.left()), track.height()))
+        fill_w = max(0.0, pos_x - track.left())
+        if fill_w > 0.0:
+            prog = QColor(t.cyan)
+            prog.setAlpha(210)
+            painter.setBrush(prog)
+            painter.drawRoundedRect(QRectF(track.left(), track.top(), fill_w, track.height()), 2.0, 2.0)
 
-        # Prototype rectangular playhead thumb.
-        painter.setBrush(QColor(t.cyan))
-        painter.drawRoundedRect(QRectF(pos_x - 2.5, track.top() - 3.0, 5.0, track.height() + 6.0), 1.5, 1.5)
-
-        # Event rail ticks along lower track (matches prototype .event-rail).
-        rail_y = track.bottom() + 6.0
-        painter.setPen(QPen(QColor(t.thin), 1.0))
-        painter.drawLine(QPointF(track.left(), rail_y), QPointF(track.right(), rail_y))
+        # Inline event pins directly on the track.
         if self._duration > 0.0:
             for ev in self._events:
                 px = self._time_to_x(ev.time)
                 col = event_color(ev.kind, t)
                 painter.setPen(QPen(col, 2.0))
-                painter.drawLine(QPointF(px, rail_y - 4.0), QPointF(px, rail_y + 4.0))
+                painter.drawLine(QPointF(px, cy - 3.5), QPointF(px, cy + 3.5))
+
+        # Loop IN / OUT crisp end-cap bars.
+        if has_loop:
+            in_t = 0.0 if self._loop_in is None else self._loop_in
+            out_t = self._duration if self._loop_out is None else self._loop_out
+            x0 = self._time_to_x(in_t)
+            x1 = self._time_to_x(out_t)
+            cap_col = QColor(t.cyan if self._loop_enabled else t.muted)
+            painter.setPen(QPen(cap_col, 2.0))
+            painter.drawLine(QPointF(x0, cy - 5.0), QPointF(x0, cy + 5.0))
+            painter.drawLine(QPointF(x1, cy - 5.0), QPointF(x1, cy + 5.0))
+
+        # Playhead thumb centered on the track.
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(t.cyan))
+        painter.drawRoundedRect(QRectF(pos_x - 2.0, cy - 6.0, 4.0, 12.0), 1.5, 1.5)
         painter.end()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
@@ -182,7 +195,7 @@ class ReplayScrubber(QWidget):
             return
         pin = self._pin_at(pos)
         if pin is not None:
-            tip = f"{pin.kind} · {format_replay_time(pin.time)}\n{pin.label}"
+            tip = f"{pin.kind} \u00b7 {format_replay_time(pin.time)}\n{pin.label}"
             QToolTip.showText(event.globalPosition().toPoint(), tip, self)
         super().mouseMoveEvent(event)
 
@@ -195,7 +208,7 @@ class ReplayScrubber(QWidget):
 
 
 class ReplayTransportBar(QFrame):
-    """Unified Replay transport strip with scrubber, event pins, speed, and loop actions."""
+    """Unified Replay transport strip matching the reference layout and single-rail scrubber."""
 
     play_toggled = Signal()
     loop_toggled = Signal()
@@ -213,45 +226,52 @@ class ReplayTransportBar(QFrame):
         self._theme: ThemeTokens = DARK_THEME
         self._playing = False
         self._last_sync_sig: tuple | None = None
+        self._dividers: list[QFrame] = []
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(10, 4, 10, 4)
-        outer.setSpacing(3)
+        outer.setContentsMargins(10, 5, 10, 4)
+        outer.setSpacing(4)
 
         top = QHBoxLayout()
-        top.setSpacing(4)
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(5)
 
-        self.play_btn = QToolButton()
+        self.play_btn = QToolButton(self)
+        self.play_btn.setObjectName("IconBarBtn")
         self.play_btn.setFixedSize(24, 24)
+        self.play_btn.setIconSize(QSize(13, 13))
         self.play_btn.setToolTip("Play / Pause (Space)")
         self.play_btn.clicked.connect(self.play_toggled.emit)
         top.addWidget(self.play_btn)
 
-        self.speed_combo = QComboBox()
-        self.speed_combo.setFixedHeight(24)
+        self.speed_combo = QComboBox(self)
+        self.speed_combo.setFixedSize(62, 24)
+        self.speed_combo.setToolTip("Playback speed")
         for spd in SPEEDS:
             self.speed_combo.addItem(f"{spd:g}x", spd)
         self.speed_combo.setCurrentIndex(SPEEDS.index(1.0))
         self.speed_combo.currentIndexChanged.connect(self._on_speed_index)
         top.addWidget(self.speed_combo)
 
-        top.addSpacing(4)
+        top.addWidget(self._make_div())
 
-        self.loop_btn = QToolButton()
+        self.loop_btn = QToolButton(self)
+        self.loop_btn.setObjectName("IconBarBtn")
         self.loop_btn.setFixedSize(24, 24)
+        self.loop_btn.setIconSize(QSize(13, 13))
         self.loop_btn.setToolTip("Toggle loop region")
         self.loop_btn.setCheckable(True)
         self.loop_btn.clicked.connect(self.loop_toggled.emit)
         top.addWidget(self.loop_btn)
 
-        self.in_btn = QToolButton()
+        self.in_btn = QToolButton(self)
         self.in_btn.setFixedHeight(24)
         self.in_btn.setText("IN")
         self.in_btn.setToolTip("Set loop IN point (I)")
         self.in_btn.clicked.connect(self.mark_in_clicked.emit)
         top.addWidget(self.in_btn)
 
-        self.out_btn = QToolButton()
+        self.out_btn = QToolButton(self)
         self.out_btn.setFixedHeight(24)
         self.out_btn.setText("OUT")
         self.out_btn.setToolTip("Set loop OUT point (O)")
@@ -259,19 +279,24 @@ class ReplayTransportBar(QFrame):
         top.addWidget(self.out_btn)
 
         self.region_label = QLabel("")
-        self.region_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
+        self.region_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px; padding: 0 4px;")
+        self.region_label.hide()
         top.addWidget(self.region_label)
 
-        top.addSpacing(4)
+        top.addWidget(self._make_div())
 
-        self.events_btn = QToolButton()
+        self.events_btn = QToolButton(self)
+        self.events_btn.setObjectName("IconBarBtn")
         self.events_btn.setFixedSize(24, 24)
+        self.events_btn.setIconSize(QSize(13, 13))
         self.events_btn.setToolTip("Recorded events")
         self.events_btn.clicked.connect(self.events_clicked.emit)
         top.addWidget(self.events_btn)
 
-        self.export_btn = QToolButton()
+        self.export_btn = QToolButton(self)
+        self.export_btn.setObjectName("IconBarBtn")
         self.export_btn.setFixedSize(24, 24)
+        self.export_btn.setIconSize(QSize(13, 13))
         self.export_btn.setToolTip("Export loop interval")
         self.export_btn.clicked.connect(self.export_clicked.emit)
         top.addWidget(self.export_btn)
@@ -284,16 +309,19 @@ class ReplayTransportBar(QFrame):
 
         self.note_label = QLabel("")
         self.note_label.setProperty("role", "muted")
+        self.note_label.hide()
         top.addWidget(self.note_label)
 
-        self.open_btn = QToolButton()
+        self.open_btn = QToolButton(self)
+        self.open_btn.setObjectName("IconBarBtn")
         self.open_btn.setFixedSize(24, 24)
+        self.open_btn.setIconSize(QSize(13, 13))
         self.open_btn.setToolTip("Open recording file")
         self.open_btn.clicked.connect(self.open_file_clicked.emit)
         top.addWidget(self.open_btn)
 
         self.time_label = QLabel("00:00.0 / 00:00.0")
-        self.time_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px; font-weight: 600;")
+        self.time_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px; font-weight: 700;")
         top.addWidget(self.time_label)
 
         outer.addLayout(top)
@@ -304,6 +332,13 @@ class ReplayTransportBar(QFrame):
 
         self.set_theme(DARK_THEME)
 
+    def _make_div(self) -> QFrame:
+        div = QFrame(self)
+        div.setFrameShape(QFrame.Shape.VLine)
+        div.setFixedSize(1, 14)
+        self._dividers.append(div)
+        return div
+
     def _on_speed_index(self, index: int) -> None:
         spd = self.speed_combo.itemData(index)
         if isinstance(spd, (int, float)):
@@ -313,17 +348,33 @@ class ReplayTransportBar(QFrame):
         self._theme = theme
         self._last_sync_sig = None
         self.scrubber.set_theme(theme)
+        for div in self._dividers:
+            div.setStyleSheet(f"background-color: {theme.line}; border: none;")
+        in_out_css = (
+            f"font-family: {MONO_CSS}; font-size: 10px; font-weight: 700; "
+            f"padding: 0 7px; min-height: 22px;"
+        )
+        self.in_btn.setStyleSheet(in_out_css)
+        self.out_btn.setStyleSheet(in_out_css)
+        self.speed_combo.setStyleSheet(
+            f"font-family: {MONO_CSS}; font-size: 11px; padding: 0 4px 0 7px;"
+        )
+        self.file_label.setStyleSheet(f"color: {theme.soft}; font-family: {MONO_CSS}; font-size: 11px;")
+        self.time_label.setStyleSheet(
+            f"color: {theme.text}; font-family: {MONO_CSS}; font-size: 11px; font-weight: 700;"
+        )
         self._refresh_icons()
 
     def _refresh_icons(self) -> None:
-        fg = self._theme.text
+        t = self._theme
+        fg = t.soft
         self.play_btn.setIcon(
-            render_icon("pause" if self._playing else "play", self._theme.cyan if self._playing else fg, 15)
+            render_icon("pause" if self._playing else "play", t.cyan if self._playing else t.text, 12)
         )
-        self.loop_btn.setIcon(render_icon("loop", self._theme.cyan if self.loop_btn.isChecked() else fg, 15))
-        self.events_btn.setIcon(render_icon("events", fg, 14))
-        self.export_btn.setIcon(render_icon("export", fg, 14))
-        self.open_btn.setIcon(render_icon("folderOpen", fg, 14))
+        self.loop_btn.setIcon(render_icon("loop", t.cyan if self.loop_btn.isChecked() else fg, 13))
+        self.events_btn.setIcon(render_icon("events", fg, 13))
+        self.export_btn.setIcon(render_icon("export", fg, 13))
+        self.open_btn.setIcon(render_icon("folderOpen", fg, 13))
 
     def sync(
         self,
@@ -380,16 +431,19 @@ class ReplayTransportBar(QFrame):
             self.speed_combo.setCurrentIndex(idx)
             self.speed_combo.blockSignals(False)
 
-        self.file_label.setText(filename)
-        self.note_label.setText(note)
+        display_name = f"{filename} \u00b7 {note}" if note else filename
+        self.file_label.setText(display_name)
+        self.file_label.setToolTip(display_name)
         if loop_in is not None or loop_out is not None:
             a = format_replay_time(0.0 if loop_in is None else loop_in)
             b = format_replay_time(duration if loop_out is None else loop_out)
             self.region_label.setText(f"{a}-{b}")
             rcol = self._theme.cyan if loop else self._theme.muted
-            self.region_label.setStyleSheet(f"color: {rcol}; font-family: {MONO_CSS}; font-size: 11px;")
+            self.region_label.setStyleSheet(f"color: {rcol}; font-family: {MONO_CSS}; font-size: 11px; padding: 0 4px;")
+            self.region_label.show()
         else:
             self.region_label.setText("")
+            self.region_label.hide()
         self.time_label.setText(f"{format_replay_time(position)} / {format_replay_time(duration)}")
         self.events_btn.setToolTip(f"Recorded events ({len(events)})" if events else "Recorded events")
         self._refresh_icons()

@@ -1,10 +1,10 @@
-"""ROM Parameters widget card with collapsible sections, [ON][OFF] switches, and O(1) revision sync."""
+"""ROM Parameters widget card with group scoping, inline help, PCLink math, and O(1) revision sync."""
 
 from __future__ import annotations
 
 from typing import Callable
 
-from PySide6.QtCore import QEvent, QObject, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QFocusEvent, QKeyEvent
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -18,20 +18,24 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QToolButton,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
+from tools.can_dashboard.qt_ui.icons import render_icon
 from tools.can_dashboard.qt_ui.rom.dialogs import RomDiffSummaryDialog
 from tools.can_dashboard.qt_ui.theme import MONO_CSS, ThemeTokens
 from tools.can_dashboard.rom.defs import ScalingDef, TableDef
 from tools.can_dashboard.rom.engine import RomSession
+from tools.can_dashboard.rom.ops import apply_pclink_math
 from tools.can_dashboard.workspace import WidgetSpec
 
 
 class _ScalarParamEdit(QLineEdit):
-    """Inline numeric parameter editor supporting Up/Down/PgUp/PgDn stepping, Esc revert, and Alt+Up/Down focus jump."""
+    """Inline numeric / PCLink-math parameter editor with Up/Down/PgUp/PgDn stepping and Esc revert."""
 
     step_requested = Signal(int, bool)
     revert_text_requested = Signal()
@@ -68,7 +72,7 @@ class _ScalarParamEdit(QLineEdit):
 
 
 class _ParamRowEventFilter(QObject):
-    """Updates inspector on click/focus and handles Alt+Up/Down navigation across parameter controls."""
+    """Updates inspector and active row accent on click/focus and handles Alt+Up/Down navigation."""
 
     def __init__(
         self,
@@ -95,7 +99,7 @@ class _ParamRowEventFilter(QObject):
 
 
 class RomParamsWidgetCard(WidgetCardBase):
-    """Collapsible property grid matching the prototype's dense parameter rows and inspector footer."""
+    """Collapsible property grid matching the prototype's dense rows, inline (?) help, and math input."""
 
     def __init__(
         self,
@@ -108,11 +112,14 @@ class RomParamsWidgetCard(WidgetCardBase):
         super().__init__(spec, parent)
         self._get_session = get_session
         self._on_rom_edited = on_rom_edited
+        self._category_filter: str = str(spec.options.get("category", "")).strip()
         self._collapsed: set[str] = set()
         self._last_session_id: int | None = None
         self._last_revision: int = -1
         self._param_controls: list[tuple[str, QWidget]] = []
-        self._pending_focus_tid: str | None = None
+        self._row_frames: dict[str, QFrame] = {}
+        self._active_tid: str | None = str(spec.options.get("focus_table_id", "")).strip() or None
+        self._pending_focus_tid: str | None = self._active_tid
 
         vbox = QVBoxLayout(self.body)
         vbox.setContentsMargins(0, 0, 0, 0)
@@ -123,6 +130,7 @@ class RomParamsWidgetCard(WidgetCardBase):
         search_row.setContentsMargins(6, 5, 6, 5)
         search_row.setSpacing(4)
         self.search_input = QLineEdit(self._search_wrap)
+        self.search_input.setFixedHeight(24)
         self.search_input.setPlaceholderText("Filter params...")
         self.search_input.setClearButtonEnabled(True)
         self.search_input.textChanged.connect(self.rebuild_list)
@@ -130,7 +138,7 @@ class RomParamsWidgetCard(WidgetCardBase):
 
         self.mod_only_btn = QPushButton("Mod", self._search_wrap)
         self.mod_only_btn.setCheckable(True)
-        self.mod_only_btn.setFixedHeight(22)
+        self.mod_only_btn.setFixedHeight(24)
         self.mod_only_btn.setToolTip("Show modified parameters only")
         self.mod_only_btn.toggled.connect(self._on_mod_toggled)
         search_row.addWidget(self.mod_only_btn)
@@ -144,17 +152,35 @@ class RomParamsWidgetCard(WidgetCardBase):
         self._container_layout = QVBoxLayout(self._container)
         self._container_layout.setContentsMargins(0, 0, 0, 0)
         self._container_layout.setSpacing(0)
-        self._param_controls = []
         self.scroll.setWidget(self._container)
         vbox.addWidget(self.scroll, 1)
 
         self.inspector_label = QLabel("", self.body)
+        self.inspector_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.inspector_label.setStyleSheet(
-            f"padding: 3px 8px; font-family: {MONO_CSS}; font-size: 10px;"
+            f"padding: 4px 8px; font-family: {MONO_CSS}; font-size: 10px;"
         )
         vbox.addWidget(self.inspector_label)
 
         self.rebuild_list()
+
+    def update_spec(self, spec: WidgetSpec) -> None:
+        super().update_spec(spec)
+        new_cat = str(spec.options.get("category", "")).strip()
+        if new_cat != self._category_filter:
+            self._category_filter = new_cat
+            self.rebuild_list()
+
+    def focus_parameter(self, table_id: str) -> None:
+        self._active_tid = table_id
+        for tid, ctrl in self._param_controls:
+            if tid == table_id:
+                ctrl.setFocus()
+                if isinstance(ctrl, QLineEdit):
+                    ctrl.selectAll()
+                self.scroll.ensureWidgetVisible(ctrl)
+                break
+        self._update_active_row_styles()
 
     def extra_menu_actions(self, menu: QMenu) -> None:
         session = self._get_session()
@@ -163,10 +189,21 @@ class RomParamsWidgetCard(WidgetCardBase):
         mod_act.setChecked(self.mod_only_btn.isChecked())
         mod_act.triggered.connect(self.mod_only_btn.setChecked)
 
+        if self._category_filter:
+            all_act = menu.addAction("Show All ROM Parameters", self._clear_category_filter)
+            all_act.setEnabled(session is not None)
+
         diff_act = menu.addAction("ROM Diff Summary...", self._open_diff_summary)
         diff_act.setEnabled(session is not None)
-        rev_act = menu.addAction("Revert All Parameters to Stock", self._revert_all_params)
+        rev_act = menu.addAction("Revert Visible Parameters to Stock", self._revert_all_params)
         rev_act.setEnabled(session is not None)
+
+    def _clear_category_filter(self) -> None:
+        self._category_filter = ""
+        opts = dict(self.spec.options)
+        opts.pop("category", None)
+        self.options_updated.emit(self.spec.id, opts)
+        self.rebuild_list()
 
     def _open_diff_summary(self) -> None:
         session = self._get_session()
@@ -175,6 +212,12 @@ class RomParamsWidgetCard(WidgetCardBase):
         dlg = RomDiffSummaryDialog(session, parent=self)
         dlg.exec()
 
+    def _matches_category(self, category: str) -> bool:
+        if not self._category_filter:
+            return True
+        cat = category.strip()
+        return cat == self._category_filter or cat.startswith(f"{self._category_filter} / ")
+
     def _revert_all_params(self) -> None:
         session = self._get_session()
         if session is None:
@@ -182,7 +225,9 @@ class RomParamsWidgetCard(WidgetCardBase):
         param_ids = [
             tbl.id
             for tbl in session.definition.tables
-            if tbl.is_param and session.is_table_modified(tbl.id)
+            if tbl.is_param
+            and self._matches_category(tbl.category)
+            and session.is_table_modified(tbl.id)
         ]
         if not param_ids:
             return
@@ -207,11 +252,13 @@ class RomParamsWidgetCard(WidgetCardBase):
         t = self._theme
         if checked:
             self.mod_only_btn.setStyleSheet(
-                f"color: {t.amber}; border: 1px solid {t.amber}; font-family: {MONO_CSS}; font-size: 10px; font-weight: 600;"
+                f"color: {t.amber}; border: 1px solid {t.amber}; padding: 0 8px; "
+                f"font-family: {MONO_CSS}; font-size: 10px; font-weight: 600;"
             )
         else:
             self.mod_only_btn.setStyleSheet(
-                f"color: {t.muted}; font-family: {MONO_CSS}; font-size: 10px; font-weight: 600;"
+                f"color: {t.muted}; padding: 0 8px; "
+                f"font-family: {MONO_CSS}; font-size: 10px; font-weight: 600;"
             )
         self.rebuild_list()
 
@@ -222,7 +269,7 @@ class RomParamsWidgetCard(WidgetCardBase):
         )
         self.inspector_label.setStyleSheet(
             f"color: {theme.muted}; background-color: {theme.panel_head}; "
-            f"border-top: 1px solid {theme.thin}; padding: 3px 8px; "
+            f"border-top: 1px solid {theme.thin}; padding: 4px 8px; "
             f"font-family: {MONO_CSS}; font-size: 10px;"
         )
         self._on_mod_toggled(self.mod_only_btn.isChecked())
@@ -238,6 +285,7 @@ class RomParamsWidgetCard(WidgetCardBase):
         self._container_layout.setContentsMargins(0, 0, 0, 0)
         self._container_layout.setSpacing(0)
         self._param_controls = []
+        self._row_frames = {}
 
         session = self._get_session()
         if session is None:
@@ -264,13 +312,15 @@ class RomParamsWidgetCard(WidgetCardBase):
         for tbl in session.definition.tables:
             if not tbl.is_param:
                 continue
+            if not self._matches_category(tbl.category):
+                continue
             if mod_only and mod_counts.get(tbl.id, 0) == 0:
                 continue
             if query and query not in tbl.name.lower() and query not in tbl.category.lower():
                 continue
             grouped.setdefault(tbl.category, []).append(tbl)
 
-        if not query and not mod_only and not self._collapsed:
+        if not query and not mod_only and not self._collapsed and not self._category_filter:
             for cat in grouped:
                 if "dtc" in cat.lower() or "diagnostic" in cat.lower():
                     self._collapsed.add(cat)
@@ -279,28 +329,31 @@ class RomParamsWidgetCard(WidgetCardBase):
         for category, tables in grouped.items():
             if first_tbl is None and tables:
                 first_tbl = tables[0]
-            is_collapsed = (category in self._collapsed) and not (query or mod_only)
+            is_collapsed = (
+                (category in self._collapsed)
+                and not (query or mod_only or self._category_filter)
+            )
             sec_wrap = QFrame(self._container)
-            sec_wrap.setFixedHeight(22)
+            sec_wrap.setFixedHeight(24)
             sec_wrap.setStyleSheet(
                 f"background-color: {t.panel_head}; border-top: 1px solid {t.thin}; border-bottom: 1px solid {t.thin};"
             )
             sh = QHBoxLayout(sec_wrap)
-            sh.setContentsMargins(8, 2, 8, 2)
+            sh.setContentsMargins(8, 0, 8, 0)
             sh.setSpacing(4)
             caret = "\u25b8" if is_collapsed else "\u25be"
             sec_btn = QPushButton(f"{caret}  {category}", sec_wrap)
             sec_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             sec_btn.setStyleSheet(
-                f"text-align: left; border: none; background: transparent; padding: 1px 0; "
-                f"color: {t.text}; font-size: 11px; font-weight: 600;"
+                f"text-align: left; border: none; background: transparent; padding: 0; "
+                f"color: {t.text}; font-size: 11px; font-weight: 700;"
             )
             sec_btn.clicked.connect(
                 lambda _c=False, cat=category: self._toggle_section(cat)
             )
             sh.addWidget(sec_btn, 1)
             cnt_lbl = QLabel(str(len(tables)), sec_wrap)
-            cnt_lbl.setStyleSheet(f"color: {t.muted}; font-family: {MONO_CSS}; font-size: 10px;")
+            cnt_lbl.setStyleSheet(f"color: {t.muted}; font-family: {MONO_CSS}; font-size: 10px; border: none;")
             sh.addWidget(cnt_lbl)
             self._container_layout.addWidget(sec_wrap)
 
@@ -310,9 +363,19 @@ class RomParamsWidgetCard(WidgetCardBase):
                 self._add_param_row(session, tbl, is_modified=mod_counts.get(tbl.id, 0) > 0)
 
         if first_tbl is not None:
-            self._set_inspector(first_tbl)
+            chosen = next(
+                (
+                    tb
+                    for tlist in grouped.values()
+                    for tb in tlist
+                    if tb.id == self._active_tid
+                ),
+                first_tbl,
+            )
+            self._set_inspector(chosen)
         self._container_layout.addStretch(1)
         self.scroll.setWidget(self._container)
+        self._update_active_row_styles()
         if self._pending_focus_tid:
             target_tid = self._pending_focus_tid
             self._pending_focus_tid = None
@@ -321,18 +384,64 @@ class RomParamsWidgetCard(WidgetCardBase):
                     ctrl.setFocus()
                     if isinstance(ctrl, QLineEdit):
                         ctrl.selectAll()
+                    self.scroll.ensureWidgetVisible(ctrl)
                     break
 
-    def _set_inspector(self, tbl: TableDef) -> None:
-        raw_addr = getattr(tbl, "address", None)
-        addr = f"0x{raw_addr:06X}" if isinstance(raw_addr, int) else ""
-        st = getattr(tbl, "storage_type", "") or ""
+    def _param_help_text(self, tbl: TableDef) -> str:
         parts = [tbl.name]
-        if addr:
-            parts.append(addr)
-        if st:
-            parts.append(st)
-        self.inspector_label.setText(" \u00b7 ".join(parts))
+        meta = []
+        if isinstance(tbl.address, int):
+            meta.append(f"0x{tbl.address:06X}")
+        if tbl.storage_type:
+            meta.append(tbl.storage_type)
+        if tbl.scaling and tbl.scaling.units:
+            meta.append(tbl.scaling.units)
+        if meta:
+            parts.append(" \u00b7 ".join(meta))
+        if tbl.description:
+            parts.append(tbl.description)
+        return "\n".join(parts)
+
+    def _set_inspector(self, tbl: TableDef) -> None:
+        self._active_tid = tbl.id
+        self._update_active_row_styles()
+        session = self._get_session()
+        parts: list[str] = []
+        if tbl.is_1d:
+            scaling = tbl.scaling or ScalingDef()
+            step = scaling.fine_step()
+            unit_sfx = f" {scaling.units}" if scaling.units else ""
+            parts.append(f"Step {step:g}{unit_sfx}")
+            if session is not None:
+                stock_val = session.read_stock_cell(tbl.id, 0, 0) if hasattr(session, "read_stock_cell") else None
+                if stock_val is not None:
+                    parts.append(f"Stock {scaling.format_value(stock_val)}{unit_sfx}")
+            parts.append("\u2191/\u2193 step \u00b7 math: = + - * / %")
+        else:
+            parts.append(tbl.name)
+            if isinstance(tbl.address, int):
+                parts.append(f"0x{tbl.address:06X}")
+            if tbl.storage_type:
+                parts.append(tbl.storage_type)
+        txt = "  \u00b7  ".join(parts)
+        self.inspector_label.setText(txt)
+        self.inspector_label.setToolTip(self._param_help_text(tbl))
+
+    def _update_active_row_styles(self) -> None:
+        t = self._theme
+        for tid, frame in self._row_frames.items():
+            is_act = tid == self._active_tid
+            if is_act:
+                bg = "#141820" if t.is_dark else "#edf3fb"
+                frame.setStyleSheet(
+                    f"QFrame#ParamRow {{ background-color: {bg}; "
+                    f"border-left: 2px solid {t.cyan}; border-bottom: 1px solid {t.thin}; }}"
+                )
+            else:
+                frame.setStyleSheet(
+                    f"QFrame#ParamRow {{ background: transparent; "
+                    f"border-left: 2px solid transparent; border-bottom: 1px solid {t.thin}; }}"
+                )
 
     def _toggle_section(self, category: str) -> None:
         if category in self._collapsed:
@@ -341,44 +450,18 @@ class RomParamsWidgetCard(WidgetCardBase):
             self._collapsed.add(category)
         self.rebuild_list()
 
+    def _show_help_popup(self, btn: QPushButton, tbl: TableDef) -> None:
+        self._set_inspector(tbl)
+        QToolTip.showText(btn.mapToGlobal(QPoint(0, btn.height() + 2)), self._param_help_text(tbl), btn)
+
     def _add_param_row(
         self, session: RomSession, tbl: TableDef, *, is_modified: bool
     ) -> None:
         t = self._theme
         row_widget = QFrame(self._container)
-        row_widget.setMinimumHeight(26)
-        row_widget.setStyleSheet(
-            f"QFrame {{ border-bottom: 1px solid {t.thin}; background: transparent; }}"
-        )
-        hbox = QHBoxLayout(row_widget)
-        hbox.setContentsMargins(10, 3, 8, 3)
-        hbox.setSpacing(6)
-
-        star = "* " if is_modified else ""
-        lbl = QLabel(f"{star}{tbl.name}", row_widget)
-        lbl.setWordWrap(False)
-        lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        lbl.setStyleSheet(
-            f"color: {t.amber if is_modified else t.soft}; font-size: 11px; "
-            f"font-weight: {'600' if is_modified else '400'}; border: none;"
-        )
-        if tbl.description:
-            lbl.setToolTip(tbl.description)
-        hbox.addWidget(lbl, 1)
-
-        if tbl.description:
-            help_btn = QPushButton("?", row_widget)
-            help_btn.setFixedSize(16, 16)
-            help_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            help_btn.setToolTip(tbl.description)
-            help_btn.setStyleSheet(
-                f"color: {t.muted}; border: 1px solid {t.thin}; border-radius: 8px; "
-                f"background: transparent; font-family: {MONO_CSS}; font-size: 9px; padding: 0;"
-            )
-            help_btn.clicked.connect(
-                lambda _c=False, tb=tbl: self._set_inspector(tb)
-            )
-            hbox.addWidget(help_btn)
+        row_widget.setObjectName("ParamRow")
+        row_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self._row_frames[tbl.id] = row_widget
 
         focus_idx = len(self._param_controls)
         row_filter = _ParamRowEventFilter(
@@ -389,60 +472,72 @@ class RomParamsWidgetCard(WidgetCardBase):
         row_widget.installEventFilter(row_filter)
         primary_ctrl: QWidget | None = None
 
-        if tbl.is_switch and tbl.states and len(tbl.states) == 2 and all(len(st.name) <= 9 for st in tbl.states):
-            cur_name, _raw = session.read_switch_state(tbl.id)
-            seg_box = QHBoxLayout()
-            seg_box.setSpacing(1)
-            for idx, st in enumerate(tbl.states):
-                active = st.name == cur_name
-                short_txt = "ON" if st.name.lower() in ("enabled", "on") else ("OFF" if st.name.lower() in ("disabled", "off") else st.name)
-                b = QPushButton(short_txt, row_widget)
-                b.setFixedHeight(20)
-                is_on = short_txt == "ON" or (short_txt != "OFF" and idx == 0)
-                col = t.green if (active and is_on) else (t.text if active else t.muted)
-                border = t.green if (active and is_on) else (t.line if active else t.thin)
-                b.setStyleSheet(
-                    f"color: {col}; border: 1px solid {border}; border-radius: 2px; "
-                    f"padding: 0 7px; font-family: {MONO_CSS}; font-size: 10px; font-weight: 600;"
-                )
-                b.installEventFilter(row_filter)
-                b.clicked.connect(
-                    lambda _c=False, tid=tbl.id, sname=st.name, tb=tbl: (
-                        self._set_inspector(tb),
-                        self._commit_switch(tid, sname),
-                    )
-                )
-                if primary_ctrl is None:
-                    primary_ctrl = b
-                seg_box.addWidget(b)
-            hbox.addLayout(seg_box)
-        elif tbl.is_switch and tbl.states:
-            combo = QComboBox(row_widget)
-            combo.setFixedHeight(21)
-            combo.setMaximumWidth(135)
-            cur_name, _raw = session.read_switch_state(tbl.id)
-            for st in tbl.states:
-                combo.addItem(st.name, st.name)
-            if cur_name is not None:
-                idx = combo.findData(cur_name)
-                if idx >= 0:
-                    combo.setCurrentIndex(idx)
-            combo.installEventFilter(row_filter)
-            combo.currentIndexChanged.connect(
-                lambda _i, tid=tbl.id, cb=combo, tb=tbl: (
-                    self._set_inspector(tb),
-                    self._commit_switch(tid, cb.currentData()),
-                )
+        # Build the left title + inline (?) help badge right next to the parameter name.
+        def _build_name_row(parent_w: QWidget) -> QWidget:
+            wrap = QWidget(parent_w)
+            wrap.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            nrow = QHBoxLayout(wrap)
+            nrow.setContentsMargins(0, 0, 0, 0)
+            nrow.setSpacing(5)
+            star = "* " if is_modified else ""
+            lbl = QLabel(f"{star}{tbl.name}", wrap)
+            lbl.setWordWrap(False)
+            lbl.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+            lbl.setStyleSheet(
+                f"color: {t.amber if is_modified else t.soft}; font-size: 11px; "
+                f"font-weight: {'600' if is_modified else '400'}; border: none; background: transparent;"
             )
-            primary_ctrl = combo
-            hbox.addWidget(combo)
-        elif tbl.is_bitwise and tbl.bits:
-            bits_box = QVBoxLayout()
-            bits_box.setSpacing(2)
+            lbl.setToolTip(self._param_help_text(tbl))
+            nrow.addWidget(lbl, 0)
+
+            help_btn = QPushButton("?", wrap)
+            help_btn.setFixedSize(15, 15)
+            help_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            help_btn.setToolTip(self._param_help_text(tbl))
+            help_btn.setStyleSheet(
+                f"color: {t.muted}; border: 1px solid {t.line}; border-radius: 7px; "
+                f"background: transparent; font-family: {MONO_CSS}; font-size: 9px; font-weight: 700; padding: 0;"
+            )
+            help_btn.clicked.connect(
+                lambda _c=False, b=help_btn, tb=tbl: self._show_help_popup(b, tb)
+            )
+            nrow.addWidget(help_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+            nrow.addStretch(1)
+            return wrap
+
+        def _make_revert_btn(parent_w: QWidget) -> QToolButton:
+            rev = QToolButton(parent_w)
+            rev.setFixedSize(18, 18)
+            rev.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            rev.setIcon(render_icon("revert", t.amber, 12))
+            rev.setIconSize(QSize(12, 12))
+            rev.setToolTip(f"Revert {tbl.name} to stock")
+            rev.setStyleSheet(
+                "QToolButton { background: transparent; border: none; padding: 0; border-radius: 2px; } "
+                f"QToolButton:hover {{ background-color: {t.raised}; }}"
+            )
+            rev.clicked.connect(lambda _c=False, tid=tbl.id: self._revert_single_param(tid))
+            return rev
+
+        if tbl.is_bitwise and tbl.bits:
+            # Multi-bit flags get a clean vertical layout so checkboxes never squash.
+            vbox_row = QVBoxLayout(row_widget)
+            vbox_row.setContentsMargins(10, 5, 8, 6)
+            vbox_row.setSpacing(4)
+            top_line = QHBoxLayout()
+            top_line.setContentsMargins(0, 0, 0, 0)
+            top_line.setSpacing(6)
+            top_line.addWidget(_build_name_row(row_widget), 1)
+            if is_modified:
+                top_line.addWidget(_make_revert_btn(row_widget))
+            vbox_row.addLayout(top_line)
+
             state_map = session.read_bitwise_state(tbl.id)
             for bit in tbl.bits:
                 chk = QCheckBox(bit.name, row_widget)
+                chk.setMinimumHeight(20)
                 chk.setChecked(state_map.get(bit.name, False))
+                chk.setStyleSheet(f"font-size: 11px; color: {t.text}; padding-left: 6px;")
                 chk.installEventFilter(row_filter)
                 chk.toggled.connect(
                     lambda val, tid=tbl.id, bname=bit.name, tb=tbl: (
@@ -452,58 +547,104 @@ class RomParamsWidgetCard(WidgetCardBase):
                 )
                 if primary_ctrl is None:
                     primary_ctrl = chk
-                bits_box.addWidget(chk)
-            hbox.addLayout(bits_box)
+                vbox_row.addWidget(chk)
         else:
-            scaling = tbl.scaling or ScalingDef()
-            val = session.read_cell(tbl.id, 0, 0)
-            edit = _ScalarParamEdit(scaling.format_value(val), row_widget)
-            edit.setAlignment(Qt.AlignmentFlag.AlignRight)
-            edit.setFixedSize(76, 21)
-            edit.setStyleSheet(
-                f"border: none; border-bottom: 1px solid {t.thin}; background: transparent; "
-                f"font-family: {MONO_CSS}; font-size: 11px; font-weight: 600; padding: 0 3px;"
-            )
-            edit.focused.connect(lambda tb=tbl: self._set_inspector(tb))
-            edit.step_requested.connect(
-                lambda direction, coarse, tid=tbl.id, tb=tbl: self._step_scalar(
-                    tid, tb, direction, coarse
-                )
-            )
-            edit.revert_text_requested.connect(
-                lambda tid=tbl.id, ed=edit, sc=scaling: self._reset_scalar_text(tid, ed, sc)
-            )
-            edit.focus_step_requested.connect(
-                lambda delta, idx=focus_idx: self._jump_focus(idx, delta)
-            )
-            edit.editingFinished.connect(
-                lambda tid=tbl.id, ed=edit, tb=tbl: (
-                    self._set_inspector(tb),
-                    self._commit_scalar(tid, ed.text()),
-                )
-            )
-            primary_ctrl = edit
-            hbox.addWidget(edit)
-            if scaling.units:
-                unit_lbl = QLabel(scaling.units, row_widget)
-                unit_lbl.setStyleSheet(
-                    f"color: {t.muted}; font-family: {MONO_CSS}; font-size: 10px; border: none;"
-                )
-                hbox.addWidget(unit_lbl)
+            row_widget.setMinimumHeight(29)
+            hbox = QHBoxLayout(row_widget)
+            hbox.setContentsMargins(10, 3, 8, 3)
+            hbox.setSpacing(6)
+            hbox.addWidget(_build_name_row(row_widget), 1)
 
-        if is_modified:
-            rev_btn = QPushButton("\u21ba", row_widget)
-            rev_btn.setFixedSize(18, 18)
-            rev_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            rev_btn.setToolTip(f"Revert {tbl.name} to stock")
-            rev_btn.setStyleSheet(
-                f"color: {t.amber}; border: 1px solid {t.amber}; border-radius: 2px; "
-                f"background: transparent; font-size: 11px; padding: 0;"
-            )
-            rev_btn.clicked.connect(
-                lambda _c=False, tid=tbl.id: self._revert_single_param(tid)
-            )
-            hbox.addWidget(rev_btn)
+            if is_modified:
+                hbox.addWidget(_make_revert_btn(row_widget), 0, Qt.AlignmentFlag.AlignVCenter)
+
+            if tbl.is_switch and tbl.states and len(tbl.states) == 2 and all(len(st.name) <= 9 for st in tbl.states):
+                cur_name, _raw = session.read_switch_state(tbl.id)
+                seg_box = QHBoxLayout()
+                seg_box.setSpacing(2)
+                for idx, st in enumerate(tbl.states):
+                    active = st.name == cur_name
+                    short_txt = "ON" if st.name.lower() in ("enabled", "on") else ("OFF" if st.name.lower() in ("disabled", "off") else st.name)
+                    b = QPushButton(short_txt, row_widget)
+                    b.setFixedHeight(21)
+                    is_on = short_txt == "ON" or (short_txt != "OFF" and idx == 0)
+                    col = t.green if (active and is_on) else (t.text if active else t.muted)
+                    border = t.green if (active and is_on) else (t.line if active else t.thin)
+                    b.setStyleSheet(
+                        f"color: {col}; border: 1px solid {border}; border-radius: 2px; "
+                        f"padding: 0 8px; font-family: {MONO_CSS}; font-size: 10px; font-weight: 700;"
+                    )
+                    b.installEventFilter(row_filter)
+                    b.clicked.connect(
+                        lambda _c=False, tid=tbl.id, sname=st.name, tb=tbl: (
+                            self._set_inspector(tb),
+                            self._commit_switch(tid, sname),
+                        )
+                    )
+                    if primary_ctrl is None:
+                        primary_ctrl = b
+                    seg_box.addWidget(b)
+                hbox.addLayout(seg_box)
+            elif tbl.is_switch and tbl.states:
+                combo = QComboBox(row_widget)
+                combo.setFixedHeight(22)
+                combo.setMinimumWidth(118)
+                combo.setMaximumWidth(165)
+                combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContentsOnFirstShow)
+                cur_name, _raw = session.read_switch_state(tbl.id)
+                for st in tbl.states:
+                    combo.addItem(st.name, st.name)
+                if cur_name is not None:
+                    idx = combo.findData(cur_name)
+                    if idx >= 0:
+                        combo.setCurrentIndex(idx)
+                combo.installEventFilter(row_filter)
+                combo.currentIndexChanged.connect(
+                    lambda _i, tid=tbl.id, cb=combo, tb=tbl: (
+                        self._set_inspector(tb),
+                        self._commit_switch(tid, cb.currentData()),
+                    )
+                )
+                primary_ctrl = combo
+                hbox.addWidget(combo)
+            else:
+                scaling = tbl.scaling or ScalingDef()
+                val = session.read_cell(tbl.id, 0, 0)
+                edit = _ScalarParamEdit(scaling.format_value(val), row_widget)
+                edit.setAlignment(Qt.AlignmentFlag.AlignRight)
+                edit.setFixedSize(84, 22)
+                edit.setToolTip("Enter value or PCLink math expression (=V, +V, -V, *V, /V, +V%, -V%)")
+                edit.setStyleSheet(
+                    f"border: none; border-bottom: 1px solid {t.thin}; background: transparent; "
+                    f"color: {t.amber if is_modified else t.text}; "
+                    f"font-family: {MONO_CSS}; font-size: 12px; font-weight: 700; padding: 0 3px;"
+                )
+                edit.focused.connect(lambda tb=tbl: self._set_inspector(tb))
+                edit.step_requested.connect(
+                    lambda direction, coarse, tid=tbl.id, tb=tbl: self._step_scalar(
+                        tid, tb, direction, coarse
+                    )
+                )
+                edit.revert_text_requested.connect(
+                    lambda tid=tbl.id, ed=edit, sc=scaling: self._reset_scalar_text(tid, ed, sc)
+                )
+                edit.focus_step_requested.connect(
+                    lambda delta, idx=focus_idx: self._jump_focus(idx, delta)
+                )
+                edit.editingFinished.connect(
+                    lambda tid=tbl.id, ed=edit, tb=tbl, sc=scaling: (
+                        self._set_inspector(tb),
+                        self._commit_scalar(tid, ed, sc),
+                    )
+                )
+                primary_ctrl = edit
+                hbox.addWidget(edit)
+                if scaling.units:
+                    unit_lbl = QLabel(scaling.units, row_widget)
+                    unit_lbl.setStyleSheet(
+                        f"color: {t.muted}; font-family: {MONO_CSS}; font-size: 10px; border: none; background: transparent;"
+                    )
+                    hbox.addWidget(unit_lbl)
 
         if primary_ctrl is not None:
             self._param_controls.append((tbl.id, primary_ctrl))
@@ -567,17 +708,25 @@ class RomParamsWidgetCard(WidgetCardBase):
                 self._on_rom_edited()
                 self.rebuild_list()
 
-    def _commit_scalar(self, table_id: str, text: str) -> None:
+    def _commit_scalar(self, table_id: str, edit: QLineEdit, scaling: ScalingDef) -> None:
         session = self._get_session()
         if session is None:
             return
-        try:
-            val = float(text.strip())
-        except ValueError:
+        expr = edit.text().strip()
+        if not expr:
+            self._reset_scalar_text(table_id, edit, scaling)
             return
-        if session.write_table_cells(table_id, {(0, 0): val}, label="Edit parameter"):
+        # Support both plain numbers and PCLink math formulas (=V, +V, -V, *V, /V, +V%, -V%, %V).
+        try:
+            changed = apply_pclink_math(session, table_id, [(0, 0)], expr)
+        except (ValueError, ZeroDivisionError):
+            self._reset_scalar_text(table_id, edit, scaling)
+            return
+        if changed > 0:
             self._on_rom_edited()
             self.rebuild_list()
+        else:
+            self._reset_scalar_text(table_id, edit, scaling)
 
     def refresh(self, ctx: WidgetRenderContext) -> None:
         super().refresh(ctx)

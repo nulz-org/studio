@@ -113,9 +113,18 @@ class _NumberScaleCanvas(QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        by_w = int(self.width() * 0.17)
-        by_h = int(self.height() * 0.44)
-        self._font_px = max(15, min(48, min(by_w, by_h)))
+        self._last_render_sig = None
+
+    def _fit_font_px(self, w: int, h: int, has_footer: bool) -> int:
+        top_h = h * (0.56 if has_footer else 0.88)
+        by_h = int(top_h * 0.76)
+        n_chars = max(3, len(self._value_text))
+        unit_extra = max(0.0, len(self._unit) * 0.36 + 0.5) if self._unit else 0.0
+        pad_x = max(8.0, min(16.0, w * 0.045))
+        avail_w = max(20.0, w - 2.0 * pad_x)
+        # Monospace glyph advance is ~0.62 * pixel_size.
+        by_w = int(avail_w / max(1.5, (n_chars + unit_extra) * 0.63))
+        return max(14, min(140, min(by_w, by_h)))
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
@@ -126,10 +135,12 @@ class _NumberScaleCanvas(QWidget):
             painter.end()
             return
 
-        pad_x = max(8.0, min(14.0, w * 0.045))
+        pad_x = max(8.0, min(16.0, w * 0.045))
+        has_footer = self._mode == "scale" or (self._show_sparkline and h >= 36)
+        self._font_px = self._fit_font_px(w, h, has_footer)
 
         if self._inactive_page is not None:
-            painter.setFont(_mono_font(max(13, min(24, self._font_px)), bold=True))
+            painter.setFont(_mono_font(max(13, min(28, self._font_px)), bold=True))
             painter.setPen(QColor(t.muted))
             painter.drawText(
                 QRectF(pad_x, 0, w - 2 * pad_x, h * 0.54),
@@ -155,18 +166,36 @@ class _NumberScaleCanvas(QWidget):
         painter.setFont(val_font)
         fm = painter.fontMetrics()
         val_w = fm.horizontalAdvance(self._value_text)
-        has_footer = self._mode == "scale" or (self._show_sparkline and h >= 36)
+        # Shrink slightly if exact font metrics exceed available width.
+        u_px = max(10, min(28, int(self._font_px * 0.34)))
+        u_gap = max(4.0, min(10.0, self._font_px * 0.14))
+        u_w = 0.0
+        if self._unit:
+            u_font = _mono_font(u_px, bold=False)
+            painter.setFont(u_font)
+            u_w = painter.fontMetrics().horizontalAdvance(self._unit) + u_gap
+            painter.setFont(val_font)
+        avail_w = max(16.0, w - 2.0 * pad_x)
+        if val_w + u_w > avail_w and self._font_px > 14:
+            scale = avail_w / max(1.0, val_w + u_w)
+            self._font_px = max(14, int(self._font_px * scale))
+            val_font = _mono_font(self._font_px, bold=True)
+            painter.setFont(val_font)
+            fm = painter.fontMetrics()
+            val_w = fm.horizontalAdvance(self._value_text)
+            u_px = max(10, min(28, int(self._font_px * 0.34)))
+            u_gap = max(4.0, min(10.0, self._font_px * 0.14))
+
         top_h = h * (0.58 if has_footer else 0.90)
-        baseline_y = max(fm.ascent() + 1.0, (top_h + fm.ascent() - fm.descent()) * 0.52)
+        baseline_y = max(fm.ascent() + 2.0, (top_h + fm.ascent() - fm.descent()) * 0.52)
 
         painter.setPen(val_color)
         painter.drawText(QPointF(pad_x, baseline_y), self._value_text)
 
         if self._unit:
-            u_px = max(9, min(12, int(self._font_px * 0.44)))
             painter.setFont(_mono_font(u_px, bold=False))
             painter.setPen(QColor(t.muted))
-            ux = min(w - 28.0, pad_x + val_w + 5.0)
+            ux = pad_x + val_w + u_gap
             painter.drawText(QPointF(ux, baseline_y), self._unit)
 
         if self._mode == "scale":

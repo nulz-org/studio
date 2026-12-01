@@ -33,6 +33,15 @@ SVG_SHAPES: dict[str, str] = {
     "folderOpen": '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v1H3z"/><path d="M3 10h18l-1.4 8.5a1.5 1.5 0 0 1-1.5 1.5H5.9a1.5 1.5 0 0 1-1.5-1.5z"/>',
     "health": '<path d="M3 19v-4m5 4v-8m5 8V7m5 12V3"/>',
     "chip": '<path d="M5 5h14v14H5z M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/>',
+    "compare": '<path d="M16 3l4 4-4 4"/><path d="M20 7H9"/><path d="M8 21l-4-4 4-4"/><path d="M4 17h11"/>',
+    "diff": '<path d="M12 4v8"/><path d="M8 8h8"/><path d="M8 18h8"/>',
+    "defs": '<path d="M4 4h11l5 5v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z"/><path d="M14 4v5h5"/><path d="M8 13h8"/><path d="M8 17h5"/>',
+    "info": '<circle cx="12" cy="12" r="9"/><path d="M12 16v-4"/><circle cx="12" cy="8" r="0.8" fill="currentColor" stroke="none"/>',
+    "grid3d": '<rect x="3" y="4" width="18" height="16" rx="1.5"/><path d="M3 9.5h18"/><path d="M3 14.5h18"/><path d="M9 4v16"/><path d="M15 4v16"/>',
+    "curve2d": '<path d="M4 19V5"/><path d="M4 19h16"/><path d="M6 16c3-1 4-8 7-8s4 4 7 2"/>',
+    "param": '<path d="M4 7h16"/><circle cx="9" cy="7" r="2.2" fill="currentColor"/><path d="M4 17h16"/><circle cx="15" cy="17" r="2.2" fill="currentColor"/>',
+    "fx": '<path d="M5 18l2-11a3 3 0 0 1 3-2h1.5"/><path d="M4 11h6"/><path d="M13 11l6 7"/><path d="M19 11l-6 7"/>',
+    "revert": '<path d="M3 10a9 9 0 1 0 3-6.7L3 6"/><path d="M3 2v4h4"/>',
 }
 
 

@@ -6,6 +6,7 @@ from typing import Callable, Iterable
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -150,7 +152,7 @@ class PclinkMathDialog(QDialog):
 
 
 class AxisSetupDialog(QDialog):
-    """Configure live channel bindings and edit/interpolate ROM axis breakpoints."""
+    """Configure live telemetry channel bindings and optionally edit ROM axis breakpoints."""
 
     def __init__(
         self,
@@ -166,15 +168,31 @@ class AxisSetupDialog(QDialog):
         self._table_id = table_id
         self._tbl = session.table(table_id)
         self._catalog = catalog
+        self._interp_buttons: list[QPushButton] = []
+        self._editable_tables: list[tuple[str, QTableWidget]] = []
 
-        self.setWindowTitle(f"Axis Setup — {self._tbl.name}")
-        self.resize(620, 480)
+        self.setWindowTitle(f"Axis Setup \u2014 {self._tbl.name}")
+        self.resize(640, 460)
 
         root = QVBoxLayout(self)
         root.setSpacing(8)
 
-        # Channel bindings group.
-        bind_box = QGroupBox("Live Telemetry Channel Bindings", self)
+        self.tabs = QTabWidget(self)
+
+        # Tab 1: Live Telemetry Tracking (safe, never modifies ROM bytes).
+        track_tab = QWidget(self.tabs)
+        track_v = QVBoxLayout(track_tab)
+        track_v.setSpacing(8)
+        safe_note = QLabel(
+            "Maps live CAN telemetry channels to the crosshair, snake trail, and hit counters. "
+            "Changes on this tab never modify ROM bytes.",
+            track_tab,
+        )
+        safe_note.setWordWrap(True)
+        safe_note.setProperty("role", "muted")
+        track_v.addWidget(safe_note)
+
+        bind_box = QGroupBox("Live Telemetry Channel Bindings", track_tab)
         bind_form = QFormLayout(bind_box)
         binding = tracker.binding_for(table_id)
 
@@ -189,7 +207,7 @@ class AxisSetupDialog(QDialog):
         self.overlay_combo = self._channel_combo(binding.overlay_channel)
         bind_form.addRow("Logged Avg Overlay:", self.overlay_combo)
 
-        self.trail_len_combo = QComboBox(self)
+        self.trail_len_combo = QComboBox(track_tab)
         for length in TRAIL_LENGTH_CHOICES:
             self.trail_len_combo.addItem(f"{length} samples", length)
         t_idx = self.trail_len_combo.findData(tracker.trail_length)
@@ -197,20 +215,47 @@ class AxisSetupDialog(QDialog):
             self.trail_len_combo.setCurrentIndex(t_idx)
         bind_form.addRow("Snake Trail Length:", self.trail_len_combo)
 
-        self.hit_mode_combo = QComboBox(self)
+        self.hit_mode_combo = QComboBox(track_tab)
         self.hit_mode_combo.addItem("Cadence (timed)", "cadence")
         self.hit_mode_combo.addItem("On cell entry", "on_entry")
         h_idx = self.hit_mode_combo.findData(tracker.hit_mode)
         if h_idx >= 0:
             self.hit_mode_combo.setCurrentIndex(h_idx)
         bind_form.addRow("Hit Count Mode:", self.hit_mode_combo)
-        root.addWidget(bind_box)
+        track_v.addWidget(bind_box)
+        track_v.addStretch(1)
+        self.tabs.addTab(track_tab, "Tracking")
 
-        # Axis breakpoints tables.
+        # Tab 2: ROM Axis Breakpoints (locked by default with shared-axis warning).
+        bp_tab = QWidget(self.tabs)
+        bp_v = QVBoxLayout(bp_tab)
+        bp_v.setSpacing(8)
+
+        shared_warnings = self._shared_axis_warnings()
+        if shared_warnings:
+            warn_lbl = QLabel("\n".join(shared_warnings), bp_tab)
+            warn_lbl.setWordWrap(True)
+            warn_lbl.setStyleSheet(
+                "color: #ffc34c; border: 1px solid #ffc34c; border-radius: 3px; "
+                "padding: 6px 8px; font-size: 11px;"
+            )
+            bp_v.addWidget(warn_lbl)
+
+        self.unlock_edit_check = QCheckBox(
+            "Unlock ROM axis breakpoint editing (writes ROM bytes at axis addresses; table dimensions do not change)",
+            bp_tab,
+        )
+        self.unlock_edit_check.setChecked(False)
+        self.unlock_edit_check.toggled.connect(self._set_breakpoints_unlocked)
+        bp_v.addWidget(self.unlock_edit_check)
+
         axes_row = QHBoxLayout()
         self.x_table = self._build_axis_editor("x", axes_row)
         self.y_table = self._build_axis_editor("y", axes_row) if self._tbl.is_3d else None
-        root.addLayout(axes_row, 1)
+        bp_v.addLayout(axes_row, 1)
+        self.tabs.addTab(bp_tab, "ROM Breakpoints")
+
+        root.addWidget(self.tabs, 1)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
@@ -219,6 +264,41 @@ class AxisSetupDialog(QDialog):
         buttons.accepted.connect(self._save_and_accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
+        self._set_breakpoints_unlocked(False)
+
+    def _shared_axis_warnings(self) -> list[str]:
+        warnings: list[str] = []
+        for axis_label, ax in (("X", self._tbl.x_axis), ("Y", self._tbl.y_axis)):
+            if ax is None or ax.address is None or not ax.is_editable:
+                continue
+            others: list[str] = []
+            for other in self._session.definition.tables:
+                if other.id == self._tbl.id:
+                    continue
+                if (other.x_axis is not None and other.x_axis.address == ax.address) or (
+                    other.y_axis is not None and other.y_axis.address == ax.address
+                ):
+                    others.append(other.name)
+            if others:
+                shown = ", ".join(others[:4])
+                extra = f" (+{len(others) - 4} more)" if len(others) > 4 else ""
+                warnings.append(
+                    f"Shared {axis_label} axis at 0x{ax.address:06X}: editing affects {len(others)} other table(s): {shown}{extra}."
+                )
+        return warnings
+
+    def _set_breakpoints_unlocked(self, unlocked: bool) -> None:
+        for _axis, table in self._editable_tables:
+            for r in range(table.rowCount()):
+                item = table.item(r, 1)
+                if item is None:
+                    continue
+                if unlocked:
+                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+                else:
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        for btn in self._interp_buttons:
+            btn.setEnabled(unlocked)
 
     def _channel_combo(self, selected_key: str | None) -> QComboBox:
         combo = QComboBox(self)
@@ -241,7 +321,8 @@ class AxisSetupDialog(QDialog):
         ax = self._tbl.x_axis if axis == "x" else self._tbl.y_axis
         if ax is None:
             return None
-        box = QGroupBox(f"{axis.upper()} Axis: {ax.name} ({ax.scaling.units})", self)
+        addr_sfx = f" @ 0x{ax.address:06X}" if ax.address is not None else " (static)"
+        box = QGroupBox(f"{axis.upper()} Axis: {ax.name} ({ax.scaling.units}){addr_sfx}", self)
         vbox = QVBoxLayout(box)
 
         table = QTableWidget(ax.length, 2, box)
@@ -259,16 +340,18 @@ class AxisSetupDialog(QDialog):
                 else str(val)
             )
             val_item = QTableWidgetItem(text)
-            if not ax.is_editable:
-                val_item.setFlags(val_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            val_item.setFlags(val_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             table.setItem(idx, 1, val_item)
         vbox.addWidget(table, 1)
 
         if ax.is_editable:
+            self._editable_tables.append((axis, table))
             interp_btn = QPushButton("Interpolate Selected", box)
+            interp_btn.setEnabled(False)
             interp_btn.clicked.connect(
                 lambda _checked=False, a=axis, t=table: self._interp_axis(a, t)
             )
+            self._interp_buttons.append(interp_btn)
             vbox.addWidget(interp_btn)
         else:
             note = QLabel("Static read-only axis", box)
@@ -309,33 +392,34 @@ class AxisSetupDialog(QDialog):
         hit_mode = self.hit_mode_combo.currentData()
         if hit_mode in ("cadence", "on_entry"):
             self._tracker.set_hit_mode(hit_mode)
-        # Commit editable ROM axis edits.
-        for axis, table in (("x", self.x_table), ("y", self.y_table)):
-            if table is None:
-                continue
-            ax = self._tbl.x_axis if axis == "x" else self._tbl.y_axis
-            if ax is None or not ax.is_editable:
-                continue
-            updates: dict[int, float] = {}
-            for r in range(table.rowCount()):
-                item = table.item(r, 1)
-                if item is None:
+        # Commit editable ROM axis edits only when explicitly unlocked.
+        if self.unlock_edit_check.isChecked():
+            for axis, table in (("x", self.x_table), ("y", self.y_table)):
+                if table is None:
                     continue
-                try:
-                    updates[r] = float(item.text())
-                except ValueError:
-                    QMessageBox.warning(
-                        self,
-                        "Invalid Breakpoint",
-                        f"{axis.upper()} axis row {r} has non-numeric value {item.text()!r}.",
-                    )
-                    return
-            self._session.write_axis_values(
-                self._table_id,
-                axis,  # type: ignore[arg-type]
-                updates,
-                label=f"Edit {axis.upper()} axis ({self._tbl.name})",
-            )
+                ax = self._tbl.x_axis if axis == "x" else self._tbl.y_axis
+                if ax is None or not ax.is_editable:
+                    continue
+                updates: dict[int, float] = {}
+                for r in range(table.rowCount()):
+                    item = table.item(r, 1)
+                    if item is None:
+                        continue
+                    try:
+                        updates[r] = float(item.text())
+                    except ValueError:
+                        QMessageBox.warning(
+                            self,
+                            "Invalid Breakpoint",
+                            f"{axis.upper()} axis row {r} has non-numeric value {item.text()!r}.",
+                        )
+                        return
+                self._session.write_axis_values(
+                    self._table_id,
+                    axis,  # type: ignore[arg-type]
+                    updates,
+                    label=f"Edit {axis.upper()} axis ({self._tbl.name})",
+                )
         self.accept()
 
 

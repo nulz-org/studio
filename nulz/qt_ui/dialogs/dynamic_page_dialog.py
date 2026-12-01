@@ -53,6 +53,7 @@ class DynamicPageDialog(QDialog):
             val.setStyleSheet("font-weight: 600;")
             grid.addWidget(hdr, 0, col)
             grid.addWidget(val, 1, col)
+            grid.setColumnStretch(col, 2 if key in ("page_configuration", "page_request") else 1)
             self._diag_labels[key] = val
         root.addWidget(diag_box)
 
@@ -147,5 +148,8 @@ class DynamicPageDialog(QDialog):
     def refresh(self) -> None:
         for key, lbl in self._diag_labels.items():
             val = self.controller.page_metric(key)
-            lbl.setText("--" if val is None else str(val))
+            text = "--" if val is None else str(val)
+            lbl.setText(text)
+            lbl.setToolTip(text)
         self.status_label.setText(self.controller.control_status)
+        self.status_label.setToolTip(self.controller.control_status)

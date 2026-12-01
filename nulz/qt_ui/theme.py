@@ -4,9 +4,90 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QComboBox,
+    QLabel,
+    QProxyStyle,
+    QPushButton,
+    QStyle,
+    QToolTip,
+    QWidget,
+)
 
 from tools.can_dashboard.settings import normalize_theme
+
+
+class NoFocusRectStyle(QProxyStyle):
+    """Suppress Qt's dotted PE_FrameFocusRect on buttons, checkboxes, combos, and item views."""
+
+    def drawPrimitive(self, element, option, painter, widget=None) -> None:  # type: ignore[override]
+        if element == QStyle.PrimitiveElement.PE_FrameFocusRect:
+            return
+        super().drawPrimitive(element, option, painter, widget)
+
+
+class ElidedToolTipFilter(QObject):
+    """Show full text as a tooltip whenever hovering an elided or clipped label/button/item."""
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if event.type() != QEvent.Type.ToolTip or not isinstance(obj, QWidget):
+            return False
+        existing = obj.toolTip().strip()
+        if isinstance(obj, QLabel):
+            if obj.textFormat() == Qt.TextFormat.RichText:
+                return False
+            text = obj.text().strip()
+            if not text or (existing and len(existing) >= len(text)):
+                return False
+            avail = obj.contentsRect().width()
+            if avail > 0 and obj.fontMetrics().horizontalAdvance(text) > avail + 1:
+                QToolTip.showText(event.globalPos(), text, obj)
+                return True
+        elif isinstance(obj, QPushButton):
+            text = obj.text().replace("&&", "&").strip()
+            if not text or (existing and len(existing) >= len(text)):
+                return False
+            avail = obj.contentsRect().width() - 12
+            if avail > 0 and obj.fontMetrics().horizontalAdvance(text) > avail:
+                QToolTip.showText(event.globalPos(), text, obj)
+                return True
+        elif isinstance(obj, QComboBox):
+            text = obj.currentText().strip()
+            if not text or (existing and len(existing) >= len(text)):
+                return False
+            avail = obj.width() - 26
+            if avail > 0 and obj.fontMetrics().horizontalAdvance(text) > avail:
+                QToolTip.showText(event.globalPos(), text, obj)
+                return True
+        elif isinstance(obj.parent(), QAbstractItemView):
+            view = obj.parent()
+            pos = event.pos()
+            index = view.indexAt(pos)
+            if index.isValid():
+                tip = index.data(Qt.ItemDataRole.ToolTipRole)
+                text = index.data(Qt.ItemDataRole.DisplayRole)
+                if isinstance(text, str) and text.strip():
+                    rect = view.visualRect(index)
+                    text_w = view.fontMetrics().horizontalAdvance(text)
+                    if (not tip) and rect.width() > 0 and text_w > rect.width() - 8:
+                        QToolTip.showText(event.globalPos(), text, view)
+                        return True
+        return False
+
+
+def install_app_polish(app: QApplication) -> None:
+    """Install the no-focus-rect proxy style and global elided-text tooltip filter once."""
+    if not isinstance(app.style(), NoFocusRectStyle):
+        app.setStyle(NoFocusRectStyle(app.style()))
+    if not app.property("_vq_elided_tooltip_installed"):
+        flt = ElidedToolTipFilter(app)
+        app.installEventFilter(flt)
+        app.setProperty("_vq_elided_tooltip_installed", True)
+        app.setProperty("_vq_elided_tooltip_filter", flt)
 
 
 @dataclass(frozen=True)
@@ -16,6 +97,7 @@ class ThemeTokens:
     name: str
     is_dark: bool
     bg: str
+    dialog_bg: str
     surface: str
     cell: str
     raised: str
@@ -73,6 +155,7 @@ DARK_THEME = ThemeTokens(
     name="dark",
     is_dark=True,
     bg="#000000",
+    dialog_bg="#1a1c20",
     surface="#000000",
     cell="#000000",
     raised="#242424",
@@ -102,6 +185,7 @@ DAY_THEME = ThemeTokens(
     name="day",
     is_dark=False,
     bg="#ffffff",
+    dialog_bg="#f5f6f8",
     surface="#ffffff",
     cell="#ffffff",
     raised="#ebebeb",
@@ -177,10 +261,24 @@ def build_stylesheet(tokens: ThemeTokens) -> str:
     """Generate the application-wide QSS for ``tokens``."""
     t = tokens
     return f"""
-QMainWindow, QDialog {{
+QMainWindow {{
     background-color: {t.bg};
     color: {t.text};
     font-size: 12px;
+}}
+QDialog, QMessageBox, QInputDialog {{
+    background-color: {t.dialog_bg};
+    color: {t.text};
+    font-size: 12px;
+}}
+QDialog QGroupBox {{
+    background-color: transparent;
+}}
+QDialog QLabel {{
+    background-color: transparent;
+}}
+*:focus {{
+    outline: none;
 }}
 QWidget {{
     color: {t.text};
@@ -228,9 +326,12 @@ QPushButton, QToolButton {{
     color: {t.text};
     border: 1px solid {t.line};
     border-radius: 3px;
-    padding: 2px 7px;
+    padding: 3px 9px 4px 9px;
     min-height: 20px;
     font-size: 12px;
+}}
+QDialog QPushButton {{
+    background-color: {'#22252b' if t.is_dark else t.cell};
 }}
 QPushButton:hover, QToolButton:hover {{
     background-color: {t.raised};
@@ -294,8 +395,9 @@ QPushButton#TabBtn {{
     border: none;
     border-bottom: 2px solid transparent;
     border-radius: 0;
-    padding: 3px 10px 4px 10px;
-    min-height: 24px;
+    padding: 0 11px;
+    margin: 0;
+    min-height: 28px;
     color: {t.muted};
     font-size: 12px;
     font-weight: 500;
@@ -306,8 +408,13 @@ QPushButton#TabBtn:hover {{
 }}
 QPushButton#TabBtn[active="true"] {{
     color: {t.text};
+    font-weight: 600;
     border-bottom: 2px solid {t.cyan};
     background: transparent;
+}}
+QPushButton#TabBtn[dragging="true"] {{
+    color: {t.cyan};
+    background-color: {t.raised};
 }}
 QToolButton#NewTabBtn {{
     background: transparent;
@@ -374,7 +481,7 @@ QFrame#WidgetCard[alert="true"] {{
     border: 1px solid {t.red};
 }}
 QFrame#WidgetCard[selected="true"] {{
-    border: 1px solid {t.cyan};
+    border: 1px solid {t.muted};
 }}
 QWidget#WidgetHead {{
     background-color: {t.panel_head};
@@ -405,8 +512,9 @@ QPushButton#RomTbBtn {{
     color: {t.muted};
     border: 1px solid {t.line};
     border-radius: 2px;
-    padding: 0 6px;
-    min-height: 17px;
+    padding: 0 7px;
+    min-height: 20px;
+    max-height: 20px;
     font-family: {MONO_CSS};
     font-size: 10px;
     font-weight: 600;
@@ -586,6 +694,9 @@ def apply_theme(app_or_widget, name: str) -> ThemeTokens:
     tokens = theme_tokens(name)
     palette = build_qpalette(tokens)
     qss = build_stylesheet(tokens)
+    app = QApplication.instance()
+    if app is not None:
+        install_app_polish(app)
     if hasattr(app_or_widget, "setPalette"):
         app_or_widget.setPalette(palette)
     if hasattr(app_or_widget, "setStyleSheet"):

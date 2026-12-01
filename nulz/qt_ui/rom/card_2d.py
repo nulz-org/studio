@@ -465,8 +465,8 @@ class Rom2DWidgetCard(WidgetCardBase):
 
         self._toolbar_wrap = QWidget(self.body)
         bar = QHBoxLayout(self._toolbar_wrap)
-        bar.setContentsMargins(6, 3, 6, 3)
-        bar.setSpacing(3)
+        bar.setContentsMargins(6, 4, 6, 4)
+        bar.setSpacing(4)
 
         self.view_toggle_btn = QPushButton("Table", self._toolbar_wrap)
         self.view_toggle_btn.setObjectName("RomTbBtn")
