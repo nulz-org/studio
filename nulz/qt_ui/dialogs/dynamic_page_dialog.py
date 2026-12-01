@@ -92,6 +92,21 @@ class DynamicPageDialog(QDialog):
             self._radios[cfg_id] = radio
             pages_layout.addWidget(radio)
 
+            # Preview channels bound to this dynamic page from the catalog.
+            if controller.catalog is not None:
+                bound = [
+                    spec.label
+                    for spec in controller.catalog
+                    if getattr(spec, "configuration_id", None) == cfg_id
+                ]
+                if bound:
+                    shown = ", ".join(bound[:6])
+                    extra = f" (+{len(bound) - 6} more)" if len(bound) > 6 else ""
+                    preview = QLabel(f"    {shown}{extra}")
+                    preview.setProperty("role", "muted")
+                    preview.setWordWrap(True)
+                    pages_layout.addWidget(preview)
+
         if not can_send and controller.player is None:
             hint = QLabel("Verify ECU ROM identity over an active ACK connection to switch pages.")
             hint.setProperty("role", "muted")

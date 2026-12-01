@@ -5,10 +5,12 @@ from __future__ import annotations
 from PySide6.QtCore import QMimeData, QPoint, Qt, Signal
 from PySide6.QtGui import QColor, QDrag, QMouseEvent
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -73,6 +75,7 @@ class RomCalibrationTreeDock(QFrame):
     """Searchable ROM calibration tree dock attached via DockRegistry."""
 
     table_open_requested = Signal(str)
+    table_revert_requested = Signal(str)
     load_defs_requested = Signal()
     open_rom_requested = Signal()
     compare_rom_requested = Signal()
@@ -167,6 +170,8 @@ class RomCalibrationTreeDock(QFrame):
 
         self.tree = _DraggableRomTree(self)
         self.tree.table_activated.connect(self.table_open_requested.emit)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._open_tree_context_menu)
         layout.addWidget(self.tree, 1)
 
         # Prototype footer strip: [Diff (N)] [Defs...] [Info]
@@ -294,7 +299,7 @@ class RomCalibrationTreeDock(QFrame):
         ordered = sorted(grouped.items(), key=_cat_rank)
         for idx, (category, entries) in enumerate(ordered):
             cat_mod = sum(n for _t, n in entries)
-            cat_label = f"{category}" + (f"  *{cat_mod}" if cat_mod else "")
+            cat_label = f"{category} ({len(entries)})" + (f"  *{cat_mod}" if cat_mod else "")
             cat_item = QTreeWidgetItem([cat_label])
             cat_item.setForeground(0, QColor(t.soft))
             cat_item.setFlags(cat_item.flags() & ~Qt.ItemFlag.ItemIsDragEnabled)
@@ -318,3 +323,36 @@ class RomCalibrationTreeDock(QFrame):
             is_dtc = "dtc" in category.lower() or "diagnostic" in category.lower()
             if query or mod_only or (not is_dtc and idx < 4):
                 cat_item.setExpanded(True)
+
+    def _open_tree_context_menu(self, pos: QPoint) -> None:
+        if self._session is None:
+            return
+        item = self.tree.itemAt(pos)
+        if item is None:
+            return
+        table_id = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(table_id, str) or not table_id:
+            return
+        try:
+            tbl = self._session.table(table_id)
+        except KeyError:
+            return
+        menu = QMenu(self)
+        menu.addAction(
+            "Open Parameters Panel" if tbl.is_param else "Open Table",
+            lambda tid=table_id: self.table_open_requested.emit(tid),
+        )
+        rev_act = menu.addAction(
+            "Revert Table to Stock",
+            lambda tid=table_id: self.table_revert_requested.emit(tid),
+        )
+        rev_act.setEnabled(self._session.is_table_modified(table_id))
+        raw_addr = getattr(tbl, "address", None)
+        if isinstance(raw_addr, int):
+            addr_hex = f"0x{raw_addr:06X}"
+            menu.addSeparator()
+            menu.addAction(
+                f"Copy Address ({addr_hex})",
+                lambda a=addr_hex: QApplication.clipboard().setText(a),
+            )
+        menu.exec(self.tree.viewport().mapToGlobal(pos))

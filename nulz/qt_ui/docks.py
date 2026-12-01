@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import math
+
 from PySide6.QtCore import QMimeData, QPoint, Qt, Signal
-from PySide6.QtGui import QDrag, QMouseEvent
+from PySide6.QtGui import QColor, QDrag, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QPushButton,
     QSplitter,
+    QSplitterHandle,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -23,21 +27,35 @@ from tools.can_dashboard.qt_ui.icons import render_icon
 from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens
 
 CHANNEL_MIME_TYPE = "application/x-vq-channel-key"
+PAGE_HEADER_ROLE = Qt.ItemDataRole.UserRole + 1
 
 
 class _DraggableChannelTree(QTreeWidget):
     """QTreeWidget that starts a QDrag carrying ``CHANNEL_MIME_TYPE`` for channel rows."""
 
     channel_activated = Signal(str)
+    page_header_clicked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setColumnCount(2)
         self.setHeaderHidden(True)
         self.setIndentation(14)
         self.setDragEnabled(True)
         self.setSelectionMode(QTreeWidget.SelectionMode.SingleSelection)
+        hdr = self.header()
+        hdr.setStretchLastSection(False)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.setColumnWidth(1, 68)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._press_pos: QPoint | None = None
         self.itemDoubleClicked.connect(self._on_double_click)
+        self.itemClicked.connect(self._on_item_clicked)
+
+    def _on_item_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
+        if item.data(0, PAGE_HEADER_ROLE):
+            self.page_header_clicked.emit()
 
     def _on_double_click(self, item: QTreeWidgetItem, _col: int) -> None:
         key = item.data(0, Qt.ItemDataRole.UserRole)
@@ -84,6 +102,7 @@ class ChannelCatalogDock(QFrame):
         self._theme: ThemeTokens = DARK_THEME
         self._catalog: ChannelCatalog | None = None
         self._active_page_id: int | None = 0
+        self._channel_items: dict[str, tuple[QTreeWidgetItem, ChannelSpec]] = {}
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -120,6 +139,7 @@ class ChannelCatalogDock(QFrame):
 
         self.tree = _DraggableChannelTree(self)
         self.tree.channel_activated.connect(self.channel_add_requested.emit)
+        self.tree.page_header_clicked.connect(self.dynamic_page_requested.emit)
         inner.addWidget(self.tree, 1)
 
         actions = QVBoxLayout()
@@ -171,8 +191,10 @@ class ChannelCatalogDock(QFrame):
 
     def _rebuild_tree(self) -> None:
         self.tree.clear()
+        self._channel_items.clear()
         if self._catalog is None:
             return
+        t = self._theme
         needle = self.search_input.text().strip().lower()
         groups: dict[str, list[ChannelSpec]] = {}
         virtual_specs: list[ChannelSpec] = []
@@ -196,31 +218,121 @@ class ChannelCatalogDock(QFrame):
                 continue
             groups.setdefault(spec.group, []).append(spec)
 
-        def _add_group(title: str, specs: list[ChannelSpec], expanded: bool = False) -> None:
+        def _add_group(
+            title: str,
+            specs: list[ChannelSpec],
+            *,
+            expanded: bool = False,
+            is_page_group: bool = False,
+        ) -> None:
             if not specs:
                 return
-            parent = QTreeWidgetItem([f"{title} ({len(specs)})"])
+            parent = QTreeWidgetItem([f"{title} ({len(specs)})", ""])
             parent.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            if is_page_group:
+                parent.setData(0, PAGE_HEADER_ROLE, True)
+                parent.setToolTip(0, "Click to switch active ECU Dynamic Page (Alt+P)")
+                parent.setForeground(0, QColor(t.cyan if "[ON]" in title else t.amber))
             for spec in specs:
-                suffix = f"  [{spec.alias}]" if spec.alias else ""
-                unit = f" · {spec.unit}" if spec.unit else ""
-                child = QTreeWidgetItem([f"{spec.label}{unit}{suffix}"])
+                prefix = "[fx] " if spec.is_virtual else ""
+                child = QTreeWidgetItem([f"{prefix}{spec.label}", ""])
                 child.setData(0, Qt.ItemDataRole.UserRole, spec.key)
+                child.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                if spec.is_virtual:
+                    child.setForeground(0, QColor(t.cyan))
+                child.setForeground(1, QColor(t.muted))
                 child.setToolTip(
                     0,
                     f"{spec.label}\nKey: {spec.key} | Alias: {spec.alias}"
+                    + (f" | Unit: {spec.unit}" if spec.unit else "")
                     + (f"\n{spec.description}" if spec.description else ""),
                 )
                 parent.addChild(child)
+                self._channel_items[spec.key] = (child, spec)
             self.tree.addTopLevelItem(parent)
             parent.setExpanded(expanded or bool(needle))
 
         _add_group("Virtual (fx)", virtual_specs, expanded=True)
         for page_label, (is_active, specs) in sorted(dynamic_by_page.items()):
-            badge = "ACTIVE" if is_active else "INACTIVE"
-            _add_group(f"Dynamic · {page_label} [{badge}]", specs, expanded=is_active)
+            badge = "ON" if is_active else "OFF"
+            _add_group(
+                f"Pg · {page_label} [{badge}]",
+                specs,
+                expanded=is_active,
+                is_page_group=True,
+            )
         for group_name, specs in groups.items():
             _add_group(group_name, specs, expanded=(group_name in {"Engine", "Fuel", "Airflow"}))
+
+    def refresh_values(self, controller) -> None:
+        """Update live value column for visible catalog rows without rebuilding the tree."""
+        if not self._channel_items:
+            return
+        for key, (item, spec) in self._channel_items.items():
+            inactive = (
+                self._catalog.inactive_dynamic_page(key, self._active_page_id)
+                if self._catalog is not None
+                else None
+            )
+            if inactive:
+                txt = "N/A"
+            else:
+                val = controller.metric_value(key)
+                if val is None:
+                    txt = "--"
+                elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                    if not math.isfinite(val):
+                        txt = "--"
+                    elif spec.hexadecimal:
+                        txt = f"0x{int(val):02X}"
+                    elif spec.digits <= 0:
+                        txt = f"{val:.0f}"
+                    else:
+                        txt = f"{val:.{spec.digits}f}"
+                    if spec.unit:
+                        txt = f"{txt} {spec.unit}"
+                else:
+                    txt = str(val)
+                if len(txt) > 10:
+                    txt = txt[:9] + "\u2026"
+            if item.text(1) != txt:
+                item.setText(1, txt)
+
+
+class _DockSplitterHandle(QSplitterHandle):
+    """Splitter handle supporting double-click width reset and Arrow/Shift+Arrow/Home keyboard resize."""
+
+    def __init__(self, orientation: Qt.Orientation, parent: DockHost) -> None:
+        super().__init__(orientation, parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setToolTip("Drag to resize · Double-click or Home to reset · Left/Right arrows resize")
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            host = self.splitter()
+            if isinstance(host, DockHost):
+                host.reset_visible_dock_width()
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        host = self.splitter()
+        if not isinstance(host, DockHost):
+            super().keyPressEvent(event)
+            return
+        key = event.key()
+        if key == Qt.Key.Key_Home:
+            host.reset_visible_dock_width()
+            event.accept()
+            return
+        if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            step = 36 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 12
+            delta = -step if key == Qt.Key.Key_Left else step
+            host.nudge_visible_dock_width(delta)
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class DockHost(QSplitter):
@@ -307,6 +419,31 @@ class DockHost(QSplitter):
         now_visible = not self.is_dock_visible(dock_id)
         self.set_dock_visible(dock_id, now_visible)
         return now_visible
+
+    def createHandle(self) -> QSplitterHandle:
+        return _DockSplitterHandle(self.orientation(), self)
+
+    def reset_visible_dock_width(self) -> None:
+        for dock_id, widget in self._dock_widgets.items():
+            if not widget.isHidden():
+                spec = self.registry.get(dock_id)
+                if spec is not None:
+                    self._widths[dock_id] = spec.default_width
+                    self._apply_sizes()
+                    self.dock_width_changed.emit(dock_id, spec.default_width)
+                return
+
+    def nudge_visible_dock_width(self, delta_px: int) -> None:
+        for dock_id, widget in self._dock_widgets.items():
+            if not widget.isHidden():
+                spec = self.registry.get(dock_id)
+                cur = self._widths.get(dock_id, spec.default_width if spec else 244)
+                clamped = self.registry.clamp_width(dock_id, cur + delta_px)
+                if clamped != cur:
+                    self._widths[dock_id] = clamped
+                    self._apply_sizes()
+                    self.dock_width_changed.emit(dock_id, clamped)
+                return
 
     def dock_widths(self) -> dict[str, int]:
         return dict(self._widths)

@@ -154,6 +154,7 @@ class DashboardMainWindow(QMainWindow):
         self._theme_listeners: list[Callable[[ThemeTokens], None]] = []
         self._shutdown_listeners: list[Callable[[], None]] = []
         self._menu_state_listeners: list[Callable[[dict[str, QAction]], None]] = []
+        self._default_workspace_hooks: list[Callable[[Workspace], Workspace]] = []
         self._active_feed_dialog: LiveFeedDialog | None = None
         self._last_recording_path: Path | None = plan.replay
         self._cached_colors: dict[str, str] = {}
@@ -162,6 +163,7 @@ class DashboardMainWindow(QMainWindow):
         self._last_src_badge_html: str = ""
         self._last_map_badge_html: str = ""
         self._last_clock_text: tuple[str, str] = ("", "")
+        self._last_dock_refresh_mono: float = 0.0
 
         self.setWindowTitle(f"{PRODUCT_NAME} v{__version__}")
         self.resize(1366, 768)
@@ -323,9 +325,12 @@ class DashboardMainWindow(QMainWindow):
 
         canvas = self.workspace_area.canvas
         canvas.layout_committed.connect(self._on_grid_layout_committed)
+        canvas.widgets_swapped.connect(
+            lambda a, b: self.toasts.push(f'Swapped "{a}" and "{b}"')
+        )
         canvas.edit_widget_requested.connect(self.open_widget_editor)
         canvas.duplicate_widget_requested.connect(self.duplicate_widget)
-        canvas.remove_widget_requested.connect(self.remove_widget)
+        canvas.remove_widget_requested.connect(lambda wid: self.remove_widget(wid, confirm=True))
         canvas.channel_dropped_on_canvas.connect(self._on_channel_dropped_on_canvas)
         canvas.channel_dropped_on_widget.connect(self._on_channel_dropped_on_widget)
         canvas.widget_options_updated.connect(self._on_widget_options_updated)
@@ -401,12 +406,29 @@ class DashboardMainWindow(QMainWindow):
         _bind("Space", self._shortcut_space)
         _bind("I", self._shortcut_loop_in)
         _bind("O", self._shortcut_loop_out)
+        _bind("Ctrl+Z", self._shortcut_rom_undo)
+        _bind("Ctrl+Y", self._shortcut_rom_redo)
+        _bind("Ctrl+Shift+Z", self._shortcut_rom_redo)
 
     def _focus_in_text_input(self) -> bool:
         focus = QApplication.focusWidget()
         return isinstance(focus, (QInputDialog,)) or (
             focus is not None and focus.inherits("QLineEdit") or (focus is not None and focus.inherits("QTextEdit"))
         )
+
+    def _shortcut_rom_undo(self) -> None:
+        if self._focus_in_text_input():
+            return
+        plugin = getattr(self, "rom_plugin", None)
+        if plugin is not None:
+            plugin.undo_edit()
+
+    def _shortcut_rom_redo(self) -> None:
+        if self._focus_in_text_input():
+            return
+        plugin = getattr(self, "rom_plugin", None)
+        if plugin is not None:
+            plugin.redo_edit()
 
     def _shortcut_mark(self) -> None:
         if not self._focus_in_text_input():
@@ -591,7 +613,7 @@ class DashboardMainWindow(QMainWindow):
 
         self.connect_btn.setEnabled(not in_replay and not self._demo)
         self.stream_btn.setEnabled(not in_replay and connected and self._ack)
-        self.rec_btn.setEnabled(not in_replay)
+        self.rec_btn.setEnabled(not in_replay and (recording or connected))
         self.mark_btn.setEnabled(recording and not in_replay)
 
         if in_replay:
@@ -664,6 +686,11 @@ class DashboardMainWindow(QMainWindow):
             self.clock_label.setText(clock_pair[1])
 
         self.channel_dock.set_active_page(self.controller.model.page_configuration_id)
+        if self.dock_host.is_dock_visible("channels") and (
+            now - self._last_dock_refresh_mono >= 0.25
+        ):
+            self._last_dock_refresh_mono = now
+            self.channel_dock.refresh_values(self.controller)
         page_label = self.controller.model.page_configuration_label or "DEFAULT"
         source_short = "Trace" if in_replay else ("Demo" if self._demo else self._channel)
         decoder = getattr(self.controller.model, "decoder", None)
@@ -795,6 +822,20 @@ class DashboardMainWindow(QMainWindow):
         marker = self.controller.mark_now()
         if marker is not None:
             self.toasts.push(f"{marker.label} set · {format_replay_time(marker.time)}")
+            self._flash_mark_button()
+
+    def _flash_mark_button(self) -> None:
+        t = self._theme
+        self.mark_btn.setIcon(render_icon("marker", t.cyan, 15))
+        self._set_btn_prop(self.mark_btn, "active", "true")
+
+        def _clear() -> None:
+            if not self.closed:
+                self._set_btn_prop(self.mark_btn, "active", "false")
+                self._last_icon_sig = None
+                self._refresh_top_icons()
+
+        QTimer.singleShot(350, _clear)
 
     def toggle_replay_mode(self) -> None:
         if self.controller.player is not None:
@@ -836,7 +877,7 @@ class DashboardMainWindow(QMainWindow):
         path.write_text(payload, encoding="utf-8")
         self.toasts.push(f"Exported session \u00b7 {path.name}")
 
-    def import_session_json(self) -> None:
+    def import_session_json(self, *, confirm: bool = True) -> None:
         chosen, _ = QFileDialog.getOpenFileName(
             self,
             "Import Session Layout",
@@ -851,6 +892,16 @@ class DashboardMainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Import Session Failed", str(exc))
             return
+        if confirm and self._workspace.tabs:
+            ans = QMessageBox.question(
+                self,
+                "Import Session",
+                f'Replace the current workspace with "{Path(chosen).name}"?',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
         self.commit_workspace(ws, notice=f"Imported session \u00b7 {Path(chosen).name}")
 
     def _on_replay_speed_changed(self, speed: float) -> None:
@@ -1175,15 +1226,49 @@ class DashboardMainWindow(QMainWindow):
         )
         self._replace_active_tab_widgets((*active.widgets, cloned))
 
-    def remove_widget(self, widget_id: str) -> None:
+    def remove_widget(self, widget_id: str, *, confirm: bool = False) -> None:
         active = self._workspace.active_tab
         if active is None:
             return
+        target = next((w for w in active.widgets if w.id == widget_id), None)
+        if target is None:
+            return
+        if confirm:
+            ans = QMessageBox.question(
+                self,
+                "Remove Widget",
+                f'Remove widget "{target.title}" from tab "{active.name}"?',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
         self._replace_active_tab_widgets(tuple(w for w in active.widgets if w.id != widget_id))
 
-    def restore_default_workspace(self) -> None:
+    def register_default_workspace_hook(
+        self, hook: Callable[[Workspace], Workspace]
+    ) -> None:
+        self._default_workspace_hooks.append(hook)
+
+    def build_default_workspace(self) -> Workspace:
+        ws = dashboard_presets.default_workspace()
+        for hook in self._default_workspace_hooks:
+            ws = hook(ws)
+        return ws
+
+    def restore_default_workspace(self, *, confirm: bool = False) -> None:
+        if confirm:
+            ans = QMessageBox.question(
+                self,
+                "Restore Default Session",
+                "Replace the current workspace tabs, widgets, colors, and virtual parameters with the default VQ HR Standard preset?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
         self.commit_workspace(
-            dashboard_presets.default_workspace(),
+            self.build_default_workspace(),
             notice="Restored VQ HR Standard preset",
         )
 
@@ -1259,6 +1344,8 @@ class DashboardMainWindow(QMainWindow):
         dlg = DynamicPageDialog(self.controller, parent=self)
         dlg.exec()
         self.channel_dock.set_active_page(self.controller.model.page_configuration_id)
+        if self.dock_host.is_dock_visible("channels"):
+            self.channel_dock.refresh_values(self.controller)
 
     def open_live_feed_dialog(self) -> None:
         dlg = LiveFeedDialog(self.controller, parent=self)
@@ -1321,15 +1408,46 @@ class DashboardMainWindow(QMainWindow):
             color_mode=self._workspace.color_mode,
             overrides=self._workspace.colors,
         ).effective
+        rom_tables: list[tuple[str, str, str]] = []
+        rom_plugin = getattr(self, "rom_plugin", None)
+        rom_session = getattr(rom_plugin, "session", None)
+        if rom_session is not None:
+            for tbl in rom_session.definition.tables:
+                if tbl.is_3d:
+                    rom_tables.append((tbl.id, tbl.name, "3D"))
+                elif tbl.is_2d:
+                    rom_tables.append((tbl.id, tbl.name, "2D"))
+
+        def _pick_inline_color(ch_key: str) -> str | None:
+            self.open_channel_color_picker(ch_key)
+            if self.controller.catalog is None:
+                return None
+            return assign_workspace_colors(
+                self._workspace.tabs,
+                self.controller.catalog,
+                color_mode=self._workspace.color_mode,
+                overrides=self._workspace.colors,
+            ).effective.get(ch_key)
+
         dlg = WidgetEditorDialog(
             widget=target,
             catalog=self.controller.catalog,
             widget_registry=self.widget_registry,
             colors=colors,
             theme=self._theme,
+            rom_tables=rom_tables,
+            on_pick_color=_pick_inline_color,
             parent=self,
         )
-        if dlg.exec() != dlg.DialogCode.Accepted or dlg.result_spec is None:
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+        if target is not None and dlg.action_taken == "duplicate":
+            self.duplicate_widget(target.id)
+            return
+        if target is not None and dlg.action_taken == "remove":
+            self.remove_widget(target.id, confirm=True)
+            return
+        if dlg.result_spec is None:
             return
         spec = dlg.result_spec
         if active is None:
@@ -1414,10 +1532,23 @@ class DashboardMainWindow(QMainWindow):
             color_mode=self._workspace.color_mode,
             overrides=self._workspace.colors,
         )
+        spec = self.controller.catalog.get(channel_key)
+        raw_val = self.controller.metric_value(channel_key)
+        preview = ""
+        if raw_val is not None:
+            if isinstance(raw_val, (int, float)):
+                digits = spec.digits if spec is not None else 2
+                txt = f"{raw_val:.0f}" if digits <= 0 else f"{raw_val:.{digits}f}"
+            else:
+                txt = str(raw_val)
+            unit = f" {spec.unit}" if (spec is not None and spec.unit) else ""
+            preview = f"{txt}{unit}"
         dlg = ColorPickerDialog(
             channel_label=self.controller.catalog.label_for(channel_key),
             current_override=self._workspace.colors.get(channel_key),
             auto_spec=assignment.auto.get(channel_key, "neutral"),
+            value_preview=preview,
+            on_open_all_colors=self.open_colors_dialog,
             theme=self._theme,
             parent=self,
         )

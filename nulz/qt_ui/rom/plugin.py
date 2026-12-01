@@ -7,6 +7,7 @@ import uuid
 
 from PySide6.QtWidgets import QFileDialog, QMessageBox, QPushButton
 
+from tools.can_dashboard import settings as dashboard_settings
 from tools.can_dashboard.extensions import (
     DockSpec,
     MenuContribution,
@@ -119,6 +120,7 @@ class RomWorkbenchPlugin:
         window.dock_registry.register(ROM_DOCK_SPEC, replace=True)
         self.tree_dock = RomCalibrationTreeDock(window)
         self.tree_dock.table_open_requested.connect(self.open_table_widget)
+        self.tree_dock.table_revert_requested.connect(self._revert_single_table)
         self.tree_dock.load_defs_requested.connect(self.prompt_load_defs)
         self.tree_dock.open_rom_requested.connect(self.prompt_open_rom)
         self.tree_dock.compare_rom_requested.connect(self.prompt_load_compare)
@@ -154,9 +156,14 @@ class RomWorkbenchPlugin:
         window.register_menu_state_listener(self._sync_rom_menu_states)
         window.rebuild_menubar()
 
-        # Subscribe to theme changes and shutdown cleanup.
+        # Subscribe to theme changes, default workspace composition, and shutdown cleanup.
         window.register_theme_listener(self._on_theme_changed)
+        window.register_default_workspace_hook(self._append_rom_tuning_tab)
         window.register_shutdown_listener(self.tracker.detach_controller)
+
+        # Re-hydrate saved workspace with calibration widget specs if present,
+        # or append the starter ROM Tuning tab to a fresh default workspace.
+        self._init_starter_workspace()
 
         # Auto-load repository default JSON definition pack if present.
         default_pack = default_definition_pack_path()
@@ -393,6 +400,7 @@ class RomWorkbenchPlugin:
         self.session = RomSession.open_image(path, self.pack)
         self.tracker.set_session(self.session)
         self.tree_dock.set_session(self.session)
+        self._autobind_rom_placeholders()
         self._refresh_chrome()
         self.window.dock_host.set_dock_visible(ROM_DOCK_ID, True)
         self.window.toasts.push(
@@ -501,30 +509,30 @@ class RomWorkbenchPlugin:
         self._refresh_chrome()
         self.window._refresh_top_icons()
 
-    def open_rom_tuning_tab(self) -> TabSpec | None:
-        """Create or focus the prototype-aligned ROM Tuning workspace tab."""
-        for tab in self.window.workspace.tabs:
-            if tab.name == "ROM Tuning":
-                self.window.select_tab(tab.id)
-                return tab
-
-        if self.session is None:
-            self.prompt_open_rom()
-            if self.session is None:
-                return None
-
-        tables = self.session.definition.tables
+    def _resolve_default_tables(
+        self, session: RomSession | None
+    ) -> dict[str, object | None]:
+        if session is None:
+            return {"ign_main": None, "fuel_main": None, "idle_2d": None}
+        tables = session.definition.tables
         t3d_list = [t for t in tables if t.is_3d]
         t2d_list = [t for t in tables if t.is_2d]
 
-        ign_tbl = next((t for t in t3d_list if "ignition" in t.name.lower() and "high" in t.name.lower()), None)
+        ign_tbl = next(
+            (t for t in t3d_list if "ignition" in t.name.lower() and "high" in t.name.lower()),
+            None,
+        )
         if ign_tbl is None:
             ign_tbl = next((t for t in t3d_list if "ignition" in t.name.lower()), None)
         if ign_tbl is None and t3d_list:
             ign_tbl = t3d_list[0]
 
         fuel_tbl = next(
-            (t for t in t3d_list if t is not ign_tbl and ("afr" in t.name.lower() or "fuel" in t.name.lower())),
+            (
+                t
+                for t in t3d_list
+                if t is not ign_tbl and ("afr" in t.name.lower() or "fuel" in t.name.lower())
+            ),
             None,
         )
         if fuel_tbl is None:
@@ -533,6 +541,13 @@ class RomWorkbenchPlugin:
         idle_tbl = next((t for t in t2d_list if "idle" in t.name.lower()), None)
         if idle_tbl is None and t2d_list:
             idle_tbl = t2d_list[0]
+        return {"ign_main": ign_tbl, "fuel_main": fuel_tbl, "idle_2d": idle_tbl}
+
+    def _build_rom_tuning_tab(self, session: RomSession | None) -> TabSpec:
+        resolved = self._resolve_default_tables(session)
+        ign_tbl = resolved["ign_main"]
+        fuel_tbl = resolved["fuel_main"]
+        idle_tbl = resolved["idle_2d"]
 
         widgets: list[WidgetSpec] = [
             WidgetSpec(id="rt-rpm", type="scale", title="ENGINE SPEED", ids=("rpm",), x=0, y=0, w=4, h=3, options={"face": "scale"}),
@@ -545,19 +560,19 @@ class RomWorkbenchPlugin:
         ]
         if ign_tbl is not None:
             self.tracker.watch_table(ign_tbl.id)
-            widgets.append(
-                WidgetSpec(
-                    id="rt-3d-main",
-                    type="rom3d",
-                    title=ign_tbl.name,
-                    ids=(),
-                    x=0,
-                    y=3,
-                    w=18,
-                    h=13,
-                    options={"table_id": ign_tbl.id},
-                )
+        widgets.append(
+            WidgetSpec(
+                id="rt-3d-main",
+                type="rom3d",
+                title=ign_tbl.name if ign_tbl is not None else "High-Octane Ignition Map (3D)",
+                ids=(),
+                x=0,
+                y=3,
+                w=18,
+                h=13,
+                options={"table_id": ign_tbl.id if ign_tbl is not None else "", "role": "ign_main"},
             )
+        )
         widgets.append(
             WidgetSpec(
                 id="rt-params",
@@ -573,34 +588,34 @@ class RomWorkbenchPlugin:
         )
         if fuel_tbl is not None:
             self.tracker.watch_table(fuel_tbl.id)
-            widgets.append(
-                WidgetSpec(
-                    id="rt-3d-sec",
-                    type="rom3d",
-                    title=fuel_tbl.name,
-                    ids=(),
-                    x=0,
-                    y=16,
-                    w=14,
-                    h=10,
-                    options={"table_id": fuel_tbl.id},
-                )
+        widgets.append(
+            WidgetSpec(
+                id="rt-3d-sec",
+                type="rom3d",
+                title=fuel_tbl.name if fuel_tbl is not None else "Target AFR / Fuel Map (3D)",
+                ids=(),
+                x=0,
+                y=16,
+                w=14,
+                h=10,
+                options={"table_id": fuel_tbl.id if fuel_tbl is not None else "", "role": "fuel_main"},
             )
+        )
         if idle_tbl is not None:
             self.tracker.watch_table(idle_tbl.id)
-            widgets.append(
-                WidgetSpec(
-                    id="rt-2d",
-                    type="rom2d",
-                    title=idle_tbl.name,
-                    ids=(),
-                    x=14,
-                    y=16,
-                    w=14,
-                    h=5,
-                    options={"table_id": idle_tbl.id},
-                )
+        widgets.append(
+            WidgetSpec(
+                id="rt-2d",
+                type="rom2d",
+                title=idle_tbl.name if idle_tbl is not None else "Idle Target (2D)",
+                ids=(),
+                x=14,
+                y=16,
+                w=14,
+                h=5,
+                options={"table_id": idle_tbl.id if idle_tbl is not None else "", "role": "idle_2d"},
             )
+        )
         widgets.append(
             WidgetSpec(
                 id="rt-trace",
@@ -614,14 +629,118 @@ class RomWorkbenchPlugin:
                 options={"panes": [["rpm", "bfs"], ["apc_command", "knock_timing_state"]]},
             )
         )
+        return TabSpec(id="tab-rom-tuning", name="ROM Tuning", widgets=tuple(widgets))
 
-        tab_id = f"tab-rom-{uuid.uuid4().hex[:6]}"
-        tab = TabSpec(id=tab_id, name="ROM Tuning", widgets=tuple(widgets))
+    def _append_rom_tuning_tab(self, ws: Workspace) -> Workspace:
+        if any(tab.name == "ROM Tuning" for tab in ws.tabs):
+            return ws
+        tab = self._build_rom_tuning_tab(self.session)
+        return Workspace(
+            version=ws.version,
+            tabs=(*ws.tabs, tab),
+            active_tab_id=ws.active_tab_id,
+            virtuals=ws.virtuals,
+            colors=dict(ws.colors),
+            color_mode=ws.color_mode,
+        )
+
+    def _init_starter_workspace(self) -> None:
+        settings_path = getattr(self.window.controller, "settings_path", None)
+        if (
+            self.window.controller.settings.workspace is None
+            and settings_path is not None
+            and Path(settings_path).is_file()
+        ):
+            reloaded = dashboard_settings.load(
+                Path(settings_path),
+                self.window.controller.catalog,
+                widget_registry=self.window.widget_registry,
+                dock_registry=self.window.dock_registry,
+            )
+            if reloaded.workspace is not None:
+                self.window._workspace = reloaded.workspace
+                self.window._sync_workspace_ui()
+                return
+        if self.window.controller.settings.workspace is None:
+            ws = self._append_rom_tuning_tab(self.window.workspace)
+            if ws != self.window.workspace:
+                self.window._workspace = ws
+                self.window._sync_workspace_ui()
+
+    def _autobind_rom_placeholders(self) -> None:
+        if self.session is None:
+            return
+        resolved = self._resolve_default_tables(self.session)
+        valid_ids = {t.id for t in self.session.definition.tables}
+        ws = self.window.workspace
+        changed = False
+        new_tabs: list[TabSpec] = []
+        for tab in ws.tabs:
+            new_widgets: list[WidgetSpec] = []
+            for w in tab.widgets:
+                if w.type in ("rom3d", "rom2d"):
+                    cur_tid = str(w.options.get("table_id", ""))
+                    role = str(w.options.get("role", ""))
+                    if (not cur_tid or cur_tid not in valid_ids) and role in resolved:
+                        target_tbl = resolved[role]
+                        if target_tbl is not None:
+                            new_opts = dict(w.options)
+                            new_opts["table_id"] = target_tbl.id
+                            self.tracker.watch_table(target_tbl.id)
+                            w = WidgetSpec(
+                                id=w.id,
+                                type=w.type,
+                                title=target_tbl.name,
+                                ids=w.ids,
+                                x=w.x,
+                                y=w.y,
+                                w=w.w,
+                                h=w.h,
+                                options=new_opts,
+                            )
+                            changed = True
+                    elif cur_tid in valid_ids:
+                        self.tracker.watch_table(cur_tid)
+                new_widgets.append(w)
+            new_tabs.append(TabSpec(id=tab.id, name=tab.name, widgets=tuple(new_widgets)))
+        if changed:
+            next_ws = Workspace(
+                version=ws.version,
+                tabs=tuple(new_tabs),
+                active_tab_id=ws.active_tab_id,
+                virtuals=ws.virtuals,
+                colors=dict(ws.colors),
+                color_mode=ws.color_mode,
+            )
+            self.window.commit_workspace(next_ws)
+
+    def _revert_single_table(self, table_id: str) -> None:
+        if self.session is None:
+            return
+        try:
+            tbl = self.session.table(table_id)
+        except KeyError:
+            return
+        if self.session.revert_table(table_id):
+            self._on_rom_edited()
+            self.window.toasts.push(f"Reverted {tbl.name} to stock")
+
+    def open_rom_tuning_tab(self) -> TabSpec | None:
+        """Create or focus the prototype-aligned ROM Tuning workspace tab."""
+        for tab in self.window.workspace.tabs:
+            if tab.name == "ROM Tuning":
+                self.window.select_tab(tab.id)
+                return tab
+
+        if self.session is None:
+            self.prompt_open_rom()
+
+        tab = self._build_rom_tuning_tab(self.session)
         ws = self.window.workspace
         next_ws = Workspace(
             version=ws.version,
             tabs=(*ws.tabs, tab),
-            active_tab_id=tab_id,
+            active_tab_id=tab.id,
             virtuals=ws.virtuals,
             colors=dict(ws.colors),
             color_mode=ws.color_mode,

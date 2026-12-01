@@ -6,7 +6,7 @@ import math
 from typing import Callable
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -22,77 +22,242 @@ from tools.can_dashboard.qt_ui.rom.dialogs import AxisSetupDialog, PclinkMathDia
 from tools.can_dashboard.qt_ui.rom.heatmap import rom_mono_font, set_tb_active
 from tools.can_dashboard.qt_ui.rom.table_canvas import _RomTableCanvas
 from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
+from tools.can_dashboard.rom.defs import ScalingDef
 from tools.can_dashboard.rom.engine import RomSession
-from tools.can_dashboard.rom.ops import TableViewMode
+from tools.can_dashboard.rom.ops import TableViewMode, nudge_selection
 from tools.can_dashboard.rom.tracker import RomLiveTracker
 from tools.can_dashboard.workspace import WidgetSpec
 
 
 class _Rom2DCurveCanvas(QWidget):
-    """Pure QPainter interactive 2D calibration curve with point drag, compare overlay, and live marker."""
+    """Pure QPainter interactive 2D calibration curve with multi-point drag, keyboard stepping, and live marker."""
 
     edited = Signal()
+    math_requested = Signal(str)
+    view_toggle_requested = Signal()
 
     def __init__(
         self,
         get_session: Callable[[], RomSession | None],
         get_tracker: Callable[[], RomLiveTracker],
         table_id: str,
+        *,
+        get_selected: Callable[[], list[tuple[int, int]]] | None = None,
+        set_selected: Callable[[list[tuple[int, int]], tuple[int, int] | None], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._get_session = get_session
         self._get_tracker = get_tracker
+        self._get_selected = get_selected
+        self._set_selected = set_selected
         self._table_id = table_id
         self._theme: ThemeTokens = DARK_THEME
         self._show_live: bool = True
+        self._anchor_idx: int = 0
+        self._cursor_idx: int = 0
+        self._selected_indices: set[int] = {0}
+        self._hover_idx: int | None = None
         self._drag_idx: int | None = None
+        self._drag_start_y: float = 0.0
+        self._drag_start_vals: dict[int, float] = {}
+        self._drag_last_delta: float = 0.0
         self._plot_rect = QRectF()
         self._vmin = 0.0
         self._vmax = 1.0
         self._point_coords: list[QPointF] = []
         self.setMinimumHeight(110)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
         self.update()
 
+    def _sync_selection_from_table(self, n: int) -> set[int]:
+        if self._get_selected is not None:
+            cols = {c for _r, c in self._get_selected() if 0 <= c < n}
+            if cols:
+                self._selected_indices = cols
+        valid = {i for i in self._selected_indices if 0 <= i < n}
+        if not valid and n > 0:
+            valid = {0}
+        self._selected_indices = valid
+        return valid
+
+    def _commit_selection(self, indices: set[int], anchor: int, cursor: int) -> None:
+        self._selected_indices = set(indices)
+        self._anchor_idx = anchor
+        self._cursor_idx = cursor
+        if self._set_selected is not None:
+            self._set_selected([(0, i) for i in sorted(indices)], (0, cursor))
+        self.update()
+
+    def _hit_point(self, pt: QPointF, max_dist: float = 12.0) -> int | None:
+        best: int | None = None
+        best_d = max_dist
+        for idx, p in enumerate(self._point_coords):
+            d = math.hypot(p.x() - pt.x(), p.y() - pt.y())
+            if d < best_d:
+                best_d = d
+                best = idx
+        return best
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._point_coords:
+            best = self._hit_point(event.position())
+            if best is not None:
+                if best not in self._selected_indices:
+                    self._commit_selection({best}, best, best)
+                self.math_requested.emit("")
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self._point_coords:
+            self.setFocus()
             pt = event.position()
-            best = None
-            best_d = 12.0
-            for idx, p in enumerate(self._point_coords):
-                d = math.hypot(p.x() - pt.x(), p.y() - pt.y())
-                if d < best_d:
-                    best_d = d
-                    best = idx
+            best = self._hit_point(pt)
             if best is not None:
-                self._drag_idx = best
+                shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+                if shift:
+                    lo, hi = min(self._anchor_idx, best), max(self._anchor_idx, best)
+                    self._commit_selection(set(range(lo, hi + 1)), self._anchor_idx, best)
+                elif best not in self._selected_indices:
+                    self._commit_selection({best}, best, best)
+                else:
+                    self._cursor_idx = best
+                session = self._get_session()
+                if session is not None:
+                    self._drag_idx = best
+                    self._drag_start_y = float(pt.y())
+                    self._drag_last_delta = 0.0
+                    self._drag_start_vals = {
+                        idx: session.read_cell(self._table_id, 0, idx)
+                        for idx in sorted(self._selected_indices)
+                    }
+                    self.setCursor(Qt.CursorShape.SizeVerCursor)
                 event.accept()
                 return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        pt = event.position()
         if self._drag_idx is not None and (event.buttons() & Qt.MouseButton.LeftButton):
             session = self._get_session()
-            if session is not None and self._plot_rect.height() > 1:
-                rel = (self._plot_rect.bottom() - event.position().y()) / self._plot_rect.height()
-                val = self._vmin + rel * (self._vmax - self._vmin)
+            if session is not None and self._plot_rect.height() > 1 and self._drag_start_vals:
+                dy_px = self._drag_start_y - float(pt.y())
+                delta = (dy_px / self._plot_rect.height()) * (self._vmax - self._vmin)
+                self._drag_last_delta = delta
+                updates = {
+                    (0, idx): base_val + delta
+                    for idx, base_val in self._drag_start_vals.items()
+                }
                 if session.write_table_cells(
                     self._table_id,
-                    {(0, self._drag_idx): val},
+                    updates,
                     label="2D curve drag",
                 ):
                     self.edited.emit()
-                    self.update()
+                self.update()
             event.accept()
             return
+        hovered = self._hit_point(pt)
+        if hovered != self._hover_idx:
+            self._hover_idx = hovered
+            self.update()
+        self.setCursor(
+            Qt.CursorShape.SizeVerCursor if hovered is not None else Qt.CursorShape.ArrowCursor
+        )
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         self._drag_idx = None
+        self._drag_start_vals.clear()
+        self.setCursor(
+            Qt.CursorShape.SizeVerCursor if self._hover_idx is not None else Qt.CursorShape.ArrowCursor
+        )
+        self.update()
         super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self._hover_idx is not None:
+            self._hover_idx = None
+            self.update()
+        super().leaveEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        session = self._get_session()
+        if session is None or not self._table_id:
+            super().keyPressEvent(event)
+            return
+        try:
+            tbl = session.table(self._table_id)
+        except KeyError:
+            super().keyPressEvent(event)
+            return
+        n = tbl.cols
+        key = event.key()
+        mods = event.modifiers()
+        ctrl = bool(mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier))
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+
+        if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            dc = -1 if key == Qt.Key.Key_Left else 1
+            nxt = max(0, min(n - 1, self._cursor_idx + dc))
+            if shift:
+                lo, hi = min(self._anchor_idx, nxt), max(self._anchor_idx, nxt)
+                self._commit_selection(set(range(lo, hi + 1)), self._anchor_idx, nxt)
+            else:
+                self._commit_selection({nxt}, nxt, nxt)
+            event.accept()
+            return
+        if key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
+            steps = 1 if key in (Qt.Key.Key_Up, Qt.Key.Key_PageUp) else -1
+            coarse = shift or key in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown)
+            cells = {(0, i) for i in self._sync_selection_from_table(n)}
+            if nudge_selection(session, tbl.id, cells, steps=steps, coarse=coarse):
+                self.edited.emit()
+                self.update()
+            event.accept()
+            return
+        if ctrl and key == Qt.Key.Key_A:
+            self._commit_selection(set(range(n)), 0, max(0, n - 1))
+            event.accept()
+            return
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.math_requested.emit("")
+            event.accept()
+            return
+        if not ctrl and key == Qt.Key.Key_K:
+            self.view_toggle_requested.emit()
+            event.accept()
+            return
+        if ctrl and key == Qt.Key.Key_Z:
+            if shift:
+                if session.redo() is not None:
+                    self.edited.emit()
+                    self.update()
+            elif session.undo() is not None:
+                self.edited.emit()
+                self.update()
+            event.accept()
+            return
+        if ctrl and key == Qt.Key.Key_Y:
+            if session.redo() is not None:
+                self.edited.emit()
+                self.update()
+            event.accept()
+            return
+        if not ctrl and not alt:
+            typed = event.text()
+            if typed and len(typed) == 1 and (typed.isdigit() or typed in (".", "=", "*", "/", "%")):
+                self.math_requested.emit(typed)
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
@@ -161,7 +326,12 @@ class _Rom2DCurveCanvas(QWidget):
             painter.drawPath(path)
 
         self._point_coords = [_to_pt(i, v) for i, v in enumerate(cur_vals)]
-        sel_idx = self._drag_idx if self._drag_idx is not None else 0
+        sel_set = self._sync_selection_from_table(n)
+        sel_idx = (
+            self._drag_idx
+            if self._drag_idx is not None
+            else (self._cursor_idx if self._cursor_idx in sel_set else min(sel_set, default=0))
+        )
         if self._point_coords:
             path = QPainterPath()
             path.moveTo(self._point_coords[0])
@@ -171,11 +341,26 @@ class _Rom2DCurveCanvas(QWidget):
             painter.drawPath(path)
 
             for i, p in enumerate(self._point_coords):
-                is_sel = i == sel_idx
-                painter.setPen(QPen(QColor(t.cyan if is_sel else t.bg), 1.4))
-                painter.setBrush(QColor(t.cyan if is_sel else t.trace_neutral))
-                radius = 4.5 if is_sel else 2.8
+                is_sel = i in sel_set
+                is_primary = i == sel_idx
+                is_hover = i == self._hover_idx
+                if is_primary:
+                    painter.setPen(QPen(QColor(t.amber if self._drag_idx is not None else t.cyan), 1.6))
+                    painter.setBrush(QColor(t.amber if self._drag_idx is not None else t.cyan))
+                    radius = 4.6
+                elif is_sel:
+                    painter.setPen(QPen(QColor(t.cyan), 1.4))
+                    painter.setBrush(QColor(t.cyan))
+                    radius = 3.8
+                else:
+                    painter.setPen(QPen(QColor(t.bg), 1.2))
+                    painter.setBrush(QColor(t.trace_neutral))
+                    radius = 2.8
                 painter.drawEllipse(p, radius, radius)
+                if is_hover and not is_primary:
+                    painter.setPen(QPen(QColor(t.text), 1.4))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawEllipse(p, 5.5, 5.5)
             painter.setBrush(Qt.BrushStyle.NoBrush)
 
         if cur_vals and 0 <= sel_idx < len(cur_vals):
@@ -187,14 +372,28 @@ class _Rom2DCurveCanvas(QWidget):
                 else str(sel_idx)
             )
             zv_txt = tbl.scaling.format_value(cur_vals[sel_idx]) if tbl.scaling else f"{cur_vals[sel_idx]:.1f}"
-            badge_txt = f"{xv_txt}{' ' + x_u if x_u else ''} -> {zv_txt}{' ' + z_u if z_u else ''}"
+            if self._drag_idx is not None:
+                n_pts = len(self._drag_start_vals)
+                sfx = f" ({n_pts} pts)" if n_pts > 1 else ""
+                badge_txt = f"{xv_txt}{' ' + x_u if x_u else ''} -> {zv_txt}{' ' + z_u if z_u else ''} ({self._drag_last_delta:+.2f}){sfx}"
+                bcol = QColor(t.amber)
+            else:
+                sfx = f" [{len(sel_set)} pts]" if len(sel_set) > 1 else ""
+                badge_txt = f"{xv_txt}{' ' + x_u if x_u else ''} -> {zv_txt}{' ' + z_u if z_u else ''}{sfx}"
+                bcol = QColor(t.cyan)
             painter.setFont(rom_mono_font(9, bold=True))
             bw = painter.fontMetrics().horizontalAdvance(badge_txt) + 10.0
-            brect = QRectF(rect.left() + 6.0, rect.top() + 4.0, bw, 15.0)
-            painter.setPen(QPen(QColor(t.cyan), 1.0))
+            if self._drag_idx is not None and 0 <= self._drag_idx < len(self._point_coords):
+                dp = self._point_coords[self._drag_idx]
+                bx = max(rect.left() + 4.0, min(rect.right() - bw - 4.0, dp.x() - bw * 0.5))
+                by = max(rect.top() + 4.0, dp.y() - 24.0)
+                brect = QRectF(bx, by, bw, 16.0)
+            else:
+                brect = QRectF(rect.left() + 6.0, rect.top() + 4.0, bw, 15.0)
+            painter.setPen(QPen(bcol, 1.0))
             painter.setBrush(QColor(t.bg))
             painter.drawRoundedRect(brect, 2.0, 2.0)
-            painter.setPen(QColor(t.cyan))
+            painter.setPen(bcol)
             painter.drawText(brect, Qt.AlignmentFlag.AlignCenter, badge_txt)
 
         if self._show_live:
@@ -294,9 +493,20 @@ class Rom2DWidgetCard(WidgetCardBase):
         vbox.addWidget(self._toolbar_wrap)
 
         self.stack = QStackedWidget(self.body)
-        self.curve_canvas = _Rom2DCurveCanvas(get_session, get_tracker, self._table_id, self.stack)
-        self.curve_canvas.edited.connect(self._handle_edited)
         self.table_canvas = _RomTableCanvas(get_session, get_tracker, self._table_id, self.stack)
+        self.curve_canvas = _Rom2DCurveCanvas(
+            get_session,
+            get_tracker,
+            self._table_id,
+            get_selected=lambda: self.table_canvas.selected_cells,
+            set_selected=lambda cells, anchor: self.table_canvas.select_cells(cells, anchor=anchor),
+            parent=self.stack,
+        )
+        self.curve_canvas.edited.connect(self._handle_edited)
+        self.curve_canvas.math_requested.connect(self.open_math_dialog)
+        self.curve_canvas.view_toggle_requested.connect(
+            lambda: self.view_toggle_btn.setChecked(not self.view_toggle_btn.isChecked())
+        )
         self.table_canvas.edited.connect(self._handle_edited)
         self.table_canvas.math_requested.connect(self.open_math_dialog)
         self.table_canvas.axis_setup_requested.connect(self.open_axis_dialog)
@@ -416,12 +626,16 @@ class Rom2DWidgetCard(WidgetCardBase):
             f"color: {t.cyan}; font-family: {MONO_CSS}; font-size: 10px; font-weight: 600;"
         )
 
-    def open_math_dialog(self) -> None:
+    def open_math_dialog(self, initial_text: str = "") -> None:
         session = self._get_session()
         if session is None or not self._table_id:
             return
         dlg = PclinkMathDialog(
-            session, self._table_id, self.table_canvas.selected_cells, parent=self
+            session,
+            self._table_id,
+            self.table_canvas.selected_cells,
+            parent=self,
+            initial_text=initial_text or None,
         )
         if dlg.exec() == dlg.DialogCode.Accepted and dlg.applied_count > 0:
             self._handle_edited()

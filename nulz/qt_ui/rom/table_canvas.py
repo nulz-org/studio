@@ -52,7 +52,7 @@ class _RomTableCanvas(QWidget):
 
     selection_changed = Signal()
     edited = Signal()
-    math_requested = Signal()
+    math_requested = Signal(str)
     axis_setup_requested = Signal()
     view_toggle_requested = Signal()
     projection_requested = Signal(str)
@@ -229,6 +229,27 @@ class _RomTableCanvas(QWidget):
         self.selection_changed.emit()
         self.update()
 
+    def select_cells(
+        self,
+        cells: list[tuple[int, int]] | set[tuple[int, int]],
+        *,
+        anchor: tuple[int, int] | None = None,
+    ) -> None:
+        cleaned = set(cells)
+        if not cleaned:
+            return
+        self._selected = cleaned
+        if anchor is not None and anchor in cleaned:
+            self._anchor = anchor
+            self._cursor = anchor
+        else:
+            first = sorted(cleaned)[0]
+            self._anchor = first
+            self._cursor = first
+        self._invalidate_static()
+        self.selection_changed.emit()
+        self.update()
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             cell = self._cell_at(event.position().toPoint())
@@ -264,7 +285,7 @@ class _RomTableCanvas(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             cell = self._cell_at(event.position().toPoint())
             if cell is not None:
-                self.math_requested.emit()
+                self.math_requested.emit("")
                 event.accept()
                 return
         super().mouseDoubleClickEvent(event)
@@ -280,6 +301,7 @@ class _RomTableCanvas(QWidget):
         mods = event.modifiers()
         ctrl = bool(mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier))
         shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        alt = bool(mods & Qt.KeyboardModifier.AltModifier)
 
         if key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
             step_r = -1 if key == Qt.Key.Key_Up else 1 if key == Qt.Key.Key_Down else 0
@@ -296,11 +318,27 @@ class _RomTableCanvas(QWidget):
             event.accept()
             return
 
-        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            self.math_requested.emit()
+        if ctrl and key == Qt.Key.Key_A:
+            self._anchor = (0, 0)
+            self._set_rect_selection((0, 0), (tbl.rows - 1, tbl.cols - 1))
             event.accept()
             return
-        if key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.math_requested.emit("")
+            event.accept()
+            return
+        if key == Qt.Key.Key_PageUp:
+            if nudge_selection(session, tbl.id, self._selected, steps=1, coarse=True):
+                self._after_edit()
+            event.accept()
+            return
+        if key == Qt.Key.Key_PageDown:
+            if nudge_selection(session, tbl.id, self._selected, steps=-1, coarse=True):
+                self._after_edit()
+            event.accept()
+            return
+        if key == Qt.Key.Key_Plus:
             if nudge_selection(session, tbl.id, self._selected, steps=1, coarse=shift):
                 self._after_edit()
             event.accept()
@@ -319,7 +357,10 @@ class _RomTableCanvas(QWidget):
             event.accept()
             return
         if ctrl and key == Qt.Key.Key_Z:
-            if session.undo() is not None:
+            if shift:
+                if session.redo() is not None:
+                    self._after_edit()
+            elif session.undo() is not None:
                 self._after_edit()
             event.accept()
             return
@@ -328,6 +369,12 @@ class _RomTableCanvas(QWidget):
                 self._after_edit()
             event.accept()
             return
+        if not ctrl and not alt:
+            typed = event.text()
+            if typed and len(typed) == 1 and (typed.isdigit() or typed in (".", "=", "*", "/", "%")):
+                self.math_requested.emit(typed)
+                event.accept()
+                return
         if not ctrl and key == Qt.Key.Key_H:
             if len(self._selected) > 1:
                 if interpolate_horizontal(session, tbl.id, self._selected):
@@ -421,7 +468,7 @@ class _RomTableCanvas(QWidget):
         multi = len(self._selected) > 1
         menu = QMenu(self)
 
-        menu.addAction("Edit Value...\tEnter", self.math_requested.emit)
+        menu.addAction("Edit Value...\tEnter", lambda: self.math_requested.emit(""))
         undo_st = menu.addAction(
             "Undo Short Term Changes",
             lambda: self._run_session_bool(lambda: session.undo_short_term(tbl.id)),

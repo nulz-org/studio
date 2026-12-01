@@ -47,7 +47,12 @@ def build_menubar(window: DashboardMainWindow) -> None:
     _act(file_menu, "file.presets", "Session Presets...", window.open_presets_dialog)
     _act(file_menu, "file.export_session", "Export Session (.json)...", window.export_session_json)
     _act(file_menu, "file.import_session", "Import Session (.json)...", window.import_session_json)
-    _act(file_menu, "file.restore_default", "Restore Default Session", window.restore_default_workspace)
+    _act(
+        file_menu,
+        "file.restore_default",
+        "Restore Default Session",
+        lambda: window.restore_default_workspace(confirm=True),
+    )
     file_menu.addSeparator()
     _act(file_menu, "file.settings", "Settings...", window.open_settings_dialog, shortcut="Ctrl+,")
     file_menu.addSeparator()

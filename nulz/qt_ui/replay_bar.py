@@ -48,11 +48,14 @@ class ReplayScrubber(QWidget):
         self._position: float = 0.0
         self._loop_in: float | None = None
         self._loop_out: float | None = None
+        self._loop_enabled: bool = False
         self._events: tuple[EventRecord, ...] = ()
         self._dragging = False
+        self._last_sig: tuple | None = None
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
+        self._last_sig = None
         self.update()
 
     def set_state(
@@ -63,11 +66,19 @@ class ReplayScrubber(QWidget):
         loop_in: float | None,
         loop_out: float | None,
         events: tuple[EventRecord, ...],
+        loop_enabled: bool = True,
     ) -> None:
-        self._duration = max(0.0, float(duration))
-        self._position = max(0.0, min(self._duration, float(position)))
+        dur = max(0.0, float(duration))
+        pos = max(0.0, min(dur, float(position)))
+        sig = (round(dur, 3), round(pos, 3), loop_in, loop_out, bool(loop_enabled), len(events))
+        if sig == self._last_sig:
+            return
+        self._last_sig = sig
+        self._duration = dur
+        self._position = pos
         self._loop_in = loop_in
         self._loop_out = loop_out
+        self._loop_enabled = bool(loop_enabled)
         self._events = events
         self.update()
 
@@ -119,11 +130,11 @@ class ReplayScrubber(QWidget):
             out_t = self._duration if self._loop_out is None else self._loop_out
             x0 = self._time_to_x(in_t)
             x1 = self._time_to_x(out_t)
-            loop_color = QColor(t.cyan)
-            loop_color.setAlpha(65)
+            loop_color = QColor(t.cyan if self._loop_enabled else t.muted)
+            loop_color.setAlpha(65 if self._loop_enabled else 28)
             painter.setBrush(loop_color)
             painter.drawRect(QRectF(x0, track.top(), max(2.0, x1 - x0), track.height()))
-            painter.setPen(QPen(QColor(t.cyan), 1.2))
+            painter.setPen(QPen(QColor(t.cyan if self._loop_enabled else t.muted), 1.2))
             painter.drawLine(QPointF(x0, track.top() - 1.0), QPointF(x0, track.bottom() + 1.0))
             painter.drawLine(QPointF(x1, track.top() - 1.0), QPointF(x1, track.bottom() + 1.0))
 
@@ -201,6 +212,7 @@ class ReplayTransportBar(QFrame):
         self.setObjectName("ReplayTransportBar")
         self._theme: ThemeTokens = DARK_THEME
         self._playing = False
+        self._last_sync_sig: tuple | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(10, 4, 10, 4)
@@ -299,12 +311,15 @@ class ReplayTransportBar(QFrame):
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
+        self._last_sync_sig = None
         self.scrubber.set_theme(theme)
         self._refresh_icons()
 
     def _refresh_icons(self) -> None:
         fg = self._theme.text
-        self.play_btn.setIcon(render_icon("pause" if self._playing else "play", fg, 15))
+        self.play_btn.setIcon(
+            render_icon("pause" if self._playing else "play", self._theme.cyan if self._playing else fg, 15)
+        )
         self.loop_btn.setIcon(render_icon("loop", self._theme.cyan if self.loop_btn.isChecked() else fg, 15))
         self.events_btn.setIcon(render_icon("events", fg, 14))
         self.export_btn.setIcon(render_icon("export", fg, 14))
@@ -324,7 +339,27 @@ class ReplayTransportBar(QFrame):
         events: tuple[EventRecord, ...],
         note: str = "",
     ) -> None:
+        sig = (
+            filename,
+            round(position, 2),
+            round(duration, 2),
+            bool(playing),
+            bool(loop),
+            loop_in,
+            loop_out,
+            speed,
+            len(events),
+            note,
+            self._theme.name,
+        )
+        if sig == self._last_sync_sig:
+            return
+        self._last_sync_sig = sig
         self._playing = playing
+        self.play_btn.setProperty("active", "true" if playing else "false")
+        self.play_btn.style().unpolish(self.play_btn)
+        self.play_btn.style().polish(self.play_btn)
+
         self.loop_btn.blockSignals(True)
         self.loop_btn.setChecked(loop)
         self.loop_btn.setProperty("active", "true" if loop else "false")
@@ -351,6 +386,8 @@ class ReplayTransportBar(QFrame):
             a = format_replay_time(0.0 if loop_in is None else loop_in)
             b = format_replay_time(duration if loop_out is None else loop_out)
             self.region_label.setText(f"{a}-{b}")
+            rcol = self._theme.cyan if loop else self._theme.muted
+            self.region_label.setStyleSheet(f"color: {rcol}; font-family: {MONO_CSS}; font-size: 11px;")
         else:
             self.region_label.setText("")
         self.time_label.setText(f"{format_replay_time(position)} / {format_replay_time(duration)}")
@@ -362,4 +399,5 @@ class ReplayTransportBar(QFrame):
             loop_in=loop_in,
             loop_out=loop_out,
             events=events,
+            loop_enabled=loop,
         )

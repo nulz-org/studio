@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from typing import Callable, Sequence
 import uuid
 
 from PySide6.QtCore import Qt
@@ -40,9 +41,17 @@ from tools.can_dashboard.workspace import (
     sanitize_timer_ranges,
 )
 
+TIMER_PRESETS: tuple[tuple[str, float, float], ...] = (
+    ("+ 0-60", 0.0, 60.0),
+    ("+ 0-100", 0.0, 100.0),
+    ("+ 60-120", 60.0, 120.0),
+    ("+ 100-200", 100.0, 200.0),
+    ("+ 0-200", 0.0, 200.0),
+)
+
 
 class WidgetEditorDialog(QDialog):
-    """Add or edit a workbench widget, its bound channels, type-specific options, and alerts."""
+    """Add or edit a workbench widget, its bound channels, ROM table, type-specific options, and alerts."""
 
     def __init__(
         self,
@@ -52,18 +61,23 @@ class WidgetEditorDialog(QDialog):
         widget_registry: WidgetRegistry,
         colors: dict[str, str],
         theme: ThemeTokens = DARK_THEME,
+        rom_tables: Sequence[tuple[str, str, str]] = (),
+        on_pick_color: Callable[[str], str | None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._editing = widget
         self._catalog = catalog
         self._registry = widget_registry
-        self._colors = colors
+        self._colors = dict(colors)
         self._theme = theme
+        self._rom_tables = list(rom_tables)
+        self._on_pick_color = on_pick_color
         self.result_spec: WidgetSpec | None = None
+        self.action_taken: str = "save"  # "save" | "duplicate" | "remove"
 
         self.setWindowTitle("Edit Widget" if widget is not None else "Add Widget")
-        self.setMinimumSize(640, 520)
+        self.setMinimumSize(660, 560)
 
         self._selected_ids: list[str] = list(widget.ids) if widget is not None else []
         self._panes: list[list[str]] = (
@@ -85,8 +99,7 @@ class WidgetEditorDialog(QDialog):
         hdr = QFormLayout()
         self.type_combo = QComboBox()
         for spec in widget_registry.all():
-            if spec.category == "telemetry":
-                self.type_combo.addItem(spec.label, spec.type_id)
+            self.type_combo.addItem(spec.label, spec.type_id)
         if widget is not None:
             idx = self.type_combo.findData(widget.type)
             if idx >= 0:
@@ -95,11 +108,11 @@ class WidgetEditorDialog(QDialog):
         hdr.addRow("Widget Type", self.type_combo)
 
         self.title_edit = QLineEdit(widget.title if widget is not None else "")
-        self.title_edit.setPlaceholderText("Auto from channel")
+        self.title_edit.setPlaceholderText("Auto from channel or ROM table")
         hdr.addRow("Title", self.title_edit)
         root.addLayout(hdr)
 
-        # Channel selector (hidden for timers)
+        # Channel selector (hidden for timers and calibration widgets)
         self.channels_box = QGroupBox("Channels", self)
         cbox = QVBoxLayout(self.channels_box)
         self.search_edit = QLineEdit()
@@ -114,14 +127,20 @@ class WidgetEditorDialog(QDialog):
 
         mid_btns = QVBoxLayout()
         add_ch_btn = QPushButton("->")
-        add_ch_btn.setFixedWidth(36)
+        add_ch_btn.setFixedWidth(48)
         add_ch_btn.clicked.connect(self._add_selected_channel)
         rem_ch_btn = QPushButton("<-")
-        rem_ch_btn.setFixedWidth(36)
+        rem_ch_btn.setFixedWidth(48)
         rem_ch_btn.clicked.connect(self._remove_selected_channel)
+        self.color_ch_btn = QPushButton("Color")
+        self.color_ch_btn.setFixedWidth(48)
+        self.color_ch_btn.setToolTip("Set color for selected channel")
+        self.color_ch_btn.clicked.connect(self._pick_selected_channel_color)
         mid_btns.addStretch(1)
         mid_btns.addWidget(add_ch_btn)
         mid_btns.addWidget(rem_ch_btn)
+        mid_btns.addSpacing(6)
+        mid_btns.addWidget(self.color_ch_btn)
         mid_btns.addStretch(1)
         lists_row.addLayout(mid_btns)
 
@@ -166,6 +185,13 @@ class WidgetEditorDialog(QDialog):
         root.addWidget(self.error_label)
 
         footer = QHBoxLayout()
+        if widget is not None:
+            self.dup_btn = QPushButton("Duplicate")
+            self.dup_btn.clicked.connect(self._on_duplicate)
+            footer.addWidget(self.dup_btn)
+            self.remove_btn = QPushButton("Remove")
+            self.remove_btn.clicked.connect(self._on_remove)
+            footer.addWidget(self.remove_btn)
         footer.addStretch(1)
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self.reject)
@@ -187,7 +213,8 @@ class WidgetEditorDialog(QDialog):
         num_page = QWidget()
         nbox = QHBoxLayout(num_page)
         self.spark_check = QCheckBox("Show sparkline (Number)")
-        self.spark_check.setChecked(bool(opts.get("sparkline", True)))
+        spark_on = opts.get("face", "history") != "plain" and bool(opts.get("sparkline", True))
+        self.spark_check.setChecked(spark_on)
         nbox.addWidget(self.spark_check)
         nbox.addWidget(QLabel("Scale Min"))
         self.scale_min_edit = QLineEdit("" if opts.get("min") is None else str(opts.get("min")))
@@ -221,6 +248,21 @@ class WidgetEditorDialog(QDialog):
         prow1.addWidget(sep_btn)
         prow1.addWidget(unit_btn)
         pbox.addLayout(prow1)
+
+        prow2 = QHBoxLayout()
+        self.pane_items_list = QListWidget()
+        self.pane_items_list.setMaximumHeight(68)
+        prow2.addWidget(self.pane_items_list, 1)
+        pbtns = QVBoxLayout()
+        prev_pane_btn = QPushButton("Move Up Pane")
+        prev_pane_btn.clicked.connect(lambda: self._move_pane_channel(-1))
+        next_pane_btn = QPushButton("Move Down Pane")
+        next_pane_btn.clicked.connect(lambda: self._move_pane_channel(1))
+        pbtns.addWidget(prev_pane_btn)
+        pbtns.addWidget(next_pane_btn)
+        prow2.addLayout(pbtns)
+        pbox.addLayout(prow2)
+
         self.panes_summary = QLabel("")
         self.panes_summary.setProperty("role", "muted")
         pbox.addWidget(self.panes_summary)
@@ -232,11 +274,11 @@ class WidgetEditorDialog(QDialog):
         self.tbl_paired = QCheckBox("Pair B1 / B2")
         self.tbl_paired.setChecked(bool(opts.get("paired", False)))
         self.tbl_minmax = QCheckBox("Min / Max")
-        self.tbl_minmax.setChecked(bool(opts.get("minMax", False)))
+        self.tbl_minmax.setChecked(bool(opts.get("extrema", opts.get("minMax", False))))
         self.tbl_mean = QCheckBox("Mean")
         self.tbl_mean.setChecked(bool(opts.get("mean", False)))
-        self.tbl_spark = QCheckBox("Sparkline")
-        self.tbl_spark.setChecked(bool(opts.get("sparkline", False)))
+        self.tbl_spark = QCheckBox("History sparkline")
+        self.tbl_spark.setChecked(bool(opts.get("history", opts.get("sparkline", False))))
         for cb in (self.tbl_paired, self.tbl_minmax, self.tbl_mean, self.tbl_spark):
             tbox.addWidget(cb)
         tbox.addStretch(1)
@@ -256,19 +298,50 @@ class WidgetEditorDialog(QDialog):
         bbox.addWidget(QLabel("Scale"))
         self.bars_scale = QComboBox()
         self.bars_scale.addItem("Auto Shared", "auto")
-        self.bars_scale.addItem("Per-Channel", "per_channel")
+        self.bars_scale.addItem("Per-Channel", "per-channel")
         self.bars_scale.addItem("Fixed", "fixed")
-        s_idx = self.bars_scale.findData(opts.get("scaleMode", "auto"))
+        raw_scale = str(opts.get("scaleMode", opts.get("scale_mode", "auto")))
+        if raw_scale == "per_channel":
+            raw_scale = "per-channel"
+        s_idx = self.bars_scale.findData(raw_scale)
         if s_idx >= 0:
             self.bars_scale.setCurrentIndex(s_idx)
+        self.bars_scale.currentIndexChanged.connect(self._sync_bars_fixed_inputs)
         bbox.addWidget(self.bars_scale)
+
+        bbox.addWidget(QLabel("Min"))
+        self.bars_min_spin = QDoubleSpinBox()
+        self.bars_min_spin.setRange(-100000.0, 100000.0)
+        self.bars_min_spin.setDecimals(2)
+        self.bars_min_spin.setValue(float(opts.get("min", 0.0)))
+        bbox.addWidget(self.bars_min_spin)
+
+        bbox.addWidget(QLabel("Max"))
+        self.bars_max_spin = QDoubleSpinBox()
+        self.bars_max_spin.setRange(-100000.0, 100000.0)
+        self.bars_max_spin.setDecimals(2)
+        self.bars_max_spin.setValue(float(opts.get("max", 100.0)))
+        bbox.addWidget(self.bars_max_spin)
+        self._sync_bars_fixed_inputs()
         self.options_stack.addWidget(bars_page)
 
         # Page 4: Accel timers
         timer_page = QWidget()
         tmbox = QVBoxLayout(timer_page)
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(4)
+        for caption, lo, hi in TIMER_PRESETS:
+            pbtn = QPushButton(caption)
+            pbtn.setFixedHeight(22)
+            pbtn.clicked.connect(
+                lambda _c=False, a=lo, b=hi: self._add_preset_range(a, b)
+            )
+            preset_row.addWidget(pbtn)
+        preset_row.addStretch(1)
+        tmbox.addLayout(preset_row)
+
         self.ranges_list = QListWidget()
-        self.ranges_list.setMaximumHeight(72)
+        self.ranges_list.setMaximumHeight(68)
         tmbox.addWidget(self.ranges_list)
         rrow = QHBoxLayout()
         rrow.addWidget(QLabel("From km/h"))
@@ -291,6 +364,52 @@ class WidgetEditorDialog(QDialog):
         self.options_stack.addWidget(timer_page)
         self._rebuild_ranges()
 
+        # Page 5: ROM calibration target (rom3d / rom2d / romparams)
+        rom_page = QWidget()
+        rbox = QVBoxLayout(rom_page)
+        self.rom_target_row = QWidget(rom_page)
+        rt_layout = QHBoxLayout(self.rom_target_row)
+        rt_layout.setContentsMargins(0, 0, 0, 0)
+        rt_layout.addWidget(QLabel("ROM Table"))
+        self.rom_table_combo = QComboBox(self.rom_target_row)
+        rt_layout.addWidget(self.rom_table_combo, 1)
+        rbox.addWidget(self.rom_target_row)
+        self.rom_hint_label = QLabel("")
+        self.rom_hint_label.setProperty("role", "muted")
+        self.rom_hint_label.setWordWrap(True)
+        rbox.addWidget(self.rom_hint_label)
+        self.options_stack.addWidget(rom_page)
+
+    def _sync_bars_fixed_inputs(self) -> None:
+        is_fixed = str(self.bars_scale.currentData()) == "fixed"
+        self.bars_min_spin.setEnabled(is_fixed)
+        self.bars_max_spin.setEnabled(is_fixed)
+
+    def _populate_rom_tables(self, wtype: str) -> None:
+        want = "3D" if wtype == "rom3d" else ("2D" if wtype == "rom2d" else "")
+        self.rom_table_combo.clear()
+        if not want:
+            self.rom_target_row.hide()
+            self.rom_hint_label.setText(
+                "Displays all scalar, switch, and bitwise calibration parameters from the open ROM."
+            )
+            return
+        self.rom_target_row.show()
+        matching = [(tid, name) for tid, name, kind in self._rom_tables if kind == want]
+        for tid, name in matching:
+            self.rom_table_combo.addItem(name, tid)
+        cur_tid = str(self._editing.options.get("table_id", "")) if self._editing is not None else ""
+        if cur_tid:
+            idx = self.rom_table_combo.findData(cur_tid)
+            if idx >= 0:
+                self.rom_table_combo.setCurrentIndex(idx)
+        if matching:
+            self.rom_hint_label.setText(f"{len(matching)} {want} table(s) available in the open ROM.")
+        else:
+            self.rom_hint_label.setText(
+                f"No ROM loaded yet. Open a ROM (.bin) to bind this {want} map widget."
+            )
+
     def _current_type(self) -> str:
         return str(self.type_combo.currentData())
 
@@ -303,10 +422,74 @@ class WidgetEditorDialog(QDialog):
         if spec is not None and spec.max_channels == 1 and len(self._selected_ids) > 1:
             self._selected_ids = self._selected_ids[:1]
             self._rebuild_channel_lists()
-        page_map = {"instrument": 0, "scale": 0, "plot": 1, "table": 2, "bars": 3, "timers": 4}
+        page_map = {
+            "instrument": 0,
+            "scale": 0,
+            "plot": 1,
+            "table": 2,
+            "bars": 3,
+            "timers": 4,
+            "rom3d": 5,
+            "rom2d": 5,
+            "romparams": 5,
+        }
         self.options_stack.setCurrentIndex(page_map.get(wtype, 0))
+        if wtype in ("rom3d", "rom2d", "romparams"):
+            self._populate_rom_tables(wtype)
         self._update_panes_summary()
         self._rebuild_alert_channel_combo()
+
+    def _pick_selected_channel_color(self) -> None:
+        item = self.selected_list.currentItem() or self.avail_list.currentItem()
+        if item is None:
+            return
+        key = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(key, str) or not key:
+            return
+        if self._on_pick_color is not None:
+            new_spec = self._on_pick_color(key)
+            if new_spec:
+                self._colors[key] = new_spec
+                self._rebuild_channel_lists()
+
+    def _move_pane_channel(self, delta: int) -> None:
+        row = self.pane_items_list.currentRow()
+        if row < 0:
+            return
+        item = self.pane_items_list.item(row)
+        if item is None:
+            return
+        payload = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(payload, tuple) or len(payload) != 2:
+            return
+        pane_idx, ch_key = payload
+        if not (0 <= pane_idx < len(self._panes)) or ch_key not in self._panes[pane_idx]:
+            return
+        target_idx = pane_idx + delta
+        if target_idx < 0:
+            return
+        self._panes[pane_idx].remove(ch_key)
+        if target_idx >= len(self._panes):
+            self._panes.append([ch_key])
+        else:
+            self._panes[target_idx].append(ch_key)
+        self._panes = [p for p in self._panes if p]
+        self._update_panes_summary()
+
+    def _add_preset_range(self, lo: float, hi: float) -> None:
+        for existing in self._ranges:
+            if abs(existing.from_kph - lo) < 1e-6 and abs(existing.to_kph - hi) < 1e-6:
+                return
+        self._ranges.append(TimerRange(lo, hi))
+        self._rebuild_ranges()
+
+    def _on_duplicate(self) -> None:
+        self.action_taken = "duplicate"
+        self.accept()
+
+    def _on_remove(self) -> None:
+        self.action_taken = "remove"
+        self.accept()
 
     def _rebuild_channel_lists(self) -> None:
         needle = self.search_edit.text().strip().lower()
@@ -385,13 +568,20 @@ class WidgetEditorDialog(QDialog):
         self._update_panes_summary()
 
     def _update_panes_summary(self) -> None:
+        self.pane_items_list.clear()
         if not self._panes:
             self.panes_summary.setText("Panes: (none)")
             return
-        parts = [
-            f"Pane {i + 1}: " + ", ".join(self._catalog.label_for(k) for k in pane)
-            for i, pane in enumerate(self._panes)
-        ]
+        parts = []
+        for i, pane in enumerate(self._panes):
+            parts.append(
+                f"Pane {i + 1}: " + ", ".join(self._catalog.label_for(k) for k in pane)
+            )
+            for ch_key in pane:
+                item = QListWidgetItem(f"[Pane {i + 1}]  {self._catalog.label_for(ch_key)}")
+                item.setData(Qt.ItemDataRole.UserRole, (i, ch_key))
+                item.setForeground(self._theme.trace_color(self._colors.get(ch_key)))
+                self.pane_items_list.addItem(item)
         self.panes_summary.setText(" | ".join(parts))
 
     def _rebuild_ranges(self) -> None:
@@ -455,6 +645,8 @@ class WidgetEditorDialog(QDialog):
         if not title:
             if wtype == "timers":
                 title = "Acceleration Timers"
+            elif wtype in ("rom3d", "rom2d") and self.rom_table_combo.currentText():
+                title = self.rom_table_combo.currentText()
             elif self._selected_ids:
                 title = self._catalog.label_for(self._selected_ids[0])
             else:
@@ -467,7 +659,7 @@ class WidgetEditorDialog(QDialog):
                 for r in self._alerts
             ]
         if wtype in ("instrument", "scale"):
-            options["sparkline"] = self.spark_check.isChecked()
+            options["face"] = "scale" if wtype == "scale" else ("history" if self.spark_check.isChecked() else "plain")
             if self.scale_min_edit.text().strip():
                 try:
                     options["min"] = float(self.scale_min_edit.text().strip())
@@ -484,14 +676,25 @@ class WidgetEditorDialog(QDialog):
             options["panes"] = [list(p) for p in self._panes]
         elif wtype == "table":
             options["paired"] = self.tbl_paired.isChecked()
-            options["minMax"] = self.tbl_minmax.isChecked()
+            options["extrema"] = self.tbl_minmax.isChecked()
             options["mean"] = self.tbl_mean.isChecked()
-            options["sparkline"] = self.tbl_spark.isChecked()
+            options["history"] = self.tbl_spark.isChecked()
         elif wtype == "bars":
             options["orientation"] = str(self.bars_orient.currentData())
-            options["scaleMode"] = str(self.bars_scale.currentData())
+            scale_mode = str(self.bars_scale.currentData())
+            options["scaleMode"] = scale_mode
+            if scale_mode == "fixed":
+                options["min"] = float(self.bars_min_spin.value())
+                options["max"] = float(self.bars_max_spin.value())
         elif wtype == "timers":
             options["ranges"] = [r.to_dict() for r in self._ranges]
+        elif wtype in ("rom3d", "rom2d"):
+            tid = self.rom_table_combo.currentData()
+            options["table_id"] = str(tid) if isinstance(tid, str) else ""
+        elif wtype == "romparams":
+            options = {}
+
+        self.action_taken = "save"
 
         if self._editing is not None:
             wid = self._editing.id

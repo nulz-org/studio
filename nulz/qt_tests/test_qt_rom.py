@@ -7,8 +7,8 @@ from pathlib import Path
 import tempfile
 
 import pytest
-from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QImage, QPainter
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QImage, QKeyEvent, QPainter, QWheelEvent
 from PySide6.QtWidgets import QApplication
 
 from tools.can_dashboard import cli
@@ -79,6 +79,14 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
         assert window.dock_registry.has(ROM_DOCK_ID)
         assert any(m.menu_id == ROM_MENU_ID for m in window.menu_registry.menus())
 
+        # Verify starter 4-tab layout with ROM Tuning tab attached by plugin.
+        assert [t.name for t in window.workspace.tabs] == [
+            "Primary",
+            "Extended",
+            "Dynamic",
+            "ROM Tuning",
+        ]
+
         # Load definition pack and real JK08A stock ROM.
         pack_path = default_definition_pack_path()
         assert pack_path is not None
@@ -88,7 +96,15 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
         assert "JK08A" in plugin.status_pill.text()
         assert plugin.tree_dock.tree.topLevelItemCount() > 0
 
-        # Open a 3D map, a 2D map, and the Parameters panel.
+        # ROM Tuning tab auto-binds its placeholder maps when a ROM opens.
+        plugin.open_rom_tuning_tab()
+        qt_app.processEvents()
+        rom_tab = window.workspace.active_tab
+        assert rom_tab is not None and rom_tab.name == "ROM Tuning"
+        rt_main = next(w for w in rom_tab.widgets if w.id == "rt-3d-main")
+        assert rt_main.options.get("table_id")
+
+        # Open a 3D map, a 2D map, and focus the Parameters panel on the active tab.
         tbl3d = session.definition.table_by_name("Map 1 - Exhaust CVTC Target - Main")
         assert tbl3d is not None
         tbl2d = next(t for t in session.definition.tables if t.is_2d)
@@ -164,7 +180,77 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
         axis_dlg = AxisSetupDialog(
             session, plugin.tracker, tbl3d.id, window.controller.catalog, parent=window
         )
+        t_idx = axis_dlg.trail_len_combo.findData(48)
+        assert t_idx >= 0
+        axis_dlg.trail_len_combo.setCurrentIndex(t_idx)
+        h_idx = axis_dlg.hit_mode_combo.findData("on_entry")
+        assert h_idx >= 0
+        axis_dlg.hit_mode_combo.setCurrentIndex(h_idx)
         axis_dlg._save_and_accept()
+        assert plugin.tracker.trail_length == 48
+        assert plugin.tracker.hit_mode == "on_entry"
+
+        # Verify direct-typing initial_text pre-fill in PclinkMathDialog and table keyboard ops.
+        prefill_dlg = PclinkMathDialog(
+            session, tbl3d.id, [(0, 0)], parent=window, initial_text="*1.05"
+        )
+        assert prefill_dlg.expr_input.text() == "*1.05"
+        assert prefill_dlg._ok_btn.isEnabled()
+        prefill_dlg.close()
+
+        typed_signals: list[str] = []
+        card3d.table_canvas.math_requested.disconnect(card3d.open_math_dialog)
+        card3d.table_canvas.math_requested.connect(typed_signals.append)
+        try:
+            card3d.table_canvas.keyPressEvent(
+                QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+            )
+            assert len(card3d.table_canvas.selected_cells) == tbl3d.rows * tbl3d.cols
+            card3d.table_canvas.keyPressEvent(
+                QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Asterisk, Qt.KeyboardModifier.NoModifier, "*")
+            )
+            assert typed_signals == ["*"]
+        finally:
+            card3d.table_canvas.math_requested.disconnect(typed_signals.append)
+            card3d.table_canvas.math_requested.connect(card3d.open_math_dialog)
+
+        # Verify 3D surface zoom, camera reset, and P/E mode toggles.
+        card3d.surface_btn.setChecked(True)
+        orig_zoom = card3d.surface_canvas._zoom
+        wheel_ev = QWheelEvent(
+            QPointF(100, 100),
+            QPointF(100, 100),
+            QPoint(0, 0),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        card3d.surface_canvas.wheelEvent(wheel_ev)
+        assert card3d.surface_canvas._zoom > orig_zoom
+        card3d.surface_canvas.reset_camera()
+        assert card3d.surface_canvas._zoom == card3d.surface_canvas.DEFAULT_ZOOM
+        card3d.surface_canvas.keyPressEvent(
+            QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_P, Qt.KeyboardModifier.NoModifier)
+        )
+        assert card3d.proj_btn.isChecked()
+        card3d.surface_canvas.keyPressEvent(
+            QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_E, Qt.KeyboardModifier.NoModifier)
+        )
+        assert card3d.edit_mode_btn.isChecked()
+        card3d.surface_btn.setChecked(False)
+
+        # Verify 2D curve multi-point selection and ArrowUp stepping.
+        card2d.curve_canvas.keyPressEvent(
+            QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier)
+        )
+        assert len(card2d.curve_canvas._selected_indices) == 2
+        rev_2d = session.revision
+        card2d.curve_canvas.keyPressEvent(
+            QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Up, Qt.KeyboardModifier.NoModifier)
+        )
+        assert session.revision > rev_2d
 
         diff_dlg = RomDiffSummaryDialog(session, parent=window)
         assert diff_dlg.table.rowCount() >= 1

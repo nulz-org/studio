@@ -33,7 +33,10 @@ from tools.can_dashboard.rom.ops import (
     interpolate_axis,
     preview_pclink_math,
 )
-from tools.can_dashboard.rom.tracker import RomLiveTracker
+from tools.can_dashboard.rom.tracker import (
+    TRAIL_LENGTH_CHOICES,
+    RomLiveTracker,
+)
 
 
 class PclinkMathDialog(QDialog):
@@ -45,6 +48,8 @@ class PclinkMathDialog(QDialog):
         table_id: str,
         cells: Iterable[tuple[int, int]],
         parent: QWidget | None = None,
+        *,
+        initial_text: str | None = None,
     ) -> None:
         super().__init__(parent)
         self._session = session
@@ -96,7 +101,10 @@ class PclinkMathDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
-        if self._cells:
+        if initial_text:
+            self.expr_input.setText(initial_text)
+            self.expr_input.setCursorPosition(len(initial_text))
+        elif self._cells:
             r0, c0 = self._cells[0]
             scaling = self._tbl.scaling or ScalingDef()
             self.expr_input.setText(scaling.format_value(session.read_cell(table_id, r0, c0)))
@@ -180,6 +188,22 @@ class AxisSetupDialog(QDialog):
 
         self.overlay_combo = self._channel_combo(binding.overlay_channel)
         bind_form.addRow("Logged Avg Overlay:", self.overlay_combo)
+
+        self.trail_len_combo = QComboBox(self)
+        for length in TRAIL_LENGTH_CHOICES:
+            self.trail_len_combo.addItem(f"{length} samples", length)
+        t_idx = self.trail_len_combo.findData(tracker.trail_length)
+        if t_idx >= 0:
+            self.trail_len_combo.setCurrentIndex(t_idx)
+        bind_form.addRow("Snake Trail Length:", self.trail_len_combo)
+
+        self.hit_mode_combo = QComboBox(self)
+        self.hit_mode_combo.addItem("Cadence (timed)", "cadence")
+        self.hit_mode_combo.addItem("On cell entry", "on_entry")
+        h_idx = self.hit_mode_combo.findData(tracker.hit_mode)
+        if h_idx >= 0:
+            self.hit_mode_combo.setCurrentIndex(h_idx)
+        bind_form.addRow("Hit Count Mode:", self.hit_mode_combo)
         root.addWidget(bind_box)
 
         # Axis breakpoints tables.
@@ -272,13 +296,19 @@ class AxisSetupDialog(QDialog):
             table.item(r, 1).setText(ax.scaling.format_value(v0 + t * (v1 - v0)))
 
     def _save_and_accept(self) -> None:
-        # Commit channel bindings.
+        # Commit channel bindings and tracking options.
         self._tracker.set_binding(
             self._table_id,
             x_channel=self.x_combo.currentData(),
             y_channel=self.y_combo.currentData() if self.y_combo is not None else None,
             overlay_channel=self.overlay_combo.currentData(),
         )
+        trail_len = self.trail_len_combo.currentData()
+        if isinstance(trail_len, int):
+            self._tracker.set_trail_length(trail_len)
+        hit_mode = self.hit_mode_combo.currentData()
+        if hit_mode in ("cadence", "on_entry"):
+            self._tracker.set_hit_mode(hit_mode)
         # Commit editable ROM axis edits.
         for axis, table in (("x", self.x_table), ("y", self.y_table)):
             if table is None:

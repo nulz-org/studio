@@ -34,9 +34,11 @@ OPERATOR_CHIPS: tuple[tuple[str, str], ...] = (
     ("avg(a, b)", "avg(, )"),
     ("min(a, b)", "min(, )"),
     ("max(a, b)", "max(, )"),
-    ("clamp(x, lo, hi)", "clamp(, 0, 100)"),
-    ("if(c, a, b)", "if( > 0, , )"),
-    ("B1 - B2", "( - )"),
+    ("clamp()", "clamp(, 0, 100)"),
+    ("sqrt()", "sqrt()"),
+    ("pow()", "pow(, 2)"),
+    ("round()", "round()"),
+    ("if(c,a,b)", "if( > 0, , )"),
 )
 
 
@@ -131,6 +133,11 @@ class VirtualsDialog(QDialog):
         rbox.addLayout(chips_row)
 
         rbox.addWidget(QLabel("Formula"))
+        fn_hint = QLabel(
+            "Functions: abs, min, max, avg, clamp, sqrt, pow, round, if, and, or, not"
+        )
+        fn_hint.setProperty("role", "muted")
+        rbox.addWidget(fn_hint)
         self.formula_edit = QTextEdit()
         self.formula_edit.setMaximumHeight(90)
         self.formula_edit.setPlaceholderText("e.g. (mafb1 + mafb2) / 2")

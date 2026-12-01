@@ -179,12 +179,18 @@ class ProtocolFooter(QFrame):
         if html != self._last_meta_html:
             self._last_meta_html = html
             self.meta_label.setText(html)
+            health_summary = " · ".join(f"{k}={v}" for k, v in view.health.items()) or "ok"
             self.meta_label.setToolTip(
-                f"{view.status.label} | {source_short} \u00b7 500k \u00b7 ID 0x{can_id:03X}\n"
-                f"{view.schema_text} \u00b7 {view.rate_text} \u00b7 {view.loss_text}\n"
-                f"Control: {control_status} \u00b7 Feed: {feed_status}\n"
-                f"{record_status} | {raw_record_status}\n"
-                "Click for Protocol & Schema Info"
+                f"Status:       {view.status.label}\n"
+                f"Interface:    {source_short} · 500 kbit/s · ID 0x{can_id:03X}\n"
+                f"Protocol:     {view.schema_text}\n"
+                f"Dynamic Page: {page_label}\n"
+                f"CAN Rate:     {view.rate_text}\n"
+                f"UI Refresh:   {ui_text}\n"
+                f"Counters:     {view.loss_text} ({health_summary})\n"
+                f"Control:      {control_status}\n"
+                f"Live Feed:    {feed_status} | {record_status}\n"
+                "(Click for Protocol & Schema Info)"
             )
         if self._expanded:
             health_parts = [f"{k} {v}" for k, v in view.health.items()]

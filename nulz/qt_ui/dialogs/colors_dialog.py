@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Callable
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
@@ -42,20 +44,24 @@ class ColorPickerDialog(QDialog):
         channel_label: str,
         current_override: str | None,
         auto_spec: str,
+        value_preview: str = "",
+        on_open_all_colors: Callable[[], None] | None = None,
         theme: ThemeTokens = DARK_THEME,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"Channel Color - {channel_label}")
-        self.setMinimumWidth(340)
+        self.setMinimumWidth(360)
         self._theme = theme
+        self._on_open_all_colors = on_open_all_colors
         self.chosen_override: str | None = current_override
         self.reset_to_auto: bool = False
 
         root = QVBoxLayout(self)
         root.setSpacing(10)
 
-        info = QLabel(f"Channel: {channel_label}  (Auto: {auto_spec})")
+        preview_sfx = f"  ·  Live: {value_preview}" if value_preview else ""
+        info = QLabel(f"Channel: {channel_label}{preview_sfx}  (Auto: {auto_spec})")
         info.setProperty("role", "muted")
         root.addWidget(info)
 
@@ -92,11 +98,20 @@ class ColorPickerDialog(QDialog):
         reset_btn = QPushButton("Reset to Auto")
         reset_btn.clicked.connect(self._reset_auto)
         footer.addWidget(reset_btn)
+        if on_open_all_colors is not None:
+            all_btn = QPushButton("All channel colors...")
+            all_btn.clicked.connect(self._open_all)
+            footer.addWidget(all_btn)
         footer.addStretch(1)
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self.reject)
         footer.addWidget(cancel_btn)
         root.addLayout(footer)
+
+    def _open_all(self) -> None:
+        self.reject()
+        if self._on_open_all_colors is not None:
+            self._on_open_all_colors()
 
     def _select_token(self, token: str) -> None:
         self.chosen_override = token

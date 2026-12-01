@@ -67,6 +67,12 @@ class LiveFeedDialog(QDialog):
         self.error_label.setStyleSheet("color: #ff5752;")
         root.addWidget(self.error_label)
 
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Filter channels by name or RomRaider key...")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(self.refresh)
+        root.addWidget(self.search_edit)
+
         self.table = QTableWidget(0, 4, self)
         self.table.setHorizontalHeaderLabels(["Channel", "Key", "Value", "Unit"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -101,7 +107,16 @@ class LiveFeedDialog(QDialog):
 
     def refresh(self) -> None:
         self.status_label.setText(self.controller.feed_status)
-        channels = self.controller.feed_channels
+        self.endpoint_edit.setEnabled(not self.controller.feed_settings.enabled)
+        needle = self.search_edit.text().strip().lower()
+        channels = [
+            ch
+            for ch in self.controller.feed_channels
+            if not needle
+            or needle in ch.name.lower()
+            or needle in ch.key.lower()
+            or needle in ch.source.lower()
+        ]
         self.table.setRowCount(len(channels))
         for row, ch in enumerate(channels):
             val = self.controller.metric_value(ch.source)

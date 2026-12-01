@@ -6,7 +6,7 @@ import math
 from typing import Callable
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen, QPolygonF, QWheelEvent
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from tools.can_dashboard.qt_ui.rom.dialogs import AxisSetupDialog, PclinkMathDialog
-from tools.can_dashboard.qt_ui.rom.heatmap import heatmap_color, set_tb_active
+from tools.can_dashboard.qt_ui.rom.heatmap import heatmap_color, rom_mono_font, set_tb_active
 from tools.can_dashboard.qt_ui.rom.table_canvas import _RomTableCanvas
 from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
 from tools.can_dashboard.rom.defs import ScalingDef
@@ -30,36 +30,56 @@ from tools.can_dashboard.workspace import WidgetSpec
 
 
 class _Rom3DSurfaceCanvas(QWidget):
-    """Interactive pure-QPainter 3D surface viewer supporting Persp/Iso and Orbit/Edit Z-drag."""
+    """Interactive pure-QPainter 3D surface viewer supporting Persp/Iso, wheel zoom, and Orbit/Edit Z-drag."""
 
     edited = Signal()
+    math_requested = Signal(str)
+    projection_toggled = Signal()
+    edit_mode_toggled = Signal()
+    view_toggle_requested = Signal()
+
+    DEFAULT_YAW = -0.68
+    DEFAULT_PITCH = 0.55
+    DEFAULT_ZOOM = 1.0
 
     def __init__(
         self,
         get_session: Callable[[], RomSession | None],
         get_tracker: Callable[[], RomLiveTracker],
         table_id: str,
+        *,
+        get_selected: Callable[[], list[tuple[int, int]]] | None = None,
+        set_selected: Callable[[list[tuple[int, int]], tuple[int, int] | None], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._get_session = get_session
         self._get_tracker = get_tracker
+        self._get_selected = get_selected
+        self._set_selected = set_selected
         self._table_id = table_id
         self._theme: ThemeTokens = DARK_THEME
         self._projection: str = "persp"  # "persp" | "iso"
         self._mode: str = "orbit"  # "orbit" | "edit"
-        self._yaw = -0.68
-        self._pitch = 0.55
+        self._yaw = self.DEFAULT_YAW
+        self._pitch = self.DEFAULT_PITCH
+        self._zoom = self.DEFAULT_ZOOM
         self._drag_last: QPoint | None = None
+        self._hover_node: tuple[int, int] | None = None
         self._edit_node: tuple[int, int] | None = None
-        self._edit_start_val: float = 0.0
+        self._edit_start_vals: dict[tuple[int, int], float] = {}
         self._edit_start_y: float = 0.0
+        self._edit_last_delta: float = 0.0
         self._projected_nodes: dict[tuple[int, int], QPointF] = {}
         self.setMinimumHeight(140)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def set_table_id(self, table_id: str) -> None:
         self._table_id = table_id
         self._edit_node = None
+        self._hover_node = None
+        self._edit_start_vals.clear()
         self.update()
 
     def set_theme(self, theme: ThemeTokens) -> None:
@@ -72,7 +92,55 @@ class _Rom3DSurfaceCanvas(QWidget):
 
     def set_interaction_mode(self, mode: str) -> None:
         self._mode = "edit" if mode == "edit" else "orbit"
+        self._sync_cursor()
         self.update()
+
+    def reset_camera(self) -> None:
+        self._yaw = self.DEFAULT_YAW
+        self._pitch = self.DEFAULT_PITCH
+        self._zoom = self.DEFAULT_ZOOM
+        self.update()
+
+    def _selected_set(self) -> set[tuple[int, int]]:
+        if self._get_selected is None:
+            return set()
+        return set(self._get_selected())
+
+    def _anchor_cell(self) -> tuple[int, int] | None:
+        if self._get_selected is None:
+            return None
+        cells = self._get_selected()
+        return cells[0] if cells else None
+
+    def _hit_vertex(self, pt: QPointF, max_dist: float = 14.0) -> tuple[int, int] | None:
+        best: tuple[int, int] | None = None
+        best_dist = max_dist
+        for coord, scr in self._projected_nodes.items():
+            d = math.hypot(scr.x() - pt.x(), scr.y() - pt.y())
+            if d < best_dist:
+                best_dist = d
+                best = coord
+        return best
+
+    def _sync_cursor(self, mods: Qt.KeyboardModifier = Qt.KeyboardModifier.NoModifier) -> None:
+        if self._edit_node is not None:
+            self.setCursor(Qt.CursorShape.SizeVerCursor)
+            return
+        if self._drag_last is not None:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            return
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+        if self._hover_node is not None:
+            want_edit = (
+                (self._mode == "edit" and not alt)
+                or (self._mode == "orbit" and (shift or self._hover_node == self._anchor_cell()))
+            )
+            self.setCursor(
+                Qt.CursorShape.SizeVerCursor if want_edit else Qt.CursorShape.PointingHandCursor
+            )
+        else:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
 
     def _project_point(
         self, nx: float, ny: float, nz: float, w: float, h: float
@@ -88,68 +156,176 @@ class _Rom3DSurfaceCanvas(QWidget):
         rz = cz * cos_p - ry * sin_p
         depth = cz * sin_p + ry * cos_p
 
-        scale = min(w, h) * 0.34
+        scale = min(w, h) * 0.34 * self._zoom
         if self._projection == "persp":
             persp = 3.2 / max(1.2, 3.2 - depth * 0.85)
             scale *= persp
         return QPointF(w * 0.5 + rx * scale, h * 0.56 - rz * scale)
 
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        dy = event.angleDelta().y()
+        if dy != 0:
+            factor = 1.1 if dy > 0 else (1.0 / 1.1)
+            self._zoom = max(0.55, min(1.85, self._zoom * factor))
+            self.update()
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        key = event.key()
+        mods = event.modifiers()
+        ctrl = bool(mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier))
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        session = self._get_session()
+        if not ctrl and key == Qt.Key.Key_P:
+            self.projection_toggled.emit()
+            event.accept()
+            return
+        if not ctrl and key == Qt.Key.Key_E:
+            self.edit_mode_toggled.emit()
+            event.accept()
+            return
+        if not ctrl and key == Qt.Key.Key_K:
+            self.view_toggle_requested.emit()
+            event.accept()
+            return
+        if not ctrl and key == Qt.Key.Key_R:
+            self.reset_camera()
+            event.accept()
+            return
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.math_requested.emit("")
+            event.accept()
+            return
+        if ctrl and key == Qt.Key.Key_Z and session is not None:
+            if shift:
+                if session.redo() is not None:
+                    self.edited.emit()
+                    self.update()
+            elif session.undo() is not None:
+                self.edited.emit()
+                self.update()
+            event.accept()
+            return
+        if ctrl and key == Qt.Key.Key_Y and session is not None:
+            if session.redo() is not None:
+                self.edited.emit()
+                self.update()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            best = self._hit_vertex(event.position())
+            if best is not None:
+                if self._set_selected is not None and best not in self._selected_set():
+                    self._set_selected([best], best)
+                self.math_requested.emit("")
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
-        pt = event.position().toPoint()
-        if self._mode == "edit":
-            best: tuple[int, int] | None = None
-            best_dist = 14.0
-            for coord, scr in self._projected_nodes.items():
-                d = math.hypot(scr.x() - pt.x(), scr.y() - pt.y())
-                if d < best_dist:
-                    best_dist = d
-                    best = coord
+        self.setFocus()
+        pt = event.position()
+        mods = event.modifiers()
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+        best = self._hit_vertex(pt)
+        want_z_edit = (
+            best is not None
+            and (
+                (self._mode == "edit" and not alt)
+                or (self._mode == "orbit" and (shift or best == self._anchor_cell()))
+            )
+        )
+        if want_z_edit and best is not None:
             session = self._get_session()
-            if best is not None and session is not None:
+            if session is not None:
+                sel = self._selected_set()
+                if best in sel and len(sel) > 1:
+                    targets = sorted(sel)
+                else:
+                    targets = [best]
+                    if self._set_selected is not None:
+                        self._set_selected(targets, best)
                 self._edit_node = best
-                self._edit_start_val = session.read_cell(self._table_id, best[0], best[1])
+                self._edit_start_vals = {
+                    cell: session.read_cell(self._table_id, cell[0], cell[1])
+                    for cell in targets
+                }
                 self._edit_start_y = float(pt.y())
+                self._edit_last_delta = 0.0
+                self._sync_cursor(mods)
+                self.update()
                 event.accept()
                 return
-        self._drag_last = pt
+        if best is not None and not alt and self._set_selected is not None:
+            self._set_selected([best], best)
+        self._drag_last = pt.toPoint()
+        self._sync_cursor(mods)
+        self.update()
         event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        pt = event.position()
+        mods = event.modifiers()
         if not (event.buttons() & Qt.MouseButton.LeftButton):
+            hovered = self._hit_vertex(pt)
+            if hovered != self._hover_node:
+                self._hover_node = hovered
+                self.update()
+            self._sync_cursor(mods)
             return
-        pt = event.position().toPoint()
-        if self._edit_node is not None:
+        if self._edit_node is not None and self._edit_start_vals:
             session = self._get_session()
             if session is not None:
                 tbl = session.table(self._table_id)
                 scaling = tbl.scaling or ScalingDef()
                 dy = self._edit_start_y - float(pt.y())
                 delta = (dy / 12.0) * scaling.fine_step()
+                self._edit_last_delta = delta
+                updates = {
+                    cell: base_val + delta
+                    for cell, base_val in self._edit_start_vals.items()
+                }
                 if session.write_table_cells(
                     self._table_id,
-                    {self._edit_node: self._edit_start_val + delta},
+                    updates,
                     label="3D surface drag",
                 ):
                     self.edited.emit()
-                    self.update()
+                self.update()
             event.accept()
             return
         if self._drag_last is not None:
-            dx = pt.x() - self._drag_last.x()
-            dy = pt.y() - self._drag_last.y()
+            pt_i = pt.toPoint()
+            dx = pt_i.x() - self._drag_last.x()
+            dy = pt_i.y() - self._drag_last.y()
             self._yaw += dx * 0.012
             self._pitch = max(0.15, min(1.35, self._pitch + dy * 0.01))
-            self._drag_last = pt
+            self._drag_last = pt_i
             self.update()
             event.accept()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         self._drag_last = None
         self._edit_node = None
+        self._edit_start_vals.clear()
+        self._sync_cursor(event.modifiers())
+        self.update()
         super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self._hover_node is not None:
+            self._hover_node = None
+            self.update()
+        super().leaveEvent(event)
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
@@ -216,8 +392,28 @@ class _Rom3DSurfaceCanvas(QWidget):
             painter.setPen(wire_pen)
             painter.drawPolygon(poly)
 
+        # Draw selected and hovered vertices.
+        sel_cells = self._selected_set()
+        anchor = self._anchor_cell()
+        for cell in sel_cells:
+            scr = self._projected_nodes.get(cell)
+            if scr is None:
+                continue
+            is_anchor = cell == anchor or cell == self._edit_node
+            painter.setPen(QPen(QColor(t.amber if is_anchor else t.cyan), 1.6))
+            painter.setBrush(QColor(t.amber if is_anchor else t.cyan))
+            r_px = 4.2 if is_anchor else 3.0
+            painter.drawEllipse(scr, r_px, r_px)
+
+        if self._hover_node is not None and self._hover_node != self._edit_node:
+            hscr = self._projected_nodes.get(self._hover_node)
+            if hscr is not None:
+                painter.setPen(QPen(QColor(t.text), 1.6))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(hscr, 5.5, 5.5)
+
         tracker = self._get_tracker()
-        hud = f"{self._projection.upper()} \u00b7 {self._mode.upper()} \u00b7 [{vmin:.1f} .. {vmax:.1f}]"
+        hud = f"{self._projection.upper()} \u00b7 {self._mode.upper()} \u00b7 {int(round(self._zoom * 100))}% \u00b7 [{vmin:.1f} .. {vmax:.1f}]"
         if tracker.session is session:
             state = tracker.state_for(tbl.id)
             if state.fx is not None and state.fy is not None and state.interpolated_output is not None:
@@ -240,13 +436,48 @@ class _Rom3DSurfaceCanvas(QWidget):
                 painter.drawEllipse(lp, 4.5, 4.5)
                 hud += f" \u00b7 Live Z={state.interpolated_output:.2f}"
 
+        # Floating drag tooltip near edited vertex.
         if self._edit_node is not None:
-            r, c = self._edit_node
-            hud += f" \u00b7 Editing ({r},{c})={mat[r][c]:.2f}"
+            er, ec = self._edit_node
+            escr = self._projected_nodes.get(self._edit_node)
+            scaling = tbl.scaling or ScalingDef()
+            x_vals = session.read_axis_values_cached(tbl.id, "x")
+            y_vals = session.read_axis_values_cached(tbl.id, "y")
+            xv = (
+                tbl.x_axis.scaling.format_value(x_vals[ec])
+                if (tbl.x_axis and ec < len(x_vals) and isinstance(x_vals[ec], (int, float)))
+                else str(ec)
+            )
+            yv = (
+                tbl.y_axis.scaling.format_value(y_vals[er])
+                if (tbl.y_axis and er < len(y_vals) and isinstance(y_vals[er], (int, float)))
+                else str(er)
+            )
+            cur_v = mat[er][ec]
+            n_cells = len(self._edit_start_vals)
+            suffix = f" ({n_cells} cells)" if n_cells > 1 else ""
+            tip = f"{xv} \u00b7 {yv} -> {scaling.format_value(cur_v)} ({self._edit_last_delta:+.2f}){suffix}"
+            if escr is not None:
+                painter.setFont(rom_mono_font(9, bold=True))
+                tw = painter.fontMetrics().horizontalAdvance(tip) + 12.0
+                tx = max(6.0, min(w - tw - 6.0, escr.x() + 10.0))
+                ty = max(22.0, min(h - 36.0, escr.y() - 24.0))
+                trect = QRectF(tx, ty, tw, 18.0)
+                painter.setPen(QPen(QColor(t.amber), 1.0))
+                painter.setBrush(QColor(t.bg))
+                painter.drawRoundedRect(trect, 2.0, 2.0)
+                painter.setPen(QColor(t.amber))
+                painter.drawText(trect, Qt.AlignmentFlag.AlignCenter, tip)
 
         painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setFont(rom_mono_font(9, bold=False))
         painter.setPen(QColor(t.soft))
         painter.drawText(QRectF(8, 4, w - 16, 18), Qt.AlignmentFlag.AlignLeft, hud)
+
+        hint_txt = "Drag: Orbit \u00b7 Shift+Drag: Edit Z \u00b7 Wheel: Zoom \u00b7 P: Proj \u00b7 E: Mode \u00b7 DblClick: Math"
+        painter.setFont(rom_mono_font(8, bold=False))
+        painter.setPen(QColor(t.muted))
+        painter.drawText(QRectF(8, h - 16, w - 16, 14), Qt.AlignmentFlag.AlignRight, hint_txt)
         painter.end()
 
 
@@ -330,10 +561,16 @@ class Rom3DWidgetCard(WidgetCardBase):
         self.edit_mode_btn = QPushButton("Orbit", self._toolbar_wrap)
         self.edit_mode_btn.setObjectName("RomTbBtn")
         self.edit_mode_btn.setCheckable(True)
-        self.edit_mode_btn.setToolTip("Toggle Orbit / Edit Z drag mode")
+        self.edit_mode_btn.setToolTip("Toggle Orbit / Edit Z drag mode (E)")
         self.edit_mode_btn.toggled.connect(self._on_edit_mode_toggled)
         self.edit_mode_btn.hide()
         bar.addWidget(self.edit_mode_btn)
+
+        self.reset_cam_btn = QPushButton("Reset", self._toolbar_wrap)
+        self.reset_cam_btn.setObjectName("RomTbBtn")
+        self.reset_cam_btn.setToolTip("Reset 3D camera orbit and zoom (R)")
+        self.reset_cam_btn.hide()
+        bar.addWidget(self.reset_cam_btn)
 
         bar.addStretch(1)
 
@@ -373,9 +610,23 @@ class Rom3DWidgetCard(WidgetCardBase):
         self.table_canvas.overlay_changed.connect(self._sync_buttons_from_canvas)
 
         self.surface_canvas = _Rom3DSurfaceCanvas(
-            get_session, get_tracker, self._table_id, self.stack
+            get_session,
+            get_tracker,
+            self._table_id,
+            get_selected=lambda: self.table_canvas.selected_cells,
+            set_selected=lambda cells, anchor: self.table_canvas.select_cells(cells, anchor=anchor),
+            parent=self.stack,
         )
         self.surface_canvas.edited.connect(self._handle_edited)
+        self.surface_canvas.math_requested.connect(self.open_math_dialog)
+        self.surface_canvas.projection_toggled.connect(
+            lambda: self.proj_btn.setChecked(not self.proj_btn.isChecked())
+        )
+        self.surface_canvas.edit_mode_toggled.connect(
+            lambda: self.edit_mode_btn.setChecked(not self.edit_mode_btn.isChecked())
+        )
+        self.surface_canvas.view_toggle_requested.connect(self._toggle_surface_view)
+        self.reset_cam_btn.clicked.connect(self.surface_canvas.reset_camera)
 
         self.stack.addWidget(self.table_canvas)
         self.stack.addWidget(self.surface_canvas)
@@ -501,6 +752,11 @@ class Rom3DWidgetCard(WidgetCardBase):
         self._caption_wrap.setVisible(not checked)
         self.proj_btn.setVisible(checked)
         self.edit_mode_btn.setVisible(checked)
+        self.reset_cam_btn.setVisible(checked)
+        if checked:
+            self.surface_canvas.setFocus()
+        else:
+            self.table_canvas.setFocus()
         self._sync_tb_styles()
 
     def _handle_edited(self) -> None:
@@ -583,12 +839,16 @@ class Rom3DWidgetCard(WidgetCardBase):
             f"color: {t.cyan}; font-family: {MONO_CSS}; font-size: 10px; font-weight: 600;"
         )
 
-    def open_math_dialog(self) -> None:
+    def open_math_dialog(self, initial_text: str = "") -> None:
         session = self._get_session()
         if session is None or not self._table_id:
             return
         dlg = PclinkMathDialog(
-            session, self._table_id, self.table_canvas.selected_cells, parent=self
+            session,
+            self._table_id,
+            self.table_canvas.selected_cells,
+            parent=self,
+            initial_text=initial_text or None,
         )
         if dlg.exec() == dlg.DialogCode.Accepted and dlg.applied_count > 0:
             self._handle_edited()

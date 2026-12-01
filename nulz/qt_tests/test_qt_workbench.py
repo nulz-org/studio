@@ -25,6 +25,7 @@ from tools.can_dashboard.extensions import (
     default_widget_registry,
 )
 from tools.can_dashboard.qt_ui.dialogs import (
+    ColorPickerDialog,
     DynamicPageDialog,
     EventsDialog,
     ExportLoopDialog,
@@ -32,6 +33,7 @@ from tools.can_dashboard.qt_ui.dialogs import (
     PresetsDialog,
     ProtocolInfoDialog,
     SettingsDialog,
+    WidgetEditorDialog,
 )
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetFactoryRegistry
 from tools.can_dashboard.qt_ui.icons import SVG_SHAPES, render_icon, render_pixmap
@@ -106,12 +108,65 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 for forbidden in settings.FORBIDDEN_PERSISTED_KEYS:
                     self.assertNotIn(forbidden, saved_doc)
 
-                # Channel catalog dock toggles cleanly and filters channels.
+                # Channel catalog dock toggles cleanly, filters channels, refreshes live values, and splitter resets.
                 self.assertFalse(win.dock_host.is_dock_visible("channels"))
                 win.toggle_channel_catalog()
                 self.assertTrue(win.dock_host.is_dock_visible("channels"))
+                win.dock_host.nudge_visible_dock_width(36)
+                self.assertGreater(win.dock_host.dock_widths()["channels"], 244)
+                win.dock_host.reset_visible_dock_width()
+                self.assertEqual(win.dock_host.dock_widths()["channels"], 244)
+                win.channel_dock.refresh_values(win.controller)
                 win.channel_dock.search_input.setText("maf")
                 self.assertGreater(win.channel_dock.tree.topLevelItemCount(), 0)
+
+                # WidgetEditorDialog writes canonical table/bars options, timer presets, and exposes ROM types.
+                w_dlg = WidgetEditorDialog(
+                    widget=None,
+                    catalog=win.controller.catalog,
+                    widget_registry=win.widget_registry,
+                    colors={},
+                    theme=win.theme,
+                    parent=win,
+                )
+                w_dlg.type_combo.setCurrentIndex(w_dlg.type_combo.findData("table"))
+                w_dlg._selected_ids = ["rpm"]
+                w_dlg.tbl_minmax.setChecked(True)
+                w_dlg.tbl_spark.setChecked(True)
+                w_dlg._on_save()
+                self.assertIsNotNone(w_dlg.result_spec)
+                self.assertTrue(w_dlg.result_spec.options.get("extrema"))
+                self.assertTrue(w_dlg.result_spec.options.get("history"))
+
+                b_dlg = WidgetEditorDialog(
+                    widget=None,
+                    catalog=win.controller.catalog,
+                    widget_registry=win.widget_registry,
+                    colors={},
+                    theme=win.theme,
+                    parent=win,
+                )
+                b_dlg.type_combo.setCurrentIndex(b_dlg.type_combo.findData("bars"))
+                b_dlg._selected_ids = ["rpm"]
+                b_dlg.bars_scale.setCurrentIndex(b_dlg.bars_scale.findData("fixed"))
+                b_dlg.bars_min_spin.setValue(10.0)
+                b_dlg.bars_max_spin.setValue(90.0)
+                b_dlg._on_save()
+                self.assertIsNotNone(b_dlg.result_spec)
+                self.assertEqual(b_dlg.result_spec.options.get("min"), 10.0)
+                self.assertEqual(b_dlg.result_spec.options.get("max"), 90.0)
+
+                # ColorPickerDialog exposes live preview and All channel colors link.
+                cp = ColorPickerDialog(
+                    channel_label="RPM",
+                    current_override=None,
+                    auto_spec="cyan",
+                    value_preview="850 rpm",
+                    on_open_all_colors=lambda: None,
+                    theme=win.theme,
+                    parent=win,
+                )
+                cp.close()
 
                 # Drag-drop / add channel onto active tab creates a widget on the 28..112 grid.
                 before_count = len(win.workspace.active_tab.widgets)

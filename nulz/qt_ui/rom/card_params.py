@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt, Signal
+from PySide6.QtGui import QFocusEvent, QKeyEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -29,6 +30,70 @@ from tools.can_dashboard.rom.engine import RomSession
 from tools.can_dashboard.workspace import WidgetSpec
 
 
+class _ScalarParamEdit(QLineEdit):
+    """Inline numeric parameter editor supporting Up/Down/PgUp/PgDn stepping, Esc revert, and Alt+Up/Down focus jump."""
+
+    step_requested = Signal(int, bool)
+    revert_text_requested = Signal()
+    focus_step_requested = Signal(int)
+    focused = Signal()
+
+    def focusInEvent(self, event: QFocusEvent) -> None:
+        self.focused.emit()
+        super().focusInEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        key = event.key()
+        mods = event.modifiers()
+        alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        if alt and key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            self.focus_step_requested.emit(-1 if key == Qt.Key.Key_Up else 1)
+            event.accept()
+            return
+        if key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            self.step_requested.emit(1 if key == Qt.Key.Key_Up else -1, shift)
+            event.accept()
+            return
+        if key in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
+            self.step_requested.emit(1 if key == Qt.Key.Key_PageUp else -1, True)
+            event.accept()
+            return
+        if key == Qt.Key.Key_Escape:
+            self.revert_text_requested.emit()
+            self.clearFocus()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class _ParamRowEventFilter(QObject):
+    """Updates inspector on click/focus and handles Alt+Up/Down navigation across parameter controls."""
+
+    def __init__(
+        self,
+        on_focus: Callable[[], None],
+        on_focus_step: Callable[[int], None],
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._on_focus = on_focus
+        self._on_focus_step = on_focus_step
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        etype = event.type()
+        if etype in (QEvent.Type.FocusIn, QEvent.Type.MouseButtonPress):
+            self._on_focus()
+        elif etype == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+            if (event.modifiers() & Qt.KeyboardModifier.AltModifier) and event.key() in (
+                Qt.Key.Key_Up,
+                Qt.Key.Key_Down,
+            ):
+                self._on_focus_step(-1 if event.key() == Qt.Key.Key_Up else 1)
+                return True
+        return False
+
+
 class RomParamsWidgetCard(WidgetCardBase):
     """Collapsible property grid matching the prototype's dense parameter rows and inspector footer."""
 
@@ -46,6 +111,8 @@ class RomParamsWidgetCard(WidgetCardBase):
         self._collapsed: set[str] = set()
         self._last_session_id: int | None = None
         self._last_revision: int = -1
+        self._param_controls: list[tuple[str, QWidget]] = []
+        self._pending_focus_tid: str | None = None
 
         vbox = QVBoxLayout(self.body)
         vbox.setContentsMargins(0, 0, 0, 0)
@@ -77,6 +144,7 @@ class RomParamsWidgetCard(WidgetCardBase):
         self._container_layout = QVBoxLayout(self._container)
         self._container_layout.setContentsMargins(0, 0, 0, 0)
         self._container_layout.setSpacing(0)
+        self._param_controls = []
         self.scroll.setWidget(self._container)
         vbox.addWidget(self.scroll, 1)
 
@@ -169,6 +237,7 @@ class RomParamsWidgetCard(WidgetCardBase):
         self._container_layout = QVBoxLayout(self._container)
         self._container_layout.setContentsMargins(0, 0, 0, 0)
         self._container_layout.setSpacing(0)
+        self._param_controls = []
 
         session = self._get_session()
         if session is None:
@@ -244,6 +313,15 @@ class RomParamsWidgetCard(WidgetCardBase):
             self._set_inspector(first_tbl)
         self._container_layout.addStretch(1)
         self.scroll.setWidget(self._container)
+        if self._pending_focus_tid:
+            target_tid = self._pending_focus_tid
+            self._pending_focus_tid = None
+            for tid, ctrl in self._param_controls:
+                if tid == target_tid:
+                    ctrl.setFocus()
+                    if isinstance(ctrl, QLineEdit):
+                        ctrl.selectAll()
+                    break
 
     def _set_inspector(self, tbl: TableDef) -> None:
         raw_addr = getattr(tbl, "address", None)
@@ -288,6 +366,29 @@ class RomParamsWidgetCard(WidgetCardBase):
             lbl.setToolTip(tbl.description)
         hbox.addWidget(lbl, 1)
 
+        if tbl.description:
+            help_btn = QPushButton("?", row_widget)
+            help_btn.setFixedSize(16, 16)
+            help_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            help_btn.setToolTip(tbl.description)
+            help_btn.setStyleSheet(
+                f"color: {t.muted}; border: 1px solid {t.thin}; border-radius: 8px; "
+                f"background: transparent; font-family: {MONO_CSS}; font-size: 9px; padding: 0;"
+            )
+            help_btn.clicked.connect(
+                lambda _c=False, tb=tbl: self._set_inspector(tb)
+            )
+            hbox.addWidget(help_btn)
+
+        focus_idx = len(self._param_controls)
+        row_filter = _ParamRowEventFilter(
+            on_focus=lambda tb=tbl: self._set_inspector(tb),
+            on_focus_step=lambda delta, idx=focus_idx: self._jump_focus(idx, delta),
+            parent=row_widget,
+        )
+        row_widget.installEventFilter(row_filter)
+        primary_ctrl: QWidget | None = None
+
         if tbl.is_switch and tbl.states and len(tbl.states) == 2 and all(len(st.name) <= 9 for st in tbl.states):
             cur_name, _raw = session.read_switch_state(tbl.id)
             seg_box = QHBoxLayout()
@@ -304,12 +405,15 @@ class RomParamsWidgetCard(WidgetCardBase):
                     f"color: {col}; border: 1px solid {border}; border-radius: 2px; "
                     f"padding: 0 7px; font-family: {MONO_CSS}; font-size: 10px; font-weight: 600;"
                 )
+                b.installEventFilter(row_filter)
                 b.clicked.connect(
                     lambda _c=False, tid=tbl.id, sname=st.name, tb=tbl: (
                         self._set_inspector(tb),
                         self._commit_switch(tid, sname),
                     )
                 )
+                if primary_ctrl is None:
+                    primary_ctrl = b
                 seg_box.addWidget(b)
             hbox.addLayout(seg_box)
         elif tbl.is_switch and tbl.states:
@@ -323,12 +427,14 @@ class RomParamsWidgetCard(WidgetCardBase):
                 idx = combo.findData(cur_name)
                 if idx >= 0:
                     combo.setCurrentIndex(idx)
+            combo.installEventFilter(row_filter)
             combo.currentIndexChanged.connect(
                 lambda _i, tid=tbl.id, cb=combo, tb=tbl: (
                     self._set_inspector(tb),
                     self._commit_switch(tid, cb.currentData()),
                 )
             )
+            primary_ctrl = combo
             hbox.addWidget(combo)
         elif tbl.is_bitwise and tbl.bits:
             bits_box = QVBoxLayout()
@@ -337,23 +443,38 @@ class RomParamsWidgetCard(WidgetCardBase):
             for bit in tbl.bits:
                 chk = QCheckBox(bit.name, row_widget)
                 chk.setChecked(state_map.get(bit.name, False))
+                chk.installEventFilter(row_filter)
                 chk.toggled.connect(
                     lambda val, tid=tbl.id, bname=bit.name, tb=tbl: (
                         self._set_inspector(tb),
                         self._commit_bit(tid, bname, val),
                     )
                 )
+                if primary_ctrl is None:
+                    primary_ctrl = chk
                 bits_box.addWidget(chk)
             hbox.addLayout(bits_box)
         else:
             scaling = tbl.scaling or ScalingDef()
             val = session.read_cell(tbl.id, 0, 0)
-            edit = QLineEdit(scaling.format_value(val), row_widget)
+            edit = _ScalarParamEdit(scaling.format_value(val), row_widget)
             edit.setAlignment(Qt.AlignmentFlag.AlignRight)
             edit.setFixedSize(76, 21)
             edit.setStyleSheet(
                 f"border: none; border-bottom: 1px solid {t.thin}; background: transparent; "
                 f"font-family: {MONO_CSS}; font-size: 11px; font-weight: 600; padding: 0 3px;"
+            )
+            edit.focused.connect(lambda tb=tbl: self._set_inspector(tb))
+            edit.step_requested.connect(
+                lambda direction, coarse, tid=tbl.id, tb=tbl: self._step_scalar(
+                    tid, tb, direction, coarse
+                )
+            )
+            edit.revert_text_requested.connect(
+                lambda tid=tbl.id, ed=edit, sc=scaling: self._reset_scalar_text(tid, ed, sc)
+            )
+            edit.focus_step_requested.connect(
+                lambda delta, idx=focus_idx: self._jump_focus(idx, delta)
             )
             edit.editingFinished.connect(
                 lambda tid=tbl.id, ed=edit, tb=tbl: (
@@ -361,6 +482,7 @@ class RomParamsWidgetCard(WidgetCardBase):
                     self._commit_scalar(tid, ed.text()),
                 )
             )
+            primary_ctrl = edit
             hbox.addWidget(edit)
             if scaling.units:
                 unit_lbl = QLabel(scaling.units, row_widget)
@@ -369,7 +491,67 @@ class RomParamsWidgetCard(WidgetCardBase):
                 )
                 hbox.addWidget(unit_lbl)
 
+        if is_modified:
+            rev_btn = QPushButton("\u21ba", row_widget)
+            rev_btn.setFixedSize(18, 18)
+            rev_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            rev_btn.setToolTip(f"Revert {tbl.name} to stock")
+            rev_btn.setStyleSheet(
+                f"color: {t.amber}; border: 1px solid {t.amber}; border-radius: 2px; "
+                f"background: transparent; font-size: 11px; padding: 0;"
+            )
+            rev_btn.clicked.connect(
+                lambda _c=False, tid=tbl.id: self._revert_single_param(tid)
+            )
+            hbox.addWidget(rev_btn)
+
+        if primary_ctrl is not None:
+            self._param_controls.append((tbl.id, primary_ctrl))
+
         self._container_layout.addWidget(row_widget)
+
+    def _jump_focus(self, current_idx: int, delta: int) -> None:
+        if not self._param_controls:
+            return
+        nxt = max(0, min(len(self._param_controls) - 1, current_idx + delta))
+        _tid, ctrl = self._param_controls[nxt]
+        ctrl.setFocus()
+        if isinstance(ctrl, QLineEdit):
+            ctrl.selectAll()
+        self.scroll.ensureWidgetVisible(ctrl)
+
+    def _reset_scalar_text(self, table_id: str, edit: QLineEdit, scaling: ScalingDef) -> None:
+        session = self._get_session()
+        if session is not None:
+            val = session.read_cell(table_id, 0, 0)
+            edit.blockSignals(True)
+            edit.setText(scaling.format_value(val))
+            edit.blockSignals(False)
+
+    def _step_scalar(
+        self, table_id: str, tbl: TableDef, direction: int, coarse: bool
+    ) -> None:
+        session = self._get_session()
+        if session is None:
+            return
+        scaling = tbl.scaling or ScalingDef()
+        step = scaling.coarse_step() if coarse else scaling.fine_step()
+        cur = session.read_cell(table_id, 0, 0)
+        if session.write_table_cells(
+            table_id,
+            {(0, 0): cur + direction * step},
+            label="Step parameter",
+        ):
+            self._pending_focus_tid = table_id
+            self._set_inspector(tbl)
+            self._on_rom_edited()
+            self.rebuild_list()
+
+    def _revert_single_param(self, table_id: str) -> None:
+        session = self._get_session()
+        if session is not None and session.revert_table(table_id):
+            self._on_rom_edited()
+            self.rebuild_list()
 
     def _commit_switch(self, table_id: str, state_name: str) -> None:
         session = self._get_session()

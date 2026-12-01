@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -117,11 +118,21 @@ class PresetsDialog(QDialog):
         self.load_btn.setEnabled(entry is not None)
         self.delete_btn.setEnabled(entry is not None and not entry[0])
 
-    def _load_selected(self) -> None:
+    def _load_selected(self, *, confirm: bool = True) -> None:
         entry = self._selected_entry()
         if entry is None:
             return
         _builtin, preset = entry
+        if confirm and self._current.tabs:
+            ans = QMessageBox.question(
+                self,
+                "Load Session Preset",
+                f'Replace the current workspace with preset "{preset.name}"?',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
         self._on_load(preset.workspace, preset.name)
         self.accept()
 

@@ -81,6 +81,7 @@ class WorkspaceGridCanvas(QWidget):
     """Adaptive 28..112 column grid canvas matching the prototype's fluid proportions."""
 
     layout_committed = Signal(tuple)  # tuple[WidgetSpec, ...]
+    widgets_swapped = Signal(str, str)  # (title_a, title_b)
     edit_widget_requested = Signal(str)
     duplicate_widget_requested = Signal(str)
     remove_widget_requested = Signal(str)
@@ -113,6 +114,7 @@ class WorkspaceGridCanvas(QWidget):
         self._drag_initial_widgets: list[WidgetSpec] = []
         self._drag_preview_rects: dict[str, GridRect] | None = None
         self._drag_mode: str = ""  # "move" | "resize"
+        self._swap_target_id: str | None = None
         self._last_pointer_global: QPoint | None = None
 
         self._autoscroll_timer = QTimer(self)
@@ -257,9 +259,25 @@ class WorkspaceGridCanvas(QWidget):
         self.resize(width, height)
         self.update()
 
+    def _set_swap_target(self, target_id: str | None) -> None:
+        if target_id == self._swap_target_id:
+            return
+        if self._swap_target_id is not None:
+            old_card = self._cards.get(self._swap_target_id)
+            if old_card is not None:
+                old_card.setStyleSheet("")
+        self._swap_target_id = target_id
+        if target_id is not None:
+            new_card = self._cards.get(target_id)
+            if new_card is not None:
+                new_card.setStyleSheet(
+                    f"QFrame#WidgetCard {{ border: 2px solid {self._theme.amber}; }}"
+                )
+
     def _on_move_started(self, widget_id: str, global_pos: QPoint) -> None:
         self._drag_id = widget_id
         self._drag_mode = "move"
+        self._set_swap_target(None)
         self._drag_origin_global = global_pos
         self._last_pointer_global = global_pos
         self._drag_initial_widgets = list(self._widgets)
@@ -314,9 +332,11 @@ class WorkspaceGridCanvas(QWidget):
             )
             if swapped is not None:
                 self._drag_preview_rects = swapped
+                self._set_swap_target(target_swap)
                 self._relayout_cards()
                 return
 
+        self._set_swap_target(None)
         nx = max(0, min(GRID_MAX_COLS - initial.w, initial.x + dx_cells))
         ny = max(0, min(GRID_MAX_ROWS - initial.h, initial.y + dy_cells))
         moved = compute_move_layout(
@@ -370,6 +390,8 @@ class WorkspaceGridCanvas(QWidget):
 
     def _on_drag_finished(self, widget_id: str) -> None:
         self._autoscroll_timer.stop()
+        swapped_id = self._swap_target_id
+        self._set_swap_target(None)
         if self._drag_id != widget_id or self._drag_preview_rects is None:
             self._drag_id = None
             return
@@ -385,6 +407,10 @@ class WorkspaceGridCanvas(QWidget):
         self._cols = grid_cols_for(self._widgets, min_cols=GRID_MIN_COLS)
         self._relayout_cards()
         self.layout_committed.emit(updated)
+        if swapped_id is not None:
+            a = next((w.title for w in self._drag_initial_widgets if w.id == widget_id), widget_id)
+            b = next((w.title for w in self._drag_initial_widgets if w.id == swapped_id), swapped_id)
+            self.widgets_swapped.emit(a, b)
 
     def _tick_autoscroll(self) -> None:
         if self._drag_id is None or self._last_pointer_global is None:
