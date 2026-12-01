@@ -9,8 +9,16 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_FONT_FAMILIES, ThemeTokens
 from tools.can_dashboard.workspace import WidgetSpec
+
+
+def _mono_font(px: int, *, bold: bool = False) -> QFont:
+    font = QFont(MONO_FONT_FAMILIES[0])
+    font.setStyleHint(QFont.StyleHint.Monospace)
+    font.setPixelSize(max(8, int(px)))
+    font.setWeight(QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
+    return font
 
 
 def _format_val(value, digits: int, hexadecimal: bool = False) -> str:
@@ -29,7 +37,7 @@ def _format_val(value, digits: int, hexadecimal: bool = False) -> str:
 
 
 class _NumberScaleCanvas(QWidget):
-    """Pure QPainter face shared by Number (sparkline) and Scale (30-segment bar)."""
+    """Pure QPainter face matching the prototype's compact instrument tiles."""
 
     def __init__(self, *, mode: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -47,7 +55,7 @@ class _NumberScaleCanvas(QWidget):
         self._max_val: float | None = None
         self._seen_min: float | None = None
         self._seen_max: float | None = None
-        self._font_px: int = 24
+        self._font_px: int = 22
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
@@ -86,10 +94,9 @@ class _NumberScaleCanvas(QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        # Container-proportional readout font scaling.
-        by_w = int(self.width() * 0.19)
-        by_h = int(self.height() * 0.42)
-        self._font_px = max(14, min(46, min(by_w, by_h)))
+        by_w = int(self.width() * 0.17)
+        by_h = int(self.height() * 0.44)
+        self._font_px = max(15, min(48, min(by_w, by_h)))
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
@@ -100,69 +107,73 @@ class _NumberScaleCanvas(QWidget):
             painter.end()
             return
 
+        pad_x = max(8.0, min(14.0, w * 0.045))
+
         if self._inactive_page is not None:
-            font = QFont()
-            font.setPixelSize(max(13, min(26, self._font_px)))
-            font.setBold(True)
-            painter.setFont(font)
+            painter.setFont(_mono_font(max(13, min(24, self._font_px)), bold=True))
             painter.setPen(QColor(t.muted))
-            painter.drawText(QRectF(4, 2, w - 8, h * 0.52), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "N/A")
-            badge_font = QFont()
-            badge_font.setPixelSize(10)
-            painter.setFont(badge_font)
-            badge_rect = QRectF(4, h * 0.56, min(w - 8, 160), 18)
+            painter.drawText(
+                QRectF(pad_x, 0, w - 2 * pad_x, h * 0.54),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                "N/A",
+            )
+            painter.setFont(_mono_font(9, bold=True))
+            badge_rect = QRectF(pad_x, h * 0.56, min(w - 2 * pad_x, 150), 16)
             painter.setPen(QPen(QColor(t.amber), 1.0))
-            painter.drawRoundedRect(badge_rect, 3.0, 3.0)
+            painter.drawRoundedRect(badge_rect, 2.0, 2.0)
             painter.setPen(QColor(t.amber))
-            painter.drawText(badge_rect.adjusted(4, 0, -4, 0), Qt.AlignmentFlag.AlignVCenter, f"Page: {self._inactive_page}")
+            painter.drawText(
+                badge_rect.adjusted(4, 0, -4, 0),
+                Qt.AlignmentFlag.AlignVCenter,
+                self._inactive_page,
+            )
             painter.end()
             return
 
-        val_color = QColor(t.red) if self._alert_active else self._color
-        font = QFont()
-        font.setPixelSize(self._font_px)
-        font.setBold(True)
-        painter.setFont(font)
+        # Prototype: readout is high-contrast neutral white (dark) / black (day), red on alert.
+        val_color = QColor(t.red) if self._alert_active else QColor(t.trace_neutral)
+        val_font = _mono_font(self._font_px, bold=True)
+        painter.setFont(val_font)
         fm = painter.fontMetrics()
         val_w = fm.horizontalAdvance(self._value_text)
-        top_h = h * (0.55 if (self._mode == "scale" or self._show_sparkline) else 0.92)
+        has_footer = self._mode == "scale" or (self._show_sparkline and h >= 36)
+        top_h = h * (0.58 if has_footer else 0.90)
+        baseline_y = max(fm.ascent() + 1.0, (top_h + fm.ascent() - fm.descent()) * 0.52)
+
         painter.setPen(val_color)
-        painter.drawText(
-            QRectF(4, 0, max(10.0, w - 8), top_h),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            self._value_text,
-        )
+        painter.drawText(QPointF(pad_x, baseline_y), self._value_text)
 
         if self._unit:
-            ufont = QFont()
-            ufont.setPixelSize(max(9, min(13, self._font_px // 2)))
-            painter.setFont(ufont)
+            u_px = max(9, min(12, int(self._font_px * 0.44)))
+            painter.setFont(_mono_font(u_px, bold=False))
             painter.setPen(QColor(t.muted))
-            ux = min(w - 36, 10 + val_w)
-            painter.drawText(
-                QRectF(ux, 0, max(10.0, w - ux - 4), top_h),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                self._unit,
-            )
+            ux = min(w - 28.0, pad_x + val_w + 5.0)
+            painter.drawText(QPointF(ux, baseline_y), self._unit)
 
         if self._mode == "scale":
-            self._paint_scale(painter, QRectF(4, top_h + 2, w - 8, max(8.0, h - top_h - 4)))
-        elif self._show_sparkline and h >= 44:
-            self._paint_sparkline(painter, QRectF(2, top_h + 2, w - 4, max(12.0, h - top_h - 4)))
+            bar_h = max(7.0, min(14.0, h * 0.18))
+            bar_y = h - bar_h - max(5.0, h * 0.10)
+            self._paint_scale(painter, QRectF(pad_x, bar_y, max(16.0, w - 2 * pad_x), bar_h))
+        elif self._show_sparkline and h >= 36:
+            spark_top = max(top_h, baseline_y + 3.0)
+            spark_h = max(10.0, h - spark_top - 3.0)
+            self._paint_sparkline(painter, QRectF(3.0, spark_top, max(12.0, w - 6.0), spark_h))
         painter.end()
 
     def _paint_sparkline(self, painter: QPainter, area: QRectF) -> None:
         t = self._theme
         finite = [v for v in self._series if v is not None and math.isfinite(v)]
-        # Baseline grid line.
-        painter.setPen(QPen(QColor(t.thin), 0.8))
-        painter.drawLine(QPointF(area.left(), area.center().y()), QPointF(area.right(), area.center().y()))
         if len(finite) < 2:
+            painter.setPen(QPen(QColor(t.thin), 0.8))
+            painter.drawLine(
+                QPointF(area.left(), area.bottom() - 2.0),
+                QPointF(area.right(), area.bottom() - 2.0),
+            )
             return
         lo = min(finite)
         hi = max(finite)
         span = (hi - lo) if hi > lo else 1.0
-        stroke = 1.8 if self.height() >= 110 else 1.4
+        stroke = 1.7 if self.height() >= 100 else 1.4
         pen = QPen(QColor(t.red) if self._alert_active else self._color, stroke)
         painter.setPen(pen)
 
@@ -174,7 +185,7 @@ class _NumberScaleCanvas(QWidget):
                 started = False
                 continue
             x = area.left() + (idx / max(1, n - 1)) * area.width()
-            y = area.bottom() - ((val - lo) / span) * (area.height() - 4.0) - 2.0
+            y = area.bottom() - ((val - lo) / span) * (area.height() - 3.0) - 1.5
             if not started:
                 path.moveTo(x, y)
                 started = True
@@ -191,28 +202,22 @@ class _NumberScaleCanvas(QWidget):
         frac = 0.0
         if self._numeric is not None and math.isfinite(self._numeric):
             frac = max(0.0, min(1.0, (self._numeric - lo) / (hi - lo)))
-        segments = 30
-        lit = int(round(frac * segments))
-        bar_h = min(12.0, max(6.0, area.height() - 12.0))
-        gap = 2.0
-        seg_w = max(2.0, (area.width() - gap * (segments - 1)) / segments)
+        # Prototype .meter: 16 segments separated by 1px cell gaps.
+        segments = 16
+        lit_w = frac * area.width()
         active_col = QColor(t.red) if self._alert_active else self._color
-        inactive_col = QColor(t.line)
         painter.setPen(Qt.PenStyle.NoPen)
-        for idx in range(segments):
-            painter.setBrush(active_col if idx < lit else inactive_col)
-            x = area.left() + idx * (seg_w + gap)
-            painter.drawRect(QRectF(x, area.top(), seg_w, bar_h))
-
-        # Min / Max tick labels.
-        if area.height() >= 20:
-            tf = QFont()
-            tf.setPixelSize(9)
-            painter.setFont(tf)
-            painter.setPen(QColor(t.muted))
-            tick_y = area.top() + bar_h + 1
-            painter.drawText(QRectF(area.left(), tick_y, area.width() / 2, 12), Qt.AlignmentFlag.AlignLeft, f"{lo:g}")
-            painter.drawText(QRectF(area.center().x(), tick_y, area.width() / 2, 12), Qt.AlignmentFlag.AlignRight, f"{hi:g}")
+        painter.setBrush(QColor(t.line))
+        painter.drawRect(area)
+        if lit_w > 0.5:
+            painter.setBrush(active_col)
+            painter.drawRect(QRectF(area.left(), area.top(), lit_w, area.height()))
+        # Draw crisp 1px segment dividers in background color.
+        painter.setPen(QPen(QColor(t.cell), 1.5))
+        step = area.width() / segments
+        for idx in range(1, segments):
+            x = area.left() + idx * step
+            painter.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()))
 
 
 class NumberWidgetCard(WidgetCardBase):
@@ -242,13 +247,21 @@ class NumberWidgetCard(WidgetCardBase):
         val = None if inactive else (ctx.controller.metric_value(key) if key else None)
         digits = spec.digits if spec is not None else 2
         hex_flag = spec.hexadecimal if spec is not None else False
-        numeric = float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) else None
-        show_spark = self.spec.options.get("face", "history") != "plain" and self.spec.options.get("sparkline", True)
+        numeric = (
+            float(val)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+            else None
+        )
+        show_spark = (
+            self.spec.options.get("face", "history") != "plain"
+            and self.spec.options.get("sparkline", True)
+        )
         series: tuple[float | None, ...] = ()
         if show_spark and key and inactive is None:
             win = ctx.controller.series_window((key,), window_seconds=30.0, max_points=120)
             series = win.series.get(key, ())
         color = ctx.theme.trace_color(ctx.colors.get(key))
+        self.set_title_color(color.name())
         self._canvas.set_data(
             value_text=_format_val(val, digits, hex_flag),
             numeric=numeric,
@@ -262,7 +275,7 @@ class NumberWidgetCard(WidgetCardBase):
 
 
 class ScaleWidgetCard(WidgetCardBase):
-    """Single-channel Scale readout with 30-segment QPainter gauge bar."""
+    """Single-channel Scale readout with segmented QPainter gauge bar."""
 
     def __init__(self, spec: WidgetSpec, parent: QWidget | None = None) -> None:
         super().__init__(spec, parent)
@@ -288,12 +301,19 @@ class ScaleWidgetCard(WidgetCardBase):
         val = None if inactive else (ctx.controller.metric_value(key) if key else None)
         digits = spec.digits if spec is not None else 2
         hex_flag = spec.hexadecimal if spec is not None else False
-        numeric = float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) else None
+        numeric = (
+            float(val)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+            else None
+        )
         opt_min = self.spec.options.get("min")
         opt_max = self.spec.options.get("max")
         min_v = float(opt_min) if isinstance(opt_min, (int, float)) and math.isfinite(opt_min) else None
         max_v = float(opt_max) if isinstance(opt_max, (int, float)) and math.isfinite(opt_max) else None
+        if min_v is None and max_v is None and key == "rpm":
+            min_v, max_v = 0.0, 8000.0
         color = ctx.theme.trace_color(ctx.colors.get(key))
+        self.set_title_color(color.name())
         self._canvas.set_data(
             value_text=_format_val(val, digits, hex_flag),
             numeric=numeric,

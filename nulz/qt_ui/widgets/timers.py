@@ -27,8 +27,8 @@ class AccelTimersWidgetCard(WidgetCardBase):
         self._rows: dict[str, tuple[QLabel, QLabel, QLabel, QLabel]] = {}
 
         root = QVBoxLayout(self.body)
-        root.setContentsMargins(2, 2, 2, 2)
-        root.setSpacing(4)
+        root.setContentsMargins(6, 3, 6, 3)
+        root.setSpacing(2)
 
         top = QHBoxLayout()
         self._speed_label = QLabel("VEHICLE SPEED: -- km/h")
@@ -36,7 +36,7 @@ class AccelTimersWidgetCard(WidgetCardBase):
         top.addWidget(self._speed_label, 1)
 
         self.reset_btn = QPushButton("Reset")
-        self.reset_btn.setFixedHeight(22)
+        self.reset_btn.setFixedHeight(20)
         self.reset_btn.clicked.connect(self._on_reset)
         top.addWidget(self.reset_btn)
         root.addLayout(top)
@@ -45,7 +45,7 @@ class AccelTimersWidgetCard(WidgetCardBase):
         self._grid = QGridLayout(self._grid_container)
         self._grid.setContentsMargins(0, 0, 0, 0)
         self._grid.setHorizontalSpacing(8)
-        self._grid.setVerticalSpacing(4)
+        self._grid.setVerticalSpacing(2)
         root.addWidget(self._grid_container, 1)
 
         self._rebuild_rows()

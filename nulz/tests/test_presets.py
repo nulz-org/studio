@@ -21,10 +21,10 @@ class BuiltinPresetTest(unittest.TestCase):
         cls.engine = VirtualEngine(cls.base_catalog, cls.ws.virtuals)
         cls.catalog = cls.engine.catalog
 
-    def test_builtin_preset_has_four_thematic_tabs_within_28_cols(self):
+    def test_builtin_preset_has_prototype_tabs_within_28_cols(self):
         self.assertEqual(
             [tab.name for tab in self.ws.tabs],
-            ["Street", "Fuel & Airflow", "Ignition & Knock", "Rolling Launch"],
+            ["Primary", "Extended", "Dynamic"],
         )
         self.assertEqual(self.ws.active_tab_id, self.ws.tabs[0].id)
         for tab in self.ws.tabs:
@@ -120,7 +120,7 @@ from tools.can_dashboard import channels, extensions, presets, settings, virtual
 catalog = channels.ChannelCatalog.from_profile()
 ws = presets.default_workspace()
 engine = virtuals.VirtualEngine(catalog, ws.virtuals)
-assert len(ws.tabs) == 4
+assert len(ws.tabs) == 3
 assert engine.error_for("fx:maf_avg") is None
 assert extensions.default_widget_registry().has("plot")
 assert settings.effective_workspace(settings.Settings()).tabs

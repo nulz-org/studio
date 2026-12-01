@@ -12,12 +12,25 @@ from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 from tools.can_dashboard.channels import parse_numeric
 from tools.can_dashboard.events import SeriesWindow, decimate_minmax
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_FONT_FAMILIES, ThemeTokens
 from tools.can_dashboard.workspace import (
     WidgetSpec,
     group_ids_by_unit,
     resolve_plot_panes,
 )
+
+
+def _mono_font(px: int, *, bold: bool = False) -> QFont:
+    font = QFont(MONO_FONT_FAMILIES[0])
+    font.setStyleHint(QFont.StyleHint.Monospace)
+    font.setPixelSize(max(8, int(px)))
+    font.setWeight(QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
+    return font
+
+
+def _fmt_mmss(sec: float) -> str:
+    total = max(0, int(round(sec)))
+    return f"{total // 60:02d}:{total % 60:02d}"
 
 
 class _TimePlotCanvas(QWidget):
@@ -36,6 +49,7 @@ class _TimePlotCanvas(QWidget):
         self._labels: dict[str, str] = {}
         self._units: dict[str, str] = {}
         self._digits: dict[str, int] = {}
+        self._latest: dict[str, str] = {}
         self._inactive: dict[str, str] = {}
         self._thresholds: dict[str, tuple[float, ...]] = {}
         self._y_mode: str = "auto"  # "auto" | "dual" | "normalized"
@@ -58,6 +72,7 @@ class _TimePlotCanvas(QWidget):
         labels: dict[str, str],
         units: dict[str, str],
         digits: dict[str, int],
+        latest: dict[str, str] | None = None,
         inactive: dict[str, str],
         thresholds: dict[str, tuple[float, ...]],
         y_mode: str,
@@ -70,6 +85,7 @@ class _TimePlotCanvas(QWidget):
         self._labels = labels
         self._units = units
         self._digits = digits
+        self._latest = dict(latest or {})
         self._inactive = inactive
         self._thresholds = thresholds
         self._y_mode = y_mode if y_mode in ("auto", "dual", "normalized") else "auto"
@@ -79,7 +95,7 @@ class _TimePlotCanvas(QWidget):
 
     def pane_index_at(self, local_y: float) -> int:
         for idx, rect in enumerate(self._pane_rects):
-            if rect.top() - 18.0 <= local_y <= rect.bottom() + 6.0:
+            if local_y <= rect.bottom() + 6.0:
                 return idx
         return max(0, len(self._pane_rects) - 1)
 
@@ -142,21 +158,21 @@ class _TimePlotCanvas(QWidget):
         pane_count = len(self._panes)
         bottom_axis_h = 16.0
         pane_gap = 6.0
-        legend_h = 16.0
-        left_pad = 44.0
+        legend_h = 20.0
+        left_pad = 42.0
         right_pad = 44.0 if self._y_mode == "dual" else 10.0
-        usable_h = max(24.0, h - bottom_axis_h - pane_gap * (pane_count - 1))
+        usable_h = max(24.0, h - bottom_axis_h - pane_gap * (pane_count - 1) - 4.0)
         pane_total_h = usable_h / pane_count
 
-        font_small = QFont()
-        font_small.setPixelSize(9)
-        painter.setFont(font_small)
+        font_axis = _mono_font(10, bold=False)
+        font_leg = _mono_font(11, bold=False)
+        font_leg_val = _mono_font(11, bold=True)
 
         hover_time: float | None = None
         hover_x: float | None = None
 
         for p_idx, pane_keys in enumerate(self._panes):
-            top_y = p_idx * (pane_total_h + pane_gap)
+            top_y = 2.0 + p_idx * (pane_total_h + pane_gap)
             plot_rect = QRectF(
                 left_pad,
                 top_y + legend_h,
@@ -170,36 +186,70 @@ class _TimePlotCanvas(QWidget):
                     hover_x = self._hover_pos.x()
                     hover_time = self._x_to_time(hover_x, plot_rect)
 
-            # Clickable legend row above pane.
+            # Clickable prototype legend row above pane: line swatch + name + live readout, unit on right.
+            pane_units = list(dict.fromkeys(self._units.get(k, "") for k in pane_keys if self._units.get(k, "")))
+            unit_tag = " / ".join(pane_units[:2])
+            unit_reserve = 0.0
+            if unit_tag:
+                painter.setFont(font_axis)
+                uw = painter.fontMetrics().horizontalAdvance(unit_tag)
+                unit_reserve = uw + 10.0
+                painter.setPen(QColor(t.wb_axis))
+                painter.drawText(
+                    QRectF(plot_rect.right() - uw - 2.0, top_y, uw + 2.0, legend_h),
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                    unit_tag,
+                )
+
             lx = left_pad
+            max_lx = plot_rect.right() - unit_reserve - 4.0
             for key in pane_keys:
                 col = self._colors.get(key, QColor(t.cyan))
                 lbl = self._labels.get(key, key)
-                if key in self._inactive:
-                    lbl = f"{lbl} (N/A · {self._inactive[key]})"
-                tw = painter.fontMetrics().horizontalAdvance(lbl)
-                hit_rect = QRectF(lx, top_y + 1.0, tw + 14.0, legend_h - 2.0)
-                if hit_rect.right() > w - 4.0:
+                is_inact = key in self._inactive
+                val_str = f"N/A ({self._inactive[key]})" if is_inact else self._latest.get(key, "")
+
+                painter.setFont(font_leg)
+                lw = painter.fontMetrics().horizontalAdvance(lbl)
+                painter.setFont(font_leg_val)
+                vw = painter.fontMetrics().horizontalAdvance(val_str) if val_str else 0
+                item_w = 18.0 + lw + (5.0 + vw if val_str else 0.0)
+                hit_rect = QRectF(lx, top_y + 1.0, item_w, legend_h - 2.0)
+                if lx > left_pad and hit_rect.right() > max_lx:
                     break
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(col)
-                painter.drawRoundedRect(QRectF(lx, top_y + 5.0, 8.0, 6.0), 1.5, 1.5)
-                painter.setPen(QColor(t.amber if key in self._inactive else t.soft))
+
+                # Prototype 14x2px horizontal trace line swatch.
+                painter.setPen(QPen(col, 2.0))
+                cy = top_y + legend_h * 0.5
+                painter.drawLine(QPointF(lx, cy), QPointF(lx + 14.0, cy))
+
+                painter.setFont(font_leg)
+                painter.setPen(QColor(t.amber if is_inact else col))
                 painter.drawText(
-                    QRectF(lx + 11.0, top_y, tw + 4.0, legend_h),
+                    QRectF(lx + 18.0, top_y, lw + 4.0, legend_h),
                     Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                     lbl,
                 )
+                if val_str:
+                    painter.setFont(font_leg_val)
+                    painter.setPen(QColor(t.amber if is_inact else col))
+                    painter.drawText(
+                        QRectF(lx + 18.0 + lw + 5.0, top_y, vw + 4.0, legend_h),
+                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                        val_str,
+                    )
                 self._legend_hits.append((hit_rect, key))
-                lx += tw + 20.0
+                lx += item_w + 14.0
 
-            # Pane border & subtle horizontal grid.
-            painter.setPen(QPen(QColor(t.thin), 1.0))
+            # Pane border & subtle horizontal + vertical grid (prototype .plot-grid).
+            painter.setPen(QPen(QColor(t.plot_rule), 0.9))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(plot_rect)
             for frac in (0.25, 0.5, 0.75):
                 gy = plot_rect.top() + frac * plot_rect.height()
                 painter.drawLine(QPointF(plot_rect.left(), gy), QPointF(plot_rect.right(), gy))
+                gx = plot_rect.left() + frac * plot_rect.width()
+                painter.drawLine(QPointF(gx, plot_rect.top()), QPointF(gx, plot_rect.bottom()))
 
             if win is None:
                 continue
@@ -228,19 +278,34 @@ class _TimePlotCanvas(QWidget):
                 for key in pane_keys:
                     bounds_by_key[key] = shared_bounds
 
-            # Draw Y axis ticks.
-            painter.setPen(QColor(t.muted))
+            # Draw Y axis ticks (top, mid, bottom — matches prototype .y-axis).
+            painter.setFont(font_axis)
+            painter.setPen(QColor(t.wb_axis))
             if self._y_mode == "normalized":
-                painter.drawText(QRectF(2, plot_rect.top() - 4, left_pad - 5, 12), Qt.AlignmentFlag.AlignRight, "100%")
-                painter.drawText(QRectF(2, plot_rect.bottom() - 8, left_pad - 5, 12), Qt.AlignmentFlag.AlignRight, "0%")
+                for txt, ypos in (("100%", plot_rect.top()), ("50%", plot_rect.center().y()), ("0%", plot_rect.bottom())):
+                    painter.drawText(
+                        QRectF(2, ypos - 6, left_pad - 6, 12),
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                        txt,
+                    )
             else:
                 l_lo, l_hi = bounds_by_key[pane_keys[0]]
-                painter.drawText(QRectF(2, plot_rect.top() - 4, left_pad - 5, 12), Qt.AlignmentFlag.AlignRight, f"{l_hi:.4g}")
-                painter.drawText(QRectF(2, plot_rect.bottom() - 8, left_pad - 5, 12), Qt.AlignmentFlag.AlignRight, f"{l_lo:.4g}")
+                l_mid = (l_lo + l_hi) * 0.5
+                for val, ypos in ((l_hi, plot_rect.top()), (l_mid, plot_rect.center().y()), (l_lo, plot_rect.bottom())):
+                    painter.drawText(
+                        QRectF(2, ypos - 6, left_pad - 6, 12),
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                        f"{val:.3g}",
+                    )
                 if self._y_mode == "dual" and len(pane_keys) >= 2:
                     r_lo, r_hi = bounds_by_key[pane_keys[1]]
-                    painter.drawText(QRectF(plot_rect.right() + 3, plot_rect.top() - 4, right_pad - 4, 12), Qt.AlignmentFlag.AlignLeft, f"{r_hi:.4g}")
-                    painter.drawText(QRectF(plot_rect.right() + 3, plot_rect.bottom() - 8, right_pad - 4, 12), Qt.AlignmentFlag.AlignLeft, f"{r_lo:.4g}")
+                    r_mid = (r_lo + r_hi) * 0.5
+                    for val, ypos in ((r_hi, plot_rect.top()), (r_mid, plot_rect.center().y()), (r_lo, plot_rect.bottom())):
+                        painter.drawText(
+                            QRectF(plot_rect.right() + 4, ypos - 6, right_pad - 5, 12),
+                            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                            f"{val:.3g}",
+                        )
 
             # Draw traces using pixel-column min/max decimation.
             max_pts = max(32, int(plot_rect.width()) * 2)
@@ -274,34 +339,36 @@ class _TimePlotCanvas(QWidget):
                         started = True
                     else:
                         path.lineTo(px, py)
-                painter.setPen(QPen(self._colors.get(key, QColor(t.cyan)), 1.5))
+                painter.setPen(QPen(self._colors.get(key, QColor(t.cyan)), 1.6))
                 painter.drawPath(path)
 
             # Replay cursor line.
             if self._replay_active and self._replay_pos is not None:
                 rx = self._time_to_x(self._replay_pos, plot_rect)
-                painter.setPen(QPen(QColor(t.cyan), 1.3))
+                painter.setPen(QPen(QColor(t.soft), 1.1, Qt.PenStyle.DashLine))
                 painter.drawLine(QPointF(rx, plot_rect.top()), QPointF(rx, plot_rect.bottom()))
 
             # Synchronized hover crosshair across every pane.
             if hover_x is not None:
-                painter.setPen(QPen(QColor(t.muted), 1.0, Qt.PenStyle.DotLine))
+                painter.setPen(QPen(QColor(t.cyan), 1.0, Qt.PenStyle.DashLine))
                 painter.drawLine(QPointF(hover_x, plot_rect.top()), QPointF(hover_x, plot_rect.bottom()))
 
-        # Bottom time axis labels.
+        # Bottom time axis labels (5 evenly spaced MM:SS ticks like prototype .x-axis).
         if win is not None and self._pane_rects:
             last_rect = self._pane_rects[-1]
-            painter.setPen(QColor(t.muted))
-            painter.drawText(
-                QRectF(last_rect.left(), last_rect.bottom() + 2, 70, 14),
-                Qt.AlignmentFlag.AlignLeft,
-                f"{win.t_start:.1f}s",
-            )
-            painter.drawText(
-                QRectF(last_rect.right() - 70, last_rect.bottom() + 2, 70, 14),
-                Qt.AlignmentFlag.AlignRight,
-                f"{win.t_end:.1f}s",
-            )
+            painter.setFont(font_axis)
+            painter.setPen(QColor(t.wb_axis))
+            ticks = 5 if last_rect.width() >= 280 else 3
+            for i in range(ticks):
+                frac = i / max(1, ticks - 1)
+                ts = win.t_start + frac * (win.t_end - win.t_start)
+                tx = last_rect.left() + frac * last_rect.width()
+                if i == 0:
+                    painter.drawText(QRectF(tx, last_rect.bottom() + 2, 54, 14), Qt.AlignmentFlag.AlignLeft, _fmt_mmss(ts))
+                elif i == ticks - 1:
+                    painter.drawText(QRectF(tx - 54, last_rect.bottom() + 2, 54, 14), Qt.AlignmentFlag.AlignRight, _fmt_mmss(ts))
+                else:
+                    painter.drawText(QRectF(tx - 27, last_rect.bottom() + 2, 54, 14), Qt.AlignmentFlag.AlignCenter, _fmt_mmss(ts))
 
         # Floating hover tooltip with nearest values across all panes.
         if hover_x is not None and hover_time is not None and win is not None and win.times:
@@ -487,6 +554,7 @@ class TimePlotWidgetCard(WidgetCardBase):
         labels: dict[str, str] = {}
         units: dict[str, str] = {}
         digits: dict[str, int] = {}
+        latest: dict[str, str] = {}
         inactive: dict[str, str] = {}
         thresholds: dict[str, tuple[float, ...]] = {}
         alerts = self.spec.alerts
@@ -496,10 +564,15 @@ class TimePlotWidgetCard(WidgetCardBase):
             colors[key] = ctx.theme.trace_color(ctx.colors.get(key))
             labels[key] = spec.label if spec is not None else key
             units[key] = spec.unit if spec is not None else ""
-            digits[key] = spec.digits if spec is not None else 2
+            d = spec.digits if spec is not None else 2
+            digits[key] = d
             inact = ctx.catalog.inactive_dynamic_page(key, ctx.active_page_id) if ctx.catalog else None
             if inact is not None:
                 inactive[key] = inact
+            else:
+                val = ctx.controller.metric_value(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                    latest[key] = f"{val:.0f}" if d <= 0 else f"{val:.{d}f}"
             thresholds[key] = tuple(
                 num
                 for rule in alerts
@@ -515,6 +588,7 @@ class TimePlotWidgetCard(WidgetCardBase):
             labels=labels,
             units=units,
             digits=digits,
+            latest=latest,
             inactive=inactive,
             thresholds=thresholds,
             y_mode=y_mode,

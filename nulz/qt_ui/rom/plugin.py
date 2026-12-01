@@ -13,6 +13,7 @@ from tools.can_dashboard.extensions import (
     MenuItemSpec,
     WidgetTypeSpec,
 )
+from tools.can_dashboard.qt_ui.icons import render_icon
 from tools.can_dashboard.qt_ui.rom.dialogs import (
     RomDiffSummaryDialog,
     RomInfoDialog,
@@ -35,7 +36,7 @@ from tools.can_dashboard.rom.defs import (
 )
 from tools.can_dashboard.rom.engine import RomSession
 from tools.can_dashboard.rom.tracker import RomLiveTracker
-from tools.can_dashboard.workspace import WidgetSpec
+from tools.can_dashboard.workspace import TabSpec, WidgetSpec, Workspace
 
 ROM_DOCK_ID = "rom_tree"
 ROM_MENU_ID = "rom"
@@ -86,8 +87,8 @@ ROM_DOCK_SPEC = DockSpec(
     dock_id=ROM_DOCK_ID,
     title="ROM Calibration",
     side="left",
-    default_width=276,
-    min_width=200,
+    default_width=248,
+    min_width=190,
     max_width=580,
     shortcut="Alt+M",
     exclusive_group="left_dock",
@@ -121,9 +122,9 @@ class RomWorkbenchPlugin:
         self.tree_dock.compare_rom_requested.connect(self.prompt_load_compare)
         self.tree_dock.export_rom_requested.connect(self.prompt_export_rom)
         self.tree_dock.open_params_requested.connect(self.open_params_widget)
-        self.tree_dock.close_requested.connect(
-            lambda: window.dock_host.set_dock_visible(ROM_DOCK_ID, False)
-        )
+        self.tree_dock.diff_requested.connect(self.open_diff_dialog)
+        self.tree_dock.info_requested.connect(self.open_info_dialog)
+        self.tree_dock.close_requested.connect(self._hide_tree_dock)
         window.dock_host.register_dock_widget(ROM_DOCK_ID, self.tree_dock, visible=False)
 
         # Register grid drag-and-drop handler for ROM tables.
@@ -131,13 +132,20 @@ class RomWorkbenchPlugin:
             ROM_TABLE_MIME_TYPE, self._on_table_dropped
         )
 
-        # Add compact ROM status pill to the top bar.
+        # Add compact ROM status pill to the top bar (matches prototype .rom-bar-pill).
         self.status_pill = QPushButton("ROM: None", window)
-        self.status_pill.setFlat(False)
-        self.status_pill.setFixedHeight(24)
+        self.status_pill.setObjectName("RomPillBtn")
+        self.status_pill.setFixedHeight(20)
         self.status_pill.setToolTip("ROM session status (click for ROM Info or Open ROM)")
         self.status_pill.clicked.connect(self._on_pill_clicked)
         window.add_topbar_extension_widget(self.status_pill)
+
+        # Add ROM Calibration Tree toggle button next to Channels in the tab bar (matches prototype #romToggle).
+        self.rom_toggle_btn = QPushButton("ROM", window.tab_bar)
+        self.rom_toggle_btn.setObjectName("DockToolBtn")
+        self.rom_toggle_btn.setToolTip("ROM Calibration Tree (Alt+M)")
+        self.rom_toggle_btn.clicked.connect(self.toggle_tree_dock)
+        window.add_tabbar_tool_button(self.rom_toggle_btn, prepend=True)
 
         # Register top-level ROM menu contribution.
         window.menu_registry.register(self._build_menu_contribution())
@@ -201,6 +209,12 @@ class RomWorkbenchPlugin:
                     separator_before=True,
                     order=50,
                     handler=self.toggle_tree_dock,
+                ),
+                MenuItemSpec(
+                    item_id="rom.tuning_tab",
+                    label="Open ROM Tuning Tab",
+                    order=52,
+                    handler=self.open_rom_tuning_tab,
                 ),
                 MenuItemSpec(
                     item_id="rom.params",
@@ -396,9 +410,143 @@ class RomWorkbenchPlugin:
         except Exception as exc:
             QMessageBox.critical(self.window, "Export ROM Failed", str(exc))
 
+    def _hide_tree_dock(self) -> None:
+        self.window.dock_host.set_dock_visible(ROM_DOCK_ID, False)
+        self._refresh_chrome()
+
     def toggle_tree_dock(self) -> None:
         visible = self.window.dock_host.is_dock_visible(ROM_DOCK_ID)
         self.window.dock_host.set_dock_visible(ROM_DOCK_ID, not visible)
+        self._refresh_chrome()
+        self.window._refresh_top_icons()
+
+    def open_rom_tuning_tab(self) -> TabSpec | None:
+        """Create or focus the prototype-aligned ROM Tuning workspace tab."""
+        for tab in self.window.workspace.tabs:
+            if tab.name == "ROM Tuning":
+                self.window.select_tab(tab.id)
+                return tab
+
+        if self.session is None:
+            self.prompt_open_rom()
+            if self.session is None:
+                return None
+
+        tables = self.session.definition.tables
+        t3d_list = [t for t in tables if t.is_3d]
+        t2d_list = [t for t in tables if t.is_2d]
+
+        ign_tbl = next((t for t in t3d_list if "ignition" in t.name.lower() and "high" in t.name.lower()), None)
+        if ign_tbl is None:
+            ign_tbl = next((t for t in t3d_list if "ignition" in t.name.lower()), None)
+        if ign_tbl is None and t3d_list:
+            ign_tbl = t3d_list[0]
+
+        fuel_tbl = next(
+            (t for t in t3d_list if t is not ign_tbl and ("afr" in t.name.lower() or "fuel" in t.name.lower())),
+            None,
+        )
+        if fuel_tbl is None:
+            fuel_tbl = next((t for t in t3d_list if t is not ign_tbl), None)
+
+        idle_tbl = next((t for t in t2d_list if "idle" in t.name.lower()), None)
+        if idle_tbl is None and t2d_list:
+            idle_tbl = t2d_list[0]
+
+        widgets: list[WidgetSpec] = [
+            WidgetSpec(id="rt-rpm", type="scale", title="ENGINE SPEED", ids=("rpm",), x=0, y=0, w=4, h=3, options={"face": "scale"}),
+            WidgetSpec(id="rt-load", type="instrument", title="CALCULATED LOAD", ids=("calculated_load",), x=4, y=0, w=4, h=3, options={"face": "history"}),
+            WidgetSpec(id="rt-bfs", type="instrument", title="BFS", ids=("bfs",), x=8, y=0, w=4, h=3, options={"face": "history"}),
+            WidgetSpec(id="rt-ign", type="instrument", title="TIMING COMMAND", ids=("final_timing",), x=12, y=0, w=4, h=3, options={"face": "history"}),
+            WidgetSpec(id="rt-knock", type="instrument", title="KNOCK RETARD", ids=("knock_timing_state",), x=16, y=0, w=4, h=3, options={"face": "history", "alerts": [{"channel": "knock_timing_state", "op": "<", "value": "0"}]}),
+            WidgetSpec(id="rt-ect", type="instrument", title="COOLANT", ids=("coolant",), x=20, y=0, w=4, h=3, options={"face": "history"}),
+            WidgetSpec(id="rt-maf", type="instrument", title="MAF BANK 1", ids=("maf_b1",), x=24, y=0, w=4, h=3, options={"face": "history"}),
+        ]
+        if ign_tbl is not None:
+            self.tracker.watch_table(ign_tbl.id)
+            widgets.append(
+                WidgetSpec(
+                    id="rt-3d-main",
+                    type="rom3d",
+                    title=ign_tbl.name,
+                    ids=(),
+                    x=0,
+                    y=3,
+                    w=18,
+                    h=13,
+                    options={"table_id": ign_tbl.id},
+                )
+            )
+        widgets.append(
+            WidgetSpec(
+                id="rt-params",
+                type="romparams",
+                title="ROM Parameters",
+                ids=(),
+                x=18,
+                y=3,
+                w=10,
+                h=13,
+                options={},
+            )
+        )
+        if fuel_tbl is not None:
+            self.tracker.watch_table(fuel_tbl.id)
+            widgets.append(
+                WidgetSpec(
+                    id="rt-3d-sec",
+                    type="rom3d",
+                    title=fuel_tbl.name,
+                    ids=(),
+                    x=0,
+                    y=16,
+                    w=14,
+                    h=10,
+                    options={"table_id": fuel_tbl.id},
+                )
+            )
+        if idle_tbl is not None:
+            self.tracker.watch_table(idle_tbl.id)
+            widgets.append(
+                WidgetSpec(
+                    id="rt-2d",
+                    type="rom2d",
+                    title=idle_tbl.name,
+                    ids=(),
+                    x=14,
+                    y=16,
+                    w=14,
+                    h=5,
+                    options={"table_id": idle_tbl.id},
+                )
+            )
+        widgets.append(
+            WidgetSpec(
+                id="rt-trace",
+                type="plot",
+                title="Live Tuning Trace",
+                ids=("rpm", "bfs", "apc_command", "knock_timing_state"),
+                x=14,
+                y=21,
+                w=14,
+                h=5,
+                options={"panes": [["rpm", "bfs"], ["apc_command", "knock_timing_state"]]},
+            )
+        )
+
+        tab_id = f"tab-rom-{uuid.uuid4().hex[:6]}"
+        tab = TabSpec(id=tab_id, name="ROM Tuning", widgets=tuple(widgets))
+        ws = self.window.workspace
+        next_ws = Workspace(
+            version=ws.version,
+            tabs=(*ws.tabs, tab),
+            active_tab_id=tab_id,
+            virtuals=ws.virtuals,
+            colors=dict(ws.colors),
+            color_mode=ws.color_mode,
+        )
+        self.window.commit_workspace(next_ws, notice="Opened ROM Tuning workspace")
+        return tab
 
     def open_table_widget(
         self, table_id: str, *, col: int | None = None, row: int | None = None
@@ -503,16 +651,21 @@ class RomWorkbenchPlugin:
     def _refresh_chrome(self) -> None:
         self.tree_dock.rebuild_tree()
         t = self.window.theme
+        rom_open = self.window.dock_host.is_dock_visible(ROM_DOCK_ID)
+        self.rom_toggle_btn.setIcon(render_icon("chip", t.cyan if rom_open else t.soft, 13))
+        self.rom_toggle_btn.setProperty("active", "true" if rom_open else "false")
+        self.rom_toggle_btn.style().unpolish(self.rom_toggle_btn)
+        self.rom_toggle_btn.style().polish(self.rom_toggle_btn)
+
         if self.session is None:
+            self.rom_toggle_btn.setText("ROM")
             self.status_pill.setText("ROM: None")
-            self.status_pill.setStyleSheet(
-                f"color: {t.muted}; border: 1px solid {t.line}; "
-                "border-radius: 3px; padding: 1px 7px; font-size: 11px;"
-            )
+            self.status_pill.setStyleSheet("")
             return
         rid = self.session.definition.rom_id.xmlid
         mod_n = self.session.total_modified_cells()
-        parts = [f"ROM: {rid}"]
+        self.rom_toggle_btn.setText(f"ROM *{mod_n}" if mod_n > 0 else "ROM")
+        parts = [f"ROM {rid}"]
         if mod_n > 0:
             parts.append(f"*{mod_n}")
         if self.session.compare_bytes is not None:
@@ -520,10 +673,10 @@ class RomWorkbenchPlugin:
         if self.session.warnings:
             parts.append("WARN")
         self.status_pill.setText(" · ".join(parts))
-        accent = t.amber if (self.session.warnings or mod_n > 0) else t.cyan
+        accent = t.amber if (self.session.warnings or mod_n > 0) else t.text
+        border = t.amber if (self.session.warnings or mod_n > 0) else t.line
         self.status_pill.setStyleSheet(
-            f"color: {accent}; border: 1px solid {accent}; "
-            "border-radius: 3px; padding: 1px 7px; font-size: 11px; font-weight: 600;"
+            f"color: {accent}; border: 1px solid {border}; border-radius: 2px; padding: 0 7px;"
         )
 
 

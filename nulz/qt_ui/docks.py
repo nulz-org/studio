@@ -86,32 +86,41 @@ class ChannelCatalogDock(QFrame):
         self._active_page_id: int | None = 0
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(6)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
-        header = QHBoxLayout()
+        head_bar = QWidget(self)
+        head_bar.setObjectName("WidgetHead")
+        head_bar.setFixedHeight(23)
+        header = QHBoxLayout(head_bar)
+        header.setContentsMargins(9, 0, 4, 0)
         header.setSpacing(6)
         title = QLabel("Channels")
-        title.setStyleSheet("font-weight: 600; font-size: 13px;")
+        title.setStyleSheet("font-weight: 600; font-size: 12px;")
         header.addWidget(title)
         header.addStretch(1)
 
         self.close_btn = QPushButton()
-        self.close_btn.setFixedSize(24, 24)
+        self.close_btn.setObjectName("DockCloseBtn")
+        self.close_btn.setFixedSize(20, 18)
         self.close_btn.setToolTip("Hide Channel Catalog (Ctrl+K)")
         self.close_btn.clicked.connect(self.close_requested.emit)
         header.addWidget(self.close_btn)
-        layout.addLayout(header)
+        layout.addWidget(head_bar)
+
+        inner = QVBoxLayout()
+        inner.setContentsMargins(6, 6, 6, 6)
+        inner.setSpacing(6)
 
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Search channels or aliases...")
         self.search_input.setClearButtonEnabled(True)
         self.search_input.textChanged.connect(self._rebuild_tree)
-        layout.addWidget(self.search_input)
+        inner.addWidget(self.search_input)
 
         self.tree = _DraggableChannelTree(self)
         self.tree.channel_activated.connect(self.channel_add_requested.emit)
-        layout.addWidget(self.tree, 1)
+        inner.addWidget(self.tree, 1)
 
         actions = QVBoxLayout()
         actions.setSpacing(4)
@@ -124,7 +133,8 @@ class ChannelCatalogDock(QFrame):
         self.dyn_page_btn.setToolTip("Switch active SH7059 dynamic page (Alt+P)")
         self.dyn_page_btn.clicked.connect(self.dynamic_page_requested.emit)
         actions.addWidget(self.dyn_page_btn)
-        layout.addLayout(actions)
+        inner.addLayout(actions)
+        layout.addLayout(inner, 1)
 
         self.set_theme(DARK_THEME)
 
@@ -272,9 +282,26 @@ class DockHost(QSplitter):
         widget = self._dock_widgets.get(dock_id)
         if widget is None:
             return False
+        if visible:
+            spec = self.registry.get(dock_id)
+            if spec is not None:
+                for other_id, other_widget in self._dock_widgets.items():
+                    if other_id == dock_id:
+                        continue
+                    other_spec = self.registry.get(other_id)
+                    if other_spec is not None and other_spec.side == spec.side:
+                        other_widget.setVisible(False)
         widget.setVisible(visible)
         self._apply_sizes()
         return True
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._apply_sizes()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_sizes()
 
     def toggle_dock(self, dock_id: str) -> bool:
         now_visible = not self.is_dock_visible(dock_id)

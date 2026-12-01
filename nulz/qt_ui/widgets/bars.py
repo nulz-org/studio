@@ -1,18 +1,36 @@
-"""Combined bars QPainter widget supporting vertical/horizontal orientation, auto/fixed/per-channel scaling, and bipolar zero."""
+"""Combined bars QPainter widget matching the prototype's scale header, Y-axis, threshold pill, and alert outlines."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import re
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
-from tools.can_dashboard.channels import parse_numeric
+from tools.can_dashboard.channels import eval_alert_rule, parse_numeric
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_FONT_FAMILIES, ThemeTokens
 from tools.can_dashboard.workspace import WidgetSpec
+
+_CH_NUM_RE = re.compile(r"\bch\s*(\d+)\b", re.IGNORECASE)
+
+
+def _mono_font(px: int, *, bold: bool = False) -> QFont:
+    font = QFont(MONO_FONT_FAMILIES[0])
+    font.setStyleHint(QFont.StyleHint.Monospace)
+    font.setPixelSize(max(8, int(px)))
+    font.setWeight(QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
+    return font
+
+
+def _short_bar_label(label: str) -> str:
+    m = _CH_NUM_RE.search(label)
+    if m:
+        return f"CH {m.group(1)}"
+    return label
 
 
 @dataclass(frozen=True)
@@ -25,6 +43,7 @@ class _BarItem:
     color: QColor
     inactive_page: str | None
     alert_thresholds: tuple[float, ...]
+    alerted: bool
 
 
 class _BarsCanvas(QWidget):
@@ -36,6 +55,8 @@ class _BarsCanvas(QWidget):
         self._scale_mode: str = "auto"  # "auto" | "fixed" | "per_channel"
         self._fixed_min: float = 0.0
         self._fixed_max: float = 100.0
+        self._threshold_badge: str = ""
+        self._any_alerted: bool = False
         self._seen: dict[str, tuple[float, float]] = {}
 
     def set_theme(self, theme: ThemeTokens) -> None:
@@ -50,12 +71,16 @@ class _BarsCanvas(QWidget):
         scale_mode: str,
         fixed_min: float,
         fixed_max: float,
+        threshold_badge: str = "",
+        any_alerted: bool = False,
     ) -> None:
         self._items = items
         self._orientation = orientation if orientation in ("vertical", "horizontal") else "vertical"
         self._scale_mode = scale_mode if scale_mode in ("auto", "fixed", "per_channel") else "auto"
         self._fixed_min = fixed_min
         self._fixed_max = fixed_max
+        self._threshold_badge = threshold_badge
+        self._any_alerted = any_alerted
         for item in items:
             if item.value is not None and math.isfinite(item.value):
                 lo, hi = self._seen.get(item.key, (item.value, item.value))
@@ -80,6 +105,7 @@ class _BarsCanvas(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         t = self._theme
         w, h = self.width(), self.height()
+        painter.fillRect(self.rect(), QColor(t.surface))
         if not self._items or w <= 8 or h <= 8:
             painter.end()
             return
@@ -97,39 +123,106 @@ class _BarsCanvas(QWidget):
             shared_hi = shared_lo + 1.0
         shared = (shared_lo, shared_hi)
 
+        # Prototype .bars-meta row: range tag on left, threshold badge pill on right.
+        meta_h = 18.0
+        self._paint_meta_row(painter, shared, meta_h)
+
         if self._orientation == "horizontal":
-            self._paint_horizontal(painter, shared)
+            self._paint_horizontal(painter, shared, top_offset=meta_h + 2.0)
         else:
-            self._paint_vertical(painter, shared)
+            self._paint_vertical(painter, shared, top_offset=meta_h + 2.0)
         painter.end()
 
-    def _paint_vertical(self, painter: QPainter, shared: tuple[float, float]) -> None:
+    def _paint_meta_row(
+        self, painter: QPainter, shared: tuple[float, float], meta_h: float
+    ) -> None:
+        t = self._theme
+        w = self.width()
+        unit = next((it.unit for it in self._items if it.unit), "")
+        u_suffix = f" {unit}" if unit else ""
+        if self._scale_mode == "fixed":
+            scale_text = f"{self._fixed_min:g}..{self._fixed_max:g}{u_suffix}"
+        elif self._scale_mode == "per_channel":
+            scale_text = f"Per-ch{u_suffix}"
+        else:
+            scale_text = f"{shared[0]:.3g}..{shared[1]:.3g}{u_suffix}"
+
+        painter.setFont(_mono_font(10, bold=False))
+        painter.setPen(QColor(t.muted))
+        painter.drawText(
+            QRectF(6.0, 2.0, w * 0.55, meta_h - 2.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            scale_text,
+        )
+
+        if self._threshold_badge:
+            painter.setFont(_mono_font(10, bold=True))
+            fm = painter.fontMetrics()
+            bw = fm.horizontalAdvance(self._threshold_badge) + 12.0
+            pill = QRectF(max(6.0, w - bw - 6.0), 2.0, bw, meta_h - 3.0)
+            col = QColor(t.red if self._any_alerted else t.soft)
+            border_col = QColor(t.red if self._any_alerted else t.line)
+            painter.setPen(QPen(border_col, 1.0))
+            painter.setBrush(QColor(t.cell))
+            painter.drawRoundedRect(pill, 2.0, 2.0)
+            painter.setPen(col)
+            painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._threshold_badge)
+
+    def _paint_vertical(
+        self, painter: QPainter, shared: tuple[float, float], *, top_offset: float
+    ) -> None:
         t = self._theme
         w, h = self.width(), self.height()
         n = len(self._items)
-        top_pad = 16.0
-        bottom_pad = 22.0
-        plot_h = max(12.0, h - top_pad - bottom_pad)
-        col_w = max(18.0, (w - 8.0) / n)
-        font = QFont()
-        font.setPixelSize(10)
-        painter.setFont(font)
+        has_axis = self._scale_mode != "per_channel"
+        axis_w = 26.0 if has_axis else 6.0
+        val_row_h = 14.0
+        lbl_row_h = 15.0
+        plot_top = top_offset + val_row_h + 2.0
+        plot_h = max(14.0, h - plot_top - lbl_row_h - 3.0)
+        area_x = axis_w + 2.0
+        area_w = max(24.0, w - area_x - 6.0)
+        gap = 5.0
+        col_w = max(10.0, (area_w - gap * max(0, n - 1)) / n)
 
+        # Y-axis ticks on left (hi, mid, lo).
+        if has_axis:
+            lo, hi = (
+                (self._fixed_min, self._fixed_max)
+                if self._scale_mode == "fixed"
+                else shared
+            )
+            mid = (lo + hi) * 0.5
+            painter.setFont(_mono_font(9, bold=False))
+            painter.setPen(QColor(t.wb_axis))
+            for val, y_pos in (
+                (hi, plot_top),
+                (mid, plot_top + plot_h * 0.5),
+                (lo, plot_top + plot_h),
+            ):
+                painter.drawText(
+                    QRectF(2.0, y_pos - 6.0, axis_w - 4.0, 12.0),
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                    f"{val:g}",
+                )
+
+        # Draw each vertical bar track, fill, top value, and bottom label.
+        all_thresholds: set[float] = set()
         for idx, item in enumerate(self._items):
             lo, hi = self._bounds_for(item, shared)
-            x0 = 4.0 + idx * col_w
-            bar_w = max(8.0, col_w * 0.62)
-            bar_x = x0 + (col_w - bar_w) / 2.0
-            track = QRectF(bar_x, top_pad, bar_w, plot_h)
+            x0 = area_x + idx * (col_w + gap)
+            track = QRectF(x0, plot_top, col_w, plot_h)
 
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(t.raised))
-            painter.drawRoundedRect(track, 2.0, 2.0)
+            painter.drawRect(track)
 
             zero_frac = max(0.0, min(1.0, (0.0 - lo) / (hi - lo)))
             zero_y = track.bottom() - zero_frac * track.height()
+            bar_color = QColor(t.red) if item.alerted else item.color
 
             if item.inactive_page is not None:
+                painter.setFont(_mono_font(9, bold=True))
                 painter.setPen(QColor(t.amber))
                 painter.drawText(track, Qt.AlignmentFlag.AlignCenter, "N/A")
             elif item.value is not None and math.isfinite(item.value):
@@ -137,65 +230,100 @@ class _BarsCanvas(QWidget):
                 val_y = track.bottom() - val_frac * track.height()
                 fill_top = min(zero_y, val_y)
                 fill_h = max(2.0, abs(val_y - zero_y))
-                painter.setBrush(item.color)
-                painter.drawRect(QRectF(bar_x, fill_top, bar_w, fill_h))
-                val_text = f"{item.value:.0f}" if item.digits <= 0 else f"{item.value:.{item.digits}f}"
-                painter.setPen(QColor(t.text))
-                painter.drawText(QRectF(x0, 0, col_w, top_pad), Qt.AlignmentFlag.AlignCenter, val_text)
-            else:
-                painter.setPen(QColor(t.muted))
-                painter.drawText(QRectF(x0, 0, col_w, top_pad), Qt.AlignmentFlag.AlignCenter, "--")
+                painter.setBrush(bar_color)
+                painter.drawRect(QRectF(x0, fill_top, col_w, fill_h))
 
-            # Bipolar zero line when range crosses zero.
+                val_text = f"{item.value:.0f}" if item.digits <= 0 else f"{item.value:.{item.digits}f}"
+                painter.setFont(_mono_font(10, bold=True))
+                painter.setPen(bar_color)
+                painter.drawText(
+                    QRectF(x0 - 2.0, top_offset, col_w + 4.0, val_row_h),
+                    Qt.AlignmentFlag.AlignCenter,
+                    val_text,
+                )
+            else:
+                painter.setFont(_mono_font(10, bold=False))
+                painter.setPen(QColor(t.muted))
+                painter.drawText(
+                    QRectF(x0, top_offset, col_w, val_row_h),
+                    Qt.AlignmentFlag.AlignCenter,
+                    "--",
+                )
+
+            # Prototype alert outline around the full track when tripped.
+            if item.alerted:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor(t.red), 1.2))
+                painter.drawRect(track.adjusted(0.5, 0.5, -0.5, -0.5))
+
             if lo < 0.0 < hi:
                 painter.setPen(QPen(QColor(t.muted), 1.0))
-                painter.drawLine(QPointF(bar_x - 2, zero_y), QPointF(bar_x + bar_w + 2, zero_y))
+                painter.drawLine(QPointF(x0, zero_y), QPointF(x0 + col_w, zero_y))
 
-            # Alert threshold dashed lines.
             for th in item.alert_thresholds:
-                if lo <= th <= hi:
-                    th_y = track.bottom() - ((th - lo) / (hi - lo)) * track.height()
-                    painter.setPen(QPen(QColor(t.red), 1.2, Qt.PenStyle.DashLine))
-                    painter.drawLine(QPointF(bar_x - 2, th_y), QPointF(bar_x + bar_w + 2, th_y))
+                all_thresholds.add(th)
 
-            # Channel label at bottom.
-            painter.setPen(QColor(t.soft))
-            short = item.label if len(item.label) <= 12 else item.label[:11] + "."
+            # Bottom compact channel label (CH 1..CH 6 or elided).
+            painter.setFont(_mono_font(9, bold=item.alerted))
+            painter.setPen(QColor(t.red if item.alerted else t.muted))
+            short = _short_bar_label(item.label)
+            elided = painter.fontMetrics().elidedText(
+                short, Qt.TextElideMode.ElideRight, int(col_w + gap)
+            )
             painter.drawText(
-                QRectF(x0, h - bottom_pad + 2, col_w, bottom_pad - 2),
+                QRectF(x0 - 2.0, plot_top + plot_h + 2.0, col_w + 4.0, lbl_row_h),
                 Qt.AlignmentFlag.AlignCenter,
-                short,
+                elided,
             )
 
-    def _paint_horizontal(self, painter: QPainter, shared: tuple[float, float]) -> None:
+        # Shared dashed red threshold line across the entire bar plot area.
+        if has_axis and all_thresholds:
+            lo, hi = (
+                (self._fixed_min, self._fixed_max)
+                if self._scale_mode == "fixed"
+                else shared
+            )
+            if hi > lo:
+                painter.setPen(QPen(QColor(t.red), 1.1, Qt.PenStyle.DashLine))
+                for th in sorted(all_thresholds):
+                    if lo <= th <= hi:
+                        th_y = plot_top + plot_h - ((th - lo) / (hi - lo)) * plot_h
+                        painter.drawLine(QPointF(area_x, th_y), QPointF(area_x + area_w, th_y))
+
+    def _paint_horizontal(
+        self, painter: QPainter, shared: tuple[float, float], *, top_offset: float
+    ) -> None:
         t = self._theme
         w, h = self.width(), self.height()
         n = len(self._items)
-        row_h = max(18.0, (h - 6.0) / n)
-        label_w = min(120.0, w * 0.34)
-        val_w = 56.0
+        avail_h = max(20.0, h - top_offset - 4.0)
+        row_h = max(16.0, avail_h / n)
+        label_w = min(130.0, w * 0.36)
+        val_w = 54.0
         bar_x = label_w + 6.0
         bar_w = max(20.0, w - bar_x - val_w - 6.0)
-        font = QFont()
-        font.setPixelSize(10)
-        painter.setFont(font)
 
         for idx, item in enumerate(self._items):
             lo, hi = self._bounds_for(item, shared)
-            y0 = 3.0 + idx * row_h
-            bh = min(14.0, max(6.0, row_h * 0.58))
+            y0 = top_offset + idx * row_h
+            bh = min(13.0, max(6.0, row_h * 0.56))
             by = y0 + (row_h - bh) / 2.0
             track = QRectF(bar_x, by, bar_w, bh)
+            bar_color = QColor(t.red) if item.alerted else item.color
 
-            painter.setPen(QColor(t.soft))
+            painter.setFont(_mono_font(10, bold=False))
+            painter.setPen(QColor(t.red if item.alerted else t.soft))
+            elided = painter.fontMetrics().elidedText(
+                item.label, Qt.TextElideMode.ElideRight, int(label_w)
+            )
             painter.drawText(
-                QRectF(4.0, y0, label_w, row_h),
+                QRectF(6.0, y0, label_w, row_h),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                item.label,
+                elided,
             )
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(t.raised))
-            painter.drawRoundedRect(track, 2.0, 2.0)
+            painter.drawRect(track)
 
             zero_frac = max(0.0, min(1.0, (0.0 - lo) / (hi - lo)))
             zero_x = track.left() + zero_frac * track.width()
@@ -203,29 +331,35 @@ class _BarsCanvas(QWidget):
             if item.inactive_page is not None:
                 painter.setPen(QColor(t.amber))
                 painter.drawText(
-                    QRectF(w - val_w - 2, y0, val_w, row_h),
+                    QRectF(w - val_w - 4, y0, val_w, row_h),
                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                     "N/A",
                 )
             elif item.value is not None and math.isfinite(item.value):
                 val_frac = max(0.0, min(1.0, (item.value - lo) / (hi - lo)))
                 val_x = track.left() + val_frac * track.width()
-                painter.setBrush(item.color)
+                painter.setBrush(bar_color)
                 painter.drawRect(QRectF(min(zero_x, val_x), by, max(2.0, abs(val_x - zero_x)), bh))
                 val_text = f"{item.value:.0f}" if item.digits <= 0 else f"{item.value:.{item.digits}f}"
-                painter.setPen(QColor(t.text))
+                painter.setFont(_mono_font(10, bold=True))
+                painter.setPen(bar_color)
                 painter.drawText(
-                    QRectF(w - val_w - 2, y0, val_w, row_h),
+                    QRectF(w - val_w - 4, y0, val_w, row_h),
                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                     val_text,
                 )
             else:
                 painter.setPen(QColor(t.muted))
                 painter.drawText(
-                    QRectF(w - val_w - 2, y0, val_w, row_h),
+                    QRectF(w - val_w - 4, y0, val_w, row_h),
                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                     "--",
                 )
+
+            if item.alerted:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor(t.red), 1.1))
+                painter.drawRect(track.adjusted(0.5, 0.5, -0.5, -0.5))
 
             if lo < 0.0 < hi:
                 painter.setPen(QPen(QColor(t.muted), 1.0))
@@ -233,7 +367,7 @@ class _BarsCanvas(QWidget):
             for th in item.alert_thresholds:
                 if lo <= th <= hi:
                     th_x = track.left() + ((th - lo) / (hi - lo)) * track.width()
-                    painter.setPen(QPen(QColor(t.red), 1.2, Qt.PenStyle.DashLine))
+                    painter.setPen(QPen(QColor(t.red), 1.1, Qt.PenStyle.DashLine))
                     painter.drawLine(QPointF(th_x, by - 2), QPointF(th_x, by + bh + 2))
 
 
@@ -269,8 +403,13 @@ class CombinedBarsWidgetCard(WidgetCardBase):
         self.set_alert_active(alert)
         alerts = self.spec.alerts
         items: list[_BarItem] = []
+        any_alerted = False
+        first_unit = ""
         for key in self.spec.ids:
             spec = ctx.catalog.get(key) if ctx.catalog is not None else None
+            unit = spec.unit if spec is not None else ""
+            if not first_unit and unit:
+                first_unit = unit
             inactive = (
                 ctx.catalog.inactive_dynamic_page(key, ctx.active_page_id)
                 if ctx.catalog is not None
@@ -287,18 +426,34 @@ class CombinedBarsWidgetCard(WidgetCardBase):
                 for rule in alerts
                 if rule.channel in ("*", key) and (num := parse_numeric(rule.value)) is not None
             )
+            item_alerted = (
+                inactive is None
+                and any(
+                    rule.channel in ("*", key) and eval_alert_rule(rule, val)
+                    for rule in alerts
+                )
+            )
+            any_alerted = any_alerted or item_alerted
             items.append(
                 _BarItem(
                     key=key,
                     label=spec.label if spec is not None else key,
-                    unit=spec.unit if spec is not None else "",
+                    unit=unit,
                     digits=spec.digits if spec is not None else 2,
                     value=numeric,
                     color=ctx.theme.trace_color(ctx.colors.get(key)),
                     inactive_page=inactive,
                     alert_thresholds=thresholds,
+                    alerted=item_alerted,
                 )
             )
+
+        badge = ""
+        if alerts:
+            r0 = alerts[0]
+            u_sfx = f" {first_unit}" if first_unit else ""
+            badge = f"{r0.op} {r0.value}{u_sfx}"
+
         opts = self.spec.options
         self._canvas.set_state(
             items=tuple(items),
@@ -306,4 +461,6 @@ class CombinedBarsWidgetCard(WidgetCardBase):
             scale_mode=str(opts.get("scaleMode", opts.get("scale_mode", "auto"))),
             fixed_min=float(opts.get("min", 0.0)),
             fixed_max=float(opts.get("max", 100.0)),
+            threshold_badge=badge,
+            any_alerted=any_alerted,
         )

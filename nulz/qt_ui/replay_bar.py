@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 from tools.can_dashboard.controller import format_replay_time
 from tools.can_dashboard.events import EventRecord
 from tools.can_dashboard.qt_ui.icons import render_icon
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
 from tools.can_dashboard.replay import SPEEDS
 
 
@@ -72,8 +72,8 @@ class ReplayScrubber(QWidget):
         self.update()
 
     def _track_rect(self) -> QRectF:
-        pad = 8.0
-        return QRectF(pad, 16.0, max(1.0, self.width() - 2 * pad), 6.0)
+        pad = 6.0
+        return QRectF(pad, 6.0, max(1.0, self.width() - 2 * pad), 6.0)
 
     def _time_to_x(self, t: float) -> float:
         rect = self._track_rect()
@@ -90,7 +90,7 @@ class ReplayScrubber(QWidget):
         return frac * self._duration
 
     def _pin_at(self, pos: QPointF) -> EventRecord | None:
-        if self._duration <= 0.0 or pos.y() > 18.0:
+        if self._duration <= 0.0 or pos.y() < 12.0:
             return None
         best: EventRecord | None = None
         best_dist = 7.0
@@ -111,7 +111,7 @@ class ReplayScrubber(QWidget):
         # Base track.
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(t.raised))
-        painter.drawRoundedRect(track, 3.0, 3.0)
+        painter.drawRoundedRect(track, 2.0, 2.0)
 
         # Loop IN..OUT overlay.
         if self._duration > 0.0 and (self._loop_in is not None or self._loop_out is not None):
@@ -120,34 +120,33 @@ class ReplayScrubber(QWidget):
             x0 = self._time_to_x(in_t)
             x1 = self._time_to_x(out_t)
             loop_color = QColor(t.cyan)
-            loop_color.setAlpha(70)
+            loop_color.setAlpha(65)
             painter.setBrush(loop_color)
-            painter.drawRoundedRect(QRectF(x0, track.top(), max(2.0, x1 - x0), track.height()), 2.0, 2.0)
+            painter.drawRect(QRectF(x0, track.top(), max(2.0, x1 - x0), track.height()))
+            painter.setPen(QPen(QColor(t.cyan), 1.2))
+            painter.drawLine(QPointF(x0, track.top() - 1.0), QPointF(x0, track.bottom() + 1.0))
+            painter.drawLine(QPointF(x1, track.top() - 1.0), QPointF(x1, track.bottom() + 1.0))
 
         # Progress fill.
         pos_x = self._time_to_x(self._position)
-        painter.setBrush(QColor(t.cyan))
-        painter.drawRoundedRect(
-            QRectF(track.left(), track.top(), max(0.0, pos_x - track.left()), track.height()),
-            3.0,
-            3.0,
-        )
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(t.line))
+        painter.drawRect(QRectF(track.left(), track.top(), max(0.0, pos_x - track.left()), track.height()))
 
-        # Event pins above track.
+        # Prototype rectangular playhead thumb.
+        painter.setBrush(QColor(t.cyan))
+        painter.drawRoundedRect(QRectF(pos_x - 2.5, track.top() - 3.0, 5.0, track.height() + 6.0), 1.5, 1.5)
+
+        # Event rail ticks along lower track (matches prototype .event-rail).
+        rail_y = track.bottom() + 6.0
+        painter.setPen(QPen(QColor(t.thin), 1.0))
+        painter.drawLine(QPointF(track.left(), rail_y), QPointF(track.right(), rail_y))
         if self._duration > 0.0:
             for ev in self._events:
                 px = self._time_to_x(ev.time)
                 col = event_color(ev.kind, t)
-                painter.setPen(QPen(col, 1.5))
-                painter.drawLine(QPointF(px, 5.0), QPointF(px, track.top()))
-                painter.setBrush(col)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.drawEllipse(QPointF(px, 5.0), 3.0, 3.0)
-
-        # Playhead knob.
-        painter.setBrush(QColor(t.text))
-        painter.setPen(QPen(QColor(t.cyan), 1.5))
-        painter.drawEllipse(QPointF(pos_x, track.center().y()), 5.0, 5.0)
+                painter.setPen(QPen(col, 2.0))
+                painter.drawLine(QPointF(px, rail_y - 4.0), QPointF(px, rail_y + 4.0))
         painter.end()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
@@ -208,65 +207,81 @@ class ReplayTransportBar(QFrame):
         outer.setSpacing(3)
 
         top = QHBoxLayout()
-        top.setSpacing(6)
+        top.setSpacing(4)
 
         self.play_btn = QToolButton()
+        self.play_btn.setFixedSize(24, 24)
         self.play_btn.setToolTip("Play / Pause (Space)")
         self.play_btn.clicked.connect(self.play_toggled.emit)
         top.addWidget(self.play_btn)
 
-        self.loop_btn = QToolButton()
-        self.loop_btn.setToolTip("Toggle loop region")
-        self.loop_btn.setCheckable(True)
-        self.loop_btn.clicked.connect(self.loop_toggled.emit)
-        top.addWidget(self.loop_btn)
-
-        self.in_btn = QToolButton()
-        self.in_btn.setText("IN")
-        self.in_btn.setToolTip("Set loop IN point (I)")
-        self.in_btn.clicked.connect(self.mark_in_clicked.emit)
-        top.addWidget(self.in_btn)
-
-        self.out_btn = QToolButton()
-        self.out_btn.setText("OUT")
-        self.out_btn.setToolTip("Set loop OUT point (O)")
-        self.out_btn.clicked.connect(self.mark_out_clicked.emit)
-        top.addWidget(self.out_btn)
-
         self.speed_combo = QComboBox()
+        self.speed_combo.setFixedHeight(24)
         for spd in SPEEDS:
             self.speed_combo.addItem(f"{spd:g}x", spd)
         self.speed_combo.setCurrentIndex(SPEEDS.index(1.0))
         self.speed_combo.currentIndexChanged.connect(self._on_speed_index)
         top.addWidget(self.speed_combo)
 
+        top.addSpacing(4)
+
+        self.loop_btn = QToolButton()
+        self.loop_btn.setFixedSize(24, 24)
+        self.loop_btn.setToolTip("Toggle loop region")
+        self.loop_btn.setCheckable(True)
+        self.loop_btn.clicked.connect(self.loop_toggled.emit)
+        top.addWidget(self.loop_btn)
+
+        self.in_btn = QToolButton()
+        self.in_btn.setFixedHeight(24)
+        self.in_btn.setText("IN")
+        self.in_btn.setToolTip("Set loop IN point (I)")
+        self.in_btn.clicked.connect(self.mark_in_clicked.emit)
+        top.addWidget(self.in_btn)
+
+        self.out_btn = QToolButton()
+        self.out_btn.setFixedHeight(24)
+        self.out_btn.setText("OUT")
+        self.out_btn.setToolTip("Set loop OUT point (O)")
+        self.out_btn.clicked.connect(self.mark_out_clicked.emit)
+        top.addWidget(self.out_btn)
+
+        self.region_label = QLabel("")
+        self.region_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
+        top.addWidget(self.region_label)
+
+        top.addSpacing(4)
+
         self.events_btn = QToolButton()
-        self.events_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.events_btn.setText("Events")
+        self.events_btn.setFixedSize(24, 24)
+        self.events_btn.setToolTip("Recorded events")
         self.events_btn.clicked.connect(self.events_clicked.emit)
         top.addWidget(self.events_btn)
 
         self.export_btn = QToolButton()
-        self.export_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.export_btn.setText("Export Loop")
+        self.export_btn.setFixedSize(24, 24)
+        self.export_btn.setToolTip("Export loop interval")
         self.export_btn.clicked.connect(self.export_clicked.emit)
         top.addWidget(self.export_btn)
 
-        self.open_btn = QToolButton()
-        self.open_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.open_btn.setText("Open")
-        self.open_btn.clicked.connect(self.open_file_clicked.emit)
-        top.addWidget(self.open_btn)
+        top.addStretch(1)
 
         self.file_label = QLabel("")
-        self.file_label.setProperty("role", "muted")
-        top.addWidget(self.file_label, 1)
+        self.file_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
+        top.addWidget(self.file_label)
 
         self.note_label = QLabel("")
         self.note_label.setProperty("role", "muted")
         top.addWidget(self.note_label)
 
-        self.time_label = QLabel("0:00.0 / 0:00.0")
+        self.open_btn = QToolButton()
+        self.open_btn.setFixedSize(24, 24)
+        self.open_btn.setToolTip("Open recording file")
+        self.open_btn.clicked.connect(self.open_file_clicked.emit)
+        top.addWidget(self.open_btn)
+
+        self.time_label = QLabel("00:00.0 / 00:00.0")
+        self.time_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px; font-weight: 600;")
         top.addWidget(self.time_label)
 
         outer.addLayout(top)
@@ -332,8 +347,14 @@ class ReplayTransportBar(QFrame):
 
         self.file_label.setText(filename)
         self.note_label.setText(note)
+        if loop_in is not None or loop_out is not None:
+            a = format_replay_time(0.0 if loop_in is None else loop_in)
+            b = format_replay_time(duration if loop_out is None else loop_out)
+            self.region_label.setText(f"{a}-{b}")
+        else:
+            self.region_label.setText("")
         self.time_label.setText(f"{format_replay_time(position)} / {format_replay_time(duration)}")
-        self.events_btn.setText(f"Events ({len(events)})" if events else "Events")
+        self.events_btn.setToolTip(f"Recorded events ({len(events)})" if events else "Recorded events")
         self._refresh_icons()
         self.scrubber.set_state(
             duration=duration,

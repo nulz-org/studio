@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPushButton,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -62,10 +63,17 @@ from tools.can_dashboard.qt_ui.grid import (
     WidgetFactoryRegistry,
     WidgetRenderContext,
     WorkspaceArea,
+    WorkspaceTabBar,
 )
-from tools.can_dashboard.qt_ui.icons import render_icon
+from tools.can_dashboard.qt_ui.icons import render_icon, render_pixmap
 from tools.can_dashboard.qt_ui.replay_bar import ReplayTransportBar
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens, apply_theme, theme_tokens
+from tools.can_dashboard.qt_ui.theme import (
+    DARK_THEME,
+    MONO_CSS,
+    ThemeTokens,
+    apply_theme,
+    theme_tokens,
+)
 from tools.can_dashboard.qt_ui.widgets import register_telemetry_widgets
 from tools.can_dashboard.workspace import (
     TabSpec,
@@ -76,7 +84,7 @@ from tools.can_dashboard.workspace import (
 
 
 class ProtocolFooter(QFrame):
-    """Compact 1-row/2-row protocol status footer with expandable health counter strip."""
+    """Compact 1-row/2-row protocol status bar matching the prototype's protocol-bar."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -85,34 +93,44 @@ class ProtocolFooter(QFrame):
         self._expanded = False
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(10, 4, 10, 4)
-        outer.setSpacing(4)
+        outer.setContentsMargins(10, 3, 10, 3)
+        outer.setSpacing(3)
 
         row1 = QHBoxLayout()
-        row1.setSpacing(10)
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(8)
 
-        self.status_badge = QLabel("STOPPED")
-        self.status_badge.setProperty("role", "chip")
+        self.status_badge = QLabel("\u25cf OFF")
+        self.status_badge.setTextFormat(Qt.TextFormat.RichText)
         row1.addWidget(self.status_badge)
 
+        self._sep = QFrame(self)
+        self._sep.setFrameShape(QFrame.Shape.VLine)
+        self._sep.setFixedSize(1, 13)
+        row1.addWidget(self._sep)
+
+        self._health_icon = QLabel(self)
+        self._health_icon.setFixedSize(12, 12)
+        row1.addWidget(self._health_icon)
+
         self.meta_label = QLabel("")
-        self.meta_label.setProperty("role", "muted")
+        self.meta_label.setTextFormat(Qt.TextFormat.RichText)
+        self.meta_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 10px;")
         row1.addWidget(self.meta_label, 1)
 
-        self.record_label = QLabel("")
-        self.record_label.setProperty("role", "muted")
-        row1.addWidget(self.record_label)
-
         self.health_btn = QToolButton(self)
-        self.health_btn.setFixedSize(22, 22)
+        self.health_btn.setObjectName("HealthToggleBtn")
+        self.health_btn.setFixedSize(20, 20)
         self.health_btn.setCheckable(True)
-        self.health_btn.setToolTip("Toggle protocol health counters")
+        self.health_btn.setToolTip("Protocol health")
         self.health_btn.toggled.connect(self.set_expanded)
         row1.addWidget(self.health_btn)
         outer.addLayout(row1)
 
         self.health_row = QLabel("")
-        self.health_row.setProperty("role", "muted")
+        self.health_row.setStyleSheet(
+            f"font-family: {MONO_CSS}; font-size: 10px; padding-top: 3px;"
+        )
         self.health_row.setVisible(False)
         outer.addWidget(self.health_row)
 
@@ -120,7 +138,15 @@ class ProtocolFooter(QFrame):
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
-        self.health_btn.setIcon(render_icon("health", theme.soft, 14))
+        self._sep.setStyleSheet(f"background-color: {theme.line}; border: none;")
+        self._health_icon.setPixmap(render_pixmap("health", theme.cyan, 12))
+        self.health_btn.setIcon(
+            render_icon("down", theme.cyan if self._expanded else theme.soft, 11)
+        )
+        self.health_row.setStyleSheet(
+            f"color: {theme.muted}; font-family: {MONO_CSS}; font-size: 10px; "
+            f"border-top: 1px solid {theme.thin}; padding-top: 3px;"
+        )
 
     def set_expanded(self, expanded: bool) -> None:
         self._expanded = bool(expanded)
@@ -128,6 +154,9 @@ class ProtocolFooter(QFrame):
         self.health_btn.blockSignals(True)
         self.health_btn.setChecked(self._expanded)
         self.health_btn.blockSignals(False)
+        self.health_btn.setIcon(
+            render_icon("down", self._theme.cyan if self._expanded else self._theme.soft, 11)
+        )
 
     @property
     def expanded(self) -> bool:
@@ -141,21 +170,61 @@ class ProtocolFooter(QFrame):
         raw_record_status: str,
         control_status: str,
         feed_status: str,
+        source_short: str = "CAN",
+        can_id: int = 0x6F0,
+        ui_rate: int = 20,
+        page_label: str = "DEFAULT",
+        profile_id: int | None = None,
+        profile_crc: int | None = None,
+        in_replay: bool = False,
+        demo: bool = False,
     ) -> None:
-        color = self._theme.role_color(view.status.role)
-        self.status_badge.setText(view.status.label)
-        self.status_badge.setStyleSheet(
-            f"color: {color}; border: 1px solid {color}; border-radius: 3px; "
-            f"padding: 2px 6px; font-size: 11px; font-weight: 600;"
+        t = self._theme
+        if in_replay:
+            short, tone = "FILE", "amber"
+        elif demo and view.source_active:
+            short, tone = "DEMO", "amber"
+        elif not view.source_active:
+            short, tone = "OFF", "red"
+        else:
+            short, tone = "CAN", view.status.role
+        color = t.role_color(tone)
+        self.status_badge.setText(
+            f'<span style="color:{color};font-family:{MONO_CSS};font-size:10px;font-weight:700;">'
+            f'\u25cf {short}</span>'
         )
-        summary = f"{view.schema_text}  ·  {view.rate_text}  ·  {view.loss_text}"
-        self.meta_label.setText(summary)
+        sep = f'<span style="color:{t.muted};"> \u00b7 </span>'
+        prof_part = (
+            f"v2/P{profile_id} <b style='color:{t.soft}'>0x{profile_crc:04X}</b>"
+            if profile_id is not None and profile_crc is not None
+            else view.schema_text
+        )
+        rate_short = view.rate_text.replace("Groups: ", "").replace(" | Frames: ", "/").replace(" Hz/", "/")
+        health_map = dict(view.health.items())
+        err_cnt = health_map.get("errors", health_map.get("err", health_map.get("malformed", 0)))
+        ui_text = f"{ui_rate} Hz" if view.source_active else ("paused" if in_replay else "idle")
+        html = (
+            f'<span style="color:{t.cyan};">{source_short}</span>'
+            f'{sep}<span style="color:{t.muted};">500k</span>'
+            f'{sep}<span style="color:{t.muted};">{prof_part}</span>'
+            f'{sep}<span style="color:{t.muted};">Pg <b style="color:{t.soft};">{page_label}</b></span>'
+            f'{sep}<span style="color:{t.muted};"><b style="color:{t.soft};">{rate_short}</b></span>'
+            f'{sep}<span style="color:{t.muted};">UI <b style="color:{t.soft};">{ui_text}</b></span>'
+            f'{sep}<span style="color:{t.muted};">Err <b style="color:{t.soft};">{err_cnt}</b></span>'
+            f'{sep}<span style="color:{t.muted};">ID <b style="color:{t.soft};">0x{can_id:03X}</b></span>'
+        )
+        self.meta_label.setText(html)
         self.meta_label.setToolTip(
-            f"{summary}\n{control_status}\n{feed_status}\n{record_status} | {raw_record_status}"
+            f"{view.status.label} | {source_short} · 500k · ID 0x{can_id:03X}\n"
+            f"{view.schema_text} · {view.rate_text} · {view.loss_text}\n"
+            f"Control: {control_status} · Feed: {feed_status}\n"
+            f"{record_status} | {raw_record_status}"
         )
-        self.record_label.setText(f"{record_status} · {raw_record_status}")
-        health_parts = [f"{k}={v}" for k, v in view.health.items()]
-        self.health_row.setText("  ·  ".join(health_parts))
+        health_parts = [f"{k} {v}" for k, v in view.health.items()]
+        health_parts.append(f"ctrl {control_status}")
+        health_parts.append(f"feed {feed_status}")
+        health_parts.append(f"{record_status}")
+        self.health_row.setText("  \u00b7  ".join(health_parts))
 
 
 class ToastStack(QWidget):
@@ -173,8 +242,9 @@ class ToastStack(QWidget):
     def push(self, message: str, *, duration_ms: int = 3200) -> None:
         frame = QFrame(self)
         frame.setObjectName("ToastItem")
+        frame.setMinimumHeight(28)
         box = QHBoxLayout(frame)
-        box.setContentsMargins(10, 6, 10, 6)
+        box.setContentsMargins(10, 5, 10, 5)
         lbl = QLabel(message, frame)
         lbl.setWordWrap(True)
         box.addWidget(lbl)
@@ -183,6 +253,7 @@ class ToastStack(QWidget):
         self.reposition()
 
         def _remove() -> None:
+            frame.hide()
             frame.setParent(None)
             frame.deleteLater()
             if self._layout.count() <= 1:
@@ -196,11 +267,13 @@ class ToastStack(QWidget):
         parent = self.parentWidget()
         if parent is None:
             return
-        width = min(380, max(240, parent.width() // 3))
+        width = min(360, max(240, parent.width() // 3))
         self.setFixedWidth(width)
-        self.adjustSize()
+        self._layout.activate()
+        hint_h = max(32, self.sizeHint().height())
+        self.resize(width, hint_h)
         x = max(12, parent.width() - self.width() - 16)
-        y = max(48, parent.height() - self.height() - 48)
+        y = max(48, parent.height() - self.height() - 36)
         self.move(x, y)
         self.raise_()
 
@@ -302,27 +375,35 @@ class DashboardMainWindow(QMainWindow):
     def theme(self) -> ThemeTokens:
         return self._theme
 
+    def _make_vdivider(self) -> QFrame:
+        div = QFrame(self)
+        div.setFrameShape(QFrame.Shape.VLine)
+        div.setFixedSize(1, 15)
+        self._dividers.append(div)
+        return div
+
     def _build_ui(self) -> None:
+        self._dividers: list[QFrame] = []
         central = QWidget(self)
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
-        # Compact icon-only top bar.
+        # Compact 30px prototype top bar.
         self.top_bar = QFrame(self)
         self.top_bar.setObjectName("TopBar")
+        self.top_bar.setFixedHeight(30)
         top = QHBoxLayout(self.top_bar)
-        top.setContentsMargins(10, 5, 10, 5)
-        top.setSpacing(6)
+        top.setContentsMargins(10, 2, 10, 2)
+        top.setSpacing(4)
 
         self.connect_btn = self._icon_button("Connect / Disconnect (F5)", self.toggle_connect)
         self.stream_btn = self._icon_button("Start / Stop Stream (F6)", self.toggle_stream)
         self.rec_btn = self._icon_button("Start / Stop Recording (F9)", self.toggle_record)
         self.mark_btn = self._icon_button("Set Manual Marker (M)", self.mark_now)
         self.replay_btn = self._icon_button("Switch Replay / Live (Alt+R)", self.toggle_replay_mode)
-        self.channels_btn = self._icon_button("Toggle Channel Catalog (Ctrl+K)", self.toggle_channel_catalog)
-        self.dyn_page_btn = self._icon_button("ECU Dynamic Page (Alt+P)", self.open_dynamic_page_dialog)
+        self.settings_btn = self._icon_button("Settings (Ctrl+,)", self.open_settings_dialog)
 
         for btn in (
             self.connect_btn,
@@ -330,34 +411,58 @@ class DashboardMainWindow(QMainWindow):
             self.rec_btn,
             self.mark_btn,
             self.replay_btn,
-            self.channels_btn,
-            self.dyn_page_btn,
+            self.settings_btn,
         ):
             top.addWidget(btn)
 
-        self.source_badge = QLabel("DISCONNECTED")
-        self.source_badge.setProperty("role", "chip")
+        top.addSpacing(6)
+        top.addWidget(self._make_vdivider())
+        top.addSpacing(6)
+
+        self.source_badge = QLabel("\u25cf DISCONNECTED")
+        self.source_badge.setTextFormat(Qt.TextFormat.RichText)
         top.addWidget(self.source_badge)
 
+        top.addSpacing(6)
+        top.addWidget(self._make_vdivider())
+        top.addSpacing(6)
+
+        self.brand_label = QLabel("VQ HR / SH7058")
+        self.brand_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
+        top.addWidget(self.brand_label)
+
+        top.addStretch(1)
+
         self.map_badge = QLabel("MAP --")
-        self.map_badge.setProperty("role", "chip")
+        self.map_badge.setTextFormat(Qt.TextFormat.RichText)
         top.addWidget(self.map_badge)
 
         self.schema_warn_badge = QLabel("SCHEMA MISMATCH")
-        self.schema_warn_badge.setProperty("role", "chip")
+        self.schema_warn_badge.setTextFormat(Qt.TextFormat.RichText)
         self.schema_warn_badge.hide()
+        top.addSpacing(6)
         top.addWidget(self.schema_warn_badge)
 
         self._top_bar_layout = top
         self._topbar_ext_anchor_index = top.count()
-        top.addStretch(1)
 
-        self.clock_label = QLabel("0:00.0")
-        self.clock_label.setProperty("role", "muted")
+        top.addSpacing(10)
+        self.trc_badge = QLabel("TRC")
+        self.trc_badge.hide()
+        top.addWidget(self.trc_badge)
+
+        self.clock_icon_label = QLabel(self)
+        self.clock_icon_label.setFixedSize(13, 13)
+        top.addSpacing(4)
+        top.addWidget(self.clock_icon_label)
+
+        self.clock_title_label = QLabel("SESSION")
+        top.addSpacing(2)
+        top.addWidget(self.clock_title_label)
+
+        self.clock_label = QLabel("00:00")
+        top.addSpacing(2)
         top.addWidget(self.clock_label)
-
-        self.settings_btn = self._icon_button("Settings (Ctrl+,)", self.open_settings_dialog)
-        top.addWidget(self.settings_btn)
         main_layout.addWidget(self.top_bar)
 
         # Replay transport bar (hidden in live mode).
@@ -374,16 +479,27 @@ class DashboardMainWindow(QMainWindow):
         self.replay_bar.open_file_clicked.connect(self.open_replay_file_dialog)
         main_layout.addWidget(self.replay_bar)
 
+        # Signal-nav tab strip spans full width above the left docks + grid (matches prototype).
+        self.tab_bar = WorkspaceTabBar(self)
+        self.channels_btn = QPushButton("Channels", self.tab_bar)
+        self.channels_btn.setObjectName("DockToolBtn")
+        self.channels_btn.setToolTip("Toggle Channel Catalog (Ctrl+K)")
+        self.channels_btn.clicked.connect(self.toggle_channel_catalog)
+        self.tab_bar.add_tool_button(self.channels_btn)
+        main_layout.addWidget(self.tab_bar)
+
         # Center workspace area + extensible DockHost.
-        self.workspace_area = WorkspaceArea(self.factory_registry, self)
+        self.workspace_area = WorkspaceArea(
+            self.factory_registry, self, tab_bar=self.tab_bar
+        )
         self.workspace_area.load_preset_requested.connect(self.open_presets_dialog)
         self.workspace_area.new_tab_requested.connect(self.new_tab)
-        self.workspace_area.tab_bar.tab_selected.connect(self.select_tab)
-        self.workspace_area.tab_bar.tab_reordered.connect(self.reorder_tab)
-        self.workspace_area.tab_bar.rename_tab_requested.connect(self.rename_tab)
-        self.workspace_area.tab_bar.duplicate_tab_requested.connect(self.duplicate_tab)
-        self.workspace_area.tab_bar.delete_tab_requested.connect(self.delete_tab)
-        self.workspace_area.tab_bar.add_widget_requested.connect(lambda: self.open_widget_editor(None))
+        self.tab_bar.tab_selected.connect(self.select_tab)
+        self.tab_bar.tab_reordered.connect(self.reorder_tab)
+        self.tab_bar.rename_tab_requested.connect(self.rename_tab)
+        self.tab_bar.duplicate_tab_requested.connect(self.duplicate_tab)
+        self.tab_bar.delete_tab_requested.connect(self.delete_tab)
+        self.tab_bar.add_widget_requested.connect(lambda: self.open_widget_editor(None))
 
         canvas = self.workspace_area.canvas
         canvas.layout_committed.connect(self._on_grid_layout_committed)
@@ -395,6 +511,7 @@ class DashboardMainWindow(QMainWindow):
         canvas.widget_options_updated.connect(self._on_widget_options_updated)
         canvas.color_pick_requested.connect(self.open_channel_color_picker)
         canvas.plot_seek_requested.connect(self._on_replay_seek)
+        canvas.add_widget_requested.connect(lambda: self.open_widget_editor(None))
 
         self.dock_host = DockHost(
             self.workspace_area,
@@ -408,7 +525,7 @@ class DashboardMainWindow(QMainWindow):
         self.channel_dock.channel_add_requested.connect(self.add_channel_widget)
         self.channel_dock.virtuals_requested.connect(self.open_virtuals_dialog)
         self.channel_dock.dynamic_page_requested.connect(self.open_dynamic_page_dialog)
-        self.channel_dock.close_requested.connect(lambda: self.dock_host.set_dock_visible("channels", False))
+        self.channel_dock.close_requested.connect(self._hide_channel_catalog)
         self.dock_host.register_dock_widget("channels", self.channel_dock, visible=False)
         main_layout.addWidget(self.dock_host, 1)
 
@@ -421,10 +538,19 @@ class DashboardMainWindow(QMainWindow):
 
     def _icon_button(self, tooltip: str, slot: Callable[[], None]) -> QToolButton:
         btn = QToolButton(self)
-        btn.setFixedSize(28, 26)
+        btn.setObjectName("IconBarBtn")
+        btn.setFixedSize(24, 24)
         btn.setToolTip(tooltip)
         btn.clicked.connect(slot)
         return btn
+
+    def _hide_channel_catalog(self) -> None:
+        self.dock_host.set_dock_visible("channels", False)
+        self._refresh_top_icons()
+
+    def add_tabbar_tool_button(self, widget: QWidget, *, prepend: bool = True) -> None:
+        """Mount an extension dock toggle button into the right side of the tab bar."""
+        self.tab_bar.add_tool_button(widget, prepend=prepend)
 
     def _build_menubar(self) -> None:
         mb = self.menuBar()
@@ -638,27 +764,59 @@ class DashboardMainWindow(QMainWindow):
         interval = max(16, round(1000 / max(1, int(rate_hz))))
         self._paint_timer.setInterval(interval)
 
+    def _set_btn_prop(self, widget: QWidget, prop: str, value: str) -> None:
+        if widget.property(prop) != value:
+            widget.setProperty(prop, value)
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
+
     def _refresh_top_icons(self) -> None:
         t = self._theme
         connected = self.controller.source_is_active() and self.controller.player is None
         recording = self.controller.recorder is not None
         in_replay = self.controller.player is not None
-        streaming = self.controller.stream_command == "stop"
+        streaming = self.controller.stream_command == "stop" and connected
+        conn_active = connected and not self._demo
 
         self.connect_btn.setIcon(
-            render_icon("plug" if connected else "plugOff", t.green if connected else t.soft, 16)
+            render_icon("plug" if connected else "plugOff", t.green if conn_active else t.soft, 14)
         )
+        self._set_btn_prop(self.connect_btn, "state", "conn" if conn_active else "")
+
         self.stream_btn.setIcon(
-            render_icon("streamStop" if streaming else "streamPlay", t.cyan if streaming else t.soft, 15)
+            render_icon("streamStop" if streaming else "streamPlay", t.cyan if streaming else t.soft, 14)
         )
-        self.rec_btn.setIcon(render_icon("rec", t.red if recording else t.soft, 15))
-        self.mark_btn.setIcon(render_icon("mark", t.amber if recording else t.muted, 15))
-        self.replay_btn.setIcon(render_icon("replay", t.cyan if in_replay else t.soft, 16))
-        self.channels_btn.setIcon(
-            render_icon("channels", t.cyan if self.dock_host.is_dock_visible("channels") else t.soft, 16)
+        self._set_btn_prop(self.stream_btn, "state", "stream" if streaming else "")
+
+        self.rec_btn.setIcon(render_icon("rec", t.red if recording else t.soft, 14))
+        self._set_btn_prop(self.rec_btn, "state", "rec" if recording else "")
+
+        self.mark_btn.setIcon(render_icon("mark", t.amber if recording else t.muted, 14))
+
+        self.replay_btn.setIcon(render_icon("replay", t.amber if in_replay else t.soft, 14))
+        self._set_btn_prop(self.replay_btn, "state", "replay" if in_replay else "")
+
+        self.settings_btn.setIcon(render_icon("gear", t.soft, 14))
+
+        ch_open = self.dock_host.is_dock_visible("channels")
+        self.channels_btn.setIcon(render_icon("channels", t.cyan if ch_open else t.soft, 13))
+        self._set_btn_prop(self.channels_btn, "active", "true" if ch_open else "false")
+
+        self.clock_icon_label.setPixmap(render_pixmap("clock", t.soft, 13))
+        self.brand_label.setStyleSheet(
+            f"color: {t.muted}; font-family: {MONO_CSS}; font-size: 11px;"
         )
-        self.dyn_page_btn.setIcon(render_icon("dynPage", t.soft, 16))
-        self.settings_btn.setIcon(render_icon("gear", t.soft, 16))
+        self.trc_badge.setStyleSheet(
+            f"color: {t.amber}; font-family: {MONO_CSS}; font-size: 11px; font-weight: 700;"
+        )
+        self.clock_title_label.setStyleSheet(
+            f"color: {t.soft}; font-family: {MONO_CSS}; font-size: 11px;"
+        )
+        self.clock_label.setStyleSheet(
+            f"color: {t.text}; font-family: {MONO_CSS}; font-size: 11px; font-weight: 700;"
+        )
+        for div in self._dividers:
+            div.setStyleSheet(f"background-color: {t.line}; border: none;")
 
     def _start_initial_source(self) -> None:
         if self.plan.replay is not None:
@@ -700,34 +858,46 @@ class DashboardMainWindow(QMainWindow):
         self.rec_btn.setEnabled(not in_replay)
         self.mark_btn.setEnabled(recording and not in_replay)
 
-        src_color = t.role_color(view.status.role)
+        if in_replay:
+            src_label, dot_color, text_color = "REPLAY", t.amber, t.amber
+        elif self._demo and connected:
+            src_label, dot_color, text_color = "DEMO", t.green, t.text
+        elif not connected:
+            src_label, dot_color, text_color = "DISCONNECTED", t.red, t.red
+        elif self._ack:
+            src_label, dot_color, text_color = "CONNECTED", t.green, t.text
+        else:
+            src_label, dot_color, text_color = "LISTEN-ONLY", t.amber, t.text
+
         self.source_badge.setText(
-            f"REPLAY · {self.controller.player.timeline.kind}"
-            if in_replay
-            else f"DEMO · 0x{self._can_id:03X}"
-            if self._demo and connected
-            else f"{self._channel} · 0x{self._can_id:03X}"
-            if connected
-            else view.status.label
-        )
-        self.source_badge.setStyleSheet(
-            f"color: {src_color}; border: 1px solid {src_color}; border-radius: 3px; "
-            f"padding: 2px 6px; font-size: 11px; font-weight: 600;"
+            f'<span style="color:{dot_color};font-size:11px;">\u25cf</span> '
+            f'<span style="color:{text_color};font-family:{MONO_CSS};font-size:11px;font-weight:600;">'
+            f'{src_label}</span>'
         )
 
         sel_map = self.controller.model.selected_map
-        self.map_badge.setText(f"MAP {sel_map}" if sel_map is not None else "MAP --")
+        map_val = str(sel_map) if sel_map is not None else "--"
+        self.map_badge.setText(
+            f'<span style="color:{t.muted};font-family:{MONO_CSS};font-size:11px;">MAP</span> '
+            f'<b style="color:{t.text};font-family:{MONO_CSS};font-size:11px;">{map_val}</b>'
+        )
+
         mismatch = view.status.label == "SCHEMA MISMATCH"
         self.schema_warn_badge.setVisible(mismatch)
         if mismatch:
-            self.schema_warn_badge.setStyleSheet(
-                f"color: {t.red}; border: 1px solid {t.red}; border-radius: 3px; "
-                f"padding: 2px 6px; font-size: 11px; font-weight: 600;"
+            self.schema_warn_badge.setText(
+                f'<span style="color:{t.red};font-family:{MONO_CSS};font-size:11px;font-weight:700;">'
+                f'SCHEMA MISMATCH</span>'
             )
+
+        show_trc = recording and self.controller.settings.record_trc
+        self.trc_badge.setVisible(show_trc)
 
         if in_replay:
             player = self.controller.player
-            self.clock_label.setText(format_replay_time(player.position))
+            sec = max(0, int(player.position))
+            self.clock_title_label.setText("SESSION")
+            self.clock_label.setText(f"{sec // 60:02d}:{sec % 60:02d}")
             self.replay_bar.show()
             self.replay_bar.sync(
                 filename=player.timeline.path.name,
@@ -745,15 +915,30 @@ class DashboardMainWindow(QMainWindow):
             self.replay_bar.hide()
             if self._session_started_mono is None:
                 self._session_started_mono = now
-            self.clock_label.setText(format_replay_time(now - self._session_started_mono))
+            sec = max(0, int(now - self._session_started_mono))
+            self.clock_title_label.setText("REC TIME" if recording else "SESSION")
+            self.clock_label.setText(f"{sec // 60:02d}:{sec % 60:02d}")
 
         self.channel_dock.set_active_page(self.controller.model.page_configuration_id)
+        page_label = self.controller.model.page_configuration_label or "DEFAULT"
+        source_short = "Trace" if in_replay else ("Demo" if self._demo else self._channel)
+        decoder = getattr(self.controller.model, "decoder", None)
+        profile_id = getattr(decoder, "profile_id", None)
+        profile_crc = getattr(decoder, "profile_crc16", None)
         self.footer.update_from_snapshot(
             view,
             record_status=self.controller.record_status,
             raw_record_status=self.controller.raw_record_status,
             control_status=self.controller.control_status,
             feed_status=self.controller.feed_status,
+            source_short=source_short,
+            can_id=self._can_id,
+            ui_rate=self.controller.settings.ui_rate,
+            page_label=page_label,
+            profile_id=profile_id,
+            profile_crc=profile_crc,
+            in_replay=in_replay,
+            demo=self._demo,
         )
         self._refresh_top_icons()
         self._sync_menu_states()

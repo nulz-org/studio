@@ -93,8 +93,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
             win = DashboardMainWindow(_make_plan(settings_path))
             try:
                 # Default built-in VQ HR Standard preset loads on first start.
-                self.assertEqual(len(win.workspace.tabs), 4)
-                self.assertEqual(win.workspace.tabs[0].name, "Street")
+                self.assertEqual(len(win.workspace.tabs), 3)
+                self.assertEqual(win.workspace.tabs[0].name, "Primary")
 
                 # Theme switch updates palette live and persists without CAN flags.
                 win.toggle_theme()
@@ -123,7 +123,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win.reorder_tab(first_id, 2)
                 self.assertEqual(win.workspace.tabs[2].id, first_id)
                 win.duplicate_tab(first_id)
-                self.assertEqual(len(win.workspace.tabs), 5)
+                self.assertEqual(len(win.workspace.tabs), 4)
 
                 # Deleting every tab yields a valid persisted empty workspace + empty overlay.
                 for tab in list(win.workspace.tabs):
@@ -175,28 +175,29 @@ class QtWorkbenchShellTest(unittest.TestCase):
         f_reg = WidgetFactoryRegistry(w_reg)
         f_reg.register("instrument", lambda spec, parent: CustomRomCard(spec, parent))
 
-        win = DashboardMainWindow(
-            _make_plan(),
-            widget_registry=w_reg,
-            dock_registry=d_reg,
-            menu_registry=m_reg,
-            factory_registry=f_reg,
-        )
-        try:
-            rom_dock = QLabel("Calibration Tree")
-            win.dock_host.register_dock_widget("rom_tree", rom_dock, visible=True)
-            self.assertTrue(win.dock_host.is_dock_visible("rom_tree"))
-            self.assertIn("rom.open", win._menu_actions)
-            win._menu_actions["rom.open"].trigger()
-            self.assertEqual(triggered, ["open"])
-            first_inst = next(
-                w for w in win.workspace.active_tab.widgets if w.type == "instrument"
+        with tempfile.TemporaryDirectory() as directory:
+            win = DashboardMainWindow(
+                _make_plan(Path(directory) / "settings.json"),
+                widget_registry=w_reg,
+                dock_registry=d_reg,
+                menu_registry=m_reg,
+                factory_registry=f_reg,
             )
-            self.assertIsInstance(win.workspace_area.canvas.card(first_inst.id), CustomRomCard)
-        finally:
-            win.shutdown()
-            win.deleteLater()
-            self.app.processEvents()
+            try:
+                rom_dock = QLabel("Calibration Tree")
+                win.dock_host.register_dock_widget("rom_tree", rom_dock, visible=True)
+                self.assertTrue(win.dock_host.is_dock_visible("rom_tree"))
+                self.assertIn("rom.open", win._menu_actions)
+                win._menu_actions["rom.open"].trigger()
+                self.assertEqual(triggered, ["open"])
+                first_inst = next(
+                    w for w in win.workspace.active_tab.widgets if w.type == "instrument"
+                )
+                self.assertIsInstance(win.workspace_area.canvas.card(first_inst.id), CustomRomCard)
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
 
     def test_core_dialogs_replay_bar_and_settings_memory_only_invariant(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

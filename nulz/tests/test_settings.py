@@ -255,7 +255,7 @@ class NormalizeTest(unittest.TestCase):
 
     def test_effective_workspace_uses_builtin_preset_only_when_none(self):
         default_ws = settings.effective_workspace(settings.Settings())
-        self.assertEqual(len(default_ws.tabs), 4)
+        self.assertEqual(len(default_ws.tabs), len(presets.default_workspace().tabs))
         empty_ws = Workspace(tabs=(), active_tab_id=None)
         self.assertEqual(
             settings.effective_workspace(settings.Settings(workspace=empty_ws)),

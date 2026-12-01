@@ -19,6 +19,9 @@ class ThemeTokens:
     surface: str
     cell: str
     raised: str
+    panel_head: str
+    plot_rule: str
+    wb_axis: str
     line: str
     thin: str
     text: str
@@ -73,6 +76,9 @@ DARK_THEME = ThemeTokens(
     surface="#000000",
     cell="#000000",
     raised="#242424",
+    panel_head="#000000",
+    plot_rule="#292929",
+    wb_axis="#969696",
     line="#383838",
     thin="#252525",
     text="#e4e4e4",
@@ -99,6 +105,9 @@ DAY_THEME = ThemeTokens(
     surface="#ffffff",
     cell="#ffffff",
     raised="#ebebeb",
+    panel_head="#f4f4f4",
+    plot_rule="#e0e0e0",
+    wb_axis="#5c5c5c",
     line="#c2c2c2",
     thin="#e2e2e2",
     text="#141414",
@@ -124,6 +133,7 @@ THEMES: dict[str, ThemeTokens] = {
 }
 
 MONO_FONT_FAMILIES = ("SFMono-Regular", "Consolas", "Liberation Mono", "Menlo", "monospace")
+MONO_CSS = "'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace"
 
 
 def theme_tokens(name: str) -> ThemeTokens:
@@ -170,7 +180,7 @@ def build_stylesheet(tokens: ThemeTokens) -> str:
 QMainWindow, QDialog {{
     background-color: {t.bg};
     color: {t.text};
-    font-size: 13px;
+    font-size: 12px;
 }}
 QWidget {{
     color: {t.text};
@@ -179,12 +189,13 @@ QMenuBar {{
     background-color: {t.surface};
     color: {t.text};
     border-bottom: 1px solid {t.line};
-    padding: 1px 4px;
+    padding: 0 4px;
+    font-size: 12px;
 }}
 QMenuBar::item {{
     background: transparent;
-    padding: 4px 8px;
-    border-radius: 3px;
+    padding: 3px 8px;
+    border-radius: 2px;
 }}
 QMenuBar::item:selected {{
     background-color: {t.raised};
@@ -194,10 +205,11 @@ QMenu {{
     color: {t.text};
     border: 1px solid {t.line};
     padding: 4px;
+    font-size: 12px;
 }}
 QMenu::item {{
-    padding: 5px 22px 5px 12px;
-    border-radius: 3px;
+    padding: 4px 22px 4px 12px;
+    border-radius: 2px;
 }}
 QMenu::item:selected {{
     background-color: {t.raised};
@@ -212,12 +224,13 @@ QMenu::separator {{
     margin: 4px 6px;
 }}
 QPushButton, QToolButton {{
-    background-color: {t.surface};
+    background-color: {t.cell};
     color: {t.text};
     border: 1px solid {t.line};
-    border-radius: 5px;
-    padding: 3px 8px;
-    min-height: 22px;
+    border-radius: 3px;
+    padding: 2px 7px;
+    min-height: 20px;
+    font-size: 12px;
 }}
 QPushButton:hover, QToolButton:hover {{
     background-color: {t.raised};
@@ -245,12 +258,204 @@ QPushButton[recording="true"], QToolButton[recording="true"] {{
     border-color: {t.red};
     background-color: {t.cell};
 }}
+
+/* Top bar icon controls (24x24 exact prototype geometry) */
+QToolButton#IconBarBtn {{
+    padding: 0;
+    min-height: 22px;
+    border-radius: 3px;
+    border: 1px solid {t.line};
+    background-color: {t.cell};
+}}
+QToolButton#IconBarBtn:hover:!disabled {{
+    background-color: {t.raised};
+    border-color: {t.muted};
+}}
+QToolButton#IconBarBtn[state="conn"] {{
+    border-color: {t.green};
+}}
+QToolButton#IconBarBtn[state="stream"] {{
+    border-color: {t.cyan};
+}}
+QToolButton#IconBarBtn[state="rec"] {{
+    border-color: {t.red};
+}}
+QToolButton#IconBarBtn[state="replay"] {{
+    border-color: {t.amber};
+}}
+
+/* Flat underlined workspace tabs (signal-nav) */
+QFrame#WorkspaceTabBar {{
+    background-color: {t.surface};
+    border-bottom: 1px solid {t.line};
+}}
+QPushButton#TabBtn {{
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    padding: 3px 10px 4px 10px;
+    min-height: 24px;
+    color: {t.muted};
+    font-size: 12px;
+    font-weight: 500;
+}}
+QPushButton#TabBtn:hover {{
+    color: {t.text};
+    background: transparent;
+}}
+QPushButton#TabBtn[active="true"] {{
+    color: {t.text};
+    border-bottom: 2px solid {t.cyan};
+    background: transparent;
+}}
+QToolButton#NewTabBtn {{
+    background: transparent;
+    border: none;
+    border-radius: 2px;
+    padding: 0;
+    min-height: 22px;
+    color: {t.soft};
+    font-size: 15px;
+    font-weight: 500;
+}}
+QToolButton#NewTabBtn:hover {{
+    background-color: {t.raised};
+    color: {t.text};
+}}
+QPushButton#DockToolBtn {{
+    background-color: {t.cell};
+    color: {t.text};
+    border: 1px solid {t.line};
+    border-radius: 3px;
+    padding: 1px 8px;
+    min-height: 20px;
+    font-size: 11px;
+    font-weight: 500;
+}}
+QPushButton#DockToolBtn:hover {{
+    background-color: {t.raised};
+    border-color: {t.muted};
+}}
+QPushButton#DockToolBtn[active="true"] {{
+    color: {t.cyan};
+    border-color: {t.cyan};
+    background-color: {t.cell};
+}}
+
+/* Header ROM status pill */
+QPushButton#RomPillBtn {{
+    background-color: {t.cell};
+    color: {t.text};
+    border: 1px solid {t.line};
+    border-radius: 2px;
+    padding: 0 7px;
+    min-height: 18px;
+    font-family: {MONO_CSS};
+    font-size: 11px;
+    font-weight: 500;
+}}
+QPushButton#RomPillBtn:hover {{
+    border-color: {t.cyan};
+    color: {t.cyan};
+    background-color: {t.raised};
+}}
+
+/* Widget cards & flat borderless ellipsis menu button */
+QFrame#WidgetCard {{
+    background-color: {t.surface};
+    border: 1px solid {t.line};
+    border-radius: 2px;
+}}
+QFrame#WidgetCard[compact="true"] {{
+    background-color: {t.cell};
+}}
+QFrame#WidgetCard[alert="true"] {{
+    border: 1px solid {t.red};
+}}
+QFrame#WidgetCard[selected="true"] {{
+    border: 1px solid {t.cyan};
+}}
+QWidget#WidgetHead {{
+    background-color: {t.panel_head};
+    border-bottom: 1px solid {t.line};
+}}
+QWidget#WidgetHead[compact="true"] {{
+    background-color: transparent;
+    border-bottom: none;
+}}
+QToolButton#WidgetMenuBtn {{
+    background: transparent;
+    border: none;
+    border-radius: 2px;
+    padding: 0;
+    min-height: 14px;
+    color: {t.muted};
+    font-size: 13px;
+    font-weight: 700;
+}}
+QToolButton#WidgetMenuBtn:hover {{
+    background-color: {t.raised};
+    color: {t.text};
+}}
+
+/* ROM compact toolbar buttons */
+QPushButton#RomTbBtn {{
+    background-color: {t.bg};
+    color: {t.muted};
+    border: 1px solid {t.line};
+    border-radius: 2px;
+    padding: 0 6px;
+    min-height: 17px;
+    font-family: {MONO_CSS};
+    font-size: 10px;
+    font-weight: 600;
+}}
+QPushButton#RomTbBtn:hover {{
+    background-color: {t.raised};
+    color: {t.text};
+}}
+QPushButton#RomTbBtn[active="true"] {{
+    background-color: {t.cell};
+    color: {t.cyan};
+    border-color: {t.cyan};
+}}
+
+/* Footer health toggle */
+QToolButton#HealthToggleBtn {{
+    padding: 0;
+    min-height: 20px;
+    border: 1px solid {t.line};
+    border-radius: 3px;
+    background-color: {t.cell};
+}}
+QToolButton#HealthToggleBtn:hover {{
+    background-color: {t.raised};
+    border-color: {t.muted};
+}}
+QToolButton#HealthToggleBtn:checked {{
+    border-color: {t.cyan};
+}}
+
+/* Small icon close buttons in docks */
+QToolButton#DockCloseBtn, QPushButton#DockCloseBtn {{
+    background: transparent;
+    border: none;
+    padding: 0;
+    min-height: 18px;
+    border-radius: 2px;
+}}
+QToolButton#DockCloseBtn:hover, QPushButton#DockCloseBtn:hover {{
+    background-color: {t.raised};
+}}
+
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit, QPlainTextEdit {{
     background-color: {t.bg};
     color: {t.text};
     border: 1px solid {t.line};
-    border-radius: 4px;
-    padding: 3px 6px;
+    border-radius: 3px;
+    padding: 2px 6px;
+    font-size: 12px;
 }}
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QTextEdit:focus, QPlainTextEdit:focus {{
     border-color: {t.cyan};
@@ -272,7 +477,7 @@ QCheckBox, QRadioButton {{
 }}
 QGroupBox {{
     border: 1px solid {t.line};
-    border-radius: 5px;
+    border-radius: 3px;
     margin-top: 10px;
     padding: 10px 8px 8px 8px;
     font-size: 11px;
@@ -290,22 +495,22 @@ QScrollArea {{
 }}
 QScrollBar:vertical {{
     background: {t.bg};
-    width: 9px;
+    width: 7px;
     margin: 0;
 }}
 QScrollBar::handle:vertical {{
     background: {t.line};
-    border-radius: 4px;
+    border-radius: 3px;
     min-height: 24px;
 }}
 QScrollBar:horizontal {{
     background: {t.bg};
-    height: 9px;
+    height: 7px;
     margin: 0;
 }}
 QScrollBar::handle:horizontal {{
     background: {t.line};
-    border-radius: 4px;
+    border-radius: 3px;
     min-width: 24px;
 }}
 QScrollBar::add-line, QScrollBar::sub-line {{
@@ -332,9 +537,8 @@ QHeaderView::section {{
     color: {t.muted};
     border: none;
     border-bottom: 1px solid {t.line};
-    border-right: 1px solid {t.thin};
-    padding: 4px 6px;
-    font-size: 11px;
+    padding: 3px 6px;
+    font-size: 10px;
 }}
 QFrame#TopBar {{
     background-color: {t.surface};
@@ -346,32 +550,18 @@ QFrame#ProtocolFooter {{
 }}
 QFrame#ReplayTransportBar {{
     background-color: {t.surface};
-    border-top: 1px solid {t.line};
     border-bottom: 1px solid {t.line};
 }}
-QFrame#WorkspaceTabBar {{
+QFrame#ChannelCatalogDock, QFrame#RomTreeDock {{
     background-color: {t.surface};
-    border-bottom: 1px solid {t.line};
-}}
-QFrame#ChannelCatalogDock {{
-    background-color: {t.surface};
-    border-right: 1px solid {t.line};
-}}
-QFrame#WidgetCard {{
-    background-color: {t.cell};
     border: 1px solid {t.line};
-    border-radius: 5px;
-}}
-QFrame#WidgetCard[alert="true"] {{
-    border: 1px solid {t.red};
-}}
-QFrame#WidgetCard[selected="true"] {{
-    border: 1px solid {t.cyan};
+    border-radius: 2px;
 }}
 QLabel[role="chip"] {{
     border: 1px solid {t.line};
     border-radius: 3px;
-    padding: 2px 6px;
+    padding: 1px 6px;
+    font-family: {MONO_CSS};
     font-size: 11px;
     font-weight: 600;
 }}
@@ -379,10 +569,14 @@ QLabel[role="muted"] {{
     color: {t.muted};
     font-size: 11px;
 }}
+QLabel[role="mono"] {{
+    font-family: {MONO_CSS};
+    font-size: 11px;
+}}
 QFrame#ToastItem {{
     background-color: {t.raised};
     border: 1px solid {t.line};
-    border-radius: 5px;
+    border-radius: 3px;
 }}
 """
 
