@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -86,6 +87,9 @@ class AccelTimersWidgetCard(WidgetCardBase):
             self._grid.addWidget(last_lbl, row_idx, 2)
             self._grid.addWidget(best_lbl, row_idx, 3)
             self._rows[rname] = (name_lbl, state_lbl, last_lbl, best_lbl)
+
+    def extra_menu_actions(self, menu: QMenu) -> None:
+        menu.addAction("Reset timers", self._on_reset)
 
     def _on_reset(self) -> None:
         if self._controller is not None:

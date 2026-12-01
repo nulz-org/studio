@@ -1,0 +1,632 @@
+"""3D ROM calibration card: heatmap table, 3D surface viewer, compact toolbar, and live readout."""
+
+from __future__ import annotations
+
+import math
+from typing import Callable
+
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen, QPolygonF
+from PySide6.QtWidgets import (
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QPushButton,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
+from tools.can_dashboard.qt_ui.rom.dialogs import AxisSetupDialog, PclinkMathDialog
+from tools.can_dashboard.qt_ui.rom.heatmap import heatmap_color, set_tb_active
+from tools.can_dashboard.qt_ui.rom.table_canvas import _RomTableCanvas
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
+from tools.can_dashboard.rom.defs import ScalingDef
+from tools.can_dashboard.rom.engine import RomSession
+from tools.can_dashboard.rom.ops import TableViewMode
+from tools.can_dashboard.rom.tracker import RomLiveTracker
+from tools.can_dashboard.workspace import WidgetSpec
+
+
+class _Rom3DSurfaceCanvas(QWidget):
+    """Interactive pure-QPainter 3D surface viewer supporting Persp/Iso and Orbit/Edit Z-drag."""
+
+    edited = Signal()
+
+    def __init__(
+        self,
+        get_session: Callable[[], RomSession | None],
+        get_tracker: Callable[[], RomLiveTracker],
+        table_id: str,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._get_session = get_session
+        self._get_tracker = get_tracker
+        self._table_id = table_id
+        self._theme: ThemeTokens = DARK_THEME
+        self._projection: str = "persp"  # "persp" | "iso"
+        self._mode: str = "orbit"  # "orbit" | "edit"
+        self._yaw = -0.68
+        self._pitch = 0.55
+        self._drag_last: QPoint | None = None
+        self._edit_node: tuple[int, int] | None = None
+        self._edit_start_val: float = 0.0
+        self._edit_start_y: float = 0.0
+        self._projected_nodes: dict[tuple[int, int], QPointF] = {}
+        self.setMinimumHeight(140)
+
+    def set_table_id(self, table_id: str) -> None:
+        self._table_id = table_id
+        self._edit_node = None
+        self.update()
+
+    def set_theme(self, theme: ThemeTokens) -> None:
+        self._theme = theme
+        self.update()
+
+    def set_projection(self, proj: str) -> None:
+        self._projection = "iso" if proj == "iso" else "persp"
+        self.update()
+
+    def set_interaction_mode(self, mode: str) -> None:
+        self._mode = "edit" if mode == "edit" else "orbit"
+        self.update()
+
+    def _project_point(
+        self, nx: float, ny: float, nz: float, w: float, h: float
+    ) -> QPointF:
+        cx = nx * 2.0 - 1.0
+        cy = ny * 2.0 - 1.0
+        cz = nz * 1.15 - 0.45
+        cos_y, sin_y = math.cos(self._yaw), math.sin(self._yaw)
+        cos_p, sin_p = math.cos(self._pitch), math.sin(self._pitch)
+
+        rx = cx * cos_y - cy * sin_y
+        ry = cx * sin_y + cy * cos_y
+        rz = cz * cos_p - ry * sin_p
+        depth = cz * sin_p + ry * cos_p
+
+        scale = min(w, h) * 0.34
+        if self._projection == "persp":
+            persp = 3.2 / max(1.2, 3.2 - depth * 0.85)
+            scale *= persp
+        return QPointF(w * 0.5 + rx * scale, h * 0.56 - rz * scale)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+        pt = event.position().toPoint()
+        if self._mode == "edit":
+            best: tuple[int, int] | None = None
+            best_dist = 14.0
+            for coord, scr in self._projected_nodes.items():
+                d = math.hypot(scr.x() - pt.x(), scr.y() - pt.y())
+                if d < best_dist:
+                    best_dist = d
+                    best = coord
+            session = self._get_session()
+            if best is not None and session is not None:
+                self._edit_node = best
+                self._edit_start_val = session.read_cell(self._table_id, best[0], best[1])
+                self._edit_start_y = float(pt.y())
+                event.accept()
+                return
+        self._drag_last = pt
+        event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if not (event.buttons() & Qt.MouseButton.LeftButton):
+            return
+        pt = event.position().toPoint()
+        if self._edit_node is not None:
+            session = self._get_session()
+            if session is not None:
+                tbl = session.table(self._table_id)
+                scaling = tbl.scaling or ScalingDef()
+                dy = self._edit_start_y - float(pt.y())
+                delta = (dy / 12.0) * scaling.fine_step()
+                if session.write_table_cells(
+                    self._table_id,
+                    {self._edit_node: self._edit_start_val + delta},
+                    label="3D surface drag",
+                ):
+                    self.edited.emit()
+                    self.update()
+            event.accept()
+            return
+        if self._drag_last is not None:
+            dx = pt.x() - self._drag_last.x()
+            dy = pt.y() - self._drag_last.y()
+            self._yaw += dx * 0.012
+            self._pitch = max(0.15, min(1.35, self._pitch + dy * 0.01))
+            self._drag_last = pt
+            self.update()
+            event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._drag_last = None
+        self._edit_node = None
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        t = self._theme
+        painter.fillRect(self.rect(), QColor(t.surface))
+
+        session = self._get_session()
+        if session is None or not self._table_id:
+            painter.setPen(QColor(t.muted))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Open a ROM (.bin) for 3D surface")
+            painter.end()
+            return
+        try:
+            tbl = session.table(self._table_id)
+        except KeyError:
+            painter.end()
+            return
+
+        mat = session.read_table_matrix_cached(tbl.id)
+        rows, cols = tbl.rows, tbl.cols
+        vals = [v for row in mat for v in row]
+        vmin = min(vals) if vals else 0.0
+        vmax = max(vals) if vals else 1.0
+        vspan = (vmax - vmin) if abs(vmax - vmin) > 1e-9 else 1.0
+
+        w, h = float(self.width()), float(self.height())
+        pts: list[list[QPointF]] = []
+        self._projected_nodes.clear()
+        for r in range(rows):
+            ny = r / max(1, rows - 1)
+            row_pts: list[QPointF] = []
+            for c in range(cols):
+                nx = c / max(1, cols - 1)
+                nz = (mat[r][c] - vmin) / vspan
+                p = self._project_point(nx, ny, nz, w, h)
+                row_pts.append(p)
+                self._projected_nodes[(r, c)] = p
+            pts.append(row_pts)
+
+        quads = []
+        for r in range(rows - 1):
+            for c in range(cols - 1):
+                avg_val = 0.25 * (
+                    mat[r][c] + mat[r][c + 1] + mat[r + 1][c] + mat[r + 1][c + 1]
+                )
+                poly = QPolygonF([
+                    pts[r][c],
+                    pts[r][c + 1],
+                    pts[r + 1][c + 1],
+                    pts[r + 1][c],
+                ])
+                sort_y = 0.25 * (
+                    pts[r][c].y() + pts[r][c + 1].y() + pts[r + 1][c + 1].y() + pts[r + 1][c].y()
+                )
+                quads.append((sort_y, (avg_val - vmin) / vspan, poly))
+        quads.sort(key=lambda item: item[0])
+
+        wire_pen = QPen(QColor(t.line), 0.8)
+        for _sy, norm_v, poly in quads:
+            fill = heatmap_color(norm_v, t)
+            fill.setAlpha(215)
+            painter.setBrush(fill)
+            painter.setPen(wire_pen)
+            painter.drawPolygon(poly)
+
+        tracker = self._get_tracker()
+        hud = f"{self._projection.upper()} \u00b7 {self._mode.upper()} \u00b7 [{vmin:.1f} .. {vmax:.1f}]"
+        if tracker.session is session:
+            state = tracker.state_for(tbl.id)
+            if state.fx is not None and state.fy is not None and state.interpolated_output is not None:
+                trail_pts = []
+                for tp in state.trail:
+                    nx = tp.fx / max(1, cols - 1)
+                    ny = tp.fy / max(1, rows - 1)
+                    nz = (state.interpolated_output - vmin) / vspan
+                    trail_pts.append(self._project_point(nx, ny, nz, w, h))
+                if len(trail_pts) >= 2:
+                    painter.setPen(QPen(QColor(t.cyan), 2.0))
+                    for i in range(len(trail_pts) - 1):
+                        painter.drawLine(trail_pts[i], trail_pts[i + 1])
+                lx = state.fx / max(1, cols - 1)
+                ly = state.fy / max(1, rows - 1)
+                lz = (state.interpolated_output - vmin) / vspan
+                lp = self._project_point(lx, ly, lz, w, h)
+                painter.setPen(QPen(QColor(t.green), 2.0))
+                painter.setBrush(QColor(t.green))
+                painter.drawEllipse(lp, 4.5, 4.5)
+                hud += f" \u00b7 Live Z={state.interpolated_output:.2f}"
+
+        if self._edit_node is not None:
+            r, c = self._edit_node
+            hud += f" \u00b7 Editing ({r},{c})={mat[r][c]:.2f}"
+
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QColor(t.soft))
+        painter.drawText(QRectF(8, 4, w - 16, 18), Qt.AlignmentFlag.AlignLeft, hud)
+        painter.end()
+
+
+class Rom3DWidgetCard(WidgetCardBase):
+    """3D ROM calibration widget card matching the prototype's compact chips, axis captions, and live readout."""
+
+    def __init__(
+        self,
+        spec: WidgetSpec,
+        *,
+        get_session: Callable[[], RomSession | None],
+        get_tracker: Callable[[], RomLiveTracker],
+        get_catalog: Callable[[], object | None],
+        on_rom_edited: Callable[[], None],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(spec, parent)
+        self._get_session = get_session
+        self._get_tracker = get_tracker
+        self._get_catalog = get_catalog
+        self._on_rom_edited = on_rom_edited
+        self._table_id = str(spec.options.get("table_id", ""))
+        self._hit_cycle = ("hits", "avg", "off")
+        self._hit_idx = 0
+        self._last_meta_sig: tuple | None = None
+
+        vbox = QVBoxLayout(self.body)
+        vbox.setContentsMargins(0, 0, 0, 0)
+        vbox.setSpacing(0)
+
+        self._toolbar_wrap = QWidget(self.body)
+        bar = QHBoxLayout(self._toolbar_wrap)
+        bar.setContentsMargins(6, 3, 6, 3)
+        bar.setSpacing(3)
+
+        self.surface_btn = QPushButton("3D", self._toolbar_wrap)
+        self.surface_btn.setObjectName("RomTbBtn")
+        self.surface_btn.setCheckable(True)
+        self.surface_btn.setToolTip("Toggle 3D Surface / Table view (K)")
+        self.surface_btn.toggled.connect(self._on_surface_toggled)
+        bar.addWidget(self.surface_btn)
+
+        self.heat_btn = QPushButton("Heat", self._toolbar_wrap)
+        self.heat_btn.setObjectName("RomTbBtn")
+        self.heat_btn.setCheckable(True)
+        self.heat_btn.setChecked(True)
+        self.heat_btn.setToolTip("Toggle heatmap gradient (H)")
+        self.heat_btn.toggled.connect(self._on_heat_toggled)
+        bar.addWidget(self.heat_btn)
+
+        self.cross_btn = QPushButton("Cross", self._toolbar_wrap)
+        self.cross_btn.setObjectName("RomTbBtn")
+        self.cross_btn.setCheckable(True)
+        self.cross_btn.setChecked(True)
+        self.cross_btn.setToolTip("Logged value crosshairs")
+        self.cross_btn.toggled.connect(self._on_cross_toggled)
+        bar.addWidget(self.cross_btn)
+
+        self.trail_btn = QPushButton("Trail", self._toolbar_wrap)
+        self.trail_btn.setObjectName("RomTbBtn")
+        self.trail_btn.setCheckable(True)
+        self.trail_btn.setChecked(True)
+        self.trail_btn.setToolTip("Snake trail")
+        self.trail_btn.toggled.connect(self._on_trail_toggled)
+        bar.addWidget(self.trail_btn)
+
+        self.hits_btn = QPushButton("Hits", self._toolbar_wrap)
+        self.hits_btn.setObjectName("RomTbBtn")
+        self.hits_btn.setToolTip("Cycle cell overlay: Hits / Log Avg / Off")
+        self.hits_btn.clicked.connect(self._cycle_hits)
+        bar.addWidget(self.hits_btn)
+
+        self.proj_btn = QPushButton("Persp", self._toolbar_wrap)
+        self.proj_btn.setObjectName("RomTbBtn")
+        self.proj_btn.setCheckable(True)
+        self.proj_btn.setToolTip("Toggle Perspective / Isometric projection")
+        self.proj_btn.toggled.connect(self._on_proj_toggled)
+        self.proj_btn.hide()
+        bar.addWidget(self.proj_btn)
+
+        self.edit_mode_btn = QPushButton("Orbit", self._toolbar_wrap)
+        self.edit_mode_btn.setObjectName("RomTbBtn")
+        self.edit_mode_btn.setCheckable(True)
+        self.edit_mode_btn.setToolTip("Toggle Orbit / Edit Z drag mode")
+        self.edit_mode_btn.toggled.connect(self._on_edit_mode_toggled)
+        self.edit_mode_btn.hide()
+        bar.addWidget(self.edit_mode_btn)
+
+        bar.addStretch(1)
+
+        self.cmp_pill = QLabel("", self._toolbar_wrap)
+        self.cmp_pill.hide()
+        bar.addWidget(self.cmp_pill)
+
+        self.unit_label = QLabel("", self._toolbar_wrap)
+        bar.addWidget(self.unit_label)
+
+        self.dirty_label = QLabel("", self._toolbar_wrap)
+        self.dirty_label.hide()
+        bar.addWidget(self.dirty_label)
+
+        self.live_readout = QLabel("", self._toolbar_wrap)
+        bar.addWidget(self.live_readout)
+
+        vbox.addWidget(self._toolbar_wrap)
+
+        self._caption_wrap = QWidget(self.body)
+        cap = QHBoxLayout(self._caption_wrap)
+        cap.setContentsMargins(8, 2, 8, 2)
+        cap.setSpacing(6)
+        self._cap_left = QLabel("", self._caption_wrap)
+        self._cap_right = QLabel("", self._caption_wrap)
+        cap.addWidget(self._cap_left, 1)
+        cap.addWidget(self._cap_right)
+        vbox.addWidget(self._caption_wrap)
+
+        self.stack = QStackedWidget(self.body)
+        self.table_canvas = _RomTableCanvas(get_session, get_tracker, self._table_id, self.stack)
+        self.table_canvas.edited.connect(self._handle_edited)
+        self.table_canvas.math_requested.connect(self.open_math_dialog)
+        self.table_canvas.axis_setup_requested.connect(self.open_axis_dialog)
+        self.table_canvas.view_toggle_requested.connect(self._toggle_surface_view)
+        self.table_canvas.projection_requested.connect(self._apply_projection_from_menu)
+        self.table_canvas.overlay_changed.connect(self._sync_buttons_from_canvas)
+
+        self.surface_canvas = _Rom3DSurfaceCanvas(
+            get_session, get_tracker, self._table_id, self.stack
+        )
+        self.surface_canvas.edited.connect(self._handle_edited)
+
+        self.stack.addWidget(self.table_canvas)
+        self.stack.addWidget(self.surface_canvas)
+        vbox.addWidget(self.stack, 1)
+
+        self._sync_tb_styles()
+        self._ensure_watched()
+        self._update_meta()
+
+    def set_view_mode(self, mode: TableViewMode) -> None:
+        self.table_canvas.set_view_mode(mode)
+        self._last_meta_sig = None
+        self._update_meta()
+
+    def extra_menu_actions(self, menu: QMenu) -> None:
+        menu.addAction("Edit Value...\tEnter", self.open_math_dialog)
+        menu.addAction("Axis Setup...\tX", self.open_axis_dialog)
+        menu.addSeparator()
+        menu.addAction(
+            "Switch to Table View\tK" if self.surface_btn.isChecked() else "Switch to Graphic View\tK",
+            self._toggle_surface_view,
+        )
+        for label, checked, cb in (
+            ("Colour Gradient\tH", self.table_canvas._gradient, self.table_canvas.set_gradient),
+            ("Reverse Load Axis", self.table_canvas._reverse_y, self.table_canvas.set_reverse_y),
+            ("Logged Value Cross Hairs", self.table_canvas._crosshair, self.table_canvas.set_crosshair),
+            ("Snake Trail", self.table_canvas._snake_trail, self.table_canvas.set_snake_trail),
+        ):
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(checked)
+            act.triggered.connect(cb)
+        menu.addSeparator()
+        cur_vm = self.table_canvas._view_mode
+        for label, mode in (
+            ("View: Current", "current"),
+            ("View: Compare ROM", "compare"),
+            ("View: Delta", "delta"),
+            ("View: % Diff", "pct_diff"),
+        ):
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(cur_vm == mode)
+            act.triggered.connect(lambda _c=False, m=mode: self.set_view_mode(m))
+        menu.addSeparator()
+        menu.addAction("Reset Live Trail & Hits", self._reset_tracking)
+        menu.addAction("Revert Entire Table to Stock", self._revert_table)
+
+    def _toggle_surface_view(self) -> None:
+        self.surface_btn.setChecked(not self.surface_btn.isChecked())
+
+    def _apply_projection_from_menu(self, proj: str) -> None:
+        self.proj_btn.setChecked(proj == "iso")
+
+    def _sync_buttons_from_canvas(self) -> None:
+        for btn, val in (
+            (self.heat_btn, self.table_canvas._gradient),
+            (self.cross_btn, self.table_canvas._crosshair),
+            (self.trail_btn, self.table_canvas._snake_trail),
+        ):
+            if btn.isChecked() != val:
+                btn.blockSignals(True)
+                btn.setChecked(val)
+                btn.blockSignals(False)
+        hm = self.table_canvas._hit_mode
+        if hm in self._hit_cycle:
+            self._hit_idx = self._hit_cycle.index(hm)
+        self.hits_btn.setText("Hits" if hm == "hits" else ("Log Avg" if hm == "avg" else "Hits:Off"))
+        self._sync_tb_styles()
+
+    def _sync_tb_styles(self) -> None:
+        set_tb_active(self.surface_btn, self.surface_btn.isChecked())
+        set_tb_active(self.heat_btn, self.heat_btn.isChecked())
+        set_tb_active(self.cross_btn, self.cross_btn.isChecked())
+        set_tb_active(self.trail_btn, self.trail_btn.isChecked())
+        set_tb_active(self.hits_btn, self._hit_cycle[self._hit_idx] != "off")
+        set_tb_active(self.proj_btn, self.proj_btn.isChecked())
+        set_tb_active(self.edit_mode_btn, self.edit_mode_btn.isChecked())
+
+    def _on_heat_toggled(self, checked: bool) -> None:
+        self.table_canvas.set_gradient(checked)
+        self._sync_tb_styles()
+
+    def _on_cross_toggled(self, checked: bool) -> None:
+        self.table_canvas.set_crosshair(checked)
+        self._sync_tb_styles()
+
+    def _on_trail_toggled(self, checked: bool) -> None:
+        self.table_canvas.set_snake_trail(checked)
+        self._sync_tb_styles()
+
+    def _cycle_hits(self) -> None:
+        self._hit_idx = (self._hit_idx + 1) % len(self._hit_cycle)
+        mode = self._hit_cycle[self._hit_idx]
+        self.hits_btn.setText("Hits" if mode == "hits" else ("Log Avg" if mode == "avg" else "Hits:Off"))
+        self.table_canvas.set_hit_mode(mode)
+        self._sync_tb_styles()
+
+    def _on_proj_toggled(self, checked: bool) -> None:
+        proj = "iso" if checked else "persp"
+        self.proj_btn.setText("Iso" if checked else "Persp")
+        self.surface_canvas.set_projection(proj)
+        self.table_canvas.set_projection_state(proj)
+        self._sync_tb_styles()
+
+    def _on_edit_mode_toggled(self, checked: bool) -> None:
+        self.edit_mode_btn.setText("Edit Z" if checked else "Orbit")
+        self.surface_canvas.set_interaction_mode("edit" if checked else "orbit")
+        self._sync_tb_styles()
+
+    def _ensure_watched(self) -> None:
+        session = self._get_session()
+        tracker = self._get_tracker()
+        if session is not None and self._table_id and tracker.session is session:
+            try:
+                tracker.watch_table(self._table_id)
+            except KeyError:
+                pass
+
+    def _on_surface_toggled(self, checked: bool) -> None:
+        self.surface_btn.setText("Table" if checked else "3D")
+        self.stack.setCurrentIndex(1 if checked else 0)
+        self._caption_wrap.setVisible(not checked)
+        self.proj_btn.setVisible(checked)
+        self.edit_mode_btn.setVisible(checked)
+        self._sync_tb_styles()
+
+    def _handle_edited(self) -> None:
+        self._on_rom_edited()
+        self._last_meta_sig = None
+        self._update_meta()
+        self.table_canvas.update()
+        self.surface_canvas.update()
+
+    def _revert_table(self) -> None:
+        session = self._get_session()
+        if session is not None and self._table_id and session.revert_table(self._table_id):
+            self._handle_edited()
+
+    def _reset_tracking(self) -> None:
+        if self._table_id:
+            self._get_tracker().reset(self._table_id, scope="all")
+            self.table_canvas.update()
+            self.surface_canvas.update()
+
+    def _update_meta(self) -> None:
+        t = self._theme
+        session = self._get_session()
+        if session is None or not self._table_id:
+            return
+        try:
+            tbl = session.table(self._table_id)
+        except KeyError:
+            return
+        tracker = self._get_tracker()
+        live_txt = ""
+        if tracker.session is session:
+            try:
+                st = tracker.state_for(tbl.id)
+                if st.x_val is not None and st.interpolated_output is not None:
+                    yv = f" / {st.y_val:.1f}" if st.y_val is not None else ""
+                    live_txt = f"{st.x_val:.0f}{yv} -> {st.interpolated_output:.1f}"
+            except KeyError:
+                pass
+        vm = self.table_canvas._view_mode
+        mod_n = len(session._modified_cells_cached(tbl.id))
+        sig = (id(session), session.revision, t.name, vm, mod_n, live_txt)
+        if sig == self._last_meta_sig:
+            return
+        self._last_meta_sig = sig
+
+        unit = tbl.scaling.units if tbl.scaling else ""
+        self.unit_label.setText(unit)
+        self.unit_label.setStyleSheet(f"color: {t.muted}; font-family: {MONO_CSS}; font-size: 10px;")
+
+        cap_l = f"{tbl.name} ({unit})" if unit else tbl.name
+        x_name = tbl.x_axis.name if tbl.x_axis else ""
+        if tbl.x_axis and tbl.x_axis.scaling.units:
+            x_name = f"{x_name} ({tbl.x_axis.scaling.units})"
+        self._cap_left.setText(cap_l)
+        self._cap_right.setText(x_name)
+
+        if vm != "current":
+            pill_txt = {"compare": "CMP", "delta": "DELTA", "pct_diff": "%DIFF"}.get(vm, vm)
+            self.cmp_pill.setText(pill_txt)
+            self.cmp_pill.setStyleSheet(
+                f"color: {t.amber}; border: 1px solid {t.amber}; border-radius: 2px; "
+                f"padding: 0 4px; font-family: {MONO_CSS}; font-size: 9px; font-weight: 700;"
+            )
+            self.cmp_pill.show()
+        else:
+            self.cmp_pill.hide()
+
+        if mod_n > 0:
+            self.dirty_label.setText(f"*{mod_n}")
+            self.dirty_label.setStyleSheet(
+                f"color: {t.amber}; font-family: {MONO_CSS}; font-size: 10px; font-weight: 700;"
+            )
+            self.dirty_label.show()
+        else:
+            self.dirty_label.hide()
+
+        self.live_readout.setText(live_txt)
+        self.live_readout.setStyleSheet(
+            f"color: {t.cyan}; font-family: {MONO_CSS}; font-size: 10px; font-weight: 600;"
+        )
+
+    def open_math_dialog(self) -> None:
+        session = self._get_session()
+        if session is None or not self._table_id:
+            return
+        dlg = PclinkMathDialog(
+            session, self._table_id, self.table_canvas.selected_cells, parent=self
+        )
+        if dlg.exec() == dlg.DialogCode.Accepted and dlg.applied_count > 0:
+            self._handle_edited()
+
+    def open_axis_dialog(self) -> None:
+        session = self._get_session()
+        if session is None or not self._table_id:
+            return
+        dlg = AxisSetupDialog(
+            session, self._get_tracker(), self._table_id, self._get_catalog(), parent=self
+        )
+        if dlg.exec() == dlg.DialogCode.Accepted:
+            self._handle_edited()
+
+    def set_theme(self, theme: ThemeTokens) -> None:
+        super().set_theme(theme)
+        self._toolbar_wrap.setStyleSheet(
+            f"background-color: {theme.panel_head}; border-bottom: 1px solid {theme.thin};"
+        )
+        self._caption_wrap.setStyleSheet(
+            f"background-color: {theme.bg}; border-bottom: 1px solid {theme.thin};"
+        )
+        cap_style = f"color: {theme.soft}; font-family: {MONO_CSS}; font-size: 10px;"
+        self._cap_left.setStyleSheet(cap_style)
+        self._cap_right.setStyleSheet(cap_style)
+        self.table_canvas.set_theme(theme)
+        self.surface_canvas.set_theme(theme)
+        self._last_meta_sig = None
+        self._update_meta()
+
+    def refresh(self, ctx: WidgetRenderContext) -> None:
+        super().refresh(ctx)
+        self.render_tick(ctx)
+
+    def render_tick(self, ctx: WidgetRenderContext) -> None:
+        self._ensure_watched()
+        self._update_meta()
+        if self.stack.currentIndex() == 0:
+            self.table_canvas.update()
+        else:
+            self.surface_canvas.update()

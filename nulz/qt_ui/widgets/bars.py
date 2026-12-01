@@ -58,9 +58,11 @@ class _BarsCanvas(QWidget):
         self._threshold_badge: str = ""
         self._any_alerted: bool = False
         self._seen: dict[str, tuple[float, float]] = {}
+        self._last_sig: tuple | None = None
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
+        self._last_sig = None
         self.update()
 
     def set_state(
@@ -74,23 +76,31 @@ class _BarsCanvas(QWidget):
         threshold_badge: str = "",
         any_alerted: bool = False,
     ) -> None:
-        self._items = items
-        self._orientation = orientation if orientation in ("vertical", "horizontal") else "vertical"
-        self._scale_mode = scale_mode if scale_mode in ("auto", "fixed", "per_channel") else "auto"
-        self._fixed_min = fixed_min
-        self._fixed_max = fixed_max
-        self._threshold_badge = threshold_badge
-        self._any_alerted = any_alerted
+        norm_orient = orientation if orientation in ("vertical", "horizontal") else "vertical"
+        norm_mode = "per-channel" if scale_mode in ("per-channel", "per_channel") else (
+            scale_mode if scale_mode in ("auto", "fixed") else "auto"
+        )
         for item in items:
             if item.value is not None and math.isfinite(item.value):
                 lo, hi = self._seen.get(item.key, (item.value, item.value))
                 self._seen[item.key] = (min(lo, item.value), max(hi, item.value))
+        sig = (items, norm_orient, norm_mode, fixed_min, fixed_max, threshold_badge, any_alerted)
+        if sig == self._last_sig:
+            return
+        self._last_sig = sig
+        self._items = items
+        self._orientation = norm_orient
+        self._scale_mode = norm_mode
+        self._fixed_min = fixed_min
+        self._fixed_max = fixed_max
+        self._threshold_badge = threshold_badge
+        self._any_alerted = any_alerted
         self.update()
 
     def _bounds_for(self, item: _BarItem, shared: tuple[float, float]) -> tuple[float, float]:
         if self._scale_mode == "fixed":
             lo, hi = self._fixed_min, self._fixed_max
-        elif self._scale_mode == "per_channel":
+        elif self._scale_mode in ("per-channel", "per_channel"):
             lo, hi = self._seen.get(item.key, (0.0, 1.0))
             lo = min(0.0, lo)
             hi = max(0.0, hi)
@@ -142,7 +152,7 @@ class _BarsCanvas(QWidget):
         u_suffix = f" {unit}" if unit else ""
         if self._scale_mode == "fixed":
             scale_text = f"{self._fixed_min:g}..{self._fixed_max:g}{u_suffix}"
-        elif self._scale_mode == "per_channel":
+        elif self._scale_mode in ("per-channel", "per_channel"):
             scale_text = f"Per-ch{u_suffix}"
         else:
             scale_text = f"{shared[0]:.3g}..{shared[1]:.3g}{u_suffix}"
@@ -174,7 +184,7 @@ class _BarsCanvas(QWidget):
         t = self._theme
         w, h = self.width(), self.height()
         n = len(self._items)
-        has_axis = self._scale_mode != "per_channel"
+        has_axis = self._scale_mode not in ("per-channel", "per_channel")
         axis_w = 26.0 if has_axis else 6.0
         val_row_h = 14.0
         lbl_row_h = 15.0
@@ -386,12 +396,41 @@ class CombinedBarsWidgetCard(WidgetCardBase):
         self._canvas.set_theme(theme)
 
     def extra_menu_actions(self, menu: QMenu) -> None:
-        cur_orient = self.spec.options.get("orientation", "vertical")
-        next_orient = "horizontal" if cur_orient == "vertical" else "vertical"
-        menu.addAction(
-            f"Switch to {next_orient.title()} Bars",
-            lambda: self._update_option("orientation", next_orient),
-        )
+        cur_orient = str(self.spec.options.get("orientation", "vertical"))
+        for orient, label in (
+            ("vertical", "Vertical columns"),
+            ("horizontal", "Horizontal bars"),
+        ):
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(cur_orient == orient)
+            act.triggered.connect(
+                lambda _checked=False, o=orient: self._update_option("orientation", o)
+            )
+        menu.addSeparator()
+        cur_mode = str(self.spec.options.get("scaleMode", self.spec.options.get("scale_mode", "auto")))
+        if cur_mode == "per_channel":
+            cur_mode = "per-channel"
+        for mode, label in (
+            ("auto", "Scale: Shared auto"),
+            ("fixed", "Scale: Fixed min / max"),
+            ("per-channel", "Scale: Per channel"),
+        ):
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(cur_mode == mode)
+            act.triggered.connect(
+                lambda _checked=False, m=mode: self._update_scale_mode(m)
+            )
+
+    def _update_scale_mode(self, mode: str) -> None:
+        opts = dict(self.spec.options)
+        opts.pop("scale_mode", None)
+        opts["scaleMode"] = mode
+        if mode == "fixed":
+            opts.setdefault("min", 0.0)
+            opts.setdefault("max", 50.0)
+        self.options_updated.emit(self.spec.id, opts)
 
     def _update_option(self, key: str, value) -> None:
         opts = dict(self.spec.options)

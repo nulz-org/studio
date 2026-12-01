@@ -278,11 +278,15 @@ class _TimePlotCanvas(QWidget):
                 for key in pane_keys:
                     bounds_by_key[key] = shared_bounds
 
-            # Draw Y axis ticks (top, mid, bottom — matches prototype .y-axis).
+            # Draw Y axis ticks (3 ticks when tall, 2 ticks when compact so labels never overlap).
             painter.setFont(font_axis)
             painter.setPen(QColor(t.wb_axis))
+            compact_y = plot_rect.height() < 42.0
             if self._y_mode == "normalized":
-                for txt, ypos in (("100%", plot_rect.top()), ("50%", plot_rect.center().y()), ("0%", plot_rect.bottom())):
+                ticks_norm = (("100%", plot_rect.top()), ("0%", plot_rect.bottom())) if compact_y else (
+                    ("100%", plot_rect.top()), ("50%", plot_rect.center().y()), ("0%", plot_rect.bottom())
+                )
+                for txt, ypos in ticks_norm:
                     painter.drawText(
                         QRectF(2, ypos - 6, left_pad - 6, 12),
                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
@@ -291,7 +295,10 @@ class _TimePlotCanvas(QWidget):
             else:
                 l_lo, l_hi = bounds_by_key[pane_keys[0]]
                 l_mid = (l_lo + l_hi) * 0.5
-                for val, ypos in ((l_hi, plot_rect.top()), (l_mid, plot_rect.center().y()), (l_lo, plot_rect.bottom())):
+                l_ticks = ((l_hi, plot_rect.top()), (l_lo, plot_rect.bottom())) if compact_y else (
+                    (l_hi, plot_rect.top()), (l_mid, plot_rect.center().y()), (l_lo, plot_rect.bottom())
+                )
+                for val, ypos in l_ticks:
                     painter.drawText(
                         QRectF(2, ypos - 6, left_pad - 6, 12),
                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
@@ -300,40 +307,54 @@ class _TimePlotCanvas(QWidget):
                 if self._y_mode == "dual" and len(pane_keys) >= 2:
                     r_lo, r_hi = bounds_by_key[pane_keys[1]]
                     r_mid = (r_lo + r_hi) * 0.5
-                    for val, ypos in ((r_hi, plot_rect.top()), (r_mid, plot_rect.center().y()), (r_lo, plot_rect.bottom())):
+                    r_ticks = ((r_hi, plot_rect.top()), (r_lo, plot_rect.bottom())) if compact_y else (
+                        (r_hi, plot_rect.top()), (r_mid, plot_rect.center().y()), (r_lo, plot_rect.bottom())
+                    )
+                    for val, ypos in r_ticks:
                         painter.drawText(
                             QRectF(plot_rect.right() + 4, ypos - 6, right_pad - 5, 12),
                             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                             f"{val:.3g}",
                         )
 
-            # Draw traces using pixel-column min/max decimation.
+            # Draw traces using pixel-column min/max decimation with precomputed linear factors.
             max_pts = max(32, int(plot_rect.width()) * 2)
+            p_left = plot_rect.left()
+            p_w = plot_rect.width()
+            p_bottom = plot_rect.bottom()
+            p_h = plot_rect.height()
+            t0_win = win.t_start
+            dt_win = win.t_end - t0_win
+            inv_dt = (p_w / dt_win) if dt_win > 0.0 else 0.0
             for key in pane_keys:
                 if key in self._inactive:
                     continue
                 vals = win.series.get(key, ())
                 lo, hi = bounds_by_key[key]
                 span = hi - lo if hi > lo else 1.0
+                inv_span = p_h / span
 
                 # Red dashed alert threshold lines.
                 for th in self._thresholds.get(key, ()):
                     if lo <= th <= hi:
-                        ty = plot_rect.bottom() - ((th - lo) / span) * plot_rect.height()
+                        ty = p_bottom - (th - lo) * inv_span
                         painter.setPen(QPen(QColor(t.red), 1.1, Qt.PenStyle.DashLine))
-                        painter.drawLine(QPointF(plot_rect.left(), ty), QPointF(plot_rect.right(), ty))
+                        painter.drawLine(QPointF(p_left, ty), QPointF(p_left + p_w, ty))
 
                 if not vals or not win.times:
                     continue
                 dec_t, dec_v = decimate_minmax(win.times, vals, max_pts)
                 path = QPainterPath()
                 started = False
+                isfinite = math.isfinite
                 for ts, val in zip(dec_t, dec_v):
-                    if val is None or not math.isfinite(val):
+                    if val is None or not isfinite(val):
                         started = False
                         continue
-                    px = self._time_to_x(ts, plot_rect)
-                    py = plot_rect.bottom() - max(0.0, min(1.0, (val - lo) / span)) * plot_rect.height()
+                    dx = (ts - t0_win) * inv_dt
+                    px = p_left + (0.0 if dx < 0.0 else (p_w if dx > p_w else dx))
+                    dy = (val - lo) * inv_span
+                    py = p_bottom - (0.0 if dy < 0.0 else (p_h if dy > p_h else dy))
                     if not started:
                         path.moveTo(px, py)
                         started = True
@@ -464,6 +485,8 @@ class TimePlotWidgetCard(WidgetCardBase):
     def __init__(self, spec: WidgetSpec, parent: QWidget | None = None) -> None:
         super().__init__(spec, parent)
         self._catalog = None
+        self._last_win_key: tuple | None = None
+        self._cached_window: SeriesWindow | None = None
         layout = QVBoxLayout(self.body)
         layout.setContentsMargins(0, 0, 0, 0)
         self._canvas = _TimePlotCanvas(self.body)
@@ -476,16 +499,31 @@ class TimePlotWidgetCard(WidgetCardBase):
         self._canvas.set_theme(theme)
 
     def extra_menu_actions(self, menu: QMenu) -> None:
-        menu.addAction("Combine All Into 1 Pane", self._combine_panes)
-        menu.addAction("Separate Into Individual Panes", self._separate_panes)
-        menu.addAction("Group Panes by Unit", self._group_by_unit)
+        multi = len(self.spec.ids) >= 2
+        for label, cb in (
+            ("Combine all panes", self._combine_panes),
+            ("Separate all panes", self._separate_panes),
+            ("Group by unit", self._group_by_unit),
+        ):
+            act = menu.addAction(label, cb)
+            act.setEnabled(multi)
         menu.addSeparator()
+        cur_y = str(self.spec.options.get("yMode", self.spec.options.get("y_mode", "auto")))
         for mode, label in (
-            ("auto", "Y-Axis: Shared Auto"),
+            ("auto", "Y-Axis: Shared auto"),
             ("dual", "Y-Axis: Dual-Y"),
             ("normalized", "Y-Axis: Normalized 0-100%"),
         ):
-            menu.addAction(label, lambda m=mode: self._set_y_mode(m))
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(cur_y == mode)
+            act.triggered.connect(lambda _checked=False, m=mode: self._set_y_mode(m))
+        if self.spec.ids:
+            menu.addSeparator()
+            menu.addAction(
+                "Channel colors...",
+                lambda: self.color_pick_requested.emit(self.spec.ids[0]),
+            )
 
     def _combine_panes(self) -> None:
         opts = dict(self.spec.options)
@@ -548,7 +586,13 @@ class TimePlotWidgetCard(WidgetCardBase):
         panes = tuple(tuple(p) for p in raw_panes if p)
         all_keys = tuple(dict.fromkeys(k for pane in panes for k in pane))
         window_s = float(self.spec.options.get("windowSeconds", 30.0))
-        window = ctx.controller.series_window(all_keys, window_seconds=window_s)
+        hist_ver = getattr(ctx.controller.history, "version", None)
+        replay_pos = ctx.controller.player.position if ctx.controller.player is not None else None
+        win_key = (all_keys, window_s, hist_ver, replay_pos, ctx.replay_active)
+        if hist_ver is None or win_key != self._last_win_key or self._cached_window is None:
+            self._cached_window = ctx.controller.series_window(all_keys, window_seconds=window_s)
+            self._last_win_key = win_key
+        window = self._cached_window
 
         colors: dict[str, QColor] = {}
         labels: dict[str, str] = {}

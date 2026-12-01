@@ -193,6 +193,8 @@ class RomLiveTracker:
         self._states: dict[str, MapTrackingState] = {}
         self._tracked_tables: set[str] = set()
         self._controller = None
+        self._bp_cache_rev: int = -1
+        self._bp_cache: dict[tuple[str, str], tuple[float, ...] | None] = {}
         if session is not None:
             self.set_session(session)
 
@@ -213,6 +215,8 @@ class RomLiveTracker:
         self._states.clear()
         self._tracked_tables.clear()
         self._bindings.clear()
+        self._bp_cache.clear()
+        self._bp_cache_rev = -1
         if session is None:
             return
         for tbl in session.definition.tables:
@@ -320,15 +324,25 @@ class RomLiveTracker:
 
     def _numeric_breakpoints(
         self, table_id: str, axis: Literal["x", "y"]
-    ) -> list[float] | None:
+    ) -> tuple[float, ...] | None:
         assert self._session is not None
-        raw = self._session.read_axis_values(table_id, axis)
+        rev = self._session.revision
+        if rev != self._bp_cache_rev:
+            self._bp_cache.clear()
+            self._bp_cache_rev = rev
+        key = (table_id, axis)
+        if key in self._bp_cache:
+            return self._bp_cache[key]
+        raw = self._session.read_axis_values_cached(table_id, axis)
         try:
-            nums = [float(v) for v in raw]
+            nums = tuple(float(v) for v in raw)
         except (TypeError, ValueError):
+            self._bp_cache[key] = None
             return None
         if not nums or not all(math.isfinite(v) for v in nums):
+            self._bp_cache[key] = None
             return None
+        self._bp_cache[key] = nums
         return nums
 
     def observe(
@@ -380,7 +394,7 @@ class RomLiveTracker:
                 fy = 0.0
                 active_r = 0
 
-            matrix = self._session.read_table_matrix(table_id)
+            matrix = self._session.read_table_matrix_cached(table_id)
             interp = interpolate_map_output(matrix, fy, fx)
 
             state.fx = fx

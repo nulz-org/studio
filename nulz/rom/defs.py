@@ -14,7 +14,7 @@ import json
 import math
 import operator
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 import zipfile
 
 SCHEMA_VERSION = 1
@@ -79,10 +79,39 @@ def _eval_ast(node: ast.AST, x_val: float) -> float:
     raise ValueError(f"unexpected AST node {type(node).__name__}")
 
 
+@lru_cache(maxsize=512)
+def _compile_callable(expr: str) -> Callable[[float], float]:
+    """Validate and compile a scaling expression into a fast Python callable."""
+    tree = _compile_expr(expr)
+    # Build an independent validated AST with 'X' normalized to 'x'.
+    text = (expr or "x").strip() or "x"
+    norm_tree = ast.parse(text, mode="eval")
+    for node in ast.walk(norm_tree):
+        if isinstance(node, ast.Name) and node.id == "X":
+            node.id = "x"
+    fn_tree = ast.Expression(
+        body=ast.Lambda(
+            args=ast.arguments(
+                posonlyargs=[],
+                args=[ast.arg(arg="x")],
+                kwonlyargs=[],
+                kw_defaults=[],
+                defaults=[],
+            ),
+            body=norm_tree.body,
+        )
+    )
+    ast.fix_missing_locations(fn_tree)
+    code = compile(fn_tree, "<scaling_expr>", "eval")
+    return eval(code, {"__builtins__": {}}, {})
+
+
 def eval_scaling_expr(expr: str, x: float) -> float:
     """Safely evaluate a scaling expression ``expr`` at variable ``x``."""
-    tree = _compile_expr(expr)
-    return _eval_ast(tree, float(x))
+    fx = float(x)
+    if expr == "x" or not expr:
+        return fx
+    return float(_compile_callable(expr)(fx))
 
 
 @dataclass(frozen=True)

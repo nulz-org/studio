@@ -39,6 +39,10 @@ _STRUCT_SPEC: dict[tuple[str, str], tuple[str, int, int]] = {
     ("int32", "little"): ("<i", -0x80000000, 0x7FFFFFFF),
 }
 
+_STRUCT_OBJ: dict[tuple[str, str], struct.Struct] = {
+    key: struct.Struct(spec[0]) for key, spec in _STRUCT_SPEC.items()
+}
+
 ImageSource = Literal["current", "stock", "compare"]
 
 
@@ -67,12 +71,26 @@ def _unpack_scalar(
     endian: str,
     bit_mask: int | None = None,
 ) -> int:
-    fmt, _lo, _hi = _STRUCT_SPEC[(storage_type, endian)]
-    width = struct.calcsize(fmt)
-    raw = struct.unpack_from(fmt, buf, offset)[0]
+    raw = _STRUCT_OBJ[(storage_type, endian)].unpack_from(buf, offset)[0]
     if bit_mask is not None:
         return int(raw) & bit_mask
     return int(raw)
+
+
+def _unpack_array(
+    buf: bytes | bytearray,
+    offset: int,
+    count: int,
+    storage_type: str,
+    endian: str,
+    bit_mask: int | None = None,
+) -> tuple[int, ...]:
+    fmt, _lo, _hi = _STRUCT_SPEC[(storage_type, endian)]
+    endian_ch, code = fmt[0], fmt[1]
+    raws = struct.unpack_from(f"{endian_ch}{count}{code}", buf, offset)
+    if bit_mask is not None:
+        return tuple(int(v) & bit_mask for v in raws)
+    return raws
 
 
 def _pack_scalar(
@@ -151,6 +169,32 @@ class RomSession:
         self._table_index: dict[str, TableDef] = {
             table.id: table for table in definition.tables
         }
+        self._revision: int = 0
+        self._matrix_cache: dict[tuple[str, ImageSource], tuple[tuple[float, ...], ...]] = {}
+        self._axis_cache: dict[tuple[str, str, ImageSource], tuple[float | str, ...]] = {}
+        self._modified_cells_cache: dict[str, frozenset[tuple[int, int]]] = {}
+        self._modified_counts_cache: dict[str, int] | None = None
+
+    @property
+    def revision(self) -> int:
+        """Monotonic counter incremented on every edit, undo, redo, or compare change."""
+        return self._revision
+
+    def _bump_revision(self, *, clear_compare_only: bool = False) -> None:
+        self._revision += 1
+        if clear_compare_only:
+            for key in [k for k in self._matrix_cache if k[1] == "compare"]:
+                del self._matrix_cache[key]
+            for key in [k for k in self._axis_cache if k[2] == "compare"]:
+                del self._axis_cache[key]
+            return
+        self._matrix_cache.clear()
+        self._axis_cache.clear()
+        self._modified_cells_cache.clear()
+        self._modified_counts_cache = None
+
+    def has_short_term_baseline(self, table_id: str) -> bool:
+        return table_id in self._short_term
 
     @classmethod
     def open_image(
@@ -213,11 +257,13 @@ class RomSession:
             )
         self.compare_bytes = data
         self.compare_path = path
+        self._bump_revision(clear_compare_only=True)
         return notes
 
     def clear_compare(self) -> None:
         self.compare_bytes = None
         self.compare_path = None
+        self._bump_revision(clear_compare_only=True)
 
     def table(self, table_id: str) -> TableDef:
         tbl = self._table_index.get(table_id)
@@ -259,24 +305,65 @@ class RomSession:
         scaling = tbl.scaling or ScalingDef()
         return scaling.raw_to_eng(raw)
 
-    def read_table_matrix(
+    def read_table_matrix_cached(
         self, table_id: str, *, source: ImageSource = "current"
-    ) -> list[list[float]]:
+    ) -> tuple[tuple[float, ...], ...]:
+        """Return a cached immutable engineering-unit matrix for ``table_id``."""
+        cache_key = (table_id, source)
+        cached = self._matrix_cache.get(cache_key)
+        if cached is not None:
+            return cached
         tbl = self.table(table_id)
         buf = self._buffer(source)
         scaling = tbl.scaling or ScalingDef()
-        width = tbl.element_width
-        matrix: list[list[float]] = []
-        for r in range(tbl.rows):
-            row_vals: list[float] = []
-            base = tbl.address + r * tbl.cols * width
-            for c in range(tbl.cols):
-                raw = _unpack_scalar(
-                    buf, base + c * width, tbl.storage_type, tbl.endian, tbl.bit_mask
-                )
-                row_vals.append(scaling.raw_to_eng(raw))
-            matrix.append(row_vals)
+        total = tbl.rows * tbl.cols
+        raws = _unpack_array(
+            buf, tbl.address, total, tbl.storage_type, tbl.endian, tbl.bit_mask
+        )
+        expr = scaling.expression
+        if expr == "x" or not expr:
+            engs = [float(v) for v in raws]
+        else:
+            from tools.can_dashboard.rom.defs import _compile_callable
+
+            fn = _compile_callable(expr)
+            engs = [float(fn(float(v))) for v in raws]
+        cols = tbl.cols
+        matrix = tuple(
+            tuple(engs[r * cols : (r + 1) * cols]) for r in range(tbl.rows)
+        )
+        self._matrix_cache[cache_key] = matrix
         return matrix
+
+    def read_table_matrix(
+        self, table_id: str, *, source: ImageSource = "current"
+    ) -> list[list[float]]:
+        return [
+            list(row)
+            for row in self.read_table_matrix_cached(table_id, source=source)
+        ]
+
+    def read_axis_values_cached(
+        self,
+        table_id: str,
+        axis: Literal["x", "y"],
+        *,
+        source: ImageSource = "current",
+    ) -> tuple[float | str, ...]:
+        """Return cached immutable axis breakpoints for ``table_id``."""
+        cache_key = (table_id, axis, source)
+        cached = self._axis_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        tbl = self.table(table_id)
+        ax = tbl.x_axis if axis == "x" else tbl.y_axis
+        if ax is None:
+            length = tbl.cols if axis == "x" else tbl.rows
+            result: tuple[float | str, ...] = tuple(float(i) for i in range(length))
+        else:
+            result = tuple(self.read_axis_def(ax, source=source))
+        self._axis_cache[cache_key] = result
+        return result
 
     def read_axis_values(
         self,
@@ -285,12 +372,7 @@ class RomSession:
         *,
         source: ImageSource = "current",
     ) -> list[float | str]:
-        tbl = self.table(table_id)
-        ax = tbl.x_axis if axis == "x" else tbl.y_axis
-        if ax is None:
-            length = tbl.cols if axis == "x" else tbl.rows
-            return [float(i) for i in range(length)]
-        return self.read_axis_def(ax, source=source)
+        return list(self.read_axis_values_cached(table_id, axis, source=source))
 
     def read_axis_def(
         self, ax: AxisDef, *, source: ImageSource = "current"
@@ -302,14 +384,14 @@ class RomSession:
         if ax.address is None or ax.storage_type is None:
             return [float(i) for i in range(ax.length)]
         buf = self._buffer(source)
-        width = ax.element_width
-        out: list[float | str] = []
-        for idx in range(ax.length):
-            raw = _unpack_scalar(
-                buf, ax.address + idx * width, ax.storage_type, ax.endian
-            )
-            out.append(ax.scaling.raw_to_eng(raw))
-        return out
+        raws = _unpack_array(buf, ax.address, ax.length, ax.storage_type, ax.endian)
+        expr = ax.scaling.expression
+        if expr == "x" or not expr:
+            return [float(v) for v in raws]
+        from tools.can_dashboard.rom.defs import _compile_callable
+
+        fn = _compile_callable(expr)
+        return [float(fn(float(v))) for v in raws]
 
     def read_switch_state(
         self, table_id: str, *, source: ImageSource = "current"
@@ -352,6 +434,7 @@ class RomSession:
         if len(self._undo_stack) > MAX_UNDO_HISTORY:
             del self._undo_stack[: len(self._undo_stack) - MAX_UNDO_HISTORY]
         self._redo_stack.clear()
+        self._bump_revision()
         return True
 
     def capture_short_term_baseline(self, table_id: str) -> None:
@@ -473,6 +556,7 @@ class RomSession:
         for ch in reversed(tx.changes):
             self.working[ch.offset : ch.offset + len(ch.before)] = ch.before
         self._redo_stack.append(tx)
+        self._bump_revision()
         return tx
 
     def redo(self) -> Transaction | None:
@@ -482,6 +566,7 @@ class RomSession:
         for ch in tx.changes:
             self.working[ch.offset : ch.offset + len(ch.after)] = ch.after
         self._undo_stack.append(tx)
+        self._bump_revision()
         return tx
 
     def undo_short_term(self, table_id: str) -> bool:
@@ -543,45 +628,59 @@ class RomSession:
                 edits[pos] = bytes([self.stock_bytes[pos]])
         return self._commit(edits, label="Revert all changes to stock", table_id=None)
 
-    def modified_cells(self, table_id: str) -> set[tuple[int, int]]:
+    def _modified_cells_cached(self, table_id: str) -> frozenset[tuple[int, int]]:
+        cached = self._modified_cells_cache.get(table_id)
+        if cached is not None:
+            return cached
         tbl = self.table(table_id)
-        if tbl.is_switch:
-            cur = self.working[tbl.address : tbl.address + tbl.byte_length]
-            stk = self.stock_bytes[tbl.address : tbl.address + tbl.byte_length]
-            return {(0, 0)} if bytes(cur) != stk else set()
-        if tbl.is_bitwise:
-            cur_raw = _unpack_scalar(self.working, tbl.address, tbl.storage_type, tbl.endian)
-            stk_raw = _unpack_scalar(self.stock_bytes, tbl.address, tbl.storage_type, tbl.endian)
-            return {(0, 0)} if cur_raw != stk_raw else set()
+        start = tbl.address
+        end = start + tbl.byte_length
+        # Fast zero-copy byte comparison skips unmodified tables in C speed.
+        if memoryview(self.working)[start:end] == memoryview(self.stock_bytes)[start:end]:
+            empty: frozenset[tuple[int, int]] = frozenset()
+            self._modified_cells_cache[table_id] = empty
+            return empty
+        if tbl.is_switch or tbl.is_bitwise:
+            res = frozenset({(0, 0)})
+            self._modified_cells_cache[table_id] = res
+            return res
         changed: set[tuple[int, int]] = set()
-        width = tbl.element_width
-        for r in range(tbl.rows):
-            base = tbl.address + r * tbl.cols * width
-            for c in range(tbl.cols):
-                off = base + c * width
-                cur_val = _unpack_scalar(
-                    self.working, off, tbl.storage_type, tbl.endian, tbl.bit_mask
-                )
-                stk_val = _unpack_scalar(
-                    self.stock_bytes, off, tbl.storage_type, tbl.endian, tbl.bit_mask
-                )
-                if cur_val != stk_val:
-                    changed.add((r, c))
-        return changed
+        total = tbl.rows * tbl.cols
+        cur_vals = _unpack_array(
+            self.working, start, total, tbl.storage_type, tbl.endian, tbl.bit_mask
+        )
+        stk_vals = _unpack_array(
+            self.stock_bytes, start, total, tbl.storage_type, tbl.endian, tbl.bit_mask
+        )
+        cols = tbl.cols
+        for idx in range(total):
+            if cur_vals[idx] != stk_vals[idx]:
+                changed.add((idx // cols, idx % cols))
+        frozen = frozenset(changed)
+        self._modified_cells_cache[table_id] = frozen
+        return frozen
+
+    def modified_cells(self, table_id: str) -> set[tuple[int, int]]:
+        return set(self._modified_cells_cached(table_id))
 
     def is_table_modified(self, table_id: str) -> bool:
-        return bool(self.modified_cells(table_id))
+        return bool(self._modified_cells_cached(table_id))
 
     def modified_table_counts(self) -> dict[str, int]:
-        counts: dict[str, int] = {}
-        for tbl in self.definition.tables:
-            n = len(self.modified_cells(tbl.id))
-            if n > 0:
-                counts[tbl.id] = n
-        return counts
+        if self._modified_counts_cache is None:
+            counts: dict[str, int] = {}
+            for tbl in self.definition.tables:
+                n = len(self._modified_cells_cached(tbl.id))
+                if n > 0:
+                    counts[tbl.id] = n
+            self._modified_counts_cache = counts
+        return dict(self._modified_counts_cache)
 
     def total_modified_cells(self) -> int:
-        return sum(self.modified_table_counts().values())
+        if self._modified_counts_cache is None:
+            self.modified_table_counts()
+        assert self._modified_counts_cache is not None
+        return sum(self._modified_counts_cache.values())
 
     def modified_byte_count(self) -> int:
         return sum(

@@ -118,6 +118,22 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win.add_channel_widget("coolant")
                 self.assertEqual(len(win.workspace.active_tab.widgets), before_count + 1)
 
+                # Face switching Number <-> Scale via widget type_change_requested.
+                added = win.workspace.active_tab.widgets[-1]
+                self.assertEqual(added.type, "instrument")
+                win._on_widget_type_change_requested(added.id, "scale")
+                switched = next(w for w in win.workspace.active_tab.widgets if w.id == added.id)
+                self.assertEqual(switched.type, "scale")
+
+                # Menubar interface radio items and dynamic sync.
+                self.assertIn("conn.iface.usbbus1", win._menu_actions)
+                self.assertIn("conn.iface.usbbus2", win._menu_actions)
+                self.assertIn("file.export_session", win._menu_actions)
+                self.assertIn("file.import_session", win._menu_actions)
+                win.set_interface_channel("PCAN_USBBUS2")
+                self.assertTrue(win._menu_actions["conn.iface.usbbus2"].isChecked())
+                self.assertFalse(win._menu_actions["conn.iface.usbbus1"].isChecked())
+
                 # Tab reorder and duplicate.
                 first_id = win.workspace.tabs[0].id
                 win.reorder_tab(first_id, 2)

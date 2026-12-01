@@ -140,13 +140,26 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
             assert not _render_to_image(card_params).isNull()
 
         # Verify ROM dialogs instantiate, preview, edit, and export cleanly.
+        rev_before = session.revision
         math_dlg = PclinkMathDialog(session, tbl3d.id, [(2, 2), (2, 3)], parent=window)
         math_dlg.expr_input.setText("+1.5")
         assert math_dlg._ok_btn.isEnabled()
         math_dlg._apply_and_accept()
         assert math_dlg.applied_count == 2
+        assert session.revision > rev_before
         plugin._on_rom_edited()
         assert "*2" in plugin.status_pill.text()
+        assert "(2)" in window._menu_actions["rom.diff"].text()
+        assert window._menu_actions["rom.undo"].isEnabled()
+
+        # Verify reverse_y flip + global Compare View propagation.
+        card3d.table_canvas.set_reverse_y(True)
+        assert not _render_to_image(card3d).isNull()
+        card3d.table_canvas.set_reverse_y(False)
+        plugin.set_compare_view("delta")
+        assert card3d.table_canvas._view_mode == "delta"
+        assert window._menu_actions["rom.view.delta"].isChecked()
+        plugin.set_compare_view("current")
 
         axis_dlg = AxisSetupDialog(
             session, plugin.tracker, tbl3d.id, window.controller.catalog, parent=window

@@ -6,7 +6,7 @@ import math
 import re
 import time
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPoint, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QFrame,
@@ -76,15 +76,12 @@ class _SignalRowDelegate(QStyledItemDelegate):
         rect = option.rect
 
         painter.save()
-        # Thin horizontal divider under every row (prototype .signal-table td border-bottom).
         painter.setPen(QPen(QColor(t.thin), 1.0))
         painter.drawLine(rect.left(), rect.bottom(), rect.right(), rect.bottom())
 
-        # Left 2px red indicator strip on alerted rows in column 0.
         if index.column() == 0 and index.data(ALERT_ROLE):
             painter.fillRect(rect.left(), rect.top(), 2, rect.height(), QColor(t.red))
 
-        # Optional inline sparkline when SPARKLINE_ROLE carries a numeric series.
         series = index.data(SPARKLINE_ROLE)
         if series and len(series) >= 2:
             finite = [v for v in series if v is not None and math.isfinite(v)]
@@ -125,6 +122,16 @@ class ChannelTableWidgetCard(WidgetCardBase):
         self._stats_cache: dict[str, ChannelStats] = {}
         self._delegate = _SignalRowDelegate(self)
         self._last_headers: tuple[str, ...] = ()
+        self._last_show_header: bool | None = None
+        self._last_row_h: int = -1
+        self._col_widths: dict[int, int] = {}
+        self._rows_plan_key: tuple | None = None
+        self._rows_plan: list[tuple[str, str, str | None]] = []
+        self._cell_cache: dict[tuple[int, int], tuple] = {}
+        self._val_font = _mono_font(12, bold=True)
+        self._unit_font = _mono_font(10, bold=False)
+        self._val_fm_w = 7.4
+        self._unit_fm_w = 6.2
 
         layout = QVBoxLayout(self.body)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -138,6 +145,9 @@ class ChannelTableWidgetCard(WidgetCardBase):
         self.table.setShowGrid(False)
         self.table.setItemDelegate(self._delegate)
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._on_table_context_menu)
+        self.table.cellClicked.connect(self._on_cell_clicked)
         self.table.setStyleSheet(
             "QTableWidget { border: none; background: transparent; } "
             "QTableWidget::item { padding: 0 5px; border: none; }"
@@ -147,24 +157,73 @@ class ChannelTableWidgetCard(WidgetCardBase):
     def set_theme(self, theme: ThemeTokens) -> None:
         super().set_theme(theme)
         self._delegate.set_theme(theme)
+        self._cell_cache.clear()
         self.table.viewport().update()
 
+    def _flag_enabled(self, primary: str, *aliases: str) -> bool:
+        opts = self.spec.options
+        if primary in opts:
+            return bool(opts[primary])
+        for alias in aliases:
+            if alias in opts:
+                return bool(opts[alias])
+        return False
+
     def extra_menu_actions(self, menu: QMenu) -> None:
-        for opt_key, label in (
-            ("paired", "Toggle Pair B1 / B2"),
-            ("minMax", "Toggle Min / Max Columns"),
-            ("mean", "Toggle Mean Column"),
-            ("sparkline", "Toggle Sparkline Column"),
-        ):
+        items = (
+            ("paired", (), "Pair B1 / B2"),
+            ("extrema", ("minMax", "show_min_max"), "Min / Max"),
+            ("mean", ("show_mean",), "Mean"),
+            ("history", ("sparkline", "show_sparkline"), "History sparkline"),
+        )
+        for opt_key, aliases, label in items:
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(self._flag_enabled(opt_key, *aliases))
+            act.triggered.connect(
+                lambda _checked=False, k=opt_key, al=aliases: self._toggle_option(k, al)
+            )
+        if self.spec.ids:
+            menu.addSeparator()
             menu.addAction(
-                label,
-                lambda k=opt_key: self._toggle_option(k),
+                "Channel color...",
+                lambda: self.color_pick_requested.emit(self.spec.ids[0]),
             )
 
-    def _toggle_option(self, key: str) -> None:
+    def _toggle_option(self, key: str, aliases: tuple[str, ...] = ()) -> None:
         opts = dict(self.spec.options)
-        opts[key] = not bool(opts.get(key, False))
+        cur = self._flag_enabled(key, *aliases)
+        for alias in aliases:
+            opts.pop(alias, None)
+        opts[key] = not cur
         self.options_updated.emit(self.spec.id, opts)
+
+    def _on_cell_clicked(self, row: int, col: int) -> None:
+        if col == 0 and 0 <= row < len(self._rows_plan):
+            _lbl, k1, _k2 = self._rows_plan[row]
+            self.color_pick_requested.emit(k1)
+
+    def _on_table_context_menu(self, pos: QPoint) -> None:
+        row = self.table.rowAt(pos.y())
+        if not (0 <= row < len(self._rows_plan)):
+            return
+        lbl, k1, k2 = self._rows_plan[row]
+        menu = QMenu(self)
+        if k2 is not None:
+            menu.addAction(
+                f"Color: {lbl} B1...",
+                lambda k=k1: self.color_pick_requested.emit(k),
+            )
+            menu.addAction(
+                f"Color: {lbl} B2...",
+                lambda k=k2: self.color_pick_requested.emit(k),
+            )
+        else:
+            menu.addAction(
+                f"Channel color ({lbl})...",
+                lambda k=k1: self.color_pick_requested.emit(k),
+            )
+        menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def _row_alert(self, key: str, value) -> bool:
         for rule in self.spec.alerts:
@@ -175,9 +234,12 @@ class ChannelTableWidgetCard(WidgetCardBase):
     def _build_rows_plan(self, ctx: WidgetRenderContext) -> list[tuple[str, str, str | None]]:
         """Return list of ``(display_label, key1, key2_or_None)`` honoring Pair B1/B2."""
         paired = bool(self.spec.options.get("paired", False))
+        plan_key = (self.spec.ids, paired, id(ctx.catalog))
+        if plan_key == self._rows_plan_key:
+            return self._rows_plan
         ids = list(self.spec.ids)
         if not paired:
-            return [
+            rows = [
                 (
                     ctx.catalog.label_for(k) if ctx.catalog is not None else k,
                     k,
@@ -185,67 +247,124 @@ class ChannelTableWidgetCard(WidgetCardBase):
                 )
                 for k in ids
             ]
-        consumed: set[str] = set()
-        bank_lookup: dict[tuple[str, int], str] = {}
-        for k in ids:
-            lbl = ctx.catalog.label_for(k) if ctx.catalog is not None else k
-            part = bank_part(k, lbl)
-            if part is not None:
-                bank_lookup[(part[0], part[1])] = k
+        else:
+            consumed: set[str] = set()
+            bank_lookup: dict[tuple[str, int], str] = {}
+            for k in ids:
+                lbl = ctx.catalog.label_for(k) if ctx.catalog is not None else k
+                part = bank_part(k, lbl)
+                if part is not None:
+                    bank_lookup[(part[0], part[1])] = k
 
-        rows: list[tuple[str, str, str | None]] = []
-        for k in ids:
-            if k in consumed:
-                continue
-            lbl = ctx.catalog.label_for(k) if ctx.catalog is not None else k
-            part = bank_part(k, lbl)
-            if part is not None and part[1] == 1 and (part[0], 2) in bank_lookup:
-                k2 = bank_lookup[(part[0], 2)]
-                consumed.add(k)
-                consumed.add(k2)
-                rows.append((_clean_paired_label(lbl, part[0]), k, k2))
-            elif part is not None and part[1] == 2 and (part[0], 1) in bank_lookup:
-                continue
-            else:
-                consumed.add(k)
-                rows.append((lbl, k, None))
+            rows = []
+            for k in ids:
+                if k in consumed:
+                    continue
+                lbl = ctx.catalog.label_for(k) if ctx.catalog is not None else k
+                part = bank_part(k, lbl)
+                if part is not None and part[1] == 1 and (part[0], 2) in bank_lookup:
+                    k2 = bank_lookup[(part[0], 2)]
+                    consumed.add(k)
+                    consumed.add(k2)
+                    rows.append((_clean_paired_label(lbl, part[0]), k, k2))
+                elif part is not None and part[1] == 2 and (part[0], 1) in bank_lookup:
+                    continue
+                else:
+                    consumed.add(k)
+                    rows.append((lbl, k, None))
+        self._rows_plan_key = plan_key
+        self._rows_plan = rows
         return rows
 
     def _configure_columns(self, headers: tuple[str, ...], *, show_header: bool) -> None:
         if self._last_headers != headers:
             self._last_headers = headers
+            self._cell_cache.clear()
+            self._col_widths.clear()
             self.table.setColumnCount(len(headers))
             self.table.setHorizontalHeaderLabels(list(headers))
             hdr = self.table.horizontalHeader()
             hdr.setStretchLastSection(False)
             hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+            base_widths = {
+                "Value": 66,
+                "B1": 58,
+                "B2": 58,
+                "Min": 52,
+                "Max": 52,
+                "Mean": 52,
+                "Trend": 58,
+                "Unit": 44,
+            }
             for col in range(1, len(headers)):
-                hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
-            if "Trend" in headers:
-                tcol = headers.index("Trend")
-                hdr.setSectionResizeMode(tcol, QHeaderView.ResizeMode.Fixed)
-                self.table.setColumnWidth(tcol, 58)
-        self.table.horizontalHeader().setVisible(show_header)
-        if show_header:
-            self.table.horizontalHeader().setFixedHeight(20)
-            for col, htext in enumerate(headers):
-                item = self.table.horizontalHeaderItem(col)
-                if item is not None:
-                    align = (
-                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-                        if col == 0 or htext == "Unit"
-                        else Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                    )
-                    item.setTextAlignment(align)
+                w_init = base_widths.get(headers[col], 56)
+                hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
+                self.table.setColumnWidth(col, w_init)
+                self._col_widths[col] = w_init
+            self._last_show_header = None
+        if self._last_show_header != show_header:
+            self._last_show_header = show_header
+            self.table.horizontalHeader().setVisible(show_header)
+            if show_header:
+                self.table.horizontalHeader().setFixedHeight(20)
+                for col, htext in enumerate(headers):
+                    item = self.table.horizontalHeaderItem(col)
+                    if item is not None:
+                        align = (
+                            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+                            if col == 0 or htext == "Unit"
+                            else Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                        )
+                        item.setTextAlignment(align)
+
+    def _ensure_cell(self, row: int, col: int) -> QTableWidgetItem:
+        item = self.table.item(row, col)
+        if item is None:
+            item = QTableWidgetItem()
+            self.table.setItem(row, col, item)
+        return item
+
+    def _update_cell(
+        self,
+        row: int,
+        col: int,
+        text: str,
+        fg: QColor,
+        *,
+        font: QFont | None = None,
+        align: Qt.AlignmentFlag | None = None,
+        alert: bool | None = None,
+    ) -> None:
+        font_tag = 0 if font is None else (1 if font is self._val_font else 2)
+        sig = (text, fg.rgba(), font_tag, int(align) if align is not None else 0, alert)
+        if self._cell_cache.get((row, col)) == sig:
+            return
+        self._cell_cache[(row, col)] = sig
+        item = self._ensure_cell(row, col)
+        item.setText(text)
+        item.setForeground(fg)
+        if font is not None:
+            item.setFont(font)
+        if align is not None:
+            item.setTextAlignment(align)
+        if alert is not None:
+            item.setData(ALERT_ROLE, alert)
+        # Grow fixed non-label columns lazily if a value or unit needs more room.
+        if col > 0 and text:
+            char_w = self._val_fm_w if font is self._val_font else self._unit_fm_w
+            needed = min(132, int(math.ceil(len(text) * char_w)) + 16)
+            cur_w = self._col_widths.get(col, 0)
+            if needed > cur_w:
+                self._col_widths[col] = needed
+                self.table.setColumnWidth(col, needed)
 
     def refresh(self, ctx: WidgetRenderContext) -> None:
         alert = self.evaluate_alerts(ctx)
         self.set_alert_active(alert)
-        opts = self.spec.options
-        paired = bool(opts.get("paired", False))
-        show_minmax = bool(opts.get("minMax", opts.get("extrema", opts.get("show_min_max", False))))
-        show_mean = bool(opts.get("mean", opts.get("show_mean", False)))
-        show_spark = bool(opts.get("sparkline", opts.get("history", opts.get("show_sparkline", False))))
+        paired = self._flag_enabled("paired")
+        show_minmax = self._flag_enabled("extrema", "minMax", "show_min_max")
+        show_mean = self._flag_enabled("mean", "show_mean")
+        show_spark = self._flag_enabled("history", "sparkline", "show_sparkline")
 
         headers_list = ["Signal"]
         if paired:
@@ -278,21 +397,24 @@ class ChannelTableWidgetCard(WidgetCardBase):
         )
 
         rows_plan = self._build_rows_plan(ctx)
-        self.table.setRowCount(len(rows_plan))
+        if self.table.rowCount() != len(rows_plan):
+            self.table.setRowCount(len(rows_plan))
+            self._cell_cache.clear()
 
-        # Fit rows cleanly inside the card height (matches prototype dense console rows).
         avail_h = max(60, self.body.height() - (20 if show_header else 0) - 2)
         if rows_plan:
             row_h = max(18, min(25, avail_h // len(rows_plan)))
-            self.table.verticalHeader().setDefaultSectionSize(row_h)
+            if row_h != self._last_row_h:
+                self._last_row_h = row_h
+                self.table.verticalHeader().setDefaultSectionSize(row_h)
 
         t = ctx.theme
         red_fg = QColor(t.red)
         amber_fg = QColor(t.amber)
         text_fg = QColor(t.text)
         muted_fg = QColor(t.muted)
-        val_font = _mono_font(12, bold=True)
-        unit_font = _mono_font(10, bold=False)
+        right_align = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        left_align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
 
         for r_idx, (label, k1, k2) in enumerate(rows_plan):
             spec1 = ctx.catalog.get(k1) if ctx.catalog is not None else None
@@ -313,70 +435,77 @@ class ChannelTableWidgetCard(WidgetCardBase):
             has_color1 = bool(c1_spec and c1_spec not in ("neutral", "white"))
             c1 = ctx.theme.trace_color(c1_spec) if has_color1 else text_fg
 
-            name_item = QTableWidgetItem(label)
-            name_item.setForeground(red_fg if row_alert else (c1 if has_color1 else text_fg))
-            name_item.setData(ALERT_ROLE, row_alert)
-            self.table.setItem(r_idx, 0, name_item)
+            self._update_cell(
+                r_idx,
+                0,
+                label,
+                red_fg if row_alert else (c1 if has_color1 else text_fg),
+                alert=row_alert,
+            )
 
             col = 1
             if inact1 is not None:
-                it1 = QTableWidgetItem(f"N/A \u00b7 {inact1}")
-                it1.setForeground(amber_fg)
+                self._update_cell(
+                    r_idx, col, f"N/A \u00b7 {inact1}", amber_fg,
+                    font=self._val_font, align=right_align,
+                )
             else:
-                it1 = QTableWidgetItem(_fmt(v1, d1, spec1.hexadecimal if spec1 else False))
-                it1.setForeground(red_fg if row_alert else c1)
-            it1.setFont(val_font)
-            it1.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            self.table.setItem(r_idx, col, it1)
+                self._update_cell(
+                    r_idx, col, _fmt(v1, d1, spec1.hexadecimal if spec1 else False),
+                    red_fg if row_alert else c1,
+                    font=self._val_font, align=right_align,
+                )
             col += 1
 
             if paired:
                 if k2 is None:
-                    it2 = QTableWidgetItem("")
+                    self._update_cell(
+                        r_idx, col, "", muted_fg, font=self._val_font, align=right_align
+                    )
                 elif inact2 is not None:
-                    it2 = QTableWidgetItem(f"N/A \u00b7 {inact2}")
-                    it2.setForeground(amber_fg)
+                    self._update_cell(
+                        r_idx, col, f"N/A \u00b7 {inact2}", amber_fg,
+                        font=self._val_font, align=right_align,
+                    )
                 else:
                     spec2 = ctx.catalog.get(k2) if ctx.catalog is not None else None
                     d2 = spec2.digits if spec2 is not None else d1
                     c2_spec = ctx.colors.get(k2)
                     c2 = ctx.theme.trace_color(c2_spec) if (c2_spec and c2_spec not in ("neutral", "white")) else text_fg
-                    it2 = QTableWidgetItem(_fmt(v2, d2, spec2.hexadecimal if spec2 else False))
-                    it2.setForeground(red_fg if row_alert else c2)
-                it2.setFont(val_font)
-                it2.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                self.table.setItem(r_idx, col, it2)
+                    self._update_cell(
+                        r_idx, col, _fmt(v2, d2, spec2.hexadecimal if spec2 else False),
+                        red_fg if row_alert else c2,
+                        font=self._val_font, align=right_align,
+                    )
                 col += 1
 
             st = self._stats_cache.get(k1)
             if show_minmax:
                 for stat_val in (st.minimum if st else None, st.maximum if st else None):
-                    sit = QTableWidgetItem(_fmt(stat_val, d1))
-                    sit.setFont(val_font)
-                    sit.setForeground(muted_fg)
-                    sit.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                    self.table.setItem(r_idx, col, sit)
+                    self._update_cell(
+                        r_idx, col, _fmt(stat_val, d1), muted_fg,
+                        font=self._val_font, align=right_align,
+                    )
                     col += 1
 
             if show_mean:
-                mean_it = QTableWidgetItem(_fmt(st.mean if st else None, d1))
-                mean_it.setFont(val_font)
-                mean_it.setForeground(muted_fg)
-                mean_it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                self.table.setItem(r_idx, col, mean_it)
+                self._update_cell(
+                    r_idx, col, _fmt(st.mean if st else None, d1), muted_fg,
+                    font=self._val_font, align=right_align,
+                )
                 col += 1
 
             if show_spark:
-                sp_item = QTableWidgetItem("")
                 series = spark_win.series.get(k1, ()) if spark_win is not None and inact1 is None else ()
-                sp_item.setData(SPARKLINE_ROLE, series)
-                sp_item.setData(COLOR_ROLE, c1)
-                self.table.setItem(r_idx, col, sp_item)
+                sp_sig = ("spark", len(series), series[-1] if series else None, c1.rgba())
+                if self._cell_cache.get((r_idx, col)) != sp_sig:
+                    self._cell_cache[(r_idx, col)] = sp_sig
+                    sp_item = self._ensure_cell(r_idx, col)
+                    sp_item.setData(SPARKLINE_ROLE, series)
+                    sp_item.setData(COLOR_ROLE, c1)
                 col += 1
 
-            # Dedicated compact Unit column (matches prototype .signal-table .u).
-            u_item = QTableWidgetItem(u1)
-            u_item.setFont(unit_font)
-            u_item.setForeground(red_fg if row_alert else muted_fg)
-            u_item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            self.table.setItem(r_idx, col, u_item)
+            self._update_cell(
+                r_idx, col, u1, red_fg if row_alert else muted_fg,
+                font=self._unit_font, align=left_align,
+            )

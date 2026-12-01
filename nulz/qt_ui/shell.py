@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from pathlib import Path
 from typing import Callable
 import uuid
@@ -45,6 +46,7 @@ from tools.can_dashboard.extensions import (
     default_dock_registry,
     default_widget_registry,
 )
+from tools.can_dashboard.qt_ui.chrome import ProtocolFooter, ToastStack
 from tools.can_dashboard.qt_ui.dialogs import (
     ColorPickerDialog,
     ColorsDialog,
@@ -66,6 +68,11 @@ from tools.can_dashboard.qt_ui.grid import (
     WorkspaceTabBar,
 )
 from tools.can_dashboard.qt_ui.icons import render_icon, render_pixmap
+from tools.can_dashboard.qt_ui.menubar import (
+    build_menubar as _build_window_menubar,
+    mount_menu_contribution as _mount_window_menu_contribution,
+    sync_menu_states as _sync_window_menu_states,
+)
 from tools.can_dashboard.qt_ui.replay_bar import ReplayTransportBar
 from tools.can_dashboard.qt_ui.theme import (
     DARK_THEME,
@@ -81,201 +88,6 @@ from tools.can_dashboard.workspace import (
     Workspace,
     find_free_rect,
 )
-
-
-class ProtocolFooter(QFrame):
-    """Compact 1-row/2-row protocol status bar matching the prototype's protocol-bar."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("ProtocolFooter")
-        self._theme: ThemeTokens = DARK_THEME
-        self._expanded = False
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(10, 3, 10, 3)
-        outer.setSpacing(3)
-
-        row1 = QHBoxLayout()
-        row1.setContentsMargins(0, 0, 0, 0)
-        row1.setSpacing(8)
-
-        self.status_badge = QLabel("\u25cf OFF")
-        self.status_badge.setTextFormat(Qt.TextFormat.RichText)
-        row1.addWidget(self.status_badge)
-
-        self._sep = QFrame(self)
-        self._sep.setFrameShape(QFrame.Shape.VLine)
-        self._sep.setFixedSize(1, 13)
-        row1.addWidget(self._sep)
-
-        self._health_icon = QLabel(self)
-        self._health_icon.setFixedSize(12, 12)
-        row1.addWidget(self._health_icon)
-
-        self.meta_label = QLabel("")
-        self.meta_label.setTextFormat(Qt.TextFormat.RichText)
-        self.meta_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 10px;")
-        row1.addWidget(self.meta_label, 1)
-
-        self.health_btn = QToolButton(self)
-        self.health_btn.setObjectName("HealthToggleBtn")
-        self.health_btn.setFixedSize(20, 20)
-        self.health_btn.setCheckable(True)
-        self.health_btn.setToolTip("Protocol health")
-        self.health_btn.toggled.connect(self.set_expanded)
-        row1.addWidget(self.health_btn)
-        outer.addLayout(row1)
-
-        self.health_row = QLabel("")
-        self.health_row.setStyleSheet(
-            f"font-family: {MONO_CSS}; font-size: 10px; padding-top: 3px;"
-        )
-        self.health_row.setVisible(False)
-        outer.addWidget(self.health_row)
-
-        self.set_theme(DARK_THEME)
-
-    def set_theme(self, theme: ThemeTokens) -> None:
-        self._theme = theme
-        self._sep.setStyleSheet(f"background-color: {theme.line}; border: none;")
-        self._health_icon.setPixmap(render_pixmap("health", theme.cyan, 12))
-        self.health_btn.setIcon(
-            render_icon("down", theme.cyan if self._expanded else theme.soft, 11)
-        )
-        self.health_row.setStyleSheet(
-            f"color: {theme.muted}; font-family: {MONO_CSS}; font-size: 10px; "
-            f"border-top: 1px solid {theme.thin}; padding-top: 3px;"
-        )
-
-    def set_expanded(self, expanded: bool) -> None:
-        self._expanded = bool(expanded)
-        self.health_row.setVisible(self._expanded)
-        self.health_btn.blockSignals(True)
-        self.health_btn.setChecked(self._expanded)
-        self.health_btn.blockSignals(False)
-        self.health_btn.setIcon(
-            render_icon("down", self._theme.cyan if self._expanded else self._theme.soft, 11)
-        )
-
-    @property
-    def expanded(self) -> bool:
-        return self._expanded
-
-    def update_from_snapshot(
-        self,
-        view: ViewSnapshot,
-        *,
-        record_status: str,
-        raw_record_status: str,
-        control_status: str,
-        feed_status: str,
-        source_short: str = "CAN",
-        can_id: int = 0x6F0,
-        ui_rate: int = 20,
-        page_label: str = "DEFAULT",
-        profile_id: int | None = None,
-        profile_crc: int | None = None,
-        in_replay: bool = False,
-        demo: bool = False,
-    ) -> None:
-        t = self._theme
-        if in_replay:
-            short, tone = "FILE", "amber"
-        elif demo and view.source_active:
-            short, tone = "DEMO", "amber"
-        elif not view.source_active:
-            short, tone = "OFF", "red"
-        else:
-            short, tone = "CAN", view.status.role
-        color = t.role_color(tone)
-        self.status_badge.setText(
-            f'<span style="color:{color};font-family:{MONO_CSS};font-size:10px;font-weight:700;">'
-            f'\u25cf {short}</span>'
-        )
-        sep = f'<span style="color:{t.muted};"> \u00b7 </span>'
-        prof_part = (
-            f"v2/P{profile_id} <b style='color:{t.soft}'>0x{profile_crc:04X}</b>"
-            if profile_id is not None and profile_crc is not None
-            else view.schema_text
-        )
-        rate_short = view.rate_text.replace("Groups: ", "").replace(" | Frames: ", "/").replace(" Hz/", "/")
-        health_map = dict(view.health.items())
-        err_cnt = health_map.get("errors", health_map.get("err", health_map.get("malformed", 0)))
-        ui_text = f"{ui_rate} Hz" if view.source_active else ("paused" if in_replay else "idle")
-        html = (
-            f'<span style="color:{t.cyan};">{source_short}</span>'
-            f'{sep}<span style="color:{t.muted};">500k</span>'
-            f'{sep}<span style="color:{t.muted};">{prof_part}</span>'
-            f'{sep}<span style="color:{t.muted};">Pg <b style="color:{t.soft};">{page_label}</b></span>'
-            f'{sep}<span style="color:{t.muted};"><b style="color:{t.soft};">{rate_short}</b></span>'
-            f'{sep}<span style="color:{t.muted};">UI <b style="color:{t.soft};">{ui_text}</b></span>'
-            f'{sep}<span style="color:{t.muted};">Err <b style="color:{t.soft};">{err_cnt}</b></span>'
-            f'{sep}<span style="color:{t.muted};">ID <b style="color:{t.soft};">0x{can_id:03X}</b></span>'
-        )
-        self.meta_label.setText(html)
-        self.meta_label.setToolTip(
-            f"{view.status.label} | {source_short} · 500k · ID 0x{can_id:03X}\n"
-            f"{view.schema_text} · {view.rate_text} · {view.loss_text}\n"
-            f"Control: {control_status} · Feed: {feed_status}\n"
-            f"{record_status} | {raw_record_status}"
-        )
-        health_parts = [f"{k} {v}" for k, v in view.health.items()]
-        health_parts.append(f"ctrl {control_status}")
-        health_parts.append(f"feed {feed_status}")
-        health_parts.append(f"{record_status}")
-        self.health_row.setText("  \u00b7  ".join(health_parts))
-
-
-class ToastStack(QWidget):
-    """Non-blocking transient toast notification stack anchored to bottom-right."""
-
-    def __init__(self, parent: QWidget) -> None:
-        super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._layout = QVBoxLayout(self)
-        self._layout.setContentsMargins(0, 0, 0, 0)
-        self._layout.setSpacing(6)
-        self._layout.addStretch(1)
-        self.hide()
-
-    def push(self, message: str, *, duration_ms: int = 3200) -> None:
-        frame = QFrame(self)
-        frame.setObjectName("ToastItem")
-        frame.setMinimumHeight(28)
-        box = QHBoxLayout(frame)
-        box.setContentsMargins(10, 5, 10, 5)
-        lbl = QLabel(message, frame)
-        lbl.setWordWrap(True)
-        box.addWidget(lbl)
-        self._layout.addWidget(frame)
-        self.show()
-        self.reposition()
-
-        def _remove() -> None:
-            frame.hide()
-            frame.setParent(None)
-            frame.deleteLater()
-            if self._layout.count() <= 1:
-                self.hide()
-            else:
-                self.reposition()
-
-        QTimer.singleShot(duration_ms, _remove)
-
-    def reposition(self) -> None:
-        parent = self.parentWidget()
-        if parent is None:
-            return
-        width = min(360, max(240, parent.width() // 3))
-        self.setFixedWidth(width)
-        self._layout.activate()
-        hint_h = max(32, self.sizeHint().height())
-        self.resize(width, hint_h)
-        x = max(12, parent.width() - self.width() - 16)
-        y = max(48, parent.height() - self.height() - 36)
-        self.move(x, y)
-        self.raise_()
 
 
 class DashboardMainWindow(QMainWindow):
@@ -341,7 +153,15 @@ class DashboardMainWindow(QMainWindow):
         self._extension_menus: list[QMenu] = []
         self._theme_listeners: list[Callable[[ThemeTokens], None]] = []
         self._shutdown_listeners: list[Callable[[], None]] = []
+        self._menu_state_listeners: list[Callable[[dict[str, QAction]], None]] = []
         self._active_feed_dialog: LiveFeedDialog | None = None
+        self._last_recording_path: Path | None = plan.replay
+        self._cached_colors: dict[str, str] = {}
+        self._cached_colors_key: tuple | None = None
+        self._last_icon_sig: tuple | None = None
+        self._last_src_badge_html: str = ""
+        self._last_map_badge_html: str = ""
+        self._last_clock_text: tuple[str, str] = ("", "")
 
         self.setWindowTitle(f"{PRODUCT_NAME} v{__version__}")
         self.resize(1366, 768)
@@ -498,7 +318,7 @@ class DashboardMainWindow(QMainWindow):
         self.tab_bar.tab_reordered.connect(self.reorder_tab)
         self.tab_bar.rename_tab_requested.connect(self.rename_tab)
         self.tab_bar.duplicate_tab_requested.connect(self.duplicate_tab)
-        self.tab_bar.delete_tab_requested.connect(self.delete_tab)
+        self.tab_bar.delete_tab_requested.connect(lambda tid: self.delete_tab(tid, confirm=True))
         self.tab_bar.add_widget_requested.connect(lambda: self.open_widget_editor(None))
 
         canvas = self.workspace_area.canvas
@@ -509,6 +329,7 @@ class DashboardMainWindow(QMainWindow):
         canvas.channel_dropped_on_canvas.connect(self._on_channel_dropped_on_canvas)
         canvas.channel_dropped_on_widget.connect(self._on_channel_dropped_on_widget)
         canvas.widget_options_updated.connect(self._on_widget_options_updated)
+        canvas.widget_type_change_requested.connect(self._on_widget_type_change_requested)
         canvas.color_pick_requested.connect(self.open_channel_color_picker)
         canvas.plot_seek_requested.connect(self._on_replay_seek)
         canvas.add_widget_requested.connect(lambda: self.open_widget_editor(None))
@@ -531,6 +352,7 @@ class DashboardMainWindow(QMainWindow):
 
         # Protocol footer.
         self.footer = ProtocolFooter(self)
+        self.footer.info_requested.connect(self.open_protocol_info_dialog)
         main_layout.addWidget(self.footer)
 
         # Toast stack overlay.
@@ -553,111 +375,21 @@ class DashboardMainWindow(QMainWindow):
         self.tab_bar.add_tool_button(widget, prepend=prepend)
 
     def _build_menubar(self) -> None:
-        mb = self.menuBar()
-        mb.clear()
-        self._menu_actions.clear()
-        self._extension_menus.clear()
-
-        def _act(
-            menu: QMenu,
-            key: str,
-            text: str,
-            slot: Callable[[], None],
-            *,
-            shortcut: str | None = None,
-            checkable: bool = False,
-        ) -> QAction:
-            action = QAction(text, self)
-            if shortcut:
-                action.setShortcut(QKeySequence(shortcut))
-            action.setCheckable(checkable)
-            action.triggered.connect(lambda _checked=False: slot())
-            menu.addAction(action)
-            self._menu_actions[key] = action
-            return action
-
-        # File
-        file_menu = mb.addMenu("&File")
-        _act(file_menu, "file.open", "Open Recording...", self.open_replay_file_dialog, shortcut="Ctrl+O")
-        _act(file_menu, "file.export_loop", "Export Loop...", self.open_export_loop_dialog)
-        file_menu.addSeparator()
-        _act(file_menu, "file.presets", "Session Presets...", self.open_presets_dialog)
-        _act(file_menu, "file.restore_default", "Restore Default Preset", self.restore_default_workspace)
-        file_menu.addSeparator()
-        _act(file_menu, "file.settings", "Settings...", self.open_settings_dialog, shortcut="Ctrl+,")
-        file_menu.addSeparator()
-        _act(file_menu, "file.quit", "Quit", self.close, shortcut="Ctrl+Q")
-
-        # Connection
-        conn_menu = mb.addMenu("&Connection")
-        _act(conn_menu, "conn.connect", "Connect / Disconnect", self.toggle_connect, shortcut="F5")
-        _act(conn_menu, "conn.stream", "Start / Stop Stream", self.toggle_stream, shortcut="F6")
-        conn_menu.addSeparator()
-        _act(conn_menu, "conn.ack", "ACK · Active Acknowledgement", self.toggle_ack, checkable=True)
-        _act(conn_menu, "conn.demo", "DEMO · Deterministic Source", self.toggle_demo, checkable=True)
-        _act(conn_menu, "conn.auto", "AUTO · ECU EEPROM Autostart", self.controller.toggle_autostart, checkable=True)
-
-        # Recording
-        rec_menu = mb.addMenu("&Recording")
-        _act(rec_menu, "rec.toggle", "Start / Stop Recording", self.toggle_record, shortcut="F9")
-        _act(rec_menu, "rec.mark", "Set Manual Marker", self.mark_now)
-        _act(rec_menu, "rec.trc", "Pair Raw CAN Trace (TRC)", self.toggle_record_trc, checkable=True)
-        rec_menu.addSeparator()
-        _act(rec_menu, "rec.replay", "Switch Replay / Live Mode", self.toggle_replay_mode, shortcut="Alt+R")
-        _act(rec_menu, "rec.play", "Play / Pause Replay", self.controller.toggle_play)
-        _act(rec_menu, "rec.loop", "Loop Region", self.controller.toggle_loop, checkable=True)
-        _act(rec_menu, "rec.in", "Set IN Point", self.controller.toggle_loop_in)
-        _act(rec_menu, "rec.out", "Set OUT Point", self.controller.toggle_loop_out)
-        rec_menu.addSeparator()
-        _act(rec_menu, "rec.events", "Recorded Events...", self.open_events_dialog)
-
-        # Channels
-        ch_menu = mb.addMenu("C&hannels")
-        _act(ch_menu, "ch.catalog", "Channel Catalog", self.toggle_channel_catalog, shortcut="Ctrl+K", checkable=True)
-        _act(ch_menu, "ch.virtuals", "Virtual Parameters (fx)...", self.open_virtuals_dialog, shortcut="Alt+V")
-        _act(ch_menu, "ch.dynpage", "ECU Dynamic Page...", self.open_dynamic_page_dialog, shortcut="Alt+P")
-        ch_menu.addSeparator()
-        _act(ch_menu, "ch.colors", "Channel Colors...", self.open_colors_dialog)
-
-        # Extension menu contributions (e.g. future ROM menu from #222).
-        for contrib in self.menu_registry.menus():
-            self._mount_menu_contribution(contrib)
-
-        # View
-        view_menu = mb.addMenu("&View")
-        _act(view_menu, "view.add_widget", "Add Widget...", lambda: self.open_widget_editor(None), shortcut="Alt+A")
-        _act(view_menu, "view.new_tab", "New Tab...", self.new_tab, shortcut="Alt+T")
-        view_menu.addSeparator()
-        _act(view_menu, "view.theme", "Toggle Dark / Daylight Theme", self.toggle_theme)
-        _act(view_menu, "view.health", "Protocol Health Details", self.toggle_health_footer, checkable=True)
-
-        # Tools
-        tools_menu = mb.addMenu("&Tools")
-        _act(tools_menu, "tools.feed", "RomRaider Live Feed...", self.open_live_feed_dialog, checkable=True)
-        _act(tools_menu, "tools.events", "Recorded Events...", self.open_events_dialog)
-        tools_menu.addSeparator()
-        _act(tools_menu, "tools.protocol", "Protocol & Schema Info...", self.open_protocol_info_dialog)
+        _build_window_menubar(self)
 
     def _mount_menu_contribution(self, contrib: MenuContribution) -> None:
-        menu = self.menuBar().addMenu(contrib.title)
-        self._extension_menus.append(menu)
-        for item in contrib.items:
-            if item.separator_before:
-                menu.addSeparator()
-            action = QAction(item.label, self)
-            if item.shortcut:
-                action.setShortcut(QKeySequence(item.shortcut))
-            action.setCheckable(item.checkable)
-            action.setProperty("action_id", item.action_id or item.item_id)
-            if item.handler is not None:
-                action.triggered.connect(lambda _checked=False, fn=item.handler: fn())
-            menu.addAction(action)
-            self._menu_actions[item.action_id or item.item_id] = action
+        _mount_window_menu_contribution(self, contrib)
 
     def register_menu_contribution(self, contrib: MenuContribution) -> None:
         """Register and immediately mount an extension menu contribution."""
         self.menu_registry.register(contrib)
         self._build_menubar()
+
+    def register_menu_state_listener(
+        self, callback: Callable[[dict[str, QAction]], None]
+    ) -> None:
+        if callback not in self._menu_state_listeners:
+            self._menu_state_listeners.append(callback)
 
     def _install_shortcuts(self) -> None:
         def _bind(seq: str, fn: Callable[[], None]) -> None:
@@ -756,7 +488,7 @@ class DashboardMainWindow(QMainWindow):
         self.workspace_area.set_theme(self._theme)
         self.replay_bar.set_theme(self._theme)
         self.footer.set_theme(self._theme)
-        self._refresh_top_icons()
+        self._refresh_top_icons(force=True)
         for listener in tuple(self._theme_listeners):
             listener(self._theme)
 
@@ -770,13 +502,18 @@ class DashboardMainWindow(QMainWindow):
             widget.style().unpolish(widget)
             widget.style().polish(widget)
 
-    def _refresh_top_icons(self) -> None:
+    def _refresh_top_icons(self, *, force: bool = False) -> None:
         t = self._theme
         connected = self.controller.source_is_active() and self.controller.player is None
         recording = self.controller.recorder is not None
         in_replay = self.controller.player is not None
         streaming = self.controller.stream_command == "stop" and connected
         conn_active = connected and not self._demo
+        ch_open = self.dock_host.is_dock_visible("channels")
+        sig = (t.name, connected, recording, in_replay, streaming, conn_active, ch_open)
+        if not force and sig == self._last_icon_sig:
+            return
+        self._last_icon_sig = sig
 
         self.connect_btn.setIcon(
             render_icon("plug" if connected else "plugOff", t.green if conn_active else t.soft, 14)
@@ -798,7 +535,6 @@ class DashboardMainWindow(QMainWindow):
 
         self.settings_btn.setIcon(render_icon("gear", t.soft, 14))
 
-        ch_open = self.dock_host.is_dock_visible("channels")
         self.channels_btn.setIcon(render_icon("channels", t.cyan if ch_open else t.soft, 13))
         self._set_btn_prop(self.channels_btn, "active", "true" if ch_open else "false")
 
@@ -869,18 +605,24 @@ class DashboardMainWindow(QMainWindow):
         else:
             src_label, dot_color, text_color = "LISTEN-ONLY", t.amber, t.text
 
-        self.source_badge.setText(
+        src_html = (
             f'<span style="color:{dot_color};font-size:11px;">\u25cf</span> '
             f'<span style="color:{text_color};font-family:{MONO_CSS};font-size:11px;font-weight:600;">'
             f'{src_label}</span>'
         )
+        if src_html != self._last_src_badge_html:
+            self._last_src_badge_html = src_html
+            self.source_badge.setText(src_html)
 
         sel_map = self.controller.model.selected_map
         map_val = str(sel_map) if sel_map is not None else "--"
-        self.map_badge.setText(
+        map_html = (
             f'<span style="color:{t.muted};font-family:{MONO_CSS};font-size:11px;">MAP</span> '
             f'<b style="color:{t.text};font-family:{MONO_CSS};font-size:11px;">{map_val}</b>'
         )
+        if map_html != self._last_map_badge_html:
+            self._last_map_badge_html = map_html
+            self.map_badge.setText(map_html)
 
         mismatch = view.status.label == "SCHEMA MISMATCH"
         self.schema_warn_badge.setVisible(mismatch)
@@ -896,8 +638,7 @@ class DashboardMainWindow(QMainWindow):
         if in_replay:
             player = self.controller.player
             sec = max(0, int(player.position))
-            self.clock_title_label.setText("SESSION")
-            self.clock_label.setText(f"{sec // 60:02d}:{sec % 60:02d}")
+            clock_pair = ("SESSION", f"{sec // 60:02d}:{sec % 60:02d}")
             self.replay_bar.show()
             self.replay_bar.sync(
                 filename=player.timeline.path.name,
@@ -916,8 +657,11 @@ class DashboardMainWindow(QMainWindow):
             if self._session_started_mono is None:
                 self._session_started_mono = now
             sec = max(0, int(now - self._session_started_mono))
-            self.clock_title_label.setText("REC TIME" if recording else "SESSION")
-            self.clock_label.setText(f"{sec // 60:02d}:{sec % 60:02d}")
+            clock_pair = ("REC TIME" if recording else "SESSION", f"{sec // 60:02d}:{sec % 60:02d}")
+        if clock_pair != self._last_clock_text:
+            self._last_clock_text = clock_pair
+            self.clock_title_label.setText(clock_pair[0])
+            self.clock_label.setText(clock_pair[1])
 
         self.channel_dock.set_active_page(self.controller.model.page_configuration_id)
         page_label = self.controller.model.page_configuration_label or "DEFAULT"
@@ -944,59 +688,38 @@ class DashboardMainWindow(QMainWindow):
         self._sync_menu_states()
 
     def _sync_menu_states(self) -> None:
-        in_replay = self.controller.player is not None
-        recording = self.controller.recorder is not None
-        a = self._menu_actions
-        if "file.export_loop" in a:
-            a["file.export_loop"].setEnabled(in_replay)
-        if "conn.ack" in a:
-            a["conn.ack"].setChecked(self._ack)
-        if "conn.demo" in a:
-            a["conn.demo"].setChecked(self._demo)
-        if "conn.auto" in a:
-            a["conn.auto"].setChecked(bool(self.controller.model.telemetry_autostart_enabled))
-        if "rec.mark" in a:
-            a["rec.mark"].setEnabled(recording and not in_replay)
-        if "rec.trc" in a:
-            a["rec.trc"].setChecked(self.controller.settings.record_trc)
-        if "rec.play" in a:
-            a["rec.play"].setEnabled(in_replay)
-        if "rec.loop" in a:
-            a["rec.loop"].setEnabled(in_replay)
-            a["rec.loop"].setChecked(bool(in_replay and self.controller.player.loop))
-        if "rec.in" in a:
-            a["rec.in"].setEnabled(in_replay)
-        if "rec.out" in a:
-            a["rec.out"].setEnabled(in_replay)
-        if "ch.catalog" in a:
-            a["ch.catalog"].setChecked(self.dock_host.is_dock_visible("channels"))
-        if "view.health" in a:
-            a["view.health"].setChecked(self.footer.expanded)
-        if "tools.feed" in a:
-            a["tools.feed"].setChecked(self.controller.feed_settings.enabled)
+        _sync_window_menu_states(self)
+
+    def _effective_colors(self) -> dict[str, str]:
+        cat = self.controller.catalog
+        key = (id(self._workspace), id(cat))
+        if key != self._cached_colors_key:
+            self._cached_colors = (
+                assign_workspace_colors(
+                    self._workspace.tabs,
+                    cat,
+                    color_mode=self._workspace.color_mode,
+                    overrides=self._workspace.colors,
+                ).effective
+                if cat is not None
+                else {}
+            )
+            self._cached_colors_key = key
+        return self._cached_colors
 
     def _paint_active_widgets(self) -> None:
-        colors = (
-            assign_workspace_colors(
-                self._workspace.tabs,
-                self.controller.catalog,
-                color_mode=self._workspace.color_mode,
-                overrides=self._workspace.colors,
-            ).effective
-            if self.controller.catalog is not None
-            else {}
-        )
         ctx = WidgetRenderContext(
             controller=self.controller,
             catalog=self.controller.catalog,
             theme=self._theme,
-            colors=colors,
+            colors=self._effective_colors(),
             active_page_id=self.controller.model.page_configuration_id,
             replay_active=self.controller.player is not None,
         )
         self.workspace_area.canvas.refresh_all(ctx)
 
     def _sync_workspace_ui(self) -> None:
+        self._cached_colors_key = None
         self.workspace_area.sync_workspace(self._workspace)
         self.channel_dock.set_catalog(
             self.controller.catalog,
@@ -1022,6 +745,15 @@ class DashboardMainWindow(QMainWindow):
 
     def toggle_stream(self) -> None:
         self.controller.toggle_stream()
+
+    def set_interface_channel(self, channel: str) -> None:
+        if channel == self._channel:
+            return
+        self._channel = channel
+        if self.controller.source_is_active() and not self._demo and self.controller.player is None:
+            self.controller.start_pcan(self._channel, self._can_id, listen_only=not self._ack)
+        self._sync_menu_states()
+        self.toasts.push(f"Interface selected \u00b7 {channel}")
 
     def toggle_ack(self) -> None:
         self._ack = not self._ack
@@ -1056,6 +788,7 @@ class DashboardMainWindow(QMainWindow):
         path = Path(chosen)
         if path.suffix.lower() != ".mlg":
             path = path.with_suffix(".mlg")
+        self._last_recording_path = path
         self.controller.start_recording(path, force=True)
 
     def mark_now(self) -> None:
@@ -1079,7 +812,46 @@ class DashboardMainWindow(QMainWindow):
             "Recordings (*.mlg *.trc *.log);;All files (*)",
         )
         if chosen:
-            self.controller.start_replay(Path(chosen), self._can_id)
+            path = Path(chosen)
+            self._last_recording_path = path
+            self.controller.start_replay(path, self._can_id)
+
+    def open_last_recording(self) -> None:
+        if self._last_recording_path is not None and self._last_recording_path.exists():
+            self.controller.start_replay(self._last_recording_path, self._can_id)
+
+    def export_session_json(self) -> None:
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Session Layout",
+            "vq-session.json",
+            "Session JSON (*.json)",
+        )
+        if not chosen:
+            return
+        path = Path(chosen)
+        if path.suffix.lower() != ".json":
+            path = path.with_suffix(".json")
+        payload = json.dumps(self._workspace.to_dict(), indent=2) + "\n"
+        path.write_text(payload, encoding="utf-8")
+        self.toasts.push(f"Exported session \u00b7 {path.name}")
+
+    def import_session_json(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Session Layout",
+            "",
+            "Session JSON (*.json);;All files (*)",
+        )
+        if not chosen:
+            return
+        try:
+            data = json.loads(Path(chosen).read_text(encoding="utf-8"))
+            ws = Workspace.from_dict(data, registry=self.widget_registry)
+        except Exception as exc:
+            QMessageBox.warning(self, "Import Session Failed", str(exc))
+            return
+        self.commit_workspace(ws, notice=f"Imported session \u00b7 {Path(chosen).name}")
 
     def _on_replay_speed_changed(self, speed: float) -> None:
         if self.controller.player is not None:
@@ -1169,7 +941,20 @@ class DashboardMainWindow(QMainWindow):
         )
         self.commit_workspace(ws, notice=f"Duplicated tab · {cloned.name}")
 
-    def delete_tab(self, tab_id: str) -> None:
+    def delete_tab(self, tab_id: str, *, confirm: bool = False) -> None:
+        target = next((t for t in self._workspace.tabs if t.id == tab_id), None)
+        if target is None:
+            return
+        if confirm and target.widgets:
+            ans = QMessageBox.question(
+                self,
+                "Delete Tab",
+                f"Delete tab \"{target.name}\" and its {len(target.widgets)} widget(s)?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
         remaining = tuple(t for t in self._workspace.tabs if t.id != tab_id)
         next_active = (
             remaining[0].id
@@ -1246,6 +1031,35 @@ class DashboardMainWindow(QMainWindow):
             for w in active.widgets
         )
         self._replace_active_tab_widgets(updated)
+
+    def _on_widget_type_change_requested(self, widget_id: str, new_type: str) -> None:
+        active = self._workspace.active_tab
+        if active is None or not self.widget_registry.has(new_type):
+            return
+        updated: list[WidgetSpec] = []
+        for w in active.widgets:
+            if w.id != widget_id:
+                updated.append(w)
+                continue
+            opts = copy.deepcopy(w.options)
+            if new_type == "scale":
+                opts["face"] = "scale"
+            elif new_type == "instrument":
+                opts["face"] = "history"
+            updated.append(
+                WidgetSpec(
+                    id=w.id,
+                    type=new_type,
+                    title=w.title,
+                    ids=w.ids,
+                    x=w.x,
+                    y=w.y,
+                    w=w.w,
+                    h=w.h,
+                    options=opts,
+                )
+            )
+        self._replace_active_tab_widgets(tuple(updated))
 
     def add_channel_widget(self, channel_key: str, *, col: int | None = None, row: int | None = None) -> None:
         active = self._workspace.active_tab

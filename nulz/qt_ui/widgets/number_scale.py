@@ -6,7 +6,7 @@ import math
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QVBoxLayout, QWidget
+from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_FONT_FAMILIES, ThemeTokens
@@ -56,9 +56,11 @@ class _NumberScaleCanvas(QWidget):
         self._seen_min: float | None = None
         self._seen_max: float | None = None
         self._font_px: int = 22
+        self._last_render_sig: tuple | None = None
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
+        self._last_render_sig = None
         self.update()
 
     def set_data(
@@ -75,6 +77,28 @@ class _NumberScaleCanvas(QWidget):
         min_val: float | None = None,
         max_val: float | None = None,
     ) -> None:
+        if numeric is not None and math.isfinite(numeric):
+            if self._seen_min is None or numeric < self._seen_min:
+                self._seen_min = numeric
+            if self._seen_max is None or numeric > self._seen_max:
+                self._seen_max = numeric
+        sig = (
+            value_text,
+            numeric,
+            unit,
+            color.rgba(),
+            show_sparkline,
+            inactive_page,
+            alert_active,
+            min_val,
+            max_val,
+            len(series),
+            series[0] if series else None,
+            series[-1] if series else None,
+        )
+        if sig == self._last_render_sig:
+            return
+        self._last_render_sig = sig
         self._value_text = value_text
         self._numeric = numeric
         self._unit = unit
@@ -85,11 +109,6 @@ class _NumberScaleCanvas(QWidget):
         self._alert_active = alert_active
         self._min_val = min_val
         self._max_val = max_val
-        if numeric is not None and math.isfinite(numeric):
-            if self._seen_min is None or numeric < self._seen_min:
-                self._seen_min = numeric
-            if self._seen_max is None or numeric > self._seen_max:
-                self._seen_max = numeric
         self.update()
 
     def resizeEvent(self, event) -> None:
@@ -225,6 +244,8 @@ class NumberWidgetCard(WidgetCardBase):
 
     def __init__(self, spec: WidgetSpec, parent: QWidget | None = None) -> None:
         super().__init__(spec, parent)
+        self._last_spark_key: tuple | None = None
+        self._cached_series: tuple[float | None, ...] = ()
         layout = QVBoxLayout(self.body)
         layout.setContentsMargins(0, 0, 0, 0)
         self._canvas = _NumberScaleCanvas(mode="number", parent=self.body)
@@ -233,6 +254,23 @@ class NumberWidgetCard(WidgetCardBase):
     def set_theme(self, theme: ThemeTokens) -> None:
         super().set_theme(theme)
         self._canvas.set_theme(theme)
+
+    def extra_menu_actions(self, menu: QMenu) -> None:
+        num_act = menu.addAction("Number + trend")
+        num_act.setCheckable(True)
+        num_act.setChecked(True)
+        scale_act = menu.addAction("Scale bar")
+        scale_act.setCheckable(True)
+        scale_act.setChecked(False)
+        scale_act.triggered.connect(
+            lambda: self.type_change_requested.emit(self.spec.id, "scale")
+        )
+        if self.spec.ids:
+            menu.addSeparator()
+            menu.addAction(
+                "Channel color...",
+                lambda: self.color_pick_requested.emit(self.spec.ids[0]),
+            )
 
     def refresh(self, ctx: WidgetRenderContext) -> None:
         alert = self.evaluate_alerts(ctx)
@@ -258,8 +296,15 @@ class NumberWidgetCard(WidgetCardBase):
         )
         series: tuple[float | None, ...] = ()
         if show_spark and key and inactive is None:
-            win = ctx.controller.series_window((key,), window_seconds=30.0, max_points=120)
-            series = win.series.get(key, ())
+            hist_ver = getattr(ctx.controller.history, "version", None)
+            player = getattr(ctx.controller, "player", None)
+            replay_pos = player.position if (ctx.replay_active and player is not None) else None
+            spark_key = (key, hist_ver, replay_pos, ctx.replay_active)
+            if hist_ver is None or spark_key != self._last_spark_key:
+                win = ctx.controller.series_window((key,), window_seconds=30.0, max_points=120)
+                self._cached_series = win.series.get(key, ())
+                self._last_spark_key = spark_key
+            series = self._cached_series
         color = ctx.theme.trace_color(ctx.colors.get(key))
         self.set_title_color(color.name())
         self._canvas.set_data(
@@ -287,6 +332,23 @@ class ScaleWidgetCard(WidgetCardBase):
     def set_theme(self, theme: ThemeTokens) -> None:
         super().set_theme(theme)
         self._canvas.set_theme(theme)
+
+    def extra_menu_actions(self, menu: QMenu) -> None:
+        num_act = menu.addAction("Number + trend")
+        num_act.setCheckable(True)
+        num_act.setChecked(False)
+        num_act.triggered.connect(
+            lambda: self.type_change_requested.emit(self.spec.id, "instrument")
+        )
+        scale_act = menu.addAction("Scale bar")
+        scale_act.setCheckable(True)
+        scale_act.setChecked(True)
+        if self.spec.ids:
+            menu.addSeparator()
+            menu.addAction(
+                "Channel color...",
+                lambda: self.color_pick_requested.emit(self.spec.ids[0]),
+            )
 
     def refresh(self, ctx: WidgetRenderContext) -> None:
         alert = self.evaluate_alerts(ctx)

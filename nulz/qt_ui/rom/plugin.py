@@ -35,6 +35,7 @@ from tools.can_dashboard.rom.defs import (
     load_definition_pack,
 )
 from tools.can_dashboard.rom.engine import RomSession
+from tools.can_dashboard.rom.ops import TableViewMode
 from tools.can_dashboard.rom.tracker import RomLiveTracker
 from tools.can_dashboard.workspace import TabSpec, WidgetSpec, Workspace
 
@@ -103,6 +104,7 @@ class RomWorkbenchPlugin:
         self.window = window
         self.pack: RomDefinitionPack | None = None
         self.session: RomSession | None = None
+        self._compare_view: TableViewMode = "current"
         self.tracker = RomLiveTracker()
         self.tracker.attach_controller(window.controller)
 
@@ -147,8 +149,9 @@ class RomWorkbenchPlugin:
         self.rom_toggle_btn.clicked.connect(self.toggle_tree_dock)
         window.add_tabbar_tool_button(self.rom_toggle_btn, prepend=True)
 
-        # Register top-level ROM menu contribution.
+        # Register top-level ROM menu contribution and dynamic state sync.
         window.menu_registry.register(self._build_menu_contribution())
+        window.register_menu_state_listener(self._sync_rom_menu_states)
         window.rebuild_menubar()
 
         # Subscribe to theme changes and shutdown cleanup.
@@ -171,17 +174,39 @@ class RomWorkbenchPlugin:
             order=50,
             items=(
                 MenuItemSpec(
-                    item_id="rom.load_defs",
-                    label="Load Definition Pack (.json / .zip)...",
+                    item_id="rom.tree",
+                    label="ROM Calibration Tree",
+                    shortcut="Alt+M",
+                    checkable=True,
                     order=10,
-                    handler=self.prompt_load_defs,
+                    handler=self.toggle_tree_dock,
+                ),
+                MenuItemSpec(
+                    item_id="rom.tuning_tab",
+                    label="Open ROM Tuning Tab",
+                    order=12,
+                    handler=self.open_rom_tuning_tab,
+                ),
+                MenuItemSpec(
+                    item_id="rom.params",
+                    label="Open Parameters Panel",
+                    order=15,
+                    handler=self.open_params_widget,
                 ),
                 MenuItemSpec(
                     item_id="rom.open",
                     label="Open ROM (.bin)...",
                     shortcut="Ctrl+Shift+O",
+                    separator_before=True,
                     order=20,
                     handler=self.prompt_open_rom,
+                ),
+                MenuItemSpec(
+                    item_id="rom.export",
+                    label="Export Modified ROM (.bin)...",
+                    shortcut="Ctrl+Shift+S",
+                    order=25,
+                    handler=self.prompt_export_rom,
                 ),
                 MenuItemSpec(
                     item_id="rom.compare",
@@ -196,67 +221,75 @@ class RomWorkbenchPlugin:
                     handler=self.clear_compare,
                 ),
                 MenuItemSpec(
-                    item_id="rom.export",
-                    label="Export Modified ROM (.bin)...",
-                    shortcut="Ctrl+Shift+S",
+                    item_id="rom.load_defs",
+                    label="Load Definition Pack (.json / .zip)...",
                     order=40,
-                    handler=self.prompt_export_rom,
+                    handler=self.prompt_load_defs,
                 ),
                 MenuItemSpec(
-                    item_id="rom.tree",
-                    label="ROM Calibration Tree",
-                    shortcut="Alt+M",
+                    item_id="rom.info",
+                    label="ROM Info & Checksums...",
                     separator_before=True,
                     order=50,
-                    handler=self.toggle_tree_dock,
+                    handler=self.open_info_dialog,
                 ),
                 MenuItemSpec(
-                    item_id="rom.tuning_tab",
-                    label="Open ROM Tuning Tab",
-                    order=52,
-                    handler=self.open_rom_tuning_tab,
-                ),
-                MenuItemSpec(
-                    item_id="rom.params",
-                    label="Open Parameters Panel",
+                    item_id="rom.diff",
+                    label="ROM Diff Summary...",
                     order=55,
-                    handler=self.open_params_widget,
+                    handler=self.open_diff_dialog,
+                ),
+                MenuItemSpec(
+                    item_id="rom.view.current",
+                    label="Compare View: Current",
+                    separator_before=True,
+                    checkable=True,
+                    order=60,
+                    handler=lambda: self.set_compare_view("current"),
+                ),
+                MenuItemSpec(
+                    item_id="rom.view.compare",
+                    label="Compare View: Compare ROM",
+                    checkable=True,
+                    order=62,
+                    handler=lambda: self.set_compare_view("compare"),
+                ),
+                MenuItemSpec(
+                    item_id="rom.view.delta",
+                    label="Compare View: Delta",
+                    checkable=True,
+                    order=64,
+                    handler=lambda: self.set_compare_view("delta"),
+                ),
+                MenuItemSpec(
+                    item_id="rom.view.pct_diff",
+                    label="Compare View: % Diff",
+                    checkable=True,
+                    order=66,
+                    handler=lambda: self.set_compare_view("pct_diff"),
                 ),
                 MenuItemSpec(
                     item_id="rom.undo",
                     label="Undo ROM Edit",
                     separator_before=True,
-                    order=60,
+                    order=70,
                     handler=self.undo_edit,
                 ),
                 MenuItemSpec(
                     item_id="rom.redo",
                     label="Redo ROM Edit",
-                    order=65,
+                    order=75,
                     handler=self.redo_edit,
                 ),
                 MenuItemSpec(
                     item_id="rom.revert_all",
                     label="Revert All ROM Changes to Stock",
-                    order=70,
-                    handler=self.revert_all,
-                ),
-                MenuItemSpec(
-                    item_id="rom.diff",
-                    label="ROM Diff Summary...",
-                    separator_before=True,
                     order=80,
-                    handler=self.open_diff_dialog,
-                ),
-                MenuItemSpec(
-                    item_id="rom.info",
-                    label="ROM Info & Checksums...",
-                    order=85,
-                    handler=self.open_info_dialog,
+                    handler=lambda: self.revert_all(confirm=True),
                 ),
                 MenuItemSpec(
                     item_id="rom.reset_trails",
-                    label="Reset All Live Trails",
+                    label="Reset All Snake Trails",
                     separator_before=True,
                     order=90,
                     handler=lambda: self.tracker.reset(scope="trail"),
@@ -270,8 +303,52 @@ class RomWorkbenchPlugin:
             ),
         )
 
+    def _sync_rom_menu_states(self, actions: dict) -> None:
+        has_rom = self.session is not None
+        has_cmp = has_rom and self.session.compare_bytes is not None
+        mod_n = self.session.total_modified_cells() if self.session is not None else 0
+        rom_open = self.window.dock_host.is_dock_visible(ROM_DOCK_ID)
+
+        if "rom.tree" in actions:
+            actions["rom.tree"].setChecked(rom_open)
+        for key in (
+            "rom.export",
+            "rom.compare",
+            "rom.info",
+            "rom.diff",
+            "rom.params",
+            "rom.reset_trails",
+            "rom.reset_hits",
+        ):
+            if key in actions:
+                actions[key].setEnabled(has_rom)
+        if "rom.clear_compare" in actions:
+            actions["rom.clear_compare"].setEnabled(has_cmp)
+        if "rom.diff" in actions:
+            actions["rom.diff"].setText(
+                f"ROM Diff Summary ({mod_n})..." if mod_n > 0 else "ROM Diff Summary..."
+            )
+        for mode in ("current", "compare", "delta", "pct_diff"):
+            key = f"rom.view.{mode}"
+            if key in actions:
+                actions[key].setChecked(self._compare_view == mode)
+                actions[key].setEnabled(has_rom and (mode == "current" or has_cmp or mod_n > 0))
+        if "rom.undo" in actions:
+            actions["rom.undo"].setEnabled(bool(self.session and self.session.can_undo))
+        if "rom.redo" in actions:
+            actions["rom.redo"].setEnabled(bool(self.session and self.session.can_redo))
+        if "rom.revert_all" in actions:
+            actions["rom.revert_all"].setEnabled(mod_n > 0)
+
+    def set_compare_view(self, mode: TableViewMode) -> None:
+        self._compare_view = mode
+        for card in self.window.workspace_area.canvas.cards():
+            if isinstance(card, (Rom3DWidgetCard, Rom2DWidgetCard)):
+                card.set_view_mode(mode)
+        self.window._sync_menu_states()
+
     def _make_rom3d_card(self, spec: WidgetSpec, parent) -> Rom3DWidgetCard:
-        return Rom3DWidgetCard(
+        card = Rom3DWidgetCard(
             spec,
             get_session=lambda: self.session,
             get_tracker=lambda: self.tracker,
@@ -279,9 +356,11 @@ class RomWorkbenchPlugin:
             on_rom_edited=self._on_rom_edited,
             parent=parent,
         )
+        card.set_view_mode(self._compare_view)
+        return card
 
     def _make_rom2d_card(self, spec: WidgetSpec, parent) -> Rom2DWidgetCard:
-        return Rom2DWidgetCard(
+        card = Rom2DWidgetCard(
             spec,
             get_session=lambda: self.session,
             get_tracker=lambda: self.tracker,
@@ -289,6 +368,8 @@ class RomWorkbenchPlugin:
             on_rom_edited=self._on_rom_edited,
             parent=parent,
         )
+        card.set_view_mode(self._compare_view)
+        return card
 
     def _make_romparams_card(self, spec: WidgetSpec, parent) -> RomParamsWidgetCard:
         return RomParamsWidgetCard(
@@ -613,9 +694,25 @@ class RomWorkbenchPlugin:
         if self.session is not None and self.session.redo() is not None:
             self._on_rom_edited()
 
-    def revert_all(self) -> None:
-        if self.session is not None and self.session.revert_all():
+    def revert_all(self, *, confirm: bool = False) -> None:
+        if self.session is None:
+            return
+        mod_n = self.session.total_modified_cells()
+        if mod_n == 0:
+            return
+        if confirm:
+            ans = QMessageBox.question(
+                self.window,
+                "Revert All ROM Changes",
+                f"Revert all {mod_n} modified cell(s) across the ROM to stock?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        if self.session.revert_all():
             self._on_rom_edited()
+            self.window.toasts.push("Reverted all ROM changes to stock")
 
     def open_diff_dialog(self) -> None:
         if self.session is None:
@@ -678,6 +775,7 @@ class RomWorkbenchPlugin:
         self.status_pill.setStyleSheet(
             f"color: {accent}; border: 1px solid {border}; border-radius: 2px; padding: 0 7px;"
         )
+        self.window._sync_menu_states()
 
 
 def install_rom_plugin(window: DashboardMainWindow) -> RomWorkbenchPlugin:

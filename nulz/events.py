@@ -153,10 +153,17 @@ class TimeSeriesBuffer:
         self.max_samples = int(max_samples)
         self._times: deque[float] = deque()
         self._samples: deque[dict[str, float]] = deque()
+        self._version: int = 0
+
+    @property
+    def version(self) -> int:
+        """Monotonic counter incremented on every append or clear."""
+        return self._version
 
     def clear(self) -> None:
         self._times.clear()
         self._samples.clear()
+        self._version += 1
 
     def __len__(self) -> int:
         return len(self._times)
@@ -190,6 +197,7 @@ class TimeSeriesBuffer:
         ):
             self._times.popleft()
             self._samples.popleft()
+        self._version += 1
 
     def query(
         self,
