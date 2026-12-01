@@ -264,5 +264,37 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
         out_bin = plugin.export_rom(tmp_path / "jk08a-export.bin")
         assert out_bin.is_file()
         assert out_bin.stat().st_size == len(session.stock_bytes)
+
+        # Persist workspace containing ROM widgets to settings.json and verify restart re-hydration.
+        window.commit_workspace(window.workspace)
+        window.controller.wait_background(2.0)
     finally:
         window.shutdown()
+
+    # Restart against the existing settings.json on disk (regression test for settings.load kwargs).
+    restarted = DashboardMainWindow(plan)
+    try:
+        plugin2 = install_rom_plugin(restarted)
+        assert any(t.name == "ROM Tuning" for t in restarted.workspace.tabs)
+        assert plugin2 is not None
+    finally:
+        restarted.shutdown()
+
+    # Also verify startup with an existing settings.json whose workspace is null.
+    legacy_settings = tmp_path / "legacy-settings.json"
+    legacy_settings.write_text('{"version": 2, "theme": "dark", "workspace": null}\n', encoding="utf-8")
+    plan_legacy = cli.parse_cli(
+        ["--demo", "--no-auto-connect", "--no-log-file", "--settings", str(legacy_settings)]
+    )
+    assert isinstance(plan_legacy, cli.LaunchDashboard)
+    win_legacy = DashboardMainWindow(plan_legacy)
+    try:
+        install_rom_plugin(win_legacy)
+        assert [t.name for t in win_legacy.workspace.tabs] == [
+            "Primary",
+            "Extended",
+            "Dynamic",
+            "ROM Tuning",
+        ]
+    finally:
+        win_legacy.shutdown()

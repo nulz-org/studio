@@ -653,8 +653,7 @@ class RomWorkbenchPlugin:
         ):
             reloaded = dashboard_settings.load(
                 Path(settings_path),
-                self.window.controller.catalog,
-                widget_registry=self.window.widget_registry,
+                registry=self.window.widget_registry,
                 dock_registry=self.window.dock_registry,
             )
             if reloaded.workspace is not None:
