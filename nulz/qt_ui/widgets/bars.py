@@ -12,7 +12,12 @@ from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
 from tools.can_dashboard.channels import eval_alert_rule, parse_numeric
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_FONT_FAMILIES, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import (
+    DARK_THEME,
+    MONO_FONT_FAMILIES,
+    ThemeTokens,
+    format_axis_value,
+)
 from tools.can_dashboard.workspace import WidgetSpec
 
 _CH_NUM_RE = re.compile(r"\bch\s*(\d+)\b", re.IGNORECASE)
@@ -151,11 +156,19 @@ class _BarsCanvas(QWidget):
         unit = next((it.unit for it in self._items if it.unit), "")
         u_suffix = f" {unit}" if unit else ""
         if self._scale_mode == "fixed":
-            scale_text = f"{self._fixed_min:g}..{self._fixed_max:g}{u_suffix}"
+            fspan = abs(self._fixed_max - self._fixed_min)
+            scale_text = (
+                f"{format_axis_value(self._fixed_min, fspan)}.."
+                f"{format_axis_value(self._fixed_max, fspan)}{u_suffix}"
+            )
         elif self._scale_mode in ("per-channel", "per_channel"):
             scale_text = f"Per-ch{u_suffix}"
         else:
-            scale_text = f"{shared[0]:.3g}..{shared[1]:.3g}{u_suffix}"
+            sspan = abs(shared[1] - shared[0])
+            scale_text = (
+                f"{format_axis_value(shared[0], sspan)}.."
+                f"{format_axis_value(shared[1], sspan)}{u_suffix}"
+            )
 
         painter.setFont(_mono_font(10, bold=False))
         painter.setPen(QColor(t.muted))
@@ -185,35 +198,49 @@ class _BarsCanvas(QWidget):
         w, h = self.width(), self.height()
         n = len(self._items)
         has_axis = self._scale_mode not in ("per-channel", "per_channel")
-        axis_w = 26.0 if has_axis else 6.0
         val_row_h = 14.0
         lbl_row_h = 15.0
         plot_top = top_offset + val_row_h + 2.0
         plot_h = max(14.0, h - plot_top - lbl_row_h - 3.0)
-        area_x = axis_w + 2.0
-        area_w = max(24.0, w - area_x - 6.0)
-        gap = 5.0
-        col_w = max(10.0, (area_w - gap * max(0, n - 1)) / n)
 
-        # Y-axis ticks on left (hi, mid, lo).
+        # Compute dynamic left Y-axis width from actual formatted tick labels.
+        axis_ticks: list[tuple[str, float]] = []
+        axis_w = 6.0
         if has_axis:
             lo, hi = (
                 (self._fixed_min, self._fixed_max)
                 if self._scale_mode == "fixed"
                 else shared
             )
+            span = abs(hi - lo)
             mid = (lo + hi) * 0.5
             painter.setFont(_mono_font(9, bold=False))
-            painter.setPen(QColor(t.wb_axis))
+            fm = painter.fontMetrics()
+            max_tw = 0
             for val, y_pos in (
                 (hi, plot_top),
                 (mid, plot_top + plot_h * 0.5),
                 (lo, plot_top + plot_h),
             ):
+                txt = format_axis_value(val, span)
+                max_tw = max(max_tw, fm.horizontalAdvance(txt))
+                axis_ticks.append((txt, y_pos))
+            axis_w = max(26.0, float(max_tw) + 8.0)
+
+        area_x = axis_w + 2.0
+        area_w = max(24.0, w - area_x - 6.0)
+        gap = 5.0
+        col_w = max(10.0, (area_w - gap * max(0, n - 1)) / n)
+
+        # Y-axis ticks on left (hi, mid, lo).
+        if has_axis and axis_ticks:
+            painter.setFont(_mono_font(9, bold=False))
+            painter.setPen(QColor(t.wb_axis))
+            for txt, y_pos in axis_ticks:
                 painter.drawText(
                     QRectF(2.0, y_pos - 6.0, axis_w - 4.0, 12.0),
                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                    f"{val:g}",
+                    txt,
                 )
 
         # Draw each vertical bar track, fill, top value, and bottom label.

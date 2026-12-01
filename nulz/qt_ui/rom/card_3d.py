@@ -510,7 +510,7 @@ class _Rom3DSurfaceCanvas(QWidget):
                 continue
             is_anchor = cell == anchor or cell == self._edit_node
             if is_anchor:
-                painter.setPen(QPen(QColor("#ffffff"), 1.8))
+                painter.setPen(QPen(QColor("#ffffff" if t.is_dark else t.text), 1.8))
                 painter.setBrush(QColor(t.trace_blue))
                 painter.drawEllipse(scr, 4.8, 4.8)
             else:
@@ -545,7 +545,7 @@ class _Rom3DSurfaceCanvas(QWidget):
                 ly = state.fy / max(1, rows - 1)
                 lz = (state.interpolated_output - vmin) / vspan
                 lp = self._project_point(lx, ly, lz, w, h)
-                painter.setPen(QPen(QColor("#101216"), 1.6))
+                painter.setPen(QPen(QColor("#101216" if t.is_dark else "#ffffff"), 1.6))
                 painter.setBrush(QColor(t.trace_cyan))
                 painter.drawEllipse(lp, 4.8, 4.8)
                 x_u = f" {tbl.x_axis.scaling.units}" if (tbl.x_axis and tbl.x_axis.scaling.units) else ""

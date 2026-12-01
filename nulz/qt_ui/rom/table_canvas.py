@@ -499,13 +499,19 @@ class _RomTableCanvas(QWidget):
         tbl = self._table_def()
         if session is None or tbl is None:
             return
+        win = self.window()
+        base_dir = win.dialog_dir("export_csv") if hasattr(win, "dialog_dir") else ""
+        default_name = f"{tbl.name.replace(' ', '_')}.csv"
+        initial = str(Path(base_dir) / default_name) if base_dir else default_name
         chosen, _ = QFileDialog.getSaveFileName(
             self,
             f"Export {tbl.name} as CSV",
-            f"{tbl.name.replace(' ', '_')}.csv",
+            initial,
             "CSV (*.csv)",
         )
         if chosen:
+            if hasattr(win, "remember_dialog_dir"):
+                win.remember_dialog_dir("export_csv", chosen)
             Path(chosen).write_text(export_table_csv(session, tbl.id), encoding="utf-8")
 
     def _open_context_menu(self, pos: QPoint) -> None:

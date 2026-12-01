@@ -36,17 +36,21 @@ class PresetsDialog(QDialog):
         widget_registry: WidgetRegistry,
         on_load_workspace: Callable[[Workspace, str], None],
         on_presets_changed: Callable[[tuple[SessionPreset, ...]], None],
+        get_dir: Callable[[str], str] | None = None,
+        remember_dir: Callable[[str, str | Path], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Session Presets")
-        self.setMinimumSize(480, 360)
+        self.setMinimumSize(620, 340)
         self._current = current_workspace
         self._user_presets = list(user_presets)
         self._builtin = list(dashboard_presets.builtin_presets())
         self._registry = widget_registry
         self._on_load = on_load_workspace
         self._on_presets_changed = on_presets_changed
+        self._get_dir = get_dir
+        self._remember_dir = remember_dir
 
         root = QVBoxLayout(self)
         root.setSpacing(8)
@@ -57,16 +61,19 @@ class PresetsDialog(QDialog):
         root.addWidget(self.list_widget, 1)
 
         self.error_label = QLabel("")
-        self.error_label.setStyleSheet("color: #ff5752;")
+        self.error_label.setProperty("role", "error")
+        self.error_label.setWordWrap(True)
+        self.error_label.hide()
         root.addWidget(self.error_label)
 
         actions = QHBoxLayout()
+        actions.setSpacing(6)
         self.load_btn = QPushButton("Load")
         self.load_btn.setProperty("accent", "true")
         self.load_btn.clicked.connect(self._load_selected)
         actions.addWidget(self.load_btn)
 
-        self.save_btn = QPushButton("Save Current As...")
+        self.save_btn = QPushButton("Save Current...")
         self.save_btn.clicked.connect(self._save_current)
         actions.addWidget(self.save_btn)
 
@@ -76,11 +83,11 @@ class PresetsDialog(QDialog):
 
         actions.addStretch(1)
 
-        self.import_btn = QPushButton("Import JSON...")
+        self.import_btn = QPushButton("Import...")
         self.import_btn.clicked.connect(self._import_json)
         actions.addWidget(self.import_btn)
 
-        self.export_btn = QPushButton("Export JSON...")
+        self.export_btn = QPushButton("Export...")
         self.export_btn.clicked.connect(self._export_json)
         actions.addWidget(self.export_btn)
 
@@ -160,33 +167,45 @@ class PresetsDialog(QDialog):
         self._rebuild()
 
     def _import_json(self) -> None:
+        start = self._get_dir("session") if self._get_dir is not None else ""
         chosen, _ = QFileDialog.getOpenFileName(
-            self, "Import Session JSON", "", "JSON files (*.json)"
+            self, "Import Session JSON", start, "JSON files (*.json)"
         )
         if not chosen:
             return
+        if self._remember_dir is not None:
+            self._remember_dir("session", chosen)
         try:
             raw = json.loads(Path(chosen).read_text(encoding="utf-8"))
             workspace = Workspace.from_dict(raw, registry=self._registry)
         except (OSError, UnicodeError, ValueError) as error:
             self.error_label.setText(f"Invalid session JSON: {error}")
+            self.error_label.show()
             return
         self.error_label.setText("")
+        self.error_label.hide()
         self._on_load(workspace, Path(chosen).name)
         self.accept()
 
     def _export_json(self) -> None:
+        start_dir = self._get_dir("session") if self._get_dir is not None else ""
+        initial = str(Path(start_dir) / "VQ-session.json") if start_dir else "VQ-session.json"
         chosen, _ = QFileDialog.getSaveFileName(
-            self, "Export Session JSON", "VQ-session.json", "JSON files (*.json)"
+            self, "Export Session JSON", initial, "JSON files (*.json)"
         )
         if not chosen:
             return
+        if self._remember_dir is not None:
+            self._remember_dir("session", chosen)
         try:
             Path(chosen).write_text(
                 json.dumps(self._current.to_dict(), indent=2) + "\n",
                 encoding="utf-8",
             )
+            self.error_label.setText("")
+            self.error_label.hide()
         except OSError as error:
             self.error_label.setText(str(error))
+            self.error_label.show()
             return
         self.error_label.setText("")

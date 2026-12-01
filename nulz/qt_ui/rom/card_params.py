@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from tools.can_dashboard.qt_ui.icons import render_icon
 from tools.can_dashboard.qt_ui.rom.dialogs import RomDiffSummaryDialog
-from tools.can_dashboard.qt_ui.theme import MONO_CSS, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import MONO_CSS, ThemeTokens, format_axis_value
 from tools.can_dashboard.rom.defs import ScalingDef, TableDef
 from tools.can_dashboard.rom.engine import RomSession
 from tools.can_dashboard.rom.ops import apply_pclink_math
@@ -411,7 +411,7 @@ class RomParamsWidgetCard(WidgetCardBase):
             scaling = tbl.scaling or ScalingDef()
             step = scaling.fine_step()
             unit_sfx = f" {scaling.units}" if scaling.units else ""
-            parts.append(f"Step {step:g}{unit_sfx}")
+            parts.append(f"Step {format_axis_value(step, step)}{unit_sfx}")
             if session is not None:
                 stock_val = session.read_stock_cell(tbl.id, 0, 0) if hasattr(session, "read_stock_cell") else None
                 if stock_val is not None:
@@ -691,6 +691,13 @@ class RomParamsWidgetCard(WidgetCardBase):
     def _revert_single_param(self, table_id: str) -> None:
         session = self._get_session()
         if session is not None and session.revert_table(table_id):
+            try:
+                name = session.table(table_id).name
+            except KeyError:
+                name = table_id
+            win = self.window()
+            if hasattr(win, "toasts"):
+                win.toasts.push(f"Reverted {name} to stock (Ctrl+Z to undo)")
             self._on_rom_edited()
             self.rebuild_list()
 

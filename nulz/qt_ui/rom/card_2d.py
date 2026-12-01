@@ -5,14 +5,16 @@ from __future__ import annotations
 import math
 from typing import Callable
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMenu,
     QPushButton,
+    QScrollArea,
     QStackedWidget,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -21,7 +23,12 @@ from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from tools.can_dashboard.qt_ui.rom.dialogs import AxisSetupDialog, PclinkMathDialog
 from tools.can_dashboard.qt_ui.rom.heatmap import rom_mono_font, set_tb_active
 from tools.can_dashboard.qt_ui.rom.table_canvas import _RomTableCanvas
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import (
+    DARK_THEME,
+    MONO_CSS,
+    ThemeTokens,
+    format_axis_value,
+)
 from tools.can_dashboard.rom.defs import ScalingDef
 from tools.can_dashboard.rom.engine import RomSession
 from tools.can_dashboard.rom.ops import TableViewMode, nudge_selection
@@ -291,18 +298,38 @@ class _Rom2DCurveCanvas(QWidget):
         self._vmin = lo - pad
         self._vmax = hi + pad
 
-        left_pad = 40.0
+        span = max(1e-9, hi - lo)
+        mid = (hi + lo) * 0.5
+        hi_txt = format_axis_value(hi, span)
+        mid_txt = format_axis_value(mid, span)
+        lo_txt = format_axis_value(lo, span)
+        axis_font = rom_mono_font(9, bold=False)
+        painter.setFont(axis_font)
+        fm = painter.fontMetrics()
+        max_ytw = max(
+            fm.horizontalAdvance(hi_txt),
+            fm.horizontalAdvance(mid_txt),
+            fm.horizontalAdvance(lo_txt),
+        )
+        left_pad = max(36.0, float(max_ytw) + 10.0)
+        x_caption = ""
+        if tbl.x_axis is not None and self.height() >= 155:
+            xu = tbl.x_axis.scaling.units
+            x_caption = tbl.x_axis.name
+            if xu and xu not in x_caption:
+                x_caption = f"{x_caption} ({xu})"
+        bottom_pad = 32.0 if x_caption else 20.0
         rect = QRectF(
             left_pad,
             10.0,
             max(20.0, self.width() - left_pad - 12.0),
-            max(20.0, self.height() - 28.0),
+            max(20.0, self.height() - bottom_pad - 10.0),
         )
         self._plot_rect = rect
 
         painter.setPen(QPen(QColor(t.plot_rule), 0.8))
         painter.drawRect(rect)
-        for frac in (0.33, 0.67):
+        for frac in (0.25, 0.5, 0.75):
             gy = rect.top() + frac * rect.height()
             painter.drawLine(QPointF(rect.left(), gy), QPointF(rect.right(), gy))
 
@@ -416,16 +443,33 @@ class _Rom2DCurveCanvas(QWidget):
                     painter.drawEllipse(QPointF(lx, ly), 4.5, 4.5)
                     painter.setBrush(Qt.BrushStyle.NoBrush)
 
-        painter.setFont(rom_mono_font(9, bold=False))
+        painter.setFont(axis_font)
         painter.setPen(QColor(t.wb_axis))
-        painter.drawText(QRectF(2, rect.top() - 4, left_pad - 6, 12), Qt.AlignmentFlag.AlignRight, f"{hi:.4g}")
-        painter.drawText(QRectF(2, rect.bottom() - 8, left_pad - 6, 12), Qt.AlignmentFlag.AlignRight, f"{lo:.4g}")
+        painter.drawText(
+            QRectF(2, rect.top() - 5, left_pad - 6, 12),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            hi_txt,
+        )
+        if rect.height() >= 54.0:
+            painter.drawText(
+                QRectF(2, rect.top() + rect.height() * 0.5 - 6, left_pad - 6, 12),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                mid_txt,
+            )
+        painter.drawText(
+            QRectF(2, rect.bottom() - 7, left_pad - 6, 12),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            lo_txt,
+        )
 
         if n >= 2 and x_vals:
-            step = max(1, n // max(2, int(rect.width() // 48)))
+            step = max(1, math.ceil(n / max(2, int(rect.width() // 56))))
             indices = list(range(0, n, step))
             if (n - 1) not in indices:
-                indices.append(n - 1)
+                if indices and ((n - 1 - indices[-1]) / max(1, n - 1)) * rect.width() < 34.0:
+                    indices[-1] = n - 1
+                else:
+                    indices.append(n - 1)
             for idx in indices:
                 px = rect.left() + (idx / max(1, n - 1)) * rect.width()
                 xv = x_vals[idx] if idx < len(x_vals) else idx
@@ -434,7 +478,20 @@ class _Rom2DCurveCanvas(QWidget):
                     if (tbl.x_axis and isinstance(xv, (int, float)))
                     else str(xv)
                 )
-                painter.drawText(QRectF(px - 22, rect.bottom() + 2, 44, 14), Qt.AlignmentFlag.AlignCenter, xlbl)
+                tw = max(24.0, float(fm.horizontalAdvance(xlbl)) + 4.0)
+                tx = max(rect.left(), min(rect.right() - tw, px - tw * 0.5))
+                painter.drawText(
+                    QRectF(tx, rect.bottom() + 2, tw, 13),
+                    Qt.AlignmentFlag.AlignCenter,
+                    xlbl,
+                )
+        if x_caption:
+            painter.setPen(QColor(t.muted))
+            painter.drawText(
+                QRectF(rect.left(), rect.bottom() + 16, rect.width(), 13),
+                Qt.AlignmentFlag.AlignCenter,
+                x_caption,
+            )
         painter.end()
 
 
@@ -457,7 +514,18 @@ class Rom2DWidgetCard(WidgetCardBase):
         self._get_catalog = get_catalog
         self._on_rom_edited = on_rom_edited
         self._table_id = str(spec.options.get("table_id", ""))
+        self._fit_to_card: bool = bool(spec.options.get("fit_to_card", False))
         self._last_meta_sig: tuple | None = None
+
+        # Inline help badge next to the card title (matches 3D card and ROM Parameters).
+        self._title_help_btn = QPushButton("?", self._header)
+        self._title_help_btn.setFixedSize(15, 15)
+        self._title_help_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._title_help_btn.clicked.connect(self._show_table_help)
+        self._title_help_btn.hide()
+        hdr_layout = self._header.layout()
+        if hdr_layout is not None:
+            hdr_layout.insertWidget(1, self._title_help_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         vbox = QVBoxLayout(self.body)
         vbox.setContentsMargins(0, 0, 0, 0)
@@ -483,6 +551,15 @@ class Rom2DWidgetCard(WidgetCardBase):
         self.live_btn.toggled.connect(self._on_live_toggled)
         bar.addWidget(self.live_btn)
 
+        self.fit_btn = QPushButton("Fit", self._toolbar_wrap)
+        self.fit_btn.setObjectName("RomTbBtn")
+        self.fit_btn.setCheckable(True)
+        self.fit_btn.setChecked(self._fit_to_card)
+        self.fit_btn.setToolTip("Scale table to fit card instead of horizontal scrolling")
+        self.fit_btn.toggled.connect(self._on_fit_toggled)
+        self.fit_btn.setVisible(False)
+        bar.addWidget(self.fit_btn)
+
         bar.addStretch(1)
 
         self.unit_label = QLabel("", self._toolbar_wrap)
@@ -493,7 +570,21 @@ class Rom2DWidgetCard(WidgetCardBase):
         vbox.addWidget(self._toolbar_wrap)
 
         self.stack = QStackedWidget(self.body)
-        self.table_canvas = _RomTableCanvas(get_session, get_tracker, self._table_id, self.stack)
+        self._table_scroll = QScrollArea(self.stack)
+        self._table_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self._table_scroll.setWidgetResizable(self._fit_to_card)
+        self._table_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+            if self._fit_to_card
+            else Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        self._table_scroll.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+            if self._fit_to_card
+            else Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        self.table_canvas = _RomTableCanvas(get_session, get_tracker, self._table_id, self._table_scroll)
+        self._table_scroll.setWidget(self.table_canvas)
         self.curve_canvas = _Rom2DCurveCanvas(
             get_session,
             get_tracker,
@@ -514,12 +605,13 @@ class Rom2DWidgetCard(WidgetCardBase):
             lambda: self.view_toggle_btn.setChecked(not self.view_toggle_btn.isChecked())
         )
         self.stack.addWidget(self.curve_canvas)
-        self.stack.addWidget(self.table_canvas)
+        self.stack.addWidget(self._table_scroll)
         vbox.addWidget(self.stack, 1)
 
         self._sync_tb_styles()
         self._ensure_watched()
         self._update_meta()
+        self._sync_table_canvas_geometry()
 
     def set_view_mode(self, mode: TableViewMode) -> None:
         self.table_canvas.set_view_mode(mode)
@@ -536,6 +628,10 @@ class Rom2DWidgetCard(WidgetCardBase):
         live_act.setCheckable(True)
         live_act.setChecked(self.live_btn.isChecked())
         live_act.triggered.connect(self.live_btn.setChecked)
+        fit_act = menu.addAction("Fit Table to Card (Scale)")
+        fit_act.setCheckable(True)
+        fit_act.setChecked(self._fit_to_card)
+        fit_act.triggered.connect(self.fit_btn.setChecked)
         menu.addSeparator()
         cur_vm = self.table_canvas._view_mode
         for label, mode in (
@@ -555,11 +651,52 @@ class Rom2DWidgetCard(WidgetCardBase):
     def _sync_tb_styles(self) -> None:
         set_tb_active(self.view_toggle_btn, self.view_toggle_btn.isChecked())
         set_tb_active(self.live_btn, self.live_btn.isChecked())
+        set_tb_active(self.fit_btn, self.fit_btn.isChecked())
 
     def _on_view_toggled(self, checked: bool) -> None:
         self.view_toggle_btn.setText("Curve" if checked else "Table")
+        self.fit_btn.setVisible(checked)
         self.stack.setCurrentIndex(1 if checked else 0)
         self._sync_tb_styles()
+        if checked:
+            self._sync_table_canvas_geometry()
+
+    def _on_fit_toggled(self, checked: bool) -> None:
+        self._fit_to_card = bool(checked)
+        opts = dict(self.spec.options)
+        opts["fit_to_card"] = self._fit_to_card
+        self.spec = self.spec.with_options(opts)
+        self._table_scroll.setWidgetResizable(self._fit_to_card)
+        pol = (
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+            if self._fit_to_card
+            else Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        self._table_scroll.setHorizontalScrollBarPolicy(pol)
+        self._table_scroll.setVerticalScrollBarPolicy(pol)
+        self._sync_table_canvas_geometry()
+        self._sync_tb_styles()
+
+    def _sync_table_canvas_geometry(self) -> None:
+        if self._fit_to_card:
+            self.table_canvas.setMinimumSize(0, 0)
+            self.table_canvas.setMaximumSize(16777215, 16777215)
+            return
+        pw, ph = self.table_canvas.preferred_size()
+        vp = self._table_scroll.viewport().size()
+        target_w = max(pw, vp.width())
+        target_h = max(ph, vp.height())
+        self.table_canvas.setMinimumSize(pw, ph)
+        self.table_canvas.resize(target_w, target_h)
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._sync_table_canvas_geometry()
+
+    def _show_table_help(self) -> None:
+        tip = self._title_help_btn.toolTip()
+        if tip:
+            QToolTip.showText(self._title_help_btn.mapToGlobal(QPoint(0, 16)), tip, self._title_help_btn)
 
     def _on_live_toggled(self, checked: bool) -> None:
         self.curve_canvas._show_live = checked
@@ -626,6 +763,23 @@ class Rom2DWidgetCard(WidgetCardBase):
             f"color: {t.cyan}; font-family: {MONO_CSS}; font-size: 10px; font-weight: 600;"
         )
 
+        # Populate inline ? help tooltip with table & axis metadata.
+        tbl_parts = [f"{tbl.name} ({tbl.cols} pts {tbl.storage_type})"]
+        if isinstance(tbl.address, int):
+            tbl_parts.append(f"ROM 0x{tbl.address:06X}" + (f" \u00b7 Unit: {unit}" if unit else ""))
+        if tbl.description:
+            tbl_parts.append(tbl.description)
+        if tbl.x_axis is not None:
+            ax = tbl.x_axis
+            x_desc = getattr(ax, "description", "")
+            x_addr = f"0x{ax.address:06X}" if ax.address is not None else "static"
+            tbl_parts.append(
+                f"X Axis: {ax.name} ({ax.scaling.units or 'raw'}) \u00b7 {x_addr}"
+                + (f"\n{x_desc}" if x_desc else "")
+            )
+        self._title_help_btn.setToolTip("\n".join(tbl_parts))
+        self._title_help_btn.show()
+
     def open_math_dialog(self, initial_text: str = "") -> None:
         session = self._get_session()
         if session is None or not self._table_id:
@@ -655,6 +809,12 @@ class Rom2DWidgetCard(WidgetCardBase):
         self._toolbar_wrap.setStyleSheet(
             f"background-color: {theme.panel_head}; border-bottom: 1px solid {theme.thin};"
         )
+        help_css = (
+            f"QPushButton {{ color: {theme.muted}; border: 1px solid {theme.line}; border-radius: 7px; "
+            f"background: transparent; font-family: {MONO_CSS}; font-size: 9px; font-weight: 700; padding: 0; }} "
+            f"QPushButton:hover {{ color: {theme.cyan}; border-color: {theme.cyan}; }}"
+        )
+        self._title_help_btn.setStyleSheet(help_css)
         self.curve_canvas.set_theme(theme)
         self.table_canvas.set_theme(theme)
         self._last_meta_sig = None

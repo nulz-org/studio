@@ -83,7 +83,7 @@ class ExportLoopDialog(QDialog):
         root.addLayout(dest_row)
 
         self.error_label = QLabel("")
-        self.error_label.setStyleSheet("color: #ff5752;")
+        self.error_label.setProperty("role", "error")
         root.addWidget(self.error_label)
 
         footer = QHBoxLayout()

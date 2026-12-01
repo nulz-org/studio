@@ -12,7 +12,12 @@ from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 from tools.can_dashboard.channels import parse_numeric
 from tools.can_dashboard.events import SeriesWindow, decimate_minmax
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_FONT_FAMILIES, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import (
+    DARK_THEME,
+    MONO_FONT_FAMILIES,
+    ThemeTokens,
+    format_axis_value as _fmt_axis_val,
+)
 from tools.can_dashboard.workspace import (
     WidgetSpec,
     group_ids_by_unit,
@@ -38,23 +43,6 @@ def _fmt_mmss_cs(sec: float) -> str:
     mins = int(total // 60)
     rem = total - mins * 60
     return f"{mins:02d}:{rem:05.2f}"
-
-
-def _fmt_axis_val(val: float, span: float) -> str:
-    """Format Y-axis tick values cleanly without scientific notation."""
-    if not math.isfinite(val):
-        return "--"
-    if abs(val) < 1e-9:
-        val = 0.0
-    mag = max(abs(span), abs(val))
-    if abs(span) >= 50.0 or mag >= 1000.0:
-        return f"{val:.0f}"
-    if abs(span) >= 5.0:
-        text = f"{val:.1f}"
-        return text[:-2] if text.endswith(".0") else text
-    if abs(span) >= 0.5:
-        return f"{val:.2f}"
-    return f"{val:.3f}"
 
 
 class _TimePlotCanvas(QWidget):

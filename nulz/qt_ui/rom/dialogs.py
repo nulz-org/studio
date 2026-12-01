@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from tools.can_dashboard.channels import ChannelCatalog
+from tools.can_dashboard.qt_ui.theme import format_axis_value
 from tools.can_dashboard.rom.defs import ScalingDef
 from tools.can_dashboard.rom.engine import RomSession
 from tools.can_dashboard.rom.ops import (
@@ -177,6 +178,24 @@ class AxisSetupDialog(QDialog):
         root = QVBoxLayout(self)
         root.setSpacing(8)
 
+        shared_warnings, shared_other_count = self._shared_axis_info()
+        self.shared_badge: QLabel | None = None
+        if shared_warnings:
+            hdr_row = QHBoxLayout()
+            hdr_row.setContentsMargins(0, 0, 0, 0)
+            hdr_row.setSpacing(8)
+            tbl_lbl = QLabel(self._tbl.name, self)
+            tbl_lbl.setProperty("role", "muted")
+            hdr_row.addWidget(tbl_lbl, 1)
+            self.shared_badge = QLabel(
+                f"Shared axis ({shared_other_count} other table{'s' if shared_other_count != 1 else ''})",
+                self,
+            )
+            self.shared_badge.setProperty("role", "warn-pill")
+            self.shared_badge.setToolTip("\n".join(shared_warnings))
+            hdr_row.addWidget(self.shared_badge, 0)
+            root.addLayout(hdr_row)
+
         self.tabs = QTabWidget(self)
 
         # Tab 1: Live Telemetry Tracking (safe, never modifies ROM bytes).
@@ -231,14 +250,10 @@ class AxisSetupDialog(QDialog):
         bp_v = QVBoxLayout(bp_tab)
         bp_v.setSpacing(8)
 
-        shared_warnings = self._shared_axis_warnings()
         if shared_warnings:
             warn_lbl = QLabel("\n".join(shared_warnings), bp_tab)
             warn_lbl.setWordWrap(True)
-            warn_lbl.setStyleSheet(
-                "color: #ffc34c; border: 1px solid #ffc34c; border-radius: 3px; "
-                "padding: 6px 8px; font-size: 11px;"
-            )
+            warn_lbl.setProperty("role", "warn-box")
             bp_v.addWidget(warn_lbl)
 
         self.unlock_edit_check = QCheckBox(
@@ -266,8 +281,9 @@ class AxisSetupDialog(QDialog):
         root.addWidget(buttons)
         self._set_breakpoints_unlocked(False)
 
-    def _shared_axis_warnings(self) -> list[str]:
+    def _shared_axis_info(self) -> tuple[list[str], int]:
         warnings: list[str] = []
+        unique_others: set[str] = set()
         for axis_label, ax in (("X", self._tbl.x_axis), ("Y", self._tbl.y_axis)):
             if ax is None or ax.address is None or not ax.is_editable:
                 continue
@@ -279,13 +295,17 @@ class AxisSetupDialog(QDialog):
                     other.y_axis is not None and other.y_axis.address == ax.address
                 ):
                     others.append(other.name)
+                    unique_others.add(other.id)
             if others:
                 shown = ", ".join(others[:4])
                 extra = f" (+{len(others) - 4} more)" if len(others) > 4 else ""
                 warnings.append(
                     f"Shared {axis_label} axis at 0x{ax.address:06X}: editing affects {len(others)} other table(s): {shown}{extra}."
                 )
-        return warnings
+        return warnings, len(unique_others)
+
+    def _shared_axis_warnings(self) -> list[str]:
+        return self._shared_axis_info()[0]
 
     def _set_breakpoints_unlocked(self, unlocked: bool) -> None:
         for _axis, table in self._editable_tables:
@@ -327,7 +347,8 @@ class AxisSetupDialog(QDialog):
 
         table = QTableWidget(ax.length, 2, box)
         table.setHorizontalHeaderLabels(["Idx", "Value"])
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         table.verticalHeader().setVisible(False)
         values = self._session.read_axis_values(self._table_id, axis)  # type: ignore[arg-type]
         for idx, val in enumerate(values):
@@ -461,10 +482,13 @@ class RomDiffSummaryDialog(QDialog):
 
         self.table = QTableWidget(0, 7, self)
         self.table.setHorizontalHeaderLabels(
-            ["Table", "Category", "Type", "Changed", "Min Δ", "Max Δ", "Mean Δ"]
+            ["Table", "Category", "Type", "Changed", "Min \u0394", "Max \u0394", "Mean \u0394"]
         )
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col in range(1, 7):
+            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.cellDoubleClicked.connect(self._jump_selected)
@@ -496,6 +520,12 @@ class RomDiffSummaryDialog(QDialog):
         self._rows = compute_diff_summary(self._session, against=against)
         self.table.setRowCount(len(self._rows))
         total_cells = 0
+        def _fmt_delta(val: float | None) -> str:
+            if val is None:
+                return "--"
+            sign = "+" if val > 0 else ""
+            return f"{sign}{format_axis_value(val, abs(val))}"
+
         for i, item in enumerate(self._rows):
             total_cells += item.changed_cells
             self.table.setItem(i, 0, QTableWidgetItem(item.name))
@@ -504,15 +534,9 @@ class RomDiffSummaryDialog(QDialog):
             self.table.setItem(
                 i, 3, QTableWidgetItem(f"{item.changed_cells} / {item.total_cells}")
             )
-            self.table.setItem(
-                i, 4, QTableWidgetItem("--" if item.min_delta is None else f"{item.min_delta:+.3g}")
-            )
-            self.table.setItem(
-                i, 5, QTableWidgetItem("--" if item.max_delta is None else f"{item.max_delta:+.3g}")
-            )
-            self.table.setItem(
-                i, 6, QTableWidgetItem("--" if item.mean_delta is None else f"{item.mean_delta:+.3g}")
-            )
+            self.table.setItem(i, 4, QTableWidgetItem(_fmt_delta(item.min_delta)))
+            self.table.setItem(i, 5, QTableWidgetItem(_fmt_delta(item.max_delta)))
+            self.table.setItem(i, 6, QTableWidgetItem(_fmt_delta(item.mean_delta)))
         self.summary_label.setText(
             f"{len(self._rows)} modified table(s) · {total_cells} cell(s)"
         )
@@ -539,6 +563,16 @@ class RomDiffSummaryDialog(QDialog):
             self.refresh()
 
     def _revert_all(self) -> None:
+        if len(self._rows) > 1:
+            ans = QMessageBox.question(
+                self,
+                "Revert All Tables",
+                f"Revert all {len(self._rows)} modified table(s) to stock?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
         if self._session.revert_all():
             if self._on_changed is not None:
                 self._on_changed()
@@ -558,7 +592,7 @@ class RomInfoDialog(QDialog):
         rid = session.definition.rom_id
 
         self.setWindowTitle(f"ROM Info & Checksums — {rid.xmlid}")
-        self.resize(620, 440)
+        self.resize(640, 470)
 
         root = QVBoxLayout(self)
 
@@ -580,7 +614,7 @@ class RomInfoDialog(QDialog):
         if session.warnings:
             warn_lbl = QLabel("\n".join(session.warnings))
             warn_lbl.setWordWrap(True)
-            warn_lbl.setStyleSheet("color: #f59e0b; font-weight: 600;")
+            warn_lbl.setProperty("role", "warn")
             form.addRow("Warnings:", warn_lbl)
         root.addWidget(meta_box)
 
@@ -592,7 +626,11 @@ class RomInfoDialog(QDialog):
         self.cs_table.setHorizontalHeaderLabels(
             ["Domain", "Field", "Stored", "Calculated", "Status"]
         )
-        self.cs_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        cs_hdr = self.cs_table.horizontalHeader()
+        cs_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col in range(1, 5):
+            cs_hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        self.cs_table.verticalHeader().setVisible(False)
         self.cs_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         cs_layout.addWidget(self.cs_table, 1)
         root.addWidget(cs_box, 1)

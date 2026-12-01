@@ -138,7 +138,7 @@ class SettingsDialog(QDialog):
         root.addWidget(conn_box)
 
         self.error_label = QLabel("")
-        self.error_label.setStyleSheet("color: #ff5752;")
+        self.error_label.setProperty("role", "error")
         self.error_label.hide()
         root.addWidget(self.error_label)
 

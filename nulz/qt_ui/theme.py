@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+import sys
 
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QColor, QPalette
@@ -216,8 +218,34 @@ THEMES: dict[str, ThemeTokens] = {
     "day": DAY_THEME,
 }
 
-MONO_FONT_FAMILIES = ("SFMono-Regular", "Consolas", "Liberation Mono", "Menlo", "monospace")
-MONO_CSS = "'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace"
+if sys.platform == "darwin":
+    MONO_FONT_FAMILIES = ("Menlo", "Monaco", "Consolas", "Liberation Mono", "monospace")
+    MONO_CSS = "Menlo, Monaco, Consolas, 'Liberation Mono', monospace"
+elif sys.platform == "win32":
+    MONO_FONT_FAMILIES = ("Consolas", "Cascadia Mono", "Liberation Mono", "Menlo", "monospace")
+    MONO_CSS = "Consolas, 'Cascadia Mono', 'Liberation Mono', Menlo, monospace"
+else:
+    MONO_FONT_FAMILIES = ("Liberation Mono", "DejaVu Sans Mono", "Consolas", "Menlo", "monospace")
+    MONO_CSS = "'Liberation Mono', 'DejaVu Sans Mono', Consolas, Menlo, monospace"
+
+
+def format_axis_value(val: float, span: float) -> str:
+    """Format numeric axis/scale ticks cleanly without scientific notation."""
+    if not math.isfinite(val):
+        return "--"
+    if abs(val) < 1e-9:
+        val = 0.0
+    mag = max(abs(span), abs(val))
+    if abs(span) >= 50.0 or mag >= 1000.0:
+        return f"{val:.0f}"
+    if abs(span) >= 5.0:
+        text = f"{val:.1f}"
+        return text[:-2] if text.endswith(".0") else text
+    if abs(span) >= 0.5:
+        text = f"{val:.2f}".rstrip("0").rstrip(".")
+        return text if text != "-0" else "0"
+    text = f"{val:.3f}".rstrip("0").rstrip(".")
+    return text if text != "-0" else "0"
 
 
 def theme_tokens(name: str) -> ThemeTokens:
@@ -676,6 +704,35 @@ QLabel[role="chip"] {{
 QLabel[role="muted"] {{
     color: {t.muted};
     font-size: 11px;
+}}
+QLabel[role="error"] {{
+    color: {t.red};
+    font-size: 11px;
+}}
+QLabel[role="ok"] {{
+    color: {t.green};
+    font-size: 11px;
+}}
+QLabel[role="warn"] {{
+    color: {t.amber};
+    font-size: 11px;
+    font-weight: 600;
+}}
+QLabel[role="warn-box"] {{
+    color: {t.amber};
+    border: 1px solid {t.amber};
+    border-radius: 3px;
+    padding: 6px 8px;
+    font-size: 11px;
+}}
+QLabel[role="warn-pill"] {{
+    color: {t.amber};
+    border: 1px solid {t.amber};
+    border-radius: 3px;
+    padding: 1px 6px;
+    font-family: {MONO_CSS};
+    font-size: 10px;
+    font-weight: 600;
 }}
 QLabel[role="mono"] {{
     font-family: {MONO_CSS};

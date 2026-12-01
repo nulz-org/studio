@@ -288,6 +288,14 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
                 break
         assert session.revision >= rev_p
 
+        # 2D card parity: inline ? help button and table-mode Fit toggle.
+        assert card2d._title_help_btn.toolTip()
+        assert not card2d.fit_btn.isChecked()
+        assert card2d.fit_btn.isHidden()
+        card2d.view_toggle_btn.setChecked(True)
+        qt_app.processEvents()
+        assert not card2d.fit_btn.isHidden()
+
         # Opening a table on a different tab creates a new widget on that tab instead of jumping tabs.
         primary_tab_id = window.workspace.tabs[0].id
         window.select_tab(primary_tab_id)
@@ -295,6 +303,24 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
         new_spec = plugin.open_table_widget(tbl3d.id)
         assert new_spec is not None
         assert window.workspace.active_tab_id == primary_tab_id
+
+        # Shared-axis badge is visible immediately in AxisSetupDialog header.
+        shared_tbl = session.definition.table_by_name(
+            "Map 1 - Ignition Timing Surface - High-Octane State"
+        )
+        assert shared_tbl is not None
+        shared_dlg = AxisSetupDialog(
+            session, plugin.tracker, shared_tbl.id, window.controller.catalog, parent=window
+        )
+        assert shared_dlg.shared_badge is not None
+        assert "Shared axis" in shared_dlg.shared_badge.text()
+        shared_dlg.close()
+
+        # Axis value formatter never emits scientific notation on large ranges.
+        from tools.can_dashboard.qt_ui.theme import format_axis_value
+
+        assert format_axis_value(13000.0, 13000.0) == "13000"
+        assert "e" not in format_axis_value(12500.0, 12500.0).lower()
 
         # Persist workspace containing ROM widgets to settings.json and verify restart re-hydration.
         window.commit_workspace(window.workspace)

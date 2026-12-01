@@ -64,7 +64,8 @@ class LiveFeedDialog(QDialog):
         root.addWidget(self.status_label)
 
         self.error_label = QLabel("")
-        self.error_label.setStyleSheet("color: #ff5752;")
+        self.error_label.setProperty("role", "error")
+        self.error_label.hide()
         root.addWidget(self.error_label)
 
         self.search_edit = QLineEdit()
@@ -100,8 +101,10 @@ class LiveFeedDialog(QDialog):
             )
         except ValueError as error:
             self.error_label.setText(str(error))
+            self.error_label.show()
             return
         self.error_label.setText("")
+        self.error_label.hide()
         self.controller.apply_feed(feed)
         self.refresh()
 

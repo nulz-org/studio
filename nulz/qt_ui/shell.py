@@ -1646,6 +1646,8 @@ class DashboardMainWindow(QMainWindow):
             widget_registry=self.widget_registry,
             on_load_workspace=lambda ws, name: self.commit_workspace(ws, notice=f"Loaded preset · {name}"),
             on_presets_changed=lambda presets: self.controller.store_settings(presets=presets),
+            get_dir=self.dialog_dir,
+            remember_dir=self.remember_dialog_dir,
             parent=self,
         )
         dlg.exec()

@@ -37,7 +37,7 @@ class ProtocolInfoDialog(QDialog):
         self._ack = ack
         self._on_open_settings = on_open_settings
         self.setWindowTitle("Protocol & Schema Info")
-        self.setMinimumSize(520, 380)
+        self.setMinimumSize(600, 420)
 
         root = QVBoxLayout(self)
         root.setSpacing(8)

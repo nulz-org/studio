@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFormLayout,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -55,7 +56,7 @@ class VirtualsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Virtual Parameters (fx)")
-        self.setMinimumSize(720, 480)
+        self.setMinimumSize(760, 500)
         self._controller = controller
         self._base_catalog = base_catalog
         self._params: list[VirtualParam] = list(virtuals)
@@ -121,16 +122,19 @@ class VirtualsDialog(QDialog):
         insert_row.addWidget(insert_btn)
         rbox.addLayout(insert_row)
 
-        # Operator / template chips
-        chips_row = QHBoxLayout()
-        chips_row.setSpacing(4)
-        for caption, snippet in OPERATOR_CHIPS:
+        # Operator / template chips arranged in 2 neat rows so labels never clip.
+        chips_grid = QGridLayout()
+        chips_grid.setContentsMargins(0, 0, 0, 0)
+        chips_grid.setHorizontalSpacing(4)
+        chips_grid.setVerticalSpacing(4)
+        per_row = 5
+        for idx, (caption, snippet) in enumerate(OPERATOR_CHIPS):
             chip = QPushButton(caption)
             chip.setFixedHeight(22)
+            chip.setStyleSheet("padding: 1px 6px; font-size: 11px;")
             chip.clicked.connect(lambda _c=False, sn=snippet: self._insert_snippet(sn))
-            chips_row.addWidget(chip)
-        chips_row.addStretch(1)
-        rbox.addLayout(chips_row)
+            chips_grid.addWidget(chip, idx // per_row, idx % per_row)
+        rbox.addLayout(chips_grid)
 
         rbox.addWidget(QLabel("Formula"))
         fn_hint = QLabel(
@@ -155,14 +159,14 @@ class VirtualsDialog(QDialog):
 
         splitter.addWidget(left)
         splitter.addWidget(right)
-        splitter.setSizes([220, 480])
+        splitter.setSizes([250, 490])
         root.addWidget(splitter, 1)
 
         footer = QHBoxLayout()
         footer.addStretch(1)
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self.reject)
-        self.save_btn = QPushButton("Save & Apply")
+        self.save_btn = QPushButton("Save && Apply")
         self.save_btn.setProperty("accent", "true")
         self.save_btn.clicked.connect(self._on_save)
         footer.addWidget(cancel_btn)
@@ -264,12 +268,16 @@ class VirtualsDialog(QDialog):
             extra_params=self._params,
         )
         if not validation.ok or validation.compiled is None:
-            self.validation_label.setStyleSheet("color: #ff5752;")
+            self.validation_label.setProperty("role", "error")
+            self.validation_label.style().unpolish(self.validation_label)
+            self.validation_label.style().polish(self.validation_label)
             self.validation_label.setText(f"Error: {validation.error}")
             self.preview_label.setText("")
             return False
 
-        self.validation_label.setStyleSheet("color: #62ca63;")
+        self.validation_label.setProperty("role", "ok")
+        self.validation_label.style().unpolish(self.validation_label)
+        self.validation_label.style().polish(self.validation_label)
         deps_text = ", ".join(validation.dependencies) if validation.dependencies else "none"
         self.validation_label.setText(f"Valid formula · Dependencies: {deps_text}")
 
