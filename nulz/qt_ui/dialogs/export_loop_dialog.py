@@ -60,14 +60,24 @@ class ExportLoopDialog(QDialog):
         self.csv_radio = QRadioButton(
             "CSV (.csv) - Decoded signals + active virtual (fx) parameters"
         )
+        mlg_ok = self._source_kind == "MLG"
+        trc_ok = self._source_kind == "TRC"
         self.mlg_radio = QRadioButton(
             "MLG (.mlg) - Binary MegaLogViewer recording with in-range markers"
+            if mlg_ok
+            else f"MLG (.mlg) - Unavailable for {self._source_kind} source (requires .mlg recording)"
         )
         self.trc_radio = QRadioButton(
             "TRC (.trc) - Raw PCAN-View CAN frames + sidecar markers"
+            if trc_ok
+            else f"TRC (.trc) - Unavailable for {self._source_kind} source (requires raw .trc recording)"
         )
-        self.mlg_radio.setEnabled(self._source_kind == "MLG")
-        self.trc_radio.setEnabled(self._source_kind == "TRC")
+        self.mlg_radio.setEnabled(mlg_ok)
+        self.trc_radio.setEnabled(trc_ok)
+        if not mlg_ok:
+            self.mlg_radio.setToolTip("MLG export preserves binary MLG blocks and is only available when replaying an .mlg recording.")
+        if not trc_ok:
+            self.trc_radio.setToolTip("TRC export requires raw CAN frames, which are not stored inside decoded .mlg recordings.")
         self.csv_radio.setChecked(True)
         for radio in (self.csv_radio, self.mlg_radio, self.trc_radio):
             radio.toggled.connect(self._update_default_path)
@@ -84,6 +94,7 @@ class ExportLoopDialog(QDialog):
 
         self.error_label = QLabel("")
         self.error_label.setProperty("role", "error")
+        self.error_label.hide()
         root.addWidget(self.error_label)
 
         footer = QHBoxLayout()
@@ -138,10 +149,13 @@ class ExportLoopDialog(QDialog):
         text = self.path_edit.text().strip()
         if not text:
             self.error_label.setText("Choose a destination file path.")
+            self.error_label.show()
             return
         target = Path(text)
         if not self.controller.save_loop(target, force=True):
             self.error_label.setText("Replay is not ready to export.")
+            self.error_label.show()
             return
+        self.error_label.hide()
         self.exported_path = target
         self.accept()

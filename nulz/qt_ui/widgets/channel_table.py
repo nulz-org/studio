@@ -119,6 +119,8 @@ class ChannelTableWidgetCard(WidgetCardBase):
     def __init__(self, spec: WidgetSpec, parent: QWidget | None = None) -> None:
         super().__init__(spec, parent)
         self._last_stats_at: float = -1.0
+        self._last_refresh_at: float = -1.0
+        self._last_refresh_sig: tuple | None = None
         self._stats_cache: dict[str, ChannelStats] = {}
         self._delegate = _SignalRowDelegate(self)
         self._last_headers: tuple[str, ...] = ()
@@ -146,7 +148,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
         self.table.verticalHeader().setDefaultSectionSize(22)
         self.table.setShowGrid(False)
         self.table.setItemDelegate(self._delegate)
-        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._on_table_context_menu)
         self.table.cellClicked.connect(self._on_cell_clicked)
@@ -156,6 +158,28 @@ class ChannelTableWidgetCard(WidgetCardBase):
             "QTableWidget::item { padding: 0 3px; border: none; }"
         )
         layout.addWidget(self.table)
+
+    def _fit_signal_col_width(self) -> None:
+        if 0 in self._user_resized_cols or self.table.columnCount() <= 0:
+            return
+        vp_w = self.table.viewport().width()
+        if vp_w <= 0:
+            return
+        other_w = sum(
+            self.table.columnWidth(c) for c in range(1, self.table.columnCount())
+        )
+        sig_w = max(72, vp_w - other_w)
+        if abs(self.table.columnWidth(0) - sig_w) > 1:
+            self._programmatic_resize = True
+            try:
+                self.table.setColumnWidth(0, sig_w)
+                self._col_widths[0] = sig_w
+            finally:
+                self._programmatic_resize = False
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._fit_signal_col_width()
 
     def _on_section_resized(self, logical_index: int, _old: int, new_size: int) -> None:
         if self._programmatic_resize:
@@ -167,6 +191,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
         super().set_theme(theme)
         self._delegate.set_theme(theme)
         self._cell_cache.clear()
+        self._last_refresh_sig = None
         self.table.viewport().update()
 
     def _flag_enabled(self, primary: str, *aliases: str) -> bool:
@@ -297,8 +322,8 @@ class ChannelTableWidgetCard(WidgetCardBase):
             hdr = self.table.horizontalHeader()
             hdr.setStretchLastSection(False)
             hdr.setMinimumSectionSize(28)
-            hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
             base_widths = {
+                "Signal": 120,
                 "Value": 60,
                 "B1": 54,
                 "B2": 54,
@@ -310,13 +335,14 @@ class ChannelTableWidgetCard(WidgetCardBase):
             }
             self._programmatic_resize = True
             try:
-                for col in range(1, len(headers)):
+                for col in range(len(headers)):
                     w_init = base_widths.get(headers[col], 52)
                     hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
                     self.table.setColumnWidth(col, w_init)
                     self._col_widths[col] = w_init
             finally:
                 self._programmatic_resize = False
+            self._fit_signal_col_width()
             self._last_show_header = None
         if self._last_show_header != show_header:
             self._last_show_header = show_header
@@ -378,6 +404,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
                     self.table.setColumnWidth(col, needed)
                 finally:
                     self._programmatic_resize = False
+                self._fit_signal_col_width()
 
     def refresh(self, ctx: WidgetRenderContext) -> None:
         alert = self.evaluate_alerts(ctx)
@@ -386,6 +413,24 @@ class ChannelTableWidgetCard(WidgetCardBase):
         show_minmax = self._flag_enabled("extrema", "minMax", "show_min_max")
         show_mean = self._flag_enabled("mean", "show_mean")
         show_spark = self._flag_enabled("history", "sparkline", "show_sparkline")
+
+        now = time.monotonic()
+        data_epoch = getattr(ctx.controller, "data_epoch", 0)
+        cfg_sig = (
+            self.spec.ids,
+            paired,
+            show_minmax,
+            show_mean,
+            show_spark,
+            ctx.active_page_id,
+            ctx.theme.name,
+            data_epoch,
+            self.body.height(),
+        )
+        if cfg_sig == self._last_refresh_sig and (now - self._last_refresh_at) < 0.05:
+            return
+        self._last_refresh_sig = cfg_sig
+        self._last_refresh_at = now
 
         headers_list = ["Signal"]
         if paired:
@@ -404,7 +449,6 @@ class ChannelTableWidgetCard(WidgetCardBase):
         show_header = paired or show_minmax or show_mean or show_spark
         self._configure_columns(headers, show_header=show_header)
 
-        now = time.monotonic()
         if (show_minmax or show_mean) and (
             self._last_stats_at < 0 or (now - self._last_stats_at) >= STATS_CACHE_SECONDS
         ):

@@ -6,12 +6,12 @@ import copy
 import json
 from pathlib import Path
 import shutil
-import tempfile
+import sys
 import time
 from typing import Callable
 import uuid
 
-from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -90,7 +90,6 @@ from tools.can_dashboard.qt_ui.theme import (
 )
 from tools.can_dashboard.qt_ui.widgets import register_telemetry_widgets
 from tools.can_dashboard.workspace import (
-    SessionPreset,
     TabSpec,
     WidgetSpec,
     Workspace,
@@ -254,14 +253,6 @@ class DashboardMainWindow(QMainWindow):
         self.source_badge.setTextFormat(Qt.TextFormat.RichText)
         top.addWidget(self.source_badge)
 
-        top.addSpacing(6)
-        top.addWidget(self._make_vdivider())
-        top.addSpacing(6)
-
-        self.brand_label = QLabel("VQ HR")
-        self.brand_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
-        top.addWidget(self.brand_label)
-
         top.addStretch(1)
 
         self.map_badge = QLabel("MAP --")
@@ -276,6 +267,12 @@ class DashboardMainWindow(QMainWindow):
 
         self._top_bar_layout = top
         self._topbar_ext_anchor_index = top.count()
+
+        self.brand_label = QLabel("")
+        self.brand_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
+        self.brand_label.hide()
+        top.addSpacing(6)
+        top.addWidget(self.brand_label)
 
         top.addSpacing(10)
         self.trc_badge = QLabel("TRC")
@@ -381,12 +378,18 @@ class DashboardMainWindow(QMainWindow):
 
         # Optional live FPS + frametime sparkline HUD overlay.
         self.fps_overlay = FpsOverlay(self.workspace_area)
-        self.fps_overlay.setVisible(bool(self.controller.settings.show_fps_overlay))
+        if self.controller.settings.show_fps_overlay:
+            self.fps_overlay.show()
+            QTimer.singleShot(0, self.fps_overlay.reposition)
+        else:
+            self.fps_overlay.hide()
+        self.workspace_area.installEventFilter(self)
 
     def _icon_button(self, tooltip: str, slot: Callable[[], None]) -> QToolButton:
         btn = QToolButton(self)
         btn.setObjectName("IconBarBtn")
         btn.setFixedSize(24, 24)
+        btn.setIconSize(QSize(14, 14))
         btn.setToolTip(tooltip)
         btn.clicked.connect(slot)
         return btn
@@ -436,6 +439,10 @@ class DashboardMainWindow(QMainWindow):
             app.installEventFilter(self)
 
     def eventFilter(self, obj, event) -> bool:
+        if obj is self.workspace_area and event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+            if self.fps_overlay.isVisible():
+                self.fps_overlay.reposition()
+            return False
         if (
             not self.closed
             and event.type() == QEvent.Type.MouseButtonPress
@@ -556,7 +563,7 @@ class DashboardMainWindow(QMainWindow):
             if any(w.id == widget_id for w in tab.widgets):
                 if self._workspace.active_tab_id != tab.id:
                     self.select_tab(tab.id)
-                self.workspace_area.canvas.select_widget(widget_id)
+                self.workspace_area.canvas.select_widget(widget_id, scroll_into_view=True)
                 return True
         return False
 
@@ -668,22 +675,27 @@ class DashboardMainWindow(QMainWindow):
         self.fps_overlay.record_frame(work_ms, now)
 
     def update_ecu_identity_label(self) -> None:
-        """Display the active engine/MCU identity from open ROM or CAN ECU ID."""
+        """Display the active engine/MCU identity beside ROM when known; hide when unknown."""
         rom_plugin = getattr(self, "rom_plugin", None)
         session = getattr(rom_plugin, "session", None)
-        label = "VQ HR"
-        tip = "No ROM or ECU identity loaded yet"
+        page_rom = getattr(self.controller, "page_rom", None)
+        pack = getattr(rom_plugin, "pack", None)
+        sig = (id(session) if session is not None else 0, page_rom, id(pack) if pack is not None else 0)
+        if sig == getattr(self, "_last_ecu_identity_sig", None):
+            return
+        self._last_ecu_identity_sig = sig
+
+        label = ""
+        tip = ""
         if session is not None:
             rid = session.definition.rom_id
             engine = (rid.submodel or rid.model or rid.xmlid).strip()
             mcu = (rid.memmodel or "").strip()
-            label = f"{engine} / {mcu}" if (engine and mcu) else (engine or mcu or "VQ HR")
+            label = f"{engine} / {mcu}" if (engine and mcu) else (engine or mcu)
             parts = [p for p in (rid.make, rid.model, rid.submodel, rid.memmodel, rid.xmlid) if p]
             tip = " \u00b7 ".join(parts)
-        else:
-            page_rom = getattr(self.controller, "page_rom", None)
-            pack = getattr(rom_plugin, "pack", None)
-            if page_rom and pack is not None:
+        elif page_rom:
+            if pack is not None:
                 matched = next(
                     (r for r in pack.roms if r.rom_id.xmlid.upper() == str(page_rom).upper()),
                     None,
@@ -692,17 +704,26 @@ class DashboardMainWindow(QMainWindow):
                     rid = matched.rom_id
                     engine = (rid.submodel or rid.model or rid.xmlid).strip()
                     mcu = (rid.memmodel or "").strip()
-                    label = f"{engine} / {mcu}" if (engine and mcu) else (engine or mcu or "VQ HR")
+                    label = f"{engine} / {mcu}" if (engine and mcu) else (engine or mcu)
                     tip = f"ECU ROM {rid.xmlid} \u00b7 {rid.model}"
                 else:
                     label = str(page_rom)
                     tip = f"ECU ROM {page_rom}"
-            elif page_rom:
+            else:
                 label = str(page_rom)
                 tip = f"ECU ROM {page_rom}"
-        if self.brand_label.text() != label:
-            self.brand_label.setText(label)
-            self.brand_label.setToolTip(tip)
+        if label:
+            if self.brand_label.text() != label:
+                self.brand_label.setText(label)
+                self.brand_label.setToolTip(tip)
+            if self.brand_label.isHidden():
+                self.brand_label.show()
+        else:
+            if self.brand_label.text():
+                self.brand_label.setText("")
+                self.brand_label.setToolTip("")
+            if not self.brand_label.isHidden():
+                self.brand_label.hide()
 
     def _sync_chrome(self, view: ViewSnapshot, now: float) -> None:
         t = self._theme
@@ -826,8 +847,8 @@ class DashboardMainWindow(QMainWindow):
         self._refresh_top_icons()
         self._sync_menu_states()
 
-    def _sync_menu_states(self) -> None:
-        _sync_window_menu_states(self)
+    def _sync_menu_states(self, *, force: bool = False) -> None:
+        _sync_window_menu_states(self, force=force)
 
     def _effective_colors(self) -> dict[str, str]:
         cat = self.controller.catalog
@@ -994,50 +1015,6 @@ class DashboardMainWindow(QMainWindow):
             return
         self._last_recording_path = dst
         self.toasts.push(f"Saved recording \u00b7 {dst.name}")
-
-    def open_demo_recording(self) -> None:
-        """Generate a deterministic 15-second demo .mlg recording and open it in Replay mode."""
-        from tools.can_dashboard.model import BASE_TICK_SECONDS, DashboardModel, DemoGenerator
-        from tools.can_dashboard.recording import TelemetryMlgRecorder
-
-        demo_path = Path(tempfile.gettempdir()) / "vq-demo-recording.mlg"
-        try:
-            if not demo_path.exists() or demo_path.stat().st_size == 0:
-                src_model = DashboardModel(
-                    self.controller.profile,
-                    self._can_id,
-                    self.controller.tick_divisor,
-                    self.controller.schema,
-                )
-                gen = DemoGenerator()
-                rec = TelemetryMlgRecorder(
-                    demo_path,
-                    self.controller.profile,
-                    int(time.time()),
-                    schema_path=self.controller.schema,
-                    force=True,
-                )
-                try:
-                    total_ticks = 150  # 15 seconds at 10 Hz step
-                    for tick in range(1, total_ticks + 1):
-                        elapsed = (tick - 1) * max(0.1, BASE_TICK_SECONDS * 5)
-                        for frame in gen.stock_context(tick, elapsed):
-                            src_model.process_frame(frame, now=elapsed)
-                        for idx, frame in enumerate(gen.group(tick, elapsed)):
-                            src_model.process_frame(frame, now=elapsed + idx * 0.0002)
-                        rec.append(src_model, elapsed)
-                        if tick == 45:
-                            rec.append_marker("Demo WOT Pull", elapsed + 0.02)
-                        elif tick == 105:
-                            rec.append_marker("Demo Shift", elapsed + 0.02)
-                finally:
-                    rec.close()
-        except Exception as exc:
-            QMessageBox.warning(self, "Demo Recording Error", str(exc))
-            return
-        self._last_recording_path = demo_path
-        self.controller.start_replay(demo_path, self._can_id)
-        self.toasts.push("Opened demo recording")
 
     def mark_now(self) -> None:
         marker = self.controller.mark_now()
@@ -1522,24 +1499,22 @@ class DashboardMainWindow(QMainWindow):
         self.fps_overlay.setVisible(enabled)
         if enabled:
             self.fps_overlay.reposition()
-        self._sync_menu_states()
+        self._sync_menu_states(force=True)
 
-    def save_session_preset(self) -> None:
-        """Quickly save the current workspace as a named session preset."""
-        name, ok = QInputDialog.getText(self, "Save Session Preset", "Preset name:")
-        if not ok or not name.strip():
-            return
-        clean = name.strip()
-        existing = list(self.controller.settings.presets)
-        preset = SessionPreset(
-            id=f"preset-{uuid.uuid4().hex[:8]}",
-            name=clean,
-            workspace=self._workspace,
+    def open_about_dialog(self) -> None:
+        """Show the native About dialog with version and runtime details."""
+        import PySide6
+
+        py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+        qt_ver = getattr(PySide6, "__version__", "")
+        QMessageBox.about(
+            self,
+            f"About {PRODUCT_NAME}",
+            f"<h3>{PRODUCT_NAME}</h3>"
+            f"<p>Version <b>v{__version__}</b></p>"
+            "<p>Real-time Hitachi SH7058/SH7059 CAN telemetry, replay, and offline ROM calibration workbench for Nissan/Infiniti VQ HR engines.</p>"
+            f"<p style='color:{self._theme.muted};'>Python {py_ver} \u00b7 PySide6 {qt_ver}</p>",
         )
-        existing = [p for p in existing if p.name.lower() != clean.lower()]
-        existing.append(preset)
-        self.controller.store_settings(presets=tuple(existing))
-        self.toasts.push(f"Saved preset \u00b7 {clean}")
 
     def open_settings_dialog(self) -> None:
         dlg = SettingsDialog(
@@ -1830,6 +1805,13 @@ class DashboardMainWindow(QMainWindow):
             color_mode=self._workspace.color_mode,
         )
         self.commit_workspace(ws)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self.controller.settings.show_fps_overlay:
+            self.fps_overlay.show()
+            self.fps_overlay.reposition()
+            QTimer.singleShot(0, self.fps_overlay.reposition)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

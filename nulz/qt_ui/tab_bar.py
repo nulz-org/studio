@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QPoint, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tools.can_dashboard.qt_ui.icons import render_icon
 from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens
 from tools.can_dashboard.workspace import TabSpec
 
@@ -95,11 +96,12 @@ class WorkspaceTabBar(QFrame):
 
         self.new_tab_btn = QToolButton(self)
         self.new_tab_btn.setObjectName("NewTabBtn")
-        self.new_tab_btn.setText("+")
-        self.new_tab_btn.setFixedSize(26, 24)
+        self.new_tab_btn.setFixedSize(24, 24)
+        self.new_tab_btn.setIconSize(QSize(13, 13))
+        self.new_tab_btn.setIcon(render_icon("plus", DARK_THEME.soft, 13))
         self.new_tab_btn.setToolTip("New tab (Alt+T)")
         self.new_tab_btn.clicked.connect(self.new_tab_requested.emit)
-        self._layout.addWidget(self.new_tab_btn)
+        self._layout.addWidget(self.new_tab_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._layout.addStretch(1)
 
@@ -113,6 +115,7 @@ class WorkspaceTabBar(QFrame):
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
         self._drop_overlay.set_color(QColor(theme.cyan))
+        self.new_tab_btn.setIcon(render_icon("plus", theme.soft, 13))
 
     def add_tool_button(self, widget: QWidget, *, prepend: bool = False) -> None:
         """Mount a right-aligned workspace tool button (e.g. ROM, Channels)."""

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import math
+import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
@@ -13,6 +15,7 @@ from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_FONT_FAMILIES, Them
 from tools.can_dashboard.workspace import WidgetSpec
 
 
+@lru_cache(maxsize=128)
 def _mono_font(px: int, *, bold: bool = False) -> QFont:
     font = QFont(MONO_FONT_FAMILIES[0])
     font.setStyleHint(QFont.StyleHint.Monospace)
@@ -274,6 +277,7 @@ class NumberWidgetCard(WidgetCardBase):
     def __init__(self, spec: WidgetSpec, parent: QWidget | None = None) -> None:
         super().__init__(spec, parent)
         self._last_spark_key: tuple | None = None
+        self._last_spark_at: float = -1.0
         self._cached_series: tuple[float | None, ...] = ()
         layout = QVBoxLayout(self.body)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -329,10 +333,18 @@ class NumberWidgetCard(WidgetCardBase):
             player = getattr(ctx.controller, "player", None)
             replay_pos = player.position if (ctx.replay_active and player is not None) else None
             spark_key = (key, hist_ver, replay_pos, ctx.replay_active)
-            if hist_ver is None or spark_key != self._last_spark_key:
-                win = ctx.controller.series_window((key,), window_seconds=30.0, max_points=120)
+            now_mono = time.monotonic()
+            due = (
+                ctx.replay_active
+                or self._last_spark_key is None
+                or self._last_spark_key[0] != key
+                or (now_mono - self._last_spark_at) >= 0.08
+            )
+            if (hist_ver is None or spark_key != self._last_spark_key) and due:
+                win = ctx.controller.series_window((key,), window_seconds=30.0, max_points=100)
                 self._cached_series = win.series.get(key, ())
                 self._last_spark_key = spark_key
+                self._last_spark_at = now_mono
             series = self._cached_series
         color = ctx.theme.trace_color(ctx.colors.get(key))
         self.set_title_color(color.name())

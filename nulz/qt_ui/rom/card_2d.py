@@ -518,9 +518,11 @@ class Rom2DWidgetCard(WidgetCardBase):
         self._fit_to_card: bool = bool(spec.options.get("fit_to_card", False))
         self._last_meta_sig: tuple | None = None
 
-        # Inline help badge next to the card title (matches 3D card and ROM Parameters).
+        # Inline help badge immediately to the right of card title.
         self._title_help_btn = QPushButton("?", self._header)
-        self._title_help_btn.setFixedSize(15, 15)
+        self._title_help_btn.setObjectName("HelpBadgeBtn")
+        self._title_help_btn.setFixedSize(16, 16)
+        self._title_help_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._title_help_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._title_help_btn.clicked.connect(self._show_table_help)
         self._title_help_btn.hide()
@@ -533,6 +535,7 @@ class Rom2DWidgetCard(WidgetCardBase):
         vbox.setSpacing(0)
 
         self._toolbar_wrap = QWidget(self.body)
+        self._toolbar_wrap.setObjectName("RomToolbarWrap")
         bar = QHBoxLayout(self._toolbar_wrap)
         bar.setContentsMargins(6, 4, 6, 4)
         bar.setSpacing(4)
@@ -605,6 +608,7 @@ class Rom2DWidgetCard(WidgetCardBase):
         self.table_canvas.view_toggle_requested.connect(
             lambda: self.view_toggle_btn.setChecked(not self.view_toggle_btn.isChecked())
         )
+        self.table_canvas.overlay_changed.connect(self._sync_live_from_canvas)
         self.stack.addWidget(self.curve_canvas)
         self.stack.addWidget(self._table_scroll)
         vbox.addWidget(self.stack, 1)
@@ -628,11 +632,11 @@ class Rom2DWidgetCard(WidgetCardBase):
         live_act = menu.addAction("Logged Value Cross Hairs")
         live_act.setCheckable(True)
         live_act.setChecked(self.live_btn.isChecked())
-        live_act.triggered.connect(self.live_btn.setChecked)
+        live_act.triggered.connect(lambda c=False: self.live_btn.setChecked(bool(c)))
         fit_act = menu.addAction("Fit Table to Card (Scale)")
         fit_act.setCheckable(True)
         fit_act.setChecked(self._fit_to_card)
-        fit_act.triggered.connect(self.fit_btn.setChecked)
+        fit_act.triggered.connect(lambda c=False: self.fit_btn.setChecked(bool(c)))
         menu.addSeparator()
         cur_vm = self.table_canvas._view_mode
         for label, mode in (
@@ -667,14 +671,6 @@ class Rom2DWidgetCard(WidgetCardBase):
         opts = dict(self.spec.options)
         opts["fit_to_card"] = self._fit_to_card
         self.spec = self.spec.with_options(opts)
-        self._table_scroll.setWidgetResizable(self._fit_to_card)
-        pol = (
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-            if self._fit_to_card
-            else Qt.ScrollBarPolicy.ScrollBarAsNeeded
-        )
-        self._table_scroll.setHorizontalScrollBarPolicy(pol)
-        self._table_scroll.setVerticalScrollBarPolicy(pol)
         self._sync_table_canvas_geometry()
         self._sync_tb_styles()
 
@@ -682,13 +678,24 @@ class Rom2DWidgetCard(WidgetCardBase):
         if self._fit_to_card:
             self.table_canvas.setMinimumSize(0, 0)
             self.table_canvas.setMaximumSize(16777215, 16777215)
+            self._table_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self._table_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self._table_scroll.setWidgetResizable(True)
+            vp = self._table_scroll.viewport().size()
+            if vp.width() > 0 and vp.height() > 0:
+                self.table_canvas.resize(vp)
+            self.table_canvas.updateGeometry()
+            self.table_canvas.update()
             return
+        self._table_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._table_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._table_scroll.setWidgetResizable(False)
         pw, ph = self.table_canvas.preferred_size()
         vp = self._table_scroll.viewport().size()
         target_w = max(pw, vp.width())
         target_h = max(ph, vp.height())
-        self.table_canvas.setMinimumSize(pw, ph)
-        self.table_canvas.resize(target_w, target_h)
+        self.table_canvas.setFixedSize(target_w, target_h)
+        self.table_canvas.update()
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
@@ -702,6 +709,16 @@ class Rom2DWidgetCard(WidgetCardBase):
     def _on_live_toggled(self, checked: bool) -> None:
         self.curve_canvas._show_live = checked
         self.table_canvas.set_crosshair(checked)
+        self.curve_canvas.update()
+        self._sync_tb_styles()
+
+    def _sync_live_from_canvas(self) -> None:
+        val = bool(self.table_canvas._crosshair)
+        self.curve_canvas._show_live = val
+        if self.live_btn.isChecked() != val:
+            self.live_btn.blockSignals(True)
+            self.live_btn.setChecked(val)
+            self.live_btn.blockSignals(False)
         self.curve_canvas.update()
         self._sync_tb_styles()
 
@@ -808,14 +825,9 @@ class Rom2DWidgetCard(WidgetCardBase):
     def set_theme(self, theme: ThemeTokens) -> None:
         super().set_theme(theme)
         self._toolbar_wrap.setStyleSheet(
-            f"background-color: {theme.panel_head}; border-bottom: 1px solid {theme.thin};"
+            f"QWidget#RomToolbarWrap {{ background-color: {theme.panel_head}; border-bottom: 1px solid {theme.thin}; }}"
         )
-        help_css = (
-            f"QPushButton {{ color: {theme.muted}; border: 1px solid {theme.line}; border-radius: 7px; "
-            f"background: transparent; font-family: {MONO_CSS}; font-size: 9px; font-weight: 700; padding: 0; }} "
-            f"QPushButton:hover {{ color: {theme.cyan}; border-color: {theme.cyan}; }}"
-        )
-        self._title_help_btn.setStyleSheet(help_css)
+        self._title_help_btn.setStyleSheet("")
         self.curve_canvas.set_theme(theme)
         self.table_canvas.set_theme(theme)
         self._last_meta_sig = None

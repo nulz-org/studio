@@ -22,8 +22,63 @@ from tools.can_dashboard.qt_ui.icons import render_icon, render_pixmap
 from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, MONO_FONT_FAMILIES, ThemeTokens
 
 
+class _ElidedLabel(QLabel):
+    """Single-line label that elides overflow with '...' and reveals full text in a tooltip on demand."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__("", parent)
+        self._full_text: str = ""
+        self.set_full_text(text)
+
+    def full_text(self) -> str:
+        return self._full_text
+
+    def set_full_text(self, text: str) -> None:
+        if text == self._full_text:
+            return
+        self._full_text = text
+        self._apply_elided()
+
+    def _apply_elided(self) -> None:
+        avail = max(16, self.contentsRect().width() - 2)
+        elided = self.fontMetrics().elidedText(
+            self._full_text, Qt.TextElideMode.ElideRight, avail
+        )
+        if self.text() != elided:
+            super().setText(elided)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_elided()
+
+    def event(self, ev) -> bool:
+        from PySide6.QtCore import QEvent
+        from PySide6.QtWidgets import QToolTip
+
+        if ev.type() == QEvent.Type.ToolTip and self._full_text:
+            QToolTip.showText(ev.globalPos(), self._full_text, self)  # type: ignore[attr-defined]
+            return True
+        return super().event(ev)
+
+
 class _ClickableLabel(QLabel):
     clicked = Signal()
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self._dynamic_tooltip: str = ""
+
+    def set_dynamic_tooltip(self, tip: str) -> None:
+        self._dynamic_tooltip = tip
+
+    def event(self, ev) -> bool:
+        from PySide6.QtCore import QEvent
+        from PySide6.QtWidgets import QToolTip
+
+        if ev.type() == QEvent.Type.ToolTip and self._dynamic_tooltip:
+            QToolTip.showText(ev.globalPos(), self._dynamic_tooltip, self)  # type: ignore[attr-defined]
+            return True
+        return super().event(ev)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -46,6 +101,7 @@ class ProtocolFooter(QFrame):
         self._last_badge_html: str = ""
         self._last_meta_html: str = ""
         self._last_health_text: str = ""
+        self._last_health_update_mono: float = 0.0
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(10, 3, 10, 3)
@@ -85,7 +141,7 @@ class ProtocolFooter(QFrame):
         row1.addWidget(self.health_btn)
         outer.addLayout(row1)
 
-        self.health_row = QLabel("")
+        self.health_row = _ElidedLabel("")
         self.health_row.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.health_row.setStyleSheet(
             f"font-family: {MONO_CSS}; font-size: 10px; padding-top: 3px;"
@@ -186,7 +242,7 @@ class ProtocolFooter(QFrame):
             self._last_meta_html = html
             self.meta_label.setText(html)
             health_summary = " · ".join(f"{k}={v}" for k, v in view.health.items()) or "ok"
-            self.meta_label.setToolTip(
+            self.meta_label.set_dynamic_tooltip(
                 f"Status:       {view.status.label}\n"
                 f"Interface:    {source_short} · 500 kbit/s · ID 0x{can_id:03X}\n"
                 f"Protocol:     {view.schema_text}\n"
@@ -199,15 +255,17 @@ class ProtocolFooter(QFrame):
                 "(Click for Protocol & Schema Info)"
             )
         if self._expanded:
-            health_parts = [f"{k} {v}" for k, v in view.health.items()]
-            health_parts.append(f"ctrl {control_status}")
-            health_parts.append(f"feed {feed_status}")
-            health_parts.append(f"{record_status}")
-            health_txt = "  \u00b7  ".join(health_parts)
-            if health_txt != self._last_health_text:
-                self._last_health_text = health_txt
-                self.health_row.setText(health_txt)
-                self.health_row.setToolTip(health_txt)
+            now_mono = time.monotonic()
+            if (now_mono - self._last_health_update_mono) >= 0.25 or not self._last_health_text:
+                self._last_health_update_mono = now_mono
+                health_parts = [f"{k} {v}" for k, v in view.health.items()]
+                health_parts.append(f"ctrl {control_status}")
+                health_parts.append(f"feed {feed_status}")
+                health_parts.append(f"{record_status}")
+                health_txt = "  \u00b7  ".join(health_parts)
+                if health_txt != self._last_health_text:
+                    self._last_health_text = health_txt
+                    self.health_row.set_full_text(health_txt)
 
 
 class ToastStack(QWidget):

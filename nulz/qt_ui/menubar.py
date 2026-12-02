@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING, Callable
 
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import QMenu
 
+from tools.can_dashboard import PRODUCT_NAME
 from tools.can_dashboard.extensions import MenuContribution
 
 if TYPE_CHECKING:
@@ -47,10 +49,8 @@ def build_menubar(window: DashboardMainWindow) -> None:
     _act(file_menu, "file.save_recording", "Save Recording...", window.save_recording_as, shortcut="Ctrl+S")
     _act(file_menu, "file.export_loop", "Export Loop...", window.open_export_loop_dialog)
     _act(file_menu, "file.last_recording", "Last Recording", window.open_last_recording)
-    _act(file_menu, "file.demo_recording", "Demo Recording", window.open_demo_recording)
     file_menu.addSeparator()
-    _act(file_menu, "file.save_preset", "Save Session Preset...", window.save_session_preset)
-    _act(file_menu, "file.presets", "Load Session Preset...", window.open_presets_dialog)
+    _act(file_menu, "file.presets", "Manage Session Presets...", window.open_presets_dialog)
     _act(file_menu, "file.export_session", "Export Session...", window.export_session_json)
     _act(file_menu, "file.import_session", "Import Session...", window.import_session_json)
     _act(
@@ -59,23 +59,26 @@ def build_menubar(window: DashboardMainWindow) -> None:
         "Restore Default Session",
         lambda: window.restore_default_workspace(confirm=True),
     )
-    file_menu.addSeparator()
-    # Keep "Settings..." visible inside File on macOS AND also provide the native app-menu Settings entry.
-    _act(
-        file_menu,
-        "file.settings",
-        "Settings...",
-        window.open_settings_dialog,
-        shortcut="Ctrl+,",
-        menu_role=QAction.MenuRole.NoRole,
-    )
-    _act(
-        file_menu,
-        "app.settings",
-        "Settings...",
-        window.open_settings_dialog,
-        menu_role=QAction.MenuRole.PreferencesRole,
-    )
+    if sys.platform == "darwin":
+        # On macOS, Settings lives exclusively in the native application menu (Cmd+,).
+        _act(
+            file_menu,
+            "app.settings",
+            "Settings...",
+            window.open_settings_dialog,
+            shortcut="Ctrl+,",
+            menu_role=QAction.MenuRole.PreferencesRole,
+        )
+    else:
+        file_menu.addSeparator()
+        _act(
+            file_menu,
+            "file.settings",
+            "Settings...",
+            window.open_settings_dialog,
+            shortcut="Ctrl+,",
+            menu_role=QAction.MenuRole.NoRole,
+        )
     file_menu.addSeparator()
     _act(file_menu, "file.quit", "Quit", window.close, shortcut="Ctrl+Q")
 
@@ -145,6 +148,17 @@ def build_menubar(window: DashboardMainWindow) -> None:
     tools_menu.addSeparator()
     _act(tools_menu, "tools.protocol", "Protocol & Schema Info...", window.open_protocol_info_dialog)
 
+    # Help (on macOS, AboutRole moves automatically into the native Application menu).
+    help_menu = mb.addMenu("&Help")
+    _act(
+        help_menu,
+        "app.about",
+        f"About {PRODUCT_NAME}",
+        window.open_about_dialog,
+        menu_role=QAction.MenuRole.AboutRole,
+    )
+    window._last_menu_sync_sig = None  # type: ignore[attr-defined]
+
 
 def mount_menu_contribution(window: DashboardMainWindow, contrib: MenuContribution) -> None:
     menu = window.menuBar().addMenu(contrib.title)
@@ -163,87 +177,111 @@ def mount_menu_contribution(window: DashboardMainWindow, contrib: MenuContributi
         window._menu_actions[item.action_id or item.item_id] = action
 
 
-def sync_menu_states(window: DashboardMainWindow) -> None:
+def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> None:
     """Update dynamic labels, enabled flags, and checkmarks across all menus."""
     in_replay = window.controller.player is not None
     recording = window.controller.recorder is not None
     connected = window.controller.source_is_active() and not in_replay
     streaming = window.controller.stream_command == "stop" and connected
     playing = bool(in_replay and window.controller.player.playing)
+    loop_on = bool(in_replay and window.controller.player.loop)
     page_label = window.controller.model.page_configuration_label or "DEFAULT"
     feed_on = bool(window.controller.feed_settings.enabled)
     last_rec = getattr(window, "_last_recording_path", None)
+    last_rec_key = str(last_rec) if (last_rec is not None and last_rec.exists()) else ""
+    autostart = bool(window.controller.model.telemetry_autostart_enabled)
+    ch_vis = window.dock_host.is_dock_visible("channels")
+    rom_plugin = getattr(window, "rom_plugin", None)
+    rom_session = getattr(rom_plugin, "session", None)
+    rom_sig = (
+        id(rom_session) if rom_session is not None else 0,
+        rom_session.revision if rom_session is not None else -1,
+        getattr(rom_plugin, "_compare_view", ""),
+        window.dock_host.is_dock_visible("rom_tree"),
+    )
+    sig = (
+        in_replay,
+        recording,
+        connected,
+        streaming,
+        playing,
+        loop_on,
+        page_label,
+        feed_on,
+        last_rec_key,
+        window._channel,
+        window._ack,
+        window._demo,
+        autostart,
+        bool(window.controller.settings.record_trc),
+        ch_vis,
+        window.footer.expanded,
+        bool(window.controller.settings.show_fps_overlay),
+        rom_sig,
+    )
+    if not force and getattr(window, "_last_menu_sync_sig", None) == sig:
+        return
+    window._last_menu_sync_sig = sig  # type: ignore[attr-defined]
 
     a = window._menu_actions
 
-    if "file.save_recording" in a:
-        has_saveable = in_replay or (last_rec is not None and last_rec.exists())
-        a["file.save_recording"].setEnabled(has_saveable)
-    if "file.last_recording" in a:
-        has_last = last_rec is not None and last_rec.exists()
-        a["file.last_recording"].setEnabled(has_last)
-        a["file.last_recording"].setText(
-            f"Last Recording ({last_rec.name})" if has_last else "Last Recording"
-        )
-    if "file.export_loop" in a:
-        a["file.export_loop"].setEnabled(in_replay)
-    if "file.presets" in a:
-        a["file.presets"].setEnabled(True)
+    def _set_en(key: str, val: bool) -> None:
+        act = a.get(key)
+        if act is not None and act.isEnabled() != val:
+            act.setEnabled(val)
 
-    if "conn.connect" in a:
-        a["conn.connect"].setText("Disconnect" if connected else "Connect")
-        a["conn.connect"].setEnabled(not in_replay)
-    if "conn.stream" in a:
-        a["conn.stream"].setText("Stop Stream" if streaming else "Start Stream")
-        a["conn.stream"].setEnabled(not in_replay and connected and window._ack)
-    if "conn.iface.usbbus1" in a:
-        a["conn.iface.usbbus1"].setChecked(window._channel == "PCAN_USBBUS1")
-        a["conn.iface.usbbus1"].setEnabled(not in_replay and not window._demo)
-    if "conn.iface.usbbus2" in a:
-        a["conn.iface.usbbus2"].setChecked(window._channel == "PCAN_USBBUS2")
-        a["conn.iface.usbbus2"].setEnabled(not in_replay and not window._demo)
-    if "conn.ack" in a:
-        a["conn.ack"].setChecked(window._ack)
-        a["conn.ack"].setEnabled(not in_replay and not window._demo)
-    if "conn.demo" in a:
-        a["conn.demo"].setChecked(window._demo)
-    if "conn.auto" in a:
-        a["conn.auto"].setChecked(bool(window.controller.model.telemetry_autostart_enabled))
+    def _set_chk(key: str, val: bool) -> None:
+        act = a.get(key)
+        if act is not None and act.isChecked() != val:
+            act.setChecked(val)
 
-    if "rec.toggle" in a:
-        a["rec.toggle"].setText("Stop Recording" if recording else "Start Recording")
-        a["rec.toggle"].setEnabled(not in_replay)
-    if "rec.mark" in a:
-        a["rec.mark"].setEnabled(recording and not in_replay)
-    if "rec.trc" in a:
-        a["rec.trc"].setChecked(window.controller.settings.record_trc)
-    if "rec.replay" in a:
-        a["rec.replay"].setText("Switch to Live Mode" if in_replay else "Switch to Replay Mode")
-    if "rec.play" in a:
-        a["rec.play"].setText("Pause Playback (Space)" if playing else "Play Playback (Space)")
-        a["rec.play"].setEnabled(in_replay)
-    if "rec.loop" in a:
-        a["rec.loop"].setEnabled(in_replay)
-        a["rec.loop"].setChecked(bool(in_replay and window.controller.player.loop))
-    if "rec.in" in a:
-        a["rec.in"].setEnabled(in_replay)
-    if "rec.out" in a:
-        a["rec.out"].setEnabled(in_replay)
+    def _set_txt(key: str, val: str) -> None:
+        act = a.get(key)
+        if act is not None and act.text() != val:
+            act.setText(val)
 
-    if "ch.catalog" in a:
-        a["ch.catalog"].setChecked(window.dock_host.is_dock_visible("channels"))
-    if "ch.dynpage" in a:
-        a["ch.dynpage"].setText(f"ECU Dynamic Page ({page_label})...")
+    has_last = bool(last_rec_key)
+    _set_en("file.save_recording", in_replay or has_last)
+    _set_en("file.last_recording", has_last)
+    _set_txt("file.last_recording", f"Last Recording ({last_rec.name})" if (has_last and last_rec) else "Last Recording")
+    _set_en("file.export_loop", in_replay)
+    _set_en("file.presets", True)
 
-    if "view.health" in a:
-        a["view.health"].setChecked(window.footer.expanded)
-    if "view.fps_overlay" in a:
-        a["view.fps_overlay"].setChecked(bool(window.controller.settings.show_fps_overlay))
-    if "tools.feed" in a:
-        a["tools.feed"].setChecked(feed_on)
-        a["tools.feed"].setText(
-            "RomRaider Live Feed (Active)..." if feed_on else "RomRaider Live Feed..."
-        )
+    _set_txt("conn.connect", "Disconnect" if connected else "Connect")
+    _set_en("conn.connect", not in_replay)
+    _set_txt("conn.stream", "Stop Stream" if streaming else "Start Stream")
+    _set_en("conn.stream", not in_replay and connected and window._ack)
+    _set_chk("conn.iface.usbbus1", window._channel == "PCAN_USBBUS1")
+    _set_en("conn.iface.usbbus1", not in_replay and not window._demo)
+    _set_chk("conn.iface.usbbus2", window._channel == "PCAN_USBBUS2")
+    _set_en("conn.iface.usbbus2", not in_replay and not window._demo)
+    _set_chk("conn.ack", window._ack)
+    _set_en("conn.ack", not in_replay and not window._demo)
+    _set_chk("conn.demo", window._demo)
+    _set_chk("conn.auto", autostart)
+
+    _set_txt("rec.toggle", "Stop Recording" if recording else "Start Recording")
+    _set_en("rec.toggle", not in_replay)
+    _set_en("rec.mark", recording and not in_replay)
+    _set_chk("rec.trc", window.controller.settings.record_trc)
+    _set_txt("rec.replay", "Switch to Live Mode" if in_replay else "Switch to Replay Mode")
+    _set_txt("rec.play", "Pause Playback (Space)" if playing else "Play Playback (Space)")
+    _set_en("rec.play", in_replay)
+    _set_en("rec.loop", in_replay)
+    _set_chk("rec.loop", loop_on)
+    _set_en("rec.in", in_replay)
+    _set_en("rec.out", in_replay)
+
+    _set_chk("ch.catalog", ch_vis)
+    _set_txt("ch.dynpage", f"ECU Dynamic Page ({page_label})...")
+
+    _set_chk("view.health", window.footer.expanded)
+    _set_chk("view.fps_overlay", bool(window.controller.settings.show_fps_overlay))
+    _set_chk("tools.feed", feed_on)
+    _set_txt(
+        "tools.feed",
+        "RomRaider Live Feed (Active)..." if feed_on else "RomRaider Live Feed...",
+    )
 
     for listener in tuple(getattr(window, "_menu_state_listeners", ())):
         listener(a)

@@ -1,4 +1,4 @@
-"""Pure QPainter 3D/2D heatmap table canvas with static-layer QPixmap cache and PCLink context menu."""
+"""Pure QPainter 3D/2D heatmap table canvas with static-layer QPixmap cache and table context menu."""
 
 from __future__ import annotations
 
@@ -77,7 +77,7 @@ class _RomTableCanvas(QWidget):
         self._crosshair: bool = True
         self._snake_trail: bool = True
         self._hit_mode: str = "hits"  # "hits" | "avg" | "off"
-        self._projection: str = "persp"
+        self._projection: str = "iso"
 
         self._anchor: tuple[int, int] = (0, 0)
         self._cursor: tuple[int, int] = (0, 0)
@@ -563,23 +563,23 @@ class _RomTableCanvas(QWidget):
             grad_act = menu.addAction("Colour Gradient Visible\tH")
             grad_act.setCheckable(True)
             grad_act.setChecked(self._gradient)
-            grad_act.triggered.connect(self.set_gradient)
+            grad_act.triggered.connect(lambda checked=False: self.set_gradient(bool(checked)))
 
             rev_act = menu.addAction("Reverse Load Axis")
             rev_act.setCheckable(True)
             rev_act.setChecked(self._reverse_y)
-            rev_act.triggered.connect(self.set_reverse_y)
+            rev_act.triggered.connect(lambda checked=False: self.set_reverse_y(bool(checked)))
 
         menu.addSeparator()
         cross_act = menu.addAction("Logged Value Cross Hairs")
         cross_act.setCheckable(True)
         cross_act.setChecked(self._crosshair)
-        cross_act.triggered.connect(self.set_crosshair)
+        cross_act.triggered.connect(lambda checked=False: self.set_crosshair(bool(checked)))
 
         trail_act = menu.addAction(f"Snake Trail ({tracker.trail_length} pts)")
         trail_act.setCheckable(True)
         trail_act.setChecked(self._snake_trail)
-        trail_act.triggered.connect(self.set_snake_trail)
+        trail_act.triggered.connect(lambda checked=False: self.set_snake_trail(bool(checked)))
 
         tlen_menu = menu.addMenu("Trail Length")
         for n_pts in TRAIL_LENGTH_CHOICES:
@@ -981,7 +981,8 @@ class _RomTableCanvas(QWidget):
             grid_w = cols * cell_w
             grid_h = rows * cell_h
             painter.setPen(QPen(cross_col, 1.3, Qt.PenStyle.DashLine))
-            painter.drawLine(QPointF(left, cy), QPointF(left + grid_w, cy))
+            if is_3d:
+                painter.drawLine(QPointF(left, cy), QPointF(left + grid_w, cy))
             painter.drawLine(QPointF(cx, top), QPointF(cx, top + grid_h))
 
             rc = max(0, min(cols - 1, int(round(state.fx))))

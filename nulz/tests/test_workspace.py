@@ -123,11 +123,12 @@ class ExtensionRegistryTest(unittest.TestCase):
             DockSpec(
                 dock_id="rom_tree",
                 title="ROM Tables",
+                side="right",
                 default_width=264,
                 order=5,
             )
         )
-        self.assertEqual([d.dock_id for d in docks.all("left")], ["rom_tree", "channels"])
+        self.assertEqual([d.dock_id for d in docks.all("right")], ["rom_tree", "channels"])
         self.assertEqual(docks.clamp_width("channels", 100), 180)
         self.assertEqual(docks.clamp_width("channels", 999), 580)
 

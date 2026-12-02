@@ -226,6 +226,7 @@ class ReplayTransportBar(QFrame):
         self._theme: ThemeTokens = DARK_THEME
         self._playing = False
         self._last_sync_sig: tuple | None = None
+        self._last_btn_state_sig: tuple | None = None
         self._dividers: list[QFrame] = []
 
         outer = QVBoxLayout(self)
@@ -239,7 +240,7 @@ class ReplayTransportBar(QFrame):
         self.play_btn = QToolButton(self)
         self.play_btn.setObjectName("IconBarBtn")
         self.play_btn.setFixedSize(24, 24)
-        self.play_btn.setIconSize(QSize(13, 13))
+        self.play_btn.setIconSize(QSize(14, 14))
         self.play_btn.setToolTip("Play / Pause (Space)")
         self.play_btn.clicked.connect(self.play_toggled.emit)
         top.addWidget(self.play_btn)
@@ -258,7 +259,7 @@ class ReplayTransportBar(QFrame):
         self.loop_btn = QToolButton(self)
         self.loop_btn.setObjectName("IconBarBtn")
         self.loop_btn.setFixedSize(24, 24)
-        self.loop_btn.setIconSize(QSize(13, 13))
+        self.loop_btn.setIconSize(QSize(14, 14))
         self.loop_btn.setToolTip("Toggle loop region")
         self.loop_btn.setCheckable(True)
         self.loop_btn.clicked.connect(self.loop_toggled.emit)
@@ -288,7 +289,7 @@ class ReplayTransportBar(QFrame):
         self.events_btn = QToolButton(self)
         self.events_btn.setObjectName("IconBarBtn")
         self.events_btn.setFixedSize(24, 24)
-        self.events_btn.setIconSize(QSize(13, 13))
+        self.events_btn.setIconSize(QSize(14, 14))
         self.events_btn.setToolTip("Recorded events")
         self.events_btn.clicked.connect(self.events_clicked.emit)
         top.addWidget(self.events_btn)
@@ -296,7 +297,7 @@ class ReplayTransportBar(QFrame):
         self.export_btn = QToolButton(self)
         self.export_btn.setObjectName("IconBarBtn")
         self.export_btn.setFixedSize(24, 24)
-        self.export_btn.setIconSize(QSize(13, 13))
+        self.export_btn.setIconSize(QSize(14, 14))
         self.export_btn.setToolTip("Export loop interval")
         self.export_btn.clicked.connect(self.export_clicked.emit)
         top.addWidget(self.export_btn)
@@ -315,7 +316,7 @@ class ReplayTransportBar(QFrame):
         self.open_btn = QToolButton(self)
         self.open_btn.setObjectName("IconBarBtn")
         self.open_btn.setFixedSize(24, 24)
-        self.open_btn.setIconSize(QSize(13, 13))
+        self.open_btn.setIconSize(QSize(14, 14))
         self.open_btn.setToolTip("Open recording file")
         self.open_btn.clicked.connect(self.open_file_clicked.emit)
         top.addWidget(self.open_btn)
@@ -347,17 +348,18 @@ class ReplayTransportBar(QFrame):
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
         self._last_sync_sig = None
+        self._last_btn_state_sig = None
         self.scrubber.set_theme(theme)
         for div in self._dividers:
             div.setStyleSheet(f"background-color: {theme.line}; border: none;")
         in_out_css = (
             f"font-family: {MONO_CSS}; font-size: 10px; font-weight: 700; "
-            f"padding: 0 7px; min-height: 22px;"
+            f"padding: 0 7px; min-height: 0px;"
         )
         self.in_btn.setStyleSheet(in_out_css)
         self.out_btn.setStyleSheet(in_out_css)
         self.speed_combo.setStyleSheet(
-            f"font-family: {MONO_CSS}; font-size: 11px; padding: 0 4px 0 7px;"
+            f"font-family: {MONO_CSS}; font-size: 11px; padding: 0 4px 0 7px; min-height: 0px;"
         )
         self.file_label.setStyleSheet(f"color: {theme.soft}; font-family: {MONO_CSS}; font-size: 11px;")
         self.time_label.setStyleSheet(
@@ -369,12 +371,12 @@ class ReplayTransportBar(QFrame):
         t = self._theme
         fg = t.soft
         self.play_btn.setIcon(
-            render_icon("pause" if self._playing else "play", t.cyan if self._playing else t.text, 12)
+            render_icon("pause" if self._playing else "play", t.cyan if self._playing else t.text, 14)
         )
-        self.loop_btn.setIcon(render_icon("loop", t.cyan if self.loop_btn.isChecked() else fg, 13))
-        self.events_btn.setIcon(render_icon("events", fg, 13))
-        self.export_btn.setIcon(render_icon("export", fg, 13))
-        self.open_btn.setIcon(render_icon("folderOpen", fg, 13))
+        self.loop_btn.setIcon(render_icon("loop", t.cyan if self.loop_btn.isChecked() else fg, 14))
+        self.events_btn.setIcon(render_icon("events", fg, 14))
+        self.export_btn.setIcon(render_icon("exportUp", fg, 14))
+        self.open_btn.setIcon(render_icon("folderOpen", fg, 14))
 
     def sync(
         self,
@@ -407,23 +409,27 @@ class ReplayTransportBar(QFrame):
             return
         self._last_sync_sig = sig
         self._playing = playing
-        self.play_btn.setProperty("active", "true" if playing else "false")
-        self.play_btn.style().unpolish(self.play_btn)
-        self.play_btn.style().polish(self.play_btn)
+        btn_sig = (bool(playing), bool(loop), loop_in is not None, loop_out is not None, self._theme.name)
+        if btn_sig != self._last_btn_state_sig:
+            self._last_btn_state_sig = btn_sig
+            self.play_btn.setProperty("active", "true" if playing else "false")
+            self.play_btn.style().unpolish(self.play_btn)
+            self.play_btn.style().polish(self.play_btn)
 
-        self.loop_btn.blockSignals(True)
-        self.loop_btn.setChecked(loop)
-        self.loop_btn.setProperty("active", "true" if loop else "false")
-        self.loop_btn.style().unpolish(self.loop_btn)
-        self.loop_btn.style().polish(self.loop_btn)
-        self.loop_btn.blockSignals(False)
+            self.loop_btn.blockSignals(True)
+            self.loop_btn.setChecked(loop)
+            self.loop_btn.setProperty("active", "true" if loop else "false")
+            self.loop_btn.style().unpolish(self.loop_btn)
+            self.loop_btn.style().polish(self.loop_btn)
+            self.loop_btn.blockSignals(False)
 
-        self.in_btn.setProperty("active", "true" if loop_in is not None else "false")
-        self.in_btn.style().unpolish(self.in_btn)
-        self.in_btn.style().polish(self.in_btn)
-        self.out_btn.setProperty("active", "true" if loop_out is not None else "false")
-        self.out_btn.style().unpolish(self.out_btn)
-        self.out_btn.style().polish(self.out_btn)
+            self.in_btn.setProperty("active", "true" if loop_in is not None else "false")
+            self.in_btn.style().unpolish(self.in_btn)
+            self.in_btn.style().polish(self.in_btn)
+            self.out_btn.setProperty("active", "true" if loop_out is not None else "false")
+            self.out_btn.style().unpolish(self.out_btn)
+            self.out_btn.style().polish(self.out_btn)
+            self._refresh_icons()
 
         idx = self.speed_combo.findData(speed)
         if idx >= 0 and idx != self.speed_combo.currentIndex():
@@ -432,21 +438,23 @@ class ReplayTransportBar(QFrame):
             self.speed_combo.blockSignals(False)
 
         display_name = f"{filename} \u00b7 {note}" if note else filename
-        self.file_label.setText(display_name)
-        self.file_label.setToolTip(display_name)
+        if self.file_label.text() != display_name:
+            self.file_label.setText(display_name)
+            self.file_label.setToolTip(display_name)
         if loop_in is not None or loop_out is not None:
             a = format_replay_time(0.0 if loop_in is None else loop_in)
             b = format_replay_time(duration if loop_out is None else loop_out)
-            self.region_label.setText(f"{a}-{b}")
-            rcol = self._theme.cyan if loop else self._theme.muted
-            self.region_label.setStyleSheet(f"color: {rcol}; font-family: {MONO_CSS}; font-size: 11px; padding: 0 4px;")
-            self.region_label.show()
-        else:
+            rtxt = f"{a}-{b}"
+            if self.region_label.text() != rtxt or not self.region_label.isVisible():
+                self.region_label.setText(rtxt)
+                rcol = self._theme.cyan if loop else self._theme.muted
+                self.region_label.setStyleSheet(f"color: {rcol}; font-family: {MONO_CSS}; font-size: 11px; padding: 0 4px;")
+                self.region_label.show()
+        elif self.region_label.isVisible():
             self.region_label.setText("")
             self.region_label.hide()
         self.time_label.setText(f"{format_replay_time(position)} / {format_replay_time(duration)}")
         self.events_btn.setToolTip(f"Recorded events ({len(events)})" if events else "Recorded events")
-        self._refresh_icons()
         self.scrubber.set_state(
             duration=duration,
             position=position,

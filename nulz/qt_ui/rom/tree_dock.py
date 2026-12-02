@@ -5,7 +5,7 @@ from __future__ import annotations
 import textwrap
 
 from PySide6.QtCore import QMimeData, QPoint, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QDrag, QMouseEvent
+from PySide6.QtGui import QColor, QDrag, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPushButton,
+    QSizePolicy,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -25,10 +26,46 @@ from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
 from tools.can_dashboard.rom.engine import RomSession
 
 ROM_TABLE_MIME_TYPE = "application/x-vq-rom-table-id"
+CAT_PATH_ROLE = Qt.ItemDataRole.UserRole + 2
+CAT_META_ROLE = Qt.ItemDataRole.UserRole + 3
+
+
+class _ElidedPushButton(QPushButton):
+    """Push button that elides its label with '...' instead of hard-clipping when narrowed."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__("", parent)
+        self._full_text: str = ""
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setText(text)
+
+    def fullText(self) -> str:
+        return self._full_text
+
+    def setText(self, text: str) -> None:  # type: ignore[override]
+        self._full_text = str(text)
+        self._apply_elided()
+
+    def setIcon(self, icon) -> None:  # type: ignore[override]
+        super().setIcon(icon)
+        self._apply_elided()
+
+    def _apply_elided(self) -> None:
+        icon_reserve = (self.iconSize().width() + 5) if not self.icon().isNull() else 0
+        avail = max(12, self.width() - icon_reserve - 10)
+        elided = self.fontMetrics().elidedText(
+            self._full_text, Qt.TextElideMode.ElideRight, avail
+        )
+        if super().text() != elided:
+            super().setText(elided)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_elided()
 
 
 class _DraggableRomTree(QTreeWidget):
-    """Tree widget supporting drag-and-drop of calibration tables onto the 28..112 grid."""
+    """Tree widget supporting drag-and-drop and keyboard Enter activation of calibration tables."""
 
     table_activated = Signal(str)
 
@@ -47,6 +84,19 @@ class _DraggableRomTree(QTreeWidget):
         table_id = item.data(0, Qt.ItemDataRole.UserRole)
         if isinstance(table_id, str) and table_id:
             self.table_activated.emit(table_id)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            item = self.currentItem()
+            if item is not None:
+                table_id = item.data(0, Qt.ItemDataRole.UserRole)
+                if isinstance(table_id, str) and table_id:
+                    self.table_activated.emit(table_id)
+                elif item.childCount() > 0:
+                    item.setExpanded(not item.isExpanded())
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -94,6 +144,9 @@ class RomCalibrationTreeDock(QFrame):
         self._theme: ThemeTokens = DARK_THEME
         self._session: RomSession | None = None
         self._pack_summary: str = "No definitions loaded"
+        self._table_items: dict[str, QTreeWidgetItem] = {}
+        self._cat_items: list[tuple[QTreeWidgetItem, str, int, list[str]]] = []
+        self._has_user_tree_state: bool = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -134,8 +187,8 @@ class RomCalibrationTreeDock(QFrame):
 
         quick = QHBoxLayout()
         quick.setSpacing(4)
-        compact_btn_css = "padding: 0 4px; font-size: 11px;"
-        self.open_btn = QPushButton("Open", top_controls)
+        compact_btn_css = "padding: 0 5px; font-size: 11px; min-height: 0px;"
+        self.open_btn = _ElidedPushButton("Open", top_controls)
         self.open_btn.setFixedHeight(24)
         self.open_btn.setIconSize(QSize(12, 12))
         self.open_btn.setStyleSheet(compact_btn_css)
@@ -143,7 +196,7 @@ class RomCalibrationTreeDock(QFrame):
         self.open_btn.clicked.connect(self.open_rom_requested.emit)
         quick.addWidget(self.open_btn, 1)
 
-        self.compare_btn = QPushButton("Compare", top_controls)
+        self.compare_btn = _ElidedPushButton("Compare", top_controls)
         self.compare_btn.setFixedHeight(24)
         self.compare_btn.setIconSize(QSize(12, 12))
         self.compare_btn.setStyleSheet(compact_btn_css)
@@ -151,11 +204,10 @@ class RomCalibrationTreeDock(QFrame):
         self.compare_btn.clicked.connect(self.compare_rom_requested.emit)
         quick.addWidget(self.compare_btn, 1)
 
-        self.export_btn = QPushButton("Export", top_controls)
+        self.export_btn = _ElidedPushButton("Export", top_controls)
         self.export_btn.setFixedHeight(24)
         self.export_btn.setIconSize(QSize(12, 12))
         self.export_btn.setStyleSheet(compact_btn_css)
-        self.export_btn.setProperty("accent", "true")
         self.export_btn.setToolTip("Export modified ROM image with recalculated checksums")
         self.export_btn.clicked.connect(self.export_rom_requested.emit)
         quick.addWidget(self.export_btn, 1)
@@ -198,26 +250,30 @@ class RomCalibrationTreeDock(QFrame):
         footer_row.setContentsMargins(6, 5, 6, 5)
         footer_row.setSpacing(4)
 
-        self.diff_btn = QPushButton("Diff (0)", foot)
+        foot_btn_css = "padding: 0 5px; font-size: 11px; min-height: 0px;"
+        self.diff_btn = _ElidedPushButton("Diff (0)", foot)
         self.diff_btn.setFixedHeight(24)
         self.diff_btn.setIconSize(QSize(12, 12))
+        self.diff_btn.setStyleSheet(foot_btn_css)
         self.diff_btn.setToolTip("Open ROM Diff Summary")
         self.diff_btn.clicked.connect(self.diff_requested.emit)
-        footer_row.addWidget(self.diff_btn, 1)
+        footer_row.addWidget(self.diff_btn, 2)
 
-        self.defs_btn = QPushButton("Defs", foot)
+        self.defs_btn = _ElidedPushButton("Defs", foot)
         self.defs_btn.setFixedHeight(24)
         self.defs_btn.setIconSize(QSize(12, 12))
+        self.defs_btn.setStyleSheet(foot_btn_css)
         self.defs_btn.setToolTip("Load ROM definition pack (.json / .zip)")
         self.defs_btn.clicked.connect(self.load_defs_requested.emit)
-        footer_row.addWidget(self.defs_btn)
+        footer_row.addWidget(self.defs_btn, 1)
 
-        self.info_btn = QPushButton("Info", foot)
+        self.info_btn = _ElidedPushButton("Info", foot)
         self.info_btn.setFixedHeight(24)
         self.info_btn.setIconSize(QSize(12, 12))
+        self.info_btn.setStyleSheet(foot_btn_css)
         self.info_btn.setToolTip("Show ROM identity and checksum details")
         self.info_btn.clicked.connect(self.info_requested.emit)
-        footer_row.addWidget(self.info_btn)
+        footer_row.addWidget(self.info_btn, 1)
         layout.addWidget(foot)
 
         self.set_theme(DARK_THEME)
@@ -242,7 +298,7 @@ class RomCalibrationTreeDock(QFrame):
         self.close_btn.setIcon(render_icon("close", theme.soft, 11))
         self.open_btn.setIcon(render_icon("folderOpen", theme.soft, 12))
         self.compare_btn.setIcon(render_icon("compare", theme.soft, 12))
-        self.export_btn.setIcon(render_icon("export", theme.cyan, 12))
+        self.export_btn.setIcon(render_icon("exportUp", theme.soft, 12))
         self.diff_btn.setIcon(render_icon("diff", theme.soft, 12))
         self.defs_btn.setIcon(render_icon("defs", theme.soft, 12))
         self.info_btn.setIcon(render_icon("info", theme.soft, 12))
@@ -267,6 +323,7 @@ class RomCalibrationTreeDock(QFrame):
 
     def set_session(self, session: RomSession | None) -> None:
         self._session = session
+        self._has_user_tree_state = False
         self._sync_buttons()
         self._update_id_badge_style()
         self.rebuild_tree()
@@ -278,8 +335,78 @@ class RomCalibrationTreeDock(QFrame):
         self.diff_btn.setEnabled(has_rom)
         self.info_btn.setEnabled(has_rom)
 
+    def _capture_tree_state(self) -> tuple[set[str], str | None, int]:
+        expanded: set[str] = set()
+        for cat_item, _cat_name, _cnt, _tids in self._cat_items:
+            path = cat_item.data(0, CAT_PATH_ROLE)
+            if isinstance(path, str) and cat_item.isExpanded():
+                expanded.add(path)
+        cur = self.tree.currentItem()
+        sel_tid = cur.data(0, Qt.ItemDataRole.UserRole) if cur is not None else None
+        scroll_val = self.tree.verticalScrollBar().value()
+        return expanded, (sel_tid if isinstance(sel_tid, str) else None), scroll_val
+
+    def refresh_modified_state(self) -> None:
+        """Update modified badges, icons, and Diff count in-place without collapsing the tree."""
+        if self._session is None:
+            self.rebuild_tree()
+            return
+        if self.modified_only_btn.isChecked() or not self._table_items:
+            self.rebuild_tree()
+            return
+        t = self._theme
+        mod_counts = self._session.modified_table_counts()
+        total_mod = sum(mod_counts.values())
+        self.diff_btn.setText(f"Diff ({total_mod})")
+
+        c_3d = QColor(t.cyan)
+        c_2d = QColor(t.green)
+        c_cfg = QColor(t.soft)
+        c_mod = QColor(t.amber)
+        ico_3d = render_icon("grid3d", t.cyan, 13)
+        ico_2d = render_icon("curve2d", t.green, 13)
+        ico_cfg = render_icon("param", t.soft, 13)
+        ico_3d_mod = render_icon("grid3d", t.amber, 13)
+        ico_2d_mod = render_icon("curve2d", t.amber, 13)
+        ico_cfg_mod = render_icon("param", t.amber, 13)
+
+        for cat_item, cat_name, cnt, tids in self._cat_items:
+            mod_sum = sum(mod_counts.get(tid, 0) for tid in tids)
+            label = f"{cat_name} ({cnt})" + (f"  *{mod_sum}" if mod_sum else "")
+            if cat_item.text(0) != label:
+                cat_item.setText(0, label)
+                cat_item.setToolTip(0, label)
+
+        for tbl_id, child in self._table_items.items():
+            try:
+                tbl = self._session.table(tbl_id)
+            except KeyError:
+                continue
+            mod_n = mod_counts.get(tbl_id, 0)
+            star = f"  *{mod_n}" if mod_n else ""
+            want_txt = f"{tbl.name}{star}"
+            if child.text(0) != want_txt:
+                child.setText(0, want_txt)
+                if tbl.is_3d:
+                    child.setIcon(0, ico_3d_mod if mod_n else ico_3d)
+                    child.setForeground(0, c_mod if mod_n else c_3d)
+                elif tbl.is_2d:
+                    child.setIcon(0, ico_2d_mod if mod_n else ico_2d)
+                    child.setForeground(0, c_mod if mod_n else c_2d)
+                else:
+                    child.setIcon(0, ico_cfg_mod if mod_n else ico_cfg)
+                    child.setForeground(0, c_mod if mod_n else c_cfg)
+
     def rebuild_tree(self) -> None:
+        prev_expanded: set[str] = set()
+        prev_sel_tid: str | None = None
+        prev_scroll = 0
+        preserve_state = self._has_user_tree_state and bool(self._cat_items)
+        if preserve_state:
+            prev_expanded, prev_sel_tid, prev_scroll = self._capture_tree_state()
         self.tree.clear()
+        self._table_items.clear()
+        self._cat_items.clear()
         t = self._theme
         if self._session is None:
             self.rom_id_badge.setText("NONE")
@@ -328,22 +455,24 @@ class RomCalibrationTreeDock(QFrame):
         ico_2d_mod = render_icon("curve2d", t.amber, 13)
         ico_cfg_mod = render_icon("param", t.amber, 13)
 
-        def _subtree_counts(node: dict) -> tuple[int, int, bool]:
+        def _subtree_meta(node: dict) -> tuple[int, int, bool, list[str]]:
             total = len(node["tables"])
             mods = sum(m for _tbl, m in node["tables"])
             has_maps = any(tbl.is_3d or tbl.is_2d for tbl, _m in node["tables"])
+            tids = [tbl.id for tbl, _m in node["tables"]]
             for child_node in node["children"].values():
-                ct, cm, chm = _subtree_counts(child_node)
+                ct, cm, chm, ctids = _subtree_meta(child_node)
                 total += ct
                 mods += cm
                 has_maps = has_maps or chm
-            return total, mods, has_maps
+                tids.extend(ctids)
+            return total, mods, has_maps, tids
 
         def _rank_name(name: str, node: dict) -> tuple[int, str]:
             low = name.lower()
             if "dtc" in low or "diagnostic" in low:
                 return (3, name)
-            _ct, _cm, has_maps = _subtree_counts(node)
+            _ct, _cm, has_maps, _tids = _subtree_meta(node)
             if has_maps:
                 for prio, kw in enumerate(
                     ("ignition", "fuel", "variable valve", "cvtc", "vvel", "electronic throttle", "idle", "limiters", "torque", "maf", "airflow")
@@ -353,17 +482,19 @@ class RomCalibrationTreeDock(QFrame):
                 return (1, name)
             return (2, name)
 
-        def _populate(parent_item: QTreeWidgetItem | None, node: dict, depth: int) -> None:
+        def _populate(parent_item: QTreeWidgetItem | None, node: dict, depth: int, path_prefix: str) -> None:
             ordered_children = sorted(
                 node["children"].items(),
                 key=lambda kv: _rank_name(kv[0], kv[1]),
             )
             for idx, (cat_name, child_node) in enumerate(ordered_children):
-                cnt, mod_sum, _hm = _subtree_counts(child_node)
+                cnt, mod_sum, _hm, tids = _subtree_meta(child_node)
                 if cnt == 0:
                     continue
+                cat_path = f"{path_prefix}/{cat_name}" if path_prefix else cat_name
                 label = f"{cat_name} ({cnt})" + (f"  *{mod_sum}" if mod_sum else "")
                 cat_item = QTreeWidgetItem([label])
+                cat_item.setData(0, CAT_PATH_ROLE, cat_path)
                 cat_item.setForeground(0, QColor(t.text if depth == 0 else t.soft))
                 cat_item.setToolTip(0, label)
                 cat_item.setFlags(cat_item.flags() & ~Qt.ItemFlag.ItemIsDragEnabled)
@@ -371,9 +502,14 @@ class RomCalibrationTreeDock(QFrame):
                     self.tree.addTopLevelItem(cat_item)
                 else:
                     parent_item.addChild(cat_item)
-                _populate(cat_item, child_node, depth + 1)
+                self._cat_items.append((cat_item, cat_name, cnt, tids))
+                _populate(cat_item, child_node, depth + 1, cat_path)
                 is_dtc = "dtc" in cat_name.lower() or "diagnostic" in cat_name.lower()
-                if query or mod_only or (depth == 0 and not is_dtc and idx < 3):
+                if query or mod_only:
+                    cat_item.setExpanded(True)
+                elif preserve_state:
+                    cat_item.setExpanded(cat_path in prev_expanded)
+                elif depth == 0 and not is_dtc and idx < 3:
                     cat_item.setExpanded(True)
 
             for tbl, mod_n in node["tables"]:
@@ -397,8 +533,14 @@ class RomCalibrationTreeDock(QFrame):
                     self.tree.addTopLevelItem(child)
                 else:
                     parent_item.addChild(child)
+                self._table_items[tbl.id] = child
 
-        _populate(None, root_node, 0)
+        _populate(None, root_node, 0, "")
+        self._has_user_tree_state = True
+        if prev_sel_tid and prev_sel_tid in self._table_items:
+            self.tree.setCurrentItem(self._table_items[prev_sel_tid])
+        if preserve_state and prev_scroll > 0:
+            self.tree.verticalScrollBar().setValue(prev_scroll)
 
     def _open_tree_context_menu(self, pos: QPoint) -> None:
         if self._session is None:

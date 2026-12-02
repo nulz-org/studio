@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import deque
+import copy
 from pathlib import Path
 import threading
 import time
@@ -68,8 +70,59 @@ class _ControllerReplayMixin:
         self.worker.start()
         return True
 
+    def _cache_loop_start(self, target: float, host_now: float) -> None:
+        player = self.player
+        if player is None:
+            self._loop_start_cache = None
+            return
+        try:
+            snap_model = copy.deepcopy(self.model)
+        except Exception:
+            self._loop_start_cache = None
+            return
+        self._loop_start_cache = (id(player.timeline), round(float(target), 6), float(host_now), snap_model)
+
+    def _try_instant_loop_wrap(self, target: float, host_now: float) -> bool:
+        """Restore a cached warmed model for ``target`` in <1 ms to eliminate loop-start stutter."""
+        player = self.player
+        cache = getattr(self, "_loop_start_cache", None)
+        if player is None or cache is None:
+            return False
+        tl_id, cached_target, cached_host, cached_model = cache
+        if tl_id != id(player.timeline) or abs(cached_target - round(float(target), 6)) > 1e-6:
+            return False
+        try:
+            cloned = copy.deepcopy(cached_model)
+        except Exception:
+            return False
+        dt = float(host_now) - float(cached_host)
+        if cloned.last_snapshot_monotonic is not None:
+            cloned.last_snapshot_monotonic = float(cloned.last_snapshot_monotonic) + dt
+        if hasattr(cloned, "_snapshot_times"):
+            cloned._snapshot_times = deque(t + dt for t in cloned._snapshot_times)
+        if hasattr(cloned, "_telemetry_frame_times"):
+            cloned._telemetry_frame_times = deque(t + dt for t in cloned._telemetry_frame_times)
+        self.model = cloned
+        self.data_epoch += 1
+        self.last_ui_group = 0
+        self.source_drops = 0
+        self._last_schema_verified = bool(getattr(self.model, "schema_verified", False))
+        self._verification_epoch += 1
+        self._publish_feed_gate()
+        player.apply_seek(target, host_now)
+        for history in self.hero_history.values():
+            history.clear()
+        if self._snapshot_listeners:
+            self._notify_snapshot_listeners(
+                self._current_numeric_values(), target, is_seek=True
+            )
+        if self._on_replay_controls is not None:
+            self._on_replay_controls()
+        return True
+
     def open_replay(self, timeline) -> None:
         self._pending_seek = None
+        self._loop_start_cache = None
         timeline.ensure_timer_ranges(self._timer_ranges)
         self.history.clear()
         self.player = ReplayPlayer(
@@ -79,7 +132,10 @@ class _ControllerReplayMixin:
         )
         self._set_replay_note("")
         self.replay_seek(0.0, keep_recording=True)
-        self.player.play(self.clock.monotonic())
+        host_now = self.clock.monotonic()
+        if self._pending_seek is None:
+            self._cache_loop_start(0.0, host_now)
+        self.player.play(host_now)
         tail = timeline.incomplete_tail
         self.set_source_status(
             "connected",
@@ -241,6 +297,8 @@ class _ControllerReplayMixin:
             for history in self.hero_history.values():
                 history.clear()
             self._pending_seek = None
+            if abs(pending.target - player.region()[0]) <= 1e-6:
+                self._cache_loop_start(pending.target, host_now)
             if self._snapshot_listeners:
                 self._notify_snapshot_listeners(
                     self._current_numeric_values(), pending.target, is_seek=True
@@ -320,19 +378,23 @@ class _ControllerReplayMixin:
         )
         if ended:
             if player.loop:
-                self.start_seek(player.region()[0], now=now)
+                loop_start = player.region()[0]
                 remaining = limit - consumed
-                if remaining > 0 and not self._budget_exhausted(start_ns, max_ns):
-                    stepped, seek_more, _committed = self._step_pending_seek(
-                        max_items=remaining,
-                        start_ns=start_ns,
-                        max_ns=max_ns,
-                        host_now=now,
-                    )
-                    consumed += stepped
-                    more_work = seek_more
+                if remaining > 0 and not self._budget_exhausted(start_ns, max_ns) and self._try_instant_loop_wrap(loop_start, now):
+                    more_work = False
                 else:
-                    more_work = True
+                    self.start_seek(loop_start, now=now)
+                    if remaining > 0 and not self._budget_exhausted(start_ns, max_ns):
+                        stepped, seek_more, _committed = self._step_pending_seek(
+                            max_items=remaining,
+                            start_ns=start_ns,
+                            max_ns=max_ns,
+                            host_now=now,
+                        )
+                        consumed += stepped
+                        more_work = seek_more
+                    else:
+                        more_work = True
             else:
                 player.pause()
                 if self._on_replay_controls is not None:
@@ -387,8 +449,10 @@ class _ControllerReplayMixin:
             return False
         if player.loop_in is None:
             player.set_loop_in()
+            self._cache_loop_start(player.loop_in, self.clock.monotonic())
         else:
             player.loop_in = None
+            self._loop_start_cache = None
         if self._on_replay_controls is not None:
             self._on_replay_controls()
         return True

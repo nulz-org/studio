@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtCore import QPoint, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
@@ -109,6 +109,36 @@ class WidgetRenderContext:
     replay_active: bool
 
 
+class _ElidedTitleLabel(QLabel):
+    """Single-line card header title that stays tight to its text and elides when constrained."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self._color: QColor | None = None
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
+    def set_text_color(self, color: str) -> None:
+        self._color = QColor(color)
+        self.update()
+
+    def minimumSizeHint(self) -> QSize:
+        base = super().minimumSizeHint()
+        return QSize(min(24, base.width()), base.height())
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setFont(self.font())
+        pen_col = self._color if self._color is not None else self.palette().color(self.foregroundRole())
+        painter.setPen(pen_col)
+        rect = self.contentsRect()
+        elided = self.fontMetrics().elidedText(
+            self.text(), Qt.TextElideMode.ElideRight, max(1, rect.width())
+        )
+        painter.drawText(rect, int(self.alignment()), elided)
+        painter.end()
+
+
 class WidgetCardBase(QFrame):
     """Base interactive frame for any widget placed on the 28..112 grid."""
 
@@ -156,20 +186,23 @@ class WidgetCardBase(QFrame):
         self._header.setCursor(Qt.CursorShape.OpenHandCursor)
 
         hbox = QHBoxLayout(self._header)
-        hbox.setContentsMargins(8 if self._is_compact else 9, 0, 4, 0)
-        hbox.setSpacing(3)
-
-        self._title_label = QLabel(self._format_title(spec))
-        self._title_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        self._title_label.setSizePolicy(
-            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        hbox.setContentsMargins(
+            8 if self._is_compact else 9,
+            0,
+            5,
+            0 if self._is_compact else 1,
         )
-        hbox.addWidget(self._title_label, 1)
+        hbox.setSpacing(5)
+
+        self._title_label = _ElidedTitleLabel(self._format_title(spec), self._header)
+        hbox.addWidget(self._title_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        hbox.addStretch(1)
 
         self._menu_btn = QToolButton(self._header)
         self._menu_btn.setObjectName("WidgetMenuBtn")
-        self._menu_btn.setText("\u00b7\u00b7\u00b7")
         self._menu_btn.setFixedSize(20, 18)
+        self._menu_btn.setIconSize(QSize(14, 14))
+        self._menu_btn.setCursor(Qt.CursorShape.ArrowCursor)
         self._menu_btn.setToolTip("Widget actions")
         self._menu_btn.clicked.connect(self._open_context_menu)
         hbox.addWidget(self._menu_btn, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -179,6 +212,8 @@ class WidgetCardBase(QFrame):
             self._close_btn = QToolButton(self._header)
             self._close_btn.setObjectName("WidgetMenuBtn")
             self._close_btn.setFixedSize(18, 18)
+            self._close_btn.setIconSize(QSize(11, 11))
+            self._close_btn.setCursor(Qt.CursorShape.ArrowCursor)
             self._close_btn.setToolTip("Close widget (Ctrl+W)")
             self._close_btn.clicked.connect(
                 lambda _c=False: self.quick_close_requested.emit(self.spec.id)
@@ -215,11 +250,14 @@ class WidgetCardBase(QFrame):
                 f"color: {color}; font-family: {MONO_CSS}; "
                 "font-size: 10px; font-weight: 600; letter-spacing: 0.4px;"
             )
+            self._title_label.set_text_color(color)
         else:
             color = self._theme.red if self._alert_active else self._theme.text
             self._title_label.setStyleSheet(
                 f"color: {color}; font-size: 13px; font-weight: 700; padding: 0; margin: 0;"
             )
+            self._title_label.set_text_color(color)
+        self._menu_btn.setIcon(render_icon("ellipsis", self._theme.muted, 14))
         if self._close_btn is not None:
             self._close_btn.setIcon(render_icon("close", self._theme.muted, 11))
 

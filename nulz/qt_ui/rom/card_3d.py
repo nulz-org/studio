@@ -63,12 +63,14 @@ class _Rom3DSurfaceCanvas(QWidget):
         self._set_selected = set_selected
         self._table_id = table_id
         self._theme: ThemeTokens = DARK_THEME
-        self._projection: str = "persp"  # "persp" | "iso"
+        self._projection: str = "iso"  # "iso" | "persp"
         self._mode: str = "orbit"  # "orbit" | "edit"
         self._yaw = self.DEFAULT_YAW
         self._pitch = self.DEFAULT_PITCH
         self._zoom = self.DEFAULT_ZOOM
         self._drag_last: QPoint | None = None
+        self._box_start: QPointF | None = None
+        self._box_cur: QPointF | None = None
         self._hover_node: tuple[int, int] | None = None
         self._edit_node: tuple[int, int] | None = None
         self._edit_start_vals: dict[tuple[int, int], float] = {}
@@ -130,6 +132,9 @@ class _Rom3DSurfaceCanvas(QWidget):
         if self._edit_node is not None:
             self.setCursor(Qt.CursorShape.SizeVerCursor)
             return
+        if self._box_start is not None:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            return
         if self._drag_last is not None:
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             return
@@ -137,12 +142,14 @@ class _Rom3DSurfaceCanvas(QWidget):
         alt = bool(mods & Qt.KeyboardModifier.AltModifier)
         if self._hover_node is not None:
             want_edit = (
-                (self._mode == "edit" and not alt)
-                or (self._mode == "orbit" and (shift or self._hover_node == self._anchor_cell()))
+                (self._mode == "edit" and not alt and not shift)
+                or (self._mode == "orbit" and not shift and self._hover_node in self._selected_set())
             )
             self.setCursor(
                 Qt.CursorShape.SizeVerCursor if want_edit else Qt.CursorShape.PointingHandCursor
             )
+        elif shift or (self._mode == "edit" and not alt):
+            self.setCursor(Qt.CursorShape.CrossCursor)
         else:
             self.setCursor(Qt.CursorShape.OpenHandCursor)
 
@@ -239,13 +246,52 @@ class _Rom3DSurfaceCanvas(QWidget):
         pt = event.position()
         mods = event.modifiers()
         shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        ctrl = bool(mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier))
         alt = bool(mods & Qt.KeyboardModifier.AltModifier)
         best = self._hit_vertex(pt)
+
+        # Ctrl/Cmd+Click toggles a single vertex in/out of the multi-cell selection.
+        if ctrl and best is not None and self._set_selected is not None:
+            sel = self._selected_set()
+            if best in sel and len(sel) > 1:
+                sel.remove(best)
+                next_anchor = self._anchor_cell()
+                if next_anchor not in sel:
+                    next_anchor = sorted(sel)[0]
+                self._set_selected(sorted(sel), next_anchor)
+            else:
+                sel.add(best)
+                self._set_selected(sorted(sel), best)
+            self.update()
+            event.accept()
+            return
+
+        # Shift+Click on a vertex selects the full rectangular cell range from anchor to vertex.
+        if shift and best is not None and self._set_selected is not None:
+            anchor = self._anchor_cell() or best
+            r0, r1 = min(anchor[0], best[0]), max(anchor[0], best[0])
+            c0, c1 = min(anchor[1], best[1]), max(anchor[1], best[1])
+            cells = [(r, c) for r in range(r0, r1 + 1) for c in range(c0, c1 + 1)]
+            self._set_selected(cells, anchor)
+            self.update()
+            event.accept()
+            return
+
+        # Shift+Drag or Edit-mode drag on empty space starts a rubber-band box multi-select.
+        if (shift and best is None) or (self._mode == "edit" and not alt and best is None):
+            self._box_start = pt
+            self._box_cur = pt
+            self._sync_cursor(mods)
+            self.update()
+            event.accept()
+            return
+
         want_z_edit = (
             best is not None
+            and not alt
             and (
-                (self._mode == "edit" and not alt)
-                or (self._mode == "orbit" and (shift or best == self._anchor_cell()))
+                self._mode == "edit"
+                or best in self._selected_set()
             )
         )
         if want_z_edit and best is not None:
@@ -286,6 +332,21 @@ class _Rom3DSurfaceCanvas(QWidget):
                 self.update()
             self._sync_cursor(mods)
             return
+        if self._box_start is not None:
+            self._box_cur = pt
+            box = QRectF(self._box_start, self._box_cur).normalized()
+            if self._set_selected is not None:
+                picked = [
+                    coord
+                    for coord, scr in self._projected_nodes.items()
+                    if box.contains(scr)
+                ]
+                if picked:
+                    picked.sort()
+                    self._set_selected(picked, picked[0])
+            self.update()
+            event.accept()
+            return
         if self._edit_node is not None and self._edit_start_vals:
             session = self._get_session()
             if session is not None:
@@ -319,6 +380,8 @@ class _Rom3DSurfaceCanvas(QWidget):
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         self._drag_last = None
+        self._box_start = None
+        self._box_cur = None
         self._edit_node = None
         self._edit_start_vals.clear()
         self._sync_cursor(event.modifiers())
@@ -577,7 +640,16 @@ class _Rom3DSurfaceCanvas(QWidget):
                 painter.setPen(QColor(t.amber))
                 painter.drawText(trect, Qt.AlignmentFlag.AlignCenter, tip)
 
-        # Prototype top-left inspector info box (Y, X, Value, Live).
+        # Rubber-band multi-select marquee box.
+        if self._box_start is not None and self._box_cur is not None:
+            box = QRectF(self._box_start, self._box_cur).normalized()
+            fill = QColor(t.cyan)
+            fill.setAlpha(45)
+            painter.setBrush(fill)
+            painter.setPen(QPen(QColor(t.cyan), 1.3, Qt.PenStyle.DashLine))
+            painter.drawRect(box)
+
+        # Prototype top-left inspector info box (Y, X, Value, Selection, Live).
         focus_cell = self._edit_node or self._hover_node or anchor or (0, 0)
         fr = max(0, min(rows - 1, focus_cell[0]))
         fc = max(0, min(cols - 1, focus_cell[1]))
@@ -586,6 +658,8 @@ class _Rom3DSurfaceCanvas(QWidget):
             (x_col, f"{x_axis_name}: {_fmt_ax(tbl.x_axis, x_vals, fc)}"),
             (QColor(t.text), f"Value ({unit}): {scaling.format_value(mat[fr][fc])}" if unit else f"Value: {scaling.format_value(mat[fr][fc])}"),
         ]
+        if len(sel_cells) > 1:
+            info_rows.append((QColor(t.amber), f"Selected: {len(sel_cells)} cells"))
         if live_line:
             info_rows.append((QColor(t.trace_cyan), live_line))
         painter.setFont(rom_mono_font(10, bold=True))
@@ -607,7 +681,7 @@ class _Rom3DSurfaceCanvas(QWidget):
             )
 
         # Prototype bottom-left bordered shortcut hint bar.
-        hint_txt = "Drag handle / Shift+drag edit \u00b7 Drag orbit \u00b7 Dbl-click math \u00b7 Wheel zoom \u00b7 P proj \u00b7 K table"
+        hint_txt = "Shift+click/drag: select \u00b7 Ctrl+click: toggle \u00b7 Drag handle: Z edit \u00b7 Drag: orbit \u00b7 P proj \u00b7 K table"
         painter.setFont(rom_mono_font(9, bold=False))
         hw = min(w - 20.0, painter.fontMetrics().horizontalAdvance(hint_txt) + 16.0)
         hrect = QRectF(10.0, h - 25.0, hw, 18.0)
@@ -643,9 +717,11 @@ class Rom3DWidgetCard(WidgetCardBase):
         self._hit_idx = 0
         self._last_meta_sig: tuple | None = None
 
-        # Table help (?) badge next to card title (matching prototype).
+        # Table help (?) badge immediately to the right of card title.
         self._title_help_btn = QPushButton("?", self._header)
-        self._title_help_btn.setFixedSize(15, 15)
+        self._title_help_btn.setObjectName("HelpBadgeBtn")
+        self._title_help_btn.setFixedSize(16, 16)
+        self._title_help_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._title_help_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._title_help_btn.clicked.connect(self._show_table_help)
         self._title_help_btn.hide()
@@ -658,6 +734,7 @@ class Rom3DWidgetCard(WidgetCardBase):
         vbox.setSpacing(0)
 
         self._toolbar_wrap = QWidget(self.body)
+        self._toolbar_wrap.setObjectName("RomToolbarWrap")
         bar = QHBoxLayout(self._toolbar_wrap)
         bar.setContentsMargins(6, 4, 6, 4)
         bar.setSpacing(4)
@@ -726,13 +803,16 @@ class Rom3DWidgetCard(WidgetCardBase):
         vbox.addWidget(self._toolbar_wrap)
 
         self._caption_wrap = QWidget(self.body)
+        self._caption_wrap.setObjectName("RomCaptionWrap")
         cap = QHBoxLayout(self._caption_wrap)
         cap.setContentsMargins(8, 2, 8, 2)
         cap.setSpacing(5)
         self._cap_left = QLabel("", self._caption_wrap)
         self._cap_right = QLabel("", self._caption_wrap)
         self._x_help_btn = QPushButton("?", self._caption_wrap)
-        self._x_help_btn.setFixedSize(15, 15)
+        self._x_help_btn.setObjectName("HelpBadgeBtn")
+        self._x_help_btn.setFixedSize(16, 16)
+        self._x_help_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._x_help_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._x_help_btn.clicked.connect(self._show_x_axis_help)
         cap.addWidget(self._cap_left, 1)
@@ -804,6 +884,7 @@ class Rom3DWidgetCard(WidgetCardBase):
         self._persp_seg_btn.clicked.connect(lambda: self.proj_btn.setChecked(False))
         self.proj_btn = QPushButton("Iso", self._cam_overlay)
         self.proj_btn.setCheckable(True)
+        self.proj_btn.setChecked(True)
         self.proj_btn.setFixedHeight(22)
         self.proj_btn.setToolTip("Toggle Perspective / Isometric projection (P)")
         self.proj_btn.toggled.connect(self._on_proj_toggled)
@@ -851,7 +932,7 @@ class Rom3DWidgetCard(WidgetCardBase):
             act = menu.addAction(label)
             act.setCheckable(True)
             act.setChecked(checked)
-            act.triggered.connect(cb)
+            act.triggered.connect(lambda c=False, fn=cb: fn(bool(c)))
         menu.addSeparator()
         cur_vm = self.table_canvas._view_mode
         for label, mode in (
@@ -932,7 +1013,6 @@ class Rom3DWidgetCard(WidgetCardBase):
 
     def _on_fit_toggled(self, checked: bool) -> None:
         self._fit_to_card = bool(checked)
-        self._table_scroll.setWidgetResizable(self._fit_to_card)
         self._sync_table_canvas_size()
         self._sync_tb_styles()
         opts = dict(self.spec.options)
@@ -944,12 +1024,24 @@ class Rom3DWidgetCard(WidgetCardBase):
         if self._fit_to_card:
             self.table_canvas.setMinimumSize(0, 0)
             self.table_canvas.setMaximumSize(16777215, 16777215)
+            self._table_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self._table_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self._table_scroll.setWidgetResizable(True)
+            vp = self._table_scroll.viewport().size()
+            if vp.width() > 0 and vp.height() > 0:
+                self.table_canvas.resize(vp)
+            self.table_canvas.updateGeometry()
+            self.table_canvas.update()
             return
+        self._table_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._table_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._table_scroll.setWidgetResizable(False)
         vp = self._table_scroll.viewport()
         pref_w, pref_h = self.table_canvas.preferred_size()
         target_w = max(vp.width(), pref_w)
         target_h = max(vp.height(), pref_h)
         self.table_canvas.setFixedSize(target_w, target_h)
+        self.table_canvas.update()
 
     def eventFilter(self, obj, event) -> bool:
         if event.type() == QEvent.Type.Resize:
@@ -1156,20 +1248,16 @@ class Rom3DWidgetCard(WidgetCardBase):
     def set_theme(self, theme: ThemeTokens) -> None:
         super().set_theme(theme)
         self._toolbar_wrap.setStyleSheet(
-            f"background-color: {theme.panel_head}; border-bottom: 1px solid {theme.thin};"
+            f"QWidget#RomToolbarWrap {{ background-color: {theme.panel_head}; border-bottom: 1px solid {theme.thin}; }}"
         )
         self._caption_wrap.setStyleSheet(
-            f"background-color: {theme.bg}; border-bottom: 1px solid {theme.thin};"
+            f"QWidget#RomCaptionWrap {{ background-color: {theme.bg}; border-bottom: 1px solid {theme.thin}; }}"
         )
-        cap_style = f"color: {theme.soft}; font-family: {MONO_CSS}; font-size: 10px;"
+        cap_style = f"color: {theme.soft}; font-family: {MONO_CSS}; font-size: 10px; border: none; background: transparent;"
         self._cap_left.setStyleSheet(cap_style)
         self._cap_right.setStyleSheet(cap_style)
-        help_css = (
-            f"color: {theme.muted}; border: 1px solid {theme.line}; border-radius: 7px; "
-            f"background: transparent; font-family: {MONO_CSS}; font-size: 9px; font-weight: 700; padding: 0;"
-        )
-        self._title_help_btn.setStyleSheet(help_css)
-        self._x_help_btn.setStyleSheet(help_css)
+        self._title_help_btn.setStyleSheet("")
+        self._x_help_btn.setStyleSheet("")
         self._style_cam_overlay()
         self.table_canvas.set_theme(theme)
         self.surface_canvas.set_theme(theme)

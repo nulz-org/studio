@@ -154,6 +154,10 @@ class TimeSeriesBuffer:
         self._times: deque[float] = deque()
         self._samples: deque[dict[str, float]] = deque()
         self._version: int = 0
+        self._cache_version: int = -1
+        self._cached_times: list[float] = []
+        self._cached_samples: list[dict[str, float]] = []
+        self._cached_gaps: tuple[tuple[float, float], ...] = ()
 
     @property
     def version(self) -> int:
@@ -164,6 +168,10 @@ class TimeSeriesBuffer:
         self._times.clear()
         self._samples.clear()
         self._version += 1
+        self._cache_version = -1
+        self._cached_times = []
+        self._cached_samples = []
+        self._cached_gaps = ()
 
     def __len__(self) -> int:
         return len(self._times)
@@ -199,6 +207,14 @@ class TimeSeriesBuffer:
             self._samples.popleft()
         self._version += 1
 
+    def _ensure_snapshot_cache(self) -> None:
+        if self._cache_version == self._version:
+            return
+        self._cached_times = list(self._times)
+        self._cached_samples = list(self._samples)
+        self._cached_gaps = detect_gaps(self._cached_times)
+        self._cache_version = self._version
+
     def query(
         self,
         channel_keys: Sequence[str],
@@ -215,12 +231,21 @@ class TimeSeriesBuffer:
                 t_start=t_start,
                 t_end=t_end,
             )
-        times_list = list(self._times)
+        self._ensure_snapshot_cache()
+        times_list = self._cached_times
         lo = bisect_left(times_list, t_start)
         hi = bisect_right(times_list, t_end)
         win_times = tuple(times_list[lo:hi])
-        gaps = detect_gaps(win_times)
-        samples_slice = [self._samples[idx] for idx in range(lo, hi)]
+        gaps = (
+            tuple(
+                (max(g0, t_start), min(g1, t_end))
+                for g0, g1 in self._cached_gaps
+                if g1 >= t_start and g0 <= t_end
+            )
+            if self._cached_gaps
+            else ()
+        )
+        samples_slice = self._cached_samples[lo:hi]
         series: dict[str, tuple[float | None, ...]] = {}
         if max_points is not None and len(win_times) > max_points > 0:
             # Decimate each channel independently? Keep shared time axis via stride

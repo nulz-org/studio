@@ -1,4 +1,4 @@
-"""PCLink-style math, interpolation, extrapolation, smoothing, clipboard, and diff ops."""
+"""Table math, interpolation, extrapolation, smoothing, clipboard, and diff ops."""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ class PclinkExpr:
             return current * self.value
         if self.op == "/":
             if self.value == 0.0:
-                raise ZeroDivisionError("division by zero in PCLink expression")
+                raise ZeroDivisionError("division by zero in math expression")
             return current / self.value
         if self.op == "%":
             return current * (1.0 + self.value / 100.0)
@@ -48,7 +48,7 @@ class PclinkExpr:
 
 
 def parse_pclink_expr(text: str) -> PclinkExpr:
-    """Parse a PCLink math expression (``=+-*/%`` with optional ``c``/``r``/``t`` scope).
+    """Parse a table math expression (``=+-*/%`` with optional ``c``/``r``/``t`` scope).
 
     Examples:
     - ``14.7`` or ``=14.7`` -> set selected cells to 14.7
@@ -60,7 +60,7 @@ def parse_pclink_expr(text: str) -> PclinkExpr:
     match = _PCLINK_RE.match(text)
     if match is None:
         raise ValueError(
-            f"invalid PCLink math expression {text!r}; "
+            f"invalid math expression {text!r}; "
             "expected [=+-*/%]<number>[%][c|r|t]"
         )
     op = match.group("op")
@@ -80,7 +80,7 @@ def parse_pclink_expr(text: str) -> PclinkExpr:
     elif op is None:
         op = "="
     elif op == "/" and val == 0.0:
-        raise ZeroDivisionError("division by zero in PCLink expression")
+        raise ZeroDivisionError("division by zero in math expression")
 
     return PclinkExpr(op=op, value=val, scope=scope, raw=text.strip())
 

@@ -203,11 +203,13 @@ class WorkspaceGridCanvas(QWidget):
         self._cols = grid_cols_for(self._widgets, min_cols=GRID_MIN_COLS)
         self._relayout_cards()
 
-    def select_widget(self, widget_id: str | None) -> None:
+    def select_widget(
+        self, widget_id: str | None, *, scroll_into_view: bool = False
+    ) -> None:
         self._selected_id = widget_id
         for wid, card in self._cards.items():
             card.set_selected(wid == widget_id)
-        if widget_id and widget_id in self._cards:
+        if scroll_into_view and widget_id and widget_id in self._cards:
             self._scroll_area.ensureWidgetVisible(self._cards[widget_id])
 
     def card(self, widget_id: str) -> WidgetCardBase | None:

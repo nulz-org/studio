@@ -293,6 +293,7 @@ class DashboardController(
         self.replay_note = ""
         self._next_seek_serial = 0
         self._pending_seek: _PendingSeek | None = None
+        self._loop_start_cache = None
         self.data_epoch = 0
         self.last_pump_result: PumpResult | None = None
 
@@ -734,6 +735,7 @@ class DashboardController(
             self.stop_recording()
         self.player = None
         self._pending_seek = None
+        self._loop_start_cache = None
         if on_clear_player is not None:
             on_clear_player()
         elif self._on_replay_bar is not None:

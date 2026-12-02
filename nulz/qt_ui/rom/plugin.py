@@ -88,12 +88,12 @@ ROM_WIDGET_SPECS: tuple[WidgetTypeSpec, ...] = (
 ROM_DOCK_SPEC = DockSpec(
     dock_id=ROM_DOCK_ID,
     title="ROM Calibration",
-    side="left",
-    default_width=248,
+    side="right",
+    default_width=264,
     min_width=190,
     max_width=580,
     shortcut="Alt+M",
-    exclusive_group="left_dock",
+    exclusive_group="right_dock",
     order=20,
 )
 
@@ -519,12 +519,12 @@ class RomWorkbenchPlugin:
 
     def _hide_tree_dock(self) -> None:
         self.window.dock_host.set_dock_visible(ROM_DOCK_ID, False)
-        self._refresh_chrome()
+        self._refresh_chrome(tree_mode="none")
 
     def toggle_tree_dock(self) -> None:
         visible = self.window.dock_host.is_dock_visible(ROM_DOCK_ID)
         self.window.dock_host.set_dock_visible(ROM_DOCK_ID, not visible)
-        self._refresh_chrome()
+        self._refresh_chrome(tree_mode="none")
         self.window._refresh_top_icons()
 
     def _resolve_default_tables(
@@ -907,14 +907,17 @@ class RomWorkbenchPlugin:
             self.open_info_dialog()
 
     def _on_rom_edited(self) -> None:
-        self._refresh_chrome()
+        self._refresh_chrome(tree_mode="badges")
 
     def _on_theme_changed(self, theme: ThemeTokens) -> None:
         self.tree_dock.set_theme(theme)
-        self._refresh_chrome()
+        self._refresh_chrome(tree_mode="rebuild")
 
-    def _refresh_chrome(self) -> None:
-        self.tree_dock.rebuild_tree()
+    def _refresh_chrome(self, *, tree_mode: str = "rebuild") -> None:
+        if tree_mode == "rebuild":
+            self.tree_dock.rebuild_tree()
+        elif tree_mode == "badges":
+            self.tree_dock.refresh_modified_state()
         t = self.window.theme
         rom_open = self.window.dock_host.is_dock_visible(ROM_DOCK_ID)
         self.rom_toggle_btn.setIcon(render_icon("chip", t.cyan if rom_open else t.soft, 13))
@@ -926,6 +929,7 @@ class RomWorkbenchPlugin:
             self.rom_toggle_btn.setText("ROM")
             self.status_pill.setText("ROM: None")
             self.status_pill.setStyleSheet("")
+            self.window._sync_menu_states(force=True)
             return
         rid = self.session.definition.rom_id.xmlid
         mod_n = self.session.total_modified_cells()
@@ -943,7 +947,7 @@ class RomWorkbenchPlugin:
         self.status_pill.setStyleSheet(
             f"color: {accent}; border: 1px solid {border}; border-radius: 2px; padding: 0 7px;"
         )
-        self.window._sync_menu_states()
+        self.window._sync_menu_states(force=True)
 
 
 def install_rom_plugin(window: DashboardMainWindow) -> RomWorkbenchPlugin:

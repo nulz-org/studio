@@ -62,6 +62,21 @@ class _DraggableChannelTree(QTreeWidget):
         if isinstance(key, str) and key:
             self.channel_activated.emit(key)
 
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            item = self.currentItem()
+            if item is not None:
+                key = item.data(0, Qt.ItemDataRole.UserRole)
+                if isinstance(key, str) and key:
+                    self.channel_activated.emit(key)
+                elif item.data(0, PAGE_HEADER_ROLE):
+                    self.page_header_clicked.emit()
+                elif item.childCount() > 0:
+                    item.setExpanded(not item.isExpanded())
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._press_pos = event.position().toPoint()
@@ -329,6 +344,8 @@ class _DockSplitterHandle(QSplitterHandle):
         if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
             step = 36 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 12
             delta = -step if key == Qt.Key.Key_Left else step
+            if host.visible_dock_side() == "right":
+                delta = -delta
             host.nudge_visible_dock_width(delta)
             event.accept()
             return
@@ -432,6 +449,14 @@ class DockHost(QSplitter):
                     self._apply_sizes()
                     self.dock_width_changed.emit(dock_id, spec.default_width)
                 return
+
+    def visible_dock_side(self) -> str:
+        for dock_id, widget in self._dock_widgets.items():
+            if not widget.isHidden():
+                spec = self.registry.get(dock_id)
+                if spec is not None:
+                    return spec.side
+        return "left"
 
     def nudge_visible_dock_width(self, delta_px: int) -> None:
         for dock_id, widget in self._dock_widgets.items():

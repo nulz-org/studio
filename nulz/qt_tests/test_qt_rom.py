@@ -231,6 +231,12 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
         assert card3d.surface_canvas._zoom > orig_zoom
         card3d.surface_canvas.reset_camera()
         assert card3d.surface_canvas._zoom == card3d.surface_canvas.DEFAULT_ZOOM
+        # Verify 3D surface defaults to Isometric projection and P/E toggles work.
+        assert card3d.proj_btn.isChecked()
+        card3d.surface_canvas.keyPressEvent(
+            QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_P, Qt.KeyboardModifier.NoModifier)
+        )
+        assert not card3d.proj_btn.isChecked()
         card3d.surface_canvas.keyPressEvent(
             QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_P, Qt.KeyboardModifier.NoModifier)
         )
@@ -266,12 +272,42 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
         assert out_bin.stat().st_size == len(session.stock_bytes)
 
         # Verify dynamic engine/MCU identity label, hierarchical tree, current-tab opening,
-        # group-scoped parameters + PCLink math, and AxisSetupDialog lock guard.
+        # group-scoped parameters + math input, right-side docks, menu actions, and AxisSetupDialog lock guard.
         assert window.brand_label.text() == "VQ25HR / SH7058"
+        assert not window.brand_label.isHidden()
+        assert window.dock_registry.get(ROM_DOCK_ID).side == "right"
+        assert window.dock_registry.get("channels").side == "right"
+        assert "file.demo_recording" not in window._menu_actions
+        assert "file.save_preset" not in window._menu_actions
+        assert "app.about" in window._menu_actions
         assert not axis_dlg.unlock_edit_check.isChecked()
         assert axis_dlg.tabs.count() == 2
 
-        # Opening a scalar param creates a group-scoped parameters widget on the current tab.
+        # Verify Fit and Logged Value Cross Hairs actions work from card context menus without TypeError.
+        from PySide6.QtWidgets import QMenu
+
+        menu3d = QMenu(card3d)
+        card3d.extra_menu_actions(menu3d)
+        for act in menu3d.actions():
+            if "Fit Table" in act.text():
+                act.trigger()
+            elif "Cross Hairs" in act.text():
+                act.trigger()
+        assert card3d._fit_to_card is True
+        assert card3d.table_canvas._crosshair is False
+
+        # Opening a scalar param creates a group-scoped parameters widget on the current tab,
+        # and editing it updates in-place without collapsing expanded tree categories.
+        diag_item = next(
+            (
+                plugin.tree_dock.tree.topLevelItem(i)
+                for i in range(plugin.tree_dock.tree.topLevelItemCount())
+                if "Diagnostics" in plugin.tree_dock.tree.topLevelItem(i).text(0)
+            ),
+            None,
+        )
+        if diag_item is not None:
+            diag_item.setExpanded(True)
         scalar_tbl = next(t for t in session.definition.tables if t.is_1d)
         scoped_spec = plugin.open_table_widget(scalar_tbl.id)
         assert scoped_spec is not None
@@ -287,6 +323,8 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
                 scoped_card._commit_scalar(tid, ctrl, scalar_tbl.scaling)
                 break
         assert session.revision >= rev_p
+        if diag_item is not None:
+            assert diag_item.isExpanded()
 
         # 2D card parity: inline ? help button and table-mode Fit toggle.
         assert card2d._title_help_btn.toolTip()

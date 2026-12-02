@@ -1,4 +1,4 @@
-"""ROM calibration dialogs: PCLink math, Axis Setup, Diff Summary, and ROM Info."""
+"""ROM calibration dialogs: table math, Axis Setup, Diff Summary, and ROM Info."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ from tools.can_dashboard.rom.tracker import (
 
 
 class PclinkMathDialog(QDialog):
-    """Enter New Value dialog supporting PCLink math (=+-*/% and c/r/t scopes) with live preview."""
+    """Enter New Value dialog supporting math expressions (=+-*/% and c/r/t scopes) with live preview."""
 
     def __init__(
         self,

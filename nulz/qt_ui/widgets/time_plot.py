@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from functools import lru_cache
 import math
+import time
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPainterPath, QPen
@@ -25,6 +27,7 @@ from tools.can_dashboard.workspace import (
 )
 
 
+@lru_cache(maxsize=64)
 def _mono_font(px: int, *, bold: bool = False) -> QFont:
     font = QFont(MONO_FONT_FAMILIES[0])
     font.setStyleHint(QFont.StyleHint.Monospace)
@@ -70,6 +73,9 @@ class _TimePlotCanvas(QWidget):
         self._hover_pos: QPointF | None = None
         self._pane_rects: list[QRectF] = []
         self._legend_hits: list[tuple[QRectF, str]] = []
+        self._dec_cache_win_id: int = 0
+        self._dec_cache: dict[tuple[str, int], tuple[tuple[float, ...], tuple[float | None, ...]]] = {}
+        self._bounds_cache: dict[tuple[str, ...], tuple[float, float]] = {}
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
@@ -91,6 +97,11 @@ class _TimePlotCanvas(QWidget):
         replay_active: bool,
         replay_pos: float | None,
     ) -> None:
+        win_id = id(window)
+        if win_id != self._dec_cache_win_id:
+            self._dec_cache_win_id = win_id
+            self._dec_cache.clear()
+            self._bounds_cache.clear()
         self._window = window
         self._panes = panes
         self._colors = colors
@@ -126,6 +137,9 @@ class _TimePlotCanvas(QWidget):
         return win.t_start + frac * (win.t_end - win.t_start)
 
     def _series_bounds(self, keys: tuple[str, ...]) -> tuple[float, float]:
+        cached = self._bounds_cache.get(keys)
+        if cached is not None:
+            return cached
         win = self._window
         lo = math.inf
         hi = -math.inf
@@ -145,16 +159,18 @@ class _TimePlotCanvas(QWidget):
                     if th > hi:
                         hi = th
         if not math.isfinite(lo) or not math.isfinite(hi):
-            return 0.0, 1.0
-        if hi <= lo:
+            res = (0.0, 1.0)
+        elif hi <= lo:
             pad = max(1.0, abs(lo) * 0.1)
-            return lo - pad, hi + pad
-        pad = (hi - lo) * 0.06
-        return lo - pad, hi + pad
+            res = (lo - pad, hi + pad)
+        else:
+            pad = (hi - lo) * 0.06
+            res = (lo - pad, hi + pad)
+        self._bounds_cache[keys] = res
+        return res
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         t = self._theme
         w, h = self.width(), self.height()
         painter.fillRect(self.rect(), QColor(t.cell))
@@ -389,7 +405,12 @@ class _TimePlotCanvas(QWidget):
 
                 if not vals or not win.times:
                     continue
-                dec_t, dec_v = decimate_minmax(win.times, vals, max_pts)
+                dec_key = (key, max_pts)
+                cached_dec = self._dec_cache.get(dec_key)
+                if cached_dec is None:
+                    cached_dec = decimate_minmax(win.times, vals, max_pts)
+                    self._dec_cache[dec_key] = cached_dec
+                dec_t, dec_v = cached_dec
                 path = QPainterPath()
                 started = False
                 isfinite = math.isfinite
@@ -406,8 +427,10 @@ class _TimePlotCanvas(QWidget):
                         started = True
                     else:
                         path.lineTo(px, py)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
                 painter.setPen(QPen(self._colors.get(key, QColor(t.cyan)), 1.6))
                 painter.drawPath(path)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
             # Replay cursor line.
             if self._replay_active and self._replay_pos is not None:
@@ -620,6 +643,7 @@ class TimePlotWidgetCard(WidgetCardBase):
         super().__init__(spec, parent)
         self._catalog = None
         self._last_win_key: tuple | None = None
+        self._last_refresh_at: float = -1.0
         self._cached_window: SeriesWindow | None = None
         layout = QVBoxLayout(self.body)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -723,9 +747,19 @@ class TimePlotWidgetCard(WidgetCardBase):
         hist_ver = getattr(ctx.controller.history, "version", None)
         replay_pos = ctx.controller.player.position if ctx.controller.player is not None else None
         win_key = (all_keys, window_s, hist_ver, replay_pos, ctx.replay_active)
+        now_mono = time.monotonic()
+        if (
+            self._cached_window is not None
+            and not ctx.replay_active
+            and self._last_win_key is not None
+            and self._last_win_key[:2] == win_key[:2]
+            and (now_mono - self._last_refresh_at) < 0.032
+        ):
+            return
         if hist_ver is None or win_key != self._last_win_key or self._cached_window is None:
             self._cached_window = ctx.controller.series_window(all_keys, window_seconds=window_s)
             self._last_win_key = win_key
+        self._last_refresh_at = now_mono
         window = self._cached_window
 
         colors: dict[str, QColor] = {}

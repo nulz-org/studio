@@ -38,6 +38,9 @@ class ElidedToolTipFilter(QObject):
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
         if event.type() != QEvent.Type.ToolTip or not isinstance(obj, QWidget):
             return False
+        # Never intercept tooltip events targeting Qt's own QTipLabel popup (avoids macOS recursion/crash).
+        if bool(obj.windowFlags() & Qt.WindowType.ToolTip) or obj.metaObject().className() == "QTipLabel":
+            return False
         existing = obj.toolTip().strip()
         if isinstance(obj, QLabel):
             if obj.textFormat() == Qt.TextFormat.RichText:
@@ -311,6 +314,14 @@ QDialog QLabel {{
 QWidget {{
     color: {t.text};
 }}
+QToolTip {{
+    background-color: {t.dialog_bg if t.is_dark else t.surface};
+    color: {t.text};
+    border: 1px solid {t.line};
+    border-radius: 3px;
+    padding: 4px 7px;
+    font-size: 11px;
+}}
 QMenuBar {{
     background-color: {t.surface};
     color: {t.text};
@@ -354,7 +365,7 @@ QPushButton, QToolButton {{
     color: {t.text};
     border: 1px solid {t.line};
     border-radius: 3px;
-    padding: 3px 9px 4px 9px;
+    padding: 3px 9px;
     min-height: 20px;
     font-size: 12px;
 }}
@@ -390,11 +401,17 @@ QPushButton[recording="true"], QToolButton[recording="true"] {{
 
 /* Top bar icon controls (24x24 exact prototype geometry) */
 QToolButton#IconBarBtn {{
-    padding: 0;
-    min-height: 22px;
+    padding: 0px;
+    margin: 0px;
+    min-height: 0px;
+    min-width: 0px;
     border-radius: 3px;
     border: 1px solid {t.line};
     background-color: {t.cell};
+}}
+QToolButton#IconBarBtn::menu-indicator {{
+    image: none;
+    width: 0px;
 }}
 QToolButton#IconBarBtn:hover:!disabled {{
     background-color: {t.raised};
@@ -428,7 +445,7 @@ QPushButton#TabBtn {{
     min-height: 28px;
     color: {t.muted};
     font-size: 12px;
-    font-weight: 500;
+    font-weight: 600;
 }}
 QPushButton#TabBtn:hover {{
     color: {t.text};
@@ -448,11 +465,10 @@ QToolButton#NewTabBtn {{
     background: transparent;
     border: none;
     border-radius: 2px;
-    padding: 0;
-    min-height: 22px;
+    padding: 0px;
+    min-height: 0px;
+    min-width: 0px;
     color: {t.soft};
-    font-size: 15px;
-    font-weight: 500;
 }}
 QToolButton#NewTabBtn:hover {{
     background-color: {t.raised};
@@ -523,15 +539,34 @@ QToolButton#WidgetMenuBtn {{
     background: transparent;
     border: none;
     border-radius: 2px;
-    padding: 0;
-    min-height: 14px;
+    padding: 0px;
+    min-height: 0px;
+    min-width: 0px;
     color: {t.muted};
-    font-size: 13px;
-    font-weight: 700;
 }}
 QToolButton#WidgetMenuBtn:hover {{
     background-color: {t.raised};
     color: {t.text};
+}}
+QToolButton#HelpBadgeBtn, QPushButton#HelpBadgeBtn {{
+    background: transparent;
+    color: {t.muted};
+    border: 1px solid {t.line};
+    border-radius: 8px;
+    padding: 0px;
+    margin: 0px;
+    min-width: 14px;
+    max-width: 14px;
+    min-height: 14px;
+    max-height: 14px;
+    font-family: {MONO_CSS};
+    font-size: 9px;
+    font-weight: 700;
+}}
+QToolButton#HelpBadgeBtn:hover, QPushButton#HelpBadgeBtn:hover {{
+    color: {t.cyan};
+    border-color: {t.cyan};
+    background-color: {t.raised};
 }}
 
 /* ROM compact toolbar buttons */
@@ -540,9 +575,9 @@ QPushButton#RomTbBtn {{
     color: {t.muted};
     border: 1px solid {t.line};
     border-radius: 2px;
-    padding: 0 7px;
-    min-height: 20px;
-    max-height: 20px;
+    padding: 0px 7px;
+    min-height: 18px;
+    max-height: 22px;
     font-family: {MONO_CSS};
     font-size: 10px;
     font-weight: 600;
@@ -590,7 +625,8 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit, QPlainTextEdit {{
     color: {t.text};
     border: 1px solid {t.line};
     border-radius: 3px;
-    padding: 2px 6px;
+    padding: 3px 6px;
+    min-height: 20px;
     font-size: 12px;
 }}
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QTextEdit:focus, QPlainTextEdit:focus {{
@@ -610,6 +646,9 @@ QComboBox QAbstractItemView {{
 QCheckBox, QRadioButton {{
     spacing: 6px;
     color: {t.text};
+}}
+QCheckBox:disabled, QRadioButton:disabled {{
+    color: {t.muted};
 }}
 QGroupBox {{
     border: 1px solid {t.line};
@@ -672,9 +711,17 @@ QHeaderView::section {{
     background-color: {t.surface};
     color: {t.muted};
     border: none;
+    border-right: 1px solid {t.thin};
     border-bottom: 1px solid {t.line};
     padding: 3px 6px;
     font-size: 10px;
+}}
+QHeaderView::section:hover {{
+    background-color: {t.raised};
+    color: {t.text};
+}}
+QHeaderView::section:last {{
+    border-right: none;
 }}
 QFrame#TopBar {{
     background-color: {t.surface};

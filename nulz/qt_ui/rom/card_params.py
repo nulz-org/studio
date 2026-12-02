@@ -1,4 +1,4 @@
-"""ROM Parameters widget card with group scoping, inline help, PCLink math, and O(1) revision sync."""
+"""ROM Parameters widget card with group scoping, inline help, math input, and O(1) in-place sync."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ from tools.can_dashboard.workspace import WidgetSpec
 
 
 class _ScalarParamEdit(QLineEdit):
-    """Inline numeric / PCLink-math parameter editor with Up/Down/PgUp/PgDn stepping and Esc revert."""
+    """Inline numeric / math-expression parameter editor with Up/Down/PgUp/PgDn stepping and Esc revert."""
 
     step_requested = Signal(int, bool)
     revert_text_requested = Signal()
@@ -119,6 +119,7 @@ class RomParamsWidgetCard(WidgetCardBase):
         self._last_revision: int = -1
         self._param_controls: list[tuple[str, QWidget]] = []
         self._row_frames: dict[str, QFrame] = {}
+        self._row_refs: dict[str, dict] = {}
         self._active_tid: str | None = str(spec.options.get("focus_table_id", "")).strip() or None
         self._pending_focus_tid: str | None = self._active_tid
 
@@ -127,6 +128,7 @@ class RomParamsWidgetCard(WidgetCardBase):
         vbox.setSpacing(0)
 
         self._search_wrap = QWidget(self.body)
+        self._search_wrap.setObjectName("ParamSearchWrap")
         search_row = QHBoxLayout(self._search_wrap)
         search_row.setContentsMargins(6, 5, 6, 5)
         search_row.setSpacing(4)
@@ -188,7 +190,7 @@ class RomParamsWidgetCard(WidgetCardBase):
         mod_act = menu.addAction("Modified Only")
         mod_act.setCheckable(True)
         mod_act.setChecked(self.mod_only_btn.isChecked())
-        mod_act.triggered.connect(self.mod_only_btn.setChecked)
+        mod_act.triggered.connect(lambda c=False: self.mod_only_btn.setChecked(bool(c)))
 
         if self._category_filter:
             all_act = menu.addAction("Show All ROM Parameters", self._clear_category_filter)
@@ -266,7 +268,7 @@ class RomParamsWidgetCard(WidgetCardBase):
     def set_theme(self, theme: ThemeTokens) -> None:
         super().set_theme(theme)
         self._search_wrap.setStyleSheet(
-            f"background-color: {theme.surface}; border-bottom: 1px solid {theme.thin};"
+            f"QWidget#ParamSearchWrap {{ background-color: {theme.surface}; border-bottom: 1px solid {theme.thin}; }}"
         )
         self.inspector_label.setStyleSheet(
             f"color: {theme.muted}; background-color: {theme.panel_head}; "
@@ -287,6 +289,7 @@ class RomParamsWidgetCard(WidgetCardBase):
         self._container_layout.setSpacing(0)
         self._param_controls = []
         self._row_frames = {}
+        self._row_refs = {}
 
         session = self._get_session()
         if session is None:
@@ -335,9 +338,11 @@ class RomParamsWidgetCard(WidgetCardBase):
                 and not (query or mod_only or self._category_filter)
             )
             sec_wrap = QFrame(self._container)
+            sec_wrap.setObjectName("ParamSecHeader")
             sec_wrap.setFixedHeight(24)
             sec_wrap.setStyleSheet(
-                f"background-color: {t.panel_head}; border-top: 1px solid {t.thin}; border-bottom: 1px solid {t.thin};"
+                f"QFrame#ParamSecHeader {{ background-color: {t.panel_head}; "
+                f"border-top: 1px solid {t.thin}; border-bottom: 1px solid {t.thin}; }}"
             )
             sh = QHBoxLayout(sec_wrap)
             sh.setContentsMargins(8, 0, 8, 0)
@@ -455,6 +460,34 @@ class RomParamsWidgetCard(WidgetCardBase):
         self._set_inspector(tbl)
         QToolTip.showText(btn.mapToGlobal(QPoint(0, btn.height() + 2)), self._param_help_text(tbl), btn)
 
+    def _scalar_edit_style(self, is_modified: bool) -> str:
+        t = self._theme
+        return (
+            "QLineEdit { "
+            "border: 1px solid transparent; border-radius: 3px; background: transparent; "
+            f"color: {t.amber if is_modified else t.text}; "
+            f"font-family: {MONO_CSS}; font-size: 12px; font-weight: 700; padding: 0 4px; min-height: 0px; "
+            "} "
+            f"QLineEdit:hover {{ border-color: {t.line}; }} "
+            f"QLineEdit:focus {{ border-color: {t.cyan}; background-color: {t.bg}; }}"
+        )
+
+    def _name_lbl_style(self, is_modified: bool) -> str:
+        t = self._theme
+        return (
+            f"color: {t.amber if is_modified else t.soft}; font-size: 11px; "
+            f"font-weight: {'600' if is_modified else '400'}; border: none; background: transparent;"
+        )
+
+    def _switch_btn_style(self, active: bool, is_on: bool) -> str:
+        t = self._theme
+        col = t.green if (active and is_on) else (t.text if active else t.muted)
+        border = t.green if (active and is_on) else (t.line if active else t.thin)
+        return (
+            f"color: {col}; border: 1px solid {border}; border-radius: 2px; "
+            f"padding: 0 8px; min-height: 0px; font-family: {MONO_CSS}; font-size: 10px; font-weight: 700;"
+        )
+
     def _add_param_row(
         self, session: RomSession, tbl: TableDef, *, is_modified: bool
     ) -> None:
@@ -473,52 +506,52 @@ class RomParamsWidgetCard(WidgetCardBase):
         row_widget.installEventFilter(row_filter)
         primary_ctrl: QWidget | None = None
 
-        # Build the left title + inline (?) help badge right next to the parameter name.
-        def _build_name_row(parent_w: QWidget) -> QWidget:
-            wrap = QWidget(parent_w)
-            wrap.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-            nrow = QHBoxLayout(wrap)
-            nrow.setContentsMargins(0, 0, 0, 0)
-            nrow.setSpacing(5)
-            star = "* " if is_modified else ""
-            lbl = QLabel(f"{star}{tbl.name}", wrap)
-            lbl.setWordWrap(False)
-            lbl.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-            lbl.setStyleSheet(
-                f"color: {t.amber if is_modified else t.soft}; font-size: 11px; "
-                f"font-weight: {'600' if is_modified else '400'}; border: none; background: transparent;"
-            )
-            lbl.setToolTip(self._param_help_text(tbl))
-            nrow.addWidget(lbl, 0)
+        rev_btn = QToolButton(row_widget)
+        rev_btn.setFixedSize(18, 18)
+        rev_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        rev_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        rev_btn.setIcon(render_icon("revert", t.amber, 12))
+        rev_btn.setIconSize(QSize(12, 12))
+        rev_btn.setToolTip(f"Revert {tbl.name} to stock")
+        rev_btn.setStyleSheet(
+            "QToolButton { background: transparent; border: none; padding: 0; min-height: 0px; border-radius: 2px; } "
+            f"QToolButton:hover {{ background-color: {t.raised}; }}"
+        )
+        rev_btn.clicked.connect(lambda _c=False, tid=tbl.id: self._revert_single_param(tid))
+        rev_btn.setVisible(is_modified)
 
-            help_btn = QPushButton("?", wrap)
-            help_btn.setFixedSize(15, 15)
-            help_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            help_btn.setToolTip(self._param_help_text(tbl))
-            help_btn.setStyleSheet(
-                f"color: {t.muted}; border: 1px solid {t.line}; border-radius: 7px; "
-                f"background: transparent; font-family: {MONO_CSS}; font-size: 9px; font-weight: 700; padding: 0;"
-            )
-            help_btn.clicked.connect(
-                lambda _c=False, b=help_btn, tb=tbl: self._show_help_popup(b, tb)
-            )
-            nrow.addWidget(help_btn, 0, Qt.AlignmentFlag.AlignVCenter)
-            nrow.addStretch(1)
-            return wrap
+        # Build the left title + inline (?) help badge + revert button right after (?).
+        name_wrap = QWidget(row_widget)
+        name_wrap.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        nrow = QHBoxLayout(name_wrap)
+        nrow.setContentsMargins(0, 0, 0, 0)
+        nrow.setSpacing(5)
+        name_lbl = QLabel(tbl.name, name_wrap)
+        name_lbl.setWordWrap(False)
+        name_lbl.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        name_lbl.setStyleSheet(self._name_lbl_style(is_modified))
+        name_lbl.setToolTip(self._param_help_text(tbl))
+        nrow.addWidget(name_lbl, 0)
 
-        def _make_revert_btn(parent_w: QWidget) -> QToolButton:
-            rev = QToolButton(parent_w)
-            rev.setFixedSize(18, 18)
-            rev.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            rev.setIcon(render_icon("revert", t.amber, 12))
-            rev.setIconSize(QSize(12, 12))
-            rev.setToolTip(f"Revert {tbl.name} to stock")
-            rev.setStyleSheet(
-                "QToolButton { background: transparent; border: none; padding: 0; border-radius: 2px; } "
-                f"QToolButton:hover {{ background-color: {t.raised}; }}"
-            )
-            rev.clicked.connect(lambda _c=False, tid=tbl.id: self._revert_single_param(tid))
-            return rev
+        help_btn = QPushButton("?", name_wrap)
+        help_btn.setObjectName("HelpBadgeBtn")
+        help_btn.setFixedSize(16, 16)
+        help_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        help_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        help_btn.setToolTip(self._param_help_text(tbl))
+        help_btn.clicked.connect(
+            lambda _c=False, b=help_btn, tb=tbl: self._show_help_popup(b, tb)
+        )
+        nrow.addWidget(help_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        nrow.addWidget(rev_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        nrow.addStretch(1)
+
+        row_ref: dict = {
+            "tbl": tbl,
+            "name_lbl": name_lbl,
+            "rev_btn": rev_btn,
+            "modified": is_modified,
+        }
 
         if tbl.is_bitwise and tbl.bits:
             # Multi-bit flags get a clean vertical layout so checkboxes never squash.
@@ -528,12 +561,11 @@ class RomParamsWidgetCard(WidgetCardBase):
             top_line = QHBoxLayout()
             top_line.setContentsMargins(0, 0, 0, 0)
             top_line.setSpacing(6)
-            top_line.addWidget(_build_name_row(row_widget), 1)
-            if is_modified:
-                top_line.addWidget(_make_revert_btn(row_widget))
+            top_line.addWidget(name_wrap, 1)
             vbox_row.addLayout(top_line)
 
             state_map = session.read_bitwise_state(tbl.id)
+            bit_checks: list[tuple[str, QCheckBox]] = []
             for bit in tbl.bits:
                 chk = QCheckBox(bit.name, row_widget)
                 chk.setMinimumHeight(20)
@@ -548,33 +580,29 @@ class RomParamsWidgetCard(WidgetCardBase):
                 )
                 if primary_ctrl is None:
                     primary_ctrl = chk
+                bit_checks.append((bit.name, chk))
                 vbox_row.addWidget(chk)
+            row_ref["kind"] = "bitwise"
+            row_ref["checks"] = bit_checks
         else:
             row_widget.setMinimumHeight(29)
             hbox = QHBoxLayout(row_widget)
             hbox.setContentsMargins(10, 3, 8, 3)
             hbox.setSpacing(6)
-            hbox.addWidget(_build_name_row(row_widget), 1)
-
-            if is_modified:
-                hbox.addWidget(_make_revert_btn(row_widget), 0, Qt.AlignmentFlag.AlignVCenter)
+            hbox.addWidget(name_wrap, 1)
 
             if tbl.is_switch and tbl.states and len(tbl.states) == 2 and all(len(st.name) <= 9 for st in tbl.states):
                 cur_name, _raw = session.read_switch_state(tbl.id)
                 seg_box = QHBoxLayout()
                 seg_box.setSpacing(2)
+                seg_btns: list[tuple[str, bool, QPushButton]] = []
                 for idx, st in enumerate(tbl.states):
                     active = st.name == cur_name
                     short_txt = "ON" if st.name.lower() in ("enabled", "on") else ("OFF" if st.name.lower() in ("disabled", "off") else st.name)
                     b = QPushButton(short_txt, row_widget)
                     b.setFixedHeight(21)
                     is_on = short_txt == "ON" or (short_txt != "OFF" and idx == 0)
-                    col = t.green if (active and is_on) else (t.text if active else t.muted)
-                    border = t.green if (active and is_on) else (t.line if active else t.thin)
-                    b.setStyleSheet(
-                        f"color: {col}; border: 1px solid {border}; border-radius: 2px; "
-                        f"padding: 0 8px; font-family: {MONO_CSS}; font-size: 10px; font-weight: 700;"
-                    )
+                    b.setStyleSheet(self._switch_btn_style(active, is_on))
                     b.installEventFilter(row_filter)
                     b.clicked.connect(
                         lambda _c=False, tid=tbl.id, sname=st.name, tb=tbl: (
@@ -584,8 +612,11 @@ class RomParamsWidgetCard(WidgetCardBase):
                     )
                     if primary_ctrl is None:
                         primary_ctrl = b
+                    seg_btns.append((st.name, is_on, b))
                     seg_box.addWidget(b)
                 hbox.addLayout(seg_box)
+                row_ref["kind"] = "switch_seg"
+                row_ref["buttons"] = seg_btns
             elif tbl.is_switch and tbl.states:
                 combo = QComboBox(row_widget)
                 combo.setFixedHeight(22)
@@ -608,18 +639,16 @@ class RomParamsWidgetCard(WidgetCardBase):
                 )
                 primary_ctrl = combo
                 hbox.addWidget(combo)
+                row_ref["kind"] = "switch_combo"
+                row_ref["combo"] = combo
             else:
                 scaling = tbl.scaling or ScalingDef()
                 val = session.read_cell(tbl.id, 0, 0)
                 edit = _ScalarParamEdit(scaling.format_value(val), row_widget)
                 edit.setAlignment(Qt.AlignmentFlag.AlignRight)
                 edit.setFixedSize(84, 22)
-                edit.setToolTip("Enter value or PCLink math expression (=V, +V, -V, *V, /V, +V%, -V%)")
-                edit.setStyleSheet(
-                    f"border: none; border-bottom: 1px solid {t.thin}; background: transparent; "
-                    f"color: {t.amber if is_modified else t.text}; "
-                    f"font-family: {MONO_CSS}; font-size: 12px; font-weight: 700; padding: 0 3px;"
-                )
+                edit.setToolTip("Enter value or math expression (=V, +V, -V, *V, /V, +V%, -V%)")
+                edit.setStyleSheet(self._scalar_edit_style(is_modified))
                 edit.focused.connect(lambda tb=tbl: self._set_inspector(tb))
                 edit.step_requested.connect(
                     lambda direction, coarse, tid=tbl.id, tb=tbl: self._step_scalar(
@@ -646,11 +675,68 @@ class RomParamsWidgetCard(WidgetCardBase):
                         f"color: {t.muted}; font-family: {MONO_CSS}; font-size: 10px; border: none; background: transparent;"
                     )
                     hbox.addWidget(unit_lbl)
+                row_ref["kind"] = "scalar"
+                row_ref["edit"] = edit
+                row_ref["scaling"] = scaling
 
         if primary_ctrl is not None:
             self._param_controls.append((tbl.id, primary_ctrl))
 
+        self._row_refs[tbl.id] = row_ref
         self._container_layout.addWidget(row_widget)
+
+    def sync_values_in_place(self, *, only_table_id: str | None = None) -> None:
+        """Update parameter values and modified badges in-place in <1 ms without rebuilding widgets."""
+        session = self._get_session()
+        if session is None or self.mod_only_btn.isChecked() or not self._row_refs:
+            self.rebuild_list()
+            return
+        self._last_session_id = id(session)
+        self._last_revision = session.revision
+        mod_counts = session.modified_table_counts()
+        targets = (
+            [(only_table_id, self._row_refs[only_table_id])]
+            if (only_table_id is not None and only_table_id in self._row_refs)
+            else list(self._row_refs.items())
+        )
+        for tid, ref in targets:
+            tbl: TableDef = ref["tbl"]
+            is_mod = mod_counts.get(tid, 0) > 0
+            if is_mod != ref["modified"]:
+                ref["modified"] = is_mod
+                ref["name_lbl"].setStyleSheet(self._name_lbl_style(is_mod))
+                ref["rev_btn"].setVisible(is_mod)
+            kind = ref.get("kind")
+            if kind == "scalar":
+                edit: QLineEdit = ref["edit"]
+                scaling: ScalingDef = ref["scaling"]
+                txt = scaling.format_value(session.read_cell(tid, 0, 0))
+                if edit.text() != txt:
+                    edit.blockSignals(True)
+                    edit.setText(txt)
+                    edit.blockSignals(False)
+                edit.setStyleSheet(self._scalar_edit_style(is_mod))
+            elif kind == "bitwise":
+                state_map = session.read_bitwise_state(tid)
+                for bname, chk in ref["checks"]:
+                    want = state_map.get(bname, False)
+                    if chk.isChecked() != want:
+                        chk.blockSignals(True)
+                        chk.setChecked(want)
+                        chk.blockSignals(False)
+            elif kind == "switch_seg":
+                cur_name, _raw = session.read_switch_state(tid)
+                for sname, is_on, btn in ref["buttons"]:
+                    btn.setStyleSheet(self._switch_btn_style(sname == cur_name, is_on))
+            elif kind == "switch_combo":
+                combo: QComboBox = ref["combo"]
+                cur_name, _raw = session.read_switch_state(tid)
+                if cur_name is not None:
+                    idx = combo.findData(cur_name)
+                    if idx >= 0 and combo.currentIndex() != idx:
+                        combo.blockSignals(True)
+                        combo.setCurrentIndex(idx)
+                        combo.blockSignals(False)
 
     def _jump_focus(self, current_idx: int, delta: int) -> None:
         if not self._param_controls:
@@ -684,10 +770,9 @@ class RomParamsWidgetCard(WidgetCardBase):
             {(0, 0): cur + direction * step},
             label="Step parameter",
         ):
-            self._pending_focus_tid = table_id
             self._set_inspector(tbl)
             self._on_rom_edited()
-            self.rebuild_list()
+            self.sync_values_in_place(only_table_id=table_id)
 
     def _revert_single_param(self, table_id: str) -> None:
         session = self._get_session()
@@ -700,21 +785,21 @@ class RomParamsWidgetCard(WidgetCardBase):
             if hasattr(win, "toasts"):
                 win.toasts.push(f"Reverted {name} to stock (Ctrl+Z to undo)")
             self._on_rom_edited()
-            self.rebuild_list()
+            self.sync_values_in_place(only_table_id=table_id)
 
     def _commit_switch(self, table_id: str, state_name: str) -> None:
         session = self._get_session()
         if session is not None and state_name:
             if session.write_switch_state(table_id, state_name):
                 self._on_rom_edited()
-                self.rebuild_list()
+                self.sync_values_in_place(only_table_id=table_id)
 
     def _commit_bit(self, table_id: str, bit_name: str, enabled: bool) -> None:
         session = self._get_session()
         if session is not None:
             if session.write_bitwise_bit(table_id, bit_name, enabled):
                 self._on_rom_edited()
-                self.rebuild_list()
+                self.sync_values_in_place(only_table_id=table_id)
 
     def _commit_scalar(self, table_id: str, edit: QLineEdit, scaling: ScalingDef) -> None:
         session = self._get_session()
@@ -724,7 +809,7 @@ class RomParamsWidgetCard(WidgetCardBase):
         if not expr:
             self._reset_scalar_text(table_id, edit, scaling)
             return
-        # Support both plain numbers and PCLink math formulas (=V, +V, -V, *V, /V, +V%, -V%, %V).
+        # Support both plain numbers and math formulas (=V, +V, -V, *V, /V, +V%, -V%, %V).
         try:
             changed = apply_pclink_math(session, table_id, [(0, 0)], expr)
         except (ValueError, ZeroDivisionError):
@@ -732,7 +817,7 @@ class RomParamsWidgetCard(WidgetCardBase):
             return
         if changed > 0:
             self._on_rom_edited()
-            self.rebuild_list()
+            self.sync_values_in_place(only_table_id=table_id)
         else:
             self._reset_scalar_text(table_id, edit, scaling)
 
@@ -744,5 +829,7 @@ class RomParamsWidgetCard(WidgetCardBase):
         session = self._get_session()
         cur_id = id(session) if session is not None else None
         cur_rev = session.revision if session is not None else -1
-        if cur_id != self._last_session_id or cur_rev != self._last_revision:
+        if cur_id != self._last_session_id:
             self.rebuild_list()
+        elif cur_rev != self._last_revision:
+            self.sync_values_in_place()
