@@ -88,6 +88,10 @@ def decimate_minmax(
     buckets = max(1, max_points // 2)
     out_t: list[float] = []
     out_v: list[float | None] = []
+    out_t_append = out_t.append
+    out_v_append = out_v.append
+    inf = math.inf
+    neg_inf = -math.inf
     for bucket in range(buckets):
         start = (bucket * n) // buckets
         end = ((bucket + 1) * n) // buckets
@@ -95,34 +99,34 @@ def decimate_minmax(
             continue
         min_idx = -1
         max_idx = -1
-        min_val = math.inf
-        max_val = -math.inf
+        min_val = inf
+        max_val = neg_inf
         for idx in range(start, end):
             val = values[idx]
-            if val is None or not math.isfinite(val):
+            if val is None:
                 continue
-            if val < min_val:
+            if val < min_val and val != neg_inf:
                 min_val = val
                 min_idx = idx
-            if val > max_val:
+            if val > max_val and val != inf:
                 max_val = val
                 max_idx = idx
         if min_idx < 0:
-            out_t.append(times[start])
-            out_v.append(None)
+            out_t_append(times[start])
+            out_v_append(None)
         elif min_idx == max_idx:
-            out_t.append(times[min_idx])
-            out_v.append(min_val)
+            out_t_append(times[min_idx])
+            out_v_append(min_val)
         elif min_idx < max_idx:
-            out_t.append(times[min_idx])
-            out_v.append(min_val)
-            out_t.append(times[max_idx])
-            out_v.append(max_val)
+            out_t_append(times[min_idx])
+            out_v_append(min_val)
+            out_t_append(times[max_idx])
+            out_v_append(max_val)
         else:
-            out_t.append(times[max_idx])
-            out_v.append(max_val)
-            out_t.append(times[min_idx])
-            out_v.append(min_val)
+            out_t_append(times[max_idx])
+            out_v_append(max_val)
+            out_t_append(times[min_idx])
+            out_v_append(min_val)
     return tuple(out_t), tuple(out_v)
 
 
@@ -141,7 +145,7 @@ def detect_gaps(
 
 
 class TimeSeriesBuffer:
-    """Bounded rolling time-series ring buffer for live telemetry plots and stats."""
+    """Bounded columnar rolling time-series ring buffer for live telemetry plots and stats."""
 
     def __init__(
         self,
@@ -152,11 +156,12 @@ class TimeSeriesBuffer:
         self.window_seconds = float(window_seconds)
         self.max_samples = int(max_samples)
         self._times: deque[float] = deque()
-        self._samples: deque[dict[str, float]] = deque()
+        self._columns: dict[str, deque[float | None]] = {}
+        self._gaps: deque[tuple[float, float]] = deque()
         self._version: int = 0
         self._cache_version: int = -1
         self._cached_times: list[float] = []
-        self._cached_samples: list[dict[str, float]] = []
+        self._cached_cols: dict[str, list[float | None]] = {}
         self._cached_gaps: tuple[tuple[float, float], ...] = ()
 
     @property
@@ -166,11 +171,12 @@ class TimeSeriesBuffer:
 
     def clear(self) -> None:
         self._times.clear()
-        self._samples.clear()
+        self._columns.clear()
+        self._gaps.clear()
         self._version += 1
         self._cache_version = -1
         self._cached_times = []
-        self._cached_samples = []
+        self._cached_cols = {}
         self._cached_gaps = ()
 
     def __len__(self) -> int:
@@ -187,33 +193,99 @@ class TimeSeriesBuffer:
     def append(self, time_s: float, values: Mapping[str, float]) -> None:
         if not math.isfinite(time_s):
             return
-        if self._times and time_s < self._times[-1]:
-            # Clock moved backwards (new session); start cleanly.
-            self.clear()
-        clean = {
-            key: float(val)
-            for key, val in values.items()
-            if isinstance(val, (int, float))
-            and not isinstance(val, bool)
-            and math.isfinite(val)
-        }
-        self._times.append(float(time_s))
-        self._samples.append(clean)
-        cutoff = time_s - self.window_seconds
-        while len(self._times) > self.max_samples or (
-            len(self._times) > 1 and self._times[0] < cutoff
-        ):
-            self._times.popleft()
-            self._samples.popleft()
+        t = float(time_s)
+        times = self._times
+        if times:
+            prev_t = times[-1]
+            if t < prev_t:
+                # Clock moved backwards (new session); start cleanly.
+                self.clear()
+            elif t - prev_t > GAP_THRESHOLD_SECONDS:
+                self._gaps.append((prev_t, t))
+        prev_len = len(times)
+        times.append(t)
+
+        cols = self._columns
+        isfinite = math.isfinite
+        val_get = values.get
+        matched = 0
+        for key, col in cols.items():
+            val = val_get(key)
+            if val is None:
+                col.append(None)
+                continue
+            vt = type(val)
+            if vt is float:
+                if isfinite(val):
+                    col.append(val)
+                    matched += 1
+                else:
+                    col.append(None)
+            elif vt is int:
+                col.append(float(val))
+                matched += 1
+            else:
+                col.append(None)
+
+        if matched < len(values):
+            for key, val in values.items():
+                if key in cols:
+                    continue
+                vt = type(val)
+                if vt is float:
+                    if not isfinite(val):
+                        continue
+                    clean_v = val
+                elif vt is int:
+                    clean_v = float(val)
+                else:
+                    continue
+                new_col: deque[float | None] = deque([None] * prev_len)
+                new_col.append(clean_v)
+                cols[key] = new_col
+
+        cutoff = t - self.window_seconds
+        max_samples = self.max_samples
+        pop_count = 0
+        while len(times) > max_samples or (len(times) > 1 and times[0] < cutoff):
+            times.popleft()
+            pop_count += 1
+        if pop_count:
+            if pop_count == 1:
+                for col in cols.values():
+                    col.popleft()
+            else:
+                for col in cols.values():
+                    for _ in range(pop_count):
+                        col.popleft()
+            gaps = self._gaps
+            if gaps:
+                if len(times) < 2:
+                    gaps.clear()
+                else:
+                    first_t = times[0]
+                    while gaps and gaps[0][0] < first_t:
+                        gaps.popleft()
         self._version += 1
 
-    def _ensure_snapshot_cache(self) -> None:
+    def _ensure_times_cache(self) -> None:
         if self._cache_version == self._version:
             return
         self._cached_times = list(self._times)
-        self._cached_samples = list(self._samples)
-        self._cached_gaps = detect_gaps(self._cached_times)
+        self._cached_cols.clear()
+        self._cached_gaps = tuple(self._gaps)
         self._cache_version = self._version
+
+    def _col_list(self, key: str) -> list[float | None] | None:
+        cached = self._cached_cols.get(key)
+        if cached is not None:
+            return cached
+        col = self._columns.get(key)
+        if col is None:
+            return None
+        as_list = list(col)
+        self._cached_cols[key] = as_list
+        return as_list
 
     def query(
         self,
@@ -231,7 +303,7 @@ class TimeSeriesBuffer:
                 t_start=t_start,
                 t_end=t_end,
             )
-        self._ensure_snapshot_cache()
+        self._ensure_times_cache()
         times_list = self._cached_times
         lo = bisect_left(times_list, t_start)
         hi = bisect_right(times_list, t_end)
@@ -245,24 +317,29 @@ class TimeSeriesBuffer:
             if self._cached_gaps
             else ()
         )
-        samples_slice = self._cached_samples[lo:hi]
+        n = hi - lo
+        if max_points is not None and n > max_points > 0 and len(channel_keys) == 1:
+            key = channel_keys[0]
+            col_list = self._col_list(key)
+            raw_vals = col_list[lo:hi] if col_list is not None else [None] * n
+            dec_t, dec_v = decimate_minmax(win_times, raw_vals, max_points)
+            return SeriesWindow(
+                times=dec_t,
+                series={key: dec_v},
+                gaps=gaps,
+                t_start=t_start,
+                t_end=t_end,
+            )
         series: dict[str, tuple[float | None, ...]] = {}
-        if max_points is not None and len(win_times) > max_points > 0:
-            # Decimate each channel independently? Keep shared time axis via stride
-            # when multiple channels share one SeriesWindow, or exact min/max when 1 channel.
-            if len(channel_keys) == 1:
-                key = channel_keys[0]
-                raw_vals = tuple(row.get(key) for row in samples_slice)
-                dec_t, dec_v = decimate_minmax(win_times, raw_vals, max_points)
-                return SeriesWindow(
-                    times=dec_t,
-                    series={key: dec_v},
-                    gaps=gaps,
-                    t_start=t_start,
-                    t_end=t_end,
-                )
+        empty_tuple: tuple[float | None, ...] | None = None
         for key in channel_keys:
-            series[key] = tuple(row.get(key) for row in samples_slice)
+            col_list = self._col_list(key)
+            if col_list is not None:
+                series[key] = tuple(col_list[lo:hi])
+            else:
+                if empty_tuple is None:
+                    empty_tuple = (None,) * n
+                series[key] = empty_tuple
         return SeriesWindow(
             times=win_times,
             series=series,

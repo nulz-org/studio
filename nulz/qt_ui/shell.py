@@ -434,18 +434,31 @@ class DashboardMainWindow(QMainWindow):
         _bind("Ctrl+Shift+Z", self._shortcut_rom_redo)
         _bind("Ctrl+W", self._shortcut_close_rom_widget)
 
+        self._app_click_filter_installed: bool = False
+        self.workspace_area.canvas.selection_changed.connect(self._on_canvas_selection_changed)
+
+    def _on_canvas_selection_changed(self, selected_id: object) -> None:
         app = QApplication.instance()
-        if app is not None:
+        if app is None or self.closed:
+            return
+        want = selected_id is not None
+        if want and not self._app_click_filter_installed:
             app.installEventFilter(self)
+            self._app_click_filter_installed = True
+        elif not want and self._app_click_filter_installed:
+            app.removeEventFilter(self)
+            self._app_click_filter_installed = False
 
     def eventFilter(self, obj, event) -> bool:
-        if obj is self.workspace_area and event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
-            if self.fps_overlay.isVisible():
-                self.fps_overlay.reposition()
+        ev_type = event.type()
+        if obj is self.workspace_area:
+            if ev_type in (QEvent.Type.Resize, QEvent.Type.Show):
+                if self.fps_overlay.isVisible():
+                    self.fps_overlay.reposition()
             return False
         if (
-            not self.closed
-            and event.type() == QEvent.Type.MouseButtonPress
+            ev_type == QEvent.Type.MouseButtonPress
+            and not self.closed
             and isinstance(obj, QWidget)
             and self.workspace_area.canvas.selected_widget_id is not None
         ):
@@ -881,10 +894,14 @@ class DashboardMainWindow(QMainWindow):
     def _sync_workspace_ui(self) -> None:
         self._cached_colors_key = None
         self.workspace_area.sync_workspace(self._workspace)
-        self.channel_dock.set_catalog(
-            self.controller.catalog,
-            active_page_id=self.controller.model.page_configuration_id,
-        )
+        cat = self.controller.catalog
+        cat_sig = (id(cat) if cat is not None else 0, self.controller.model.page_configuration_id)
+        if cat_sig != getattr(self, "_last_dock_catalog_sig", None):
+            self._last_dock_catalog_sig = cat_sig
+            self.channel_dock.set_catalog(
+                cat,
+                active_page_id=self.controller.model.page_configuration_id,
+            )
 
     def commit_workspace(self, workspace: Workspace, *, notice: str | None = None) -> None:
         self._workspace = workspace
@@ -1117,6 +1134,8 @@ class DashboardMainWindow(QMainWindow):
     # --- Workspace tab & widget actions ---
 
     def select_tab(self, tab_id: str) -> None:
+        if tab_id == self._workspace.active_tab_id:
+            return
         if any(tab.id == tab_id for tab in self._workspace.tabs):
             ws = Workspace(
                 version=self._workspace.version,

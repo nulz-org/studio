@@ -75,6 +75,9 @@ KNOCK_MARGIN_IDLE = 0x7FFF
 KNOCK_MARGIN_FIELDS = tuple(
     f"knock_margin_min_ch{channel}_raw" for channel in range(1, 7)
 )
+KNOCK_MARGIN_FIELDS_SET = frozenset(KNOCK_MARGIN_FIELDS)
+_INJECTION_KEYS = tuple(f"injection_{index}" for index in range(6))
+_STOCK_FIELD_KEYS = tuple(field.key for field in stock.FIELDS)
 # A knock surface state with bit 6 set selects the high-detonation ignition
 # surface, and one with bit 6 clear the high-octane surface.
 HIGH_DETONATION_MASK = 0x40
@@ -451,16 +454,19 @@ class DashboardModel:
         self.page_configuration = None
         # Both converted fields and fields shown raw require a verified layout.
         self._displays = {}
+        self._displays_by_raw = {}
         self._raw_keys = {}
         for field in fields:
-            key = can_telemetry.engineering_key(field["name"])
+            name = field["name"]
+            key = can_telemetry.engineering_key(name)
             display = field_display(
-                field, self.decoder.calibrations.get(field["name"])
+                field, self.decoder.calibrations.get(name)
             )
             if display is None:
-                self._raw_keys[key] = field["name"]
+                self._raw_keys[key] = name
             else:
-                self._displays[key] = (field["name"], display)
+                self._displays[key] = (name, display)
+                self._displays_by_raw[name] = (key, display)
         self._snapshot_times = deque()
         self._telemetry_frame_times = deque()
 
@@ -575,6 +581,121 @@ class DashboardModel:
         self._accept_snapshot(snapshot, now)
         return snapshot
 
+    def process_record_columns(
+        self,
+        timestamp: float,
+        index: int,
+        *,
+        tick_col,
+        verified_col,
+        profile_col,
+        speed_col,
+        rpm_col,
+        gear_col,
+        tcm_gear_col,
+        ascd_col,
+        dash_col,
+        stock_cols: tuple[tuple[str, object], ...],
+        field_cols: tuple[tuple[str, object], ...],
+        now: float,
+    ):
+        """Fast columnar variant of ``process_record`` for bulk MLG analysis."""
+        isfinite = math.isfinite
+        drive = self.drive
+        drive_map = drive.map
+        drive_map.activity(timestamp)
+        tick = tick_col[index] if tick_col is not None else None
+        tick_ok = tick is not None and tick == tick and isfinite(tick)
+        if tick_ok:
+            drive_map.tick(timestamp, int(tick))
+        speed = speed_col[index] if speed_col is not None else None
+        speed_ok = speed is not None and speed == speed and isfinite(speed)
+        if speed_ok:
+            drive.acceleration.speed(timestamp, speed)
+            self.vehicle_speed_raw = int(round(speed * 100))
+            self.vehicle_speed_kmh = self.vehicle_speed_raw / 100
+        ascd = ascd_col[index] if ascd_col is not None else None
+        if ascd is not None and ascd == ascd and isfinite(ascd):
+            ascd_i = int(ascd)
+            drive_map.button(timestamp, ascd_i)
+            self._set_ascd_button(ascd_i)
+        dash = dash_col[index] if dash_col is not None else None
+        if dash is not None and dash == dash and isfinite(dash):
+            dash_i = int(dash)
+            drive_map.dashboard(timestamp, dash_i)
+            self._set_dashboard_state(dash_i)
+
+        inst_dict = self.__dict__
+        for skey, scol in stock_cols:
+            sval = scol[index]
+            inst_dict[skey] = sval if (sval == sval and isfinite(sval)) else None
+        if rpm_col is not None:
+            rpm = rpm_col[index]
+            if rpm == rpm and isfinite(rpm):
+                self.stock_rpm = rpm
+        if gear_col is not None:
+            gv = gear_col[index]
+            if gv == gv and isfinite(gv):
+                self._set_gear(int(gv))
+        if tcm_gear_col is not None:
+            tg = tcm_gear_col[index]
+            if tg == tg and isfinite(tg):
+                tgi = int(tg)
+                self.tcm_gear = tgi if tgi in TCM_GEARS else None
+            else:
+                self.tcm_gear = None
+
+        if not tick_ok:
+            return None
+        tick16 = int(tick) & 0xFFFF
+        if self._record_tick is None:
+            unwrapped = tick16
+        else:
+            step = can_telemetry.tick_step(
+                self._record_tick,
+                tick16,
+                can_telemetry.receive_gap(self._record_time, timestamp),
+            )
+            if step is can_telemetry.TickStep.STALE:
+                return None
+            if step is can_telemetry.TickStep.RESTART:
+                self._record_run += 1
+                unwrapped = tick16
+            else:
+                unwrapped = (
+                    self._record_unwrapped
+                    + ((tick16 - self._record_tick) & 0xFFFF)
+                )
+        self._record_tick = tick16
+        self._record_time = timestamp
+        self._record_unwrapped = unwrapped
+        verified = (verified_col[index] == 1) if verified_col is not None else False
+        profile_id = None
+        if verified and profile_col is not None:
+            pv = profile_col[index]
+            if pv == pv and isfinite(pv):
+                profile_id = int(pv)
+        fields = {}
+        for name, col in field_cols:
+            val = col[index]
+            if val == val and isfinite(val):
+                fields[name] = int(round(val))
+        snapshot = can_telemetry.Snapshot(
+            tick16=tick16,
+            run=self._record_run,
+            unwrapped_tick=unwrapped,
+            sequence=tick16 & 0x0F,
+            fields=fields,
+            context_tag=None,
+            context_name=None,
+            schema_verified=verified,
+            timestamp=timestamp,
+            profile_id=profile_id,
+        )
+        self.recorded_groups += 1
+        self._accept_snapshot(snapshot, now)
+        return snapshot
+
     def _event_time(self, frame, now):
         if self.clock is not None:
             return self.clock.elapsed(frame, now)
@@ -606,12 +727,10 @@ class DashboardModel:
         self.schema_verified = snapshot.schema_verified
         if snapshot.profile_id is not None:
             self.profile_id = snapshot.profile_id
-        fields = {
-            name: value
-            for name, value in snapshot.fields.items()
-            if name not in KNOCK_MARGIN_FIELDS or value != KNOCK_MARGIN_IDLE
-        }
-        selector = snapshot.fields.get(self._configuration_field)
+        knock_set = KNOCK_MARGIN_FIELDS_SET
+        idle = KNOCK_MARGIN_IDLE
+        snap_fields = snapshot.fields
+        selector = snap_fields.get(self._configuration_field)
         if selector is not None:
             if (
                 self.page_configuration is not None
@@ -619,17 +738,28 @@ class DashboardModel:
             ):
                 # Another configuration fills the dynamic page, so the
                 # values that only the previous one carried are not current.
-                self._clear_fields(self._dynamic_names - snapshot.fields.keys())
+                self._clear_fields(self._dynamic_names - snap_fields.keys())
             self.page_configuration = selector
-        self.raw.update(fields)
-        for name in fields:
-            self.updated_at[name] = now
+        raw = self.raw
+        updated_at = self.updated_at
         if self.schema_verified:
-            self.engineering.update(
-                (key, display(self.raw[name]))
-                for key, (name, display) in self._displays.items()
-                if name in self.raw
-            )
+            eng = self.engineering
+            displays_by_raw = self._displays_by_raw
+            for name, value in snap_fields.items():
+                if name in knock_set and value == idle:
+                    continue
+                prev = raw.get(name)
+                raw[name] = value
+                updated_at[name] = now
+                entry = displays_by_raw.get(name)
+                if entry is not None and (prev != value or entry[0] not in eng):
+                    eng[entry[0]] = entry[1](value)
+        else:
+            for name, value in snap_fields.items():
+                if name in knock_set and value == idle:
+                    continue
+                raw[name] = value
+                updated_at[name] = now
 
     def _clear_telemetry(self):
         self.raw.clear()
@@ -771,35 +901,60 @@ class DashboardModel:
     def numeric_values(self) -> dict[str, float]:
         """Return a flat dict of finite numeric channel values by canonical key."""
         out: dict[str, float] = {}
+        isfinite = math.isfinite
         if self.schema_verified:
             for key, val in self.engineering.items():
-                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                t = type(val)
+                if t is float:
+                    if isfinite(val):
+                        out[key] = val
+                elif t is int:
                     out[key] = float(val)
+            raw = self.raw
             for key, raw_name in self._raw_keys.items():
-                val = self.raw.get(raw_name)
-                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                val = raw.get(raw_name)
+                if val is None:
+                    continue
+                t = type(val)
+                if t is int:
                     out[key] = float(val)
-            inj_vals = [
-                out[f"injection_{index}"]
-                for index in range(6)
-                if f"injection_{index}" in out
-            ]
-            if inj_vals:
-                out["injection_average_ms"] = sum(inj_vals) / len(inj_vals)
-        if _finite(self.stock_rpm):
-            out["stock_rpm"] = float(self.stock_rpm)
-            out.setdefault("rpm", float(self.stock_rpm))
-        if _finite(self.vehicle_speed_kmh):
-            out["vehicle_speed_kmh"] = float(self.vehicle_speed_kmh)
-        if _finite(self.tcm_gear):
-            out["tcm_gear"] = float(self.tcm_gear)
+                elif t is float and isfinite(val):
+                    out[key] = val
+            inj_sum = 0.0
+            inj_cnt = 0
+            for ikey in _INJECTION_KEYS:
+                iv = out.get(ikey)
+                if iv is not None:
+                    inj_sum += iv
+                    inj_cnt += 1
+            if inj_cnt:
+                out["injection_average_ms"] = inj_sum / inj_cnt
+        srpm = self.stock_rpm
+        if srpm is not None and isfinite(srpm):
+            srpm_f = float(srpm)
+            out["stock_rpm"] = srpm_f
+            if "rpm" not in out:
+                out["rpm"] = srpm_f
+        spd = self.vehicle_speed_kmh
+        if spd is not None and isfinite(spd):
+            out["vehicle_speed_kmh"] = float(spd)
+        tgear = self.tcm_gear
+        if tgear is not None:
+            out["tcm_gear"] = float(tgear)
         selected = self.selected_map
-        if isinstance(selected, int):
+        if type(selected) is int:
             out["selected_map"] = float(selected)
-        for field in stock.FIELDS:
-            val = getattr(self, field.key, None)
-            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
-                out[field.key] = float(val)
+        inst_dict = self.__dict__
+        for skey in _STOCK_FIELD_KEYS:
+            val = inst_dict.get(skey)
+            if val is None:
+                continue
+            t = type(val)
+            if t is float:
+                if isfinite(val):
+                    out[skey] = val
+            elif t is int:
+                out[skey] = float(val)
         return out
 
     @property

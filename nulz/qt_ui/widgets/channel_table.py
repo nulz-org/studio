@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 import re
 import time
 
-from PySide6.QtCore import QPoint, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QFrame,
     QHeaderView,
@@ -33,6 +34,7 @@ STATS_CACHE_SECONDS = 0.25
 _BANK_SUFFIX_RE = re.compile(r"\s*(?:bank\s*[12]|b[12])$", re.IGNORECASE)
 
 
+@lru_cache(maxsize=32)
 def _mono_font(px: int, *, bold: bool = False) -> QFont:
     font = QFont(MONO_FONT_FAMILIES[0])
     font.setStyleHint(QFont.StyleHint.Monospace)
@@ -66,51 +68,69 @@ class _SignalRowDelegate(QStyledItemDelegate):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._theme: ThemeTokens = DARK_THEME
+        self._divider_pen = QPen(QColor(DARK_THEME.thin), 1.0)
+        self._alert_color = QColor(DARK_THEME.red)
+        self._cyan_color = QColor(DARK_THEME.cyan)
+        self._spark_col: int = -1
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
+        self._divider_pen = QPen(QColor(theme.thin), 1.0)
+        self._alert_color = QColor(theme.red)
+        self._cyan_color = QColor(theme.cyan)
+
+    def set_spark_col(self, col: int) -> None:
+        self._spark_col = int(col)
 
     def paint(self, painter: QPainter, option, index) -> None:
         super().paint(painter, option, index)
-        t = self._theme
         rect = option.rect
+        col = index.column()
 
-        painter.save()
-        painter.setPen(QPen(QColor(t.thin), 1.0))
+        painter.setPen(self._divider_pen)
         painter.drawLine(rect.left(), rect.bottom(), rect.right(), rect.bottom())
 
-        if index.column() == 0 and index.data(ALERT_ROLE):
-            painter.fillRect(rect.left(), rect.top(), 2, rect.height(), QColor(t.red))
+        if col == 0 and index.data(ALERT_ROLE):
+            painter.fillRect(rect.left(), rect.top(), 2, rect.height(), self._alert_color)
 
-        series = index.data(SPARKLINE_ROLE)
-        if series and len(series) >= 2:
-            finite = [v for v in series if v is not None and math.isfinite(v)]
-            if len(finite) >= 2:
-                color = index.data(COLOR_ROLE)
-                qcol = color if isinstance(color, QColor) else QColor(t.cyan)
-                lo = min(finite)
-                hi = max(finite)
-                span = (hi - lo) if hi > lo else 1.0
-                srect = QRectF(rect.adjusted(4, 3, -4, -3))
-                if srect.width() > 4 and srect.height() > 4:
-                    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                    painter.setPen(QPen(qcol, 1.3))
-                    path = QPainterPath()
-                    started = False
-                    n = len(series)
-                    for idx, val in enumerate(series):
-                        if val is None or not math.isfinite(val):
-                            started = False
-                            continue
-                        x = srect.left() + (idx / max(1, n - 1)) * srect.width()
-                        y = srect.bottom() - ((val - lo) / span) * srect.height()
-                        if not started:
-                            path.moveTo(x, y)
-                            started = True
-                        else:
-                            path.lineTo(x, y)
-                    painter.drawPath(path)
-        painter.restore()
+        if col == self._spark_col:
+            series = index.data(SPARKLINE_ROLE)
+            if series and len(series) >= 2:
+                lo = math.inf
+                hi = -math.inf
+                cnt = 0
+                for v in series:
+                    if v is not None and v == v:
+                        if v < lo:
+                            lo = v
+                        if v > hi:
+                            hi = v
+                        cnt += 1
+                if cnt >= 2:
+                    color = index.data(COLOR_ROLE)
+                    qcol = color if isinstance(color, QColor) else self._cyan_color
+                    span = (hi - lo) if hi > lo else 1.0
+                    srect = QRectF(rect.adjusted(4, 3, -4, -3))
+                    if srect.width() > 4 and srect.height() > 4:
+                        painter.save()
+                        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                        painter.setPen(QPen(qcol, 1.3))
+                        pts: list[QPointF] = []
+                        n = len(series)
+                        inv_n = srect.width() / max(1, n - 1)
+                        inv_span = srect.height() / span
+                        left = srect.left()
+                        bottom = srect.bottom()
+                        for idx, val in enumerate(series):
+                            if val is None or val != val:
+                                if len(pts) >= 2:
+                                    painter.drawPolyline(QPolygonF(pts))
+                                pts.clear()
+                                continue
+                            pts.append(QPointF(left + idx * inv_n, bottom - (val - lo) * inv_span))
+                        if len(pts) >= 2:
+                            painter.drawPolyline(QPolygonF(pts))
+                        painter.restore()
 
 
 class ChannelTableWidgetCard(WidgetCardBase):
@@ -446,6 +466,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
         headers_list.append("Unit")
 
         headers = tuple(headers_list)
+        self._delegate.set_spark_col(headers.index("Trend") if "Trend" in headers else -1)
         show_header = paired or show_minmax or show_mean or show_spark
         self._configure_columns(headers, show_header=show_header)
 

@@ -376,16 +376,19 @@ class DashboardController(
         decoder_profile = getattr(decoder, "profile", None)
         workspace = dashboard_settings.effective_workspace(self.settings)
         virtuals = workspace.virtuals if workspace is not None else ()
-        if decoder_profile is not None:
-            base_catalog = dashboard_channels.ChannelCatalog.from_profile(decoder_profile)
-            self.virtual_engine = dashboard_virtuals.VirtualEngine(
-                base_catalog,
-                virtuals,
-            )
-            self.catalog = self.virtual_engine.catalog
-        else:
-            self.catalog = None
-            self.virtual_engine = None
+        catalog_sig = (id(decoder_profile) if decoder_profile is not None else 0, virtuals)
+        if catalog_sig != getattr(self, "_workspace_catalog_sig", None):
+            self._workspace_catalog_sig = catalog_sig
+            if decoder_profile is not None:
+                base_catalog = dashboard_channels.ChannelCatalog.from_profile(decoder_profile)
+                self.virtual_engine = dashboard_virtuals.VirtualEngine(
+                    base_catalog,
+                    virtuals,
+                )
+                self.catalog = self.virtual_engine.catalog
+            else:
+                self.catalog = None
+                self.virtual_engine = None
         ranges: list[tuple[float, float]] = list(DEFAULT_RANGES)
         if workspace is not None:
             for tab in workspace.tabs:

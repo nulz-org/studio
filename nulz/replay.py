@@ -36,6 +36,7 @@ from tools.can_dashboard.events import (
 from tools.can_dashboard.sources import SourceStatus
 from tools.can_dashboard.model import (
     OBSERVED_IDS,
+    _STOCK_FIELD_KEYS,
     DashboardModel,
     DriveObserver,
     FrameRecord,
@@ -145,8 +146,8 @@ class ReplaySeries:
                 raw_slices[key] = [None] * n
             else:
                 raw_slices[key] = [
-                    None if math.isnan(col[idx]) else float(col[idx])
-                    for idx in range(lo, hi)
+                    v if v == v else None
+                    for v in col[lo:hi]
                 ]
 
         series: dict[str, tuple[float | None, ...]] = {}
@@ -599,6 +600,8 @@ def build_analysis(
     series_times = array("d")
     page_configs = array("h")
     columns: dict[str, array] = {}
+    col_items: list[tuple[str, array]] = []
+    nan = math.nan
 
     def _record_row(sample_time: float) -> None:
         numeric = replay_model.numeric_values()
@@ -606,36 +609,103 @@ def build_analysis(
         series_times.append(sample_time)
         cfg = replay_model.page_configuration_id
         page_configs.append(-1 if cfg is None else int(cfg))
-        for key, col in columns.items():
-            val = numeric.get(key)
-            col.append(math.nan if val is None else val)
-        for key, val in numeric.items():
-            if key not in columns:
-                col = array("f", [math.nan] * sample_index)
+        num_get = numeric.get
+        matched = 0
+        for key, col in col_items:
+            val = num_get(key)
+            if val is None:
+                col.append(nan)
+            else:
                 col.append(val)
-                columns[key] = col
+                matched += 1
+        if matched < len(numeric):
+            for key, val in numeric.items():
+                if key not in columns:
+                    col = array("f", [nan] * sample_index)
+                    col.append(val)
+                    columns[key] = col
+                    col_items.append((key, col))
 
     is_record = isinstance(timeline, RecordTimeline)
     last_stock_sample = -math.inf
     saw_snapshot = False
-    for index in range(len(timeline)):
-        t = timeline.times[index]
-        item = timeline.item(index, t)
-        if is_record:
-            snap = replay_model.process_record(item, t)
-        else:
-            snap = replay_model.process_frame(item, t)
-        if snap is not None:
-            saw_snapshot = True
-            auto_events.extend(detector.observe(t, replay_model))
-            _record_row(t)
-        elif not saw_snapshot and (t - last_stock_sample) >= 0.02:
-            # Capture stock-only traces (e.g. TRC without telemetry frames).
-            numeric = replay_model.numeric_values()
-            if numeric:
-                last_stock_sample = t
-                auto_events.extend(detector.observe(t, replay_model))
+    times = timeline.times
+    total = len(times)
+    if is_record:
+        tl_cols = timeline.columns
+        tick_col = tl_cols.get("tick16")
+        verified_col = tl_cols.get("schema_verified")
+        profile_col = tl_cols.get("profile_id")
+        speed_col = tl_cols.get("vehicle_speed_kmh")
+        rpm_col = tl_cols.get("stock_rpm")
+        gear_col = tl_cols.get("gear_raw")
+        tcm_gear_col = tl_cols.get("tcm_gear")
+        ascd_col = tl_cols.get("ascd_button_raw")
+        dash_col = tl_cols.get("dashboard_state_raw")
+        stock_cols = tuple(
+            (key, tl_cols[key])
+            for key in _STOCK_FIELD_KEYS
+            if key in tl_cols
+        )
+        field_cols = tuple(
+            (name, tl_cols[name])
+            for name in replay_model._field_names
+            if name in tl_cols
+        )
+        proc_cols = replay_model.process_record_columns
+        det_obs = detector.observe
+        for index in range(total):
+            t = times[index]
+            snap = proc_cols(
+                t,
+                index,
+                tick_col=tick_col,
+                verified_col=verified_col,
+                profile_col=profile_col,
+                speed_col=speed_col,
+                rpm_col=rpm_col,
+                gear_col=gear_col,
+                tcm_gear_col=tcm_gear_col,
+                ascd_col=ascd_col,
+                dash_col=dash_col,
+                stock_cols=stock_cols,
+                field_cols=field_cols,
+                now=t,
+            )
+            if snap is not None:
+                saw_snapshot = True
+                ev = det_obs(t, replay_model)
+                if ev:
+                    auto_events.extend(ev)
                 _record_row(t)
+            elif not saw_snapshot and (t - last_stock_sample) >= 0.02:
+                numeric = replay_model.numeric_values()
+                if numeric:
+                    last_stock_sample = t
+                    ev = det_obs(t, replay_model)
+                    if ev:
+                        auto_events.extend(ev)
+                    _record_row(t)
+    else:
+        for index in range(total):
+            t = times[index]
+            item = timeline.item(index, t)
+            snap = replay_model.process_frame(item, t)
+            if snap is not None:
+                saw_snapshot = True
+                ev = detector.observe(t, replay_model)
+                if ev:
+                    auto_events.extend(ev)
+                _record_row(t)
+            elif not saw_snapshot and (t - last_stock_sample) >= 0.02:
+                # Capture stock-only traces (e.g. TRC without telemetry frames).
+                numeric = replay_model.numeric_values()
+                if numeric:
+                    last_stock_sample = t
+                    ev = detector.observe(t, replay_model)
+                    if ev:
+                        auto_events.extend(ev)
+                    _record_row(t)
 
     gaps = detect_gaps(series_times)
     return tuple(auto_events), ReplaySeries(series_times, columns, gaps, page_configs)

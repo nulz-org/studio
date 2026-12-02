@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import math
 import re
 
@@ -23,6 +24,7 @@ from tools.can_dashboard.workspace import WidgetSpec
 _CH_NUM_RE = re.compile(r"\bch\s*(\d+)\b", re.IGNORECASE)
 
 
+@lru_cache(maxsize=32)
 def _mono_font(px: int, *, bold: bool = False) -> QFont:
     font = QFont(MONO_FONT_FAMILIES[0])
     font.setStyleHint(QFont.StyleHint.Monospace)
@@ -117,7 +119,6 @@ class _BarsCanvas(QWidget):
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         t = self._theme
         w, h = self.width(), self.height()
         painter.fillRect(self.rect(), QColor(t.surface))

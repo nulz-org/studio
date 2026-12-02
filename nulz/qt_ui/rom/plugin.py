@@ -354,7 +354,7 @@ class RomWorkbenchPlugin:
 
     def set_compare_view(self, mode: TableViewMode) -> None:
         self._compare_view = mode
-        for card in self.window.workspace_area.canvas.cards():
+        for card in self.window.workspace_area.canvas.all_cards():
             if isinstance(card, (Rom3DWidgetCard, Rom2DWidgetCard)):
                 card.set_view_mode(mode)
         self.window._sync_menu_states()

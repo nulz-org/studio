@@ -32,11 +32,14 @@ class NoFocusRectStyle(QProxyStyle):
         super().drawPrimitive(element, option, painter, widget)
 
 
+_TOOLTIP_EVENT = QEvent.Type.ToolTip
+
+
 class ElidedToolTipFilter(QObject):
     """Show full text as a tooltip whenever hovering an elided or clipped label/button/item."""
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
-        if event.type() != QEvent.Type.ToolTip or not isinstance(obj, QWidget):
+        if event.type() != _TOOLTIP_EVENT or not isinstance(obj, QWidget):
             return False
         # Never intercept tooltip events targeting Qt's own QTipLabel popup (avoids macOS recursion/crash).
         if bool(obj.windowFlags() & Qt.WindowType.ToolTip) or obj.metaObject().className() == "QTipLabel":
@@ -85,9 +88,7 @@ class ElidedToolTipFilter(QObject):
 
 
 def install_app_polish(app: QApplication) -> None:
-    """Install the no-focus-rect proxy style and global elided-text tooltip filter once."""
-    if not isinstance(app.style(), NoFocusRectStyle):
-        app.setStyle(NoFocusRectStyle(app.style()))
+    """Install the global elided-text tooltip filter once (focus outlines are suppressed via QSS)."""
     if not app.property("_vq_elided_tooltip_installed"):
         flt = ElidedToolTipFilter(app)
         app.installEventFilter(flt)
@@ -308,7 +309,7 @@ QDialog QGroupBox {{
 QDialog QLabel {{
     background-color: transparent;
 }}
-*:focus {{
+*:focus, QAbstractItemView, QPushButton, QToolButton, QCheckBox, QRadioButton, QComboBox {{
     outline: none;
 }}
 QWidget {{

@@ -93,6 +93,7 @@ class WorkspaceGridCanvas(QWidget):
     color_pick_requested = Signal(str)
     plot_seek_requested = Signal(float)
     add_widget_requested = Signal()
+    selection_changed = Signal(object)
 
     def __init__(
         self,
@@ -107,6 +108,7 @@ class WorkspaceGridCanvas(QWidget):
         self._cols = GRID_MIN_COLS
         self._widgets: list[WidgetSpec] = []
         self._cards: dict[str, WidgetCardBase] = {}
+        self._cached_cards: dict[str, WidgetCardBase] = {}
         self._selected_id: str | None = None
         self._drop_handlers: dict[str, Callable[[bytes, int, int], None]] = {}
 
@@ -159,64 +161,101 @@ class WorkspaceGridCanvas(QWidget):
         self._cols = new_cols
         self._relayout_cards()
 
-    def set_widgets(self, widgets: tuple[WidgetSpec, ...]) -> None:
+    def set_widgets(
+        self,
+        widgets: tuple[WidgetSpec, ...],
+        *,
+        valid_ids: set[str] | None = None,
+    ) -> None:
         self._widgets = list(widgets)
         keep_ids = {w.id for w in widgets}
-        for wid in list(self._cards):
-            if wid not in keep_ids:
-                card = self._cards.pop(wid)
-                card.hide()
-                card.setParent(None)
-                card.deleteLater()
-        for spec in widgets:
-            existing = self._cards.get(spec.id)
-            if existing is not None and existing.spec.type == spec.type:
-                existing.update_spec(spec)
-                continue
-            if existing is not None:
-                existing.hide()
-                existing.setParent(None)
-                existing.deleteLater()
-            card = self._factory_registry.create(spec, self)
-            card.set_theme(self._theme)
-            card.move_started.connect(self._on_move_started)
-            card.move_updated.connect(self._on_move_updated)
-            card.move_finished.connect(self._on_drag_finished)
-            card.resize_started.connect(self._on_resize_started)
-            card.resize_updated.connect(self._on_resize_updated)
-            card.resize_finished.connect(self._on_drag_finished)
-            card.edit_requested.connect(self.edit_widget_requested.emit)
-            card.duplicate_requested.connect(self.duplicate_widget_requested.emit)
-            card.remove_requested.connect(self.remove_widget_requested.emit)
-            card.quick_close_requested.connect(self.quick_close_widget_requested.emit)
-            card.selected_changed.connect(self.select_widget)
-            card.channel_dropped.connect(self.channel_dropped_on_widget.emit)
-            card.options_updated.connect(self.widget_options_updated.emit)
-            card.type_change_requested.connect(self.widget_type_change_requested.emit)
-            card.color_pick_requested.connect(self.color_pick_requested.emit)
-            if hasattr(card, "seek_requested"):
-                card.seek_requested.connect(self.plot_seek_requested.emit)
-            card.show()
-            self._cards[spec.id] = card
-        if self._selected_id not in keep_ids:
-            self._selected_id = None
-        self._cols = grid_cols_for(self._widgets, min_cols=GRID_MIN_COLS)
-        self._relayout_cards()
+        retain_ids = keep_ids if valid_ids is None else (valid_ids | keep_ids)
+        self.setUpdatesEnabled(False)
+        try:
+            for wid in list(self._cards):
+                if wid not in keep_ids:
+                    card = self._cards.pop(wid)
+                    card.hide()
+                    if wid in retain_ids:
+                        self._cached_cards[wid] = card
+                    else:
+                        card.setParent(None)
+                        card.deleteLater()
+            for wid in list(self._cached_cards):
+                if wid not in retain_ids:
+                    card = self._cached_cards.pop(wid)
+                    card.hide()
+                    card.setParent(None)
+                    card.deleteLater()
+            for spec in widgets:
+                existing = self._cards.get(spec.id)
+                reused_from_cache = False
+                if existing is None:
+                    existing = self._cached_cards.pop(spec.id, None)
+                    reused_from_cache = existing is not None
+                if existing is not None and existing.spec.type == spec.type:
+                    if getattr(existing, "_theme", None) is not self._theme:
+                        existing.set_theme(self._theme)
+                    existing.update_spec(spec)
+                    if reused_from_cache or existing.isHidden():
+                        existing.show()
+                    self._cards[spec.id] = existing
+                    continue
+                if existing is not None:
+                    existing.hide()
+                    existing.setParent(None)
+                    existing.deleteLater()
+                card = self._factory_registry.create(spec, self)
+                card.set_theme(self._theme)
+                card.move_started.connect(self._on_move_started)
+                card.move_updated.connect(self._on_move_updated)
+                card.move_finished.connect(self._on_drag_finished)
+                card.resize_started.connect(self._on_resize_started)
+                card.resize_updated.connect(self._on_resize_updated)
+                card.resize_finished.connect(self._on_drag_finished)
+                card.edit_requested.connect(self.edit_widget_requested.emit)
+                card.duplicate_requested.connect(self.duplicate_widget_requested.emit)
+                card.remove_requested.connect(self.remove_widget_requested.emit)
+                card.quick_close_requested.connect(self.quick_close_widget_requested.emit)
+                card.selected_changed.connect(self.select_widget)
+                card.channel_dropped.connect(self.channel_dropped_on_widget.emit)
+                card.options_updated.connect(self.widget_options_updated.emit)
+                card.type_change_requested.connect(self.widget_type_change_requested.emit)
+                card.color_pick_requested.connect(self.color_pick_requested.emit)
+                if hasattr(card, "seek_requested"):
+                    card.seek_requested.connect(self.plot_seek_requested.emit)
+                card.show()
+                self._cards[spec.id] = card
+            prev_selected = self._selected_id
+            if self._selected_id not in keep_ids:
+                self._selected_id = None
+            self._cols = grid_cols_for(self._widgets, min_cols=GRID_MIN_COLS)
+            self._relayout_cards()
+        finally:
+            self.setUpdatesEnabled(True)
+        if prev_selected != self._selected_id:
+            self.selection_changed.emit(self._selected_id)
 
     def select_widget(
         self, widget_id: str | None, *, scroll_into_view: bool = False
     ) -> None:
+        changed = widget_id != self._selected_id
         self._selected_id = widget_id
         for wid, card in self._cards.items():
             card.set_selected(wid == widget_id)
         if scroll_into_view and widget_id and widget_id in self._cards:
             self._scroll_area.ensureWidgetVisible(self._cards[widget_id])
+        if changed:
+            self.selection_changed.emit(self._selected_id)
 
     def card(self, widget_id: str) -> WidgetCardBase | None:
         return self._cards.get(widget_id)
 
     def cards(self) -> tuple[WidgetCardBase, ...]:
         return tuple(self._cards.values())
+
+    def all_cards(self) -> tuple[WidgetCardBase, ...]:
+        return (*self._cards.values(), *self._cached_cards.values())
 
     def refresh_all(self, ctx: WidgetRenderContext) -> None:
         for card in self._cards.values():
@@ -708,16 +747,17 @@ class WorkspaceArea(QWidget):
     def sync_workspace(self, workspace: Workspace) -> None:
         self.tab_bar.set_tabs(workspace.tabs, workspace.active_tab_id)
         active = workspace.active_tab
+        valid_ids = {w.id for tab in workspace.tabs for w in tab.widgets}
         if active is None:
             self._empty_tab_active = False
             self.empty_tab_banner.hide()
             self.scroll.hide()
             self.empty_state.show()
-            self.canvas.set_widgets(())
+            self.canvas.set_widgets((), valid_ids=valid_ids)
         else:
             self.empty_state.hide()
             self.scroll.show()
-            self.canvas.set_widgets(active.widgets)
+            self.canvas.set_widgets(active.widgets, valid_ids=valid_ids)
             self.canvas.set_viewport_width(self.scroll.viewport().width())
             self._empty_tab_active = len(active.widgets) == 0
             if self._empty_tab_active:

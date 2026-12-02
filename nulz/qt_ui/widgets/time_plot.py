@@ -8,7 +8,7 @@ import math
 import time
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
 from tools.can_dashboard.channels import parse_numeric
@@ -72,13 +72,20 @@ class _TimePlotCanvas(QWidget):
         self._replay_pos: float | None = None
         self._hover_pos: QPointF | None = None
         self._pane_rects: list[QRectF] = []
+        self._pane_bounds_list: list[dict[str, tuple[float, float]]] = []
+        self._left_pad: float = 46.0
         self._legend_hits: list[tuple[QRectF, str]] = []
         self._dec_cache_win_id: int = 0
         self._dec_cache: dict[tuple[str, int], tuple[tuple[float, ...], tuple[float | None, ...]]] = {}
         self._bounds_cache: dict[tuple[str, ...], tuple[float, float]] = {}
+        self._static_pixmap: QPixmap | None = None
+        self._static_key: tuple | None = None
+        self._last_state_sig: tuple | None = None
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
+        self._static_key = None
+        self._last_state_sig = None
         self.update()
 
     def set_state(
@@ -98,6 +105,22 @@ class _TimePlotCanvas(QWidget):
         replay_pos: float | None,
     ) -> None:
         win_id = id(window)
+        norm_y = y_mode if y_mode in ("auto", "dual", "normalized") else "auto"
+        latest_dict = dict(latest or {})
+        state_sig = (
+            win_id,
+            panes,
+            norm_y,
+            bool(replay_active),
+            None if replay_pos is None else round(float(replay_pos), 3),
+            tuple((k, latest_dict.get(k, "")) for p in panes for k in p),
+            tuple((k, inactive.get(k, "")) for p in panes for k in p),
+            tuple((k, colors[k].rgba() if k in colors else 0) for p in panes for k in p),
+            tuple((k, thresholds.get(k, ())) for p in panes for k in p),
+        )
+        if state_sig == self._last_state_sig:
+            return
+        self._last_state_sig = state_sig
         if win_id != self._dec_cache_win_id:
             self._dec_cache_win_id = win_id
             self._dec_cache.clear()
@@ -108,10 +131,10 @@ class _TimePlotCanvas(QWidget):
         self._labels = labels
         self._units = units
         self._digits = digits
-        self._latest = dict(latest or {})
+        self._latest = latest_dict
         self._inactive = inactive
         self._thresholds = thresholds
-        self._y_mode = y_mode if y_mode in ("auto", "dual", "normalized") else "auto"
+        self._y_mode = norm_y
         self._replay_active = replay_active
         self._replay_pos = replay_pos
         self.update()
@@ -169,20 +192,35 @@ class _TimePlotCanvas(QWidget):
         self._bounds_cache[keys] = res
         return res
 
-    def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
+    def _ensure_static_pixmap(self, w: int, h: int) -> QPixmap:
+        dpr = max(1.0, float(self.devicePixelRatioF()))
         t = self._theme
-        w, h = self.width(), self.height()
-        painter.fillRect(self.rect(), QColor(t.cell))
-        self._pane_rects = []
-        self._legend_hits = []
-        if not self._panes or w <= 24 or h <= 24:
-            painter.setPen(QColor(t.muted))
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Drop channels here to plot")
-            painter.end()
-            return
-
         win = self._window
+        static_key = (
+            id(win),
+            w,
+            h,
+            round(dpr, 2),
+            t.name,
+            self._panes,
+            self._y_mode,
+            tuple((k, self._latest.get(k, "")) for p in self._panes for k in p),
+            tuple((k, self._inactive.get(k, "")) for p in self._panes for k in p),
+            tuple((k, self._colors[k].rgba() if k in self._colors else 0) for p in self._panes for k in p),
+            tuple((k, self._thresholds.get(k, ())) for p in self._panes for k in p),
+        )
+        if self._static_pixmap is not None and self._static_key == static_key:
+            return self._static_pixmap
+
+        pm = QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(QColor(t.cell))
+
+        painter = QPainter(pm)
+        self._pane_rects = []
+        self._pane_bounds_list = []
+        self._legend_hits = []
+
         pane_count = len(self._panes)
         bottom_axis_h = 16.0
         pane_gap = 6.0
@@ -225,12 +263,16 @@ class _TimePlotCanvas(QWidget):
 
         left_pad = max(46.0, float(max_left_w) + 14.0)
         right_pad = max(44.0, float(max_right_w) + 12.0) if self._y_mode == "dual" else 10.0
+        self._left_pad = left_pad
+        self._pane_bounds_list = pane_bounds_list
 
-        hover_time: float | None = None
-        hover_x: float | None = None
-        hover_idx: int | None = None
-        hover_pane_idx: int | None = None
-        hover_y: float | None = None
+        rule_pen = QPen(QColor(t.plot_rule), 0.9)
+        red_dash_pen = QPen(QColor(t.red), 1.1, Qt.PenStyle.DashLine)
+        gap_col = QColor(t.amber)
+        gap_col.setAlpha(36)
+        axis_col = QColor(t.wb_axis)
+        amber_col = QColor(t.amber)
+        cyan_col = QColor(t.cyan)
 
         for p_idx, pane_keys in enumerate(self._panes):
             top_y = 2.0 + p_idx * (pane_total_h + pane_gap)
@@ -242,31 +284,15 @@ class _TimePlotCanvas(QWidget):
             )
             self._pane_rects.append(plot_rect)
 
-            if self._hover_pos is not None:
-                if plot_rect.left() <= self._hover_pos.x() <= plot_rect.right():
-                    if hover_time is None:
-                        hover_x = self._hover_pos.x()
-                        hover_time = self._x_to_time(hover_x, plot_rect)
-                        if win is not None and win.times:
-                            idx = bisect_left(win.times, hover_time)
-                            if idx >= len(win.times):
-                                idx = len(win.times) - 1
-                            elif idx > 0 and abs(win.times[idx - 1] - hover_time) < abs(win.times[idx] - hover_time):
-                                idx -= 1
-                            hover_idx = idx
-                    if plot_rect.top() <= self._hover_pos.y() <= plot_rect.bottom():
-                        hover_pane_idx = p_idx
-                        hover_y = self._hover_pos.y()
-
-            # Clickable prototype legend row above pane: line swatch + name + live readout, unit on right.
+            # Clickable legend row above pane: line swatch + name + live readout, unit on right.
             pane_units = list(dict.fromkeys(self._units.get(k, "") for k in pane_keys if self._units.get(k, "")))
             unit_tag = " / ".join(pane_units[:2])
             unit_reserve = 0.0
             if unit_tag:
                 painter.setFont(font_axis)
-                uw = painter.fontMetrics().horizontalAdvance(unit_tag)
+                uw = axis_fm.horizontalAdvance(unit_tag)
                 unit_reserve = uw + 10.0
-                painter.setPen(QColor(t.wb_axis))
+                painter.setPen(axis_col)
                 painter.drawText(
                     QRectF(plot_rect.right() - uw - 2.0, top_y, uw + 2.0, legend_h),
                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
@@ -276,7 +302,7 @@ class _TimePlotCanvas(QWidget):
             lx = left_pad
             max_lx = plot_rect.right() - unit_reserve - 4.0
             for key in pane_keys:
-                col = self._colors.get(key, QColor(t.cyan))
+                col = self._colors.get(key, cyan_col)
                 lbl = self._labels.get(key, key)
                 is_inact = key in self._inactive
                 val_str = f"N/A ({self._inactive[key]})" if is_inact else self._latest.get(key, "")
@@ -290,13 +316,12 @@ class _TimePlotCanvas(QWidget):
                 if lx > left_pad and hit_rect.right() > max_lx:
                     break
 
-                # Prototype 14x2px horizontal trace line swatch.
                 painter.setPen(QPen(col, 2.0))
                 cy = top_y + legend_h * 0.5
                 painter.drawLine(QPointF(lx, cy), QPointF(lx + 14.0, cy))
 
                 painter.setFont(font_leg)
-                painter.setPen(QColor(t.amber if is_inact else col))
+                painter.setPen(amber_col if is_inact else col)
                 painter.drawText(
                     QRectF(lx + 18.0, top_y, lw + 4.0, legend_h),
                     Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
@@ -304,7 +329,7 @@ class _TimePlotCanvas(QWidget):
                 )
                 if val_str:
                     painter.setFont(font_leg_val)
-                    painter.setPen(QColor(t.amber if is_inact else col))
+                    painter.setPen(amber_col if is_inact else col)
                     painter.drawText(
                         QRectF(lx + 18.0 + lw + 5.0, top_y, vw + 4.0, legend_h),
                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
@@ -313,38 +338,41 @@ class _TimePlotCanvas(QWidget):
                 self._legend_hits.append((hit_rect, key))
                 lx += item_w + 14.0
 
-            # Pane border & subtle horizontal + vertical grid (prototype .plot-grid).
-            painter.setPen(QPen(QColor(t.plot_rule), 0.9))
+            # Pane border & subtle horizontal + vertical grid.
+            painter.setPen(rule_pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(plot_rect)
+            p_left = plot_rect.left()
+            p_right = plot_rect.right()
+            p_top = plot_rect.top()
+            p_bottom = plot_rect.bottom()
+            p_w = plot_rect.width()
+            p_h = plot_rect.height()
             for frac in (0.25, 0.5, 0.75):
-                gy = plot_rect.top() + frac * plot_rect.height()
-                painter.drawLine(QPointF(plot_rect.left(), gy), QPointF(plot_rect.right(), gy))
-                gx = plot_rect.left() + frac * plot_rect.width()
-                painter.drawLine(QPointF(gx, plot_rect.top()), QPointF(gx, plot_rect.bottom()))
+                gy = p_top + frac * p_h
+                painter.drawLine(QPointF(p_left, gy), QPointF(p_right, gy))
+                gx = p_left + frac * p_w
+                painter.drawLine(QPointF(gx, p_top), QPointF(gx, p_bottom))
 
             if win is None:
                 continue
 
             # Gap shading.
-            gap_col = QColor(t.amber)
-            gap_col.setAlpha(36)
             for g0, g1 in win.gaps:
                 gx0 = self._time_to_x(g0, plot_rect)
                 gx1 = self._time_to_x(g1, plot_rect)
                 if gx1 > gx0:
-                    painter.fillRect(QRectF(gx0, plot_rect.top(), gx1 - gx0, plot_rect.height()), gap_col)
+                    painter.fillRect(QRectF(gx0, p_top, gx1 - gx0, p_h), gap_col)
 
-            # Use precomputed Y bounds per channel according to y_mode.
             bounds_by_key = pane_bounds_list[p_idx]
 
-            # Draw Y axis ticks (3 ticks when tall, 2 ticks when compact so labels never overlap).
+            # Y axis ticks.
             painter.setFont(font_axis)
-            painter.setPen(QColor(t.wb_axis))
-            compact_y = plot_rect.height() < 42.0
+            painter.setPen(axis_col)
+            compact_y = p_h < 42.0
             if self._y_mode == "normalized":
-                ticks_norm = (("100%", plot_rect.top()), ("0%", plot_rect.bottom())) if compact_y else (
-                    ("100%", plot_rect.top()), ("50%", plot_rect.center().y()), ("0%", plot_rect.bottom())
+                ticks_norm = (("100%", p_top), ("0%", p_bottom)) if compact_y else (
+                    ("100%", p_top), ("50%", plot_rect.center().y()), ("0%", p_bottom)
                 )
                 for txt, ypos in ticks_norm:
                     painter.drawText(
@@ -356,8 +384,8 @@ class _TimePlotCanvas(QWidget):
                 l_lo, l_hi = bounds_by_key[pane_keys[0]]
                 l_span = l_hi - l_lo
                 l_mid = (l_lo + l_hi) * 0.5
-                l_ticks = ((l_hi, plot_rect.top()), (l_lo, plot_rect.bottom())) if compact_y else (
-                    (l_hi, plot_rect.top()), (l_mid, plot_rect.center().y()), (l_lo, plot_rect.bottom())
+                l_ticks = ((l_hi, p_top), (l_lo, p_bottom)) if compact_y else (
+                    (l_hi, p_top), (l_mid, plot_rect.center().y()), (l_lo, p_bottom)
                 )
                 for val, ypos in l_ticks:
                     painter.drawText(
@@ -369,22 +397,18 @@ class _TimePlotCanvas(QWidget):
                     r_lo, r_hi = bounds_by_key[pane_keys[1]]
                     r_span = r_hi - r_lo
                     r_mid = (r_lo + r_hi) * 0.5
-                    r_ticks = ((r_hi, plot_rect.top()), (r_lo, plot_rect.bottom())) if compact_y else (
-                        (r_hi, plot_rect.top()), (r_mid, plot_rect.center().y()), (r_lo, plot_rect.bottom())
+                    r_ticks = ((r_hi, p_top), (r_lo, p_bottom)) if compact_y else (
+                        (r_hi, p_top), (r_mid, plot_rect.center().y()), (r_lo, p_bottom)
                     )
                     for val, ypos in r_ticks:
                         painter.drawText(
-                            QRectF(plot_rect.right() + 5, ypos - 6, right_pad - 6, 12),
+                            QRectF(p_right + 5, ypos - 6, right_pad - 6, 12),
                             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                             _fmt_axis_val(val, r_span),
                         )
 
-            # Draw traces using pixel-column min/max decimation with precomputed linear factors.
-            max_pts = max(32, int(plot_rect.width()) * 2)
-            p_left = plot_rect.left()
-            p_w = plot_rect.width()
-            p_bottom = plot_rect.bottom()
-            p_h = plot_rect.height()
+            # Draw traces using pixel-column min/max decimation and fast QPolygonF polylines.
+            max_pts = max(32, int(p_w))
             t0_win = win.t_start
             dt_win = win.t_end - t0_win
             inv_dt = (p_w / dt_win) if dt_win > 0.0 else 0.0
@@ -396,11 +420,10 @@ class _TimePlotCanvas(QWidget):
                 span = hi - lo if hi > lo else 1.0
                 inv_span = p_h / span
 
-                # Red dashed alert threshold lines.
                 for th in self._thresholds.get(key, ()):
                     if lo <= th <= hi:
                         ty = p_bottom - (th - lo) * inv_span
-                        painter.setPen(QPen(QColor(t.red), 1.1, Qt.PenStyle.DashLine))
+                        painter.setPen(red_dash_pen)
                         painter.drawLine(QPointF(p_left, ty), QPointF(p_left + p_w, ty))
 
                 if not vals or not win.times:
@@ -411,47 +434,115 @@ class _TimePlotCanvas(QWidget):
                     cached_dec = decimate_minmax(win.times, vals, max_pts)
                     self._dec_cache[dec_key] = cached_dec
                 dec_t, dec_v = cached_dec
-                path = QPainterPath()
-                started = False
-                isfinite = math.isfinite
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.setPen(QPen(self._colors.get(key, cyan_col), 1.6))
+                seg_pts: list[QPointF] = []
+                append_pt = seg_pts.append
                 for ts, val in zip(dec_t, dec_v):
-                    if val is None or not isfinite(val):
-                        started = False
+                    if val is None or val != val:
+                        if len(seg_pts) >= 2:
+                            painter.drawPolyline(QPolygonF(seg_pts))
+                        seg_pts.clear()
                         continue
                     dx = (ts - t0_win) * inv_dt
                     px = p_left + (0.0 if dx < 0.0 else (p_w if dx > p_w else dx))
                     dy = (val - lo) * inv_span
                     py = p_bottom - (0.0 if dy < 0.0 else (p_h if dy > p_h else dy))
-                    if not started:
-                        path.moveTo(px, py)
-                        started = True
-                    else:
-                        path.lineTo(px, py)
-                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                painter.setPen(QPen(self._colors.get(key, QColor(t.cyan)), 1.6))
-                painter.drawPath(path)
+                    append_pt(QPointF(px, py))
+                if len(seg_pts) >= 2:
+                    painter.drawPolyline(QPolygonF(seg_pts))
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
-            # Replay cursor line.
-            if self._replay_active and self._replay_pos is not None:
+        # Bottom time axis labels.
+        if win is not None and self._pane_rects:
+            last_rect = self._pane_rects[-1]
+            painter.setFont(font_axis)
+            painter.setPen(axis_col)
+            ticks = 5 if last_rect.width() >= 280 else 3
+            for i in range(ticks):
+                frac = i / max(1, ticks - 1)
+                ts = win.t_start + frac * (win.t_end - win.t_start)
+                tx = last_rect.left() + frac * last_rect.width()
+                if i == 0:
+                    painter.drawText(QRectF(tx, last_rect.bottom() + 2, 54, 14), Qt.AlignmentFlag.AlignLeft, _fmt_mmss(ts))
+                elif i == ticks - 1:
+                    painter.drawText(QRectF(tx - 54, last_rect.bottom() + 2, 54, 14), Qt.AlignmentFlag.AlignRight, _fmt_mmss(ts))
+                else:
+                    painter.drawText(QRectF(tx - 27, last_rect.bottom() + 2, 54, 14), Qt.AlignmentFlag.AlignCenter, _fmt_mmss(ts))
+
+        painter.end()
+        self._static_pixmap = pm
+        self._static_key = static_key
+        return pm
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        t = self._theme
+        w, h = self.width(), self.height()
+        if not self._panes or w <= 24 or h <= 24:
+            self._pane_rects = []
+            self._legend_hits = []
+            painter.fillRect(self.rect(), QColor(t.cell))
+            painter.setPen(QColor(t.muted))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Drop channels here to plot")
+            painter.end()
+            return
+
+        pm = self._ensure_static_pixmap(w, h)
+        painter.drawPixmap(0, 0, pm)
+
+        win = self._window
+        if win is None:
+            painter.end()
+            return
+
+        hover_time: float | None = None
+        hover_x: float | None = None
+        hover_idx: int | None = None
+        hover_pane_idx: int | None = None
+        hover_y: float | None = None
+        if self._hover_pos is not None:
+            hx = self._hover_pos.x()
+            hy = self._hover_pos.y()
+            for p_idx, plot_rect in enumerate(self._pane_rects):
+                if plot_rect.left() <= hx <= plot_rect.right():
+                    if hover_time is None:
+                        hover_x = hx
+                        hover_time = self._x_to_time(hx, plot_rect)
+                        if win.times:
+                            idx = bisect_left(win.times, hover_time)
+                            if idx >= len(win.times):
+                                idx = len(win.times) - 1
+                            elif idx > 0 and abs(win.times[idx - 1] - hover_time) < abs(win.times[idx] - hover_time):
+                                idx -= 1
+                            hover_idx = idx
+                    if plot_rect.top() <= hy <= plot_rect.bottom():
+                        hover_pane_idx = p_idx
+                        hover_y = hy
+
+        if self._replay_active and self._replay_pos is not None:
+            replay_pen = QPen(QColor(t.soft), 1.1, Qt.PenStyle.DashLine)
+            painter.setPen(replay_pen)
+            for plot_rect in self._pane_rects:
                 rx = self._time_to_x(self._replay_pos, plot_rect)
-                painter.setPen(QPen(QColor(t.soft), 1.1, Qt.PenStyle.DashLine))
                 painter.drawLine(QPointF(rx, plot_rect.top()), QPointF(rx, plot_rect.bottom()))
 
-            # Synchronized hover crosshair + horizontal rule + Y-axis badge + sample dots.
-            if hover_x is not None:
+        if hover_x is not None:
+            font_axis = _mono_font(10, bold=False)
+            cross_pen = QPen(QColor(t.cyan), 1.0, Qt.PenStyle.DashLine)
+            left_pad = self._left_pad
+            for p_idx, (pane_keys, plot_rect) in enumerate(zip(self._panes, self._pane_rects)):
+                bounds_by_key = self._pane_bounds_list[p_idx]
                 snap_x = (
                     self._time_to_x(win.times[hover_idx], plot_rect)
                     if (hover_idx is not None and win.times)
                     else hover_x
                 )
-                cross_pen = QPen(QColor(t.cyan), 1.0, Qt.PenStyle.DashLine)
                 painter.setPen(cross_pen)
                 painter.drawLine(QPointF(snap_x, plot_rect.top()), QPointF(snap_x, plot_rect.bottom()))
 
                 if hover_pane_idx == p_idx and hover_y is not None:
                     painter.drawLine(QPointF(plot_rect.left(), hover_y), QPointF(plot_rect.right(), hover_y))
-                    # Left Y-axis cyan value pill matching prototype crosshair readout.
                     frac_y = 1.0 - max(0.0, min(1.0, (hover_y - plot_rect.top()) / max(1.0, plot_rect.height())))
                     if self._y_mode == "normalized":
                         pill_txt = f"{frac_y * 100.0:.0f}%"
@@ -467,8 +558,8 @@ class _TimePlotCanvas(QWidget):
                     painter.setPen(QColor(t.text))
                     painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, pill_txt)
 
-                # Circular ring markers on each curve at the hovered timestamp.
                 if hover_idx is not None:
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
                     for key in pane_keys:
                         if key in self._inactive:
                             continue
@@ -476,7 +567,7 @@ class _TimePlotCanvas(QWidget):
                         if hover_idx >= len(vals):
                             continue
                         sval = vals[hover_idx]
-                        if sval is None or not math.isfinite(sval):
+                        if sval is None or sval != sval:
                             continue
                         lo, hi = bounds_by_key[key]
                         span = hi - lo if hi > lo else 1.0
@@ -486,27 +577,10 @@ class _TimePlotCanvas(QWidget):
                         painter.setBrush(QColor(t.cell))
                         painter.setPen(QPen(col, 1.8))
                         painter.drawEllipse(QPointF(snap_x, sy), 3.6, 3.6)
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
-        # Bottom time axis labels (5 evenly spaced MM:SS ticks like prototype .x-axis).
-        if win is not None and self._pane_rects:
-            last_rect = self._pane_rects[-1]
-            painter.setFont(font_axis)
-            painter.setPen(QColor(t.wb_axis))
-            ticks = 5 if last_rect.width() >= 280 else 3
-            for i in range(ticks):
-                frac = i / max(1, ticks - 1)
-                ts = win.t_start + frac * (win.t_end - win.t_start)
-                tx = last_rect.left() + frac * last_rect.width()
-                if i == 0:
-                    painter.drawText(QRectF(tx, last_rect.bottom() + 2, 54, 14), Qt.AlignmentFlag.AlignLeft, _fmt_mmss(ts))
-                elif i == ticks - 1:
-                    painter.drawText(QRectF(tx - 54, last_rect.bottom() + 2, 54, 14), Qt.AlignmentFlag.AlignRight, _fmt_mmss(ts))
-                else:
-                    painter.drawText(QRectF(tx - 27, last_rect.bottom() + 2, 54, 14), Qt.AlignmentFlag.AlignCenter, _fmt_mmss(ts))
-
-        # Floating hover tooltip with nearest values across all panes.
-        if hover_x is not None and hover_idx is not None and win is not None and win.times:
-            self._paint_hover_tooltip(painter, hover_x, hover_y, hover_idx, win)
+            if hover_idx is not None and win.times:
+                self._paint_hover_tooltip(painter, hover_x, hover_y, hover_idx, win)
 
         painter.end()
 
@@ -745,12 +819,15 @@ class TimePlotWidgetCard(WidgetCardBase):
         all_keys = tuple(dict.fromkeys(k for pane in panes for k in pane))
         window_s = float(self.spec.options.get("windowSeconds", 30.0))
         hist_ver = getattr(ctx.controller.history, "version", None)
-        replay_pos = ctx.controller.player.position if ctx.controller.player is not None else None
+        player = ctx.controller.player
+        replay_pos = player.position if player is not None else None
+        replay_playing = bool(player is not None and player.playing)
         win_key = (all_keys, window_s, hist_ver, replay_pos, ctx.replay_active)
         now_mono = time.monotonic()
+        streaming = (not ctx.replay_active) or replay_playing
         if (
             self._cached_window is not None
-            and not ctx.replay_active
+            and streaming
             and self._last_win_key is not None
             and self._last_win_key[:2] == win_key[:2]
             and (now_mono - self._last_refresh_at) < 0.032
