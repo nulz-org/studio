@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from collections import deque
 from datetime import datetime
 import logging
 from pathlib import Path
-import queue
 import threading
 
-from tools.can_dashboard.model import FrameClock
+from tools.can_dashboard.model import FrameClock, FrameRecord
 
 
 LOG = logging.getLogger(__name__)
 # This bounds pending memory, not the length of a capture. Exhaustion ends the
 # raw recording visibly rather than dropping an old or new frame silently.
 BACKLOG_FRAMES = 65536
+BATCH_LIMIT = 512
+NOTIFY_BATCH = 64
+IO_BUFFER_BYTES = 65536
 
 
 def header(start_epoch):
@@ -33,7 +35,8 @@ def header(start_epoch):
 
 def row(number, elapsed, frame):
     prefix = f"{number:8d}) {elapsed * 1000:.6f}"
-    data = bytes(frame.data)
+    raw_data = frame.data
+    data = raw_data if type(raw_data) is bytes else bytes(raw_data)
     dlc = frame.dlc if frame.dlc is not None else len(data)
     if frame.is_error_frame:
         # TRC 1.1 status rows require exactly four status bytes. Preserve the
@@ -52,14 +55,17 @@ class RawLogWriter:
     """One disk worker, with nonblocking submission and stop requests.
 
     The final path is created exclusively by the worker and stays readable
-    after a crash or error. The worker drains accepted frames on normal stop;
-    a non-daemon thread also drains them when the window closes.
+    after a crash or error. The worker drains accepted frames in batches on
+    normal stop; a non-daemon thread also drains them when the window closes.
     """
 
     def __init__(self, output, start_epoch, *, backlog=BACKLOG_FRAMES, on_complete=None):
         self.output = Path(output)
         self.start_epoch = start_epoch
-        self.pending = queue.Queue(maxsize=backlog)
+        self._backlog = backlog
+        self._lock = threading.Lock()
+        self._wakeup = threading.Condition(self._lock)
+        self._pending: deque[tuple[FrameRecord, float]] = deque()
         self.finishing = threading.Event()
         self.done = threading.Event()
         self.error = None
@@ -71,17 +77,29 @@ class RawLogWriter:
     def append(self, frame, elapsed):
         if self.finishing.is_set():
             return
-        try:
-            self.pending.put_nowait((frame, elapsed))
-        except queue.Full:
-            self._fail("raw log backlog exhausted; capture is incomplete")
+        with self._lock:
+            if self.finishing.is_set():
+                return
+            size = len(self._pending)
+            if size >= self._backlog:
+                self.error = "raw log backlog exhausted; capture is incomplete"
+                self.finishing.set()
+                self._wakeup.notify_all()
+                return
+            self._pending.append((frame, elapsed))
+            if size == 0 or (size + 1) % NOTIFY_BATCH == 0:
+                self._wakeup.notify()
 
     def finish(self):
-        self.finishing.set()
+        with self._lock:
+            self.finishing.set()
+            self._wakeup.notify_all()
 
     def _fail(self, error):
-        self.error = str(error)
-        self.finishing.set()
+        with self._lock:
+            self.error = str(error)
+            self.finishing.set()
+            self._wakeup.notify_all()
 
     def status(self):
         if self.error is not None:
@@ -89,21 +107,45 @@ class RawLogWriter:
         state = "saved" if self.done.is_set() else "saving" if self.finishing.is_set() else "recording"
         return f"TRC: {state} {self.output.name}, {self.frames} frames"
 
+    def _take_batch(self):
+        with self._lock:
+            while not self._pending and not self.finishing.is_set():
+                self._wakeup.wait(timeout=0.1)
+                if not self._pending:
+                    return None
+            if not self._pending:
+                return []
+            take = min(len(self._pending), BATCH_LIMIT)
+            pop = self._pending.popleft
+            return [pop() for _ in range(take)]
+
     def _run(self):
         try:
-            with self.output.open("x", encoding="ascii", newline="") as stream:
+            with self.output.open("x", encoding="ascii", newline="", buffering=IO_BUFFER_BYTES) as stream:
                 stream.write(header(self.start_epoch))
                 stream.flush()
-                while not self.finishing.is_set() or not self.pending.empty():
-                    try:
-                        frame, elapsed = self.pending.get(timeout=0.1)
-                    except queue.Empty:
-                        stream.flush()
+                since_flush = 0
+                while True:
+                    batch = self._take_batch()
+                    if batch is None:
+                        if since_flush:
+                            stream.flush()
+                            since_flush = 0
                         continue
-                    stream.write(row(self.frames + 1, elapsed, frame))
-                    self.frames += 1
-                    if self.frames % 1024 == 0:
+                    if not batch:
+                        break
+                    base = self.frames
+                    lines = [
+                        row(base + idx, elapsed, frame)
+                        for idx, (frame, elapsed) in enumerate(batch, 1)
+                    ]
+                    stream.write("".join(lines))
+                    count = len(batch)
+                    self.frames = base + count
+                    since_flush += count
+                    if since_flush >= 1024:
                         stream.flush()
+                        since_flush = 0
                 stream.flush()
         except (OSError, ValueError) as error:
             self._fail(error)
@@ -133,16 +175,33 @@ class BusRecording:
             self.writer = RawLogWriter(output, start_epoch, on_complete=on_complete)
             return self.clock
 
-    def capture(self, frame):
-        # No disk operation or Tk call occurs under this lock or in recv.
+    def capture(self, frame, *, stamp: bool = True):
+        # No disk operation or UI call occurs under this lock or in recv.
+        if self.clock is None:
+            return frame
         with self._lock:
-            if self.clock is None:
+            clock = self.clock
+            if clock is None:
                 return frame
-            elapsed = self.clock.elapsed(frame, frame.received_monotonic)
+            elapsed = clock.elapsed(frame, frame.received_monotonic)
             if elapsed is None:
                 return frame
             self.writer.append(frame, elapsed)
-            return replace(frame, recording_started=self.clock.started, recording_elapsed=elapsed)
+            if not stamp:
+                return frame
+            started = clock.started
+        return FrameRecord(
+            arbitration_id=frame.arbitration_id,
+            data=frame.data,
+            timestamp=frame.timestamp,
+            received_monotonic=frame.received_monotonic,
+            is_extended_id=frame.is_extended_id,
+            is_remote_frame=frame.is_remote_frame,
+            is_error_frame=frame.is_error_frame,
+            dlc=frame.dlc,
+            recording_started=started,
+            recording_elapsed=elapsed,
+        )
 
     def stop(self):
         with self._lock:

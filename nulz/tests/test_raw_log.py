@@ -172,3 +172,19 @@ class RawLogTest(unittest.TestCase):
                 self.assertIn("new.trc", capture.status())
             finally:
                 self.finish(capture)
+
+    def test_capture_without_stamp_skips_copy_and_batches_large_burst(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "burst.trc"
+            capture = BusRecording()
+            capture.start(path, 1700000000.0, 10.0)
+            total = 1200
+            for idx in range(total):
+                raw = FrameRecord(0x123, bytes([idx & 0xFF]) * 8, 100.0 + idx * 0.001, 10.1)
+                returned = capture.capture(raw, stamp=False)
+                self.assertIs(returned, raw)
+            self.finish(capture)
+            self.assertEqual(capture.writer.frames, total)
+            trace = peak_trc_audit.load_trace(path)
+            self.assertEqual(len(trace.frames), total)
+            self.assertEqual(trace.frames[-1].data, bytes([(total - 1) & 0xFF]) * 8)

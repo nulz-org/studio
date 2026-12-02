@@ -151,6 +151,12 @@ class ProducerPort:
     ) -> Offer:
         return self._inbox._post(self, event, recording_id=recording_id)
 
+    def post_frames(self, frames: list[FrameRecord] | tuple[FrameRecord, ...]) -> int:
+        """Append a burst of FrameRecord items under a single inbox lock acquisition."""
+        if not frames:
+            return 0
+        return self._inbox._post_frames(self, frames)
+
     def __call__(self, event: InboxEvent) -> Offer:
         return self.post(event)
 
@@ -225,6 +231,55 @@ class Inbox:
             )
             self._queue.append(envelope)
         return "accepted"
+
+    def _post_frames(
+        self,
+        port: ProducerPort,
+        frames: list[FrameRecord] | tuple[FrameRecord, ...],
+    ) -> int:
+        count = len(frames)
+        if not count:
+            return 0
+        if port._sealed:
+            with self._lock:
+                port._sealed_frame_drops += count
+                self._sealed_frame_drops += count
+            return 0
+        accepted = 0
+        with self._lock:
+            if port._sealed:
+                port._sealed_frame_drops += count
+                self._sealed_frame_drops += count
+                return 0
+            available = self._frame_limit - self._pending_frames
+            if available <= 0:
+                port._frame_limit_drops += count
+                self._frame_limit_drops += count
+                return 0
+            now = self._monotonic()
+            origin = port.origin
+            seq = self._sequence
+            q_append = self._queue.append
+            take = count if count <= available else available
+            for idx in range(take):
+                seq += 1
+                q_append(
+                    Envelope(
+                        sequence=seq,
+                        accepted_at=now,
+                        origin=origin,
+                        event=frames[idx],
+                        recording_id=None,
+                    )
+                )
+            self._sequence = seq
+            self._pending_frames += take
+            accepted = take
+            dropped = count - take
+            if dropped:
+                port._frame_limit_drops += dropped
+                self._frame_limit_drops += dropped
+        return accepted
 
     def try_pop(self) -> Pull:
         """Nonblocking pop of one envelope, returning ``busy`` on lock contention."""

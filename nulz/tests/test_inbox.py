@@ -213,6 +213,32 @@ class SequencedInboxTest(unittest.TestCase):
         self.assertEqual(third.envelope.event, f2)
         self.assertEqual(inbox.try_pop().kind, "empty")
 
+    def test_post_frames_batches_fifo_enforces_limit_and_respects_seal(self):
+        clock = SteppingClock(5.0)
+        inbox = Inbox(clock, frame_limit=2)
+        port = inbox.producer(Origin("source", 1, generation=1))
+        frames = [
+            FrameRecord(0x6F0, bytes([i]) * 8) for i in range(4)
+        ]
+
+        accepted = port.post_frames(frames)
+        self.assertEqual(accepted, 2)
+        stats = inbox.try_stats(port)
+        self.assertEqual(stats.pending_frames, 2)
+        self.assertEqual(stats.frame_limit_drops, 2)
+        self.assertEqual(stats.port_frame_limit_drops, 2)
+
+        first = inbox.try_pop()
+        second = inbox.try_pop()
+        self.assertEqual(first.envelope.event, frames[0])
+        self.assertEqual(second.envelope.event, frames[1])
+        self.assertEqual(first.envelope.sequence + 1, second.envelope.sequence)
+
+        port.seal_frames()
+        self.assertEqual(port.post_frames(frames[:2]), 0)
+        stats_after = inbox.try_stats(port)
+        self.assertEqual(stats_after.sealed_frame_drops, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

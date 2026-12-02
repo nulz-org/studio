@@ -189,7 +189,7 @@ def field_display(field, calibration=None):
     return None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FrameRecord:
     arbitration_id: int
     data: bytes

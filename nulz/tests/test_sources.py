@@ -1514,5 +1514,98 @@ class CalibrationReadTest(unittest.TestCase):
         self.assertEqual([event.state for event in self.events], ["error", "error"])
 
 
+class PcanBurstThroughputTest(unittest.TestCase):
+    def test_burst_drains_nonblocking_and_yields_for_control_request(self):
+        stop = threading.Event()
+        inbox = dashboard_inbox.Inbox(frame_limit=100)
+        port = inbox.producer(dashboard_inbox.Origin("source", 1, generation=1))
+        requests = sources.ControlMailbox(capacity=8)
+        timeouts = []
+        sent = []
+
+        class BurstBus:
+            def __init__(self, **_kwargs):
+                self.count = 0
+
+            def recv(self, timeout):
+                timeouts.append(timeout)
+                self.count += 1
+                if self.count == 2:
+                    requests.put_nowait(
+                        sources.ControlRequest("start", 0x6F1, bytes(8))
+                    )
+                if self.count <= 4:
+                    return model.FrameRecord(0x180, bytes([self.count]) * 8, 10.0 + self.count * 0.01)
+                stop.set()
+                return None
+
+            def send(self, message, timeout=None):
+                sent.append((message.arbitration_id, message.data))
+
+            def shutdown(self):
+                pass
+
+        fake_can = types.SimpleNamespace(
+            Bus=BurstBus,
+            BusState=types.SimpleNamespace(PASSIVE="passive", ACTIVE="active"),
+            Message=types.SimpleNamespace,
+        )
+        with mock.patch.dict(sys.modules, {"can": fake_can}):
+            sources.run_pcan(
+                sources.PcanConfiguration(),
+                stop,
+                port,
+                control_requests=requests,
+            )
+
+        self.assertEqual(timeouts[0], 0.1)
+        self.assertIn(0.0, timeouts)
+        self.assertEqual(sent, [(0x6F1, bytes(8))])
+        drained = []
+        while True:
+            pulled = inbox.try_pop()
+            if pulled.kind != "item":
+                break
+            if isinstance(pulled.envelope.event, model.FrameRecord):
+                drained.append(pulled.envelope.event.data[0])
+        self.assertEqual(drained, [1, 2, 3, 4])
+
+    def test_burst_receive_error_flushes_prior_frames_and_reports_terminal_error(self):
+        inbox = dashboard_inbox.Inbox(frame_limit=100)
+        port = inbox.producer(dashboard_inbox.Origin("source", 1, generation=1))
+
+        class FailingBurstBus:
+            def __init__(self, **_kwargs):
+                self.calls = 0
+
+            def recv(self, timeout):
+                self.calls += 1
+                if self.calls == 1:
+                    return model.FrameRecord(0x180, b"\xAA" * 8, 1.0)
+                raise RuntimeError("burst recv failed")
+
+            def shutdown(self):
+                pass
+
+        fake_can = types.SimpleNamespace(
+            Bus=FailingBurstBus,
+            BusState=types.SimpleNamespace(PASSIVE="passive", ACTIVE="active"),
+        )
+        with mock.patch.dict(sys.modules, {"can": fake_can}):
+            sources.run_pcan(sources.PcanConfiguration(), threading.Event(), port)
+
+        events = []
+        while True:
+            pulled = inbox.try_pop()
+            if pulled.kind != "item":
+                break
+            events.append(pulled.envelope.event)
+        frames = [e for e in events if isinstance(e, model.FrameRecord)]
+        statuses = [e for e in events if isinstance(e, sources.SourceStatus)]
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(statuses[-1].state, "error")
+        self.assertIn("burst recv failed", statuses[-1].detail)
+
+
 if __name__ == "__main__":
     unittest.main()

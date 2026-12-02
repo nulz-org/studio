@@ -17,7 +17,11 @@ from tools.can_dashboard.model import (
     DemoGenerator,
     FrameRecord,
 )
+from tools.can_dashboard.raw_log import BusRecording
 from tools.logs.can_telemetry_schema import PAGE_COMMANDS
+
+# Maximum ready frames drained per blocking recv() turn in the PCAN reader.
+PCAN_RECV_BURST = 64
 
 
 # The application owns one PCAN source, including its asynchronous cleanup.
@@ -144,8 +148,13 @@ class ControlMailbox:
         self.maxsize = capacity
         self._lock = threading.Lock()
         self._items: deque[ControlRequest] = deque()
+        self._has_items = False
         self._held = False
         self._closed = False
+
+    def has_pending(self) -> bool:
+        """Fast lock-free check for queued requests."""
+        return self._has_items
 
     def qsize(self) -> int:
         with self._lock:
@@ -166,7 +175,9 @@ class ControlMailbox:
         with self._lock:
             if not self._items:
                 raise queue.Empty
-            return self._items.popleft()
+            item = self._items.popleft()
+            self._has_items = bool(self._items)
+            return item
 
     def try_submit_batch(
         self,
@@ -185,6 +196,7 @@ class ControlMailbox:
             if before_publish is not None:
                 before_publish()
             self._items.extend(batch)
+            self._has_items = bool(self._items)
             return "accepted"
         finally:
             self._lock.release()
@@ -192,9 +204,12 @@ class ControlMailbox:
     def pop_for_send(self) -> ControlRequest | None:
         with self._lock:
             if not self._items:
+                self._has_items = False
                 return None
             self._held = True
-            return self._items.popleft()
+            item = self._items.popleft()
+            self._has_items = bool(self._items)
+            return item
 
     def release_held(self) -> None:
         with self._lock:
@@ -213,6 +228,7 @@ class ControlMailbox:
                 else:
                     kept.append(item)
             self._items = kept
+            self._has_items = bool(self._items)
         return cancelled
 
     def close_and_drain(self) -> list[ControlRequest]:
@@ -221,6 +237,7 @@ class ControlMailbox:
             self._held = False
             drained = list(self._items)
             self._items.clear()
+            self._has_items = False
             return drained
 
 
@@ -326,6 +343,8 @@ def _send_control_requests(
     if pacing is None:
         pacing = ControlPacing()
     is_mailbox = isinstance(requests, ControlMailbox)
+    if pacing.pending is None and is_mailbox and not requests.has_pending():
+        return
     while True:
         request = pacing.pending
         if request is None:
@@ -539,7 +558,7 @@ def _run_pcan(
         emit(SourceStatus("error", "python-can is not installed", at=time.monotonic()))
         return
 
-    data_ids = {config.can_id, *OBSERVED_IDS}
+    data_ids = frozenset((config.can_id, *OBSERVED_IDS))
     state = can.BusState.PASSIVE if config.listen_only else can.BusState.ACTIVE
     try:
         if config.reset_channel:
@@ -567,12 +586,24 @@ def _run_pcan(
     mode = "listen-only" if config.listen_only else "active/ACK"
     terminal_error = None
     pacing = ControlPacing()
+    capture_owner = getattr(capture, "__self__", None)
+    bus_recording = (
+        capture_owner
+        if isinstance(capture_owner, BusRecording)
+        and getattr(capture, "__func__", None) is BusRecording.capture
+        else None
+    )
+    post_frames = getattr(emit, "post_frames", None)
+    is_mailbox = isinstance(control_requests, ControlMailbox)
+    monotonic = time.monotonic
+    batch: list[FrameRecord] = []
     try:
         emit(SourceStatus(
             "connected",
             f"{config.channel}, {config.bitrate} bit/s, {mode}",
-            at=time.monotonic(),
+            at=monotonic(),
         ))
+        recv_bus = getattr(bus, "recv", None)
         while not stop_event.is_set():
             _send_control_requests(
                 bus,
@@ -584,31 +615,77 @@ def _run_pcan(
                 gate_holder=gate_holder,
             )
             try:
-                message = bus.recv(timeout=pacing.wait(0.1))
+                message = recv_bus(timeout=pacing.wait(0.1))
             except Exception as error:
                 terminal_error = f"PCAN receive failed: {error}"
                 break
             if message is None:
-                _read_calibration(bus, can, None, emit, pacing)
+                if pacing.calibration_read is not None:
+                    _read_calibration(bus, can, None, emit, pacing)
                 continue
-            frame = FrameRecord(
-                arbitration_id=message.arbitration_id,
-                data=bytes(message.data),
-                timestamp=message.timestamp,
-                received_monotonic=time.monotonic(),
-                is_extended_id=message.is_extended_id,
-                is_remote_frame=message.is_remote_frame,
-                is_error_frame=message.is_error_frame,
-                dlc=getattr(message, "dlc", None),
-            )
-            _read_calibration(bus, can, frame, emit, pacing)
-            if capture is not None:
-                frame = capture(frame)
-            if not frame.is_error_frame and (
-                frame.is_extended_id or frame.arbitration_id not in data_ids
-            ):
-                continue
-            emit(frame)
+            burst_count = 0
+            while message is not None:
+                is_err = message.is_error_frame
+                is_ext = message.is_extended_id
+                arb_id = message.arbitration_id
+                wanted = is_err or (not is_ext and arb_id in data_ids)
+                cal_active = pacing.calibration_read is not None
+                raw_inactive = capture is None or (
+                    bus_recording is not None and bus_recording.clock is None
+                )
+                if raw_inactive and not wanted and (
+                    not cal_active or arb_id != CALIBRATION_RESPONSE_ID
+                ):
+                    pass
+                else:
+                    raw_data = message.data
+                    data = raw_data if type(raw_data) is bytes else bytes(raw_data)
+                    frame = FrameRecord(
+                        arbitration_id=arb_id,
+                        data=data,
+                        timestamp=message.timestamp,
+                        received_monotonic=monotonic(),
+                        is_extended_id=is_ext,
+                        is_remote_frame=message.is_remote_frame,
+                        is_error_frame=is_err,
+                        dlc=getattr(message, "dlc", None),
+                    )
+                    if cal_active:
+                        if batch:
+                            post_frames(batch)
+                            batch.clear()
+                        _read_calibration(bus, can, frame, emit, pacing)
+                    if bus_recording is not None:
+                        if bus_recording.clock is not None:
+                            frame = bus_recording.capture(frame, stamp=wanted)
+                    elif capture is not None:
+                        frame = capture(frame)
+                    if wanted:
+                        if post_frames is not None:
+                            batch.append(frame)
+                        else:
+                            emit(frame)
+                burst_count += 1
+                if burst_count >= PCAN_RECV_BURST or stop_event.is_set():
+                    break
+                if pacing.pending is not None:
+                    break
+                if is_mailbox:
+                    if control_requests.has_pending():
+                        break
+                elif control_requests is not None and not control_requests.empty():
+                    break
+                try:
+                    message = recv_bus(timeout=0.0)
+                except Exception as error:
+                    terminal_error = f"PCAN receive failed: {error}"
+                    message = None
+                    break
+            if batch:
+                post_frames(batch)
+                batch.clear()
+            if terminal_error is not None:
+                break
     finally:
         if pacing.pending is not None:
             emit(ControlStatus(
