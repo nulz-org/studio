@@ -2,164 +2,122 @@ import ast
 from pathlib import Path
 import tempfile
 import unittest
-import zipfile
+from unittest import mock
 
-from tools.can_dashboard import package_locks
-from tools.can_dashboard import package_windows
-from tools.can_dashboard import windows_launcher
-from tools.can_dashboard import __version__
+from tools.can_dashboard import (
+    PRODUCT_NAME,
+    PRODUCT_SLUG,
+    __version__,
+    package_locks,
+    package_windows,
+    windows_launcher,
+)
 from tools.logs import can_telemetry
 
 
-def repository_imports(entries):
-    """Return the repository files that the entry modules import, transitively."""
-    root = package_windows.ROOT
-    seen, pending = set(), list(entries)
-    while pending:
-        relative = pending.pop()
-        if relative in seen:
-            continue
-        seen.add(relative)
-        tree = ast.parse((root / relative).read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                names = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                assert node.level == 0, f"{relative}: relative import"
-                names = [node.module]
-                names += [f"{node.module}.{alias.name}" for alias in node.names]
-            else:
-                continue
-            for name in names:
-                parts = name.split(".")
-                for depth in range(1, len(parts) + 1):
-                    stem = "/".join(parts[:depth])
-                    for candidate in (f"{stem}.py", f"{stem}/__init__.py"):
-                        if (root / candidate).is_file():
-                            pending.append(candidate)
-    return seen
-
-
 class WindowsPackageTest(unittest.TestCase):
-    def test_package_has_complete_runtime_and_launchers(self):
+    def test_spec_is_valid_python_with_allowlist_schemas_and_tzdata(self):
+        spec = package_windows.render_spec()
+        ast.parse(spec)
+        self.assertIn("platforms/qwindows.dll", spec)
+        self.assertIn("platforms/qoffscreen.dll", spec)
+        self.assertIn("collect_data_files(\"tzdata\")", spec)
+        self.assertIn("can.interfaces.pcan", spec)
+        self.assertIn("console=False", spec)
+        self.assertIn("upx=False", spec)
+        for source, _dest in package_windows.DATA_FILES:
+            self.assertIn(source.name, spec)
+        for historical in can_telemetry.HISTORICAL_SCHEMAS:
+            self.assertIn(historical.name, spec)
+
+    def test_inno_script_declares_x64_upgrade_identity_and_shortcuts(self):
+        script = package_windows.render_inno_script(
+            Path(r"C:\build\dist\VQ CAN Telemetry"),
+            Path(r"C:\build\out"),
+            package_windows.INSTALLER_BASENAME,
+        )
+        self.assertIn(f"AppId={{{package_windows.APP_GUID}", script)
+        self.assertIn(f"AppName={PRODUCT_NAME}", script)
+        self.assertIn(f"AppVersion={__version__}", script)
+        self.assertIn("ArchitecturesAllowed=x64compatible", script)
+        self.assertIn("ArchitecturesInstallIn64BitMode=x64compatible", script)
+        self.assertIn("PrivilegesRequired=lowest", script)
+        self.assertIn("CloseApplications=yes", script)
+        self.assertIn(f"OutputBaseFilename={PRODUCT_SLUG}-v{__version__}-windows-x64-setup", script)
+        self.assertIn(f'Filename: "{{app}}\\{PRODUCT_NAME}.exe"', script)
+        self.assertIn("{{uninstallexe}}", script.replace("{uninstallexe}", "{{uninstallexe}}"))
+        self.assertIn("{uninstallexe}", script)
+
+    def test_install_commands_enforce_hashes_and_no_deps(self):
+        commands = package_windows.install_commands(
+            Path("env/Scripts/python.exe"),
+            Path("env/bootstrap-requirements.txt"),
+        )
+        self.assertEqual(len(commands), 2)
+        bootstrap, full = commands
+        for command in (bootstrap, full):
+            self.assertIn("--require-hashes", command)
+            self.assertIn("--no-deps", command)
+            self.assertIn("--only-binary", command)
+        self.assertIn("--no-build-isolation", full)
+        self.assertIn("--no-binary", full)
+        self.assertIn("uptime", full)
+
+    def test_validate_bundle_enforces_data_files_and_qt_plugin_allowlist(self):
         with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "dashboard.zip"
-            package_windows.build_package(output)
-            self.assertTrue(output.is_file())
-            with zipfile.ZipFile(output) as archive:
-                names = set(archive.namelist())
-                prefix = package_windows.PACKAGE_ROOT + "/"
-                # The decoder loads every historical schema when it starts.
-                historical = {
-                    prefix + path.relative_to(package_windows.ROOT).as_posix()
-                    for path in can_telemetry.HISTORICAL_SCHEMAS
-                }
-                expected = historical | {
-                    prefix + "install.cmd",
-                    prefix + "run-dashboard.cmd",
-                    prefix + "convert-trc-to-mlg.cmd",
-                    prefix + "VERSION.txt",
-                    prefix + "requirements.txt",
-                    prefix + "bootstrap-requirements.txt",
-                    prefix + "patches/can-telemetry-schema.json",
-                    prefix + "patches/can-telemetry-configurations.json",
-                    prefix + "tools/can_dashboard/app.py",
-                    prefix + "tools/can_dashboard/windows_launcher.py",
-                    prefix + "tools/can_dashboard/qt_ui/launch.py",
-                    prefix + "tools/can_dashboard/qt_ui/shell.py",
-                    prefix + "tools/can_dashboard/qt_ui/grid.py",
-                    prefix + "tools/can_dashboard/qt_ui/docks.py",
-                    prefix + "tools/can_dashboard/live_feed.py",
-                    prefix + "tools/can_dashboard/recording.py",
-                    prefix + "tools/can_dashboard/settings.py",
-                    prefix + "tools/can_dashboard/sources.py",
-                    prefix + "tools/logs/can_telemetry.py",
-                    prefix + "tools/logs/can_telemetry_schema.py",
-                    prefix + "tools/logs/mlvlg.py",
-                    prefix + "tools/logs/peak_trc_audit.py",
-                    prefix + "tools/logs/trc_to_mlg.py",
-                }
-                self.assertTrue(expected <= names)
-                lock = (
-                    package_windows.ROOT / package_locks.TARGET_BY_NAME["windows"].lock
-                ).read_text(encoding="utf-8")
-                self.assertEqual(
-                    archive.read(prefix + "requirements.txt").decode("utf-8"), lock
-                )
-                bootstrap = archive.read(
-                    prefix + "bootstrap-requirements.txt"
-                ).decode("utf-8")
-                self.assertEqual(
-                    sorted(package_locks.parse_lock(bootstrap)), ["pip", "setuptools"]
-                )
-                launchers = {
-                    name[len(prefix):]
-                    for name in names
-                    if name.endswith(".cmd")
-                }
-                self.assertEqual(
-                    launchers,
-                    {
-                        "install.cmd",
-                        "run-dashboard.cmd",
-                        "convert-trc-to-mlg.cmd",
-                    },
-                )
-                dashboard = archive.read(
-                    prefix + "run-dashboard.cmd"
-                ).decode("utf-8")
-                self.assertNotIn("--listen-only", dashboard)
-                self.assertNotIn("--active", dashboard)
-                self.assertEqual(
-                    archive.read(prefix + "VERSION.txt").decode("ascii"),
-                    __version__ + "\n",
-                )
-                self.assertEqual(
-                    package_windows.PACKAGE_ROOT,
-                    f"vq-can-telemetry-v{__version__}",
-                )
-                self.assertTrue(
-                    all(
-                        item.date_time == (1980, 1, 1, 0, 0, 0)
-                        for item in archive.infolist()
-                    )
-                )
+            app_dir = Path(directory) / PRODUCT_NAME
+            app_dir.mkdir()
+            internal = app_dir / "_internal"
+            (app_dir / package_windows.APP_EXE_NAME).write_bytes(b"MZ")
+            for source, dest in package_windows.DATA_FILES:
+                target = internal / dest / source.name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("{}", encoding="utf-8")
+            plugins = internal / "PySide6/plugins"
+            for rel in package_windows.ALLOWED_QT_PLUGINS:
+                plugin = plugins / rel
+                plugin.parent.mkdir(parents=True, exist_ok=True)
+                plugin.write_bytes(b"dll")
 
-            with self.assertRaises(FileExistsError):
-                package_windows.build_package(output)
-            first_package = output.read_bytes()
-            package_windows.build_package(output, force=True)
-            self.assertEqual(output.read_bytes(), first_package)
+            exe = package_windows.validate_bundle(app_dir)
+            self.assertEqual(exe, (app_dir / package_windows.APP_EXE_NAME).resolve())
 
-    def test_the_package_holds_the_imported_modules_and_declared_files_only(self):
-        expected = (
-            repository_imports(package_windows.ENTRY_POINTS)
-            | set(package_windows.DATA_FILES)
-            | set(package_windows.DOCUMENTATION)
-        )
-        self.assertEqual(len(package_windows.SOURCE_FILES), len(expected))
-        self.assertEqual(set(package_windows.SOURCE_FILES), expected)
+            extra = plugins / "imageformats/qjpeg.dll"
+            extra.parent.mkdir(parents=True, exist_ok=True)
+            extra.write_bytes(b"dll")
+            with self.assertRaisesRegex(RuntimeError, "disallowed Qt plugins"):
+                package_windows.validate_bundle(app_dir)
+            extra.unlink()
 
-    def test_the_installer_installs_the_lock_without_resolving(self):
-        install = package_windows.INSTALL_CMD
-        commands = [line for line in install.splitlines() if " -m pip " in line]
-        self.assertEqual(len(commands), 3)
-        bootstrap, lock, check = commands
-        for command in (bootstrap, lock):
-            self.assertIn("--require-hashes --no-deps", command)
-            self.assertIn("--only-binary :all:", command)
-        self.assertTrue(bootstrap.endswith("-r bootstrap-requirements.txt"))
-        self.assertIn("--no-build-isolation", lock)
-        self.assertIn("--no-binary uptime", lock)
-        self.assertTrue(lock.endswith("-r requirements.txt"))
-        self.assertTrue(check.endswith("-m pip check"))
-        self.assertNotIn("--upgrade", install)
-        self.assertIn("--noninteractive", install)
-        self.assertIn("struct.calcsize('P') * 8 == 64", install)
-        self.assertIn(
-            "-m tools.can_dashboard.windows_launcher", package_windows.RUN_CMD
-        )
-        self.assertIn("%*", package_windows.RUN_CMD)
+            (plugins / "platforms/qwindows.dll").unlink()
+            with self.assertRaisesRegex(RuntimeError, "missing required Qt plugins"):
+                package_windows.validate_bundle(app_dir)
+
+    def test_environment_differences_detect_drift(self):
+        lock_text = (
+            package_windows.ROOT / package_locks.TARGET_BY_NAME["windows"].lock
+        ).read_text(encoding="utf-8")
+        locked = {
+            name: entry.version
+            for name, entry in package_locks.parse_lock(lock_text).items()
+        }
+        self.assertEqual(package_windows.environment_differences(locked, lock_text), [])
+        drifted = {**locked, "pyinstaller": "0.0.0"}
+        diffs = package_windows.environment_differences(drifted, lock_text)
+        self.assertTrue(any("pyinstaller 0.0.0" in item for item in diffs))
+
+    def test_find_iscc_uses_explicit_override_or_fails_cleanly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake = Path(directory) / "ISCC.exe"
+            fake.write_bytes(b"MZ")
+            self.assertEqual(package_windows.find_iscc(fake), fake)
+            with self.assertRaises(FileNotFoundError):
+                package_windows.find_iscc(Path(directory) / "missing.exe")
+        with mock.patch.object(package_windows.shutil, "which", return_value=None), \
+                mock.patch.object(package_windows, "DEFAULT_ISCC_PATHS", ()), \
+                mock.patch.dict(package_windows.os.environ, {"ISCC_PATH": ""}):
+            with self.assertRaises(FileNotFoundError):
+                package_windows.find_iscc()
 
     def test_windows_launcher_writes_startup_log_and_shows_dialog_on_failure(self):
         with tempfile.TemporaryDirectory() as directory:

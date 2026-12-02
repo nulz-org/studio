@@ -56,7 +56,7 @@ TARGETS = (
         "tools/can_dashboard/requirements-windows.txt",
         "tools/can_dashboard/requirements-windows.lock",
         "x86_64-pc-windows-msvc",
-        ("pip", "setuptools"),
+        ("setuptools",),
         ("uptime",),
     ),
     LockTarget(

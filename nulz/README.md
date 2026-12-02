@@ -89,51 +89,45 @@ make test-dashboard-qt
 `--smoke-test` (for example `QT_QPA_PLATFORM=offscreen ... --smoke-test --expect-qpa offscreen`,
 `--expect-qpa windows`, or `--expect-qpa cocoa`).
 
-## Portable Windows package
+## Windows x64 installer
 
-Build the ignored transfer archive from the repository root:
+Build the native standalone Windows x64 installer on a Windows x64 host with
+`uv` and Inno Setup 6 (`ISCC.exe`) installed:
 
 ```bash
 make dashboard-package
 ```
 
-The target writes an ignored `tmp/` archive whose name carries the dashboard
-version. `CAN_DASHBOARD_OUTPUT=<path>` selects another path. The archive holds
-the modules that `app.py`, `windows_launcher.py`, and `trc_to_mlg.py` import,
-the wire schemas and configuration catalog, this document, the launchers, and
-the Windows lock `requirements-windows.lock` as `requirements.txt` with its
-`pip` and `setuptools` entries as `bootstrap-requirements.txt`.
+The target prepares a locked build environment from
+`tools/can_dashboard/requirements-windows.lock`, packages `VQ CAN Telemetry.exe`
+as a PyInstaller `onedir` application with an explicit Qt plugin allowlist
+(`platforms/qwindows.dll`, `platforms/qoffscreen.dll`,
+`styles/qmodernwindowsstyle.dll`), bundles the wire schemas, configuration
+catalog, and `tzdata`, runs both `offscreen` and native `windows` QPA smoke
+tests, and compiles `tmp/vq-can-telemetry-v<version>-windows-x64-setup.exe`
+via Inno Setup 6. `CAN_DASHBOARD_OUTPUT=<path>` selects another installer path.
 
 `package_locks.py --write` resolves all four hash-locked targets (`windows`,
 `macos`, `macos-build`, and `qt-test-linux`) with exact `PySide6-Essentials`
-and `shiboken6` parity and sha256 hashes for every distribution. The installer
-verifies 64-bit Python 3.11, installs the bootstrap entries first, and then
-installs the lock with `--require-hashes --no-deps`, so it resolves nothing
+and `shiboken6` parity and sha256 hashes for every distribution. Every build
+installs its lock with `--require-hashes --no-deps`, so nothing is resolved
 beyond the lock. Every distribution is a wheel except the `uptime` source
 distribution, which the pinned `setuptools` builds without build isolation.
-`install.cmd --noninteractive` skips `pause` prompts for automated CI
-qualification on `windows-2025`.
 
 On the Windows laptop:
 
 1. Install the current PEAK PCAN-USB driver and verify the adapter with
    PCAN-View at `500 kbit/s`.
-2. Install 64-bit Python from python.org with the `py` launcher. `install.cmd`
-   checks for 64-bit Python of the required version and stops without it.
-3. Extract the complete ZIP to a writable directory.
-4. Run `install.cmd` once. It creates `.venv`, installs the pinned `pip` and
-   `setuptools`, installs the locked distributions (including
-   `PySide6-Essentials` and `shiboken6`), and runs `pip check`.
-5. Run `run-dashboard.cmd`. It invokes `windows_launcher.py` via `pythonw.exe`
-   and opens the adapter in active/ACK mode, which START/STOP control requires
-   and which gives an isolated ECU its CAN ACK. Any arguments passed to
-   `run-dashboard.cmd` are forwarded (`--demo`, `--replay`, `--listen-only`,
-   `--recover-recording`). If startup fails (such as a missing Qt DLL or QPA
-   plugin error), `windows_launcher.py` writes `startup.log` and displays a
-   Win32 error dialog pointing to the log instead of failing silently.
-
-The package also includes `convert-trc-to-mlg.cmd`. Pass one or more PEAK TRC
-1.1 paths to it after `install.cmd`; each result is written beside its source.
+2. Download and run `vq-can-telemetry-v<version>-windows-x64-setup.exe` from
+   the verified GitHub Release. No system Python installation is required. The
+   installer defaults to per-user installation without requiring administrator
+   rights, upgrades cleanly in place over earlier versions, and registers Start
+   Menu and optional Desktop shortcuts.
+3. Launch `VQ CAN Telemetry` from the Start Menu or Desktop shortcut. It opens
+   the adapter in active/ACK mode, which START/STOP control requires and which
+   gives an isolated ECU its CAN ACK. Any command-line flags (`--demo`,
+   `--replay`, `--listen-only`, `--recover-recording`) can be passed directly
+   to `VQ CAN Telemetry.exe`.
 
 Live frame selection runs in the dashboard source after `recv`. The pinned
 PCAN backend implements ID filters in software; the source leaves them unset

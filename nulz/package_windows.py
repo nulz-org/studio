@@ -1,257 +1,607 @@
 #!/usr/bin/env python3
-"""Create a minimal source package for the Windows PCAN dashboard."""
+"""Build the native Windows x64 PCAN dashboard application and Inno Setup installer."""
 
 from __future__ import annotations
 
 import argparse
+from importlib import metadata
 import os
 from pathlib import Path
+import shutil
+import struct
+import subprocess
 import sys
 import tempfile
-import zipfile
+
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools.can_dashboard import PRODUCT_NAME, PRODUCT_SLUG, __version__
-from tools.can_dashboard.package_locks import TARGET_BY_NAME, bootstrap_text
-from tools.logs import can_telemetry
-from tools.version_index import python_version
-
-PYTHON_VERSION = python_version()
-LOCK_TARGET = TARGET_BY_NAME["windows"]
-SOURCE_BUILDS = ",".join(LOCK_TARGET.sources)
-
-PACKAGE_ROOT = f"{PRODUCT_SLUG}-v{__version__}"
-# The modules that the launchers import, the wire schemas and the
-# configuration frames they read, and the dashboard documentation. The
-# decoder loads the frozen schema of every historical endpoint at start.
-ENTRY_POINTS = (
-    "tools/can_dashboard/app.py",
-    "tools/can_dashboard/windows_launcher.py",
-    "tools/logs/trc_to_mlg.py",
+from tools.can_dashboard.package_locks import (
+    TARGET_BY_NAME,
+    bootstrap_text,
+    normalize,
+    parse_lock,
 )
+from tools.logs import can_telemetry
+from tools.version_index import python_version, requirement_pin
+
+
+APP_NAME = PRODUCT_NAME
+APP_EXE_NAME = f"{APP_NAME}.exe"
+APP_GUID = "{8F4A9C2D-6E1B-4B7A-9D35-2A7E1C4B805F}"
+INSTALLER_BASENAME = f"{PRODUCT_SLUG}-v{__version__}-windows-x64-setup"
+INSTALLER_NAME = f"{INSTALLER_BASENAME}.exe"
+PUBLISHER = "VQ HR ECU Tuning"
+PUBLISHER_URL = "https://github.com/irudoy/vhrev"
+LOCK_TARGET = TARGET_BY_NAME["windows"]
+BUILD_REQUIREMENTS = LOCK_TARGET.requirements
+PYINSTALLER_VERSION = requirement_pin(BUILD_REQUIREMENTS, "pyinstaller")
+PYTHON_VERSION = python_version()
+ENTRY_POINT = ROOT / "tools/can_dashboard/app.py"
+# The decoder loads the frozen schema of every historical endpoint at start.
 DATA_FILES = (
-    "patches/can-telemetry-schema.json",
+    (ROOT / "patches/can-telemetry-schema.json", "patches"),
     *(
-        path.relative_to(ROOT).as_posix()
+        (path, path.parent.relative_to(ROOT).as_posix())
         for path in can_telemetry.HISTORICAL_SCHEMAS
     ),
-    "patches/can-telemetry-configurations.json",
+    (ROOT / "patches/can-telemetry-configurations.json", "patches"),
 )
-DOCUMENTATION = ("tools/can_dashboard/README.md",)
-SOURCE_FILES = (
-    *DATA_FILES,
-    "tools/logs/__init__.py",
-    "tools/logs/can_telemetry.py",
-    "tools/logs/can_telemetry_schema.py",
-    "tools/logs/mlvlg.py",
-    "tools/logs/peak_trc_audit.py",
-    "tools/logs/trc_to_mlg.py",
-    "tools/can_dashboard/__init__.py",
-    "tools/can_dashboard/acceleration.py",
-    "tools/can_dashboard/app.py",
-    "tools/can_dashboard/channels.py",
-    "tools/can_dashboard/cli.py",
-    "tools/can_dashboard/controller.py",
-    "tools/can_dashboard/controller_pages.py",
-    "tools/can_dashboard/controller_recording.py",
-    "tools/can_dashboard/controller_replay.py",
-    "tools/can_dashboard/controller_types.py",
-    "tools/can_dashboard/descriptions.py",
-    "tools/can_dashboard/events.py",
-    "tools/can_dashboard/excerpt.py",
-    "tools/can_dashboard/extensions.py",
-    "tools/can_dashboard/inbox.py",
-    "tools/can_dashboard/live_feed.py",
-    "tools/can_dashboard/logfile.py",
-    "tools/can_dashboard/model.py",
-    "tools/can_dashboard/presentation.py",
-    "tools/can_dashboard/presets.py",
-    "tools/can_dashboard/qt_ui/__init__.py",
-    "tools/can_dashboard/qt_ui/card_base.py",
-    "tools/can_dashboard/qt_ui/chrome.py",
-    "tools/can_dashboard/qt_ui/dialogs/__init__.py",
-    "tools/can_dashboard/qt_ui/dialogs/colors_dialog.py",
-    "tools/can_dashboard/qt_ui/dialogs/dynamic_page_dialog.py",
-    "tools/can_dashboard/qt_ui/dialogs/events_dialog.py",
-    "tools/can_dashboard/qt_ui/dialogs/export_loop_dialog.py",
-    "tools/can_dashboard/qt_ui/dialogs/live_feed_dialog.py",
-    "tools/can_dashboard/qt_ui/dialogs/presets_dialog.py",
-    "tools/can_dashboard/qt_ui/dialogs/protocol_info_dialog.py",
-    "tools/can_dashboard/qt_ui/dialogs/settings_dialog.py",
-    "tools/can_dashboard/qt_ui/dialogs/virtuals_dialog.py",
-    "tools/can_dashboard/qt_ui/dialogs/widget_editor.py",
-    "tools/can_dashboard/qt_ui/docks.py",
-    "tools/can_dashboard/qt_ui/grid.py",
-    "tools/can_dashboard/qt_ui/icons.py",
-    "tools/can_dashboard/qt_ui/launch.py",
-    "tools/can_dashboard/qt_ui/menubar.py",
-    "tools/can_dashboard/qt_ui/replay_bar.py",
-    "tools/can_dashboard/qt_ui/rom/__init__.py",
-    "tools/can_dashboard/qt_ui/rom/card_2d.py",
-    "tools/can_dashboard/qt_ui/rom/card_3d.py",
-    "tools/can_dashboard/qt_ui/rom/card_params.py",
-    "tools/can_dashboard/qt_ui/rom/dialogs.py",
-    "tools/can_dashboard/qt_ui/rom/heatmap.py",
-    "tools/can_dashboard/qt_ui/rom/plugin.py",
-    "tools/can_dashboard/qt_ui/rom/table_canvas.py",
-    "tools/can_dashboard/qt_ui/rom/tree_dock.py",
-    "tools/can_dashboard/qt_ui/rom/widgets.py",
-    "tools/can_dashboard/qt_ui/shell.py",
-    "tools/can_dashboard/qt_ui/tab_bar.py",
-    "tools/can_dashboard/qt_ui/theme.py",
-    "tools/can_dashboard/qt_ui/widgets/__init__.py",
-    "tools/can_dashboard/qt_ui/widgets/bars.py",
-    "tools/can_dashboard/qt_ui/widgets/channel_table.py",
-    "tools/can_dashboard/qt_ui/widgets/number_scale.py",
-    "tools/can_dashboard/qt_ui/widgets/time_plot.py",
-    "tools/can_dashboard/qt_ui/widgets/timers.py",
-    "tools/can_dashboard/recording.py",
-    "tools/can_dashboard/raw_log.py",
-    "tools/can_dashboard/replay.py",
-    "tools/can_dashboard/rom/__init__.py",
-    "tools/can_dashboard/rom/checksums.py",
-    "tools/can_dashboard/rom/defs.py",
-    "tools/can_dashboard/rom/engine.py",
-    "tools/can_dashboard/rom/ops.py",
-    "tools/can_dashboard/rom/tracker.py",
-    "tools/can_dashboard/runtime.py",
-    "tools/can_dashboard/selected_map.py",
-    "tools/can_dashboard/settings.py",
-    "tools/can_dashboard/sources.py",
-    "tools/can_dashboard/stock.py",
-    "tools/can_dashboard/virtuals.py",
-    "tools/can_dashboard/windows_launcher.py",
-    "tools/can_dashboard/workspace.py",
-    "tools/can_dashboard/README.md",
+ALLOWED_QT_PLUGINS = frozenset({
+    "platforms/qwindows.dll",
+    "platforms/qoffscreen.dll",
+    "styles/qmodernwindowsstyle.dll",
+})
+REQUIRED_QT_PLUGINS = frozenset({
+    "platforms/qwindows.dll",
+    "platforms/qoffscreen.dll",
+})
+EXCLUDED_MODULES = (
+    "tkinter",
+    "_tkinter",
+    "PySide6.QtQml",
+    "PySide6.QtQuick",
+    "PySide6.QtQuickWidgets",
+    "PySide6.QtQuickControls2",
+    "PySide6.QtWebEngine",
+    "PySide6.QtWebEngineCore",
+    "PySide6.QtWebEngineWidgets",
+    "PySide6.QtWebChannel",
+    "PySide6.QtMultimedia",
+    "PySide6.QtMultimediaWidgets",
+    "PySide6.QtOpenGL",
+    "PySide6.QtOpenGLWidgets",
+    "PySide6.QtNetwork",
+    "PySide6.QtSql",
+    "PySide6.QtTest",
+    "PySide6.QtPrintSupport",
+    "PySide6.QtDBus",
+    "PySide6.QtBluetooth",
+    "PySide6.QtNfc",
+    "PySide6.QtPositioning",
+    "PySide6.QtSensors",
+    "PySide6.QtSerialPort",
+    "PySide6.Qt3DCore",
+    "PySide6.QtCharts",
+    "PySide6.QtDataVisualization",
+    "PySide6.QtGraphs",
+    "PySide6.QtPdf",
+    "PySide6.QtPdfWidgets",
+    "PySide6.QtSpatialAudio",
+    "PySide6.QtTextToSpeech",
+    "PySide6.QtWebSockets",
+    "PySide6.QtXml",
+    "numpy",
+    "pyqtgraph",
+)
+DEFAULT_ISCC_PATHS = (
+    Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),
+    Path(r"C:\Program Files\Inno Setup 6\ISCC.exe"),
 )
 
-INSTALL_CMD = rf"""@echo off
-setlocal
-set "NONINTERACTIVE=0"
-if /i "%~1"=="--noninteractive" set "NONINTERACTIVE=1"
-cd /d "%~dp0"
-where py >nul 2>nul
-if errorlevel 1 (
-  echo Python launcher was not found. Install 64-bit Python {PYTHON_VERSION} from python.org.
-  if "%NONINTERACTIVE%"=="0" pause
-  exit /b 1
+
+def _version_quad(version: str = __version__) -> str:
+    parts = [int(item) for item in version.split(".")[:4]]
+    while len(parts) < 4:
+        parts.append(0)
+    return ".".join(str(part) for part in parts[:4])
+
+
+def render_spec() -> str:
+    """Generate the PyInstaller onedir spec with an explicit Qt plugin allowlist."""
+    datas = [(str(source), destination) for source, destination in DATA_FILES]
+    allowed = sorted(ALLOWED_QT_PLUGINS)
+    excludes = list(EXCLUDED_MODULES)
+    return f"""# Generated by package_windows.py; do not edit.
+import os
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks.qt import pyside6_library_info
+
+ALLOWED_QT_PLUGINS = frozenset({allowed!r})
+_orig_collect_plugins = pyside6_library_info.collect_plugins
+
+
+def _filtered_collect_plugins(plugin_type):
+    collected = _orig_collect_plugins(plugin_type)
+    kept = []
+    for src, dest in collected:
+        rel = f"{{plugin_type}}/{{os.path.basename(src)}}"
+        if rel in ALLOWED_QT_PLUGINS:
+            kept.append((src, dest))
+    return kept
+
+
+pyside6_library_info.collect_plugins = _filtered_collect_plugins
+
+
+def _qt_plugin_rel(dest_path):
+    norm = dest_path.replace("\\\\", "/")
+    for marker in ("/Qt/plugins/", "Qt/plugins/", "PySide6/plugins/", "/PySide6/plugins/"):
+        if marker in norm:
+            return norm.split(marker, 1)[1]
+    return None
+
+
+def _keep_toc_entry(entry):
+    dest = entry[0]
+    rel = _qt_plugin_rel(dest)
+    if rel is not None:
+        return rel in ALLOWED_QT_PLUGINS
+    norm = dest.replace("\\\\", "/")
+    for marker in ("/Qt/translations/", "Qt/translations/", "PySide6/translations/", "/PySide6/translations/"):
+        if marker in norm:
+            return False
+    return True
+
+
+hiddenimports = ["can.interfaces.pcan", *collect_submodules("can.interfaces.pcan")]
+datas = {datas!r} + collect_data_files("tzdata")
+
+a = Analysis(
+    [{str(ENTRY_POINT)!r}],
+    pathex=[{str(ROOT)!r}],
+    binaries=[],
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={{}},
+    runtime_hooks=[],
+    excludes={excludes!r},
+    noarchive=False,
 )
-py -{PYTHON_VERSION} -c "import struct, sys; raise SystemExit(0 if struct.calcsize('P') * 8 == 64 else 1)"
-if errorlevel 1 (
-  echo 64-bit Python {PYTHON_VERSION} is required. Install 64-bit Python {PYTHON_VERSION} from python.org.
-  if "%NONINTERACTIVE%"=="0" pause
-  exit /b 1
+a.binaries = [entry for entry in a.binaries if _keep_toc_entry(entry)]
+a.datas = [entry for entry in a.datas if _keep_toc_entry(entry)]
+
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name={APP_NAME!r},
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=False,
+    disable_windowed_traceback=False,
 )
-py -{PYTHON_VERSION} -m venv .venv
-if errorlevel 1 goto :failed
-".venv\Scripts\python.exe" -m pip install --disable-pip-version-check --require-hashes --no-deps --only-binary :all: -r bootstrap-requirements.txt
-if errorlevel 1 goto :failed
-".venv\Scripts\python.exe" -m pip install --disable-pip-version-check --require-hashes --no-deps --no-build-isolation --only-binary :all: --no-binary {SOURCE_BUILDS} -r requirements.txt
-if errorlevel 1 goto :failed
-".venv\Scripts\python.exe" -m pip check
-if errorlevel 1 goto :failed
-echo.
-echo Installation complete. Run run-dashboard.cmd.
-if "%NONINTERACTIVE%"=="0" pause
-exit /b 0
-:failed
-echo.
-echo Installation failed.
-if "%NONINTERACTIVE%"=="0" pause
-exit /b 1
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name={APP_NAME!r},
+)
 """
 
-RUN_CMD = rf"""@echo off
-setlocal
-cd /d "%~dp0"
-if not exist ".venv\Scripts\pythonw.exe" (
-  echo Run install.cmd first.
-  pause
-  exit /b 1
-)
-start "{PRODUCT_NAME}" ".venv\Scripts\pythonw.exe" -m tools.can_dashboard.windows_launcher --channel PCAN_USBBUS1 --bitrate 500000 --can-id 0x6F0 --profile tuning --tick-divisor 1 %*
+
+def render_inno_script(
+    app_dir: Path,
+    output_dir: Path,
+    output_base: str = INSTALLER_BASENAME,
+) -> str:
+    """Generate the Inno Setup 6 installer script for the onedir bundle."""
+    # Inno Setup treats a leading `{` as a constant opener unless escaped as `{{`.
+    escaped_id = "{" + APP_GUID
+    source_glob = str(app_dir) + "\\*"
+    version_quad = _version_quad(__version__)
+    return f"""; Generated by package_windows.py; do not edit.
+[Setup]
+AppId={escaped_id}
+AppName={APP_NAME}
+AppVersion={__version__}
+AppVerName={APP_NAME} v{__version__}
+AppPublisher={PUBLISHER}
+AppPublisherURL={PUBLISHER_URL}
+AppSupportURL={PUBLISHER_URL}
+VersionInfoVersion={version_quad}
+DefaultDirName={{autopf}}\\{APP_NAME}
+DefaultGroupName={APP_NAME}
+DisableProgramGroupPage=yes
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
+CloseApplications=yes
+RestartApplications=no
+OutputDir={output_dir}
+OutputBaseFilename={output_base}
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+UninstallDisplayIcon={{app}}\\{APP_EXE_NAME}
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{{cm:CreateDesktopIcon}}"; GroupDescription: "{{cm:AdditionalIcons}}"; Flags: unchecked
+
+[Files]
+Source: "{source_glob}"; DestDir: "{{app}}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{{autoprograms}}\\{APP_NAME}"; Filename: "{{app}}\\{APP_EXE_NAME}"
+Name: "{{autoprograms}}\\Uninstall {APP_NAME}"; Filename: "{{uninstallexe}}"
+Name: "{{autodesktop}}\\{APP_NAME}"; Filename: "{{app}}\\{APP_EXE_NAME}"; Tasks: desktopicon
+
+[Run]
+Filename: "{{app}}\\{APP_EXE_NAME}"; Description: "{{cm:LaunchProgram,{APP_NAME}}}"; Flags: nowait postinstall skipifsilent
 """
 
-CONVERT_TRC_CMD = r"""@echo off
-setlocal
-cd /d "%~dp0"
-if not exist ".venv\Scripts\python.exe" (
-  echo Run install.cmd first.
-  pause
-  exit /b 1
-)
-".venv\Scripts\python.exe" -m tools.logs.trc_to_mlg %*
-if errorlevel 1 pause
-"""
+
+def pyinstaller_arguments(dist_path: Path, work_path: Path, spec_file: Path) -> list[str]:
+    return [
+        "--clean",
+        "--noconfirm",
+        "--log-level",
+        "WARN",
+        "--distpath",
+        str(dist_path),
+        "--workpath",
+        str(work_path),
+        str(spec_file),
+    ]
 
 
-def _write_member(archive, name, content):
-    member = zipfile.ZipInfo(
-        f"{PACKAGE_ROOT}/{name}",
-        date_time=(1980, 1, 1, 0, 0, 0),
+def install_commands(interpreter: Path, bootstrap: Path) -> list[tuple[str, ...]]:
+    """Return the uv commands that install the Windows build lock into an environment."""
+    common = (
+        "uv",
+        "pip",
+        "install",
+        "--no-config",
+        "--python",
+        str(interpreter),
+        "--require-hashes",
+        "--no-deps",
+        "--only-binary",
+        ":all:",
     )
-    member.compress_type = zipfile.ZIP_DEFLATED
-    member.external_attr = 0o100644 << 16
-    archive.writestr(member, content)
+    sources: list[str] = []
+    for name in LOCK_TARGET.sources:
+        sources.extend(("--no-binary", name))
+    return [
+        (*common, "-r", str(bootstrap)),
+        (
+            *common,
+            "--no-build-isolation",
+            *sources,
+            "-r",
+            str(ROOT / LOCK_TARGET.lock),
+        ),
+    ]
 
 
-def build_package(output, *, force=False):
-    output = Path(output)
+def prepare_environment(path: Path) -> Path:
+    """Create the Windows build environment from the Windows lock."""
+    path = Path(path).resolve()
+    if path.exists() or path.is_symlink():
+        if not (path / "pyvenv.cfg").is_file():
+            raise FileExistsError(f"not a virtual environment: {path}")
+        shutil.rmtree(path)
+    _run(("uv", "venv", "--no-config", "--python", PYTHON_VERSION, str(path)))
+    bootstrap = path / "bootstrap-requirements.txt"
+    lock = (ROOT / LOCK_TARGET.lock).read_text(encoding="utf-8")
+    bootstrap.write_text(bootstrap_text(LOCK_TARGET, lock), encoding="utf-8")
+    interpreter = path / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    for command in install_commands(interpreter, bootstrap):
+        _run(command)
+    return interpreter
+
+
+def environment_differences(installed: dict[str, str], lock_text: str) -> list[str]:
+    """Describe how installed distributions differ from the lock entries."""
+    locked = {
+        name: entry.version for name, entry in parse_lock(lock_text).items()
+    }
+    differences = []
+    for name in sorted(set(locked) | set(installed)):
+        if name not in installed:
+            differences.append(f"missing {name} {locked[name]}")
+        elif name not in locked:
+            differences.append(f"unlocked {name} {installed[name]}")
+        elif installed[name] != locked[name]:
+            differences.append(
+                f"{name} {installed[name]} instead of {locked[name]}"
+            )
+    return differences
+
+
+def _installed_distributions() -> dict[str, str]:
+    return {
+        normalize(distribution.metadata["Name"]): distribution.version
+        for distribution in metadata.distributions()
+    }
+
+
+def _require_build_environment() -> None:
+    if sys.platform != "win32":
+        raise RuntimeError(
+            "package_windows.py builds the Windows installer on Windows x64 only"
+        )
+    if struct.calcsize("P") * 8 != 64:
+        raise RuntimeError("64-bit Python is required to build the Windows x64 installer")
+    actual_py = f"{sys.version_info.major}.{sys.version_info.minor}"
+    if actual_py != PYTHON_VERSION:
+        raise RuntimeError(
+            f"Python {PYTHON_VERSION} is required, running {actual_py}"
+        )
+    lock_text = (ROOT / LOCK_TARGET.lock).read_text(encoding="utf-8")
+    differences = environment_differences(_installed_distributions(), lock_text)
+    if differences:
+        raise RuntimeError(
+            "build environment differs from "
+            f"{LOCK_TARGET.lock}: " + ", ".join(differences)
+        )
+
+
+def _qt_plugin_roots(app_dir: Path) -> list[Path]:
+    internal = app_dir / "_internal"
+    roots = []
+    for candidate in (
+        internal / "PySide6/plugins",
+        internal / "PySide6/Qt/plugins",
+        app_dir / "PySide6/plugins",
+        app_dir / "PySide6/Qt/plugins",
+    ):
+        if candidate.is_dir():
+            roots.append(candidate)
+    return roots
+
+
+def validate_qt_plugins(app_dir: Path) -> None:
+    """Require only allowlisted Qt plugins and zero Qt translations."""
+    app_dir = Path(app_dir).resolve()
+    roots = _qt_plugin_roots(app_dir)
+    if not roots:
+        raise RuntimeError(f"no Qt plugins directory found inside {app_dir}")
+    found: set[str] = set()
+    disallowed: list[str] = []
+    for root in roots:
+        for item in sorted(root.rglob("*")):
+            if not item.is_file():
+                continue
+            rel = item.relative_to(root).as_posix()
+            if rel in ALLOWED_QT_PLUGINS:
+                found.add(rel)
+            else:
+                disallowed.append(rel)
+    if disallowed:
+        raise RuntimeError(
+            "disallowed Qt plugins in Windows bundle: " + ", ".join(disallowed)
+        )
+    missing = sorted(REQUIRED_QT_PLUGINS - found)
+    if missing:
+        raise RuntimeError(
+            "missing required Qt plugins in Windows bundle: " + ", ".join(missing)
+        )
+    for trans in (
+        app_dir / "_internal/PySide6/translations",
+        app_dir / "_internal/PySide6/Qt/translations",
+    ):
+        if trans.is_dir() and any(trans.rglob("*")):
+            raise RuntimeError(f"unexpected Qt translations directory: {trans}")
+
+
+def validate_bundle(app_dir: Path) -> Path:
+    """Validate executable, bundled data schemas, and Qt plugin allowlist."""
+    app_dir = Path(app_dir).resolve()
+    executable = app_dir / APP_EXE_NAME
+    if not executable.is_file():
+        raise RuntimeError(f"PyInstaller did not produce {executable}")
+    internal = app_dir / "_internal"
+    for source, destination in DATA_FILES:
+        expected = internal / destination / source.name
+        if not expected.is_file():
+            raise RuntimeError(f"missing bundled data file: {expected}")
+    validate_qt_plugins(app_dir)
+    return executable
+
+
+def smoke_test_executable(executable: Path) -> None:
+    """Run offscreen and native Windows QPA smoke tests on the packaged exe."""
+    executable = Path(executable).resolve()
+    offscreen_env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+    _run(
+        (str(executable), "--smoke-test", "--expect-qpa", "offscreen"),
+        cwd=executable.parent,
+        env=offscreen_env,
+        timeout=30,
+    )
+    native_env = {
+        key: val for key, val in os.environ.items() if key != "QT_QPA_PLATFORM"
+    }
+    _run(
+        (str(executable), "--smoke-test", "--expect-qpa", "windows"),
+        cwd=executable.parent,
+        env=native_env,
+        timeout=30,
+    )
+
+
+def find_iscc(override: Path | None = None) -> Path:
+    """Locate the Inno Setup 6 command-line compiler (ISCC.exe)."""
+    if override is not None:
+        candidate = Path(override)
+        if candidate.is_file():
+            return candidate
+        raise FileNotFoundError(f"Inno Setup compiler not found: {candidate}")
+    env_override = os.environ.get("ISCC_PATH", "").strip()
+    if env_override:
+        candidate = Path(env_override)
+        if candidate.is_file():
+            return candidate
+        raise FileNotFoundError(f"ISCC_PATH does not exist: {candidate}")
+    for name in ("ISCC.exe", "iscc.exe", "iscc"):
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+    for candidate in DEFAULT_ISCC_PATHS:
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(
+        "Inno Setup 6 compiler (ISCC.exe) was not found in PATH or Program Files"
+    )
+
+
+def _run(command, *, cwd=None, env=None, timeout=None) -> None:
+    result = subprocess.run(
+        [str(item) for item in command],
+        cwd=cwd,
+        env=env,
+        timeout=timeout,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"command failed with exit code {result.returncode}: {command}"
+        )
+
+
+def build_installer(
+    output: Path,
+    *,
+    app_output: Path | None = None,
+    force: bool = False,
+    skip_smoke_test: bool = False,
+    iscc_path: Path | None = None,
+) -> Path:
+    """Build the Windows x64 onedir app and compile the Inno Setup installer."""
+    output = Path(output).resolve()
     if output.exists() and not force:
         raise FileExistsError(f"output already exists: {output}")
+    if app_output is not None:
+        app_output = Path(app_output).resolve()
+        if app_output.exists() and not force:
+            raise FileExistsError(f"app output already exists: {app_output}")
+    _require_build_environment()
+    compiler = find_iscc(iscc_path)
+
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        prefix=output.name + ".",
-        suffix=".tmp",
-        dir=output.parent,
-        delete=False,
-    ) as temporary:
-        temporary_path = Path(temporary.name)
-    try:
-        with zipfile.ZipFile(
-            temporary_path,
-            "w",
-            compression=zipfile.ZIP_DEFLATED,
-            compresslevel=9,
-        ) as archive:
-            for relative in SOURCE_FILES:
-                source = ROOT / relative
-                if not source.is_file():
-                    raise FileNotFoundError(source)
-                _write_member(archive, relative, source.read_bytes())
-            lock = (ROOT / LOCK_TARGET.lock).read_text(encoding="utf-8")
-            generated = {
-                "requirements.txt": lock,
-                "bootstrap-requirements.txt": bootstrap_text(LOCK_TARGET, lock),
-                "install.cmd": INSTALL_CMD,
-                "run-dashboard.cmd": RUN_CMD,
-                "convert-trc-to-mlg.cmd": CONVERT_TRC_CMD,
-                "VERSION.txt": __version__ + "\n",
-            }
-            for name, content in generated.items():
-                _write_member(archive, name, content.encode("utf-8"))
-        os.replace(temporary_path, output)
-    except Exception:
-        temporary_path.unlink(missing_ok=True)
-        raise
+    with tempfile.TemporaryDirectory(prefix=f"{PRODUCT_SLUG}-win-") as staging_str:
+        staging = Path(staging_str)
+        spec_file = staging / f"{PRODUCT_SLUG}.spec"
+        spec_file.write_text(render_spec(), encoding="utf-8")
+        dist_dir = staging / "dist"
+        work_dir = staging / "work"
+        _run(
+            (
+                sys.executable,
+                "-m",
+                "PyInstaller",
+                *pyinstaller_arguments(dist_dir, work_dir, spec_file),
+            ),
+            cwd=ROOT,
+        )
+        app_dir = dist_dir / APP_NAME
+        executable = validate_bundle(app_dir)
+        if not skip_smoke_test:
+            smoke_test_executable(executable)
+
+        installer_dir = staging / "installer"
+        installer_dir.mkdir(parents=True, exist_ok=True)
+        iss_file = staging / f"{PRODUCT_SLUG}.iss"
+        iss_file.write_text(
+            render_inno_script(app_dir, installer_dir, output.stem),
+            encoding="utf-8",
+        )
+        _run((str(compiler), "/Q", str(iss_file)), cwd=staging)
+        built_installer = installer_dir / f"{output.stem}.exe"
+        if not built_installer.is_file():
+            raise RuntimeError(f"Inno Setup did not produce {built_installer}")
+
+        if app_output is not None:
+            if app_output.exists():
+                shutil.rmtree(app_output)
+            app_output.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(app_dir, app_output)
+
+        temp_target = output.with_name(f".{output.name}.tmp")
+        shutil.copy2(built_installer, temp_target)
+        os.replace(temp_target, output)
     return output
 
 
-def main(argv=None):
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--version",
-        action="version",
-        version=f"%(prog)s {__version__}",
+        "--prepare-environment",
+        type=Path,
+        help="create and lock-install the Windows build virtual environment at this path",
     )
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--force", action="store_true")
-    args = parser.parse_args(argv)
-    output = build_package(args.output, force=args.force)
-    print(f"status=PASS output={output} bytes={output.stat().st_size}")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=ROOT / "tmp" / INSTALLER_NAME,
+        help="installer executable output path",
+    )
+    parser.add_argument(
+        "--app-output",
+        type=Path,
+        help="optional directory to copy the built PyInstaller onedir bundle into",
+    )
+    parser.add_argument(
+        "--iscc",
+        type=Path,
+        help="explicit path to Inno Setup ISCC.exe",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite existing output",
+    )
+    parser.add_argument(
+        "--skip-smoke-test",
+        action="store_true",
+        help="skip offscreen and native QPA smoke tests on the built executable",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    if args.prepare_environment is not None:
+        interpreter = prepare_environment(args.prepare_environment)
+        print(f"status=PASS environment={interpreter}")
+        return 0
+    installer = build_installer(
+        args.output,
+        app_output=args.app_output,
+        force=args.force,
+        skip_smoke_test=args.skip_smoke_test,
+        iscc_path=args.iscc,
+    )
+    size = installer.stat().st_size
+    extra = f" app={args.app_output}" if args.app_output is not None else ""
+    print(f"status=PASS output={installer} bytes={size}{extra}")
     return 0
 
 
