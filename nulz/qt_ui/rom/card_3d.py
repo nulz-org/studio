@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import textwrap
 from typing import Callable
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, Signal
@@ -1079,7 +1080,7 @@ class Rom3DWidgetCard(WidgetCardBase):
         if isinstance(tbl.address, int):
             tbl_parts.append(f"ROM 0x{tbl.address:06X}" + (f" \u00b7 Unit: {unit}" if unit else ""))
         if tbl.description:
-            tbl_parts.append(tbl.description)
+            tbl_parts.append(textwrap.fill(tbl.description, width=68))
         self._title_help_btn.setToolTip("\n".join(tbl_parts))
         self._title_help_btn.show()
 

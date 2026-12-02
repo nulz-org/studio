@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import textwrap
+
 from PySide6.QtCore import QMimeData, QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QDrag, QMouseEvent
 from PySide6.QtWidgets import (
@@ -389,7 +391,7 @@ class RomCalibrationTreeDock(QFrame):
                     child.setForeground(0, c_mod if mod_n else c_cfg)
                 tip_parts = [f"{tbl.name} ({tbl.type})"]
                 if tbl.description:
-                    tip_parts.append(tbl.description)
+                    tip_parts.append(textwrap.fill(tbl.description, width=68))
                 child.setToolTip(0, "\n".join(tip_parts))
                 if parent_item is None:
                     self.tree.addTopLevelItem(child)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import textwrap
 from typing import Callable
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QSize, Qt, Signal
@@ -399,7 +400,7 @@ class RomParamsWidgetCard(WidgetCardBase):
         if meta:
             parts.append(" \u00b7 ".join(meta))
         if tbl.description:
-            parts.append(tbl.description)
+            parts.append(textwrap.fill(tbl.description, width=68))
         return "\n".join(parts)
 
     def _set_inspector(self, tbl: TableDef) -> None:
