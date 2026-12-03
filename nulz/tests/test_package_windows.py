@@ -23,6 +23,11 @@ class WindowsPackageTest(unittest.TestCase):
         self.assertIn("platforms/qoffscreen.dll", spec)
         self.assertIn("collect_data_files(\"tzdata\")", spec)
         self.assertIn("can.interfaces.pcan", spec)
+        self.assertIn("tools.can_dashboard.mcp", spec)
+        self.assertIn("tools.can_dashboard.agent", spec)
+        self.assertIn("tools.can_dashboard.qt_ui.agent", spec)
+        self.assertIn("sqlite3", spec)
+        self.assertIn("tomllib", spec)
         self.assertIn("console=False", spec)
         self.assertIn("upx=False", spec)
         for source, _dest in package_windows.DATA_FILES:

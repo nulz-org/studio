@@ -695,3 +695,72 @@ def test_repo_proxy_servers_are_strictly_read_only_and_served_over_http(tmp_path
         assert "1" in captured_cmds[-1]
     finally:
         server.stop()
+
+
+def test_mcp_stdio_cli_subprocess_runs_without_pyside6_and_frozen_command(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    from tools.can_dashboard.mcp.connect_snippets import default_stdio_command
+    from tools.can_dashboard.mcp.grants import MCP_TOKEN_ENV, MCP_URL_ENV
+
+    # Frozen runtime uses direct executable + --mcp-stdio.
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert default_stdio_command() == [sys.executable, "--mcp-stdio"]
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    assert default_stdio_command() == [sys.executable, "-m", "tools.can_dashboard.app", "--mcp-stdio"]
+
+    ctrl = DashboardController(settings_path=tmp_path / "settings.json")
+    bridge = HeadlessWorkbenchBridge(ctrl, artifacts_dir=tmp_path / "artifacts")
+    server = DashboardMcpServer(
+        bridge,
+        auth=AuthStore(config_dir=tmp_path / "cfg"),
+        port=0,
+        write_runtime_file=False,
+        auto_register_repo_proxies=False,
+    )
+    url = server.start(port=0)
+    try:
+        env = dict(os.environ)
+        env[MCP_URL_ENV] = f"{url}/mcp"
+        env[MCP_TOKEN_ENV] = server.auth.token
+        stdin_lines = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {},
+                            "clientInfo": {"name": "stdio-test", "version": "1"},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "get_dashboard_state", "arguments": {"section": "summary"}},
+                    }
+                ),
+            ]
+        ) + "\n"
+        proc = subprocess.run(
+            [sys.executable, "-m", "tools.can_dashboard.app", "--mcp-stdio"],
+            input=stdin_lines,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15.0,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        replies = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        assert len(replies) == 2
+        assert replies[0]["id"] == 1 and "result" in replies[0]
+        assert replies[1]["id"] == 2 and replies[1]["result"]["isError"] is False
+    finally:
+        server.stop()

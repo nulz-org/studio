@@ -57,6 +57,11 @@ class MacosPackageTest(unittest.TestCase):
         self.assertIn(package_macos.TARGET_ARCHITECTURE, spec)
         self.assertIn(package_macos.BUNDLE_IDENTIFIER, spec)
         self.assertIn("can.interfaces.pcan", spec)
+        self.assertIn("tools.can_dashboard.mcp", spec)
+        self.assertIn("tools.can_dashboard.agent", spec)
+        self.assertIn("tools.can_dashboard.qt_ui.agent", spec)
+        self.assertIn("sqlite3", spec)
+        self.assertIn("tomllib", spec)
         self.assertIn(package_macos.MACOSX_DEPLOYMENT_TARGET, spec)
         self.assertNotIn("tzdata", spec)
         for source, destination in package_macos.DATA_FILES:

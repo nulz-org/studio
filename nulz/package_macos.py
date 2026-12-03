@@ -161,7 +161,15 @@ def _keep_toc_entry(entry):
     return True
 
 
-hiddenimports = ["can.interfaces.pcan", *collect_submodules("can.interfaces.pcan")]
+hiddenimports = [
+    "can.interfaces.pcan",
+    "sqlite3",
+    "tomllib",
+    *collect_submodules("can.interfaces.pcan"),
+    *collect_submodules("tools.can_dashboard.mcp"),
+    *collect_submodules("tools.can_dashboard.agent"),
+    *collect_submodules("tools.can_dashboard.qt_ui.agent"),
+]
 
 a = Analysis(
     [{str(ENTRY_POINT)!r}],

@@ -1070,3 +1070,70 @@ That capture establishes the dashboard source path, stock context bindings,
 mailbox-26 operation, and the earlier bus-load level. The dashboard does not
 decode schema 1. The eleven-frame schema-2 stream requires its own bounded
 target-vehicle capture before normal logging use.
+
+## Local MCP server and embedded chat agent
+
+The dashboard embeds a loopback-only Streamable HTTP MCP server (`127.0.0.1:47821`,
+falling back to an ephemeral port on conflict) and an optional left-side `AI Chat`
+dock (`Alt+I`) implemented purely on Python 3.11 stdlib (`tools/can_dashboard/mcp/`,
+`tools/can_dashboard/agent/`) and `PySide6-Essentials` (`tools/can_dashboard/qt_ui/agent/`),
+adding zero third-party dependencies to the packaged locks.
+
+### Local MCP server and `--mcp-stdio`
+
+- Starts automatically on dashboard launch (toggleable in `&Agent` and settings) and
+  binds strictly to `127.0.0.1`.
+- Persists the external bearer token separately from `settings.json` in `mcp-auth.json`
+  (`0600`) and publishes active server discovery metadata in `mcp-runtime.json` (`0600`).
+- External MCP clients connect over HTTP (`/mcp`) or via the built-in `--mcp-stdio`
+  proxy (`VQ CAN Telemetry --mcp-stdio` in packaged builds, or
+  `python -m tools.can_dashboard.app --mcp-stdio` from source), which runs without
+  importing `PySide6`. Ready-to-copy snippets for all supported clients are available in
+  `&Agent -> External Agent (MCP)...`.
+- When running inside a repository checkout (or with `repo_root` configured), optional
+  read-only proxy endpoints `/agent-mcp/vq_kb` (excluding write commands) and
+  `/agent-mcp/vq_consult` (`tools/consult_kb.py`) are mounted separately for the
+  embedded agent.
+
+### Safety boundaries and operator parity
+
+- **Raw CAN monitoring (read-only)**: `monitor_can_bus` inspects all raw 11-bit,
+  29-bit, and error frames captured by `RawBusMonitor` prior to `OBSERVED_IDS`
+  filtering, as well as loaded `.trc` replay files (`frames`, `summary`, `wait`).
+- **Confirmed CAN TX/RX**: `send_can_frames` (1..64 Classic CAN frames with optional
+  response capture and ISO-TP multi-frame reassembly + Flow Control) and active-ACK /
+  TX actions in `control_can_connection` pass through a fail-closed `CanTxGate`
+  requiring explicit operator approval (inline `CanTxConfirmCard` during active chat
+  turns or modal `CanTxConfirmDialog` for external MCP clients). Sensitive UDS /
+  programming service IDs (`0x11`, `0x27`, `0x2E`, `0x34`, `0x36`, `0x37`, `0x3D`,
+  `0xA0`) disable session-level TX ID auto-approval. Passive `listen-only` connections
+  and `disconnect` bypass TX confirmation, and `disconnect` revokes active session TX
+  grants.
+- **In-memory ROM editing and disk barrier**: `edit_rom_cells`, `rom_history_action`,
+  and `correlate_replay_with_rom_table` operate transactionally in memory with
+  `expected_revision`, engineering `rationale`, `dry_run`, cell highlight, and an
+  undoable toast (`[Undo]`). MCP never writes `.bin` ROM images to disk or overwrites
+  existing `.mlg`/`.trc` recordings; final `.bin` export remains manual.
+- **Optional visual inspection**: `capture_workbench_image` captures PNG screenshots of
+  the window, active canvas, individual widgets (plots, 2D/3D ROM maps), or side docks
+  when visual inspection is requested or helpful.
+
+### Embedded chat agent and UI pointing
+
+- Supports six local CLI engines without startup auto-detection (`codex`, `claude`,
+  `antigravity`, `cursor`, `opencode`, `kimi`), configured explicitly in
+  `&Agent -> Agent & MCP Settings...` with lazy model/effort discovery.
+- Default policies inherit user harness MCP servers (`mcp_scope="inherit_harness"`),
+  auto-approve MCP calls while limiting local CLI tools to read-only
+  (`cli_tool_policy="read_only"`), and apply ROM edits transactionally in memory
+  (`rom_edit_policy="direct_in_memory"`).
+- `AgentChatDock` renders Markdown with clickable `rom://<table_id>` and
+  `replay://<seconds>` links, collapsible `Thinking` and `Tools` blocks, inline
+  `QuestionCard` (`ask_user_question`) and `CanTxConfirmCard`, context meter (`>= 80%`
+  highlight + `Compact`, optional `auto_compact`), `ChatQueue`, slash commands
+  (`/compact`, `/debug`, `/selfcheck [full]`), and portable `.tar.gz` session
+  export/import.
+- Dashboard elements attach to chat as typed `UiAttachment` chips (deduplicated, with
+  optional per-chip comments and click-to-focus back in the UI) via context menus
+  (`Attach to AI Chat`), Drag-and-Drop, DevTools-style `Pick Element` (`Alt+Shift+P`),
+  or quick buttons (`+Replay`, `+ROM`, `+Shot`, `+File`, `Ctrl+V` image paste).
