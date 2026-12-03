@@ -333,24 +333,35 @@ class AgentChatDock(QFrame):
         self.session_menu_btn.clicked.connect(self._open_session_menu)
         head.addWidget(self.session_menu_btn)
 
-        self.engine_badge_btn = QPushButton("Select CLI...", head_bar)
-        self.engine_badge_btn.setFixedHeight(20)
-        self.engine_badge_btn.setToolTip("Configure CLI Engine, Model & Policies")
-        self.engine_badge_btn.clicked.connect(self.settings_requested.emit)
-        head.addWidget(self.engine_badge_btn)
-
-        self.mcp_btn = QToolButton(head_bar)
-        self.mcp_btn.setText("MCP")
-        self.mcp_btn.setToolTip("External Agent (MCP) Connection")
-        self.mcp_btn.clicked.connect(self.external_mcp_requested.emit)
-        head.addWidget(self.mcp_btn)
-
         self.close_btn = QToolButton(head_bar)
         self.close_btn.setText("x")
         self.close_btn.setToolTip("Hide AI Chat (Alt+I)")
         self.close_btn.clicked.connect(self.close_requested.emit)
         head.addWidget(self.close_btn)
         root.addWidget(head_bar)
+
+        # --- Sub-header: CLI engine selector + external MCP status ---
+        sub_bar = QWidget(self)
+        sub_bar.setObjectName("AgentSubBar")
+        sub_bar.setFixedHeight(28)
+        sub_row = QHBoxLayout(sub_bar)
+        sub_row.setContentsMargins(8, 2, 6, 4)
+        sub_row.setSpacing(6)
+
+        self.engine_badge_btn = QPushButton("Select CLI...", sub_bar)
+        self.engine_badge_btn.setFixedHeight(22)
+        self.engine_badge_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.engine_badge_btn.setToolTip("Configure CLI Engine, Model & Policies")
+        self.engine_badge_btn.clicked.connect(self.settings_requested.emit)
+        sub_row.addWidget(self.engine_badge_btn, 1)
+
+        self.mcp_btn = QToolButton(sub_bar)
+        self.mcp_btn.setText("MCP")
+        self.mcp_btn.setFixedHeight(22)
+        self.mcp_btn.setToolTip("External Agent (MCP) Connection")
+        self.mcp_btn.clicked.connect(self.external_mcp_requested.emit)
+        sub_row.addWidget(self.mcp_btn)
+        root.addWidget(sub_bar)
 
         # --- Onboarding banner (shown when no CLI engine is selected yet) ---
         self.onboarding_card = QFrame(self)
@@ -521,9 +532,10 @@ class AgentChatDock(QFrame):
         self.onboarding_card.setVisible(not has_engine)
         if has_engine:
             model_short = cfg.model.split("/")[-1] if cfg.model else "default"
-            self.engine_badge_btn.setText(f"{cfg.engine}:{model_short}"[:22])
+            label = f"{cfg.engine} · {model_short}"
+            self.engine_badge_btn.setText(label if len(label) <= 34 else label[:31] + "...")
         else:
-            self.engine_badge_btn.setText("Select CLI...")
+            self.engine_badge_btn.setText("Select CLI Engine...")
 
     # --- Sessions ---
 

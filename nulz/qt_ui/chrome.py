@@ -294,11 +294,13 @@ class ToastStack(QWidget):
         frame = QFrame(self)
         frame.setObjectName("ToastItem")
         frame.setMinimumHeight(28)
+        frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         box = QHBoxLayout(frame)
         box.setContentsMargins(10, 5, 10, 5)
         box.setSpacing(8)
         lbl = QLabel(message, frame)
         lbl.setWordWrap(True)
+        lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         box.addWidget(lbl, 1)
 
         interactive = bool(action_label and on_action is not None)
@@ -338,6 +340,12 @@ class ToastStack(QWidget):
             box.addWidget(btn)
 
         self._layout.addWidget(frame)
+        parent = self.parentWidget()
+        stack_w = min(360, max(240, parent.width() // 3)) if parent is not None else 360
+        avail_w = max(140, stack_w - (96 if interactive else 28))
+        text_h = lbl.heightForWidth(avail_w)
+        if text_h > 0:
+            frame.setMinimumHeight(max(30, text_h + 14))
         self.show()
         self.reposition()
         QTimer.singleShot(max(duration_ms, 5000 if interactive else duration_ms), _remove)
@@ -349,7 +357,10 @@ class ToastStack(QWidget):
         width = min(360, max(240, parent.width() // 3))
         self.setFixedWidth(width)
         self._layout.activate()
-        hint_h = max(32, self.sizeHint().height())
+        hint_h = self._layout.totalHeightForWidth(width)
+        if hint_h <= 0:
+            hint_h = self.sizeHint().height()
+        hint_h = max(32, hint_h)
         self.resize(width, hint_h)
         x = max(12, parent.width() - self.width() - 16)
         y = max(48, parent.height() - self.height() - 36)
