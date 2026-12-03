@@ -622,6 +622,27 @@ class _RomTableCanvas(QWidget):
         menu.addAction("Paste TSV\tCtrl+V", self._paste_tsv)
         menu.addAction("Export Table CSV...", self._export_csv)
 
+        agent_plugin = getattr(self.window(), "agent_plugin", None)
+        if agent_plugin is not None:
+            menu.addSeparator()
+            sel_cells = list(self.selected_cells)
+
+            def _attach_rom(cells_arg=sel_cells) -> None:
+                from tools.can_dashboard.qt_ui.agent.element_picker import build_rom_attachment
+
+                att = build_rom_attachment(
+                    self.window(), tbl.id, cells=cells_arg if cells_arg else None
+                )
+                if att is not None:
+                    agent_plugin.attach_to_chat(att)
+
+            lbl = (
+                f"Attach Selected Cells ({len(sel_cells)}) to AI Chat"
+                if sel_cells
+                else "Attach Table to AI Chat"
+            )
+            menu.addAction(lbl, _attach_rom)
+
         menu.exec(self.mapToGlobal(pos))
 
     def _run_op(self, fn) -> None:

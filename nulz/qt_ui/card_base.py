@@ -324,6 +324,15 @@ class WidgetCardBase(QFrame):
         if len(menu.actions()) > before_count:
             menu.insertSeparator(menu.actions()[before_count])
         menu.addSeparator()
+        agent_plugin = getattr(self.window(), "agent_plugin", None)
+        if agent_plugin is not None:
+            def _attach_widget() -> None:
+                from tools.can_dashboard.qt_ui.agent.element_picker import build_widget_attachment
+
+                agent_plugin.attach_to_chat(build_widget_attachment(self))
+
+            menu.addAction("Attach to AI Chat", _attach_widget)
+            menu.addSeparator()
         dup_act = menu.addAction("Duplicate")
         dup_act.triggered.connect(lambda: self.duplicate_requested.emit(self.spec.id))
         del_act = menu.addAction("Remove")

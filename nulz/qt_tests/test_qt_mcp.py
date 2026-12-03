@@ -12,6 +12,12 @@ import pytest
 from PySide6.QtWidgets import QApplication
 
 from tools.can_dashboard import cli
+from tools.can_dashboard.agent import (
+    ChatQuestion,
+    ChatQuestionOption,
+    CodexEngine,
+    QuestionRequest,
+)
 from tools.can_dashboard.mcp.bridge import (
     CanTxConfirmationRequest,
     CanTxFrameSpec,
@@ -19,11 +25,18 @@ from tools.can_dashboard.mcp.bridge import (
 )
 from tools.can_dashboard.mcp.connect_snippets import AGENT_CLIENTS
 from tools.can_dashboard.qt_ui.agent import (
+    AGENT_DOCK_ID,
     AGENT_MENU_ID,
+    AgentSettingsDialog,
+    CanTxConfirmCard,
     CanTxConfirmDialog,
     ExternalAgentDialog,
+    QuestionCard,
     install_agent_plugin,
+    render_markdown_html,
+    resolve_widget_to_attachment,
 )
+from tools.can_dashboard.qt_ui.rom.plugin import ROM_DOCK_ID
 from tools.can_dashboard.qt_ui.rom import install_rom_plugin
 from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
 from tools.can_dashboard.rom import default_definition_pack_path
@@ -327,6 +340,219 @@ def test_phase2_can_confirm_dialog_and_qt_rom_edit_and_screenshot(qt_app, tmp_pa
         assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
         img_meta = json.loads(img_content[1]["text"])
         assert max(img_meta["width"], img_meta["height"]) <= 800
+    finally:
+        if not window.closed:
+            window.shutdown()
+
+
+def test_phase4_chat_dock_settings_pointing_cards_and_visual_artifact(qt_app, tmp_path):
+    from PySide6.QtCore import QUrl
+    import time
+
+    # Minimal local fake Codex script for live AgentSettingsDialog + AgentChatDock turn
+    fake_codex = tmp_path / "fake_codex_ui.py"
+    fake_codex.write_text(
+        """import json, sys
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid, m = msg.get("id"), msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"serverInfo": {"name": "fake"}}})
+    elif m == "model/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"data": [{"id": "gpt-5-codex", "displayName": "GPT-5 Codex", "contextWindow": 200000, "supportedReasoningEfforts": ["low", "high"], "isDefault": True}]}})
+    elif m == "thread/start":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": "thr-ui-1"}}})
+    elif m == "turn/start":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": "t-1", "status": "running"}}})
+        send({"jsonrpc": "2.0", "method": "item/reasoning/delta", "params": {"delta": "inspecting map"}})
+        send({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"delta": "See [Timing Map](rom://test_tbl) at [12.50s](replay://12.50)."}})
+        send({"jsonrpc": "2.0", "method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"modelContextWindow": 200000, "last": {"totalTokens": 170000}}}})
+        send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"status": "completed"}})
+""",
+        encoding="utf-8",
+    )
+
+    # 1. Markdown renderer preserves rom:// and replay:// links safely
+    html_out = render_markdown_html("Check **[Map](rom://ign_hi)** & [5.2s](replay://5.2) <script>x</script>")
+    assert 'href="rom://ign_hi"' in html_out
+    assert 'href="replay://5.2"' in html_out
+    assert "<script>" not in html_out
+
+    # 2. Inline QuestionCard & CanTxConfirmCard
+    q_req = QuestionRequest(
+        request_id="q-ui-1",
+        title="Retard step",
+        questions=(
+            ChatQuestion(
+                question="Choose ignition retard",
+                header="step",
+                options=(ChatQuestionOption("-1 deg"), ChatQuestionOption("-2 deg")),
+            ),
+        ),
+    )
+    q_answers: list[tuple[str, dict]] = []
+    q_card = QuestionCard(q_req)
+    q_card.answered.connect(lambda rid, ans: q_answers.append((rid, ans)))
+    q_card.submit_btn.click()
+    assert q_answers == [("q-ui-1", {"step": "-1 deg"})]
+
+    danger_frames = (CanTxFrameSpec(0x7E0, bytes.fromhex("02 2E F1 90 00 00 00 00")),)
+    can_decisions = []
+    tx_card = CanTxConfirmCard(
+        CanTxConfirmationRequest(
+            kind="send_frames",
+            action="send_can_frames",
+            rationale="Write DID",
+            interface="PCAN_USBBUS1",
+            bitrate=500_000,
+            ack_mode=True,
+            frames=danger_frames,
+            tx_ids=(0x7E0,),
+            dangerous_sids=detect_dangerous_sids(danger_frames),
+            allow_session_grant=False,
+        )
+    )
+    assert tx_card.warning_label is not None
+    assert not tx_card.approve_session_btn.isEnabled()
+    tx_card.decided.connect(can_decisions.append)
+    tx_card.approve_once_btn.click()
+    assert can_decisions and can_decisions[0].decision == "approve_once"
+
+    # 3. Full Qt window: left AI Chat dock + right ROM dock simultaneously, settings, pointing, turn & screenshot artifact
+    plan = cli.parse_cli(
+        [
+            "--demo",
+            "--no-auto-connect",
+            "--no-log-file",
+            "--settings",
+            str(tmp_path / "settings4.json"),
+        ]
+    )
+    assert isinstance(plan, cli.LaunchDashboard)
+    window = DashboardMainWindow(plan)
+    try:
+        window.resize(1200, 760)
+        window.show()
+        qt_app.processEvents()
+
+        rom_plugin = install_rom_plugin(window)
+        pack_path = default_definition_pack_path()
+        assert pack_path is not None
+        rom_plugin.load_definition_pack(pack_path, persist=False)
+        rom_plugin.open_rom(_stock_rom_path("JK08A"))
+        first_3d = next(t for t in rom_plugin.session.definition.tables if t.type == "3D")
+        rom_plugin.open_table_widget(first_3d.id)
+
+        agent_plugin = install_agent_plugin(
+            window,
+            config_dir=tmp_path / "mcp_cfg4",
+            auto_start=False,
+            write_runtime_file=False,
+            engine_factory=lambda _name: CodexEngine(user_codex_home=tmp_path / "no_codex"),
+        )
+        agent_plugin.server.preferred_port = 0
+        url = agent_plugin.start_server()
+        assert url is not None
+
+        # Open left AI Chat dock while right ROM dock remains visible!
+        agent_plugin.toggle_chat_dock()
+        qt_app.processEvents()
+        assert window.dock_host.is_dock_visible(AGENT_DOCK_ID)
+        assert window.dock_host.is_dock_visible(ROM_DOCK_ID)
+        assert not agent_plugin.chat_dock.onboarding_card.isHidden()
+
+        # Configure engine via AgentSettingsDialog + Load Models
+        dlg = AgentSettingsDialog(
+            window.controller.settings.agent,
+            on_load_models=agent_plugin._load_models_for_dialog,
+            parent=window,
+        )
+        try:
+            dlg.engine_combo.setCurrentIndex(dlg.engine_combo.findData("codex"))
+            dlg.binary_edit.setText(str(fake_codex))
+            dlg._on_binary_edited(str(fake_codex))
+            dlg.trigger_load_models()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not dlg.load_models_btn.isEnabled():
+                qt_app.processEvents()
+                time.sleep(0.02)
+            assert dlg.model_combo.findData("gpt-5-codex") >= 0
+            dlg._on_save()
+            saved = dlg.result_settings()
+            assert saved is not None and saved.engine == "codex"
+            window.controller.store_settings(agent=saved)
+            agent_plugin.chat_dock.refresh_engine_badge()
+            assert agent_plugin.chat_dock.onboarding_card.isHidden()
+        finally:
+            dlg.close()
+
+        # Pointing: +ROM, deduplication, optional per-chip comment, +Shot, Pick-Element resolver
+        dock = agent_plugin.chat_dock
+        assert dock.attach_current_rom() is True
+        assert dock.attach_current_rom() is False  # deduplicated
+        att_id = dock.draft_attachments[0].id
+        assert dock.set_attachment_comment(att_id, "Check high-load knock") is True
+        assert dock.draft_attachments[0].comment == "Check high-load knock"
+        assert dock.attach_canvas_screenshot() is True
+        assert any(a.kind == "screenshot" for a in dock.draft_attachments)
+
+        any_card = next(iter(window.workspace_area.canvas.all_cards()))
+        _resolved_w, picked_att = resolve_widget_to_attachment(any_card, window)
+        assert picked_att is not None
+
+        # Send a live prompt turn and wait for assistant reply & >= 80% context highlight
+        dock.prompt_edit.setPlainText("Inspect map and screenshot")
+        dock.submit_prompt()
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            qt_app.processEvents()
+            if any(m.role == "assistant" for m in agent_plugin.chat_agent.active_messages()):
+                break
+            time.sleep(0.02)
+        assert any(m.role == "assistant" for m in agent_plugin.chat_agent.active_messages())
+        assert "85%" in dock.context_label.text()
+
+        # Clickable rom:// deeplink focuses target ROM table
+        dock.handle_deeplink(QUrl(f"rom://{first_3d.id}"))
+        assert agent_plugin.bridge.ui_focus().active_rom_table_id == first_3d.id
+
+        # Visual dashboard inspection tool with save_artifact=True saves PNG on disk
+        res_box: dict[str, dict] = {}
+        err_box: list[BaseException] = []
+
+        def _call_shot() -> None:
+            try:
+                res_box["shot"] = _post_mcp(
+                    url,
+                    agent_plugin.auth.token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 99,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "capture_workbench_image",
+                            "arguments": {"target": "canvas", "max_edge": 640, "save_artifact": True},
+                        },
+                    },
+                )
+            except BaseException as exc:
+                err_box.append(exc)
+
+        t = threading.Thread(target=_call_shot, daemon=True)
+        t.start()
+        while t.is_alive():
+            qt_app.processEvents()
+            t.join(timeout=0.02)
+        assert not err_box, err_box
+        meta_doc = json.loads(res_box["shot"]["result"]["content"][1]["text"])
+        assert meta_doc["artifact_path"] is not None
+        assert Path(meta_doc["artifact_path"]).is_file()
     finally:
         if not window.closed:
             window.shutdown()

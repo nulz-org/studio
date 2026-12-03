@@ -1,0 +1,362 @@
+"""AgentSettingsDialog for configuring local CLI engine, models, policies, and MCP options."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import threading
+from typing import Callable
+
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from tools.can_dashboard.agent.types import ModelCatalog
+from tools.can_dashboard.settings import (
+    AGENT_ENGINES,
+    CLI_TOOL_POLICIES,
+    MCP_SCOPES,
+    ROM_EDIT_POLICIES,
+    AgentSettings,
+)
+
+ENGINE_LABELS: dict[str, str] = {
+    "": "(Select local CLI engine...)",
+    "codex": "Codex CLI (codex app-server)",
+    "claude": "Claude Code CLI (claude stream-json)",
+    "antigravity": "Antigravity CLI (agy acp)",
+    "cursor": "Cursor Agent CLI (cursor-agent acp)",
+    "opencode": "OpenCode CLI (opencode acp + serve)",
+    "kimi": "Kimi Code CLI (kimi acp)",
+}
+
+
+class AgentSettingsDialog(QDialog):
+    """Configuration dialog for the embedded chat agent and local MCP server."""
+
+    _models_loaded = Signal(object, str)
+
+    def __init__(
+        self,
+        current: AgentSettings,
+        *,
+        on_load_models: Callable[[str, str], ModelCatalog] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._initial = current
+        self._cli_paths = dict(current.cli_paths)
+        self._on_load_models = on_load_models
+        self._catalog: ModelCatalog | None = None
+        self._result: AgentSettings | None = None
+
+        self.setWindowTitle("Agent & MCP Settings")
+        self.setModal(True)
+        self.resize(580, 560)
+
+        self._models_loaded.connect(self._apply_loaded_catalog)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(10)
+
+        # --- Engine & Model ---
+        eng_box = QGroupBox("Local CLI Engine & Model", self)
+        eng_form = QFormLayout(eng_box)
+        eng_form.setSpacing(8)
+
+        self.engine_combo = QComboBox(eng_box)
+        self.engine_combo.addItem(ENGINE_LABELS[""], "")
+        for key in AGENT_ENGINES:
+            self.engine_combo.addItem(ENGINE_LABELS.get(key, key), key)
+        idx = self.engine_combo.findData(current.engine)
+        self.engine_combo.setCurrentIndex(max(0, idx))
+        self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
+        eng_form.addRow("CLI Engine:", self.engine_combo)
+
+        bin_row = QHBoxLayout()
+        self.binary_edit = QLineEdit(eng_box)
+        self.binary_edit.setPlaceholderText("Auto-locate on PATH (or specify explicit binary path)")
+        self.binary_edit.setText(self._cli_paths.get(current.engine, ""))
+        self.binary_edit.textEdited.connect(self._on_binary_edited)
+        bin_row.addWidget(self.binary_edit, 1)
+        self.browse_bin_btn = QPushButton("Browse...", eng_box)
+        self.browse_bin_btn.clicked.connect(self._browse_binary)
+        bin_row.addWidget(self.browse_bin_btn)
+        eng_form.addRow("Binary Path:", bin_row)
+
+        model_row = QHBoxLayout()
+        self.model_combo = QComboBox(eng_box)
+        self.model_combo.setEditable(True)
+        if current.model:
+            self.model_combo.addItem(current.model, current.model)
+            self.model_combo.setCurrentText(current.model)
+        self.model_combo.currentIndexChanged.connect(self._on_model_changed)
+        model_row.addWidget(self.model_combo, 1)
+
+        self.load_models_btn = QPushButton("Load Models", eng_box)
+        self.load_models_btn.clicked.connect(self.trigger_load_models)
+        model_row.addWidget(self.load_models_btn)
+        eng_form.addRow("Model:", model_row)
+
+        eff_row = QHBoxLayout()
+        self.effort_combo = QComboBox(eng_box)
+        self.effort_combo.setEditable(True)
+        self.effort_combo.addItem("(default)", "")
+        if current.effort:
+            self.effort_combo.addItem(current.effort, current.effort)
+            self.effort_combo.setCurrentText(current.effort)
+        eff_row.addWidget(self.effort_combo, 1)
+
+        self.fast_check = QCheckBox("Fast mode", eng_box)
+        self.fast_check.setChecked(bool(current.fast))
+        eff_row.addWidget(self.fast_check)
+        eng_form.addRow("Effort / Speed:", eff_row)
+
+        self.auto_compact_check = QCheckBox(
+            "Auto-compact context automatically when usage reaches >= 80%", eng_box
+        )
+        self.auto_compact_check.setChecked(bool(current.auto_compact))
+        eng_form.addRow("", self.auto_compact_check)
+
+        self.model_status_label = QLabel(
+            "Click 'Load Models' to query available models from the selected CLI.", eng_box
+        )
+        self.model_status_label.setWordWrap(True)
+        eng_form.addRow("", self.model_status_label)
+        root.addWidget(eng_box)
+
+        # --- Access & Safety Policies ---
+        pol_box = QGroupBox("MCP Inheritance & Tool Policies", self)
+        pol_form = QFormLayout(pol_box)
+        pol_form.setSpacing(8)
+
+        self.mcp_scope_combo = QComboBox(pol_box)
+        scope_labels = {
+            "inherit_harness": "Inherit user CLI MCP servers + add vq_dashboard (Recommended)",
+            "dashboard_only": "Dashboard MCP only (isolate from user harness MCP)",
+        }
+        for key in MCP_SCOPES:
+            self.mcp_scope_combo.addItem(scope_labels.get(key, key), key)
+        self.mcp_scope_combo.setCurrentIndex(
+            max(0, self.mcp_scope_combo.findData(current.mcp_scope))
+        )
+        pol_form.addRow("MCP Scope:", self.mcp_scope_combo)
+
+        self.tool_policy_combo = QComboBox(pol_box)
+        tool_labels = {
+            "read_only": "Read-only local CLI tools + auto-approve MCP (Recommended)",
+            "mcp_only": "MCP tools only (block all local CLI shell/FS tools)",
+            "full": "Full local CLI tools + auto-approve MCP",
+        }
+        for key in CLI_TOOL_POLICIES:
+            self.tool_policy_combo.addItem(tool_labels.get(key, key), key)
+        self.tool_policy_combo.setCurrentIndex(
+            max(0, self.tool_policy_combo.findData(current.cli_tool_policy))
+        )
+        pol_form.addRow("CLI Local Tools:", self.tool_policy_combo)
+
+        self.rom_policy_combo = QComboBox(pol_box)
+        rom_labels = {
+            "direct_in_memory": "Direct in-memory ROM edits with Undo toast (Recommended)",
+            "confirm": "Require confirmation before each ROM edit",
+        }
+        for key in ROM_EDIT_POLICIES:
+            self.rom_policy_combo.addItem(rom_labels.get(key, key), key)
+        self.rom_policy_combo.setCurrentIndex(
+            max(0, self.rom_policy_combo.findData(current.rom_edit_policy))
+        )
+        pol_form.addRow("ROM Edit Policy:", self.rom_policy_combo)
+        root.addWidget(pol_box)
+
+        # --- Local MCP Server & Repo Proxies ---
+        mcp_box = QGroupBox("Local MCP Server & Read-Only Repo Proxies", self)
+        mcp_form = QFormLayout(mcp_box)
+        mcp_form.setSpacing(8)
+
+        port_row = QHBoxLayout()
+        self.mcp_auto_start_check = QCheckBox("Auto-start MCP server on launch", mcp_box)
+        self.mcp_auto_start_check.setChecked(bool(current.mcp_auto_start))
+        port_row.addWidget(self.mcp_auto_start_check, 1)
+        self.mcp_port_spin = QSpinBox(mcp_box)
+        self.mcp_port_spin.setRange(0, 65535)
+        self.mcp_port_spin.setValue(int(current.mcp_port))
+        self.mcp_port_spin.setToolTip("Preferred loopback port (0 = ephemeral)")
+        port_row.addWidget(QLabel("Port:", mcp_box))
+        port_row.addWidget(self.mcp_port_spin)
+        mcp_form.addRow("", port_row)
+
+        repo_row = QHBoxLayout()
+        self.repo_root_edit = QLineEdit(mcp_box)
+        self.repo_root_edit.setPlaceholderText("Auto-detect repository checkout (optional)")
+        self.repo_root_edit.setText(current.repo_root)
+        repo_row.addWidget(self.repo_root_edit, 1)
+        browse_repo = QPushButton("Browse...", mcp_box)
+        browse_repo.clicked.connect(self._browse_repo_root)
+        repo_row.addWidget(browse_repo)
+        mcp_form.addRow("Repo Root:", repo_row)
+
+        proxy_row = QHBoxLayout()
+        self.expose_kb_check = QCheckBox("Expose read-only vq_kb", mcp_box)
+        self.expose_kb_check.setChecked(bool(current.expose_vq_kb))
+        proxy_row.addWidget(self.expose_kb_check)
+        self.expose_consult_check = QCheckBox("Expose read-only vq_consult", mcp_box)
+        self.expose_consult_check.setChecked(bool(current.expose_vq_consult))
+        proxy_row.addWidget(self.expose_consult_check)
+        proxy_row.addStretch(1)
+        mcp_form.addRow("Repo Proxies:", proxy_row)
+        root.addWidget(mcp_box)
+
+        # --- Footer buttons ---
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        cancel_btn = QPushButton("Cancel", self)
+        cancel_btn.clicked.connect(self.reject)
+        btns.addWidget(cancel_btn)
+        self.save_btn = QPushButton("Save Settings", self)
+        self.save_btn.setDefault(True)
+        self.save_btn.clicked.connect(self._on_save)
+        btns.addWidget(self.save_btn)
+        root.addLayout(btns)
+
+    def selected_engine(self) -> str:
+        return str(self.engine_combo.currentData() or "")
+
+    def _on_engine_changed(self) -> None:
+        eng = self.selected_engine()
+        self.binary_edit.setText(self._cli_paths.get(eng, ""))
+        self.load_models_btn.setEnabled(bool(eng))
+
+    def _on_binary_edited(self, text: str) -> None:
+        eng = self.selected_engine()
+        if eng:
+            cleaned = text.strip()
+            if cleaned:
+                self._cli_paths[eng] = cleaned
+            else:
+                self._cli_paths.pop(eng, None)
+
+    def _browse_binary(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self, "Select CLI Binary", self.binary_edit.text().strip() or ""
+        )
+        if chosen:
+            self.binary_edit.setText(chosen)
+            self._on_binary_edited(chosen)
+
+    def _browse_repo_root(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Select Repository Root", self.repo_root_edit.text().strip() or ""
+        )
+        if chosen:
+            self.repo_root_edit.setText(chosen)
+
+    def trigger_load_models(self) -> None:
+        eng = self.selected_engine()
+        if not eng:
+            self.model_status_label.setText("Select a CLI engine first.")
+            return
+        if self._on_load_models is None:
+            self.model_status_label.setText("Model loader callback is unavailable.")
+            return
+        bin_path = self.binary_edit.text().strip()
+        self.load_models_btn.setEnabled(False)
+        self.model_status_label.setText(f"Loading models from {eng}...")
+
+        def _worker() -> None:
+            try:
+                catalog = self._on_load_models(eng, bin_path)
+                self._models_loaded.emit(catalog, "")
+            except Exception as error:
+                self._models_loaded.emit(None, str(error))
+
+        threading.Thread(target=_worker, daemon=True, name="agent-load-models").start()
+
+    def _apply_loaded_catalog(self, catalog: ModelCatalog | None, error: str) -> None:
+        self.load_models_btn.setEnabled(True)
+        if error or catalog is None:
+            self.model_status_label.setText(f"Model discovery failed: {error or 'unknown error'}")
+            return
+        self._catalog = catalog
+        prev_model = self.model_combo.currentText().strip()
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        for opt in catalog.models:
+            ctx = f" ({opt.context_window // 1000}k)" if opt.context_window else ""
+            self.model_combo.addItem(f"{opt.name}{ctx}", opt.id)
+        if prev_model:
+            idx = self.model_combo.findData(prev_model)
+            if idx >= 0:
+                self.model_combo.setCurrentIndex(idx)
+            else:
+                self.model_combo.setCurrentText(prev_model)
+        elif catalog.default_model:
+            idx = self.model_combo.findData(catalog.default_model)
+            if idx >= 0:
+                self.model_combo.setCurrentIndex(idx)
+        self.model_combo.blockSignals(False)
+        self._on_model_changed()
+        self.model_status_label.setText(
+            f"Loaded {len(catalog.models)} model(s) from {catalog.binary_path or catalog.engine}."
+        )
+
+    def _on_model_changed(self) -> None:
+        if self._catalog is None:
+            return
+        mid = str(self.model_combo.currentData() or self.model_combo.currentText()).strip()
+        opt = self._catalog.by_id(mid)
+        if opt is None:
+            return
+        prev_eff = str(self.effort_combo.currentData() or self.effort_combo.currentText()).strip()
+        self.effort_combo.clear()
+        self.effort_combo.addItem("(default)", "")
+        for eff in opt.efforts:
+            self.effort_combo.addItem(eff, eff)
+        target_eff = prev_eff if prev_eff in opt.efforts else opt.default_effort
+        if target_eff:
+            idx = self.effort_combo.findData(target_eff)
+            if idx >= 0:
+                self.effort_combo.setCurrentIndex(idx)
+        self.fast_check.setEnabled(bool(opt.supports_fast) or self.selected_engine() == "codex")
+
+    def _on_save(self) -> None:
+        eng = self.selected_engine()
+        if eng:
+            self._on_binary_edited(self.binary_edit.text())
+        model_id = str(self.model_combo.currentData() or self.model_combo.currentText()).strip()
+        effort_val = str(self.effort_combo.currentData() or self.effort_combo.currentText()).strip()
+        if effort_val == "(default)":
+            effort_val = ""
+        self._result = replace(
+            self._initial,
+            engine=eng,
+            cli_paths=dict(self._cli_paths),
+            model=model_id,
+            effort=effort_val,
+            fast=self.fast_check.isChecked(),
+            auto_compact=self.auto_compact_check.isChecked(),
+            mcp_scope=str(self.mcp_scope_combo.currentData() or "inherit_harness"),
+            cli_tool_policy=str(self.tool_policy_combo.currentData() or "read_only"),
+            rom_edit_policy=str(self.rom_policy_combo.currentData() or "direct_in_memory"),
+            mcp_auto_start=self.mcp_auto_start_check.isChecked(),
+            mcp_port=int(self.mcp_port_spin.value()),
+            repo_root=self.repo_root_edit.text().strip(),
+            expose_vq_kb=self.expose_kb_check.isChecked(),
+            expose_vq_consult=self.expose_consult_check.isChecked(),
+        )
+        self.accept()
+
+    def result_settings(self) -> AgentSettings | None:
+        return self._result

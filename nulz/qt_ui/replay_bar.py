@@ -43,6 +43,8 @@ class ReplayScrubber(QWidget):
         self.setFixedHeight(18)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._open_context_menu)
         self._theme: ThemeTokens = DARK_THEME
         self._duration: float = 0.0
         self._position: float = 0.0
@@ -172,6 +174,44 @@ class ReplayScrubber(QWidget):
         painter.setBrush(QColor(t.cyan))
         painter.drawRoundedRect(QRectF(pos_x - 2.0, cy - 6.0, 4.0, 12.0), 1.5, 1.5)
         painter.end()
+
+    def _open_context_menu(self, pos) -> None:
+        agent_plugin = getattr(self.window(), "agent_plugin", None)
+        if agent_plugin is None:
+            return
+        from PySide6.QtWidgets import QMenu
+        from tools.can_dashboard.agent.types import UiAttachment, new_agent_id
+        from tools.can_dashboard.qt_ui.agent.element_picker import build_replay_attachment
+
+        menu = QMenu(self)
+        pin = self._pin_at(QPointF(pos))
+        if pin is not None:
+            def _attach_event(ev=pin) -> None:
+                att = UiAttachment(
+                    id=new_agent_id("att"),
+                    kind="event",
+                    label=f"Event: {ev.kind} @{ev.time:.2f}s",
+                    dedupe_key=f"event:{ev.kind}:{ev.time:.3f}",
+                    payload={
+                        "kind": ev.kind,
+                        "time_s": round(float(ev.time), 3),
+                        "label": ev.label,
+                    },
+                )
+                agent_plugin.attach_to_chat(att)
+
+            menu.addAction(
+                f"Attach Event ({pin.kind} @{pin.time:.2f}s) to AI Chat",
+                _attach_event,
+            )
+
+        def _attach_replay() -> None:
+            att = build_replay_attachment(self.window())
+            if att is not None:
+                agent_plugin.attach_to_chat(att)
+
+        menu.addAction("Attach Replay Range / Cursor to AI Chat", _attach_replay)
+        menu.exec(self.mapToGlobal(pos))
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:

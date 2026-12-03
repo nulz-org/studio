@@ -155,6 +155,8 @@ class ChannelCatalogDock(QFrame):
         self.tree = _DraggableChannelTree(self)
         self.tree.channel_activated.connect(self.channel_add_requested.emit)
         self.tree.page_header_clicked.connect(self.dynamic_page_requested.emit)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._open_channel_context_menu)
         inner.addWidget(self.tree, 1)
 
         actions = QVBoxLayout()
@@ -172,6 +174,28 @@ class ChannelCatalogDock(QFrame):
         layout.addLayout(inner, 1)
 
         self.set_theme(DARK_THEME)
+
+    def _open_channel_context_menu(self, pos: QPoint) -> None:
+        item = self.tree.itemAt(pos)
+        if item is None:
+            return
+        key = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(key, str) or not key:
+            return
+        from PySide6.QtWidgets import QMenu
+
+        menu = QMenu(self)
+        menu.addAction("Add to Active Tab", lambda k=key: self.channel_add_requested.emit(k))
+        agent_plugin = getattr(self.window(), "agent_plugin", None)
+        if agent_plugin is not None:
+            def _attach_ch(k=key) -> None:
+                from tools.can_dashboard.qt_ui.agent.element_picker import build_channel_attachment
+
+                agent_plugin.attach_to_chat(build_channel_attachment(self.window(), k))
+
+            menu.addSeparator()
+            menu.addAction("Attach to AI Chat", _attach_ch)
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme

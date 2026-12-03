@@ -573,4 +573,16 @@ class RomCalibrationTreeDock(QFrame):
                 f"Copy Address ({addr_hex})",
                 lambda a=addr_hex: QApplication.clipboard().setText(a),
             )
+        agent_plugin = getattr(self.window(), "agent_plugin", None)
+        if agent_plugin is not None:
+            menu.addSeparator()
+
+            def _attach_table(tid=table_id) -> None:
+                from tools.can_dashboard.qt_ui.agent.element_picker import build_rom_attachment
+
+                att = build_rom_attachment(self.window(), tid)
+                if att is not None:
+                    agent_plugin.attach_to_chat(att)
+
+            menu.addAction("Attach to AI Chat", _attach_table)
         menu.exec(self.tree.viewport().mapToGlobal(pos))

@@ -1531,6 +1531,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
         widget_id = str(args.get("widget_id", "")).strip() or None
         dock_id = str(args.get("dock_id", "")).strip() or None
         max_edge = max(128, min(2400, int(args.get("max_edge", 1600))))
+        save_artifact = bool(args.get("save_artifact", False))
         if target == "widget" and not widget_id:
             raise ValidationError("widget_id is required when target='widget'.")
         if target == "dock" and not dock_id:
@@ -1541,6 +1542,12 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 target, widget_id=widget_id, dock_id=dock_id, max_edge=max_edge
             )
         )
+        saved_path: str | None = None
+        if save_artifact:
+            shots_dir = bridge.invoke(lambda: bridge.artifacts_dir() / "screenshots")
+            out_file = _unique_timestamped_path(shots_dir, f"shot_{target}", ".png")
+            out_file.write_bytes(png_bytes)
+            saved_path = str(out_file)
         meta = {
             "target": target,
             "widget_id": widget_id,
@@ -1548,6 +1555,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
             "width": int(width),
             "height": int(height),
             "bytes": len(png_bytes),
+            "artifact_path": saved_path,
         }
         return {
             "content": [
@@ -1946,7 +1954,11 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
     registry.register(
         ToolSpec(
             name="capture_workbench_image",
-            description="Capture a PNG screenshot of the dashboard window, active canvas, a specific widget, or a side dock (scaled to <= max_edge px).",
+            description=(
+                "Capture a PNG screenshot of the dashboard window, active canvas, a specific widget "
+                "(including plots and 2D/3D ROM maps), or a side dock (scaled to <= max_edge px) "
+                "for visual inspection and layout verification."
+            ),
             input_schema={
                 "type": "object",
                 "properties": {
@@ -1954,6 +1966,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     "widget_id": {"type": "string"},
                     "dock_id": {"type": "string"},
                     "max_edge": {"type": "integer"},
+                    "save_artifact": {"type": "boolean"},
                 },
             },
             handler=_capture_workbench_image,
