@@ -1,0 +1,697 @@
+"""Toolkit-free tests for Phase 2 MCP mutating tools, CAN TX gate, correlation, and repo proxies."""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import replace
+import json
+from pathlib import Path
+import threading
+import time
+from typing import Any
+from urllib.request import Request, urlopen
+
+import pytest
+
+from tools.can_dashboard.controller import DashboardController
+from tools.can_dashboard.mcp.bridge import (
+    CanTxApprovalDecision,
+    CanTxConfirmationRequest,
+    CanTxFrameSpec,
+    HeadlessWorkbenchBridge,
+    detect_dangerous_sids,
+)
+from tools.can_dashboard.mcp.grants import AuthStore
+from tools.can_dashboard.mcp.repo_proxy import (
+    build_optional_repo_servers,
+    build_vq_consult_handler,
+    build_vq_kb_handler,
+)
+from tools.can_dashboard.mcp.server import DashboardMcpServer
+from tools.can_dashboard.rom.defs import (
+    AxisDef,
+    BitDef,
+    RomDefinition,
+    RomIdDef,
+    ScalingDef,
+    SwitchStateDef,
+    TableDef,
+)
+from tools.can_dashboard.rom.engine import RomSession
+from tools.can_dashboard.rom.tracker import RomLiveTracker
+from tools.can_dashboard.sources import ControlMailbox
+
+
+class _DummyAliveThread:
+    def is_alive(self) -> bool:
+        return True
+
+
+def _make_synthetic_rom_session(tmp_path: Path) -> RomSession:
+    buf = bytearray(0x200)
+    # 3D 3x3 uint8 table at 0x20: values 10..18
+    for i in range(9):
+        buf[0x20 + i] = 10 + i
+    # X axis (3 uint16 BE) at 0x40: 1000, 2000, 3000 RPM
+    for idx, val in enumerate((1000, 2000, 3000)):
+        buf[0x40 + idx * 2 : 0x40 + idx * 2 + 2] = val.to_bytes(2, "big")
+    # Y axis (3 uint8) at 0x50: 20, 50, 80 load
+    for idx, val in enumerate((20, 50, 80)):
+        buf[0x50 + idx] = val
+    # Switch at 0x60 (1 byte)
+    buf[0x60] = 0x00
+    # Bitwise at 0x70 (1 byte)
+    buf[0x70] = 0x01
+
+    x_axis = AxisDef(
+        kind="rom",
+        name="RPM",
+        address=0x40,
+        storage_type="uint16",
+        endian="big",
+        length=3,
+        scaling=ScalingDef(units="rpm", expression="x", to_raw="x"),
+        static_values=None,
+        channel_key="rpm",
+    )
+    y_axis = AxisDef(
+        kind="rom",
+        name="Load",
+        address=0x50,
+        storage_type="uint8",
+        endian="big",
+        length=3,
+        scaling=ScalingDef(units="%", expression="x", to_raw="x"),
+        static_values=None,
+        channel_key="calculated_load",
+    )
+    tbl_3d = TableDef(
+        id="ign_main",
+        type="3D",
+        name="High-Octane Ignition Map",
+        category="Ignition",
+        description="Synthetic 3D ignition map",
+        address=0x20,
+        storage_type="uint8",
+        endian="big",
+        size_x=3,
+        size_y=3,
+        scaling=ScalingDef(units="deg", expression="x", to_raw="x"),
+        x_axis=x_axis,
+        y_axis=y_axis,
+    )
+    tbl_sw = TableDef(
+        id="sw_limiter",
+        type="Switch",
+        name="Speed Limiter Switch",
+        category="Switches",
+        description="Synthetic switch",
+        address=0x60,
+        storage_type="uint8",
+        endian="big",
+        size_x=1,
+        size_y=1,
+        states=(
+            SwitchStateDef(name="Stock", data=b"\x00"),
+            SwitchStateDef(name="Disabled", data=b"\x01"),
+        ),
+    )
+    tbl_bw = TableDef(
+        id="bw_flags",
+        type="BitwiseSwitch",
+        name="Feature Flags",
+        category="Switches",
+        description="Synthetic bitwise switch",
+        address=0x70,
+        storage_type="uint8",
+        endian="big",
+        size_x=1,
+        size_y=1,
+        bits=(
+            BitDef(name="Bit0", position=0),
+            BitDef(name="Bit1", position=1),
+        ),
+    )
+    rom_def = RomDefinition(
+        rom_id=RomIdDef(
+            xmlid="TEST01",
+            internal_id_address=0,
+            internal_id_string="TEST01",
+            make="Nissan",
+            model="Skyline",
+            submodel="VQ25HR",
+            memmodel="SH7058",
+            file_size=len(buf),
+        ),
+        checksum_layout=None,
+        tables=(tbl_3d, tbl_sw, tbl_bw),
+    )
+    rom_path = tmp_path / "test_stock.bin"
+    rom_path.write_bytes(bytes(buf))
+    return RomSession(rom_def, bytes(buf), source_path=rom_path)
+
+
+def _call_tool(server: DashboardMcpServer, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    resp = server.protocol.handle_payload(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        },
+        read_only=False,
+    )
+    assert resp is not None
+    assert "result" in resp, resp
+    return resp["result"]
+
+
+def _tool_json(server: DashboardMcpServer, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    result = _call_tool(server, name, arguments)
+    assert result["isError"] is False, result
+    return json.loads(result["content"][0]["text"])
+
+
+def _attach_fake_active_pcan(ctrl: DashboardController, *, listen_only: bool = False) -> ControlMailbox:
+    mailbox = ControlMailbox(capacity=32)
+    ctrl.player = None
+    ctrl.demo_source = False
+    ctrl.worker = _DummyAliveThread()
+    ctrl.control_requests = mailbox
+    ctrl.control_active = not listen_only
+    ctrl.pcan_channel = "PCAN_USBBUS1"
+    ctrl.pcan_listen_only = listen_only
+    return mailbox
+
+
+def test_can_tx_gate_denies_without_confirmer_and_enforces_dangerous_sids(tmp_path):
+    ctrl = DashboardController(settings_path=tmp_path / "settings.json")
+    bridge = HeadlessWorkbenchBridge(ctrl, artifacts_dir=tmp_path / "artifacts")
+    server = DashboardMcpServer(
+        bridge,
+        auth=AuthStore(config_dir=tmp_path / "cfg"),
+        port=0,
+        write_runtime_file=False,
+        auto_register_repo_proxies=False,
+    )
+    mailbox = _attach_fake_active_pcan(ctrl, listen_only=False)
+
+    # 1. Fail-closed when no confirmer is configured.
+    res = _tool_json(
+        server,
+        "send_can_frames",
+        {
+            "frames": [{"can_id": "0x7E0", "data_hex": "02 22 01 00 00 00 00 00"}],
+            "rationale": "Read DID 0x01",
+        },
+    )
+    assert res["transmitted"] is False
+    assert res["approved"] is False
+    assert mailbox.empty()
+
+    # 2. Approve once -> transmits, does NOT add session grant, next call prompts again.
+    seen_requests: list[CanTxConfirmationRequest] = []
+
+    def _approve_once(req: CanTxConfirmationRequest) -> CanTxApprovalDecision:
+        seen_requests.append(req)
+        return CanTxApprovalDecision(decision="approve_once")
+
+    bridge.set_can_tx_confirmer(_approve_once)
+    res2 = _tool_json(
+        server,
+        "send_can_frames",
+        {
+            "frames": [
+                {
+                    "can_id": "0x18DA10F1",
+                    "data_hex": "02 22 10 00",
+                    "is_extended_id": True,
+                }
+            ],
+            "rationale": "Extended DID probe",
+        },
+    )
+    assert res2["transmitted"] is True
+    assert res2["used_session_grant"] is False
+    queued = mailbox.get_nowait()
+    assert queued.can_id == 0x18DA10F1
+    assert queued.is_extended_id is True
+    assert queued.payload == bytes.fromhex("02 22 10 00")
+    assert len(seen_requests) == 1
+
+    # 3. Approve session IDs -> second call on same ID skips confirmer!
+    bridge.set_can_tx_confirmer(
+        lambda req: (
+            seen_requests.append(req)
+            or CanTxApprovalDecision(decision="approve_session_ids")
+        )
+    )
+    res3 = _tool_json(
+        server,
+        "send_can_frames",
+        {
+            "frames": [{"can_id": "0x7E0", "data_hex": "02 22 01 00 00 00 00 00"}],
+            "rationale": "Read DID 0x01",
+        },
+    )
+    assert res3["transmitted"] is True
+    assert 0x7E0 in bridge.can_tx_gate().granted_tx_ids()
+    mailbox.get_nowait()
+
+    before_prompts = len(seen_requests)
+    res4 = _tool_json(
+        server,
+        "send_can_frames",
+        {
+            "frames": [{"can_id": "0x7E0", "data_hex": "02 22 02 00 00 00 00 00"}],
+            "rationale": "Read DID 0x02",
+        },
+    )
+    assert res4["transmitted"] is True
+    assert res4["used_session_grant"] is True
+    assert len(seen_requests) == before_prompts
+    mailbox.get_nowait()
+
+    # 4. Dangerous UDS SID (0x27 SecurityAccess) on ALREADY-GRANTED 0x7E0 must STILL prompt
+    #    and disallow session grant!
+    res5 = _tool_json(
+        server,
+        "send_can_frames",
+        {
+            "frames": [{"can_id": "0x7E0", "data_hex": "02 27 01 00 00 00 00 00"}],
+            "rationale": "Request security seed",
+        },
+    )
+    assert len(seen_requests) == before_prompts + 1
+    assert seen_requests[-1].allow_session_grant is False
+    assert seen_requests[-1].dangerous_sids[0][1] == 0x27
+    assert res5["used_session_grant"] is False
+    mailbox.get_nowait()
+
+    # 5. Disconnect revokes session grants without prompting.
+    disc = _tool_json(server, "control_can_connection", {"action": "disconnect"})
+    assert disc["connected"] is False
+    assert "0x7E0" in disc["revoked_tx_grants"]
+    assert bridge.can_tx_gate().granted_tx_ids() == ()
+
+
+def test_can_tx_rejects_listen_only_and_reassembles_isotp(tmp_path):
+    ctrl = DashboardController(settings_path=tmp_path / "settings.json")
+    bridge = HeadlessWorkbenchBridge(
+        ctrl,
+        can_tx_confirmer=lambda _req: CanTxApprovalDecision(decision="approve_once"),
+        artifacts_dir=tmp_path / "artifacts",
+    )
+    server = DashboardMcpServer(
+        bridge,
+        auth=AuthStore(config_dir=tmp_path / "cfg"),
+        port=0,
+        write_runtime_file=False,
+        auto_register_repo_proxies=False,
+    )
+
+    # Listen-only connection must reject send_can_frames.
+    _attach_fake_active_pcan(ctrl, listen_only=True)
+    err = _call_tool(
+        server,
+        "send_can_frames",
+        {
+            "frames": [{"can_id": "0x7E0", "data_hex": "02 22 01 00 00 00 00 00"}],
+            "rationale": "Should fail in listen-only",
+        },
+    )
+    assert err["isError"] is True
+    assert "listen-only" in err["content"][0]["text"].lower()
+
+    # Active/ACK connection with ISO-TP multi-frame reassembly.
+    mailbox = _attach_fake_active_pcan(ctrl, listen_only=False)
+
+    def _ecu_simulator() -> None:
+        # Wait for initial TX request on 0x7E0
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and mailbox.empty():
+            time.sleep(0.005)
+        req = mailbox.get_nowait()
+        assert req.can_id == 0x7E0
+        # Send ISO-TP First Frame: 10 0D (13 bytes payload: 62 12 34 + 10 bytes ASCII "VQ25HR_OK!")
+        ctrl.raw_bus_monitor.record_raw(
+            arbitration_id=0x7E8,
+            data=bytes.fromhex("10 0D 62 12 34 56 51 32"),
+            timestamp=1.0,
+            direction="rx",
+        )
+        # Wait for automatic Flow Control 30 00 00 ... on 0x7E0
+        while time.monotonic() < deadline and mailbox.empty():
+            time.sleep(0.005)
+        fc = mailbox.get_nowait()
+        assert fc.can_id == 0x7E0
+        assert fc.payload[:3] == bytes.fromhex("30 00 00")
+        # Send ISO-TP Consecutive Frame 21 with remaining 7 bytes: "5HR_OK!"
+        ctrl.raw_bus_monitor.record_raw(
+            arbitration_id=0x7E8,
+            data=bytes.fromhex("21 35 48 52 5F 4F 4B 21"),
+            timestamp=1.01,
+            direction="rx",
+        )
+
+    sim = threading.Thread(target=_ecu_simulator, daemon=True)
+    sim.start()
+    res = _tool_json(
+        server,
+        "send_can_frames",
+        {
+            "frames": [{"can_id": "0x7E0", "data_hex": "03 22 12 34 00 00 00 00"}],
+            "rationale": "ISO-TP DID 0x1234 read",
+            "expect_response": {
+                "can_ids": ["0x7E8"],
+                "timeout_ms": 1500,
+                "isotp_reassemble": True,
+            },
+        },
+    )
+    sim.join(timeout=2.0)
+    assert res["transmitted"] is True
+    isotp = res["response"]["isotp"]
+    assert isotp["complete"] is True
+    assert isotp["flow_control_sent"] is True
+    assert isotp["expected_length"] == 13
+    assert bytes.fromhex(isotp["payload_hex"]) == b"\x62\x12\x34VQ25HR_OK!"
+
+
+def test_dangerous_sid_detector_covers_all_modes():
+    frames = [
+        CanTxFrameSpec(0x7E0, bytes.fromhex("02 11 01 00 00 00 00 00")),  # SF ECUReset
+        CanTxFrameSpec(0x7E0, bytes.fromhex("10 10 34 00 44 00 00 00")),  # FF RequestDownload
+        CanTxFrameSpec(0x7E0, bytes.fromhex("A0 01 02 03 04 05 06 07")),  # Raw OEM
+    ]
+    hits = detect_dangerous_sids(frames)
+    sids = {sid for _cid, sid, _name in hits}
+    assert {0x11, 0x34, 0xA0}.issubset(sids)
+
+
+def test_rom_edits_history_confirm_policy_and_correlation(tmp_path):
+    ctrl = DashboardController(settings_path=tmp_path / "settings.json")
+    session = _make_synthetic_rom_session(tmp_path)
+    tracker = RomLiveTracker(session)
+    bridge = HeadlessWorkbenchBridge(
+        ctrl,
+        rom_session=session,
+        rom_tracker=tracker,
+        artifacts_dir=tmp_path / "artifacts",
+    )
+    server = DashboardMcpServer(
+        bridge,
+        auth=AuthStore(config_dir=tmp_path / "cfg"),
+        port=0,
+        write_runtime_file=False,
+        auto_register_repo_proxies=False,
+    )
+
+    # Confirm NO .bin export tool exists in the registry.
+    tool_names = {spec.name for spec in server.registry.list_specs()}
+    assert not any("export_rom" in name or "save_rom" in name for name in tool_names)
+
+    # Dry run does not bump revision or mutate working bytes.
+    rev0 = session.revision
+    dry = _tool_json(
+        server,
+        "edit_rom_cells",
+        {
+            "table_id": "ign_main",
+            "op": "pclink_math",
+            "expected_revision": rev0,
+            "rationale": "Preview -2 deg knock trim",
+            "cells": [[1, 1], [1, 2]],
+            "expression": "-2",
+            "dry_run": True,
+        },
+    )
+    assert dry["dry_run"] is True
+    assert dry["applied"] is False
+    assert session.revision == rev0
+
+    # Real in-memory edit applies and notifies UI bridge.
+    applied = _tool_json(
+        server,
+        "edit_rom_cells",
+        {
+            "table_id": "ign_main",
+            "op": "pclink_math",
+            "expected_revision": rev0,
+            "rationale": "Retard timing 2 deg at 2000-3000 RPM mid load",
+            "cells": [[1, 1], [1, 2]],
+            "expression": "-2",
+        },
+    )
+    assert applied["applied"] is True
+    assert applied["in_memory_only"] is True
+    assert session.revision == rev0 + 1
+    assert session.read_cell("ign_main", 1, 1) == 12.0  # was 14
+    assert len(bridge.rom_edit_notifications) == 1
+
+    # Stale expected_revision must fail.
+    stale = _call_tool(
+        server,
+        "edit_rom_cells",
+        {
+            "table_id": "ign_main",
+            "op": "fill",
+            "expected_revision": rev0,
+            "rationale": "Stale edit",
+            "cells": [[0, 0]],
+            "value": 5.0,
+        },
+    )
+    assert stale["isError"] is True
+    assert "revision conflict" in stale["content"][0]["text"].lower()
+
+    # Switch and bitwise edits + undo/redo/revert_all.
+    sw_res = _tool_json(
+        server,
+        "edit_rom_cells",
+        {
+            "table_id": "sw_limiter",
+            "op": "set_switch",
+            "expected_revision": session.revision,
+            "rationale": "Disable speed limiter in memory",
+            "state_name": "Disabled",
+        },
+    )
+    assert sw_res["applied"] is True
+    assert session.read_switch_state("sw_limiter")[0] == "Disabled"
+
+    bw_res = _tool_json(
+        server,
+        "edit_rom_cells",
+        {
+            "table_id": "bw_flags",
+            "op": "set_bitwise",
+            "expected_revision": session.revision,
+            "rationale": "Enable Bit1",
+            "bit_name": "Bit1",
+            "enabled": True,
+        },
+    )
+    assert bw_res["applied"] is True
+    assert session.read_bitwise_state("bw_flags")["Bit1"] is True
+
+    undo_res = _tool_json(server, "rom_history_action", {"action": "undo"})
+    assert undo_res["changed"] is True
+    assert session.read_bitwise_state("bw_flags")["Bit1"] is False
+
+    redo_res = _tool_json(server, "rom_history_action", {"action": "redo"})
+    assert redo_res["changed"] is True
+    assert session.read_bitwise_state("bw_flags")["Bit1"] is True
+
+    # rom_edit_policy="confirm" blocks edit when confirmer returns False.
+    ctrl.store_settings(agent=replace(ctrl.settings.agent, rom_edit_policy="confirm"))
+    bridge.set_rom_edit_confirmer(lambda _req: False)
+    denied_edit = _tool_json(
+        server,
+        "edit_rom_cells",
+        {
+            "table_id": "ign_main",
+            "op": "set_cells",
+            "expected_revision": session.revision,
+            "rationale": "Denied by confirm policy",
+            "updates": [{"row": 0, "col": 0, "value": 9.0}],
+        },
+    )
+    assert denied_edit["applied"] is False
+    assert denied_edit["approved"] is False
+
+    # Correlate live history samples against ign_main with where filter.
+    ctrl.history.append(1.0, {"rpm": 2000.0, "calculated_load": 50.0, "knock_timing_state": -2.0})
+    ctrl.history.append(2.0, {"rpm": 2050.0, "calculated_load": 52.0, "knock_timing_state": -4.0})
+    ctrl.history.append(3.0, {"rpm": 1000.0, "calculated_load": 20.0, "knock_timing_state": 0.0})
+    corr = _tool_json(
+        server,
+        "correlate_replay_with_rom_table",
+        {
+            "table_id": "ign_main",
+            "target_channels": ["knock_timing_state"],
+            "where": {"channel": "rpm", "op": ">=", "value": 1500.0},
+        },
+    )
+    assert corr["samples_matched"] == 2
+    assert corr["hits"][1][1] == 2
+    assert corr["hits"][0][0] == 0
+    assert corr["channels"]["knock_timing_state"]["mean"][1][1] == -3.0
+    assert corr["channels"]["knock_timing_state"]["min"][1][1] == -4.0
+    assert corr["channels"]["knock_timing_state"]["max"][1][1] == -2.0
+
+
+def test_workspace_virtuals_settings_and_image_tools(tmp_path):
+    ctrl = DashboardController(settings_path=tmp_path / "settings.json")
+    fake_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    bridge = HeadlessWorkbenchBridge(
+        ctrl,
+        image_capturer=lambda target, wid, did, max_edge: (fake_png, 320, 200),
+        artifacts_dir=tmp_path / "artifacts",
+    )
+    server = DashboardMcpServer(
+        bridge,
+        auth=AuthStore(config_dir=tmp_path / "cfg"),
+        port=0,
+        write_runtime_file=False,
+        auto_register_repo_proxies=False,
+    )
+
+    # Virtual formula validation + CRUD.
+    v_ok = _tool_json(server, "validate_virtual_formula", {"formula": "rpm / 1000"})
+    assert v_ok["ok"] is True
+    assert "rpm" in v_ok["dependencies"]
+
+    v_bad = _tool_json(server, "validate_virtual_formula", {"formula": "nonexistent_sig + 1"})
+    assert v_bad["ok"] is False
+
+    created = _tool_json(
+        server,
+        "manage_virtual",
+        {
+            "action": "create",
+            "name": "RPM k",
+            "alias": "rpm_k",
+            "formula": "rpm / 1000",
+            "unit": "krpm",
+        },
+    )
+    assert created["key"] == "fx:rpm_k"
+    assert any(vp.key == "fx:rpm_k" for vp in bridge.workspace().virtuals)
+
+    deleted = _tool_json(server, "manage_virtual", {"action": "delete", "key": "fx:rpm_k"})
+    assert deleted["action"] == "delete"
+    assert not any(vp.key == "fx:rpm_k" for vp in bridge.workspace().virtuals)
+
+    # Tabs, widgets, and presets.
+    tab = _tool_json(server, "manage_tabs", {"action": "create", "name": "Knock Audit"})
+    widget = _tool_json(
+        server,
+        "manage_widgets",
+        {
+            "action": "add",
+            "tab_id": tab["tab_id"],
+            "type": "instrument",
+            "title": "RPM",
+            "ids": ["rpm"],
+        },
+    )
+    assert widget["type"] == "instrument"
+    preset = _tool_json(server, "manage_presets", {"action": "save", "name": "My Knock Layout"})
+    assert preset["name"] == "My Knock Layout"
+    listed = _tool_json(server, "manage_presets", {"action": "list"})
+    assert any(p["id"] == preset["preset_id"] for p in listed["presets"])
+
+    # UI settings rejects forbidden CAN keys and accepts safe presentation keys.
+    bad_settings = _call_tool(server, "update_ui_settings", {"can_id": "0x700"})
+    assert bad_settings["isError"] is True
+    good_settings = _tool_json(
+        server,
+        "update_ui_settings",
+        {
+            "theme": "day",
+            "ui_rate": 30,
+            "dock_visibility": {"channels": True},
+            "agent": {"auto_compact": True},
+        },
+    )
+    assert good_settings["updated"]["theme"] == "day"
+    assert ctrl.settings.theme == "day"
+    assert ctrl.settings.ui_rate == 30
+    assert ctrl.settings.agent.auto_compact is True
+
+    # capture_workbench_image returns MCP image content block.
+    img_res = _call_tool(server, "capture_workbench_image", {"target": "window"})
+    assert img_res["isError"] is False
+    assert img_res["content"][0]["type"] == "image"
+    assert img_res["content"][0]["mimeType"] == "image/png"
+    assert base64.b64decode(img_res["content"][0]["data"]) == fake_png
+
+
+def test_repo_proxy_servers_are_strictly_read_only_and_served_over_http(tmp_path):
+    # Create a fake repo layout with tools/kb/ and tools/consult_kb.py
+    (tmp_path / "tools" / "kb").mkdir(parents=True)
+    (tmp_path / "tools" / "consult_kb.py").write_text("# stub\n", encoding="utf-8")
+
+    captured_cmds: list[list[str]] = []
+
+    def _mock_runner(cmd, cwd, timeout_s):
+        del cwd, timeout_s
+        captured_cmds.append(list(cmd))
+        return 0, "mock-output-ok", ""
+
+    kb_handler = build_vq_kb_handler(tmp_path, runner=_mock_runner)
+    consult_handler = build_vq_consult_handler(tmp_path, runner=_mock_runner)
+    assert kb_handler is not None
+    assert consult_handler is not None
+
+    # Every tool is read_only and kb_apply is strictly absent.
+    kb_tools = kb_handler.registry.list_specs(read_only=False)
+    assert all(spec.read_only for spec in kb_tools)
+    assert not any("apply" in spec.name for spec in kb_tools)
+
+    consult_tools = consult_handler.registry.list_specs(read_only=False)
+    assert all(spec.read_only for spec in consult_tools)
+
+    ctrl = DashboardController(settings_path=tmp_path / "settings.json")
+    bridge = HeadlessWorkbenchBridge(ctrl, artifacts_dir=tmp_path / "artifacts")
+    extra = build_optional_repo_servers(tmp_path, runner=_mock_runner)
+    server = DashboardMcpServer(
+        bridge,
+        auth=AuthStore(config_dir=tmp_path / "cfg"),
+        port=0,
+        write_runtime_file=False,
+        auto_register_repo_proxies=False,
+        extra_agent_servers=extra,
+    )
+    url = server.start(port=0)
+    try:
+        grant = server.grants.issue_connection("test-session")
+        deactivate = grant.activate(read_only=True)
+        try:
+            req = Request(
+                f"{url}/agent-mcp/vq_consult",
+                data=json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 7,
+                        "method": "tools/call",
+                        "params": {"name": "consult_did", "arguments": {"query": "0x1101"}},
+                    }
+                ).encode("utf-8"),
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {grant.token}",
+                    "Content-Type": "application/json",
+                },
+            )
+            with urlopen(req, timeout=5.0) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        finally:
+            deactivate()
+        assert body["result"]["isError"] is False
+        assert "mock-output-ok" in body["result"]["content"][0]["text"]
+        assert "--family" in captured_cmds[-1]
+        assert "1" in captured_cmds[-1]
+    finally:
+        server.stop()

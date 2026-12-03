@@ -134,6 +134,45 @@ class RawBusMonitor:
         with self._cond:
             return self._next_seq - 1
 
+    def wait_for_frames(
+        self,
+        *,
+        since_seq: int,
+        can_ids: Sequence[int] | None = None,
+        direction: FrameDirection | None = None,
+        limit: int = 256,
+        timeout_s: float = 0.05,
+    ) -> tuple[list[RawCanFrame], int]:
+        """Return new RawCanFrame objects strictly after ``since_seq`` and the latest seq."""
+        id_set = frozenset(int(v) for v in can_ids) if can_ids is not None else None
+        capped = max(1, int(limit))
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        with self._cond:
+            while True:
+                latest = self._next_seq - 1
+                matched = [
+                    frame
+                    for frame in self._frames
+                    if _matches_filter(
+                        frame,
+                        can_ids=id_set,
+                        id_min=None,
+                        id_max=None,
+                        extended=None,
+                        direction=direction,
+                        include_errors=True,
+                        since_seq=since_seq,
+                        payload_prefix=None,
+                    )
+                ]
+                if matched:
+                    selected = matched[:capped]
+                    return selected, selected[-1].seq
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return [], latest
+                self._cond.wait(timeout=remaining)
+
     def record_raw(
         self,
         *,

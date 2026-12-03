@@ -1,0 +1,1962 @@
+"""Mutating workbench, replay, recording, virtual, ROM, and UI MCP tools."""
+
+from __future__ import annotations
+
+import base64
+import copy
+from dataclasses import replace
+from datetime import datetime, timezone
+import json
+import math
+from pathlib import Path
+import re
+from typing import Any
+
+from tools.can_dashboard import presets as dashboard_presets
+from tools.can_dashboard import settings as dashboard_settings
+from tools.can_dashboard.channels import COLOR_MODES, is_valid_color_spec
+from tools.can_dashboard.controller_types import default_recording_name
+from tools.can_dashboard.excerpt import ExcerptError, save_excerpt
+from tools.can_dashboard.extensions import default_widget_registry
+from tools.can_dashboard.mcp.bridge import (
+    RomEditConfirmationRequest,
+    WorkbenchBridge,
+)
+from tools.can_dashboard.mcp.errors import (
+    McpToolError,
+    SafetyDeniedError,
+    ValidationError,
+)
+from tools.can_dashboard.mcp.protocol import ToolRegistry, ToolSpec
+from tools.can_dashboard.replay import ReplayError, load_timeline
+from tools.can_dashboard.rom import ops as rom_ops
+from tools.can_dashboard.rom.engine import RomSession
+from tools.can_dashboard.virtuals import MAX_VIRTUAL_PARAMS, VirtualParam
+from tools.can_dashboard.workspace import (
+    GRID_COLS,
+    MAX_PRESETS,
+    MAX_TABS,
+    MAX_WIDGETS_PER_TAB,
+    SessionPreset,
+    TabSpec,
+    WidgetSpec,
+    Workspace,
+    find_free_rect,
+    new_id,
+)
+
+_SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_ALLOWED_UI_SETTINGS_KEYS: frozenset[str] = frozenset({
+    "theme",
+    "ui_rate",
+    "record_trc",
+    "show_fps_overlay",
+    "health_footer_expanded",
+    "dock_visibility",
+    "color_mode",
+    "channel_colors",
+    "agent",
+})
+_ALLOWED_AGENT_UI_KEYS: frozenset[str] = frozenset({
+    "rom_edit_policy",
+    "auto_compact",
+    "mcp_auto_start",
+})
+
+
+def _safe_filename(name: str, fallback: str) -> str:
+    cleaned = _SAFE_STEM_RE.sub("_", Path(name).name).strip("._")
+    return cleaned or fallback
+
+
+def _require_rom_session(bridge: WorkbenchBridge) -> RomSession:
+    session = bridge.rom_session()
+    if session is None:
+        raise McpToolError("No ROM image is currently loaded.")
+    return session
+
+
+def _parse_cell_coords(raw: Any, rows: int, cols: int) -> list[tuple[int, int]]:
+    if not isinstance(raw, list) or not raw:
+        raise ValidationError("cells must be a non-empty list of [row, col] pairs.")
+    out: list[tuple[int, int]] = []
+    for item in raw:
+        if (
+            not isinstance(item, (list, tuple))
+            or len(item) != 2
+            or isinstance(item[0], bool)
+            or isinstance(item[1], bool)
+        ):
+            raise ValidationError(f"Invalid cell coordinate {item!r}; expected [row, col].")
+        r, c = int(item[0]), int(item[1])
+        if not (0 <= r < rows and 0 <= c < cols):
+            raise ValidationError(
+                f"Cell [{r}, {c}] out of bounds for table ({rows}x{cols})."
+            )
+        out.append((r, c))
+    return out
+
+
+def _unique_timestamped_path(directory: Path, prefix: str, suffix: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    base = _safe_filename(prefix, "telemetry")
+    candidate = directory / f"{base}_{stamp}{suffix}"
+    counter = 1
+    while candidate.exists() or candidate.with_suffix(".trc").exists():
+        candidate = directory / f"{base}_{stamp}_{counter}{suffix}"
+        counter += 1
+    return candidate
+
+
+def _workspace_with_tab(
+    ws: Workspace,
+    tab_id: str,
+    new_tab: TabSpec,
+) -> Workspace:
+    return replace(
+        ws,
+        tabs=tuple(new_tab if t.id == tab_id else t for t in ws.tabs),
+    )
+
+
+def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
+    """Register all Phase 2 mutating tools (plus validate_virtual_formula and capture_workbench_image)."""
+
+    # 1. control_replay
+    def _control_replay(args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action", "")).strip()
+        valid = {
+            "open",
+            "play",
+            "pause",
+            "toggle_play",
+            "seek",
+            "step",
+            "set_speed",
+            "set_loop",
+            "set_loop_in",
+            "set_loop_out",
+            "clear_loop",
+            "reset_accel",
+        }
+        if action not in valid:
+            raise ValidationError(f"action must be one of {sorted(valid)}")
+
+        if action == "open":
+            raw_path = str(args.get("path", "")).strip()
+            if not raw_path:
+                raise ValidationError("path is required for action='open'.")
+            replay_path = Path(raw_path).expanduser().resolve()
+            if not replay_path.is_file():
+                raise McpToolError(f"Replay file not found: {replay_path}")
+            can_id_val = args.get("can_id")
+
+            def _get_load_params() -> tuple[int, str, Path | None]:
+                ctrl = bridge.controller()
+                cid = int(ctrl.model.can_id) if can_id_val is None else int(
+                    int(str(can_id_val), 0) if isinstance(can_id_val, str) else can_id_val
+                )
+                return cid, ctrl.profile, ctrl.schema
+
+            can_id, profile, schema = bridge.invoke(_get_load_params)
+            # Load timeline off the UI thread so large logs do not block Qt.
+            try:
+                timeline = load_timeline(replay_path, can_id, profile, schema)
+            except ReplayError as error:
+                raise McpToolError(str(error)) from error
+
+            def _install() -> dict[str, Any]:
+                ctrl = bridge.controller()
+                ctrl.stop_source()
+                ctrl.new_model(can_id)
+                ctrl.open_replay(timeline)
+                if args.get("paused", False) and ctrl.player is not None:
+                    ctrl.player.pause()
+                return {
+                    "action": "open",
+                    "path": str(replay_path),
+                    "kind": timeline.kind,
+                    "duration_s": round(float(timeline.duration), 6),
+                    "position_s": round(float(ctrl.player.position), 6) if ctrl.player else 0.0,
+                    "playing": bool(ctrl.player.playing) if ctrl.player else False,
+                }
+
+            return bridge.invoke(_install)
+
+        def _mutate() -> dict[str, Any]:
+            ctrl = bridge.controller()
+            if action == "reset_accel":
+                names = args.get("ranges")
+                ctrl.reset_acceleration(names if isinstance(names, list) else None)
+                return {"action": "reset_accel", "ok": True}
+
+            player = ctrl.player
+            if player is None:
+                raise McpToolError("No replay is currently loaded.")
+
+            if action == "play":
+                if not player.playing:
+                    ctrl.toggle_play()
+            elif action == "pause":
+                if player.playing:
+                    ctrl.toggle_play()
+            elif action == "toggle_play":
+                ctrl.toggle_play()
+            elif action == "seek":
+                if "position_s" not in args:
+                    raise ValidationError("position_s is required for action='seek'.")
+                target = float(args["position_s"])
+                ctrl.replay_seek(target, keep_recording=True)
+            elif action == "step":
+                delta = float(args.get("delta_s", 1.0))
+                ctrl.replay_step(delta)
+            elif action == "set_speed":
+                if "speed" not in args:
+                    raise ValidationError("speed is required for action='set_speed'.")
+                speed = float(args["speed"])
+                if not math.isfinite(speed) or speed <= 0.0 or speed > 32.0:
+                    raise ValidationError("speed must be in (0, 32].")
+                player.set_speed(speed, ctrl.clock.monotonic())
+            elif action == "set_loop":
+                enabled = bool(args.get("enabled", not player.loop))
+                player.loop = enabled
+                if "loop_in" in args:
+                    player.loop_in = (
+                        None if args["loop_in"] is None else max(0.0, min(player.duration, float(args["loop_in"])))
+                    )
+                if "loop_out" in args:
+                    player.loop_out = (
+                        None if args["loop_out"] is None else max(0.0, min(player.duration, float(args["loop_out"])))
+                    )
+                if (
+                    player.loop_in is not None
+                    and player.loop_out is not None
+                    and player.loop_in > player.loop_out
+                ):
+                    player.loop_in, player.loop_out = player.loop_out, player.loop_in
+            elif action == "set_loop_in":
+                if "position_s" in args and args["position_s"] is not None:
+                    player.loop_in = max(0.0, min(player.duration, float(args["position_s"])))
+                else:
+                    player.set_loop_in()
+            elif action == "set_loop_out":
+                if "position_s" in args and args["position_s"] is not None:
+                    player.loop_out = max(0.0, min(player.duration, float(args["position_s"])))
+                else:
+                    player.set_loop_out()
+            elif action == "clear_loop":
+                player.loop_in = None
+                player.loop_out = None
+                player.loop = False
+
+            return {
+                "action": action,
+                "position_s": round(float(player.position), 6),
+                "duration_s": round(float(player.duration), 6),
+                "playing": bool(player.playing),
+                "speed": float(player.speed),
+                "loop": bool(player.loop),
+                "loop_in": player.loop_in,
+                "loop_out": player.loop_out,
+            }
+
+        return bridge.invoke(_mutate)
+
+    # 2. control_recording
+    def _control_recording(args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action", "")).strip()
+        if action not in {"start", "stop", "status"}:
+            raise ValidationError("action must be 'start', 'stop', or 'status'.")
+
+        def _run() -> dict[str, Any]:
+            ctrl = bridge.controller()
+            if action == "status":
+                return {
+                    "recording": ctrl.recorder is not None,
+                    "record_status": ctrl.record_status,
+                    "raw_record_status": ctrl.raw_record_status,
+                    "mlg_path": str(ctrl._live_mlg_path) if ctrl._live_mlg_path else None,
+                    "trc_path": str(ctrl._live_trc_path) if ctrl._live_trc_path else None,
+                    "elapsed_s": round(float(ctrl._last_recording_elapsed), 3),
+                }
+            if action == "stop":
+                was_recording = ctrl.recorder is not None
+                ctrl.stop_recording()
+                return {
+                    "action": "stop",
+                    "was_recording": was_recording,
+                    "recording": ctrl.recorder is not None,
+                    "record_status": ctrl.record_status,
+                    "raw_record_status": ctrl.raw_record_status,
+                }
+            # action == "start"
+            if ctrl.recorder is not None:
+                raise McpToolError("Recording is already active.")
+            if ctrl.player is not None:
+                raise McpToolError("Live recording cannot be started while replay is active.")
+            if not ctrl.source_is_active():
+                raise McpToolError("Connect a live or demo source before starting recording.")
+            saved_dir = ctrl.settings.last_dirs.get("logs", "").strip()
+            logs_dir = Path(saved_dir) if saved_dir else (bridge.artifacts_dir() / "logs")
+            prefix = str(args.get("filename_prefix", "")).strip()
+            if prefix:
+                target = _unique_timestamped_path(logs_dir, prefix, ".mlg")
+            else:
+                default_name = default_recording_name(ctrl.clock)
+                target = logs_dir / default_name
+                if target.exists() or target.with_suffix(".trc").exists():
+                    target = _unique_timestamped_path(logs_dir, target.stem, ".mlg")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Never overwrite an existing capture file.
+            if target.exists() or (ctrl.settings.record_trc and target.with_suffix(".trc").exists()):
+                raise SafetyDeniedError(
+                    f"Refusing to overwrite existing recording destination: {target}"
+                )
+            ok = ctrl.start_recording(target, force=False)
+            if not ok:
+                raise McpToolError(ctrl.record_status)
+            return {
+                "action": "start",
+                "recording": True,
+                "mlg_path": str(target),
+                "trc_path": str(target.with_suffix(".trc")) if ctrl.settings.record_trc else None,
+                "record_status": ctrl.record_status,
+                "raw_record_status": ctrl.raw_record_status,
+            }
+
+        return bridge.invoke(_run)
+
+    # 3. manage_markers
+    def _manage_markers(args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action", "")).strip()
+        if action not in {"add", "rename"}:
+            raise ValidationError("action must be 'add' or 'rename'.")
+
+        def _run() -> dict[str, Any]:
+            ctrl = bridge.controller()
+            if action == "add":
+                label = args.get("label")
+                rec = ctrl.mark_now(str(label) if label is not None else None)
+                if rec is None:
+                    raise McpToolError(
+                        "Cannot add marker: live recording must be active (not in replay)."
+                    )
+                return {
+                    "action": "add",
+                    "marker": {
+                        "time_s": round(float(rec.time), 6),
+                        "kind": rec.kind,
+                        "label": rec.label,
+                        "source": rec.source,
+                    },
+                }
+            # action == "rename"
+            new_label = str(args.get("new_label", "")).strip()
+            if not new_label:
+                raise ValidationError("new_label is required for action='rename'.")
+            time_s = args.get("time_s")
+            old_label = args.get("label")
+            events = [ev for ev in ctrl.events() if ev.is_manual]
+            target = None
+            for ev in events:
+                if time_s is not None and abs(ev.time - float(time_s)) <= 1e-3:
+                    if old_label is None or ev.label == str(old_label) or ev.original_label == str(old_label):
+                        target = ev
+                        break
+                elif time_s is None and old_label is not None and ev.label == str(old_label):
+                    target = ev
+                    break
+            if target is None:
+                raise McpToolError("Matching manual marker was not found.")
+            updated = ctrl.rename_marker(target, new_label)
+            if updated is None:
+                raise McpToolError("Failed to rename manual marker.")
+            return {
+                "action": "rename",
+                "marker": {
+                    "time_s": round(float(updated.time), 6),
+                    "kind": updated.kind,
+                    "label": updated.label,
+                    "original_label": updated.original_label,
+                },
+            }
+
+        return bridge.invoke(_run)
+
+    # 4. export_replay_excerpt
+    def _export_replay_excerpt(args: dict[str, Any]) -> dict[str, Any]:
+        fmt = str(args.get("format", "csv")).strip().lower()
+        if fmt not in {"csv", "mlg", "trc", "candump"}:
+            raise ValidationError("format must be 'csv', 'mlg', 'trc', or 'candump'.")
+
+        def _snapshot_for_export():
+            ctrl = bridge.controller()
+            player = ctrl.player
+            if player is None:
+                raise McpToolError("No replay is currently loaded.")
+            timeline = player.timeline
+            default_start, default_stop = player.region()
+            start = default_start if args.get("start") is None else float(args["start"])
+            stop = default_stop if args.get("end") is None else float(args["end"])
+            if stop <= start:
+                raise ValidationError("end must be strictly greater than start.")
+            ws = bridge.workspace()
+            out_dir = bridge.artifacts_dir() / "excerpts"
+            return (
+                timeline,
+                start,
+                stop,
+                ws.virtuals,
+                ctrl.profile,
+                ctrl.schema,
+                out_dir,
+            )
+
+        timeline, start, stop, virtuals, profile, schema, out_dir = bridge.invoke(
+            _snapshot_for_export
+        )
+        suffix_map = {
+            "csv": ".csv",
+            "mlg": ".mlg",
+            "trc": ".trc",
+            "candump": ".log",
+        }
+        suffix = suffix_map[fmt]
+        if fmt != "csv":
+            expected_fmt = timeline.kind.lower()
+            if fmt != expected_fmt:
+                raise ValidationError(
+                    f"Active replay is {timeline.kind}; raw excerpt format must be "
+                    f"{expected_fmt!r} or 'csv'."
+                )
+            suffix = timeline.path.suffix or suffix
+        raw_name = str(args.get("filename", "")).strip()
+        if raw_name:
+            stem = _safe_filename(Path(raw_name).stem, timeline.path.stem)
+            output = _unique_timestamped_path(out_dir, stem, suffix)
+        else:
+            output = _unique_timestamped_path(
+                out_dir, f"{timeline.path.stem}_{start:.1f}-{stop:.1f}s", suffix
+            )
+
+        try:
+            saved = save_excerpt(
+                timeline,
+                start,
+                stop,
+                output,
+                force=False,
+                origin=start,
+                virtuals=virtuals,
+                profile=profile,
+                schema_path=schema,
+            )
+        except ExcerptError as error:
+            raise McpToolError(str(error)) from error
+        return {
+            "output_path": str(saved.output),
+            "format": fmt,
+            "records": int(saved.records),
+            "duration_s": round(float(saved.duration), 6),
+            "start_s": round(float(start), 6),
+            "end_s": round(float(stop), 6),
+        }
+
+    # 5. validate_virtual_formula (read-only)
+    def _validate_virtual_formula(args: dict[str, Any]) -> dict[str, Any]:
+        formula = str(args.get("formula", "")).strip()
+        if not formula:
+            raise ValidationError("formula is required.")
+        alias = str(args.get("alias", "")).strip()
+
+        def _run() -> dict[str, Any]:
+            ctrl = bridge.controller()
+            engine = ctrl.virtual_engine
+            if engine is None:
+                raise McpToolError("Channel catalog / virtual engine is not initialized.")
+            self_key = f"fx:{alias}" if alias else None
+            val = engine.validate_candidate(formula, self_key=self_key)
+            return {
+                "ok": bool(val.ok),
+                "dependencies": list(val.dependencies),
+                "error": val.error or None,
+            }
+
+        return bridge.invoke(_run)
+
+    # 6. manage_virtual
+    def _manage_virtual(args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action", "")).strip()
+        if action not in {"create", "update", "delete"}:
+            raise ValidationError("action must be 'create', 'update', or 'delete'.")
+
+        def _run() -> dict[str, Any]:
+            ctrl = bridge.controller()
+            ws = bridge.workspace()
+            engine = ctrl.virtual_engine
+            if engine is None:
+                raise McpToolError("Virtual engine is not initialized.")
+            existing = list(ws.virtuals)
+
+            if action == "delete":
+                target_id = str(args.get("id", "")).strip()
+                target_key = str(args.get("key", "")).strip()
+                target_alias = str(args.get("alias", "")).strip()
+                kept = [
+                    vp
+                    for vp in existing
+                    if not (
+                        (target_id and vp.id == target_id)
+                        or (target_key and vp.key == target_key)
+                        or (target_alias and vp.effective_alias == target_alias)
+                    )
+                ]
+                if len(kept) == len(existing):
+                    raise McpToolError("Virtual parameter not found.")
+                bridge.commit_workspace(
+                    replace(ws, virtuals=tuple(kept)),
+                    notice="Removed virtual parameter",
+                )
+                return {"action": "delete", "remaining": len(kept)}
+
+            # create or update
+            if action == "create" and len(existing) >= MAX_VIRTUAL_PARAMS:
+                raise ValidationError(f"Maximum of {MAX_VIRTUAL_PARAMS} virtual parameters reached.")
+            payload = {
+                "id": args.get("id"),
+                "name": args.get("name"),
+                "alias": args.get("alias", ""),
+                "formula": args.get("formula"),
+                "unit": args.get("unit", ""),
+                "digits": int(args.get("digits", 2)),
+                "description": args.get("description", ""),
+            }
+            if action == "update":
+                match_idx = -1
+                target_id = str(args.get("id", "")).strip()
+                target_key = str(args.get("key", "")).strip()
+                for idx, vp in enumerate(existing):
+                    if (target_id and vp.id == target_id) or (target_key and vp.key == target_key):
+                        match_idx = idx
+                        break
+                if match_idx < 0:
+                    raise McpToolError("Virtual parameter to update was not found.")
+                prev = existing[match_idx]
+                payload["id"] = prev.id
+                if payload["name"] is None:
+                    payload["name"] = prev.name
+                if payload["formula"] is None:
+                    payload["formula"] = prev.formula
+                if "alias" not in args:
+                    payload["alias"] = prev.alias
+                if "unit" not in args:
+                    payload["unit"] = prev.unit
+                if "digits" not in args:
+                    payload["digits"] = prev.digits
+                if "description" not in args:
+                    payload["description"] = prev.description
+
+            try:
+                vp = VirtualParam.from_dict(payload)
+            except ValueError as error:
+                raise ValidationError(str(error)) from error
+
+            validation = engine.validate_candidate(vp.formula, self_key=vp.key)
+            if not validation.ok:
+                raise ValidationError(f"Invalid virtual formula: {validation.error}")
+
+            if action == "create":
+                if any(item.key == vp.key or item.id == vp.id for item in existing):
+                    raise ValidationError(
+                        f"Virtual parameter with key {vp.key!r} or id {vp.id!r} already exists."
+                    )
+                next_virtuals = (*existing, vp)
+            else:
+                next_virtuals = tuple(
+                    vp if item.id == vp.id else item for item in existing
+                )
+
+            bridge.commit_workspace(
+                replace(ws, virtuals=next_virtuals),
+                notice=f"{'Created' if action == 'create' else 'Updated'} virtual {vp.key}",
+            )
+            return {
+                "action": action,
+                "virtual": vp.to_dict(),
+                "key": vp.key,
+                "dependencies": list(validation.dependencies),
+            }
+
+        return bridge.invoke(_run)
+
+    # 7. open_rom_session
+    def _open_rom_session(args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action", "open")).strip()
+        if action not in {"open", "load_compare", "clear_compare", "load_defs"}:
+            raise ValidationError(
+                "action must be 'open', 'load_compare', 'clear_compare', or 'load_defs'."
+            )
+
+        def _run() -> dict[str, Any]:
+            if action == "clear_compare":
+                bridge.clear_compare_rom()
+                return {"action": "clear_compare", "ok": True}
+            raw_path = str(args.get("path", "")).strip()
+            if not raw_path:
+                raise ValidationError(f"path is required for action={action!r}.")
+            target = Path(raw_path).expanduser().resolve()
+            if not target.is_file():
+                raise McpToolError(f"File not found: {target}")
+            if action == "load_defs":
+                pack = bridge.load_definition_pack(target)
+                return {
+                    "action": "load_defs",
+                    "path": str(target),
+                    "rom_count": len(pack.roms),
+                }
+            if action == "load_compare":
+                notes = bridge.load_compare_rom(target)
+                return {
+                    "action": "load_compare",
+                    "path": str(target),
+                    "notes": list(notes),
+                }
+            defs_raw = str(args.get("defs_path", "")).strip()
+            defs_path = Path(defs_raw).expanduser().resolve() if defs_raw else None
+            session = bridge.open_rom(target, defs_path=defs_path)
+            rid = session.definition.rom_id
+            return {
+                "action": "open",
+                "path": str(target),
+                "rom_id": rid.xmlid,
+                "model": rid.model,
+                "submodel": rid.submodel,
+                "memmodel": rid.memmodel,
+                "table_count": len(session.definition.tables),
+                "revision": session.revision,
+                "warnings": list(session.warnings),
+            }
+
+        return bridge.invoke(_run)
+
+    # 8. edit_rom_cells (in-memory only; never writes .bin to disk)
+    def _edit_rom_cells(args: dict[str, Any]) -> dict[str, Any]:
+        table_id = str(args.get("table_id", "")).strip()
+        op = str(args.get("op", "")).strip()
+        rationale = str(args.get("rationale", "")).strip()
+        dry_run = bool(args.get("dry_run", False))
+        if not table_id:
+            raise ValidationError("table_id is required.")
+        if not rationale:
+            raise ValidationError("rationale is required for ROM edits.")
+        if "expected_revision" not in args or isinstance(args["expected_revision"], bool):
+            raise ValidationError("expected_revision (integer) is required for ROM edits.")
+        expected_revision = int(args["expected_revision"])
+
+        valid_ops = {
+            "set_cells",
+            "pclink_math",
+            "fill",
+            "nudge",
+            "interpolate_h",
+            "interpolate_v",
+            "interpolate_2d",
+            "extrapolate_h",
+            "extrapolate_v",
+            "smooth",
+            "edit_axis",
+            "interpolate_axis",
+            "set_switch",
+            "set_bitwise",
+        }
+        if op not in valid_ops:
+            raise ValidationError(f"op must be one of {sorted(valid_ops)}")
+
+        def _compute_preview(session: RomSession) -> tuple[str, list[tuple[int, int]], list[dict[str, Any]]]:
+            try:
+                tbl = session.table(table_id)
+            except KeyError as error:
+                raise McpToolError(f"Unknown ROM table_id: {table_id!r}") from error
+
+            if op == "set_cells":
+                raw_updates = args.get("updates")
+                if not isinstance(raw_updates, list) or not raw_updates:
+                    raise ValidationError("updates must be a non-empty list of {row, col, value}.")
+                coords: list[tuple[int, int]] = []
+                preview: list[dict[str, Any]] = []
+                for item in raw_updates:
+                    r, c = int(item["row"]), int(item["col"])
+                    if not (0 <= r < tbl.rows and 0 <= c < tbl.cols):
+                        raise ValidationError(f"Cell [{r}, {c}] out of bounds ({tbl.rows}x{tbl.cols}).")
+                    before = session.read_cell(table_id, r, c)
+                    after = float(item["value"])
+                    coords.append((r, c))
+                    preview.append({"row": r, "col": c, "before": before, "after": after})
+                return tbl.name, coords, preview
+
+            if op == "pclink_math":
+                expr = str(args.get("expression", "")).strip()
+                if not expr:
+                    raise ValidationError("expression is required for op='pclink_math'.")
+                cells = (
+                    _parse_cell_coords(args["cells"], tbl.rows, tbl.cols)
+                    if args.get("cells") is not None
+                    else [(r, c) for r in range(tbl.rows) for c in range(tbl.cols)]
+                )
+                try:
+                    prev_map = rom_ops.preview_pclink_math(session, table_id, cells, expr)
+                except (ValueError, ZeroDivisionError) as error:
+                    raise ValidationError(str(error)) from error
+                coords = sorted(prev_map.keys())
+                preview = [
+                    {"row": r, "col": c, "before": prev_map[(r, c)][0], "after": prev_map[(r, c)][1]}
+                    for r, c in coords[:64]
+                ]
+                return tbl.name, coords, preview
+
+            if op == "fill":
+                if "value" not in args:
+                    raise ValidationError("value is required for op='fill'.")
+                val = float(args["value"])
+                cells = _parse_cell_coords(args.get("cells"), tbl.rows, tbl.cols)
+                preview = [
+                    {"row": r, "col": c, "before": session.read_cell(table_id, r, c), "after": val}
+                    for r, c in cells[:64]
+                ]
+                return tbl.name, cells, preview
+
+            if op == "nudge":
+                cells = _parse_cell_coords(args.get("cells"), tbl.rows, tbl.cols)
+                steps = int(args.get("steps", 1))
+                coarse = bool(args.get("coarse", False))
+                scaling = tbl.scaling
+                step_val = (
+                    (scaling.coarse_step() if coarse else scaling.fine_step())
+                    if scaling is not None
+                    else 1.0
+                )
+                delta = step_val * float(steps)
+                preview = [
+                    {
+                        "row": r,
+                        "col": c,
+                        "before": session.read_cell(table_id, r, c),
+                        "after": session.read_cell(table_id, r, c) + delta,
+                    }
+                    for r, c in cells[:64]
+                ]
+                return tbl.name, cells, preview
+
+            if op in {
+                "interpolate_h",
+                "interpolate_v",
+                "interpolate_2d",
+                "extrapolate_h",
+                "extrapolate_v",
+                "smooth",
+            }:
+                cells = _parse_cell_coords(args.get("cells"), tbl.rows, tbl.cols)
+                # Preview via temporary working-byte simulation on a lightweight clone is unnecessary:
+                # report target cells; exact values are returned after commit (or on dry_run via copy).
+                preview = [
+                    {"row": r, "col": c, "before": session.read_cell(table_id, r, c)}
+                    for r, c in cells[:64]
+                ]
+                return tbl.name, cells, preview
+
+            if op == "edit_axis":
+                axis = str(args.get("axis", "")).strip().lower()
+                if axis not in {"x", "y"}:
+                    raise ValidationError("axis must be 'x' or 'y'.")
+                raw_updates = args.get("updates")
+                if not isinstance(raw_updates, list) or not raw_updates:
+                    raise ValidationError("updates must be a non-empty list of {index, value}.")
+                cur_axis = session.read_axis_values(table_id, axis)  # type: ignore[arg-type]
+                preview = []
+                for item in raw_updates:
+                    idx = int(item["index"])
+                    if not (0 <= idx < len(cur_axis)):
+                        raise ValidationError(f"axis index {idx} out of range 0..{len(cur_axis) - 1}.")
+                    preview.append({"axis": axis, "index": idx, "before": cur_axis[idx], "after": float(item["value"])})
+                return tbl.name, [], preview
+
+            if op == "interpolate_axis":
+                axis = str(args.get("axis", "")).strip().lower()
+                if axis not in {"x", "y"}:
+                    raise ValidationError("axis must be 'x' or 'y'.")
+                indices = args.get("indices")
+                if not isinstance(indices, list) or len(indices) < 3:
+                    raise ValidationError("indices must contain at least 3 axis indices.")
+                return tbl.name, [], [{"axis": axis, "indices": [int(i) for i in indices]}]
+
+            if op == "set_switch":
+                state_name = str(args.get("state_name", "")).strip()
+                if not state_name:
+                    raise ValidationError("state_name is required for op='set_switch'.")
+                cur_name, _raw = session.read_switch_state(table_id)
+                return tbl.name, [(0, 0)], [{"before": cur_name, "after": state_name}]
+
+            if op == "set_bitwise":
+                bit_name = str(args.get("bit_name", "")).strip()
+                if not bit_name or "enabled" not in args:
+                    raise ValidationError("bit_name and enabled are required for op='set_bitwise'.")
+                cur_bits = session.read_bitwise_state(table_id)
+                return (
+                    tbl.name,
+                    [(0, 0)],
+                    [{"bit": bit_name, "before": cur_bits.get(bit_name), "after": bool(args["enabled"])}],
+                )
+
+            raise ValidationError(f"Unsupported op: {op!r}")
+
+        def _prepare() -> tuple[str, int, str, list[tuple[int, int]], list[dict[str, Any]]]:
+            session = _require_rom_session(bridge)
+            if session.revision != expected_revision:
+                raise McpToolError(
+                    f"ROM revision conflict: expected {expected_revision}, "
+                    f"current revision is {session.revision}. Re-read the table and retry."
+                )
+            tbl_name, coords, preview = _compute_preview(session)
+            policy = bridge.controller().settings.agent.rom_edit_policy
+            return tbl_name, session.revision, policy, coords, preview
+
+        tbl_name, cur_rev, policy, coords, preview = bridge.invoke(_prepare)
+
+        if dry_run:
+            return {
+                "dry_run": True,
+                "applied": False,
+                "table_id": table_id,
+                "table_name": tbl_name,
+                "op": op,
+                "revision": cur_rev,
+                "target_cells": len(coords),
+                "preview": preview,
+                "rationale": rationale,
+            }
+
+        if policy == "confirm":
+            confirm_req = RomEditConfirmationRequest(
+                table_id=table_id,
+                table_name=tbl_name,
+                op=op,
+                rationale=rationale,
+                changed_cells=max(1, len(coords)),
+                preview=tuple(preview[:32]),
+            )
+            ok_confirm = bridge.invoke(
+                lambda: bridge.confirm_rom_edit(confirm_req), timeout_s=300.0
+            )
+            if not ok_confirm:
+                return {
+                    "applied": False,
+                    "approved": False,
+                    "table_id": table_id,
+                    "table_name": tbl_name,
+                    "reason": "ROM edit denied by operator (rom_edit_policy='confirm').",
+                }
+
+        def _apply() -> dict[str, Any]:
+            session = _require_rom_session(bridge)
+            if session.revision != expected_revision:
+                raise McpToolError(
+                    f"ROM revision conflict: expected {expected_revision}, "
+                    f"current revision is {session.revision}."
+                )
+            tbl = session.table(table_id)
+            changed = False
+            affected_cells: list[tuple[int, int]] = list(coords)
+            try:
+                if op == "set_cells":
+                    updates = {
+                        (int(item["row"]), int(item["col"])): float(item["value"])
+                        for item in args["updates"]
+                    }
+                    changed = session.write_table_cells(
+                        table_id, updates, label=f"MCP: {rationale[:60]}"
+                    )
+                elif op == "pclink_math":
+                    expr = str(args["expression"]).strip()
+                    cells = (
+                        _parse_cell_coords(args["cells"], tbl.rows, tbl.cols)
+                        if args.get("cells") is not None
+                        else [(r, c) for r in range(tbl.rows) for c in range(tbl.cols)]
+                    )
+                    changed = rom_ops.apply_pclink_math(session, table_id, cells, expr) > 0
+                elif op == "fill":
+                    cells = _parse_cell_coords(args["cells"], tbl.rows, tbl.cols)
+                    changed = rom_ops.fill_selection(session, table_id, cells, float(args["value"]))
+                elif op == "nudge":
+                    cells = _parse_cell_coords(args["cells"], tbl.rows, tbl.cols)
+                    changed = rom_ops.nudge_selection(
+                        session,
+                        table_id,
+                        cells,
+                        steps=int(args.get("steps", 1)),
+                        coarse=bool(args.get("coarse", False)),
+                    )
+                elif op == "interpolate_h":
+                    changed = rom_ops.interpolate_horizontal(session, table_id, coords)
+                elif op == "interpolate_v":
+                    changed = rom_ops.interpolate_vertical(session, table_id, coords)
+                elif op == "interpolate_2d":
+                    changed = rom_ops.interpolate_2d(session, table_id, coords)
+                elif op == "extrapolate_h":
+                    changed = rom_ops.extrapolate_horizontal(session, table_id, coords)
+                elif op == "extrapolate_v":
+                    changed = rom_ops.extrapolate_vertical(session, table_id, coords)
+                elif op == "smooth":
+                    changed = rom_ops.smooth_selection(session, table_id, coords)
+                elif op == "edit_axis":
+                    axis = str(args["axis"]).strip().lower()
+                    updates_ax = {int(item["index"]): float(item["value"]) for item in args["updates"]}
+                    changed = session.write_axis_values(
+                        table_id, axis, updates_ax, label=f"MCP: {rationale[:60]}"  # type: ignore[arg-type]
+                    )
+                elif op == "interpolate_axis":
+                    axis = str(args["axis"]).strip().lower()
+                    indices = [int(i) for i in args["indices"]]
+                    changed = rom_ops.interpolate_axis(session, table_id, axis, indices)  # type: ignore[arg-type]
+                elif op == "set_switch":
+                    changed = session.write_switch_state(table_id, str(args["state_name"]).strip())
+                elif op == "set_bitwise":
+                    changed = session.write_bitwise_bit(
+                        table_id, str(args["bit_name"]).strip(), bool(args["enabled"])
+                    )
+            except (KeyError, IndexError, ValueError, ZeroDivisionError) as error:
+                raise McpToolError(str(error)) from error
+
+            if changed:
+                bridge.notify_rom_edited(
+                    summary=f"ROM edited: {tbl.name} ({op})",
+                    table_id=table_id,
+                    cells=affected_cells,
+                    can_undo=session.can_undo,
+                )
+
+            return {
+                "applied": bool(changed),
+                "in_memory_only": True,
+                "table_id": table_id,
+                "table_name": tbl.name,
+                "op": op,
+                "rationale": rationale,
+                "previous_revision": expected_revision,
+                "revision": session.revision,
+                "undo_depth": int(session.undo_depth),
+                "redo_depth": int(session.redo_depth),
+                "total_modified_cells": int(session.total_modified_cells()),
+                "preview": preview,
+            }
+
+        return bridge.invoke(_apply)
+
+    # 9. rom_history_action
+    def _rom_history_action(args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action", "")).strip()
+        valid = {"undo", "redo", "undo_short_term", "revert_cells", "revert_table", "revert_all"}
+        if action not in valid:
+            raise ValidationError(f"action must be one of {sorted(valid)}")
+
+        def _run() -> dict[str, Any]:
+            session = _require_rom_session(bridge)
+            table_id = str(args.get("table_id", "")).strip() or None
+            changed = False
+            tx_label: str | None = None
+            if action == "undo":
+                tx = session.undo()
+                changed = tx is not None
+                tx_label = tx.label if tx is not None else None
+            elif action == "redo":
+                tx = session.redo()
+                changed = tx is not None
+                tx_label = tx.label if tx is not None else None
+            elif action == "undo_short_term":
+                if not table_id:
+                    raise ValidationError("table_id is required for action='undo_short_term'.")
+                changed = session.undo_short_term(table_id)
+            elif action == "revert_cells":
+                if not table_id:
+                    raise ValidationError("table_id is required for action='revert_cells'.")
+                tbl = session.table(table_id)
+                coords = _parse_cell_coords(args.get("cells"), tbl.rows, tbl.cols)
+                changed = session.revert_selection(table_id, coords)
+            elif action == "revert_table":
+                if not table_id:
+                    raise ValidationError("table_id is required for action='revert_table'.")
+                changed = session.revert_table(table_id)
+            elif action == "revert_all":
+                changed = session.revert_all()
+
+            if changed:
+                bridge.notify_rom_edited(
+                    summary=f"ROM {action}" + (f": {tx_label}" if tx_label else ""),
+                    table_id=table_id,
+                    can_undo=session.can_undo,
+                )
+            return {
+                "action": action,
+                "changed": bool(changed),
+                "transaction_label": tx_label,
+                "revision": session.revision,
+                "undo_depth": int(session.undo_depth),
+                "redo_depth": int(session.redo_depth),
+                "total_modified_cells": int(session.total_modified_cells()),
+            }
+
+        return bridge.invoke(_run)
+
+    # 10. configure_rom_tracker
+    def _configure_rom_tracker(args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action", "")).strip()
+        valid = {
+            "watch",
+            "unwatch",
+            "bind_axes",
+            "set_trail_length",
+            "set_hit_mode",
+            "reset",
+            "set_compare_view",
+        }
+        if action not in valid:
+            raise ValidationError(f"action must be one of {sorted(valid)}")
+
+        def _run() -> dict[str, Any]:
+            if action == "set_compare_view":
+                mode = str(args.get("mode", "")).strip()
+                if mode not in {"current", "compare", "delta", "pct_diff"}:
+                    raise ValidationError("mode must be 'current', 'compare', 'delta', or 'pct_diff'.")
+                bridge.set_rom_compare_view(mode)
+                return {"action": action, "compare_view": mode}
+
+            tracker = bridge.rom_tracker()
+            if tracker is None:
+                raise McpToolError("ROM live tracker is unavailable.")
+            table_id = str(args.get("table_id", "")).strip() or None
+
+            if action == "watch":
+                if not table_id:
+                    raise ValidationError("table_id is required for action='watch'.")
+                tracker.watch_table(table_id)
+                return {"action": action, "tracked_tables": list(tracker.tracked_table_ids())}
+            if action == "unwatch":
+                if not table_id:
+                    raise ValidationError("table_id is required for action='unwatch'.")
+                tracker.unwatch_table(table_id)
+                return {"action": action, "tracked_tables": list(tracker.tracked_table_ids())}
+            if action == "bind_axes":
+                if not table_id:
+                    raise ValidationError("table_id is required for action='bind_axes'.")
+                binding = tracker.set_binding(
+                    table_id,
+                    x_channel=args.get("x_channel"),
+                    y_channel=args.get("y_channel"),
+                    overlay_channel=args.get("overlay_channel"),
+                    keep_unset=bool(args.get("keep_unset", True)),
+                )
+                return {
+                    "action": action,
+                    "table_id": table_id,
+                    "binding": {
+                        "x_channel": binding.x_channel,
+                        "y_channel": binding.y_channel,
+                        "overlay_channel": binding.overlay_channel,
+                    },
+                }
+            if action == "set_trail_length":
+                length = int(args.get("trail_length", 24))
+                tracker.set_trail_length(length)
+                return {"action": action, "trail_length": tracker.trail_length}
+            if action == "set_hit_mode":
+                mode = str(args.get("hit_mode", "cadence")).strip()
+                if mode not in {"cadence", "on_entry"}:
+                    raise ValidationError("hit_mode must be 'cadence' or 'on_entry'.")
+                interval = args.get("interval_s")
+                tracker.set_hit_mode(
+                    mode,  # type: ignore[arg-type]
+                    interval_s=None if interval is None else float(interval),
+                )
+                return {"action": action, "hit_mode": tracker.hit_mode}
+            # reset
+            scope = str(args.get("scope", "all")).strip()
+            if scope not in {"trail", "hits", "all"}:
+                raise ValidationError("scope must be 'trail', 'hits', or 'all'.")
+            tracker.reset(table_id=table_id, scope=scope)  # type: ignore[arg-type]
+            return {"action": action, "table_id": table_id, "scope": scope}
+
+        return bridge.invoke(_run)
+
+    # 11. manage_tabs
+    def _manage_tabs(args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action", "")).strip()
+        valid = {"create", "select", "rename", "duplicate", "delete", "reorder"}
+        if action not in valid:
+            raise ValidationError(f"action must be one of {sorted(valid)}")
+
+        def _run() -> dict[str, Any]:
+            ws = bridge.workspace()
+            tab_id = str(args.get("tab_id", "")).strip()
+
+            if action == "create":
+                if len(ws.tabs) >= MAX_TABS:
+                    raise ValidationError(f"Maximum of {MAX_TABS} tabs reached.")
+                name = str(args.get("name", "")).strip() or f"Tab {len(ws.tabs) + 1}"
+                tid = new_id("tab")
+                tab = TabSpec(id=tid, name=name, widgets=())
+                next_ws = replace(ws, tabs=(*ws.tabs, tab), active_tab_id=tid)
+                bridge.commit_workspace(next_ws, notice=f"Created tab · {name}")
+                return {"action": "create", "tab_id": tid, "name": name}
+
+            target = next((t for t in ws.tabs if t.id == tab_id), None)
+            if target is None:
+                raise McpToolError(f"Unknown tab_id: {tab_id!r}")
+
+            if action == "select":
+                bridge.commit_workspace(replace(ws, active_tab_id=tab_id))
+                return {"action": "select", "active_tab_id": tab_id, "name": target.name}
+            if action == "rename":
+                name = str(args.get("name", "")).strip()
+                if not name:
+                    raise ValidationError("name is required for action='rename'.")
+                next_ws = _workspace_with_tab(
+                    ws, tab_id, TabSpec(id=target.id, name=name, widgets=target.widgets)
+                )
+                bridge.commit_workspace(next_ws)
+                return {"action": "rename", "tab_id": tab_id, "name": name}
+            if action == "duplicate":
+                if len(ws.tabs) >= MAX_TABS:
+                    raise ValidationError(f"Maximum of {MAX_TABS} tabs reached.")
+                new_tid = new_id("tab")
+                cloned_widgets = tuple(
+                    WidgetSpec(
+                        id=new_id("w"),
+                        type=w.type,
+                        title=w.title,
+                        ids=w.ids,
+                        x=w.x,
+                        y=w.y,
+                        w=w.w,
+                        h=w.h,
+                        options=copy.deepcopy(w.options),
+                    )
+                    for w in target.widgets
+                )
+                new_name = str(args.get("name", "")).strip() or f"{target.name} Copy"
+                cloned = TabSpec(id=new_tid, name=new_name, widgets=cloned_widgets)
+                bridge.commit_workspace(
+                    replace(ws, tabs=(*ws.tabs, cloned), active_tab_id=new_tid),
+                    notice=f"Duplicated tab · {new_name}",
+                )
+                return {"action": "duplicate", "tab_id": new_tid, "name": new_name}
+            if action == "delete":
+                remaining = tuple(t for t in ws.tabs if t.id != tab_id)
+                next_active = (
+                    remaining[0].id
+                    if remaining and ws.active_tab_id == tab_id
+                    else (ws.active_tab_id if remaining else None)
+                )
+                bridge.commit_workspace(replace(ws, tabs=remaining, active_tab_id=next_active))
+                return {"action": "delete", "deleted_tab_id": tab_id, "active_tab_id": next_active}
+            # reorder
+            if "target_index" not in args:
+                raise ValidationError("target_index is required for action='reorder'.")
+            tabs = list(ws.tabs)
+            cur_idx = next(i for i, t in enumerate(tabs) if t.id == tab_id)
+            moved = tabs.pop(cur_idx)
+            dst = max(0, min(len(tabs), int(args["target_index"])))
+            tabs.insert(dst, moved)
+            bridge.commit_workspace(replace(ws, tabs=tuple(tabs)))
+            return {"action": "reorder", "tab_id": tab_id, "index": dst}
+
+        return bridge.invoke(_run)
+
+    # 12. manage_widgets
+    def _manage_widgets(args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action", "")).strip()
+        valid = {"add", "update", "remove", "duplicate", "focus", "open_rom_table"}
+        if action not in valid:
+            raise ValidationError(f"action must be one of {sorted(valid)}")
+
+        def _run() -> dict[str, Any]:
+            ws = bridge.workspace()
+
+            if action == "open_rom_table":
+                table_id = str(args.get("table_id", "")).strip()
+                if not table_id:
+                    raise ValidationError("table_id is required for action='open_rom_table'.")
+                session = _require_rom_session(bridge)
+                tbl = session.table(table_id)
+                raw_cells = args.get("select_cells")
+                selected = (
+                    _parse_cell_coords(raw_cells, tbl.rows, tbl.cols)
+                    if raw_cells
+                    else []
+                )
+                widget_id = bridge.open_rom_table_widget(
+                    table_id,
+                    select_cells=selected,
+                    force_new=bool(args.get("force_new", False)),
+                )
+                return {
+                    "action": "open_rom_table",
+                    "table_id": table_id,
+                    "table_name": tbl.name,
+                    "widget_id": widget_id,
+                    "selected_cells": [list(c) for c in selected],
+                }
+
+            if action == "focus":
+                wid = str(args.get("widget_id", "")).strip()
+                if not wid:
+                    raise ValidationError("widget_id is required for action='focus'.")
+                ok = bridge.focus_widget(wid)
+                if not ok:
+                    raise McpToolError(f"Widget not found: {wid!r}")
+                return {"action": "focus", "widget_id": wid, "focused": True}
+
+            tab_id = str(args.get("tab_id", "")).strip() or (ws.active_tab_id or "")
+            tab = next((t for t in ws.tabs if t.id == tab_id), ws.active_tab)
+            if tab is None:
+                raise McpToolError("No workspace tab exists; create a tab first.")
+
+            if action == "add":
+                if len(tab.widgets) >= MAX_WIDGETS_PER_TAB:
+                    raise ValidationError(f"Maximum of {MAX_WIDGETS_PER_TAB} widgets per tab reached.")
+                w_type = str(args.get("type", "instrument")).strip()
+                w_reg = default_widget_registry()
+                type_spec = w_reg.get(w_type)
+                dw = int(args.get("w", type_spec.default_w if type_spec else 8))
+                dh = int(args.get("h", type_spec.default_h if type_spec else 5))
+                if "x" in args and "y" in args:
+                    wx, wy = max(0, int(args["x"])), max(0, int(args["y"]))
+                else:
+                    rect = find_free_rect(tab.widgets, dw, dh, max_cols=GRID_COLS)
+                    wx, wy = (rect.x, rect.y) if rect is not None else (0, 0)
+                ids = tuple(str(ch) for ch in (args.get("ids") or ()))
+                title = str(args.get("title", "")).strip() or (
+                    ids[0] if ids else (type_spec.label if type_spec else w_type)
+                )
+                options = dict(args.get("options") or {})
+                spec = WidgetSpec(
+                    id=new_id("w"),
+                    type=w_type,
+                    title=title,
+                    ids=ids,
+                    x=wx,
+                    y=wy,
+                    w=dw,
+                    h=dh,
+                    options=options,
+                )
+                next_ws = _workspace_with_tab(
+                    ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=(*tab.widgets, spec))
+                )
+                bridge.commit_workspace(next_ws, notice=f"Added widget · {title}")
+                return {
+                    "action": "add",
+                    "tab_id": tab.id,
+                    "widget_id": spec.id,
+                    "type": spec.type,
+                    "title": spec.title,
+                    "rect": {"x": spec.x, "y": spec.y, "w": spec.w, "h": spec.h},
+                }
+
+            wid = str(args.get("widget_id", "")).strip()
+            target = next((w for w in tab.widgets if w.id == wid), None)
+            if target is None:
+                raise McpToolError(f"Widget {wid!r} not found on tab {tab.id!r}.")
+
+            if action == "remove":
+                next_ws = _workspace_with_tab(
+                    ws,
+                    tab.id,
+                    TabSpec(
+                        id=tab.id,
+                        name=tab.name,
+                        widgets=tuple(w for w in tab.widgets if w.id != wid),
+                    ),
+                )
+                bridge.commit_workspace(next_ws)
+                return {"action": "remove", "tab_id": tab.id, "widget_id": wid}
+
+            if action == "duplicate":
+                rect = find_free_rect(tab.widgets, target.w, target.h, max_cols=GRID_COLS)
+                nx, ny = (rect.x, rect.y) if rect is not None else (target.x, target.y + target.h)
+                cloned = WidgetSpec(
+                    id=new_id("w"),
+                    type=target.type,
+                    title=target.title,
+                    ids=target.ids,
+                    x=nx,
+                    y=ny,
+                    w=target.w,
+                    h=target.h,
+                    options=copy.deepcopy(target.options),
+                )
+                next_ws = _workspace_with_tab(
+                    ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=(*tab.widgets, cloned))
+                )
+                bridge.commit_workspace(next_ws)
+                return {"action": "duplicate", "tab_id": tab.id, "widget_id": cloned.id}
+
+            # update
+            new_opts = copy.deepcopy(target.options)
+            if isinstance(args.get("options"), dict):
+                new_opts.update(args["options"])
+            updated = WidgetSpec(
+                id=target.id,
+                type=str(args.get("type", target.type)),
+                title=str(args.get("title", target.title)),
+                ids=tuple(str(c) for c in args["ids"]) if "ids" in args else target.ids,
+                x=int(args.get("x", target.x)),
+                y=int(args.get("y", target.y)),
+                w=int(args.get("w", target.w)),
+                h=int(args.get("h", target.h)),
+                options=new_opts,
+            )
+            next_ws = _workspace_with_tab(
+                ws,
+                tab.id,
+                TabSpec(
+                    id=tab.id,
+                    name=tab.name,
+                    widgets=tuple(updated if w.id == wid else w for w in tab.widgets),
+                ),
+            )
+            bridge.commit_workspace(next_ws)
+            return {
+                "action": "update",
+                "tab_id": tab.id,
+                "widget_id": updated.id,
+                "type": updated.type,
+                "title": updated.title,
+            }
+
+        return bridge.invoke(_run)
+
+    # 13. manage_presets
+    def _manage_presets(args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action", "list")).strip()
+        valid = {"list", "save", "apply", "delete", "restore_default"}
+        if action not in valid:
+            raise ValidationError(f"action must be one of {sorted(valid)}")
+
+        def _run() -> dict[str, Any]:
+            ctrl = bridge.controller()
+            presets = list(ctrl.settings.presets)
+            if action == "list":
+                return {
+                    "presets": [
+                        {
+                            "id": p.id,
+                            "name": p.name,
+                            "description": p.description,
+                            "tabs": len(p.workspace.tabs),
+                        }
+                        for p in presets
+                    ],
+                    "builtin": {
+                        "id": dashboard_presets.BUILTIN_PRESET_ID,
+                        "name": dashboard_presets.BUILTIN_PRESET_NAME,
+                    },
+                }
+            if action == "restore_default":
+                default_ws = dashboard_presets.default_workspace()
+                bridge.commit_workspace(default_ws, notice="Restored VQ HR Standard preset")
+                return {"action": "restore_default", "tabs": len(default_ws.tabs)}
+
+            if action == "save":
+                name = str(args.get("name", "")).strip()
+                if not name:
+                    raise ValidationError("name is required for action='save'.")
+                desc = str(args.get("description", "")).strip()
+                ws = bridge.workspace()
+                preset_id = str(args.get("preset_id", "")).strip() or new_id("preset")
+                existing_idx = next(
+                    (i for i, p in enumerate(presets) if p.id == preset_id or p.name == name),
+                    -1,
+                )
+                entry = SessionPreset(
+                    id=presets[existing_idx].id if existing_idx >= 0 else preset_id,
+                    name=name,
+                    workspace=ws,
+                    description=desc,
+                )
+                if existing_idx >= 0:
+                    presets[existing_idx] = entry
+                else:
+                    if len(presets) >= MAX_PRESETS:
+                        raise ValidationError(f"Maximum of {MAX_PRESETS} presets reached.")
+                    presets.append(entry)
+                bridge.store_settings(presets=tuple(presets))
+                return {"action": "save", "preset_id": entry.id, "name": entry.name}
+
+            preset_id = str(args.get("preset_id", "")).strip()
+            name_q = str(args.get("name", "")).strip()
+            target = next(
+                (
+                    p
+                    for p in presets
+                    if (preset_id and p.id == preset_id) or (name_q and p.name == name_q)
+                ),
+                None,
+            )
+            if target is None:
+                raise McpToolError("Matching session preset not found.")
+
+            if action == "apply":
+                bridge.commit_workspace(target.workspace, notice=f"Applied preset · {target.name}")
+                return {"action": "apply", "preset_id": target.id, "name": target.name}
+
+            # delete
+            remaining = tuple(p for p in presets if p.id != target.id)
+            bridge.store_settings(presets=remaining)
+            return {"action": "delete", "deleted_preset_id": target.id}
+
+        return bridge.invoke(_run)
+
+    # 14. update_ui_settings
+    def _update_ui_settings(args: dict[str, Any]) -> dict[str, Any]:
+        for key in args:
+            if key in dashboard_settings.FORBIDDEN_PERSISTED_KEYS:
+                raise SafetyDeniedError(
+                    f"Setting {key!r} is forbidden in UI settings (CAN connection/transport "
+                    "parameters are never persisted and must be controlled via control_can_connection)."
+                )
+            if key not in _ALLOWED_UI_SETTINGS_KEYS:
+                raise ValidationError(
+                    f"Unsupported UI setting key: {key!r}. Allowed: {sorted(_ALLOWED_UI_SETTINGS_KEYS)}"
+                )
+
+        def _run() -> dict[str, Any]:
+            ctrl = bridge.controller()
+            settings_updates: dict[str, Any] = {}
+            applied: dict[str, Any] = {}
+
+            theme = args.get("theme")
+            fps_overlay = args.get("show_fps_overlay")
+            footer_exp = args.get("health_footer_expanded")
+            if theme is not None or fps_overlay is not None or footer_exp is not None:
+                bridge.set_ui_flags(
+                    theme=str(theme) if theme is not None else None,
+                    health_footer_expanded=bool(footer_exp) if footer_exp is not None else None,
+                    fps_overlay=bool(fps_overlay) if fps_overlay is not None else None,
+                )
+                if theme is not None:
+                    applied["theme"] = bridge.controller().settings.theme
+                if fps_overlay is not None:
+                    applied["show_fps_overlay"] = bool(fps_overlay)
+                if footer_exp is not None:
+                    applied["health_footer_expanded"] = bool(footer_exp)
+
+            if "ui_rate" in args:
+                rate = dashboard_settings.normalize_ui_rate(args["ui_rate"])
+                settings_updates["ui_rate"] = rate
+                applied["ui_rate"] = rate
+
+            if "record_trc" in args:
+                val = bool(args["record_trc"])
+                settings_updates["record_trc"] = val
+                applied["record_trc"] = val
+
+            if "agent" in args:
+                raw_agent = args["agent"]
+                if not isinstance(raw_agent, dict):
+                    raise ValidationError("agent must be an object.")
+                cur_agent = ctrl.settings.agent
+                agent_updates: dict[str, Any] = {}
+                for k, v in raw_agent.items():
+                    if k not in _ALLOWED_AGENT_UI_KEYS:
+                        raise ValidationError(
+                            f"Agent setting {k!r} cannot be updated via update_ui_settings."
+                        )
+                    if k == "rom_edit_policy":
+                        if v not in dashboard_settings.ROM_EDIT_POLICIES:
+                            raise ValidationError(
+                                f"rom_edit_policy must be one of {dashboard_settings.ROM_EDIT_POLICIES}"
+                            )
+                        agent_updates[k] = str(v)
+                    else:
+                        agent_updates[k] = bool(v)
+                if agent_updates:
+                    settings_updates["agent"] = replace(cur_agent, **agent_updates)
+                    applied["agent"] = agent_updates
+
+            if settings_updates:
+                bridge.store_settings(**settings_updates)
+
+            if "dock_visibility" in args:
+                raw_docks = args["dock_visibility"]
+                if not isinstance(raw_docks, dict):
+                    raise ValidationError("dock_visibility must be an object of {dock_id: bool}.")
+                dock_res: dict[str, bool] = {}
+                for dock_id, vis in raw_docks.items():
+                    dock_res[str(dock_id)] = bridge.set_dock_visible(str(dock_id), bool(vis))
+                applied["dock_visibility"] = dock_res
+
+            if "color_mode" in args or "channel_colors" in args:
+                ws = bridge.workspace()
+                next_mode = ws.color_mode
+                next_colors = dict(ws.colors)
+                if "color_mode" in args:
+                    cm = str(args["color_mode"]).strip()
+                    if cm not in COLOR_MODES:
+                        raise ValidationError(f"color_mode must be one of {COLOR_MODES}")
+                    next_mode = cm
+                    applied["color_mode"] = cm
+                if "channel_colors" in args:
+                    raw_cols = args["channel_colors"]
+                    if not isinstance(raw_cols, dict):
+                        raise ValidationError("channel_colors must be an object of {key: color|null}.")
+                    for ch_key, col_val in raw_cols.items():
+                        if col_val is None or col_val == "":
+                            next_colors.pop(str(ch_key), None)
+                        elif is_valid_color_spec(str(col_val)):
+                            next_colors[str(ch_key)] = str(col_val)
+                        else:
+                            raise ValidationError(f"Invalid color spec {col_val!r} for {ch_key!r}.")
+                    applied["channel_colors"] = raw_cols
+                bridge.commit_workspace(replace(ws, color_mode=next_mode, colors=next_colors))
+
+            return {"updated": applied}
+
+        return bridge.invoke(_run)
+
+    # 15. capture_workbench_image (read-only)
+    def _capture_workbench_image(args: dict[str, Any]) -> dict[str, Any]:
+        target = str(args.get("target", "window")).strip()
+        if target not in {"window", "canvas", "widget", "dock"}:
+            raise ValidationError("target must be 'window', 'canvas', 'widget', or 'dock'.")
+        widget_id = str(args.get("widget_id", "")).strip() or None
+        dock_id = str(args.get("dock_id", "")).strip() or None
+        max_edge = max(128, min(2400, int(args.get("max_edge", 1600))))
+        if target == "widget" and not widget_id:
+            raise ValidationError("widget_id is required when target='widget'.")
+        if target == "dock" and not dock_id:
+            raise ValidationError("dock_id is required when target='dock'.")
+
+        png_bytes, width, height = bridge.invoke(
+            lambda: bridge.capture_image(
+                target, widget_id=widget_id, dock_id=dock_id, max_edge=max_edge
+            )
+        )
+        meta = {
+            "target": target,
+            "widget_id": widget_id,
+            "dock_id": dock_id,
+            "width": int(width),
+            "height": int(height),
+            "bytes": len(png_bytes),
+        }
+        return {
+            "content": [
+                {
+                    "type": "image",
+                    "data": base64.b64encode(png_bytes).decode("ascii"),
+                    "mimeType": "image/png",
+                },
+                {
+                    "type": "text",
+                    "text": json.dumps(meta, ensure_ascii=False, separators=(",", ":")),
+                },
+            ],
+            "isError": False,
+        }
+
+    # --- Registration ---
+    registry.register(
+        ToolSpec(
+            name="control_replay",
+            description="Open a log file for replay or control playback, seeking, speed, loop range, and acceleration timers.",
+            input_schema={
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "open",
+                            "play",
+                            "pause",
+                            "toggle_play",
+                            "seek",
+                            "step",
+                            "set_speed",
+                            "set_loop",
+                            "set_loop_in",
+                            "set_loop_out",
+                            "clear_loop",
+                            "reset_accel",
+                        ],
+                    },
+                    "path": {"type": "string"},
+                    "can_id": {"type": ["integer", "string"]},
+                    "paused": {"type": "boolean"},
+                    "position_s": {"type": "number"},
+                    "delta_s": {"type": "number"},
+                    "speed": {"type": "number"},
+                    "enabled": {"type": "boolean"},
+                    "loop_in": {"type": ["number", "null"]},
+                    "loop_out": {"type": ["number", "null"]},
+                    "ranges": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+            handler=_control_replay,
+            read_only=False,
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="control_recording",
+            description="Start a new timestamped MLG/TRC capture, stop recording, or inspect recording status (never overwrites existing files).",
+            input_schema={
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {"type": "string", "enum": ["start", "stop", "status"]},
+                    "filename_prefix": {"type": "string"},
+                },
+            },
+            handler=_control_recording,
+            read_only=False,
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="manage_markers",
+            description="Insert a manual recording marker or rename an existing manual marker via sidecar metadata.",
+            input_schema={
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {"type": "string", "enum": ["add", "rename"]},
+                    "label": {"type": "string"},
+                    "time_s": {"type": "number"},
+                    "new_label": {"type": "string"},
+                },
+            },
+            handler=_manage_markers,
+            read_only=False,
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="export_replay_excerpt",
+            description="Export a time slice of the active replay to CSV, MLG, TRC, or candump inside the isolated MCP artifacts directory.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "format": {"type": "string", "enum": ["csv", "mlg", "trc", "candump"]},
+                    "start": {"type": "number"},
+                    "end": {"type": "number"},
+                    "filename": {"type": "string"},
+                },
+            },
+            handler=_export_replay_excerpt,
+            read_only=False,
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="validate_virtual_formula",
+            description="Validate a virtual (fx) channel formula against the active channel catalog without modifying the workspace.",
+            input_schema={
+                "type": "object",
+                "required": ["formula"],
+                "properties": {
+                    "formula": {"type": "string"},
+                    "alias": {"type": "string"},
+                },
+            },
+            handler=_validate_virtual_formula,
+            read_only=True,
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="manage_virtual",
+            description="Create, update, or delete a virtual (fx) parameter in the active workspace.",
+            input_schema={
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {"type": "string", "enum": ["create", "update", "delete"]},
+                    "id": {"type": "string"},
+                    "key": {"type": "string"},
+                    "name": {"type": "string"},
+                    "alias": {"type": "string"},
+                    "formula": {"type": "string"},
+                    "unit": {"type": "string"},
+                    "digits": {"type": "integer"},
+                    "description": {"type": "string"},
+                },
+            },
+            handler=_manage_virtual,
+            read_only=False,
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="open_rom_session",
+            description="Open a ROM image (.bin) in memory, load or clear a compare ROM, or load a definition pack (.json/.zip).",
+            input_schema={
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["open", "load_compare", "clear_compare", "load_defs"],
+                    },
+                    "path": {"type": "string"},
+                    "defs_path": {"type": "string"},
+                },
+            },
+            handler=_open_rom_session,
+            read_only=False,
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="edit_rom_cells",
+            description=(
+                "Apply a transactional in-memory ROM calibration edit (cells, PCLink math, fill, "
+                "nudge, interpolate, extrapolate, smooth, axis, switch, or bitwise). Requires "
+                "expected_revision and rationale; never writes a .bin file to disk."
+            ),
+            input_schema={
+                "type": "object",
+                "required": ["table_id", "op", "expected_revision", "rationale"],
+                "properties": {
+                    "table_id": {"type": "string"},
+                    "op": {
+                        "type": "string",
+                        "enum": [
+                            "set_cells",
+                            "pclink_math",
+                            "fill",
+                            "nudge",
+                            "interpolate_h",
+                            "interpolate_v",
+                            "interpolate_2d",
+                            "extrapolate_h",
+                            "extrapolate_v",
+                            "smooth",
+                            "edit_axis",
+                            "interpolate_axis",
+                            "set_switch",
+                            "set_bitwise",
+                        ],
+                    },
+                    "expected_revision": {"type": "integer"},
+                    "rationale": {"type": "string"},
+                    "dry_run": {"type": "boolean"},
+                    "cells": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
+                    "updates": {"type": "array", "items": {"type": "object"}},
+                    "expression": {"type": "string"},
+                    "value": {"type": "number"},
+                    "steps": {"type": "integer"},
+                    "coarse": {"type": "boolean"},
+                    "axis": {"type": "string", "enum": ["x", "y"]},
+                    "indices": {"type": "array", "items": {"type": "integer"}},
+                    "state_name": {"type": "string"},
+                    "bit_name": {"type": "string"},
+                    "enabled": {"type": "boolean"},
+                },
+            },
+            handler=_edit_rom_cells,
+            read_only=False,
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="rom_history_action",
+            description="Undo, redo, undo short-term changes, or revert selected cells, a table, or all ROM edits back to stock in memory.",
+            input_schema={
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "undo",
+                            "redo",
+                            "undo_short_term",
+                            "revert_cells",
+                            "revert_table",
+                            "revert_all",
+                        ],
+                    },
+                    "table_id": {"type": "string"},
+                    "cells": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
+                },
+            },
+            handler=_rom_history_action,
+            read_only=False,
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="configure_rom_tracker",
+            description="Watch/unwatch ROM tables, bind live X/Y/overlay telemetry axes, adjust trail/hit mode, reset hits/trails, or switch ROM compare view.",
+            input_schema={
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "watch",
+                            "unwatch",
+                            "bind_axes",
+                            "set_trail_length",
+                            "set_hit_mode",
+                            "reset",
+                            "set_compare_view",
+                        ],
+                    },
+                    "table_id": {"type": "string"},
+                    "x_channel": {"type": ["string", "null"]},
+                    "y_channel": {"type": ["string", "null"]},
+                    "overlay_channel": {"type": ["string", "null"]},
+                    "keep_unset": {"type": "boolean"},
+                    "trail_length": {"type": "integer"},
+                    "hit_mode": {"type": "string", "enum": ["cadence", "on_entry"]},
+                    "interval_s": {"type": "number"},
+                    "scope": {"type": "string", "enum": ["trail", "hits", "all"]},
+                    "mode": {"type": "string", "enum": ["current", "compare", "delta", "pct_diff"]},
+                },
+            },
+            handler=_configure_rom_tracker,
+            read_only=False,
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="manage_tabs",
+            description="Create, select, rename, duplicate, delete, or reorder workspace tabs.",
+            input_schema={
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["create", "select", "rename", "duplicate", "delete", "reorder"],
+                    },
+                    "tab_id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "target_index": {"type": "integer"},
+                },
+            },
+            handler=_manage_tabs,
+            read_only=False,
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="manage_widgets",
+            description="Add, update, remove, duplicate, or focus widgets on the workspace, or open a ROM table widget with optional cell selection.",
+            input_schema={
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["add", "update", "remove", "duplicate", "focus", "open_rom_table"],
+                    },
+                    "tab_id": {"type": "string"},
+                    "widget_id": {"type": "string"},
+                    "type": {"type": "string"},
+                    "title": {"type": "string"},
+                    "ids": {"type": "array", "items": {"type": "string"}},
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "w": {"type": "integer"},
+                    "h": {"type": "integer"},
+                    "options": {"type": "object"},
+                    "table_id": {"type": "string"},
+                    "select_cells": {
+                        "type": "array",
+                        "items": {"type": "array", "items": {"type": "integer"}},
+                    },
+                    "force_new": {"type": "boolean"},
+                },
+            },
+            handler=_manage_widgets,
+            read_only=False,
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="manage_presets",
+            description="List, save, apply, delete, or restore default session presets.",
+            input_schema={
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "save", "apply", "delete", "restore_default"],
+                    },
+                    "preset_id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "description": {"type": "string"},
+                },
+            },
+            handler=_manage_presets,
+            read_only=False,
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="update_ui_settings",
+            description="Update safe UI presentation settings (theme, ui_rate, docks, colors, FPS overlay, footer, ROM edit policy). Rejects all CAN transport/connection keys.",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "theme": {"type": "string", "enum": ["dark", "day", "light"]},
+                    "ui_rate": {"type": "integer"},
+                    "record_trc": {"type": "boolean"},
+                    "show_fps_overlay": {"type": "boolean"},
+                    "health_footer_expanded": {"type": "boolean"},
+                    "dock_visibility": {"type": "object"},
+                    "color_mode": {"type": "string"},
+                    "channel_colors": {"type": "object"},
+                    "agent": {"type": "object"},
+                },
+            },
+            handler=_update_ui_settings,
+            read_only=False,
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="capture_workbench_image",
+            description="Capture a PNG screenshot of the dashboard window, active canvas, a specific widget, or a side dock (scaled to <= max_edge px).",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "enum": ["window", "canvas", "widget", "dock"]},
+                    "widget_id": {"type": "string"},
+                    "dock_id": {"type": "string"},
+                    "max_edge": {"type": "integer"},
+                },
+            },
+            handler=_capture_workbench_image,
+            read_only=True,
+        )
+    )

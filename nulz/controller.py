@@ -116,6 +116,7 @@ from tools.can_dashboard.runtime import (
 from tools.can_dashboard.settings import HeroChoice
 from tools.can_dashboard.sources import (
     ControlMailbox,
+    ControlRequest,
     ControlStatus,
     EcuIdentity,
     GateHolder,
@@ -289,6 +290,8 @@ class DashboardController(
         self.stream_command = "start"
         self.autostart_desired = False
         self.demo_source = False
+        self.pcan_channel = ""
+        self.pcan_listen_only = True
 
         self.player: ReplayPlayer | None = None
         self.replay_note = ""
@@ -777,6 +780,7 @@ class DashboardController(
         self.worker = None
         self.control_requests = None
         self.control_active = False
+        self.pcan_listen_only = True
         self.source_gate = GateHolder(SourceGate(generation=self.generation))
         self.set_stream_command("start")
         self.autostart_desired = False
@@ -839,6 +843,8 @@ class DashboardController(
         self.stop_event = threading.Event()
         self.control_requests = ControlMailbox(capacity=CONTROL_QUEUE_SIZE)
         self.control_active = not config.listen_only
+        self.pcan_channel = config.channel
+        self.pcan_listen_only = config.listen_only
         self.source_gate = GateHolder(SourceGate(generation=self.generation))
         port = self.allocate_source_port()
         self.worker = self._spawn_source_worker(
@@ -857,6 +863,51 @@ class DashboardController(
         self.set_source_status("connecting", f"opening {stripped}")
         self.worker.start()
         return True
+
+    def submit_raw_can_frames(
+        self,
+        frames: list[tuple[int, bytes, bool, bool, float]],
+    ) -> tuple[bool, str, int | None]:
+        """Queue validated raw CAN TX frames onto an active/ACK PCAN connection.
+
+        Each tuple is ``(can_id, data_bytes, is_extended_id, is_remote_frame, spacing_s)``.
+        Returns ``(ok, detail, request_id)``.
+        """
+        if not frames:
+            return False, "no frames to transmit", None
+        if self.player is not None:
+            return False, "CAN transmit is unavailable while replay is active", None
+        if self.demo_source:
+            return False, "raw CAN transmit requires an active/ACK PCAN connection (not demo)", None
+        if (
+            self.control_requests is None
+            or self.worker is None
+            or not self.worker.is_alive()
+        ):
+            return False, "CAN transmit requires an active PCAN connection", None
+        if not self.control_active:
+            return False, "CAN transmit requires an active/ACK connection (currently listen-only)", None
+        req_id = self._allocate_request_id()
+        batch = tuple(
+            ControlRequest(
+                command="raw_tx",
+                can_id=int(can_id),
+                payload=bytes(payload),
+                spacing=max(0.0, float(spacing)),
+                request_id=req_id,
+                frame_index=idx,
+                final=(idx == len(frames) - 1),
+                is_extended_id=bool(is_ext),
+                is_remote_frame=bool(is_rtr),
+            )
+            for idx, (can_id, payload, is_ext, is_rtr, spacing) in enumerate(frames)
+        )
+        result = self._submit_control_batch(batch)
+        if result == "full":
+            return False, "CAN transmit queue is full", None
+        if result != "accepted":
+            return False, f"CAN transmit queue rejected batch ({result})", None
+        return True, f"queued {len(batch)} raw CAN frame(s)", req_id
 
     def start_demo(
         self,

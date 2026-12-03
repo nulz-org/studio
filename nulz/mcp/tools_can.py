@@ -1,0 +1,659 @@
+"""Confirmed CAN bus transmit/receive and connection control MCP tools."""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Sequence
+
+from tools.can_dashboard.controller_types import CONTROL_QUEUE_SIZE
+from tools.can_dashboard.mcp.bridge import (
+    CanTxApprovalDecision,
+    CanTxConfirmationRequest,
+    CanTxFrameSpec,
+    WorkbenchBridge,
+    detect_dangerous_sids,
+)
+from tools.can_dashboard.mcp.errors import McpToolError
+from tools.can_dashboard.mcp.protocol import ToolRegistry, ToolSpec
+from tools.can_dashboard.raw_bus import RawCanFrame, parse_hex_bytes
+from tools.can_dashboard.sources import CALIBRATION_REQUEST, CALIBRATION_REQUEST_ID
+from tools.logs import can_telemetry_schema
+
+MAX_TX_BATCH = 64
+MAX_EXPECT_TIMEOUT_MS = 10_000
+MAX_EXPECT_FRAMES = 256
+ISOTP_FLOW_CONTROL = bytes.fromhex("30 00 00 00 00 00 00 00")
+
+
+def parse_can_id(value: Any, *, extended: bool = False) -> int:
+    """Parse an integer or hex string CAN ID and validate standard/extended bounds."""
+    if isinstance(value, bool):
+        raise McpToolError("can_id must be an integer or hex string, not bool.")
+    if isinstance(value, int):
+        cid = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise McpToolError("can_id cannot be empty.")
+        try:
+            cid = int(text, 16) if text.lower().startswith("0x") else int(text, 0)
+        except ValueError as error:
+            raise McpToolError(f"Invalid can_id {value!r}.") from error
+    else:
+        raise McpToolError(f"Unsupported can_id type: {type(value).__name__}")
+    upper = 0x1FFFFFFF if extended else 0x7FF
+    if not (0 <= cid <= upper):
+        kind = "extended (29-bit)" if extended else "standard (11-bit)"
+        raise McpToolError(
+            f"can_id 0x{cid:X} out of range for {kind} CAN frame (0..0x{upper:X})."
+        )
+    return cid
+
+
+def _parse_frame_specs(raw_frames: Any) -> tuple[CanTxFrameSpec, ...]:
+    if not isinstance(raw_frames, list) or not raw_frames:
+        raise McpToolError("frames must be a non-empty list of 1..64 CAN frame objects.")
+    if len(raw_frames) > MAX_TX_BATCH:
+        raise McpToolError(f"At most {MAX_TX_BATCH} frames may be transmitted per call.")
+    parsed: list[CanTxFrameSpec] = []
+    for idx, item in enumerate(raw_frames):
+        if not isinstance(item, dict):
+            raise McpToolError(f"frames[{idx}] must be an object.")
+        is_ext = bool(item.get("is_extended_id", False))
+        is_rtr = bool(item.get("is_remote_frame", False))
+        cid = parse_can_id(item.get("can_id"), extended=is_ext)
+        raw_data = item.get("data_hex", item.get("data", ""))
+        if is_rtr and not raw_data:
+            data = b""
+        elif isinstance(raw_data, list):
+            try:
+                data = bytes(int(b) for b in raw_data)
+            except (TypeError, ValueError) as error:
+                raise McpToolError(f"frames[{idx}] has invalid byte list.") from error
+        elif isinstance(raw_data, str):
+            try:
+                data = parse_hex_bytes(raw_data)
+            except ValueError as error:
+                raise McpToolError(f"frames[{idx}] invalid data_hex: {error}") from error
+        else:
+            raise McpToolError(f"frames[{idx}] data_hex must be a hex string or byte list.")
+        if len(data) > 8:
+            raise McpToolError(f"frames[{idx}] payload length {len(data)} exceeds Classic CAN DLC 8.")
+        raw_delay = item.get("delay_ms", 0.0)
+        try:
+            delay_ms = float(raw_delay)
+        except (TypeError, ValueError) as error:
+            raise McpToolError(f"frames[{idx}] delay_ms must be numeric.") from error
+        if delay_ms < 0.0 or delay_ms > 5000.0:
+            raise McpToolError(f"frames[{idx}] delay_ms must be in 0..5000 ms.")
+        parsed.append(
+            CanTxFrameSpec(
+                can_id=cid,
+                data=data,
+                is_extended_id=is_ext,
+                is_remote_frame=is_rtr,
+                delay_ms=delay_ms,
+            )
+        )
+    return tuple(parsed)
+
+
+def _require_rationale(args: dict[str, Any]) -> str:
+    rationale = str(args.get("rationale", "")).strip()
+    if not rationale:
+        raise McpToolError("rationale is required for CAN transmit actions.")
+    return rationale
+
+
+def _confirm_tx(
+    bridge: WorkbenchBridge,
+    request: CanTxConfirmationRequest,
+) -> tuple[bool, str, bool]:
+    gate = bridge.can_tx_gate()
+    return gate.evaluate(
+        request,
+        confirmer=lambda req: bridge.invoke(
+            lambda: bridge.confirm_can_tx(req), timeout_s=300.0
+        ),
+    )
+
+
+def _submit_frames_chunked(
+    bridge: WorkbenchBridge,
+    frames: Sequence[CanTxFrameSpec],
+) -> tuple[list[int], int]:
+    """Submit frames through DashboardController in queue-safe chunks."""
+    request_ids: list[int] = []
+    sent_count = 0
+    chunk_size = max(1, CONTROL_QUEUE_SIZE - 2)
+    idx = 0
+    while idx < len(frames):
+        chunk = frames[idx : idx + chunk_size]
+        tuples = [
+            (
+                f.can_id,
+                f.data,
+                f.is_extended_id,
+                f.is_remote_frame,
+                f.delay_ms / 1000.0,
+            )
+            for f in chunk
+        ]
+        deadline = time.monotonic() + 5.0
+        while True:
+            ok, detail, req_id = bridge.invoke(
+                lambda t=tuples: bridge.controller().submit_raw_can_frames(t)
+            )
+            if ok:
+                if req_id is not None:
+                    request_ids.append(req_id)
+                sent_count += len(chunk)
+                break
+            if "full" in detail.lower() and time.monotonic() < deadline:
+                time.sleep(0.01)
+                continue
+            raise McpToolError(detail)
+        idx += len(chunk)
+    return request_ids, sent_count
+
+
+class _IsoTpCollector:
+    """Minimal ISO-TP (ISO 15765-2) single-frame and multi-frame receiver."""
+
+    def __init__(self) -> None:
+        self.expected_len: int | None = None
+        self.payload = bytearray()
+        self.next_seq: int = 1
+        self.complete: bool = False
+        self.source_id: int | None = None
+        self.error: str | None = None
+
+    def feed(self, frame: RawCanFrame) -> bool:
+        """Process one RX frame. Returns True if an ISO-TP Flow Control frame should be sent."""
+        if self.complete or self.error is not None or not frame.data:
+            return False
+        data = frame.data
+        pci = (data[0] >> 4) & 0x0F
+        if self.expected_len is None:
+            if pci == 0:
+                length = data[0] & 0x0F
+                if 1 <= length <= len(data) - 1:
+                    self.source_id = frame.arbitration_id
+                    self.expected_len = length
+                    self.payload.extend(data[1 : 1 + length])
+                    self.complete = True
+                return False
+            if pci == 1 and len(data) >= 2:
+                length = ((data[0] & 0x0F) << 8) | data[1]
+                if length >= 8:
+                    self.source_id = frame.arbitration_id
+                    self.expected_len = length
+                    self.payload.extend(data[2:])
+                    self.next_seq = 1
+                    return True
+            return False
+        if frame.arbitration_id != self.source_id:
+            return False
+        if pci == 2:
+            seq = data[0] & 0x0F
+            if seq != self.next_seq:
+                self.error = (
+                    f"ISO-TP sequence mismatch: expected 0x{self.next_seq:X}, got 0x{seq:X}"
+                )
+                return False
+            self.next_seq = (self.next_seq + 1) & 0x0F
+            remaining = self.expected_len - len(self.payload)
+            self.payload.extend(data[1 : 1 + min(len(data) - 1, remaining)])
+            if len(self.payload) >= self.expected_len:
+                del self.payload[self.expected_len :]
+                self.complete = True
+        return False
+
+
+def _collect_responses(
+    bridge: WorkbenchBridge,
+    *,
+    since_seq: int,
+    can_ids: set[int],
+    timeout_ms: int,
+    max_frames: int,
+    isotp_reassemble: bool,
+    flow_control_tx_id: int | None,
+    flow_control_extended: bool,
+) -> dict[str, Any]:
+    monitor = bridge.raw_bus_monitor()
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    cursor = since_seq
+    collected: list[RawCanFrame] = []
+    isotp = _IsoTpCollector() if isotp_reassemble else None
+    fc_sent = False
+
+    while len(collected) < max_frames:
+        remaining_s = deadline - time.monotonic()
+        if remaining_s <= 0.0:
+            break
+        rows, new_cursor = monitor.wait_for_frames(
+            since_seq=cursor,
+            can_ids=tuple(can_ids) if can_ids else None,
+            direction="rx",
+            limit=max_frames - len(collected),
+            timeout_s=min(0.05, remaining_s),
+        )
+        if new_cursor > cursor:
+            cursor = new_cursor
+        for frame in rows:
+            collected.append(frame)
+            if isotp is not None:
+                need_fc = isotp.feed(frame)
+                if need_fc and not fc_sent and flow_control_tx_id is not None:
+                    fc_sent = True
+                    bridge.invoke(
+                        lambda: bridge.controller().submit_raw_can_frames(
+                            [
+                                (
+                                    flow_control_tx_id,
+                                    ISOTP_FLOW_CONTROL,
+                                    flow_control_extended,
+                                    False,
+                                    0.0,
+                                )
+                            ]
+                        )
+                    )
+        if isotp is not None and (isotp.complete or isotp.error is not None):
+            break
+        if len(collected) >= max_frames:
+            break
+
+    result: dict[str, Any] = {
+        "frames": [frame.to_dict() for frame in collected],
+        "count": len(collected),
+        "timed_out": len(collected) == 0
+        or (isotp is not None and not isotp.complete and isotp.error is None),
+        "latest_seq": cursor,
+    }
+    if isotp is not None:
+        result["isotp"] = {
+            "complete": isotp.complete,
+            "source_id": (
+                f"0x{isotp.source_id:X}" if isotp.source_id is not None else None
+            ),
+            "expected_length": isotp.expected_len,
+            "payload_hex": isotp.payload.hex(" ").upper(),
+            "flow_control_sent": fc_sent,
+            "error": isotp.error,
+        }
+    return result
+
+
+def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
+    """Register confirmed CAN TX/RX and connection-control MCP tools."""
+
+    def send_can_frames(args: dict[str, Any]) -> dict[str, Any]:
+        frames = _parse_frame_specs(args.get("frames"))
+        rationale = _require_rationale(args)
+
+        expect = args.get("expect_response")
+        expect_ids: set[int] = set()
+        expect_timeout_ms = 500
+        expect_max_frames = 32
+        isotp_reassemble = False
+        flow_control_tx_id: int | None = None
+        flow_control_ext = False
+        if expect is not None:
+            if not isinstance(expect, dict):
+                raise McpToolError("expect_response must be an object.")
+            raw_ids = expect.get("can_ids", [])
+            if isinstance(raw_ids, list):
+                for raw_id in raw_ids:
+                    expect_ids.add(parse_can_id(raw_id, extended=True))
+            expect_timeout_ms = max(
+                10,
+                min(MAX_EXPECT_TIMEOUT_MS, int(expect.get("timeout_ms", 500))),
+            )
+            expect_max_frames = max(
+                1,
+                min(MAX_EXPECT_FRAMES, int(expect.get("max_frames", 32))),
+            )
+            isotp_reassemble = bool(expect.get("isotp_reassemble", False))
+            if expect.get("flow_control_tx_id") is not None:
+                flow_control_ext = bool(expect.get("flow_control_extended", False))
+                flow_control_tx_id = parse_can_id(
+                    expect["flow_control_tx_id"], extended=flow_control_ext
+                )
+            elif len({f.can_id for f in frames}) == 1:
+                flow_control_tx_id = frames[0].can_id
+                flow_control_ext = frames[0].is_extended_id
+
+        def _preflight() -> tuple[str, int, bool, int]:
+            ctrl = bridge.controller()
+            if ctrl.player is not None:
+                raise McpToolError("CAN transmit is unavailable while replay is active.")
+            if ctrl.demo_source:
+                raise McpToolError(
+                    "Raw CAN transmit requires an active/ACK PCAN connection (not demo mode)."
+                )
+            if (
+                ctrl.control_requests is None
+                or ctrl.worker is None
+                or not ctrl.worker.is_alive()
+            ):
+                raise McpToolError("CAN transmit requires an active PCAN connection.")
+            if not ctrl.control_active:
+                raise McpToolError(
+                    "CAN transmit rejected: connection is in passive listen-only mode. "
+                    "Reconnect with ACK enabled first."
+                )
+            return (
+                ctrl.pcan_channel or "PCAN",
+                int(ctrl.bitrate),
+                bool(ctrl.control_active),
+                ctrl.raw_bus_monitor.latest_seq(),
+            )
+
+        interface, bitrate, ack_mode, _seq_pre = bridge.invoke(_preflight)
+        dangerous = detect_dangerous_sids(frames)
+        unique_tx_ids = tuple(sorted({f.can_id for f in frames}))
+        confirm_req = CanTxConfirmationRequest(
+            kind="send_frames",
+            action="send_can_frames",
+            rationale=rationale,
+            interface=interface,
+            bitrate=bitrate,
+            ack_mode=ack_mode,
+            frames=frames,
+            tx_ids=unique_tx_ids,
+            dangerous_sids=dangerous,
+            allow_session_grant=not bool(dangerous),
+        )
+        approved, decision_detail, used_grant = _confirm_tx(bridge, confirm_req)
+        if not approved:
+            return {
+                "transmitted": False,
+                "approved": False,
+                "reason": decision_detail,
+                "dangerous_sids": confirm_req.to_dict()["dangerous_sids"],
+            }
+
+        since_seq = bridge.raw_bus_monitor().latest_seq()
+        request_ids, queued_count = _submit_frames_chunked(bridge, frames)
+        out: dict[str, Any] = {
+            "transmitted": True,
+            "approved": True,
+            "approval_detail": decision_detail,
+            "used_session_grant": used_grant,
+            "queued_frames": queued_count,
+            "request_ids": request_ids,
+            "frames": [f.to_dict() for f in frames],
+            "dangerous_sids": confirm_req.to_dict()["dangerous_sids"],
+        }
+        if expect is not None:
+            out["response"] = _collect_responses(
+                bridge,
+                since_seq=since_seq,
+                can_ids=expect_ids,
+                timeout_ms=expect_timeout_ms,
+                max_frames=expect_max_frames,
+                isotp_reassemble=isotp_reassemble,
+                flow_control_tx_id=flow_control_tx_id,
+                flow_control_extended=flow_control_ext,
+            )
+        return out
+
+    def control_can_connection(args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action", "")).strip()
+        if action not in {
+            "connect",
+            "disconnect",
+            "stream_start",
+            "stream_stop",
+            "autostart_on",
+            "autostart_off",
+            "verify_ecu_rom",
+            "set_dynamic_page",
+        }:
+            raise McpToolError(f"Unsupported CAN connection action: {action!r}")
+
+        if action == "disconnect":
+            revoked = bridge.can_tx_gate().revoke_session_grants()
+
+            def _disconnect() -> dict[str, Any]:
+                ctrl = bridge.controller()
+                ctrl.stop_source()
+                return {
+                    "action": "disconnect",
+                    "connected": False,
+                    "revoked_tx_grants": [f"0x{cid:X}" for cid in revoked],
+                }
+
+            return bridge.invoke(_disconnect)
+
+        if action == "connect":
+            channel = str(args.get("channel", "PCAN_USBBUS1")).strip() or "PCAN_USBBUS1"
+            listen_only = bool(args.get("listen_only", True))
+            can_id_val = args.get("can_id")
+            if can_id_val is None:
+                can_id = bridge.invoke(lambda: int(bridge.controller().model.can_id))
+            else:
+                can_id = parse_can_id(can_id_val, extended=False)
+            if not listen_only:
+                rationale = _require_rationale(args)
+                bitrate = bridge.invoke(lambda: int(bridge.controller().bitrate))
+                req = CanTxConfirmationRequest(
+                    kind="control_connection",
+                    action="connect_ack",
+                    rationale=rationale,
+                    interface=channel,
+                    bitrate=bitrate,
+                    ack_mode=True,
+                    allow_session_grant=False,
+                )
+                approved, detail, _used = _confirm_tx(bridge, req)
+                if not approved:
+                    return {
+                        "action": "connect",
+                        "approved": False,
+                        "connected": False,
+                        "reason": detail,
+                    }
+
+            def _connect() -> dict[str, Any]:
+                ctrl = bridge.controller()
+                ok = ctrl.start_pcan(channel, can_id, listen_only=listen_only)
+                if ok:
+                    bridge.sync_source_mode(
+                        channel=channel,
+                        can_id=can_id,
+                        ack=not listen_only,
+                        demo=False,
+                    )
+                return {
+                    "action": "connect",
+                    "approved": True,
+                    "ok": ok,
+                    "channel": channel,
+                    "can_id": f"0x{can_id:03X}",
+                    "listen_only": listen_only,
+                    "source_state": ctrl.source_state,
+                    "source_detail": ctrl.source_detail,
+                }
+
+            return bridge.invoke(_connect)
+
+        # All remaining actions transmit frames onto the CAN bus and require confirmation.
+        rationale = _require_rationale(args)
+
+        def _prepare_control() -> tuple[str, int, bool, tuple[CanTxFrameSpec, ...]]:
+            ctrl = bridge.controller()
+            if not ctrl.control_ready():
+                raise McpToolError(ctrl.control_status)
+            interface = ctrl.pcan_channel or ("DEMO" if ctrl.demo_source else "PCAN")
+            bitrate = int(ctrl.bitrate)
+            preview: list[CanTxFrameSpec] = []
+            if action in {"stream_start", "stream_stop", "autostart_on", "autostart_off"}:
+                cmd_map = {
+                    "stream_start": "start",
+                    "stream_stop": "stop",
+                    "autostart_on": "autostart_on",
+                    "autostart_off": "autostart_off",
+                }
+                cid, payload = can_telemetry_schema.control_frame(
+                    ctrl.model.decoder.schema,
+                    ctrl.model.can_id,
+                    cmd_map[action],
+                )
+                preview.append(CanTxFrameSpec(can_id=cid, data=bytes(payload)))
+            elif action == "verify_ecu_rom":
+                preview.append(
+                    CanTxFrameSpec(
+                        can_id=CALIBRATION_REQUEST_ID,
+                        data=bytes(CALIBRATION_REQUEST),
+                    )
+                )
+            elif action == "set_dynamic_page":
+                if "configuration_id" not in args:
+                    raise McpToolError("configuration_id is required for set_dynamic_page.")
+                cfg_id = int(args["configuration_id"])
+                frames_target = ctrl.matching_page_frames()
+                if frames_target is not None:
+                    cfgs = frames_target.get("configurations") or {}
+                    entry = cfgs.get(str(cfg_id)) or cfgs.get(cfg_id)
+                    if isinstance(entry, dict):
+                        for item in entry.get("frames", ()):
+                            cid = int(item.get("can_id", ctrl.model.can_id + 1))
+                            data = parse_hex_bytes(str(item.get("data", "")))
+                            preview.append(CanTxFrameSpec(can_id=cid, data=data))
+            return interface, bitrate, bool(ctrl.control_active), tuple(preview)
+
+        interface, bitrate, ack_mode, preview_frames = bridge.invoke(_prepare_control)
+        req = CanTxConfirmationRequest(
+            kind="control_connection",
+            action=action,
+            rationale=rationale,
+            interface=interface,
+            bitrate=bitrate,
+            ack_mode=ack_mode,
+            frames=preview_frames,
+            tx_ids=tuple(sorted({f.can_id for f in preview_frames})),
+            dangerous_sids=detect_dangerous_sids(preview_frames),
+            allow_session_grant=False,
+        )
+        approved, detail, _used = _confirm_tx(bridge, req)
+        if not approved:
+            return {
+                "action": action,
+                "approved": False,
+                "ok": False,
+                "reason": detail,
+            }
+
+        def _execute() -> dict[str, Any]:
+            ctrl = bridge.controller()
+            if action == "stream_start":
+                ok = ctrl.send_stream_command("start")
+            elif action == "stream_stop":
+                ok = ctrl.send_stream_command("stop")
+            elif action == "autostart_on":
+                ok = ctrl.send_stream_command("autostart_on")
+            elif action == "autostart_off":
+                ok = ctrl.send_stream_command("autostart_off")
+            elif action == "verify_ecu_rom":
+                ok = ctrl.verify_page_identity()
+            else:
+                cfg_id = int(args["configuration_id"])
+                ok = ctrl.send_page_configuration(cfg_id)
+            return {
+                "action": action,
+                "approved": True,
+                "ok": bool(ok),
+                "control_status": ctrl.control_status,
+            }
+
+        return bridge.invoke(_execute)
+
+    registry.register(
+        ToolSpec(
+            name="send_can_frames",
+            description=(
+                "Transmit 1..64 validated Classic CAN frames on an active/ACK PCAN connection "
+                "after explicit operator confirmation, optionally capturing RX responses and "
+                "reassembling ISO-TP multi-frame replies."
+            ),
+            input_schema={
+                "type": "object",
+                "required": ["frames", "rationale"],
+                "properties": {
+                    "frames": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_TX_BATCH,
+                        "items": {
+                            "type": "object",
+                            "required": ["can_id"],
+                            "properties": {
+                                "can_id": {"type": ["integer", "string"]},
+                                "data_hex": {"type": "string"},
+                                "is_extended_id": {"type": "boolean"},
+                                "is_remote_frame": {"type": "boolean"},
+                                "delay_ms": {"type": "number"},
+                            },
+                        },
+                    },
+                    "rationale": {"type": "string"},
+                    "expect_response": {
+                        "type": "object",
+                        "properties": {
+                            "can_ids": {
+                                "type": "array",
+                                "items": {"type": ["integer", "string"]},
+                            },
+                            "timeout_ms": {"type": "integer"},
+                            "max_frames": {"type": "integer"},
+                            "isotp_reassemble": {"type": "boolean"},
+                            "flow_control_tx_id": {"type": ["integer", "string"]},
+                            "flow_control_extended": {"type": "boolean"},
+                        },
+                    },
+                },
+            },
+            handler=send_can_frames,
+            read_only=False,
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="control_can_connection",
+            description=(
+                "Connect/disconnect PCAN or send telemetry stream/page control commands. "
+                "Passive listen-only connect and disconnect run directly; ACK connect and "
+                "all CAN TX commands require explicit operator confirmation."
+            ),
+            input_schema={
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "connect",
+                            "disconnect",
+                            "stream_start",
+                            "stream_stop",
+                            "autostart_on",
+                            "autostart_off",
+                            "verify_ecu_rom",
+                            "set_dynamic_page",
+                        ],
+                    },
+                    "channel": {"type": "string"},
+                    "can_id": {"type": ["integer", "string"]},
+                    "listen_only": {"type": "boolean"},
+                    "configuration_id": {"type": "integer"},
+                    "rationale": {"type": "string"},
+                },
+            },
+            handler=control_can_connection,
+            read_only=False,
+        )
+    )

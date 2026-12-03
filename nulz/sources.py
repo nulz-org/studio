@@ -134,6 +134,8 @@ class ControlRequest:
     frame_index: int = 0
     lease_id: int | None = None
     final: bool = False
+    is_extended_id: bool = False
+    is_remote_frame: bool = False
 
 
 TrySubmit = Literal["accepted", "busy", "full", "closed"]
@@ -414,8 +416,8 @@ def _send_control_requests(
                 message = can_module.Message(
                     arbitration_id=request.can_id,
                     data=request.payload,
-                    is_extended_id=False,
-                    is_remote_frame=False,
+                    is_extended_id=request.is_extended_id,
+                    is_remote_frame=request.is_remote_frame,
                 )
                 bus.send(message, timeout=0.1)
                 sent_at = pacing.clock()
@@ -453,9 +455,15 @@ def _send_control_requests(
                     request_id=request.request_id,
                 )
                 continue
+            can_fmt = f"0x{request.can_id:08X}" if request.is_extended_id else f"0x{request.can_id:03X}"
+            detail = (
+                f"raw TX sent on {can_fmt}"
+                if request.command == "raw_tx"
+                else f"telemetry {request.command.upper()} sent on {can_fmt}"
+            )
             emit(ControlStatus(
                 "sent",
-                f"telemetry {request.command.upper()} sent on 0x{request.can_id:03X}",
+                detail,
                 request.command,
                 request_id=request.request_id,
                 frame_index=request.frame_index,

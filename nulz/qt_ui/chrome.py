@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 import time
+from typing import Callable
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPainterPath, QPen
@@ -11,6 +12,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QSizePolicy,
     QToolButton,
     QVBoxLayout,
@@ -274,26 +276,43 @@ class ToastStack(QWidget):
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._interactive_count = 0
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(6)
         self._layout.addStretch(1)
         self.hide()
 
-    def push(self, message: str, *, duration_ms: int = 3200) -> None:
+    def push(
+        self,
+        message: str,
+        *,
+        duration_ms: int = 3200,
+        action_label: str | None = None,
+        on_action: Callable[[], None] | None = None,
+    ) -> None:
         frame = QFrame(self)
         frame.setObjectName("ToastItem")
         frame.setMinimumHeight(28)
         box = QHBoxLayout(frame)
         box.setContentsMargins(10, 5, 10, 5)
+        box.setSpacing(8)
         lbl = QLabel(message, frame)
         lbl.setWordWrap(True)
-        box.addWidget(lbl)
-        self._layout.addWidget(frame)
-        self.show()
-        self.reposition()
+        box.addWidget(lbl, 1)
+
+        interactive = bool(action_label and on_action is not None)
+        removed = False
 
         def _remove() -> None:
+            nonlocal removed
+            if removed:
+                return
+            removed = True
+            if interactive:
+                self._interactive_count = max(0, self._interactive_count - 1)
+                if self._interactive_count == 0:
+                    self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             frame.hide()
             frame.setParent(None)
             frame.deleteLater()
@@ -302,7 +321,26 @@ class ToastStack(QWidget):
             else:
                 self.reposition()
 
-        QTimer.singleShot(duration_ms, _remove)
+        if interactive and on_action is not None:
+            self._interactive_count += 1
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+            btn = QPushButton(action_label or "", frame)
+            btn.setObjectName("ToastActionBtn")
+            btn.setFixedHeight(22)
+
+            def _trigger() -> None:
+                try:
+                    on_action()
+                finally:
+                    _remove()
+
+            btn.clicked.connect(_trigger)
+            box.addWidget(btn)
+
+        self._layout.addWidget(frame)
+        self.show()
+        self.reposition()
+        QTimer.singleShot(max(duration_ms, 5000 if interactive else duration_ms), _remove)
 
     def reposition(self) -> None:
         parent = self.parentWidget()

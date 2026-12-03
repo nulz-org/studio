@@ -3,14 +3,26 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, TimeoutError as FutureTimeoutError
-from typing import TYPE_CHECKING, Callable, TypeVar
+from pathlib import Path
+import tempfile
+from typing import TYPE_CHECKING, Any, Callable, Sequence, TypeVar
 
-from PySide6.QtCore import QObject, Qt, QThread, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, Qt, QThread, Signal
+from PySide6.QtWidgets import QMessageBox, QWidget
 
+from tools.can_dashboard import settings as dashboard_settings
 from tools.can_dashboard.controller import DashboardController
-from tools.can_dashboard.mcp.bridge import UiFocusSnapshot
+from tools.can_dashboard.mcp.bridge import (
+    CanTxApprovalDecision,
+    CanTxConfirmationRequest,
+    CanTxGate,
+    RomEditConfirmationRequest,
+    UiFocusSnapshot,
+)
 from tools.can_dashboard.mcp.errors import BridgeClosedError, McpToolError
+from tools.can_dashboard.qt_ui.agent.can_confirm_dialog import CanTxConfirmDialog
 from tools.can_dashboard.raw_bus import RawBusMonitor
+from tools.can_dashboard.rom.defs import RomDefinitionPack, default_definition_pack_path
 from tools.can_dashboard.rom.engine import RomSession
 from tools.can_dashboard.rom.tracker import RomLiveTracker
 from tools.can_dashboard.workspace import Workspace
@@ -26,17 +38,50 @@ class QtWorkbenchBridge(QObject):
 
     _dispatch_requested = Signal(object)
 
-    def __init__(self, window: DashboardMainWindow) -> None:
+    def __init__(
+        self,
+        window: DashboardMainWindow,
+        *,
+        artifacts_dir: Path | None = None,
+    ) -> None:
         super().__init__(window)
         self.window = window
         self._closed = False
+        self._can_tx_gate = CanTxGate()
+        self._can_tx_confirmer_override: Callable[
+            [CanTxConfirmationRequest], CanTxApprovalDecision
+        ] | None = None
+        self._rom_edit_confirmer_override: Callable[
+            [RomEditConfirmationRequest], bool
+        ] | None = None
+        self._artifacts_dir = Path(artifacts_dir) if artifacts_dir is not None else None
+        self._temp_artifacts: tempfile.TemporaryDirectory[str] | None = None
         self._dispatch_requested.connect(
             self._run_dispatched,
             Qt.ConnectionType.QueuedConnection,
         )
 
+    def set_can_tx_confirmer(
+        self,
+        confirmer: Callable[[CanTxConfirmationRequest], CanTxApprovalDecision] | None,
+    ) -> None:
+        """Install an optional custom confirmer (e.g. inline chat CanTxConfirmCard)."""
+        self._can_tx_confirmer_override = confirmer
+
+    def set_rom_edit_confirmer(
+        self,
+        confirmer: Callable[[RomEditConfirmationRequest], bool] | None,
+    ) -> None:
+        self._rom_edit_confirmer_override = confirmer
+
     def close(self) -> None:
         self._closed = True
+        if self._temp_artifacts is not None:
+            try:
+                self._temp_artifacts.cleanup()
+            except OSError:
+                pass
+            self._temp_artifacts = None
 
     def _is_closed(self) -> bool:
         return bool(
@@ -89,6 +134,55 @@ class QtWorkbenchBridge(QObject):
     def raw_bus_monitor(self) -> RawBusMonitor:
         return self.window.controller.raw_bus_monitor
 
+    def can_tx_gate(self) -> CanTxGate:
+        return self._can_tx_gate
+
+    def confirm_can_tx(
+        self, request: CanTxConfirmationRequest
+    ) -> CanTxApprovalDecision:
+        if self._can_tx_confirmer_override is not None:
+            return self._can_tx_confirmer_override(request)
+        dlg = CanTxConfirmDialog(request, parent=self.window)
+        dlg.exec()
+        return dlg.decision()
+
+    def confirm_rom_edit(self, request: RomEditConfirmationRequest) -> bool:
+        if self._rom_edit_confirmer_override is not None:
+            return bool(self._rom_edit_confirmer_override(request))
+        ans = QMessageBox.question(
+            self.window,
+            "Confirm In-Memory ROM Edit",
+            f"Apply {request.op} to {request.table_name} ({request.changed_cells} cell(s))?\n\n"
+            f"Rationale: {request.rationale}\n\n"
+            "Changes remain in memory only and can be undone with Ctrl+Z.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return ans == QMessageBox.StandardButton.Yes
+
+    def _find_rom_card(self, table_id: str):
+        canvas = self.window.workspace_area.canvas
+        for card in canvas.all_cards():
+            body = getattr(card, "body", None)
+            if getattr(body, "table_id", None) == table_id:
+                return card
+            opts = getattr(card.spec, "options", None) or {}
+            if opts.get("table_id") == table_id:
+                return card
+        return None
+
+    def _table_canvas_for_card(self, card):
+        if card is None:
+            return None
+        for obj in (card, getattr(card, "body", None)):
+            if obj is None:
+                continue
+            for attr in ("table_canvas", "_table_canvas", "canvas"):
+                tc = getattr(obj, attr, None)
+                if tc is not None and hasattr(tc, "select_cells"):
+                    return tc
+        return None
+
     def ui_focus(self) -> UiFocusSnapshot:
         ws = self.window.workspace
         active_tab = ws.active_tab
@@ -117,10 +211,12 @@ class QtWorkbenchBridge(QObject):
                 table_id = raw_tid if isinstance(raw_tid, str) and raw_tid else None
             if table_id:
                 active_rom_table_id = table_id
-                tcanvas = getattr(body, "table_canvas", None)
+                tcanvas = self._table_canvas_for_card(card)
                 if tcanvas is not None and hasattr(tcanvas, "selected_cells"):
+                    raw_sel = tcanvas.selected_cells
+                    sel_list = raw_sel() if callable(raw_sel) else raw_sel
                     selected_rom_cells = tuple(
-                        (int(r), int(c)) for r, c in tcanvas.selected_cells()
+                        (int(r), int(c)) for r, c in sel_list
                     )
                 break
 
@@ -146,3 +242,210 @@ class QtWorkbenchBridge(QObject):
             health_footer_expanded=bool(getattr(footer, "expanded", False)),
             fps_overlay=bool(self.window.controller.settings.show_fps_overlay),
         )
+
+    def commit_workspace(
+        self, workspace: Workspace, *, notice: str | None = None
+    ) -> None:
+        self.window.commit_workspace(workspace, notice=notice)
+
+    def store_settings(self, **changes: Any) -> None:
+        self.window.controller.store_settings(**changes)
+
+    def _require_rom_plugin(self):
+        plugin = getattr(self.window, "rom_plugin", None)
+        if plugin is None:
+            raise McpToolError("ROM calibration plugin is not installed.")
+        return plugin
+
+    def load_definition_pack(self, path: Path) -> RomDefinitionPack:
+        plugin = self._require_rom_plugin()
+        return plugin.load_definition_pack(path, persist=True)
+
+    def open_rom(
+        self, rom_path: Path, *, defs_path: Path | None = None
+    ) -> RomSession:
+        plugin = self._require_rom_plugin()
+        if defs_path is not None:
+            plugin.load_definition_pack(defs_path, persist=True)
+        elif plugin.pack is None:
+            default_pack = default_definition_pack_path()
+            if default_pack is None:
+                raise McpToolError("No ROM definition pack loaded; pass defs_path.")
+            plugin.load_definition_pack(default_pack, persist=False)
+        return plugin.open_rom(rom_path)
+
+    def load_compare_rom(self, path: Path) -> list[str]:
+        plugin = self._require_rom_plugin()
+        return plugin.load_compare(path)
+
+    def clear_compare_rom(self) -> None:
+        plugin = self._require_rom_plugin()
+        plugin.clear_compare()
+
+    def notify_rom_edited(
+        self,
+        *,
+        summary: str = "",
+        table_id: str | None = None,
+        cells: Sequence[tuple[int, int]] = (),
+        can_undo: bool = False,
+    ) -> None:
+        plugin = getattr(self.window, "rom_plugin", None)
+        if plugin is not None:
+            plugin._on_rom_edited()
+        if table_id:
+            card = self._find_rom_card(table_id)
+            tcanvas = self._table_canvas_for_card(card)
+            if tcanvas is not None:
+                if cells:
+                    tcanvas.select_cells([(int(r), int(c)) for r, c in cells])
+                else:
+                    if hasattr(tcanvas, "_invalidate_static"):
+                        tcanvas._invalidate_static()
+                    tcanvas.update()
+        if summary:
+            if can_undo and plugin is not None:
+                self.window.toasts.push(
+                    summary,
+                    action_label="Undo",
+                    on_action=plugin.undo_edit,
+                )
+            else:
+                self.window.toasts.push(summary)
+
+    def open_rom_table_widget(
+        self,
+        table_id: str,
+        *,
+        select_cells: Sequence[tuple[int, int]] = (),
+        force_new: bool = False,
+    ) -> str | None:
+        plugin = self._require_rom_plugin()
+        spec = plugin.open_table_widget(table_id, force_new=force_new)
+        widget_id = spec.id if spec is not None else None
+        card = (
+            self.window.workspace_area.canvas.card(widget_id)
+            if widget_id is not None
+            else self._find_rom_card(table_id)
+        )
+        tcanvas = self._table_canvas_for_card(card)
+        if tcanvas is not None and select_cells:
+            tcanvas.select_cells([(int(r), int(c)) for r, c in select_cells])
+        return widget_id
+
+    def set_rom_compare_view(self, mode: str) -> None:
+        plugin = self._require_rom_plugin()
+        plugin.set_compare_view(mode)
+
+    def focus_widget(self, widget_id: str) -> bool:
+        ws = self.window.workspace
+        for tab in ws.tabs:
+            for w in tab.widgets:
+                if w.id == widget_id:
+                    if ws.active_tab_id != tab.id:
+                        self.window.select_tab(tab.id)
+                    self.window.focus_widget(widget_id)
+                    return True
+        return False
+
+    def set_dock_visible(self, dock_id: str, visible: bool) -> bool:
+        if not self.window.dock_registry.has(dock_id):
+            raise McpToolError(f"Unknown dock_id: {dock_id!r}")
+        self.window.dock_host.set_dock_visible(dock_id, bool(visible))
+        self.window._refresh_top_icons()
+        self.window._sync_menu_states(force=True)
+        return self.window.dock_host.is_dock_visible(dock_id)
+
+    def set_ui_flags(
+        self,
+        *,
+        theme: str | None = None,
+        health_footer_expanded: bool | None = None,
+        fps_overlay: bool | None = None,
+    ) -> None:
+        if theme is not None:
+            norm = dashboard_settings.normalize_theme(theme)
+            self.window.controller.store_settings(theme=norm)
+            self.window.apply_theme_name(norm)
+        if health_footer_expanded is not None:
+            self.window.footer.set_expanded(bool(health_footer_expanded))
+        if fps_overlay is not None:
+            enabled = bool(fps_overlay)
+            self.window.controller.store_settings(show_fps_overlay=enabled)
+            self.window.fps_overlay.setVisible(enabled)
+            if enabled:
+                self.window.fps_overlay.reposition()
+        self.window._sync_menu_states(force=True)
+
+    def capture_image(
+        self,
+        target: str,
+        *,
+        widget_id: str | None = None,
+        dock_id: str | None = None,
+        max_edge: int = 1600,
+    ) -> tuple[bytes, int, int]:
+        widget: QWidget | None = None
+        if target == "window":
+            widget = self.window
+        elif target == "canvas":
+            widget = self.window.workspace_area
+        elif target == "widget":
+            if widget_id:
+                widget = self.window.workspace_area.canvas.card(widget_id)
+            if widget is None:
+                raise McpToolError(f"Widget not visible on active tab: {widget_id!r}")
+        elif target == "dock":
+            if dock_id:
+                widget = self.window.dock_host.dock_widget(dock_id)
+            if widget is None:
+                raise McpToolError(f"Dock widget not found: {dock_id!r}")
+        else:
+            raise McpToolError(f"Unsupported capture target: {target!r}")
+
+        pixmap = widget.grab()
+        if pixmap.isNull():
+            raise McpToolError(f"Failed to grab screenshot for target {target!r}.")
+        if max(pixmap.width(), pixmap.height()) > max_edge:
+            pixmap = pixmap.scaled(
+                max_edge,
+                max_edge,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        byte_array = QByteArray()
+        buf = QBuffer(byte_array)
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        ok = pixmap.save(buf, "PNG")
+        buf.close()
+        if not ok:
+            raise McpToolError("Failed to encode screenshot as PNG.")
+        return bytes(byte_array.data()), pixmap.width(), pixmap.height()
+
+    def artifacts_dir(self) -> Path:
+        if self._artifacts_dir is None:
+            self._temp_artifacts = tempfile.TemporaryDirectory(
+                prefix="vq-mcp-artifacts-"
+            )
+            self._artifacts_dir = Path(self._temp_artifacts.name)
+        self._artifacts_dir.mkdir(parents=True, exist_ok=True)
+        return self._artifacts_dir
+
+    def sync_source_mode(
+        self,
+        *,
+        channel: str | None = None,
+        can_id: int | None = None,
+        ack: bool | None = None,
+        demo: bool | None = None,
+    ) -> None:
+        if channel is not None:
+            self.window._channel = channel
+        if can_id is not None:
+            self.window._can_id = int(can_id)
+        if ack is not None:
+            self.window._ack = bool(ack)
+        if demo is not None:
+            self.window._demo = bool(demo)
+        self.window._refresh_top_icons(force=True)
+        self.window._sync_menu_states(force=True)

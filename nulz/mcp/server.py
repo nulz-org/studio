@@ -22,7 +22,14 @@ from tools.can_dashboard.mcp.protocol import (
     is_tool_call_payload,
 )
 from tools.can_dashboard.mcp.read_result import ReadResults
+from tools.can_dashboard.mcp.repo_proxy import (
+    build_optional_repo_servers,
+    detect_repo_root,
+)
+from tools.can_dashboard.mcp.tools_can import register_can_tools
+from tools.can_dashboard.mcp.tools_correlate import register_correlate_tools
 from tools.can_dashboard.mcp.tools_read import register_read_tools
+from tools.can_dashboard.mcp.tools_write import register_write_tools
 from tools.can_dashboard.settings import DEFAULT_MCP_PORT
 
 LOOPBACK_HOST = "127.0.0.1"
@@ -200,6 +207,7 @@ class DashboardMcpServer:
         read_results: ReadResults | None = None,
         write_runtime_file: bool = True,
         extra_agent_servers: dict[str, McpProtocolHandler] | None = None,
+        auto_register_repo_proxies: bool = True,
     ) -> None:
         self.bridge = bridge
         self.auth = auth or AuthStore()
@@ -209,8 +217,23 @@ class DashboardMcpServer:
         self.read_results = read_results or ReadResults()
         self.registry = ToolRegistry()
         register_read_tools(self.registry, self.bridge, self.read_results)
+        register_can_tools(self.registry, self.bridge)
+        register_write_tools(self.registry, self.bridge)
+        register_correlate_tools(self.registry, self.bridge, self.read_results)
         self.protocol = McpProtocolHandler(self.registry)
-        self._extra_servers: dict[str, McpProtocolHandler] = dict(extra_agent_servers or {})
+        self._extra_servers: dict[str, McpProtocolHandler] = {}
+        if auto_register_repo_proxies:
+            agent_cfg = bridge.controller().settings.agent
+            root = detect_repo_root(agent_cfg.repo_root)
+            self._extra_servers.update(
+                build_optional_repo_servers(
+                    root,
+                    expose_vq_kb=agent_cfg.expose_vq_kb,
+                    expose_vq_consult=agent_cfg.expose_vq_consult,
+                )
+            )
+        if extra_agent_servers:
+            self._extra_servers.update(extra_agent_servers)
 
         self._lock = threading.Lock()
         self._httpd: _LoopbackHttpServer | None = None
@@ -221,6 +244,10 @@ class DashboardMcpServer:
     def register_extra_server(self, name: str, handler: McpProtocolHandler) -> None:
         with self._lock:
             self._extra_servers[name] = handler
+
+    def available_extra_servers(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(sorted(self._extra_servers.keys()))
 
     def resolve_agent_server(self, name: str) -> McpProtocolHandler | None:
         if name == "dashboard":
@@ -313,6 +340,10 @@ class DashboardMcpServer:
         payload["mcpUrl"] = f"{self.base_url}/mcp" if self.base_url else None
         payload["mcpStdioCommand"] = default_stdio_command()
         payload["tools"] = len(self.registry.list_specs())
+        payload["extraServers"] = list(self.available_extra_servers())
+        payload["canTxSessionGrants"] = [
+            f"0x{cid:X}" for cid in self.bridge.can_tx_gate().granted_tx_ids()
+        ]
         try:
             state = self.bridge.invoke(
                 lambda: {

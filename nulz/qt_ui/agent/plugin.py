@@ -47,7 +47,12 @@ class AgentWorkbenchPlugin:
             resolved_dir = None
 
         self.auth = AuthStore(config_dir=resolved_dir)
-        self.bridge = QtWorkbenchBridge(window)
+        artifacts_dir = (
+            (resolved_dir / "mcp_artifacts")
+            if resolved_dir is not None
+            else (self.auth.config_dir / "mcp_artifacts")
+        )
+        self.bridge = QtWorkbenchBridge(window, artifacts_dir=artifacts_dir)
         agent_cfg = window.controller.settings.agent
         preferred_port = 0 if smoke else int(agent_cfg.mcp_port)
         should_write_runtime = (not smoke) if write_runtime_file is None else bool(write_runtime_file)
@@ -113,6 +118,13 @@ class AgentWorkbenchPlugin:
                     order=25,
                     handler=self.toggle_auto_start,
                 ),
+                MenuItemSpec(
+                    item_id="agent.revoke_can_grants",
+                    label="Revoke CAN TX Session Grants",
+                    separator_before=True,
+                    order=35,
+                    handler=self.revoke_can_tx_grants,
+                ),
             ),
         )
 
@@ -143,7 +155,7 @@ class AgentWorkbenchPlugin:
         ctrl = self.window.controller
         agent_cfg = ctrl.settings.agent
         updated_agent = replace(agent_cfg, mcp_auto_start=not agent_cfg.mcp_auto_start)
-        ctrl.store_settings(replace(ctrl.settings, agent=updated_agent))
+        ctrl.store_settings(agent=updated_agent)
         self._refresh_chrome()
 
     def rotate_token(self) -> str:
@@ -151,6 +163,15 @@ class AgentWorkbenchPlugin:
         self.window.toasts.push("Rotated MCP bearer token")
         self._refresh_chrome()
         return new_token
+
+    def revoke_can_tx_grants(self) -> None:
+        revoked = self.bridge.can_tx_gate().revoke_session_grants()
+        if revoked:
+            ids = ", ".join(f"0x{cid:X}" for cid in revoked)
+            self.window.toasts.push(f"Revoked CAN TX session grants ({ids})")
+        else:
+            self.window.toasts.push("No active CAN TX session grants")
+        self._refresh_chrome()
 
     def open_external_agent_dialog(self) -> None:
         dlg = ExternalAgentDialog(
@@ -170,6 +191,15 @@ class AgentWorkbenchPlugin:
         auto_act = menu_actions.get("agent.mcp_auto_start")
         if auto_act is not None:
             auto_act.setChecked(bool(self.window.controller.settings.agent.mcp_auto_start))
+        revoke_act = menu_actions.get("agent.revoke_can_grants")
+        if revoke_act is not None:
+            grants = self.bridge.can_tx_gate().granted_tx_ids()
+            revoke_act.setEnabled(bool(grants))
+            revoke_act.setText(
+                f"Revoke CAN TX Session Grants ({len(grants)})"
+                if grants
+                else "Revoke CAN TX Session Grants"
+            )
 
     def _on_theme_changed(self, _theme: ThemeTokens) -> None:
         self._refresh_chrome()

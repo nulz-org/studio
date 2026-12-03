@@ -12,9 +12,15 @@ import pytest
 from PySide6.QtWidgets import QApplication
 
 from tools.can_dashboard import cli
+from tools.can_dashboard.mcp.bridge import (
+    CanTxConfirmationRequest,
+    CanTxFrameSpec,
+    detect_dangerous_sids,
+)
 from tools.can_dashboard.mcp.connect_snippets import AGENT_CLIENTS
 from tools.can_dashboard.qt_ui.agent import (
     AGENT_MENU_ID,
+    CanTxConfirmDialog,
     ExternalAgentDialog,
     install_agent_plugin,
 )
@@ -154,6 +160,173 @@ def test_agent_plugin_serves_mcp_over_qt_bridge_and_reads_rom_focus(qt_app, tmp_
         window.shutdown()
         assert not agent_plugin.server.running
         assert not runtime_file.exists()
+    finally:
+        if not window.closed:
+            window.shutdown()
+
+
+def test_phase2_can_confirm_dialog_and_qt_rom_edit_and_screenshot(qt_app, tmp_path):
+    # 1. CanTxConfirmDialog: normal vs dangerous UDS SIDs
+    safe_frames = (CanTxFrameSpec(0x7E0, bytes.fromhex("02 22 01 00 00 00 00 00")),)
+    safe_req = CanTxConfirmationRequest(
+        kind="send_frames",
+        action="send_can_frames",
+        rationale="Read standard diagnostic DID",
+        interface="PCAN_USBBUS1",
+        bitrate=500_000,
+        ack_mode=True,
+        frames=safe_frames,
+        tx_ids=(0x7E0,),
+        dangerous_sids=detect_dangerous_sids(safe_frames),
+        allow_session_grant=True,
+    )
+    dlg_safe = CanTxConfirmDialog(safe_req)
+    try:
+        assert dlg_safe.warning_banner is None
+        assert dlg_safe.approve_session_btn.isEnabled()
+        dlg_safe.approve_session_btn.click()
+        assert dlg_safe.decision().decision == "approve_session_ids"
+    finally:
+        dlg_safe.close()
+
+    danger_frames = (CanTxFrameSpec(0x7E0, bytes.fromhex("02 27 01 00 00 00 00 00")),)
+    danger_sids = detect_dangerous_sids(danger_frames)
+    danger_req = CanTxConfirmationRequest(
+        kind="send_frames",
+        action="send_can_frames",
+        rationale="SecurityAccess seed",
+        interface="PCAN_USBBUS1",
+        bitrate=500_000,
+        ack_mode=True,
+        frames=danger_frames,
+        tx_ids=(0x7E0,),
+        dangerous_sids=danger_sids,
+        allow_session_grant=False,
+    )
+    dlg_danger = CanTxConfirmDialog(danger_req)
+    try:
+        assert dlg_danger.warning_banner is not None
+        assert not dlg_danger.approve_session_btn.isEnabled()
+        dlg_danger.deny_btn.click()
+        assert dlg_danger.decision().decision == "deny"
+    finally:
+        dlg_danger.close()
+
+    # 2. Full Qt window: open_rom_table + select_cells, edit_rom_cells + Undo toast, capture_workbench_image
+    plan = cli.parse_cli(
+        [
+            "--demo",
+            "--no-auto-connect",
+            "--no-log-file",
+            "--settings",
+            str(tmp_path / "settings2.json"),
+        ]
+    )
+    assert isinstance(plan, cli.LaunchDashboard)
+    window = DashboardMainWindow(plan)
+    try:
+        window.resize(1100, 720)
+        window.show()
+        qt_app.processEvents()
+
+        rom_plugin = install_rom_plugin(window)
+        pack_path = default_definition_pack_path()
+        assert pack_path is not None
+        rom_plugin.load_definition_pack(pack_path, persist=False)
+        rom_plugin.open_rom(_stock_rom_path("JK08A"))
+        first_3d = next(t for t in rom_plugin.session.definition.tables if t.type == "3D")
+
+        agent_plugin = install_agent_plugin(
+            window,
+            config_dir=tmp_path / "mcp_cfg2",
+            auto_start=False,
+            write_runtime_file=False,
+        )
+        agent_plugin.server.preferred_port = 0
+        url = agent_plugin.start_server()
+        assert url is not None
+
+        results: dict[str, dict] = {}
+        errors: list[BaseException] = []
+
+        def _client() -> None:
+            try:
+                results["open"] = _post_mcp(
+                    url,
+                    agent_plugin.auth.token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "manage_widgets",
+                            "arguments": {
+                                "action": "open_rom_table",
+                                "table_id": first_3d.id,
+                                "select_cells": [[1, 1], [1, 2]],
+                            },
+                        },
+                    },
+                )
+                rev = rom_plugin.session.revision
+                results["edit"] = _post_mcp(
+                    url,
+                    agent_plugin.auth.token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "edit_rom_cells",
+                            "arguments": {
+                                "table_id": first_3d.id,
+                                "op": "nudge",
+                                "expected_revision": rev,
+                                "rationale": "Test nudge in Qt",
+                                "cells": [[1, 1]],
+                                "steps": 1,
+                            },
+                        },
+                    },
+                )
+                results["img"] = _post_mcp(
+                    url,
+                    agent_plugin.auth.token,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 12,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "capture_workbench_image",
+                            "arguments": {"target": "window", "max_edge": 800},
+                        },
+                    },
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=_client, daemon=True)
+        worker.start()
+        while worker.is_alive():
+            qt_app.processEvents()
+            worker.join(timeout=0.02)
+        assert not errors, errors
+
+        open_doc = json.loads(results["open"]["result"]["content"][0]["text"])
+        assert open_doc["table_id"] == first_3d.id
+        edit_doc = json.loads(results["edit"]["result"]["content"][0]["text"])
+        assert edit_doc["applied"] is True
+        assert rom_plugin.session.can_undo
+
+        import base64
+
+        img_content = results["img"]["result"]["content"]
+        assert img_content[0]["type"] == "image"
+        assert img_content[0]["mimeType"] == "image/png"
+        png_bytes = base64.b64decode(img_content[0]["data"])
+        assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+        img_meta = json.loads(img_content[1]["text"])
+        assert max(img_meta["width"], img_meta["height"]) <= 800
     finally:
         if not window.closed:
             window.shutdown()
