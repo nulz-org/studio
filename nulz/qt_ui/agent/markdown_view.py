@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 import re
 from typing import Any, Mapping
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
 
@@ -14,6 +14,7 @@ _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)(?:\s+#+\s*)?$")
 _HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
 _BLOCKQUOTE_RE = re.compile(r"^\s*>\s?(.*)$")
 _TASK_RE = re.compile(r"^(\s*)[-*+]\s+\[([ xX])\]\s+(.*)$")
+_TASK_TOGGLE_RE = re.compile(r"^(\s*[-*+]\s+\[)([ xX])(\]\s+.*)$")
 _UL_RE = re.compile(r"^(\s*)[-*+]\s+(.*)$")
 _OL_RE = re.compile(r"^(\s*)(\d+)[.)]\s+(.*)$")
 _TABLE_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
@@ -22,7 +23,84 @@ _TABLE_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
 _DOUBLE_CODE_RE = re.compile(r"``([^`\n]+?)``")
 _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 _IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\n]+)\)")
-_LINK_RE = re.compile(r"\[([^\]]+)\]\(((?:rom|replay)://[^)\n]+|https?://[^)\s]+)\)")
+# Support both standard [label](url) (including one level of balanced parens in rom:// IDs)
+# and CommonMark angle-bracketed [label](<url>) (escaped to &lt;url&gt; before inline pass).
+_LINK_RE = re.compile(
+    r"\[([^\]]+)\]\("
+    r"(?:"
+    r"&lt;((?:rom|replay)://[^\n]+?|https?://[^\s]+?)&gt;"
+    r"|((?:rom|replay)://(?:[^()\n]|\([^()\n]*\))+|https?://[^)\s]+)"
+    r")\)"
+)
+
+
+def encode_deeplink_href(raw_href: str) -> str:
+    """Encode ``rom://`` and ``replay://`` hrefs without URI authority so QUrl never parses hex IDs as IPv4."""
+    cleaned = raw_href.strip()
+    if cleaned.startswith("rom://"):
+        raw_id = unquote(cleaned[len("rom://") :]).strip("/")
+        return f"rom:?id={quote(raw_id, safe='')}"
+    if cleaned.startswith("replay://"):
+        raw_t = unquote(cleaned[len("replay://") :]).strip("/")
+        return f"replay:?t={quote(raw_t, safe='')}"
+    return cleaned
+
+
+def decode_deeplink_target(url_str: str) -> tuple[str, str]:
+    """Decode a clicked QUrl string (``rom:?id=...``, legacy ``rom://...``, ``replay:?t=...``, ``note-task:<idx>``)."""
+    parsed = urlparse(url_str)
+    scheme = (parsed.scheme or "").lower()
+    if scheme == "rom":
+        qs = parse_qs(parsed.query, keep_blank_values=False)
+        if "id" in qs and qs["id"]:
+            return "rom", unquote(qs["id"][0])
+        legacy = unquote((parsed.netloc + parsed.path).strip("/"))
+        return "rom", legacy
+    if scheme == "replay":
+        qs = parse_qs(parsed.query, keep_blank_values=False)
+        if "t" in qs and qs["t"]:
+            return "replay", unquote(qs["t"][0])
+        legacy = unquote((parsed.netloc + parsed.path).strip("/"))
+        return "replay", legacy
+    if scheme == "note-task":
+        raw_idx = (parsed.path or parsed.netloc or "").strip("/")
+        return "note-task", raw_idx
+    return scheme, url_str
+
+
+def toggle_markdown_task(markdown: str, task_index: int) -> str:
+    """Toggle the ``task_index``-th GFM task checkbox outside fenced code blocks."""
+    if task_index < 0 or not markdown:
+        return markdown
+    lines = markdown.splitlines(keepends=True)
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    seen = 0
+    for idx, raw_line in enumerate(lines):
+        stripped_nl = raw_line.rstrip("\r\n")
+        newline = raw_line[len(stripped_nl) :]
+        if not in_fence:
+            fm = _FENCE_OPEN_RE.match(stripped_nl)
+            if fm is not None:
+                in_fence = True
+                fence_char = fm.group(2)[0]
+                fence_len = len(fm.group(2))
+                continue
+        else:
+            cs = stripped_nl.strip()
+            if cs and all(c == fence_char for c in cs) and len(cs) >= fence_len:
+                in_fence = False
+            continue
+        tm = _TASK_TOGGLE_RE.match(stripped_nl)
+        if tm is None:
+            continue
+        if seen == task_index:
+            next_mark = " " if tm.group(2).lower() == "x" else "x"
+            lines[idx] = f"{tm.group(1)}{next_mark}{tm.group(3)}{newline}"
+            return "".join(lines)
+        seen += 1
+    return markdown
 _BOLD_ITALIC_STAR_RE = re.compile(r"\*\*\*([^\*\n]+)\*\*\*")
 _BOLD_ITALIC_UNDER_RE = re.compile(r"(?<!\w)___([^_\n]+)___(?!\w)")
 _BOLD_STAR_RE = re.compile(r"\*\*([^\*\n]+)\*\*")
@@ -137,13 +215,9 @@ def _render_inline(
 
     def _link_sub(match: re.Match[str]) -> str:
         label = match.group(1)
-        raw_href = html.unescape(match.group(2).strip())
-        # Preserve scheme:// and percent-encode spaces for rom:// IDs containing spaces.
-        if raw_href.startswith(("rom://", "replay://")):
-            scheme, rest = raw_href.split("://", 1)
-            safe_href = f"{scheme}://{quote(rest, safe=':/._-+@,;=%')}"
-        else:
-            safe_href = raw_href
+        raw_target = match.group(2) if match.group(2) is not None else match.group(3)
+        raw_href = html.unescape((raw_target or "").strip())
+        safe_href = encode_deeplink_href(raw_href)
         href_attr = html.escape(safe_href, quote=True)
         color = theme.amber if raw_href.startswith("replay://") else theme.cyan
         return _stash(
@@ -176,6 +250,7 @@ def render_markdown_html(
     *,
     allow_images: bool = False,
     image_widths: Mapping[str, int] | None = None,
+    interactive_tasks: bool = False,
 ) -> str:
     """Convert GFM Markdown text into compact Qt rich-text HTML preserving rom:// and replay:// links."""
     cleaned = markdown.strip() if markdown else ""
@@ -346,6 +421,7 @@ def render_markdown_html(
 
     out: list[str] = []
     last_idx = len(blocks) - 1
+    task_counter = 0
     for idx, (kind, payload) in enumerate(blocks):
         is_first = idx == 0
         is_last = idx == last_idx
@@ -434,10 +510,18 @@ def render_markdown_html(
                 box = "&#9745;" if checked else "&#9744;"
                 box_col = theme.green if checked else theme.muted
                 txt_col = theme.soft if checked else theme.text
+                if interactive_tasks:
+                    box_html = (
+                        f'<a href="note-task:{task_counter}" '
+                        f'style="color:{box_col};font-size:14px;font-weight:700;'
+                        f'text-decoration:none;">{box}</a>'
+                    )
+                else:
+                    box_html = f'<span style="color:{box_col};font-weight:700;">{box}</span>'
+                task_counter += 1
                 rows_html.append(
                     f'<div style="margin-left:{pad_l}px;margin-bottom:{item_mb};color:{txt_col};">'
-                    f'<span style="color:{box_col};font-weight:700;">{box}</span> '
-                    f'{_inl(item_text)}</div>'
+                    f'{box_html} {_inl(item_text)}</div>'
                 )
             out.append(
                 f'<div style="margin-top:{mt};margin-bottom:{mb};">{"".join(rows_html)}</div>'

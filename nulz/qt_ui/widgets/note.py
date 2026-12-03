@@ -34,7 +34,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.qt_ui.agent.markdown_view import render_markdown_html
+from tools.can_dashboard.qt_ui.agent.markdown_view import (
+    decode_deeplink_target,
+    render_markdown_html,
+    toggle_markdown_task,
+)
 from tools.can_dashboard.qt_ui.card_base import WidgetCardBase, WidgetRenderContext
 from tools.can_dashboard.qt_ui.icons import render_icon
 from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
@@ -112,6 +116,11 @@ class _NoteBrowser(QTextBrowser):
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            # Rapidly toggling checkboxes or clicking links should not open raw Markdown edit mode.
+            anchor = self.anchorAt(event.position().toPoint())
+            if anchor:
+                event.accept()
+                return
             self.double_clicked.emit()
             event.accept()
             return
@@ -482,20 +491,37 @@ class NoteWidgetCard(WidgetCardBase):
             self._theme,
             allow_images=True,
             image_widths=image_widths,
+            interactive_tasks=True,
         )
+        vbar = self.viewer.verticalScrollBar()
+        prev_scroll = vbar.value() if vbar is not None else 0
         self.viewer.setHtml(html_out)
+        if vbar is not None:
+            vbar.setValue(min(prev_scroll, vbar.maximum()))
 
     def _on_link_clicked(self, url: QUrl) -> None:
-        scheme = url.scheme().lower()
-        target = unquote((url.host() + url.path()).strip("/"))
+        scheme, target = decode_deeplink_target(url.toString())
         win = self.window()
+        if scheme == "note-task" and target:
+            try:
+                task_idx = int(target)
+            except ValueError:
+                return
+            cur_md = str(self.spec.options.get("markdown", ""))
+            next_md = toggle_markdown_task(cur_md, task_idx)
+            if next_md != cur_md:
+                self._commit_options(next_md, self._current_images())
+                self._render_preview(force=True)
+            return
         if scheme == "rom" and target:
             rom_plugin = getattr(win, "rom_plugin", None)
             if rom_plugin is not None:
                 try:
                     rom_plugin.open_table_widget(target)
-                except Exception:
-                    pass
+                except Exception as error:
+                    toasts = getattr(win, "toasts", None)
+                    if toasts is not None:
+                        toasts.push(f"Cannot open ROM table {target}: {error}")
         elif scheme == "replay" and target:
             ctrl = getattr(win, "controller", None)
             if ctrl is not None and ctrl.player is not None:

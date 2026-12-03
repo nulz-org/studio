@@ -436,8 +436,8 @@ def register_chat_tools(
         ToolSpec(
             name="set_session_title",
             description=(
-                "Set a concise 3-6 word descriptive title for the current chat session "
-                "(in the user's language) once the conversation topic is clear (after 2-3 turns)."
+                "Set a concise 2-5 word noun-phrase topic title for the current chat session "
+                "in the user's language (e.g. 'Настройка карты 1', not an imperative prompt copy)."
             ),
             input_schema={
                 "type": "object",
@@ -445,7 +445,7 @@ def register_chat_tools(
                 "properties": {
                     "title": {
                         "type": "string",
-                        "description": "Concise 3-6 word session title without quotes.",
+                        "description": "Concise 2-5 word noun-phrase topic title without quotes.",
                     },
                     "session_id": {"type": "string"},
                 },

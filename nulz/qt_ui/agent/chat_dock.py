@@ -46,13 +46,17 @@ from tools.can_dashboard.mcp.bridge import (
     CanTxApprovalDecision,
     CanTxConfirmationRequest,
 )
+from tools.can_dashboard.qt_ui.agent.agreements_dialog import AgreementsDialog
 from tools.can_dashboard.qt_ui.agent.can_confirm_card import CanTxConfirmCard
 from tools.can_dashboard.qt_ui.agent.element_picker import (
     build_channel_attachment,
     build_replay_attachment,
     build_rom_attachment,
 )
-from tools.can_dashboard.qt_ui.agent.markdown_view import render_markdown_html
+from tools.can_dashboard.qt_ui.agent.markdown_view import (
+    decode_deeplink_target,
+    render_markdown_html,
+)
 from tools.can_dashboard.qt_ui.agent.question_card import QuestionCard
 from tools.can_dashboard.qt_ui.docks import CHANNEL_MIME_TYPE
 from tools.can_dashboard.qt_ui.icons import render_icon
@@ -433,6 +437,23 @@ class _WorkGroupWidget(QFrame):
         self._refresh_summary()
 
     def add_tool_activity(self, rec: ToolActivityRecord) -> None:
+        if rec.status != "running":
+            for idx in range(len(self._steps) - 1, -1, -1):
+                step = self._steps[idx]
+                if (
+                    step["kind"] == "tool"
+                    and step["activity"].tool == rec.tool
+                    and step["activity"].status == "running"
+                ):
+                    step["activity"] = rec
+                    if self._expanded and idx < len(self._step_widgets):
+                        w = self._step_widgets[idx]
+                        w._activity = rec
+                        w._refresh_header()
+                        if w.toggle_btn.isChecked():
+                            w._render_detail()
+                    self._refresh_summary()
+                    return
         step = {"kind": "tool", "activity": rec}
         self._steps.append(step)
         if self._expanded:
@@ -470,25 +491,31 @@ class _WorkGroupWidget(QFrame):
         tools: list[ToolActivityRecord] = [
             s["activity"] for s in self._steps if s["kind"] == "tool"
         ]
+        running_tools = [a for a in tools if a.status == "running"]
         errors = sum(1 for a in tools if a.status == "error")
         total_ms = sum(max(0, a.duration_ms) for a in tools)
+        last_kind = self._steps[-1]["kind"] if self._steps else ""
 
-        parts: list[str] = []
-        if has_thinking:
-            parts.append("Thinking..." if self._working and not tools else "Thinking")
+        t_str = ""
         if tools:
             noun = "tool" if len(tools) == 1 else "tools"
             dur = _format_duration_ms(total_ms)
             t_str = f"{len(tools)} {noun}" + (f" ({dur})" if dur else "")
             if errors:
                 t_str += f", {errors} error" + ("" if errors == 1 else "s")
-            parts.append(t_str)
-        if not parts:
-            return "Working..." if self._working else "Process"
-        label = " · ".join(parts)
-        if self._working and not label.endswith("..."):
-            label += "..."
-        return label
+
+        if self._working:
+            if running_tools or last_kind == "tool":
+                return f"Working · {t_str}..." if t_str else "Working..."
+            if last_kind == "thinking":
+                return f"Thinking · {t_str}..." if t_str else "Thinking..."
+            return "Thinking..."
+
+        if tools:
+            return f"Worked · {t_str}"
+        if has_thinking:
+            return "Thinking"
+        return "Process"
 
     def _refresh_summary(self) -> None:
         t = self._theme
@@ -619,6 +646,83 @@ class _MessageBubble(QWidget):
         self._sync_html()
 
 
+class _QuestionSummaryCard(QWidget):
+    """Compact read-only Q&A card persisted in chat history after ask_user_question resolves."""
+
+    def __init__(
+        self,
+        qa: dict[str, Any],
+        *,
+        theme: ThemeTokens = DARK_THEME,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._qa = dict(qa)
+        self._theme = theme
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
+        self.setMinimumWidth(40)
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 10, 0)
+        outer.setSpacing(0)
+
+        self._card = QFrame(self)
+        self._card.setObjectName("AgentQuestionSummaryCard")
+        self._card.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
+        outer.addWidget(self._card, 1)
+
+        root = QVBoxLayout(self._card)
+        root.setContentsMargins(10, 6, 10, 7)
+        root.setSpacing(4)
+
+        self.browser = _AutoHeightBrowser(self._card)
+        root.addWidget(self.browser)
+
+        self.set_theme(theme)
+
+    def _build_html(self) -> str:
+        t = self._theme
+        title = str(self._qa.get("title") or "Question")
+        cancelled = bool(self._qa.get("cancelled", False))
+        items = self._qa.get("items") or []
+        parts: list[str] = [
+            f'<div style="font-size:11px;font-weight:700;color:{t.soft};margin-bottom:3px;">'
+            f'{_html.escape(title)}'
+            + (f' <span style="color:{t.muted};font-weight:400;">(cancelled)</span>' if cancelled else "")
+            + "</div>"
+        ]
+        if not cancelled:
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                hdr = str(item.get("header") or "").strip()
+                q_txt = str(item.get("question") or "").strip()
+                label = hdr or q_txt
+                ans = item.get("answer")
+                if isinstance(ans, list):
+                    ans_str = ", ".join(str(x) for x in ans if str(x).strip()) or "--"
+                else:
+                    ans_str = str(ans).strip() if ans is not None else ""
+                    ans_str = ans_str or "--"
+                parts.append(
+                    f'<div style="font-size:11px;margin-top:2px;">'
+                    f'<span style="color:{t.muted};">{_html.escape(label)}:</span> '
+                    f'<span style="color:{t.text};font-weight:600;">{_html.escape(ans_str)}</span>'
+                    f"</div>"
+                )
+        return f'<div style="word-wrap:break-word;overflow-wrap:anywhere;">{"".join(parts)}</div>'
+
+    def set_theme(self, theme: ThemeTokens) -> None:
+        self._theme = theme
+        bg = "#13171e" if theme.is_dark else "#f0f3f7"
+        border = "#283242" if theme.is_dark else "#cfd7e3"
+        self._card.setStyleSheet(
+            f"QFrame#AgentQuestionSummaryCard {{ background: {bg}; "
+            f"border: 1px solid {border}; border-radius: 10px; }}"
+        )
+        self.browser.setHtml(self._build_html())
+
+
 class AgentChatDock(QFrame):
     """Left-side AI Chat workbench dock with rounded bubbles, collapsible work groups, and smart scroll."""
 
@@ -649,6 +753,8 @@ class AgentChatDock(QFrame):
         self._active_question_card: QuestionCard | None = None
         self._active_can_tx_card: CanTxConfirmCard | None = None
         self._is_busy = False
+        self._queued_items: list[dict[str, Any]] = []
+        self._queue_paused = False
         self._follow_bottom = True
         self._programmatic_scroll = False
 
@@ -745,13 +851,6 @@ class AgentChatDock(QFrame):
         ob_layout.addWidget(ob_btn)
         root.addWidget(self.onboarding_card)
 
-        # --- Agreements strip ---
-        self.agreements_label = QLabel("", self)
-        self.agreements_label.setWordWrap(True)
-        self.agreements_label.setContentsMargins(8, 3, 8, 3)
-        self.agreements_label.hide()
-        root.addWidget(self.agreements_label)
-
         # --- Scrollable message feed with floating scroll-to-latest overlay button ---
         self._feed_frame = QWidget(self)
         feed_frame_lay = QVBoxLayout(self._feed_frame)
@@ -800,8 +899,19 @@ class AgentChatDock(QFrame):
         ctx_row.setContentsMargins(8, 3, 8, 3)
         ctx_row.setSpacing(6)
         self.context_label = QLabel("Context: --", ctx_bar)
+        self.context_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.context_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 10px;")
         ctx_row.addWidget(self.context_label, 1)
+
+        self.agreements_btn = QPushButton("Agreements (0)", ctx_bar)
+        self.agreements_btn.setObjectName("AgentLinkBtn")
+        self.agreements_btn.setFlat(True)
+        self.agreements_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.agreements_btn.setToolTip("View and edit session agreements")
+        self.agreements_btn.clicked.connect(self._open_agreements_dialog)
+        self.agreements_btn.hide()
+        ctx_row.addWidget(self.agreements_btn)
+
         self.compact_btn = QPushButton("Compact", ctx_bar)
         self.compact_btn.setObjectName("AgentLinkBtn")
         self.compact_btn.setFlat(True)
@@ -816,6 +926,7 @@ class AgentChatDock(QFrame):
         q_row.setContentsMargins(8, 2, 8, 2)
         q_row.setSpacing(6)
         self.queue_label = QLabel("", self.queue_bar)
+        self.queue_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         q_row.addWidget(self.queue_label, 1)
         self.resume_queue_btn = QPushButton("Resume", self.queue_bar)
         self.resume_queue_btn.setObjectName("AgentMiniBtn")
@@ -951,8 +1062,10 @@ class AgentChatDock(QFrame):
         self._sync_composer_buttons()
         for idx in range(self._feed_layout.count()):
             w = self._feed_layout.itemAt(idx).widget()
-            if isinstance(w, (_MessageBubble, _WorkGroupWidget)):
+            if isinstance(w, (_MessageBubble, _WorkGroupWidget, _QuestionSummaryCard)):
                 w.set_theme(theme)
+        if self._active_question_card is not None:
+            self._active_question_card.set_theme(theme)
 
     def _sync_composer_buttons(self) -> None:
         t = self._theme
@@ -1082,6 +1195,7 @@ class AgentChatDock(QFrame):
 
     def _open_session_menu(self) -> None:
         menu = QMenu(self)
+        menu.addAction("Session Agreements...", self._open_agreements_dialog)
         menu.addAction("Rename Session...", self._rename_session)
         menu.addSeparator()
         menu.addAction("Export Session (.tar.gz)...", self._export_session)
@@ -1089,6 +1203,11 @@ class AgentChatDock(QFrame):
         menu.addSeparator()
         menu.addAction("Delete Current Session", self._delete_session)
         menu.exec(self.session_menu_btn.mapToGlobal(self.session_menu_btn.rect().bottomLeft()))
+
+    def _open_agreements_dialog(self) -> None:
+        dlg = AgreementsDialog(self.agent, theme=self._theme, parent=self)
+        dlg.exec()
+        self._update_agreements_bar([a.to_dict() for a in self.agent.active_metadata().agreements])
 
     def _rename_session(self) -> None:
         meta = self.agent.active_metadata()
@@ -1387,8 +1506,7 @@ class AgentChatDock(QFrame):
             self.prompt_edit.clear()
 
     def handle_deeplink(self, url: QUrl) -> None:
-        scheme = url.scheme().lower()
-        target = unquote((url.host() + url.path()).strip("/"))
+        scheme, target = decode_deeplink_target(url.toString())
         if scheme == "rom" and target:
             try:
                 self.agent.bridge.open_rom_table_widget(target)
@@ -1431,6 +1549,10 @@ class AgentChatDock(QFrame):
             self._append_message(msg)
         self._update_context_bar(meta.context_usage)
         self._update_agreements_bar([a.to_dict() for a in meta.agreements])
+        q_items, q_paused = self.agent.queue_snapshot()
+        self._queued_items = [i.to_dict() for i in q_items]
+        self._queue_paused = q_paused
+        self._sync_queue_bar()
         self.show_latest()
 
     def _make_bubble(
@@ -1488,6 +1610,10 @@ class AgentChatDock(QFrame):
                     cur_work = _WorkGroupWidget(working=False, theme=self._theme, parent=self._feed_host)
                     self._insert_feed_widget(cur_work)
                 cur_work.add_tool_activity(rec)
+            elif ptype == "question_answer":
+                cur_work = None
+                qa_card = _QuestionSummaryCard(part, theme=self._theme, parent=self._feed_host)
+                self._insert_feed_widget(qa_card)
             elif ptype == "text":
                 txt = str(part.get("text") or "")
                 if not txt.strip():
@@ -1620,16 +1746,51 @@ class AgentChatDock(QFrame):
 
     def _update_agreements_bar(self, agreements: list[dict[str, Any]]) -> None:
         active = [a for a in agreements if a.get("status", "active") == "active"]
-        if not active:
-            self.agreements_label.hide()
+        total = len(agreements)
+        if total == 0:
+            self.agreements_btn.hide()
             return
-        titles = " · ".join(str(a.get("title", "")) for a in active[:3])
-        extra = f" (+{len(active) - 3})" if len(active) > 3 else ""
-        self.agreements_label.setText(f"Agreements ({len(active)}): {titles}{extra}")
-        self.agreements_label.setStyleSheet(
-            f"font-size: 10px; color: {self._theme.cyan}; background: {self._theme.raised};"
+        label = f"Agreements ({len(active)})" if active else f"Agreements (0/{total})"
+        self.agreements_btn.setText(label)
+        if active:
+            lines = [
+                f"• {str(a.get('title', '')).strip()}: {str(a.get('detail', '')).strip()}"
+                for a in active
+            ]
+            self.agreements_btn.setToolTip(
+                "Active session agreements (click to view/edit):\n" + "\n".join(lines)
+            )
+        else:
+            self.agreements_btn.setToolTip(
+                f"{total} revoked agreement(s) (click to view/edit)"
+            )
+        self.agreements_btn.show()
+
+    def _sync_queue_bar(self) -> None:
+        if not self._queued_items:
+            self.queue_bar.hide()
+            return
+        previews: list[str] = []
+        tooltip_lines: list[str] = []
+        for idx, item in enumerate(self._queued_items, start=1):
+            raw_txt = " ".join(str(item.get("text") or "").split())
+            short = raw_txt if len(raw_txt) <= 24 else raw_txt[:21] + "..."
+            if short:
+                previews.append(f'"{short}"')
+            tooltip_lines.append(f"{idx}. {raw_txt or '(attachment)'}")
+        preview_suffix = f": {' · '.join(previews[:2])}" if previews else ""
+        if len(previews) > 2:
+            preview_suffix += f" (+{len(previews) - 2})"
+        state_suffix = " (paused)" if self._queue_paused else ""
+        self.queue_label.setText(
+            f"Queued ({len(self._queued_items)}){state_suffix}{preview_suffix}"
         )
-        self.agreements_label.show()
+        self.queue_label.setToolTip("Queued messages:\n" + "\n".join(tooltip_lines))
+        can_send_now = self._queue_paused or (not self._is_busy)
+        self.resume_queue_btn.setText("Resume" if self._queue_paused else "Send")
+        self.resume_queue_btn.setToolTip("Send next queued message now")
+        self.resume_queue_btn.setVisible(can_send_now)
+        self.queue_bar.show()
 
     # --- AgentEvent marshaling ---
 
@@ -1662,6 +1823,7 @@ class AgentChatDock(QFrame):
                 if self._active_work_group is not None:
                     self._active_work_group.set_working(False)
             self.activity_banner.hide()
+            self._sync_queue_bar()
             self.status_changed.emit(st)
         elif kind == "text_delta":
             delta = str(payload.get("delta", ""))
@@ -1698,17 +1860,20 @@ class AgentChatDock(QFrame):
             self._show_question_card(payload)
         elif kind == "question_resolved":
             self._clear_question_card()
+            qa = payload.get("qa")
+            if isinstance(qa, dict):
+                if self._active_work_group is not None:
+                    self._active_work_group.set_working(False)
+                    self._active_work_group = None
+                self._active_text_bubble = None
+                qa_card = _QuestionSummaryCard(qa, theme=self._theme, parent=self._feed_host)
+                self._insert_feed_widget(qa_card)
+                self._active_turn_widgets.append(qa_card)
+                self._scroll_if_following()
         elif kind == "queue_changed":
-            items = payload.get("items") or []
-            paused = bool(payload.get("paused", False))
-            if items:
-                self.queue_label.setText(
-                    f"Queued: {len(items)}" + (" (paused)" if paused else "")
-                )
-                self.resume_queue_btn.setVisible(paused)
-                self.queue_bar.show()
-            else:
-                self.queue_bar.hide()
+            self._queued_items = list(payload.get("items") or ())
+            self._queue_paused = bool(payload.get("paused", False))
+            self._sync_queue_bar()
         elif kind == "agreements_changed":
             self._update_agreements_bar(list(payload.get("agreements") or ()))
         elif kind == "session_updated":

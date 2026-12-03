@@ -196,16 +196,24 @@ def run_selfcheck(
                     res = engine.run_turn(
                         engine_config,
                         EngineTurnRequest(
-                            prompt="Self-check: confirm you can read the dashboard state and reply with a one-line status.",
+                            prompt="Self-check: call get_dashboard_state(section='summary') and reply with a concise one-line status.",
+                            system_prompt=(
+                                "You are running a quick read-only dashboard self-check. "
+                                "Call get_dashboard_state via MCP and reply with a single short status line."
+                            ),
                             thread_id=None,
                             mcp_servers=endpoints,
+                            known_mcp_tools=server.all_tool_names(),
                             read_only=True,
                             idle_timeout_s=60.0,
                         ),
                     )
                     isolated_thread[0] = res.thread_id
                     if res.stopped or not res.text.strip():
-                        return False, "Agent returned empty or stopped reply."
+                        return (
+                            False,
+                            f"Agent returned empty or stopped reply (stopped={res.stopped}, text_len={len(res.text)}).",
+                        )
                     return True, f"Read-only turn succeeded ({len(res.text)} chars)."
 
                 turn_ok = _record("cli_readonly_turn", _check_turn)

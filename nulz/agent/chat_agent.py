@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 import re
 import threading
@@ -87,14 +88,22 @@ def _clean_session_title(raw: str, *, max_len: int = 56) -> str:
     return (cut or single[:max_len].strip()) + "..."
 
 
-def _heuristic_title(text: str) -> str | None:
-    """Derive a temporary word-boundary title from the first substantive user prompt."""
+def _is_substantive_prompt(text: str) -> bool:
+    """Return True if a user prompt carries a real task rather than a trivial greeting/ack."""
     cleaned = " ".join((text or "").splitlines()).strip()
     if not cleaned:
-        return None
+        return False
     low = cleaned.strip(" !?.:;,").lower()
     if low in _TRIVIAL_OPENERS or len(low) < 8:
+        return False
+    return True
+
+
+def _heuristic_title(text: str) -> str | None:
+    """Derive a fallback word-boundary title from the first substantive user prompt."""
+    if not _is_substantive_prompt(text):
         return None
+    cleaned = " ".join((text or "").splitlines()).strip()
     return _clean_session_title(cleaned, max_len=44) or None
 
 
@@ -138,7 +147,19 @@ class ChatQueue:
 
     def set_paused(self, paused: bool) -> None:
         with self._lock:
-            self._paused = bool(paused)
+            self._paused = bool(paused) and bool(self._items)
+
+    def has_items(self) -> bool:
+        with self._lock:
+            return bool(self._items)
+
+    def pause_if_non_empty(self) -> bool:
+        with self._lock:
+            if self._items:
+                self._paused = True
+                return True
+            self._paused = False
+            return False
 
     def enqueue(self, item: QueuedMessage) -> bool:
         with self._lock:
@@ -160,13 +181,18 @@ class ChatQueue:
         with self._lock:
             if self._paused or not self._items:
                 return None
-            return self._items.popleft()
+            nxt = self._items.popleft()
+            if not self._items:
+                self._paused = False
+            return nxt
 
     def remove(self, client_message_id: str) -> bool:
         with self._lock:
             kept = deque(m for m in self._items if m.client_message_id != client_message_id)
             removed = len(kept) != len(self._items)
             self._items = kept
+            if not self._items:
+                self._paused = False
             return removed
 
     def clear(self) -> int:
@@ -212,6 +238,8 @@ class ChatAgent:
         self._queue = ChatQueue()
         self._model_catalog_cache: dict[str, ModelCatalog] = {}
         self._auto_title_inflight: set[str] = set()
+        self._pending_question_requests: dict[str, QuestionRequest] = {}
+        self._active_turn_qa_recorder: Callable[[dict[str, Any]], None] | None = None
 
         # Load most recent session or create an initial empty session.
         existing = self.store.list_sessions()
@@ -342,11 +370,45 @@ class ChatAgent:
     def _on_question_asked(self, req: QuestionRequest) -> None:
         with self._lock:
             self._status_before_question = self._status
+            self._pending_question_requests[req.request_id] = req
         self._set_status("waiting_question", req.title or "Waiting for operator answer")
         self._emit("question_asked", req.to_dict())
 
     def _on_question_resolved(self, resp: QuestionResponse) -> None:
-        self._emit("question_resolved", resp.to_dict())
+        with self._lock:
+            req = self._pending_question_requests.pop(resp.request_id, None)
+            qa_recorder = self._active_turn_qa_recorder
+        if req is not None:
+            items = [
+                {
+                    "header": q.header,
+                    "question": q.question,
+                    "answer": resp.answers.get(q.header or f"q{idx}", ""),
+                }
+                for idx, q in enumerate(req.questions)
+            ]
+            qa_title = req.title
+        else:
+            items = [
+                {"header": str(k), "question": str(k), "answer": v}
+                for k, v in resp.answers.items()
+            ]
+            qa_title = ""
+        qa_part: dict[str, Any] = {
+            "type": "question_answer",
+            "request_id": resp.request_id,
+            "title": qa_title,
+            "cancelled": bool(resp.cancelled),
+            "items": items,
+        }
+        if qa_recorder is not None:
+            try:
+                qa_recorder(qa_part)
+            except Exception:
+                pass
+        payload = resp.to_dict()
+        payload["qa"] = qa_part
+        self._emit("question_resolved", payload)
         if self.status == "waiting_question":
             with self._lock:
                 prev = self._status_before_question
@@ -355,6 +417,70 @@ class ChatAgent:
     def _on_agreements_changed(self, session_id: str, agreements: list[SessionAgreement]) -> None:
         if session_id == self._active_session_id:
             self._emit("agreements_changed", {"agreements": [a.to_dict() for a in agreements]})
+
+    # --- UI Agreements CRUD ---
+
+    def list_agreements(self, *, include_revoked: bool = True) -> list[SessionAgreement]:
+        meta = self.active_metadata()
+        if include_revoked:
+            return list(meta.agreements)
+        return [a for a in meta.agreements if a.status == "active"]
+
+    def create_agreement(self, title: str, detail: str) -> SessionAgreement:
+        sid = self.active_session_id
+        meta = self.store.load_metadata(sid)
+        now = time.time()
+        agr = SessionAgreement(
+            id=new_agent_id("agr"),
+            title=title.strip(),
+            detail=detail.strip(),
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+        meta.agreements.append(agr)
+        self.store.save_metadata(meta)
+        self._on_agreements_changed(sid, list(meta.agreements))
+        return agr
+
+    def update_agreement(
+        self,
+        agreement_id: str,
+        *,
+        title: str | None = None,
+        detail: str | None = None,
+        status: str | None = None,
+    ) -> SessionAgreement | None:
+        sid = self.active_session_id
+        meta = self.store.load_metadata(sid)
+        for idx, cur in enumerate(meta.agreements):
+            if cur.id == agreement_id:
+                new_status = cur.status
+                if status in ("active", "revoked"):
+                    new_status = status  # type: ignore[assignment]
+                updated = replace(
+                    cur,
+                    title=(title.strip() if title is not None and title.strip() else cur.title),
+                    detail=(detail.strip() if detail is not None and detail.strip() else cur.detail),
+                    status=new_status,
+                    updated_at=time.time(),
+                )
+                meta.agreements[idx] = updated
+                self.store.save_metadata(meta)
+                self._on_agreements_changed(sid, list(meta.agreements))
+                return updated
+        return None
+
+    def delete_agreement(self, agreement_id: str) -> bool:
+        sid = self.active_session_id
+        meta = self.store.load_metadata(sid)
+        before = len(meta.agreements)
+        meta.agreements = [a for a in meta.agreements if a.id != agreement_id]
+        if len(meta.agreements) == before:
+            return False
+        self.store.save_metadata(meta)
+        self._on_agreements_changed(sid, list(meta.agreements))
+        return True
 
     def _on_title_changed(self, session_id: str, title: str) -> None:
         self._emit("session_updated", {"session_id": session_id, "title": title})
@@ -380,6 +506,8 @@ class ChatAgent:
 
         def _worker() -> None:
             temp_engine: AgentEngine | None = None
+            candidate = ""
+            first_substantive = ""
             try:
                 meta = self.store.load_metadata(session_id)
                 if meta.title_source in {"auto_model", "user"}:
@@ -390,14 +518,19 @@ class ChatAgent:
                     if msg.role not in {"user", "assistant"}:
                         continue
                     snippet = " ".join((msg.text or "").split())[:240]
+                    if msg.role == "user" and not first_substantive and _is_substantive_prompt(snippet):
+                        first_substantive = snippet
                     if snippet:
                         excerpt_lines.append(f"{msg.role}: {snippet}")
                 if not excerpt_lines:
                     return
                 title_prompt = (
-                    "Generate a concise 3-6 word session title summarizing the goal of this "
-                    "conversation in the user's language. Return ONLY the plain title text "
-                    "(no quotes, no markdown, no trailing period).\n\n"
+                    "Generate a concise 2-5 word noun-phrase topic title summarizing the goal "
+                    "of this conversation in the user's language. Use a crisp topic name like "
+                    "'Настройка карты 1', 'Виртуальный канал STFT', or 'Проверка UDS-запроса' "
+                    "(do NOT copy the user's imperative prompt phrasing like 'Настрой мне...' "
+                    "or 'Создай...'). Return ONLY the plain title text with no quotes, "
+                    "no markdown, and no trailing period.\n\n"
                     + "\n".join(excerpt_lines)
                 )
                 temp_engine = self._engine_factory(cfg.engine)
@@ -405,7 +538,10 @@ class ChatAgent:
                     cfg,
                     EngineTurnRequest(
                         prompt=title_prompt,
-                        system_prompt="You produce short 3-6 word titles only. Do not call tools.",
+                        system_prompt=(
+                            "You produce short 2-5 word noun-phrase topic titles only. "
+                            "Do not call tools."
+                        ),
                         thread_id=None,
                         mcp_servers=(),
                         read_only=True,
@@ -413,18 +549,31 @@ class ChatAgent:
                     ),
                 )
                 candidate = _clean_session_title(res.text, max_len=56)
-                if not candidate:
-                    return
-                latest = self.store.load_metadata(session_id)
-                if latest.title_source in {"auto_model", "user"}:
-                    return
-                latest.title = candidate
-                latest.title_source = "auto_model"
-                self.store.save_metadata(latest)
-                self._emit("session_updated", {"session_id": session_id, "title": candidate})
+                if candidate:
+                    latest = self.store.load_metadata(session_id)
+                    if latest.title_source not in {"auto_model", "user"}:
+                        latest.title = candidate
+                        latest.title_source = "auto_model"
+                        self.store.save_metadata(latest)
+                        self._emit("session_updated", {"session_id": session_id, "title": candidate})
             except Exception:
                 pass
             finally:
+                if not candidate and first_substantive:
+                    try:
+                        latest = self.store.load_metadata(session_id)
+                        if latest.title_source == "default":
+                            fallback = _heuristic_title(first_substantive)
+                            if fallback:
+                                latest.title = fallback
+                                latest.title_source = "heuristic"
+                                self.store.save_metadata(latest)
+                                self._emit(
+                                    "session_updated",
+                                    {"session_id": session_id, "title": fallback},
+                                )
+                    except Exception:
+                        pass
                 if temp_engine is not None:
                     try:
                         temp_engine.close()
@@ -590,23 +739,62 @@ class ChatAgent:
                 self._emit("error", {"error": err})
                 return {"accepted": False, "error": err, "preserve_draft": True}
             if cmd == "/compact":
+                if not blocking:
+                    self._set_status("compacting", "Compacting conversation context")
+
+                def _compact_and_drain() -> None:
+                    res = self._run_compact(emit_idle_after=False)
+                    if res.ok:
+                        self._drain_queue_from_worker(allow_auto_title=not blocking)
+                        if self.status != "error":
+                            self._set_status("idle")
+                    else:
+                        self._queue.pause_if_non_empty()
+                        self._emit_queue()
+
                 return self._launch_background(
-                    lambda: self._run_compact(), blocking=blocking, preserve_draft=True
+                    _compact_and_drain, blocking=blocking, preserve_draft=True
                 )
             if cmd == "/selfcheck":
                 full = arg.lower() == "full"
+                if not blocking:
+                    self._set_status("running", "Running /selfcheck")
+
+                def _selfcheck_and_drain() -> None:
+                    self._run_selfcheck(full=full, emit_idle_after=False)
+                    self._drain_queue_from_worker(allow_auto_title=not blocking)
+                    if self.status != "error":
+                        self._set_status("idle")
+
                 return self._launch_background(
-                    lambda: self._run_selfcheck(full=full), blocking=blocking, preserve_draft=True
+                    _selfcheck_and_drain, blocking=blocking, preserve_draft=True
                 )
             if cmd == "/debug":
                 question = arg or "Inspect current dashboard state, protocol health, and any errors."
-                return self._launch_background(
-                    lambda: self._execute_turn(
+                if not blocking:
+                    self._set_status("running", "Starting agent turn")
+
+                def _debug_and_drain() -> None:
+                    ok = self._execute_turn(
                         question,
                         attachments=tuple(attachments),
                         read_only=True,
                         isolated_thread=True,
-                    ),
+                        allow_auto_title=not blocking,
+                        emit_idle_on_finish=False,
+                    )
+                    if ok:
+                        self._drain_queue_from_worker(allow_auto_title=not blocking)
+                        if self.status != "error":
+                            self._set_status("idle")
+                    else:
+                        self._queue.pause_if_non_empty()
+                        self._emit_queue()
+                        if self.status != "error":
+                            self._set_status("idle")
+
+                return self._launch_background(
+                    _debug_and_drain,
                     blocking=blocking,
                 )
 
@@ -618,12 +806,20 @@ class ChatAgent:
         )
         if self.is_busy:
             added = self._queue.enqueue(item)
+            if self.status != "stopping":
+                self._queue.set_paused(False)
             self._emit_queue()
+            # Guard against the narrow race where the active worker went idle right as we enqueued.
+            if added and not self.is_busy:
+                self.resume_queue(blocking=blocking)
+                return {"accepted": True, "queued": False, "client_message_id": msg_id}
             return {"accepted": added, "queued": True, "client_message_id": msg_id}
 
         if not self._queue.mark_seen(msg_id):
             return {"accepted": False, "duplicate": True, "client_message_id": msg_id}
 
+        if not blocking:
+            self._set_status("running", "Starting agent turn")
         return self._launch_background(
             lambda: self._run_turn_and_drain(item, allow_auto_title=not blocking),
             blocking=blocking,
@@ -638,6 +834,8 @@ class ChatAgent:
         if nxt is None:
             return False
         self._emit_queue()
+        if not blocking:
+            self._set_status("running", "Starting agent turn")
         self._launch_background(
             lambda: self._run_turn_and_drain(nxt, allow_auto_title=not blocking),
             blocking=blocking,
@@ -678,26 +876,48 @@ class ChatAgent:
         worker.start()
         return {"accepted": True, "preserve_draft": preserve_draft}
 
-    def _run_turn_and_drain(
-        self, first: QueuedMessage, *, allow_auto_title: bool = True
-    ) -> None:
-        current: QueuedMessage | None = first
-        while current is not None:
+    def _drain_queue_from_worker(self, *, allow_auto_title: bool = True) -> None:
+        """Drain remaining queued messages sequentially on the active worker thread."""
+        while True:
+            nxt = self._queue.pop_next()
+            if nxt is None:
+                return
+            self._emit_queue()
             ok = self._execute_turn(
-                current.text,
-                attachments=current.attachments,
-                client_message_id=current.client_message_id,
+                nxt.text,
+                attachments=nxt.attachments,
+                client_message_id=nxt.client_message_id,
                 read_only=False,
                 isolated_thread=False,
                 allow_auto_title=allow_auto_title,
+                emit_idle_on_finish=False,
             )
             if not ok:
-                self._queue.set_paused(True)
+                self._queue.pause_if_non_empty()
                 self._emit_queue()
                 return
-            current = self._queue.pop_next()
-            if current is not None:
-                self._emit_queue()
+
+    def _run_turn_and_drain(
+        self, first: QueuedMessage, *, allow_auto_title: bool = True
+    ) -> None:
+        ok = self._execute_turn(
+            first.text,
+            attachments=first.attachments,
+            client_message_id=first.client_message_id,
+            read_only=False,
+            isolated_thread=False,
+            allow_auto_title=allow_auto_title,
+            emit_idle_on_finish=False,
+        )
+        if not ok:
+            self._queue.pause_if_non_empty()
+            self._emit_queue()
+            if self.status != "error":
+                self._set_status("idle")
+            return
+        self._drain_queue_from_worker(allow_auto_title=allow_auto_title)
+        if self.status != "error":
+            self._set_status("idle")
 
     def _execute_turn(
         self,
@@ -708,6 +928,7 @@ class ChatAgent:
         read_only: bool = False,
         isolated_thread: bool = False,
         allow_auto_title: bool = True,
+        emit_idle_on_finish: bool = True,
     ) -> bool:
         self._cancel_requested.clear()
         sid = self.active_session_id
@@ -734,17 +955,13 @@ class ChatAgent:
             metadata={"read_only": read_only},
         )
         self.store.append_message(sid, user_msg)
-        if meta.title_source == "default" and text:
-            candidate = _heuristic_title(text)
-            if candidate:
-                meta.title = candidate
-                meta.title_source = "heuristic"
-                self.store.save_metadata(meta)
-        user_turns = sum(1 for m in self.store.load_messages(sid) if m.role == "user")
+        all_user_msgs = [m for m in self.store.load_messages(sid) if m.role == "user"]
+        user_turns = len(all_user_msgs)
+        has_substantive_prompt = _is_substantive_prompt(text) or any(
+            _is_substantive_prompt(m.text) for m in all_user_msgs
+        )
         title_needed = (
-            not read_only
-            and not isolated_thread
-            and user_turns >= 2
+            has_substantive_prompt
             and meta.title_source not in {"auto_model", "user"}
         )
         self._emit("message_added", user_msg.to_dict())
@@ -753,6 +970,13 @@ class ChatAgent:
         activities: list[ToolActivityRecord] = []
         turn_parts: list[dict[str, Any]] = []
         parts_lock = threading.Lock()
+
+        def _record_qa_part(qa_part: dict[str, Any]) -> None:
+            with parts_lock:
+                turn_parts.append(dict(qa_part))
+
+        with self._lock:
+            self._active_turn_qa_recorder = _record_qa_part
         deactivate_grant: Callable[[], None] = lambda: None
         try:
             cfg = self._build_engine_config()
@@ -906,13 +1130,13 @@ class ChatAgent:
                     "context_usage": meta.context_usage.to_dict(),
                 },
             )
-            self._set_status("idle")
+            if emit_idle_on_finish:
+                self._set_status("idle")
             if (
                 allow_auto_title
                 and not result.stopped
-                and not read_only
-                and not isolated_thread
-                and user_turns in (2, 3)
+                and has_substantive_prompt
+                and user_turns <= 3
                 and meta.title_source not in {"auto_model", "user"}
             ):
                 self._schedule_auto_title(sid, cfg)
@@ -923,6 +1147,8 @@ class ChatAgent:
             self._set_status("error", err_text)
             return False
         finally:
+            with self._lock:
+                self._active_turn_qa_recorder = None
             try:
                 deactivate_grant()
             except Exception:
@@ -991,7 +1217,7 @@ class ChatAgent:
             except Exception:
                 pass
 
-    def _run_selfcheck(self, *, full: bool = False) -> SelfCheckReport:
+    def _run_selfcheck(self, *, full: bool = False, emit_idle_after: bool = True) -> SelfCheckReport:
         sid = self.active_session_id
         self._set_status("running", "Running /selfcheck")
         try:
@@ -1016,7 +1242,8 @@ class ChatAgent:
             )
             self.store.append_message(sid, msg)
             self._emit("message_added", msg.to_dict())
-            self._set_status("idle")
+            if emit_idle_after:
+                self._set_status("idle")
             return report
         except Exception as error:
             err_text = str(error) or type(error).__name__
@@ -1025,10 +1252,12 @@ class ChatAgent:
             return SelfCheckReport(ok=False, full=full, steps=())
 
     def stop(self) -> None:
+        was_busy = self.is_busy
         self._cancel_requested.set()
-        self._set_status("stopping", "Stopping active turn")
+        if was_busy:
+            self._set_status("stopping", "Stopping active turn")
         self.broker.cancel_all_questions()
-        self._queue.set_paused(True)
+        self._queue.pause_if_non_empty()
         self._emit_queue()
         with self._lock:
             engine = self._engine

@@ -1361,6 +1361,188 @@ def test_session_auto_titling_and_rename_locking(tmp_path: Path) -> None:
         assert payload["updated"] is False
         assert payload["reason"] == "user_locked"
         assert agent.active_metadata().title == "My Custom Session"
+
+        # New session with substantive Turn 1 requests model title immediately on Turn 1.
+        s2 = agent.create_session()
+        assert s2.title == "New Session"
+        agent.send_message("Настрой мне первую карту зажигания на ХХ", blocking=True)
+        assert '"session_title_needed":true' in seen_prompts[-1]
+        assert agent.active_metadata().title == "Rotational Idle Tuning Tab"
+        assert agent.active_metadata().title_source == "auto_model"
+    finally:
+        agent.close()
+        server.stop()
+
+
+def test_queue_autodrain_qa_persistence_agreements_crud_and_selfcheck_tools(tmp_path: Path) -> None:
+    """Regression: queue auto-drains after /debug & empty stop(), AUQ persists Q&A parts, UI agreements CRUD, /selfcheck passes known_mcp_tools."""
+    from urllib.request import Request, urlopen
+
+    from tools.can_dashboard.agent.engine import (
+        EngineTurnCallbacks,
+        EngineTurnRequest,
+        EngineTurnResult,
+    )
+    from tools.can_dashboard.agent.selfcheck import run_selfcheck
+    from tools.can_dashboard.agent.types import AgentEvent, ModelCatalog, ModelOption
+    from tools.can_dashboard.settings import AgentSettings
+
+    ctrl = DashboardController(settings_path=tmp_path / "settings_q.json")
+    ctrl.store_settings(agent=AgentSettings(engine="codex"))
+    bridge = HeadlessWorkbenchBridge(ctrl)
+    server = DashboardMcpServer(
+        bridge,
+        auth=AuthStore(config_dir=tmp_path / "cfg_q"),
+        port=0,
+        write_runtime_file=False,
+        auto_register_repo_proxies=False,
+    )
+    server.start()
+    store = SessionStore(tmp_path / "sessions_q")
+
+    first_turn_started = threading.Event()
+    release_first_turn = threading.Event()
+    prompts_seen: list[str] = []
+    known_tools_seen: list[frozenset[str]] = []
+
+    class _QueueAndQaEngine:
+        engine_name = "codex"
+
+        def list_models(self, config):
+            return ModelCatalog(
+                engine="codex",
+                models=(ModelOption(id="gpt-5-codex", name="GPT-5 Codex"),),
+                default_model="gpt-5-codex",
+            )
+
+        def run_turn(self, config, request: EngineTurnRequest, callbacks: EngineTurnCallbacks | None = None):
+            prompts_seen.append(request.prompt)
+            known_tools_seen.append(request.known_mcp_tools)
+            if "SLOW_DEBUG" in request.prompt:
+                first_turn_started.set()
+                release_first_turn.wait(timeout=5.0)
+                return EngineTurnResult(text="Debug done", thread_id="thr-q-1")
+            if "ASK_QA" in request.prompt and request.mcp_servers:
+                ep = request.mcp_servers[0]
+                req = Request(
+                    ep.url,
+                    data=json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "ask_user_question",
+                            "arguments": {
+                                "title": "STFT Config",
+                                "questions": [
+                                    {
+                                        "header": "Formula",
+                                        "question": "Use abs()?",
+                                        "options": [{"label": "Yes", "description": "abs(stft_b1 - stft_b2)"}],
+                                    }
+                                ],
+                            },
+                        },
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {ep.bearer_token}"},
+                )
+                with urlopen(req, timeout=5.0) as r:
+                    body = json.loads(r.read().decode("utf-8"))
+                    assert body["result"]["isError"] is False
+                return EngineTurnResult(text="Created channel", thread_id="thr-q-1")
+            return EngineTurnResult(text="OK", thread_id="thr-q-1")
+
+        def compact(self, *args, **kwargs):
+            raise NotImplementedError
+
+        def cancel(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    eng = _QueueAndQaEngine()
+    agent = ChatAgent(server, store=store, engine_factory=lambda _n: eng)
+    events: list[AgentEvent] = []
+    agent.subscribe(events.append)
+
+    try:
+        # 1. Calling stop() with empty queue must NOT poison future queued messages.
+        agent.stop()
+        assert agent._queue.paused is False
+
+        # 2. Queueing during /debug must auto-drain immediately after /debug finishes.
+        r1 = agent.send_message("/debug SLOW_DEBUG")
+        assert r1["accepted"] is True
+        assert first_turn_started.wait(timeout=3.0)
+        r2 = agent.send_message("Follow-up queued message")
+        assert r2["accepted"] is True and r2["queued"] is True
+        release_first_turn.set()
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if (
+                not agent.is_busy
+                and any("Follow-up queued message" in p for p in prompts_seen)
+                and not agent.queue_snapshot()[0]
+            ):
+                break
+            time.sleep(0.02)
+        assert any("Follow-up queued message" in p for p in prompts_seen), (
+            f"status={agent.status} queue={agent.queue_snapshot()} "
+            f"prompts={len(prompts_seen)} events={[(e.kind, e.payload) for e in events]}"
+        )
+        assert agent.queue_snapshot() == ([], False)
+
+        # 3. ask_user_question persists structured question_answer part in assistant_msg.parts
+        #    and includes 'qa' in question_resolved event.
+        events.clear()
+        t_qa = threading.Thread(
+            target=lambda: agent.send_message("ASK_QA please", blocking=True),
+            daemon=True,
+        )
+        t_qa.start()
+        deadline = time.monotonic() + 3.0
+        req_id = None
+        while time.monotonic() < deadline:
+            asked = [e for e in events if e.kind == "question_asked"]
+            if asked:
+                req_id = asked[-1].payload["request_id"]
+                break
+            time.sleep(0.01)
+        assert req_id is not None
+        assert agent.submit_question_answer(req_id, {"Formula": "Yes"}) is True
+        t_qa.join(timeout=5.0)
+
+        resolved_evs = [e for e in events if e.kind == "question_resolved"]
+        assert resolved_evs and resolved_evs[-1].payload["qa"]["title"] == "STFT Config"
+        assert resolved_evs[-1].payload["qa"]["items"][0]["answer"] == "Yes"
+
+        last_assistant = [m for m in agent.active_messages() if m.role == "assistant"][-1]
+        qa_parts = [p for p in last_assistant.parts if p.get("type") == "question_answer"]
+        assert len(qa_parts) == 1
+        assert qa_parts[0]["items"][0]["header"] == "Formula"
+        assert qa_parts[0]["items"][0]["answer"] == "Yes"
+
+        # 4. UI Agreements CRUD updates metadata and emits agreements_changed.
+        agr = agent.create_agreement("Keep Map 1 stock", "Never modify Map 1 cells.")
+        assert len(agent.list_agreements()) == 1
+        upd = agent.update_agreement(agr.id, title="Lock Map 1", status="revoked")
+        assert upd is not None and upd.title == "Lock Map 1" and upd.status == "revoked"
+        assert agent.list_agreements(include_revoked=False) == []
+        assert agent.delete_agreement(agr.id) is True
+        assert agent.list_agreements() == []
+
+        # 5. run_selfcheck passes server.all_tool_names() into known_mcp_tools.
+        known_tools_seen.clear()
+        report = run_selfcheck(
+            server,
+            engine=eng,
+            engine_config=agent._build_engine_config(),
+            full=False,
+        )
+        assert report.ok is True, report.to_dict()
+        assert known_tools_seen and "get_dashboard_state" in known_tools_seen[-1]
     finally:
         agent.close()
         server.stop()

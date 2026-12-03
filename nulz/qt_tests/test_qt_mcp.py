@@ -378,11 +378,35 @@ for line in sys.stdin:
         encoding="utf-8",
     )
 
-    # 1. Markdown renderer: GFM tables, headings h1..h6, checklists, blockquotes, hr, strike, links with spaces
-    html_out = render_markdown_html("Check **[Map](rom://0xD8005:Rotational Idle Enable)** & [5.2s](replay://5.2) <script>x</script>")
-    assert 'href="rom://0xD8005:Rotational%20Idle%20Enable"' in html_out
-    assert 'href="replay://5.2"' in html_out
+    # 1. Markdown renderer: GFM tables, headings h1..h6, checklists, blockquotes, hr, strike, authority-free rom:// links
+    from tools.can_dashboard.qt_ui.agent.markdown_view import (
+        decode_deeplink_target,
+        encode_deeplink_href,
+        toggle_markdown_task,
+    )
+
+    html_out = render_markdown_html(
+        "Check **[Map](rom://0xD8005:Rotational Idle Enable)**, "
+        "[Angle](<rom://0xD8016:Rotational Idle Map 2 Target RPM>), "
+        "[Paren](rom://0xD8006:Max Cut (Engineering)) & [5.2s](replay://5.2) <script>x</script>"
+    )
+    assert "0xD8005%3ARotational%20Idle%20Enable" in html_out
+    assert "0xD8016%3ARotational%20Idle%20Map%202%20Target%20RPM" in html_out
+    assert "0xD8006%3AMax%20Cut%20%28Engineering%29" in html_out
+    assert 'href="replay:?t=5.2"' in html_out
     assert "<script>" not in html_out
+
+    # Regression: QUrl must never convert hex ROM prefix 0xD8005 into IPv4 0.13.128.5!
+    encoded_rom = encode_deeplink_href("rom://0xD8005:Rotational%20Idle%20Enable%20by%20Map")
+    q_rom = QUrl(encoded_rom)
+    assert decode_deeplink_target(q_rom.toString()) == ("rom", "0xD8005:Rotational Idle Enable by Map")
+    assert decode_deeplink_target(QUrl(encode_deeplink_href("replay://14.82")).toString()) == ("replay", "14.82")
+
+    # Task toggle helper flips checkboxes outside code fences only
+    toggled = toggle_markdown_task("```\n- [ ] fenced\n```\n- [ ] first\n- [x] second\n", 0)
+    assert "- [ ] fenced" in toggled
+    assert "- [x] first" in toggled
+    assert "- [x] second" in toggled
 
     rich_md = (
         "#### Subheading\n\n"
@@ -695,6 +719,7 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
         assert rom_plugin.tree_dock.search_input.height() == rom_plugin.tree_dock.modified_only_btn.height() == 26
 
         # Note widget card: preview GFM + embedded image + inline edit mode + WidgetEditorDialog
+        from PySide6.QtCore import QUrl
         from PySide6.QtGui import QImage
         from tools.can_dashboard.qt_ui.dialogs.widget_editor import WidgetEditorDialog
         from tools.can_dashboard.qt_ui.widgets.note import NoteWidgetCard, encode_qimage_to_note_entry
@@ -722,12 +747,76 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
             assert "note-img://" in note_card.viewer.toHtml()
             note_card.set_edit_mode(True)
             assert note_card.is_editing is True
-            note_card.editor.setPlainText("## Updated\n- [x] Ready")
+            note_card.editor.setPlainText("## Updated\n- [ ] First check\n- [x] Ready")
             note_card.set_edit_mode(False)
             assert note_card.is_editing is False
-            assert note_card.spec.options["markdown"] == "## Updated\n- [x] Ready"
+            assert note_card.spec.options["markdown"] == "## Updated\n- [ ] First check\n- [x] Ready"
+            assert 'href="note-task:0"' in note_card.viewer.toHtml()
+            # Clicking interactive task checkbox toggles [ ] -> [x] and persists in spec.options
+            note_card._on_link_clicked(QUrl("note-task:0"))
+            assert "- [x] First check" in note_card.spec.options["markdown"]
+            note_card._on_link_clicked(QUrl("note-task:0"))
+            assert "- [ ] First check" in note_card.spec.options["markdown"]
         finally:
             note_card.close()
+
+        # Regression: _WorkGroupWidget distinguishes Working vs Thinking and deduplicates running->done tools,
+        # _QuestionSummaryCard renders persisted Q&A, and AgreementsDialog updates compact agreements_btn.
+        from tools.can_dashboard.agent.types import ChatMessage, ToolActivityRecord
+        from tools.can_dashboard.qt_ui.agent.agreements_dialog import AgreementsDialog
+        from tools.can_dashboard.qt_ui.agent.chat_dock import _QuestionSummaryCard, _WorkGroupWidget
+
+        wg = _WorkGroupWidget(working=True, theme=window.theme, parent=window)
+        try:
+            wg.append_thinking("Analyzing load...")
+            assert wg.header_btn.text() == "Thinking..."
+            wg.add_tool_activity(ToolActivityRecord(tool="read_rom_table", label="read", status="running"))
+            assert wg.header_btn.text().startswith("Working · 1 tool")
+            wg.add_tool_activity(ToolActivityRecord(tool="read_rom_table", label="read", status="done", duration_ms=15))
+            assert wg.header_btn.text() == "Working · 1 tool (15 ms)..."
+            wg.append_thinking("Summarizing results...")
+            assert wg.header_btn.text() == "Thinking · 1 tool (15 ms)..."
+            wg.set_working(False)
+            assert wg.header_btn.text() == "Worked · 1 tool (15 ms)"
+        finally:
+            wg.close()
+
+        dock_p = agent_plugin.chat_dock
+        qa_msg = ChatMessage(
+            id="m-qa-1",
+            role="assistant",
+            text="Done.",
+            parts=(
+                {
+                    "type": "question_answer",
+                    "request_id": "q-1",
+                    "title": "STFT Options",
+                    "cancelled": False,
+                    "items": [{"header": "Mode", "question": "Use abs?", "answer": "Yes"}],
+                },
+                {"type": "text", "text": "Done."},
+            ),
+        )
+        dock_p._append_message(qa_msg)
+        qt_app.processEvents()
+        feed_widgets = [
+            dock_p._feed_layout.itemAt(i).widget()
+            for i in range(dock_p._feed_layout.count())
+        ]
+        assert any(isinstance(w, _QuestionSummaryCard) for w in feed_widgets)
+
+        # AgreementsDialog CRUD + compact agreements_btn pill
+        assert dock_p.agreements_btn.isHidden()
+        agr_dlg = AgreementsDialog(agent_plugin.chat_agent, theme=window.theme, parent=window)
+        try:
+            agr_dlg.title_edit.setText("Lock Map 1")
+            agr_dlg.detail_edit.setPlainText("Do not edit Map 1 tables.")
+            agr_dlg._on_save()
+            qt_app.processEvents()
+            assert not dock_p.agreements_btn.isHidden()
+            assert dock_p.agreements_btn.text() == "Agreements (1)"
+        finally:
+            agr_dlg.close()
 
         note_dlg = WidgetEditorDialog(
             widget=note_spec,
