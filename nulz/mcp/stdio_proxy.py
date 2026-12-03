@@ -12,6 +12,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+from tools.can_dashboard import PRODUCT_NAME
 from tools.can_dashboard.mcp.grants import (
     MCP_TOKEN_ENV,
     MCP_URL_ENV,
@@ -39,7 +40,7 @@ def resolve_stdio_target(
             raw_token = disc_token
     if not raw_url:
         raise RuntimeError(
-            "VQ CAN Telemetry MCP server is not running (no runtime file found and "
+            f"{PRODUCT_NAME} MCP server is not running (no runtime file found and "
             f"{MCP_URL_ENV} is unset). Launch the dashboard first."
         )
     if not raw_token:
@@ -107,7 +108,7 @@ def forward_jsonrpc_message(
         return _jsonrpc_error(
             ident,
             -32001,
-            f"Cannot connect to running VQ CAN Telemetry MCP server at {endpoint}: {error.reason}",
+            f"Cannot connect to running {PRODUCT_NAME} MCP server at {endpoint}: {error.reason}",
         )
 
 

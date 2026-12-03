@@ -7,7 +7,7 @@ import json
 import time
 from typing import Any, Callable
 
-from tools.can_dashboard import __version__
+from tools.can_dashboard import PRODUCT_NAME, PRODUCT_SLUG, __version__
 from tools.can_dashboard.mcp.errors import McpToolError, SafetyDeniedError, ValidationError
 from tools.can_dashboard.mcp.grants import ActivityListener, ToolActivity
 
@@ -18,7 +18,7 @@ SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
 )
 
 SERVER_INSTRUCTIONS = (
-    "VQ CAN Telemetry dashboard MCP server. Provides live and replay telemetry "
+    f"{PRODUCT_NAME} dashboard MCP server. Provides live and replay telemetry "
     "inspection, raw CAN bus monitoring, event/acceleration analytics, virtual "
     "channels, ROM calibration tables and live tracker state, and workbench UI "
     "state. Large responses return immutable paginated JSON snapshots with "
@@ -146,7 +146,7 @@ class McpProtocolHandler:
         self,
         registry: ToolRegistry,
         *,
-        server_name: str = "vq-can-telemetry",
+        server_name: str = PRODUCT_SLUG,
         server_version: str = __version__,
         instructions: str = SERVER_INSTRUCTIONS,
     ) -> None:

@@ -1,4 +1,4 @@
-"""Loopback-only Streamable HTTP MCP server for VQ CAN Telemetry."""
+"""Loopback-only Streamable HTTP MCP server for the CAN telemetry dashboard."""
 
 from __future__ import annotations
 
