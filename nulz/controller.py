@@ -91,6 +91,7 @@ from tools.can_dashboard.model import (
     FrameRecord,
     SnapshotRecord,
 )
+from tools.can_dashboard.raw_bus import RawBusMonitor
 from tools.can_dashboard.raw_log import BusRecording
 from tools.can_dashboard.recording import (
     FieldBinding,
@@ -305,6 +306,7 @@ class DashboardController(
         self.recorder: AsyncMlgWriter | TelemetryMlgRecorder | None = None
         self.recording_clock: FrameClock | None = None
         self.bus_recording = BusRecording()
+        self.raw_bus_monitor = RawBusMonitor()
         self.record_status = "MLG: idle"
         self.raw_record_status = "TRC: idle" if self.settings.record_trc else "TRC: off"
 
@@ -704,8 +706,22 @@ class DashboardController(
         def capture(frame: FrameRecord) -> FrameRecord:
             if generation != self.generation:
                 return frame
+            self.raw_bus_monitor.record_frame(frame, direction="rx")
             return self.bus_recording.capture(frame)
 
+        def record_tx(request, sent_at: float) -> None:
+            if generation != self.generation:
+                return
+            self.raw_bus_monitor.record_raw(
+                arbitration_id=request.can_id,
+                data=request.payload,
+                timestamp=sent_at,
+                received_monotonic=sent_at,
+                is_extended_id=bool(getattr(request, "is_extended_id", False)),
+                direction="tx",
+            )
+
+        capture.record_tx = record_tx  # type: ignore[attr-defined]
         return capture
 
     def source_is_active(self, *, has_player: bool | None = None) -> bool:
@@ -737,6 +753,7 @@ class DashboardController(
         else:
             self.stop_recording()
         self.player = None
+        self.raw_bus_monitor.clear()
         self._pending_seek = None
         self._loop_start_cache = None
         if on_clear_player is not None:

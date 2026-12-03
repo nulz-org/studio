@@ -37,6 +37,13 @@ class DriverCheck:
 
 
 @dataclass(frozen=True)
+class McpStdioProxy:
+    """Forward MCP JSON-RPC over stdin/stdout to the running local HTTP MCP server."""
+
+    config_dir: Path | None = None
+
+
+@dataclass(frozen=True)
 class RecoverRecording:
     """Recover the validated prefix of an unfinished MLVLG file without a GUI."""
 
@@ -99,11 +106,12 @@ class LaunchDashboard:
         )
 
 
-LaunchPlan = DriverCheck | RecoverRecording | LaunchDashboard
+LaunchPlan = DriverCheck | McpStdioProxy | RecoverRecording | LaunchDashboard
 
 
 class CliServices(Protocol):
     def check_pcan_driver(self) -> None: ...
+    def run_mcp_stdio(self, config_dir: Path | None) -> int: ...
     def recover(self, source: Path, output: Path) -> RecoverySummary: ...
     def configure_log(self, path: Path) -> None: ...
     def write_stdout(self, text: str) -> None: ...
@@ -114,6 +122,11 @@ class DefaultCliServices:
         from tools.can_dashboard.sources import _check_pcan_driver
 
         _check_pcan_driver()
+
+    def run_mcp_stdio(self, config_dir: Path | None) -> int:
+        from tools.can_dashboard.mcp.stdio_proxy import run_stdio_proxy
+
+        return run_stdio_proxy(config_dir=config_dir)
 
     def recover(self, source: Path, output: Path) -> RecoverySummary:
         return recover_recording(source, output)
@@ -234,6 +247,11 @@ def build_parser(
         help="send live engineering values to this UDP endpoint in this run, "
         "whatever the stored feed setting says",
     )
+    parser.add_argument(
+        "--mcp-stdio",
+        action="store_true",
+        help="proxy MCP JSON-RPC over stdin/stdout to the running dashboard HTTP MCP server",
+    )
     return parser
 
 
@@ -250,6 +268,20 @@ def parse_cli(
         description=description,
     )
     args = parser.parse_args(argv)
+    if args.mcp_stdio:
+        if (
+            args.recover_recording is not None
+            or args.recovery_output is not None
+            or args.record is not None
+            or args.replay is not None
+            or args.demo
+            or args.publish_udp is not None
+            or args.pcan_driver_check
+            or args.smoke_test
+        ):
+            parser.error("--mcp-stdio cannot be combined with live, replay, recovery, or diagnostic modes")
+        config_dir = args.settings.parent if args.settings is not None else None
+        return McpStdioProxy(config_dir=config_dir)
     if (args.recover_recording is None) != (args.recovery_output is None):
         parser.error("--recover-recording and --recovery-output are required together")
     if args.recover_recording is not None and (
@@ -367,6 +399,11 @@ def run_plan(
     if isinstance(plan, DriverCheck):
         active_services.check_pcan_driver()
         return 0
+    if isinstance(plan, McpStdioProxy):
+        try:
+            return active_services.run_mcp_stdio(plan.config_dir)
+        except RuntimeError as error:
+            raise SystemExit(str(error)) from error
     if plan.log_file is not None:
         active_services.configure_log(plan.log_file)
     if isinstance(plan, RecoverRecording):

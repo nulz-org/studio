@@ -334,6 +334,7 @@ def _send_control_requests(
     emit,
     pacing=None,
     gate_holder: GateHolder | None = None,
+    tx_observer=None,
 ):
     """Send the queued control frames in order, each no sooner than its
     spacing after the previous frame; a request whose spacing has not
@@ -419,6 +420,11 @@ def _send_control_requests(
                 bus.send(message, timeout=0.1)
                 sent_at = pacing.clock()
                 pacing.last_sent = sent_at
+                if tx_observer is not None:
+                    try:
+                        tx_observer(request, sent_at)
+                    except Exception:
+                        pass
             except Exception as error:
                 if request.command == IDENTIFY_ECU:
                     emit(EcuIdentity(
@@ -594,6 +600,7 @@ def _run_pcan(
         else None
     )
     post_frames = getattr(emit, "post_frames", None)
+    tx_observer = getattr(capture, "record_tx", None)
     is_mailbox = isinstance(control_requests, ControlMailbox)
     monotonic = time.monotonic
     batch: list[FrameRecord] = []
@@ -613,6 +620,7 @@ def _run_pcan(
                 emit,
                 pacing,
                 gate_holder=gate_holder,
+                tx_observer=tx_observer,
             )
             try:
                 message = recv_bus(timeout=pacing.wait(0.1))

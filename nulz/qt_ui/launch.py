@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QApplication
 from tools.can_dashboard import PRODUCT_NAME, __version__
 from tools.can_dashboard import cli as dashboard_cli
 from tools.can_dashboard import logfile as dashboard_log
+from tools.can_dashboard.qt_ui.agent import install_agent_plugin
 from tools.can_dashboard.qt_ui.rom import install_rom_plugin
 from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
 
@@ -79,6 +80,7 @@ def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
 
     window = DashboardMainWindow(plan)
     install_rom_plugin(window)
+    install_agent_plugin(window)
     signal_poll = _install_close_signals(app, window)
 
     try:

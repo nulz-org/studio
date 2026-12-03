@@ -37,6 +37,18 @@ THEME_ALIASES = {"light": "day"}
 DEFAULT_THEME = "dark"
 UI_RATES = (10, 20, 30, 60)
 DEFAULT_UI_RATE = 60
+DEFAULT_MCP_PORT = 47821
+AGENT_ENGINES: tuple[str, ...] = (
+    "codex",
+    "claude",
+    "antigravity",
+    "cursor",
+    "opencode",
+    "kimi",
+)
+MCP_SCOPES: tuple[str, ...] = ("inherit_harness", "dashboard_only")
+CLI_TOOL_POLICIES: tuple[str, ...] = ("read_only", "full", "mcp_only")
+ROM_EDIT_POLICIES: tuple[str, ...] = ("direct_in_memory", "confirm")
 HERO_LIMIT = 12
 FILE_NAME = "settings.json"
 DEFAULT_DOCK_WIDTHS: dict[str, int] = {"channels": 244}
@@ -144,6 +156,27 @@ class FeedSettings:
 
 
 @dataclass(frozen=True)
+class AgentSettings:
+    """Persistent non-secret MCP server and embedded agent preferences."""
+
+    mcp_auto_start: bool = True
+    mcp_port: int = DEFAULT_MCP_PORT
+    engine: str = ""
+    cli_paths: dict[str, str] = field(default_factory=dict)
+    model: str = ""
+    effort: str = ""
+    fast: bool = False
+    model_parameters: dict[str, str] = field(default_factory=dict)
+    mcp_scope: str = "inherit_harness"
+    cli_tool_policy: str = "read_only"
+    rom_edit_policy: str = "direct_in_memory"
+    auto_compact: bool = False
+    repo_root: str = ""
+    expose_vq_kb: bool = True
+    expose_vq_consult: bool = True
+
+
+@dataclass(frozen=True)
 class Settings:
     theme: str = DEFAULT_THEME
     hero: tuple[str, ...] = ()
@@ -171,6 +204,8 @@ class Settings:
     last_dirs: dict[str, str] = field(default_factory=dict)
     # Optional HUD showing live FPS and frame-time sparkline.
     show_fps_overlay: bool = False
+    # Local MCP server and embedded chat-agent configuration (never holds auth tokens).
+    agent: AgentSettings = field(default_factory=AgentSettings)
 
 
 def default_logs_dir(
@@ -308,6 +343,70 @@ def normalize_feed(document):
     )
 
 
+def normalize_agent(document: Any) -> AgentSettings:
+    """Build non-secret AgentSettings from a decoded JSON value of any shape."""
+    defaults = AgentSettings()
+    if not isinstance(document, Mapping):
+        return defaults
+    port = document.get("mcp_port")
+    if type(port) is not int or not 0 <= port <= 0xFFFF:
+        port = defaults.mcp_port
+    engine = document.get("engine")
+    if not isinstance(engine, str) or engine not in AGENT_ENGINES:
+        engine = ""
+    cli_paths: dict[str, str] = {}
+    raw_paths = document.get("cli_paths")
+    if isinstance(raw_paths, Mapping):
+        for key, val in raw_paths.items():
+            if isinstance(key, str) and key in AGENT_ENGINES:
+                cleaned = normalize_path_str(val)
+                if cleaned:
+                    cli_paths[key] = cleaned
+    model = document.get("model")
+    model = model.strip()[:200] if isinstance(model, str) else ""
+    effort = document.get("effort")
+    effort = effort.strip()[:80] if isinstance(effort, str) else ""
+    model_parameters: dict[str, str] = {}
+    raw_params = document.get("model_parameters")
+    if isinstance(raw_params, Mapping):
+        for key, val in raw_params.items():
+            if (
+                isinstance(key, str)
+                and key.strip()
+                and len(key) <= 80
+                and isinstance(val, str)
+                and val.strip()
+                and len(val) <= 120
+            ):
+                model_parameters[key.strip()] = val.strip()
+    mcp_scope = document.get("mcp_scope")
+    if not isinstance(mcp_scope, str) or mcp_scope not in MCP_SCOPES:
+        mcp_scope = defaults.mcp_scope
+    cli_tool_policy = document.get("cli_tool_policy")
+    if not isinstance(cli_tool_policy, str) or cli_tool_policy not in CLI_TOOL_POLICIES:
+        cli_tool_policy = defaults.cli_tool_policy
+    rom_edit_policy = document.get("rom_edit_policy")
+    if not isinstance(rom_edit_policy, str) or rom_edit_policy not in ROM_EDIT_POLICIES:
+        rom_edit_policy = defaults.rom_edit_policy
+    return AgentSettings(
+        mcp_auto_start=document.get("mcp_auto_start") is not False,
+        mcp_port=port,
+        engine=engine,
+        cli_paths=cli_paths,
+        model=model,
+        effort=effort,
+        fast=document.get("fast") is True,
+        model_parameters=model_parameters,
+        mcp_scope=mcp_scope,
+        cli_tool_policy=cli_tool_policy,
+        rom_edit_policy=rom_edit_policy,
+        auto_compact=document.get("auto_compact") is True,
+        repo_root=normalize_path_str(document.get("repo_root")),
+        expose_vq_kb=document.get("expose_vq_kb") is not False,
+        expose_vq_consult=document.get("expose_vq_consult") is not False,
+    )
+
+
 def normalize_workspace(
     document: Any,
     *,
@@ -380,6 +479,7 @@ def normalize(
         last_defs_path=normalize_path_str(document.get("last_defs_path")),
         last_dirs=normalize_last_dirs(document.get("last_dirs")),
         show_fps_overlay=document.get("show_fps_overlay") is True,
+        agent=normalize_agent(document.get("agent")),
     )
 
 
@@ -435,6 +535,23 @@ def to_document(settings: Settings) -> dict[str, Any]:
         "last_defs_path": normalize_path_str(settings.last_defs_path),
         "last_dirs": normalize_last_dirs(settings.last_dirs),
         "show_fps_overlay": bool(settings.show_fps_overlay),
+        "agent": {
+            "mcp_auto_start": bool(settings.agent.mcp_auto_start),
+            "mcp_port": int(settings.agent.mcp_port),
+            "engine": settings.agent.engine,
+            "cli_paths": dict(settings.agent.cli_paths),
+            "model": settings.agent.model,
+            "effort": settings.agent.effort,
+            "fast": bool(settings.agent.fast),
+            "model_parameters": dict(settings.agent.model_parameters),
+            "mcp_scope": settings.agent.mcp_scope,
+            "cli_tool_policy": settings.agent.cli_tool_policy,
+            "rom_edit_policy": settings.agent.rom_edit_policy,
+            "auto_compact": bool(settings.agent.auto_compact),
+            "repo_root": normalize_path_str(settings.agent.repo_root),
+            "expose_vq_kb": bool(settings.agent.expose_vq_kb),
+            "expose_vq_consult": bool(settings.agent.expose_vq_consult),
+        },
     }
 
 

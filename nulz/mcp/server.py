@@ -1,0 +1,332 @@
+"""Loopback-only Streamable HTTP MCP server for VQ CAN Telemetry."""
+
+from __future__ import annotations
+
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import socket
+import threading
+import time
+from typing import Any, Callable
+from urllib.parse import urlparse
+
+from tools.can_dashboard import PRODUCT_NAME, __version__
+from tools.can_dashboard.mcp.bridge import WorkbenchBridge
+from tools.can_dashboard.mcp.connect_snippets import default_stdio_command
+from tools.can_dashboard.mcp.grants import AgentGrants, AuthStore
+from tools.can_dashboard.mcp.protocol import (
+    SUPPORTED_PROTOCOL_VERSIONS,
+    McpProtocolHandler,
+    ToolRegistry,
+    is_tool_call_payload,
+)
+from tools.can_dashboard.mcp.read_result import ReadResults
+from tools.can_dashboard.mcp.tools_read import register_read_tools
+from tools.can_dashboard.settings import DEFAULT_MCP_PORT
+
+LOOPBACK_HOST = "127.0.0.1"
+MAX_BODY_BYTES = 10 * 1024 * 1024
+CHAT_SLASH_COMMANDS: tuple[str, ...] = ("/compact", "/debug", "/selfcheck")
+
+
+def _parse_bearer_token(header: str | None) -> str:
+    if not header:
+        return ""
+    parts = header.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return ""
+    return parts[1].strip()
+
+
+class _LoopbackHttpServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address, handler_cls, owner: DashboardMcpServer) -> None:
+        self.owner = owner
+        super().__init__(server_address, handler_cls)
+
+
+class _McpRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Keep stdout/stderr clean; errors are routed through dashboard logging.
+        del format, args
+
+    @property
+    def _owner(self) -> DashboardMcpServer:
+        return self.server.owner  # type: ignore[attr-defined]
+
+    def _send_json(self, status: int, body: Any, *, extra_headers: dict[str, str] | None = None) -> None:
+        raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_empty(self, status: int, *, extra_headers: dict[str, str] | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
+        self.end_headers()
+
+    def _read_json_body(self) -> tuple[bool, Any]:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            return False, (HTTPStatus.LENGTH_REQUIRED, {"error": "Content-Length required"})
+        try:
+            length = int(raw_len)
+        except ValueError:
+            return False, (HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length"})
+        if length < 0 or length > MAX_BODY_BYTES:
+            return False, (HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Request body too large"})
+        raw = self.rfile.read(length) if length > 0 else b""
+        try:
+            return True, json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return False, (
+                HTTPStatus.BAD_REQUEST,
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+            )
+
+    def do_GET(self) -> None:
+        path = urlparse(self.path).path
+        if path == "/health":
+            token = _parse_bearer_token(self.headers.get("Authorization"))
+            authenticated = self._owner.auth.verify(token)
+            self._send_json(HTTPStatus.OK, self._owner.health_payload(authenticated=authenticated))
+            return
+        if path == "/mcp":
+            token = _parse_bearer_token(self.headers.get("Authorization"))
+            if not self._owner.auth.verify(token):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid or missing bearer token"})
+                return
+            # Stateless Streamable HTTP: SSE push streams are not required for tools/call.
+            self._send_empty(HTTPStatus.METHOD_NOT_ALLOWED, extra_headers={"Allow": "POST, DELETE"})
+            return
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+    def do_DELETE(self) -> None:
+        path = urlparse(self.path).path
+        if path == "/mcp":
+            token = _parse_bearer_token(self.headers.get("Authorization"))
+            if not self._owner.auth.verify(token):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid or missing bearer token"})
+                return
+            self._send_empty(HTTPStatus.NO_CONTENT)
+            return
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+    def do_POST(self) -> None:
+        path = urlparse(self.path).path
+        token = _parse_bearer_token(self.headers.get("Authorization"))
+
+        if path == "/mcp":
+            if not self._owner.auth.verify(token):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid or missing bearer token"})
+                return
+            ok, payload = self._read_json_body()
+            if not ok:
+                status, err_body = payload
+                self._send_json(status, err_body)
+                return
+            response = self._owner.protocol.handle_payload(payload, read_only=False)
+            if response is None:
+                self._send_empty(HTTPStatus.ACCEPTED)
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                response,
+                extra_headers={"MCP-Protocol-Version": SUPPORTED_PROTOCOL_VERSIONS[0]},
+            )
+            return
+
+        if path.startswith("/agent-mcp/"):
+            server_name = path[len("/agent-mcp/"):].strip("/")
+            grant = self._owner.grants.find(token)
+            if grant is None:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid agent grant token"})
+                return
+            handler = self._owner.resolve_agent_server(server_name)
+            if handler is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown MCP server {server_name!r}"})
+                return
+            ok, payload = self._read_json_body()
+            if not ok:
+                status, err_body = payload
+                self._send_json(status, err_body)
+                return
+            if is_tool_call_payload(payload) and not self._owner.grants.is_active(token):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "No active agent turn for tool call"})
+                return
+            response = handler.handle_payload(
+                payload,
+                read_only=grant.read_only,
+                on_activity=grant.on_activity,
+            )
+            if response is None:
+                self._send_empty(HTTPStatus.ACCEPTED)
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                response,
+                extra_headers={"MCP-Protocol-Version": SUPPORTED_PROTOCOL_VERSIONS[0]},
+            )
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+
+class DashboardMcpServer:
+    """Lifecycle owner for the loopback Streamable HTTP MCP server."""
+
+    def __init__(
+        self,
+        bridge: WorkbenchBridge,
+        *,
+        auth: AuthStore | None = None,
+        grants: AgentGrants | None = None,
+        port: int = DEFAULT_MCP_PORT,
+        read_results: ReadResults | None = None,
+        write_runtime_file: bool = True,
+        extra_agent_servers: dict[str, McpProtocolHandler] | None = None,
+    ) -> None:
+        self.bridge = bridge
+        self.auth = auth or AuthStore()
+        self.grants = grants or AgentGrants()
+        self.preferred_port = int(port)
+        self.write_runtime_file = bool(write_runtime_file)
+        self.read_results = read_results or ReadResults()
+        self.registry = ToolRegistry()
+        register_read_tools(self.registry, self.bridge, self.read_results)
+        self.protocol = McpProtocolHandler(self.registry)
+        self._extra_servers: dict[str, McpProtocolHandler] = dict(extra_agent_servers or {})
+
+        self._lock = threading.Lock()
+        self._httpd: _LoopbackHttpServer | None = None
+        self._thread: threading.Thread | None = None
+        self._started_at: float | None = None
+        self._bound_port: int | None = None
+
+    def register_extra_server(self, name: str, handler: McpProtocolHandler) -> None:
+        with self._lock:
+            self._extra_servers[name] = handler
+
+    def resolve_agent_server(self, name: str) -> McpProtocolHandler | None:
+        if name == "dashboard":
+            return self.protocol
+        with self._lock:
+            return self._extra_servers.get(name)
+
+    @property
+    def running(self) -> bool:
+        with self._lock:
+            return self._httpd is not None
+
+    @property
+    def port(self) -> int | None:
+        with self._lock:
+            return self._bound_port
+
+    @property
+    def base_url(self) -> str | None:
+        port = self.port
+        return None if port is None else f"http://{LOOPBACK_HOST}:{port}"
+
+    def start(self, *, port: int | None = None) -> str:
+        """Bind on 127.0.0.1:<preferred_port> (falling back to an ephemeral port) and start serving."""
+        with self._lock:
+            if self._httpd is not None and self._bound_port is not None:
+                return f"http://{LOOPBACK_HOST}:{self._bound_port}"
+            target_port = self.preferred_port if port is None else int(port)
+            httpd = self._bind_loopback(target_port)
+            bound_port = int(httpd.server_address[1])
+            thread = threading.Thread(
+                target=httpd.serve_forever,
+                kwargs={"poll_interval": 0.2},
+                daemon=True,
+                name="dashboard-mcp-http",
+            )
+            self._httpd = httpd
+            self._thread = thread
+            self._bound_port = bound_port
+            self._started_at = time.time()
+            thread.start()
+            url = f"http://{LOOPBACK_HOST}:{bound_port}"
+            if self.write_runtime_file:
+                try:
+                    self.auth.write_runtime(url=url, version=__version__)
+                except OSError:
+                    pass
+            return url
+
+    def _bind_loopback(self, target_port: int) -> _LoopbackHttpServer:
+        try:
+            return _LoopbackHttpServer((LOOPBACK_HOST, target_port), _McpRequestHandler, self)
+        except OSError:
+            if target_port == 0:
+                raise
+            return _LoopbackHttpServer((LOOPBACK_HOST, 0), _McpRequestHandler, self)
+
+    def stop(self) -> None:
+        with self._lock:
+            httpd = self._httpd
+            thread = self._thread
+            self._httpd = None
+            self._thread = None
+            self._bound_port = None
+            self._started_at = None
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+            except Exception:
+                pass
+            try:
+                httpd.server_close()
+            except Exception:
+                pass
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        if self.write_runtime_file:
+            self.auth.clear_runtime()
+
+    def health_payload(self, *, authenticated: bool = False) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "status": "ok",
+            "product": PRODUCT_NAME,
+            "version": __version__,
+            "commands": list(CHAT_SLASH_COMMANDS),
+        }
+        if not authenticated:
+            return payload
+        payload["url"] = self.base_url
+        payload["mcpUrl"] = f"{self.base_url}/mcp" if self.base_url else None
+        payload["mcpStdioCommand"] = default_stdio_command()
+        payload["tools"] = len(self.registry.list_specs())
+        try:
+            state = self.bridge.invoke(
+                lambda: {
+                    "profile": self.bridge.controller().profile,
+                    "source_state": self.bridge.controller().source_state,
+                    "rom": (
+                        self.bridge.rom_session().definition.rom_id.xmlid
+                        if self.bridge.rom_session() is not None
+                        else None
+                    ),
+                },
+                timeout_s=2.0,
+            )
+            payload["dashboard"] = state
+        except Exception:
+            payload["dashboard"] = None
+        return payload

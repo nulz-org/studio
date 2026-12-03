@@ -1,0 +1,550 @@
+"""Qt-free unit and integration tests for Phase 1 dashboard MCP server and RawBusMonitor."""
+
+from __future__ import annotations
+
+import csv
+from dataclasses import replace
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import threading
+import time
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import pytest
+
+from tools.can_dashboard import cli
+from tools.can_dashboard import settings as dashboard_settings
+from tools.can_dashboard.controller import DashboardController
+from tools.can_dashboard.mcp import (
+    AGENT_CLIENTS,
+    MCP_TOKEN_ENV,
+    MCP_URL_ENV,
+    AgentGrants,
+    AuthStore,
+    ConflictError,
+    DashboardMcpServer,
+    HeadlessWorkbenchBridge,
+    ReadResults,
+    ToolActivity,
+    ToolSpec,
+    UiFocusSnapshot,
+    build_connect_snippet,
+    effective_transport,
+    resolve_stdio_target,
+    serve_stdio_proxy,
+)
+from tools.can_dashboard.model import FrameRecord
+from tools.can_dashboard.raw_bus import RawBusMonitor, parse_hex_bytes, query_replay_raw_bus
+from tools.can_dashboard.rom import (
+    RomLiveTracker,
+    RomSession,
+    default_definition_pack_path,
+    load_definition_pack,
+)
+from tools.can_dashboard.virtuals import VirtualParam
+from tools.can_dashboard.workspace import Workspace
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+def _stock_rom_path(rom_label: str) -> Path:
+    registry = ROOT / "rom-images/roms.csv"
+    with registry.open(newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            if row.get("rom") == rom_label:
+                return registry.parent / row["path"]
+    raise KeyError(rom_label)
+
+
+def _http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    token: str | None = None,
+    body: object | None = None,
+) -> tuple[int, dict | list | None]:
+    headers = {"Accept": "application/json"}
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    raw = None
+    if body is not None:
+        raw = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = Request(url, data=raw, method=method, headers=headers)
+    try:
+        with urlopen(req, timeout=5.0) as resp:
+            data = resp.read()
+            return resp.status, (json.loads(data.decode("utf-8")) if data.strip() else None)
+    except HTTPError as error:
+        data = error.read()
+        parsed = None
+        if data.strip():
+            try:
+                parsed = json.loads(data.decode("utf-8"))
+            except ValueError:
+                parsed = None
+        return error.code, parsed
+
+
+def _make_controller(tmp_path: Path) -> DashboardController:
+    ctrl = DashboardController(
+        settings_path=tmp_path / "settings.json",
+    )
+    return ctrl
+
+
+def test_raw_bus_monitor_snapshot_summary_and_wait():
+    mon = RawBusMonitor(capacity=64)
+    mon.record_raw(arbitration_id=0x180, data=b"\x10\x20\x00\x00", timestamp=1.0, received_monotonic=1.0)
+    mon.record_raw(arbitration_id=0x180, data=b"\x10\x25\x00\x01", timestamp=1.1, received_monotonic=1.1)
+    mon.record_raw(
+        arbitration_id=0x18DAF110,
+        data=b"\x02\x22\x11",
+        timestamp=1.2,
+        received_monotonic=1.2,
+        is_extended_id=True,
+        direction="tx",
+    )
+    mon.record_raw(
+        arbitration_id=0x001,
+        data=b"\xFF",
+        timestamp=1.3,
+        received_monotonic=1.3,
+        is_error_frame=True,
+    )
+
+    snap = mon.snapshot_frames(can_ids=[0x180])
+    assert snap["matched_count"] == 2
+    assert [f["can_id_hex"] for f in snap["frames"]] == ["0x180", "0x180"]
+
+    ext_snap = mon.snapshot_frames(extended=True, direction="tx", payload_prefix=parse_hex_bytes("02 22"))
+    assert ext_snap["matched_count"] == 1
+    assert ext_snap["frames"][0]["can_id_hex"] == "0x18DAF110"
+
+    summary = mon.summarize()
+    assert summary["error_frames"] == 1
+    assert summary["distinct_ids"] == 2
+    row_180 = next(r for r in summary["ids"] if r["can_id"] == 0x180)
+    assert row_180["count"] == 2
+    assert row_180["changed_byte_indices"] == [1, 3]
+    assert row_180["changed_bytes_mask"] == "0x0A"
+    assert row_180["rate_hz"] == pytest.approx(10.0, rel=1e-2)
+
+    # Background producer wakes wait_frames immediately.
+    since = mon.latest_seq()
+
+    def _emit_later():
+        time.sleep(0.05)
+        mon.record_raw(arbitration_id=0x7E8, data=b"\x04\x62\x12\x34", timestamp=2.0)
+
+    t = threading.Thread(target=_emit_later, daemon=True)
+    t.start()
+    waited = mon.wait_frames(can_ids=[0x7E8], since_seq=since, timeout_s=2.0)
+    t.join(timeout=1.0)
+    assert waited["timed_out"] is False
+    assert waited["matched_count"] == 1
+    assert waited["frames"][0]["data_hex"] == "04 62 12 34"
+
+
+def test_raw_bus_monitor_replay_trc_support(tmp_path):
+    trc = tmp_path / "sample.trc"
+    trc.write_text(
+        ";$FILEVERSION=1.1\n"
+        ";$STARTTIME=45000.0\n"
+        "     1)      10.0  Rx         0180  4  11 22 33 44\n"
+        "     2)      20.0  Tx         07E0  8  02 09 04 00 00 00 00 00\n"
+        "     3)      30.0  Rx         07E8  8  10 13 49 04 01 31 4A 4B\n",
+        encoding="utf-8",
+    )
+
+    class _FakeTimeline:
+        kind = "trc"
+        path = trc
+
+    res = query_replay_raw_bus(_FakeTimeline(), mode="frames", can_ids=[0x7E0, 0x7E8])
+    assert res["source"] == "replay"
+    assert res["matched_count"] == 2
+    assert res["frames"][0]["dir"] == "tx"
+    assert res["frames"][1]["can_id_hex"] == "0x7E8"
+
+    summary = query_replay_raw_bus(_FakeTimeline(), mode="summary")
+    assert summary["distinct_ids"] == 3
+
+
+def test_read_results_pagination_and_revision_conflict():
+    cache = ReadResults()
+    payload = {"items": [f"item-{i:04d}" for i in range(60)]}
+    page1 = cache.read(
+        lambda: payload,
+        {"offset": 0, "limit": 200},
+        tool="list_channels",
+        args={"group": "Engine"},
+    )
+    assert page1["nextOffset"] == 200
+    assert page1["next"]["arguments"]["expected_revision"] == page1["revision"]
+
+    page2 = cache.read(
+        lambda: payload,
+        {
+            "offset": page1["nextOffset"],
+            "limit": 200,
+            "expected_revision": page1["revision"],
+        },
+        tool="list_channels",
+        args={"group": "Engine"},
+    )
+    assert page2["revision"] == page1["revision"]
+    assert page2["text"] != page1["text"]
+
+    # Wrong expected_revision against fresh producer raises ConflictError.
+    with pytest.raises(ConflictError):
+        cache.read(
+            lambda: {"items": ["changed"]},
+            {"offset": 0, "limit": 200, "expected_revision": "stale-rev"},
+            tool="list_channels",
+            args={"group": "Engine"},
+        )
+
+
+def test_agent_settings_round_trip_and_no_secret_fields(tmp_path):
+    path = tmp_path / "settings.json"
+    saved = dashboard_settings.Settings(
+        agent=dashboard_settings.AgentSettings(
+            mcp_auto_start=False,
+            mcp_port=48001,
+            engine="codex",
+            cli_paths={"codex": "/opt/homebrew/bin/codex"},
+            model="gpt-5.4",
+            effort="high",
+            fast=True,
+            mcp_scope="dashboard_only",
+            cli_tool_policy="mcp_only",
+            rom_edit_policy="confirm",
+            auto_compact=True,
+            repo_root="/tmp/repo",
+            expose_vq_kb=False,
+            expose_vq_consult=True,
+        )
+    )
+    dashboard_settings.save(path, saved)
+    raw_doc = json.loads(path.read_text(encoding="utf-8"))
+    assert "token" not in json.dumps(raw_doc).lower()
+    loaded = dashboard_settings.load(path)
+    assert loaded.agent == saved.agent
+
+
+def test_http_mcp_server_auth_grants_and_all_phase1_tools(tmp_path):
+    ctrl = _make_controller(tmp_path)
+    try:
+        # Populate live samples, raw CAN frames, virtual channel, ROM session, and tracker.
+        ctrl.history.append(1.0, {"rpm": 2000.0, "tps": 25.0, "afr_b1": 14.7})
+        ctrl.history.append(2.0, {"rpm": 4500.0, "tps": 90.0, "afr_b1": 12.6})
+        ctrl.history.append(3.0, {"rpm": 5500.0, "tps": 95.0, "afr_b1": 12.4})
+        ctrl.raw_bus_monitor.record_frame(
+            FrameRecord(arbitration_id=0x180, data=b"\x20\x00\x00\x00\x00\x00\x00\x00", timestamp=1.0, received_monotonic=1.0)
+        )
+        ws = replace(
+            dashboard_settings.effective_workspace(ctrl.settings),
+            virtuals=(
+                VirtualParam(
+                    id="v1",
+                    name="RPM k",
+                    alias="rpm_k",
+                    formula="rpm / 1000.0",
+                    unit="krpm",
+                ),
+            ),
+        )
+        ctrl.settings = dashboard_settings.Settings(workspace=ws)
+        ctrl.sync_workspace_runtime()
+
+        pack_path = default_definition_pack_path()
+        assert pack_path is not None
+        pack = load_definition_pack(pack_path)
+        rom_session = RomSession.open_image(_stock_rom_path("JK08A"), pack)
+        tracker = RomLiveTracker()
+        tracker.set_session(rom_session)
+        first_3d = next(t for t in rom_session.definition.tables if t.type == "3D")
+        tracker.watch_table(first_3d.id)
+
+        bridge = HeadlessWorkbenchBridge(
+            ctrl,
+            workspace=ws,
+            rom_session=rom_session,
+            rom_tracker=tracker,
+            ui_focus=UiFocusSnapshot(
+                focused_widget_id="w-1",
+                focused_widget_type="rom3d",
+                active_rom_table_id=first_3d.id,
+                selected_rom_cells=((1, 2), (1, 3)),
+                visible_docks=("channels",),
+            ),
+        )
+        auth = AuthStore(config_dir=tmp_path / "cfg")
+        if sys.platform != "win32":
+            assert (auth.auth_path.stat().st_mode & 0o777) == 0o600
+        grants = AgentGrants()
+        server = DashboardMcpServer(bridge, auth=auth, grants=grants, port=0)
+        # Register a dummy mutating tool to verify read-only grant enforcement.
+        server.registry.register(
+            ToolSpec(
+                name="_test_mutating",
+                description="test mutating tool",
+                input_schema={"type": "object", "properties": {}},
+                handler=lambda _a: {"ok": True},
+                read_only=False,
+            )
+        )
+        base_url = server.start()
+        try:
+            # 1. /health public vs authenticated
+            st, body = _http_json(f"{base_url}/health")
+            assert st == 200 and body["status"] == "ok" and "mcpUrl" not in body
+            st, body = _http_json(f"{base_url}/health", token=auth.token)
+            assert st == 200 and body["mcpUrl"] == f"{base_url}/mcp"
+            assert body["dashboard"]["rom"] == rom_session.definition.rom_id.xmlid
+
+            # 2. /mcp rejects missing or invalid token
+            st, _ = _http_json(
+                f"{base_url}/mcp",
+                method="POST",
+                body={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            )
+            assert st == 401
+
+            # 3. initialize & tools/list
+            st, init = _http_json(
+                f"{base_url}/mcp",
+                method="POST",
+                token=auth.token,
+                body={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-06-18"},
+                },
+            )
+            assert st == 200
+            assert init["result"]["protocolVersion"] == "2025-06-18"
+
+            st, listed = _http_json(
+                f"{base_url}/mcp",
+                method="POST",
+                token=auth.token,
+                body={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            )
+            tool_names = {t["name"] for t in listed["result"]["tools"]}
+            expected_phase1 = {
+                "get_dashboard_state",
+                "list_channels",
+                "get_protocol_info",
+                "get_live_snapshot",
+                "query_series",
+                "compute_channel_stats",
+                "list_events",
+                "get_acceleration_runs",
+                "list_virtuals",
+                "get_rom_info",
+                "list_rom_tables",
+                "read_rom_table",
+                "get_rom_diff",
+                "get_rom_tracker_state",
+                "get_workspace",
+                "monitor_can_bus",
+            }
+            assert expected_phase1.issubset(tool_names)
+
+            def _call(name: str, arguments: dict | None = None) -> dict:
+                status, resp = _http_json(
+                    f"{base_url}/mcp",
+                    method="POST",
+                    token=auth.token,
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "method": "tools/call",
+                        "params": {"name": name, "arguments": arguments or {}},
+                    },
+                )
+                assert status == 200
+                assert resp["result"]["isError"] is False, resp
+                return json.loads(resp["result"]["content"][0]["text"])
+
+            # 4. Exercise every Phase 1 read-only tool
+            state = _call("get_dashboard_state", {"section": "ui"})
+            assert state["ui"]["active_rom_table_id"] == first_3d.id
+            assert state["ui"]["selected_rom_cells"] == [[1, 2], [1, 3]]
+
+            assert _call("get_protocol_info")["profile"] == ctrl.profile
+            assert _call("list_channels", {"search": "rpm"})["count"] >= 1
+            assert "values" in _call("get_live_snapshot", {"channels": ["rpm"]})
+            series = _call("query_series", {"channels": ["rpm", "tps"], "t_start": 0.0, "t_end": 5.0})
+            assert series["raw_sample_count"] == 3
+            stats = _call(
+                "compute_channel_stats",
+                {
+                    "channels": ["afr_b1"],
+                    "t_start": 0.0,
+                    "t_end": 5.0,
+                    "where": [{"channel": "tps", "op": ">=", "value": 80}],
+                },
+            )
+            assert stats["matched_samples"] == 2
+            assert stats["stats"]["afr_b1"]["min"] == pytest.approx(12.4)
+            assert _call("list_events")["count"] == 0
+            assert _call("get_acceleration_runs")["count"] >= 2
+            assert _call("list_virtuals")["count"] == 1
+            assert _call("get_rom_info")["checksums"]["all_ok"] is True
+            assert _call("list_rom_tables", {"kind": "3D"})["count"] >= 1
+            tbl_data = _call("read_rom_table", {"table_id": first_3d.id, "row_range": [0, 2], "col_range": [0, 2]})
+            assert len(tbl_data["values"]) == 2 and len(tbl_data["values"][0]) == 2
+            assert _call("get_rom_diff", {"against": "stock"})["changed_tables"] == 0
+            assert _call("get_rom_tracker_state", {"table_id": first_3d.id})["watched"] is True
+            assert "workspace" in _call("get_workspace")
+            can_res = _call("monitor_can_bus", {"mode": "frames", "can_ids": ["0x180"]})
+            assert can_res["matched_count"] == 1
+
+            # 5. AgentGrants: 403 outside active turn, read-only enforcement & activity inside turn
+            conn = grants.issue_connection("sess-1")
+            st, _ = _http_json(
+                f"{base_url}/agent-mcp/dashboard",
+                method="POST",
+                token=conn.token,
+                body={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "get_dashboard_state", "arguments": {}},
+                },
+            )
+            assert st == 403
+
+            activities: list[ToolActivity] = []
+            deactivate = conn.activate(on_activity=activities.append, read_only=True)
+            try:
+                st, ro_list = _http_json(
+                    f"{base_url}/agent-mcp/dashboard",
+                    method="POST",
+                    token=conn.token,
+                    body={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                )
+                assert st == 200
+                ro_names = {t["name"] for t in ro_list["result"]["tools"]}
+                assert "_test_mutating" not in ro_names
+
+                st, denied = _http_json(
+                    f"{base_url}/agent-mcp/dashboard",
+                    method="POST",
+                    token=conn.token,
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "_test_mutating", "arguments": {}},
+                    },
+                )
+                assert st == 200 and denied["result"]["isError"] is True
+
+                st, ok_resp = _http_json(
+                    f"{base_url}/agent-mcp/dashboard",
+                    method="POST",
+                    token=conn.token,
+                    body={
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "tools/call",
+                        "params": {"name": "get_dashboard_state", "arguments": {"section": "summary"}},
+                    },
+                )
+                assert st == 200 and ok_resp["result"]["isError"] is False
+                assert len(activities) == 1 and activities[0].tool == "get_dashboard_state"
+            finally:
+                deactivate()
+                conn.revoke()
+
+            # 6. --mcp-stdio proxy end-to-end via auto-discovered runtime + auth files
+            endpoint, disc_token = resolve_stdio_target(environ={}, config_dir=tmp_path / "cfg")
+            assert endpoint == f"{base_url}/mcp"
+            assert disc_token == auth.token
+
+            stdin_buf = io.StringIO(
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n"
+                + json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "get_protocol_info", "arguments": {}},
+                }) + "\n"
+            )
+            stdout_buf = io.StringIO()
+            rc = serve_stdio_proxy(stdin_buf, stdout_buf, endpoint=endpoint, token=disc_token)
+            assert rc == 0
+            lines = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
+            assert len(lines) == 2
+            assert lines[0]["result"] == {}
+            assert lines[1]["result"]["isError"] is False
+        finally:
+            server.stop()
+            assert not auth.runtime_path.exists()
+    finally:
+        ctrl.close()
+
+
+def test_preferred_port_conflict_falls_back_to_ephemeral(tmp_path):
+    ctrl = _make_controller(tmp_path)
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1", 0))
+    blocker.listen(1)
+    busy_port = blocker.getsockname()[1]
+    try:
+        bridge = HeadlessWorkbenchBridge(ctrl)
+        auth = AuthStore(config_dir=tmp_path / "cfg")
+        server = DashboardMcpServer(bridge, auth=auth, port=busy_port, write_runtime_file=False)
+        url = server.start()
+        try:
+            assert server.port is not None
+            assert server.port != busy_port
+            assert url == f"http://127.0.0.1:{server.port}"
+        finally:
+            server.stop()
+    finally:
+        blocker.close()
+        ctrl.close()
+
+
+def test_cli_mcp_stdio_parsing_and_conflicts(tmp_path):
+    plan = cli.parse_cli(["--mcp-stdio", "--settings", str(tmp_path / "settings.json")])
+    assert isinstance(plan, cli.McpStdioProxy)
+    assert plan.config_dir == tmp_path
+
+    with pytest.raises(SystemExit):
+        cli.parse_cli(["--mcp-stdio", "--demo"])
+
+
+def test_connect_snippets_cover_all_six_clients():
+    base = "http://127.0.0.1:47821"
+    tok = "secret-token-value"
+    assert effective_transport("claude", "desktop", "http") == "stdio"
+    for client in AGENT_CLIENTS:
+        for mode in ("cli", "desktop"):
+            for transport in ("http", "stdio"):
+                snippet = build_connect_snippet(
+                    client,
+                    base_url=base,
+                    token=tok,
+                    mode=mode,
+                    transport=transport,
+                    stdio_command=["/app/vq-can-telemetry", "--mcp-stdio"],
+                )
+                assert tok in snippet
+                chosen = effective_transport(client, mode, transport)
+                if chosen == "stdio":
+                    assert "--mcp-stdio" in snippet
+                    assert MCP_URL_ENV in snippet and MCP_TOKEN_ENV in snippet
+                else:
+                    assert f"{base}/mcp" in snippet
