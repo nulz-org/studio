@@ -115,4 +115,5 @@ def render_markdown_html(markdown: str, theme: ThemeTokens = DARK_THEME) -> str:
         out.append(f'<p style="margin:3px 0;line-height:1.38;">{_render_inline(raw_line, theme)}</p>')
 
     _close_list()
-    return "".join(out)
+    body = "".join(out)
+    return f'<div style="word-wrap:break-word;overflow-wrap:anywhere;">{body}</div>'

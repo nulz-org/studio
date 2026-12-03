@@ -390,12 +390,23 @@ class AcpEngine:
         text_parts: list[str] = []
         thinking_parts: list[str] = []
         usage_box: list[ContextUsage] = []
+        # ACP session/load replays prior turns via session/update; ignore
+        # message/thought/tool updates until session/prompt actually starts.
+        prompt_active = False
 
         def _on_notification(method: str, params: dict[str, Any]) -> None:
             if method != "session/update":
                 return
             update = params.get("update") if isinstance(params.get("update"), dict) else params
             kind = str(update.get("sessionUpdate") or update.get("type") or "")
+            if kind == "usage_update":
+                parsed = _extract_acp_usage(update, source=f"{self.engine_name}_acp")
+                if parsed is not None:
+                    usage_box.append(parsed)
+                    cb.on_context_usage(parsed)
+                return
+            if not prompt_active:
+                return
             content = update.get("content")
             chunk_text = ""
             if isinstance(content, dict) and content.get("type") == "text":
@@ -409,11 +420,6 @@ class AcpEngine:
             elif kind in {"agent_thought_chunk", "thought_chunk"} and chunk_text:
                 thinking_parts.append(chunk_text)
                 cb.on_thinking_delta(chunk_text)
-            elif kind == "usage_update":
-                parsed = _extract_acp_usage(update, source=f"{self.engine_name}_acp")
-                if parsed is not None:
-                    usage_box.append(parsed)
-                    cb.on_context_usage(parsed)
             elif kind in {"tool_call", "tool_call_update"}:
                 cb.on_tool_note(dict(update))
 
@@ -467,21 +473,20 @@ class AcpEngine:
         session_id = request.thread_id
         try:
             if session_id:
-                try:
-                    rpc.request(
-                        "session/load",
-                        {
-                            "sessionId": session_id,
-                            "cwd": str(config.cwd) if config.cwd else os.getcwd(),
-                            "mcpServers": _build_acp_mcp_servers(request.mcp_servers),
-                        },
-                        timeout_s=20.0,
-                    )
-                except EngineError as err:
-                    if looks_like_missing_thread(str(err)):
-                        raise EngineError(str(err), recoverable_thread=True) from err
-                    # Some ACP backends reuse an already-open session without session/load.
-                    if session_id != self._active_session_id:
+                if session_id != self._active_session_id:
+                    try:
+                        rpc.request(
+                            "session/load",
+                            {
+                                "sessionId": session_id,
+                                "cwd": str(config.cwd) if config.cwd else os.getcwd(),
+                                "mcpServers": _build_acp_mcp_servers(request.mcp_servers),
+                            },
+                            timeout_s=20.0,
+                        )
+                    except EngineError as err:
+                        if looks_like_missing_thread(str(err)):
+                            raise EngineError(str(err), recoverable_thread=True) from err
                         raise
             else:
                 session_id, _opts = self._new_acp_session(rpc, config, request.mcp_servers)
@@ -512,6 +517,7 @@ class AcpEngine:
                 paths = "\n".join(f"- Attached image: {img.path}" for img in request.images)
                 prompt_blocks[0]["text"] += f"\n\n{paths}"
 
+        prompt_active = True
         _req_id, fut = rpc.request_async(
             "session/prompt",
             {
@@ -688,6 +694,7 @@ class AcpEngine:
         if self._rpc is not None:
             self._rpc.close()
             self._rpc = None
+        self._active_session_id = None
         self._proc_sig = None
         self._active_session_id = None
 

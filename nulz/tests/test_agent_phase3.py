@@ -232,6 +232,18 @@ for line in sys.stdin:
         if sid == "expired-session":
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32001, "message": "Session not found"}})
         else:
+            # Real ACP servers (such as agy acp) replay prior turn chunks during session/load.
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "REPLAYED_OLD_TURN_DO_NOT_EMIT"},
+                    },
+                },
+            })
             send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}})
     elif method == "session/set_config_option":
         send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
@@ -461,6 +473,27 @@ def test_acp_antigravity_and_kimi_engines(tmp_path):
         assert "nocust=True" in res.text
         assert res.context_usage is not None
         assert res.context_usage.used_tokens == 32000
+
+        # Follow-up turn on same live session must not duplicate prior turn
+        deltas2: list[str] = []
+        res2 = agy.run_turn(
+            cfg,
+            EngineTurnRequest(prompt="Follow-up question", thread_id=res.thread_id),
+            callbacks=EngineTurnCallbacks(on_text_delta=deltas2.append),
+        )
+        assert "REPLAYED_OLD_TURN_DO_NOT_EMIT" not in res2.text
+        assert "REPLAYED_OLD_TURN_DO_NOT_EMIT" not in "".join(deltas2)
+
+        # Resume after process restart triggers session/load history replay; it must be suppressed
+        agy.close()
+        deltas3: list[str] = []
+        res3 = agy.run_turn(
+            cfg,
+            EngineTurnRequest(prompt="After restart", thread_id=res.thread_id),
+            callbacks=EngineTurnCallbacks(on_text_delta=deltas3.append),
+        )
+        assert "REPLAYED_OLD_TURN_DO_NOT_EMIT" not in res3.text
+        assert "REPLAYED_OLD_TURN_DO_NOT_EMIT" not in "".join(deltas3)
 
         comp = agy.compact(cfg, thread_id=res.thread_id, current_usage=res.context_usage)
         assert comp.ok is True

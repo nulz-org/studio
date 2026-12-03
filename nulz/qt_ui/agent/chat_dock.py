@@ -6,8 +6,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt, QUrl, Signal
-from PySide6.QtGui import QDragEnterEvent, QDropEvent, QKeyEvent
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QKeyEvent, QTextOption
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -52,6 +52,7 @@ from tools.can_dashboard.qt_ui.agent.element_picker import (
 from tools.can_dashboard.qt_ui.agent.markdown_view import render_markdown_html
 from tools.can_dashboard.qt_ui.agent.question_card import QuestionCard
 from tools.can_dashboard.qt_ui.docks import CHANNEL_MIME_TYPE
+from tools.can_dashboard.qt_ui.icons import render_icon
 from tools.can_dashboard.qt_ui.rom.tree_dock import ROM_TABLE_MIME_TYPE
 from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
 
@@ -95,6 +96,57 @@ class _PromptInput(QPlainTextEdit):
         super().keyPressEvent(event)
 
 
+class _ElidedChipButton(QPushButton):
+    """PushButton that elides overflow text to fit narrow chat dock width without expanding."""
+
+    def __init__(self, full_text: str, parent: QWidget | None = None) -> None:
+        super().__init__("", parent)
+        self._full_text = full_text
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(40)
+        self.setToolTip(full_text)
+        self._apply_elide()
+
+    def set_full_text(self, full_text: str) -> None:
+        self._full_text = full_text
+        self.setToolTip(full_text)
+        self._apply_elide()
+
+    def _apply_elide(self) -> None:
+        avail = max(32, self.width() - 16)
+        super().setText(
+            self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight, avail)
+        )
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_elide()
+
+
+class _FitWidthScrollArea(QScrollArea):
+    """QScrollArea that strictly locks its inner feed widget width to the viewport."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+    def _sync_widget_width(self) -> None:
+        w = self.widget()
+        if w is not None:
+            vw = max(120, self.viewport().width())
+            w.setFixedWidth(vw)
+
+    def setWidget(self, widget: QWidget) -> None:
+        super().setWidget(widget)
+        self._sync_widget_width()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_widget_width()
+
+
 class _AutoHeightBrowser(QTextBrowser):
     """QTextBrowser that expands cleanly to fit its rendered Markdown document."""
 
@@ -105,7 +157,12 @@ class _AutoHeightBrowser(QTextBrowser):
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setLineWrapMode(QTextBrowser.LineWrapMode.WidgetWidth)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(40)
+        opt = self.document().defaultTextOption()
+        opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.document().setDefaultTextOption(opt)
         self.document().documentLayout().documentSizeChanged.connect(self._fit_height)
 
     def _fit_height(self) -> None:
@@ -114,7 +171,7 @@ class _AutoHeightBrowser(QTextBrowser):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self.document().setTextWidth(max(80, self.viewport().width()))
+        self.document().setTextWidth(max(60, self.viewport().width()))
         self._fit_height()
 
 
@@ -143,6 +200,9 @@ class _MessageBubble(QFrame):
         self._theme = theme
         self.setObjectName(f"AgentMsg_{role}")
 
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
+        self.setMinimumWidth(40)
+
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 6, 8, 6)
         root.setSpacing(4)
@@ -156,26 +216,27 @@ class _MessageBubble(QFrame):
         root.addWidget(role_lbl)
 
         if attachments:
-            att_row = QHBoxLayout()
-            att_row.setContentsMargins(0, 0, 0, 0)
-            att_row.setSpacing(4)
+            att_col = QVBoxLayout()
+            att_col.setContentsMargins(0, 0, 0, 0)
+            att_col.setSpacing(3)
             for att in attachments:
                 label = f"{att.label} ({att.comment})" if att.comment else att.label
-                btn = QPushButton(label, self)
-                btn.setFixedHeight(20)
-                btn.setToolTip(att.comment or att.label)
+                btn = _ElidedChipButton(label, self)
+                btn.setObjectName("AgentMiniBtn")
+                btn.setStyleSheet("text-align: left;")
                 btn.clicked.connect(lambda _c=False, a=att: self.attachment_clicked.emit(a))
-                att_row.addWidget(btn)
-            att_row.addStretch(1)
-            root.addLayout(att_row)
+                att_col.addWidget(btn)
+            root.addLayout(att_col)
 
         # Collapsible Thinking section (lazy populated on expand)
         self._thinking_btn = QToolButton(self)
+        self._thinking_btn.setObjectName("AgentMiniBtn")
         self._thinking_btn.setCheckable(True)
         self._thinking_btn.setText("Thinking")
         self._thinking_btn.toggled.connect(self._toggle_thinking)
         self._thinking_view = QLabel("", self)
         self._thinking_view.setWordWrap(True)
+        self._thinking_view.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._thinking_view.setStyleSheet(
             f"font-family: {MONO_CSS}; font-size: 10px; color: {theme.muted}; padding: 4px;"
         )
@@ -186,10 +247,12 @@ class _MessageBubble(QFrame):
 
         # Collapsible Tool Activity section
         self._tools_btn = QToolButton(self)
+        self._tools_btn.setObjectName("AgentMiniBtn")
         self._tools_btn.setCheckable(True)
         self._tools_btn.toggled.connect(self._toggle_tools)
         self._tools_view = QLabel("", self)
         self._tools_view.setWordWrap(True)
+        self._tools_view.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._tools_view.setStyleSheet(
             f"font-family: {MONO_CSS}; font-size: 10px; color: {theme.soft}; padding: 4px;"
         )
@@ -303,64 +366,69 @@ class AgentChatDock(QFrame):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # --- Header ---
+        # --- Header (session bar: uniform 22px controls, aligned) ---
         head_bar = QWidget(self)
         head_bar.setObjectName("WidgetHead")
-        head_bar.setFixedHeight(28)
+        head_bar.setFixedHeight(32)
         head = QHBoxLayout(head_bar)
-        head.setContentsMargins(8, 0, 4, 0)
+        head.setContentsMargins(8, 0, 6, 0)
         head.setSpacing(4)
 
         title_lbl = QLabel("AI", head_bar)
-        title_lbl.setStyleSheet("font-weight: 700; font-size: 12px;")
-        head.addWidget(title_lbl)
+        title_lbl.setStyleSheet("font-weight: 700; font-size: 11px;")
+        head.addWidget(title_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.session_combo = QComboBox(head_bar)
-        self.session_combo.setMinimumWidth(90)
-        self.session_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.session_combo.setObjectName("AgentSessionCombo")
+        self.session_combo.setMinimumWidth(80)
+        self.session_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.session_combo.currentIndexChanged.connect(self._on_session_selected)
-        head.addWidget(self.session_combo, 1)
+        head.addWidget(self.session_combo, 1, Qt.AlignmentFlag.AlignVCenter)
 
         self.new_session_btn = QToolButton(head_bar)
-        self.new_session_btn.setText("+")
+        self.new_session_btn.setObjectName("AgentHeadBtn")
+        self.new_session_btn.setIconSize(QSize(12, 12))
         self.new_session_btn.setToolTip("New Chat Session")
         self.new_session_btn.clicked.connect(self._create_new_session)
-        head.addWidget(self.new_session_btn)
+        head.addWidget(self.new_session_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.session_menu_btn = QToolButton(head_bar)
-        self.session_menu_btn.setText("...")
+        self.session_menu_btn.setObjectName("AgentHeadBtn")
+        self.session_menu_btn.setIconSize(QSize(12, 12))
         self.session_menu_btn.setToolTip("Session Export / Import / Delete")
         self.session_menu_btn.clicked.connect(self._open_session_menu)
-        head.addWidget(self.session_menu_btn)
+        head.addWidget(self.session_menu_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.close_btn = QToolButton(head_bar)
-        self.close_btn.setText("x")
+        self.close_btn.setObjectName("DockCloseBtn")
+        self.close_btn.setFixedSize(22, 22)
+        self.close_btn.setIconSize(QSize(11, 11))
         self.close_btn.setToolTip("Hide AI Chat (Alt+I)")
         self.close_btn.clicked.connect(self.close_requested.emit)
-        head.addWidget(self.close_btn)
+        head.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addWidget(head_bar)
 
-        # --- Sub-header: CLI engine selector + external MCP status ---
+        # --- Sub-header: CLI engine selector + external MCP status (uniform 22px controls) ---
         sub_bar = QWidget(self)
         sub_bar.setObjectName("AgentSubBar")
-        sub_bar.setFixedHeight(28)
+        sub_bar.setFixedHeight(30)
         sub_row = QHBoxLayout(sub_bar)
-        sub_row.setContentsMargins(8, 2, 6, 4)
+        sub_row.setContentsMargins(8, 0, 6, 0)
         sub_row.setSpacing(6)
 
-        self.engine_badge_btn = QPushButton("Select CLI...", sub_bar)
-        self.engine_badge_btn.setFixedHeight(22)
-        self.engine_badge_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.engine_badge_btn = QPushButton("Select CLI Engine...", sub_bar)
+        self.engine_badge_btn.setObjectName("AgentSubBtn")
+        self.engine_badge_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.engine_badge_btn.setToolTip("Configure CLI Engine, Model & Policies")
         self.engine_badge_btn.clicked.connect(self.settings_requested.emit)
-        sub_row.addWidget(self.engine_badge_btn, 1)
+        sub_row.addWidget(self.engine_badge_btn, 1, Qt.AlignmentFlag.AlignVCenter)
 
-        self.mcp_btn = QToolButton(sub_bar)
-        self.mcp_btn.setText("MCP")
-        self.mcp_btn.setFixedHeight(22)
+        self.mcp_btn = QPushButton("MCP", sub_bar)
+        self.mcp_btn.setObjectName("AgentSubBtn")
+        self.mcp_btn.setIconSize(QSize(11, 11))
         self.mcp_btn.setToolTip("External Agent (MCP) Connection")
         self.mcp_btn.clicked.connect(self.external_mcp_requested.emit)
-        sub_row.addWidget(self.mcp_btn)
+        sub_row.addWidget(self.mcp_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addWidget(sub_bar)
 
         # --- Onboarding banner (shown when no CLI engine is selected yet) ---
@@ -388,10 +456,8 @@ class AgentChatDock(QFrame):
         self.agreements_label.hide()
         root.addWidget(self.agreements_label)
 
-        # --- Scrollable message feed ---
-        self.scroll = QScrollArea(self)
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        # --- Scrollable message feed (width locked to viewport so content never overflows) ---
+        self.scroll = _FitWidthScrollArea(self)
         self._feed_host = QWidget(self.scroll)
         self._feed_layout = QVBoxLayout(self._feed_host)
         self._feed_layout.setContentsMargins(8, 8, 8, 8)
@@ -408,6 +474,12 @@ class AgentChatDock(QFrame):
         self._inline_card_host.hide()
         root.addWidget(self._inline_card_host)
 
+        # --- Live activity banner (visible during running / compacting) ---
+        self.activity_banner = QLabel("", self)
+        self.activity_banner.setContentsMargins(8, 3, 8, 3)
+        self.activity_banner.hide()
+        root.addWidget(self.activity_banner)
+
         # --- Context occupancy + queue bar ---
         ctx_bar = QFrame(self)
         ctx_row = QHBoxLayout(ctx_bar)
@@ -417,7 +489,8 @@ class AgentChatDock(QFrame):
         self.context_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 10px;")
         ctx_row.addWidget(self.context_label, 1)
         self.compact_btn = QPushButton("Compact", ctx_bar)
-        self.compact_btn.setFixedHeight(20)
+        self.compact_btn.setObjectName("AgentMiniBtn")
+        self.compact_btn.setIconSize(QSize(11, 11))
         self.compact_btn.setToolTip("Compact conversation context (/compact)")
         self.compact_btn.clicked.connect(self._on_compact_clicked)
         ctx_row.addWidget(self.compact_btn)
@@ -430,11 +503,11 @@ class AgentChatDock(QFrame):
         self.queue_label = QLabel("", self.queue_bar)
         q_row.addWidget(self.queue_label, 1)
         self.resume_queue_btn = QPushButton("Resume", self.queue_bar)
-        self.resume_queue_btn.setFixedHeight(20)
+        self.resume_queue_btn.setObjectName("AgentMiniBtn")
         self.resume_queue_btn.clicked.connect(lambda: self.agent.resume_queue())
         q_row.addWidget(self.resume_queue_btn)
         self.clear_queue_btn = QPushButton("Clear", self.queue_bar)
-        self.clear_queue_btn.setFixedHeight(20)
+        self.clear_queue_btn.setObjectName("AgentMiniBtn")
         self.clear_queue_btn.clicked.connect(lambda: self.agent.clear_queue())
         q_row.addWidget(self.clear_queue_btn)
         self.queue_bar.hide()
@@ -448,38 +521,43 @@ class AgentChatDock(QFrame):
         self._chips_frame.hide()
         root.addWidget(self._chips_frame)
 
-        # --- Quick-attach toolbar ---
+        # --- Quick-attach toolbar (compact 20px buttons with SVG icons) ---
         quick_bar = QWidget(self)
         quick_row = QHBoxLayout(quick_bar)
-        quick_row.setContentsMargins(8, 3, 8, 2)
+        quick_row.setContentsMargins(8, 3, 8, 3)
         quick_row.setSpacing(4)
 
         self.pick_btn = QPushButton("Pick", quick_bar)
-        self.pick_btn.setFixedHeight(22)
+        self.pick_btn.setObjectName("AgentMiniBtn")
+        self.pick_btn.setIconSize(QSize(11, 11))
         self.pick_btn.setToolTip("Pick any dashboard UI element (Alt+Shift+P)")
         self.pick_btn.clicked.connect(self.pick_element_requested.emit)
         quick_row.addWidget(self.pick_btn)
 
-        self.add_replay_btn = QPushButton("+Replay", quick_bar)
-        self.add_replay_btn.setFixedHeight(22)
+        self.add_replay_btn = QPushButton("Replay", quick_bar)
+        self.add_replay_btn.setObjectName("AgentMiniBtn")
+        self.add_replay_btn.setIconSize(QSize(11, 11))
         self.add_replay_btn.setToolTip("Attach current replay cursor / IN..OUT loop")
         self.add_replay_btn.clicked.connect(self.attach_current_replay)
         quick_row.addWidget(self.add_replay_btn)
 
-        self.add_rom_btn = QPushButton("+ROM", quick_bar)
-        self.add_rom_btn.setFixedHeight(22)
+        self.add_rom_btn = QPushButton("ROM", quick_bar)
+        self.add_rom_btn.setObjectName("AgentMiniBtn")
+        self.add_rom_btn.setIconSize(QSize(11, 11))
         self.add_rom_btn.setToolTip("Attach active ROM table / selected cells")
         self.add_rom_btn.clicked.connect(self.attach_current_rom)
         quick_row.addWidget(self.add_rom_btn)
 
-        self.add_shot_btn = QPushButton("+Shot", quick_bar)
-        self.add_shot_btn.setFixedHeight(22)
+        self.add_shot_btn = QPushButton("Shot", quick_bar)
+        self.add_shot_btn.setObjectName("AgentMiniBtn")
+        self.add_shot_btn.setIconSize(QSize(11, 11))
         self.add_shot_btn.setToolTip("Capture current dashboard canvas screenshot and attach")
         self.add_shot_btn.clicked.connect(self.attach_canvas_screenshot)
         quick_row.addWidget(self.add_shot_btn)
 
-        self.add_file_btn = QPushButton("+File", quick_bar)
-        self.add_file_btn.setFixedHeight(22)
+        self.add_file_btn = QPushButton("File", quick_bar)
+        self.add_file_btn.setObjectName("AgentMiniBtn")
+        self.add_file_btn.setIconSize(QSize(11, 11))
         self.add_file_btn.setToolTip("Attach local file or image")
         self.add_file_btn.clicked.connect(self.prompt_attach_file)
         quick_row.addWidget(self.add_file_btn)
@@ -516,11 +594,26 @@ class AgentChatDock(QFrame):
         self._theme = theme
         self.setStyleSheet(
             f"#AgentChatDock {{ background: {theme.surface}; border-right: 1px solid {theme.line}; }}"
+            f"#AgentSubBar {{ background: {theme.panel_head}; border-bottom: 1px solid {theme.line}; }}"
         )
         self.onboarding_card.setStyleSheet(
             f"#AgentOnboardingCard {{ background: {theme.raised}; border: 1px solid {theme.amber}; "
             f"border-radius: 4px; margin: 6px; }}"
         )
+        self.activity_banner.setStyleSheet(
+            f"font-family: {MONO_CSS}; font-size: 10px; color: {theme.cyan}; "
+            f"background: {theme.raised}; border-top: 1px solid {theme.thin};"
+        )
+        self.new_session_btn.setIcon(render_icon("plus", theme.soft, 12))
+        self.session_menu_btn.setIcon(render_icon("ellipsis", theme.soft, 12))
+        self.close_btn.setIcon(render_icon("close", theme.muted, 11))
+        self.mcp_btn.setIcon(render_icon("plug", theme.cyan, 11))
+        self.compact_btn.setIcon(render_icon("compact", theme.soft, 11))
+        self.pick_btn.setIcon(render_icon("crosshair", theme.soft, 11))
+        self.add_replay_btn.setIcon(render_icon("replay", theme.soft, 11))
+        self.add_rom_btn.setIcon(render_icon("chip", theme.soft, 11))
+        self.add_shot_btn.setIcon(render_icon("camera", theme.soft, 11))
+        self.add_file_btn.setIcon(render_icon("paperclip", theme.soft, 11))
         for idx in range(self._feed_layout.count()):
             w = self._feed_layout.itemAt(idx).widget()
             if isinstance(w, _MessageBubble):
@@ -651,22 +744,25 @@ class AgentChatDock(QFrame):
             row.setContentsMargins(6, 2, 4, 2)
             row.setSpacing(4)
 
-            text = f"{att.label}  —  {att.comment}" if att.comment else att.label
-            lbl_btn = QPushButton(text, row_frame)
+            text = f"{att.label}  -  {att.comment}" if att.comment else att.label
+            lbl_btn = _ElidedChipButton(text, row_frame)
             lbl_btn.setFlat(True)
-            lbl_btn.setStyleSheet("text-align: left; font-size: 11px;")
-            lbl_btn.setToolTip("Click to focus this element in the dashboard")
+            lbl_btn.setStyleSheet("text-align: left; font-size: 11px; border: none; padding: 0 2px;")
+            lbl_btn.setToolTip(f"{text}\n(Click to focus this element in the dashboard)")
             lbl_btn.clicked.connect(lambda _c=False, a=att: self.focus_attachment_in_ui(a))
             row.addWidget(lbl_btn, 1)
 
             note_btn = QToolButton(row_frame)
+            note_btn.setObjectName("AgentMiniBtn")
             note_btn.setText("Note*" if att.comment else "Note")
             note_btn.setToolTip("Add or edit optional short comment for this attachment")
             note_btn.clicked.connect(lambda _c=False, a=att: self._edit_chip_comment(a))
             row.addWidget(note_btn)
 
             rm_btn = QToolButton(row_frame)
-            rm_btn.setText("x")
+            rm_btn.setObjectName("DockCloseBtn")
+            rm_btn.setFixedSize(20, 20)
+            rm_btn.setIcon(render_icon("close", self._theme.muted, 10))
             rm_btn.setToolTip("Remove attachment")
             rm_btn.clicked.connect(lambda _c=False, aid=att.id: self.remove_attachment(aid))
             row.addWidget(rm_btn)
@@ -819,7 +915,26 @@ class AgentChatDock(QFrame):
             self.submit_prompt()
 
     def _on_compact_clicked(self) -> None:
-        self.agent.send_message("/compact")
+        self.compact_btn.setEnabled(False)
+        self.compact_btn.setText("Compacting...")
+        self.compact_btn.setProperty("busy", "true")
+        self.compact_btn.style().unpolish(self.compact_btn)
+        self.compact_btn.style().polish(self.compact_btn)
+        self.activity_banner.setText("Compacting conversation context...")
+        self.activity_banner.show()
+        res = self.agent.send_message("/compact")
+        if not res.get("accepted"):
+            self._reset_compact_btn()
+            self.activity_banner.hide()
+            reason = str(res.get("error") or "Cannot compact session right now.")
+            self.window.toasts.push(reason)
+
+    def _reset_compact_btn(self) -> None:
+        self.compact_btn.setEnabled(True)
+        self.compact_btn.setText("Compact")
+        self.compact_btn.setProperty("busy", "false")
+        self.compact_btn.style().unpolish(self.compact_btn)
+        self.compact_btn.style().polish(self.compact_btn)
 
     def submit_prompt(self) -> None:
         text = self.prompt_edit.toPlainText().strip()
@@ -977,14 +1092,14 @@ class AgentChatDock(QFrame):
                 self.context_label.setStyleSheet(
                     f"font-family: {MONO_CSS}; font-size: 10px; font-weight: 700; color: {self._theme.amber};"
                 )
-                self.compact_btn.setStyleSheet(
-                    f"color: {self._theme.amber}; border: 1px solid {self._theme.amber};"
-                )
+                self.compact_btn.setProperty("warn", "true")
             else:
                 self.context_label.setStyleSheet(
                     f"font-family: {MONO_CSS}; font-size: 10px; color: {self._theme.soft};"
                 )
-                self.compact_btn.setStyleSheet("")
+                self.compact_btn.setProperty("warn", "false")
+            self.compact_btn.style().unpolish(self.compact_btn)
+            self.compact_btn.style().polish(self.compact_btn)
         else:
             self.context_label.setText("Context: --")
 
@@ -1011,8 +1126,28 @@ class AgentChatDock(QFrame):
         payload = event.payload
         if kind == "status":
             st = str(payload.get("status", "idle"))
+            detail = str(payload.get("detail") or "")
             busy = st not in {"idle", "error"}
             self.send_btn.setText("Stop" if busy else "Send")
+            if st == "compacting":
+                self.compact_btn.setEnabled(False)
+                self.compact_btn.setText("Compacting...")
+                self.compact_btn.setProperty("busy", "true")
+                self.compact_btn.style().unpolish(self.compact_btn)
+                self.compact_btn.style().polish(self.compact_btn)
+                self.activity_banner.setText(detail or "Compacting conversation context...")
+                self.activity_banner.show()
+            elif st == "running":
+                self.compact_btn.setEnabled(False)
+                self.activity_banner.setText(detail or "Agent is working...")
+                self.activity_banner.show()
+            elif st == "waiting_question":
+                self.compact_btn.setEnabled(False)
+                self.activity_banner.setText("Waiting for your answer...")
+                self.activity_banner.show()
+            else:
+                self._reset_compact_btn()
+                self.activity_banner.hide()
             self.status_changed.emit(st)
         elif kind == "text_delta":
             self._ensure_streaming_bubble().append_text(str(payload.get("delta", "")))
@@ -1053,6 +1188,9 @@ class AgentChatDock(QFrame):
         elif kind == "compacted":
             if isinstance(payload.get("context_usage"), dict):
                 self._update_context_bar(ContextUsage.from_dict(payload["context_usage"]))
+            ok = bool(payload.get("ok", True))
+            detail = str(payload.get("detail") or ("Context compacted." if ok else "Compaction failed."))
+            self.window.toasts.push(detail)
         elif kind == "error":
             self._streaming_bubble = None
             err_msg = ChatMessage(

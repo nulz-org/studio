@@ -6,7 +6,7 @@ from dataclasses import replace
 import threading
 from typing import Callable
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -46,7 +46,7 @@ ENGINE_LABELS: dict[str, str] = {
 class AgentSettingsDialog(QDialog):
     """Configuration dialog for the embedded chat agent and local MCP server."""
 
-    _models_loaded = Signal(object, str)
+    _models_loaded = Signal(int, object, str)
 
     def __init__(
         self,
@@ -61,6 +61,7 @@ class AgentSettingsDialog(QDialog):
         self._on_load_models = on_load_models
         self._catalog: ModelCatalog | None = None
         self._result: AgentSettings | None = None
+        self._load_seq: int = 0
 
         self.setWindowTitle("Agent & MCP Settings")
         self.setModal(True)
@@ -73,7 +74,7 @@ class AgentSettingsDialog(QDialog):
         root.setSpacing(10)
 
         # --- Engine & Model ---
-        eng_box = QGroupBox("Local CLI Engine & Model", self)
+        eng_box = QGroupBox("Local CLI Engine && Model", self)
         eng_form = QFormLayout(eng_box)
         eng_form.setSpacing(8)
 
@@ -99,25 +100,26 @@ class AgentSettingsDialog(QDialog):
 
         model_row = QHBoxLayout()
         self.model_combo = QComboBox(eng_box)
-        self.model_combo.setEditable(True)
+        self.model_combo.setEditable(False)
         if current.model:
             self.model_combo.addItem(current.model, current.model)
-            self.model_combo.setCurrentText(current.model)
+        else:
+            self.model_combo.addItem("(engine default)", "")
         self.model_combo.currentIndexChanged.connect(self._on_model_changed)
         model_row.addWidget(self.model_combo, 1)
 
-        self.load_models_btn = QPushButton("Load Models", eng_box)
+        self.load_models_btn = QPushButton("Refresh Models", eng_box)
         self.load_models_btn.clicked.connect(self.trigger_load_models)
         model_row.addWidget(self.load_models_btn)
         eng_form.addRow("Model:", model_row)
 
         eff_row = QHBoxLayout()
         self.effort_combo = QComboBox(eng_box)
-        self.effort_combo.setEditable(True)
-        self.effort_combo.addItem("(default)", "")
-        if current.effort:
-            self.effort_combo.addItem(current.effort, current.effort)
-            self.effort_combo.setCurrentText(current.effort)
+        self.effort_combo.setEditable(False)
+        self._populate_effort_options(
+            ("low", "medium", "high", "xhigh"),
+            selected=current.effort,
+        )
         eff_row.addWidget(self.effort_combo, 1)
 
         self.fast_check = QCheckBox("Fast mode", eng_box)
@@ -139,7 +141,7 @@ class AgentSettingsDialog(QDialog):
         root.addWidget(eng_box)
 
         # --- Access & Safety Policies ---
-        pol_box = QGroupBox("MCP Inheritance & Tool Policies", self)
+        pol_box = QGroupBox("MCP Inheritance && Tool Policies", self)
         pol_form = QFormLayout(pol_box)
         pol_form.setSpacing(8)
 
@@ -182,7 +184,7 @@ class AgentSettingsDialog(QDialog):
         root.addWidget(pol_box)
 
         # --- Local MCP Server & Repo Proxies ---
-        mcp_box = QGroupBox("Local MCP Server & Read-Only Repo Proxies", self)
+        mcp_box = QGroupBox("Local MCP Server && Read-Only Repo Proxies", self)
         mcp_form = QFormLayout(mcp_box)
         mcp_form.setSpacing(8)
 
@@ -231,6 +233,32 @@ class AgentSettingsDialog(QDialog):
         btns.addWidget(self.save_btn)
         root.addLayout(btns)
 
+        self.load_models_btn.setEnabled(bool(current.engine))
+        if current.engine and self._on_load_models is not None:
+            QTimer.singleShot(0, self.trigger_load_models)
+
+    def _populate_effort_options(
+        self,
+        efforts: tuple[str, ...] | list[str],
+        *,
+        selected: str = "",
+    ) -> None:
+        self.effort_combo.blockSignals(True)
+        self.effort_combo.clear()
+        self.effort_combo.addItem("(default)", "")
+        seen = {""}
+        for eff in efforts:
+            key = str(eff).strip()
+            if key and key not in seen:
+                self.effort_combo.addItem(key, key)
+                seen.add(key)
+        clean_sel = str(selected).strip()
+        if clean_sel and clean_sel not in seen:
+            self.effort_combo.addItem(clean_sel, clean_sel)
+        idx = self.effort_combo.findData(clean_sel)
+        self.effort_combo.setCurrentIndex(max(0, idx))
+        self.effort_combo.blockSignals(False)
+
     def selected_engine(self) -> str:
         return str(self.engine_combo.currentData() or "")
 
@@ -238,6 +266,8 @@ class AgentSettingsDialog(QDialog):
         eng = self.selected_engine()
         self.binary_edit.setText(self._cli_paths.get(eng, ""))
         self.load_models_btn.setEnabled(bool(eng))
+        if eng and self._on_load_models is not None:
+            self.trigger_load_models()
 
     def _on_binary_edited(self, text: str) -> None:
         eng = self.selected_engine()
@@ -272,27 +302,34 @@ class AgentSettingsDialog(QDialog):
             self.model_status_label.setText("Model loader callback is unavailable.")
             return
         bin_path = self.binary_edit.text().strip()
+        self._load_seq += 1
+        req_seq = self._load_seq
         self.load_models_btn.setEnabled(False)
         self.model_status_label.setText(f"Loading models from {eng}...")
 
         def _worker() -> None:
             try:
                 catalog = self._on_load_models(eng, bin_path)
-                self._models_loaded.emit(catalog, "")
+                self._models_loaded.emit(req_seq, catalog, "")
             except Exception as error:
-                self._models_loaded.emit(None, str(error))
+                self._models_loaded.emit(req_seq, None, str(error))
 
         threading.Thread(target=_worker, daemon=True, name="agent-load-models").start()
 
-    def _apply_loaded_catalog(self, catalog: ModelCatalog | None, error: str) -> None:
+    def _apply_loaded_catalog(
+        self, seq: int, catalog: ModelCatalog | None, error: str
+    ) -> None:
+        if seq != self._load_seq:
+            return
         self.load_models_btn.setEnabled(True)
         if error or catalog is None:
             self.model_status_label.setText(f"Model discovery failed: {error or 'unknown error'}")
             return
         self._catalog = catalog
-        prev_model = self.model_combo.currentText().strip()
+        prev_model = str(self.model_combo.currentData() or "").strip()
         self.model_combo.blockSignals(True)
         self.model_combo.clear()
+        self.model_combo.addItem("(engine default)", "")
         for opt in catalog.models:
             ctx = f" ({opt.context_window // 1000}k)" if opt.context_window else ""
             self.model_combo.addItem(f"{opt.name}{ctx}", opt.id)
@@ -301,7 +338,8 @@ class AgentSettingsDialog(QDialog):
             if idx >= 0:
                 self.model_combo.setCurrentIndex(idx)
             else:
-                self.model_combo.setCurrentText(prev_model)
+                self.model_combo.addItem(f"{prev_model} (saved)", prev_model)
+                self.model_combo.setCurrentIndex(self.model_combo.count() - 1)
         elif catalog.default_model:
             idx = self.model_combo.findData(catalog.default_model)
             if idx >= 0:
@@ -315,30 +353,24 @@ class AgentSettingsDialog(QDialog):
     def _on_model_changed(self) -> None:
         if self._catalog is None:
             return
-        mid = str(self.model_combo.currentData() or self.model_combo.currentText()).strip()
-        opt = self._catalog.by_id(mid)
+        mid = str(self.model_combo.currentData() or "").strip()
+        opt = self._catalog.by_id(mid) if mid else None
+        if opt is None and self._catalog.default_model:
+            opt = self._catalog.by_id(self._catalog.default_model)
         if opt is None:
             return
-        prev_eff = str(self.effort_combo.currentData() or self.effort_combo.currentText()).strip()
-        self.effort_combo.clear()
-        self.effort_combo.addItem("(default)", "")
-        for eff in opt.efforts:
-            self.effort_combo.addItem(eff, eff)
-        target_eff = prev_eff if prev_eff in opt.efforts else opt.default_effort
-        if target_eff:
-            idx = self.effort_combo.findData(target_eff)
-            if idx >= 0:
-                self.effort_combo.setCurrentIndex(idx)
+        prev_eff = str(self.effort_combo.currentData() or "").strip()
+        efforts = opt.efforts or ("low", "medium", "high", "xhigh")
+        target_eff = prev_eff if prev_eff in efforts else opt.default_effort
+        self._populate_effort_options(efforts, selected=target_eff)
         self.fast_check.setEnabled(bool(opt.supports_fast) or self.selected_engine() == "codex")
 
     def _on_save(self) -> None:
         eng = self.selected_engine()
         if eng:
             self._on_binary_edited(self.binary_edit.text())
-        model_id = str(self.model_combo.currentData() or self.model_combo.currentText()).strip()
-        effort_val = str(self.effort_combo.currentData() or self.effort_combo.currentText()).strip()
-        if effort_val == "(default)":
-            effort_val = ""
+        model_id = str(self.model_combo.currentData() or "").strip()
+        effort_val = str(self.effort_combo.currentData() or "").strip()
         self._result = replace(
             self._initial,
             engine=eng,

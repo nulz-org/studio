@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from pathlib import Path
 import sys
+import tempfile
 
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QColor, QPalette
@@ -20,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tools.can_dashboard.qt_ui.icons import render_pixmap
 from tools.can_dashboard.settings import normalize_theme
 
 
@@ -289,9 +292,30 @@ def build_qpalette(tokens: ThemeTokens) -> QPalette:
     return palette
 
 
+def _combo_arrow_png_path(theme_name: str, color: str) -> str:
+    """Write and return a POSIX path to a HiDPI PNG chevron (no Qt SVG imageformat plugin needed)."""
+    if QApplication.instance() is None:
+        return ""
+    target = Path(tempfile.gettempdir()) / f"vq_can_combo_down_{theme_name}_v2.png"
+    try:
+        if not target.is_file() or target.stat().st_size == 0:
+            pix = render_pixmap("down", color, size=11, dpr=2.0)
+            if not pix.save(str(target), "PNG"):
+                return ""
+    except OSError:
+        return ""
+    return target.as_posix()
+
+
 def build_stylesheet(tokens: ThemeTokens) -> str:
     """Generate the application-wide QSS for ``tokens``."""
     t = tokens
+    arrow_path = _combo_arrow_png_path(t.name, t.soft)
+    arrow_rule = (
+        f"image: url({arrow_path});\n    width: 11px;\n    height: 11px;"
+        if arrow_path
+        else "width: 10px;\n    height: 10px;"
+    )
     return f"""
 QMainWindow {{
     background-color: {t.bg};
@@ -495,21 +519,105 @@ QPushButton#DockToolBtn[active="true"] {{
     background-color: {t.cell};
 }}
 
-/* Header ROM status pill */
-QPushButton#RomPillBtn {{
+/* Header ROM & MCP status pills (identical height & typography) */
+QPushButton#RomPillBtn, QPushButton#McpPillBtn {{
     background-color: {t.cell};
     color: {t.text};
     border: 1px solid {t.line};
     border-radius: 2px;
-    padding: 0 7px;
+    padding: 0px 7px;
     min-height: 18px;
+    max-height: 20px;
     font-family: {MONO_CSS};
     font-size: 11px;
     font-weight: 500;
 }}
-QPushButton#RomPillBtn:hover {{
+QPushButton#McpPillBtn[active="true"] {{
+    color: {t.cyan};
+}}
+QPushButton#McpPillBtn[active="false"] {{
+    color: {t.muted};
+}}
+QPushButton#RomPillBtn:hover, QPushButton#McpPillBtn:hover {{
     border-color: {t.cyan};
     color: {t.cyan};
+    background-color: {t.raised};
+}}
+
+/* Embedded AI chat dock compact controls */
+QComboBox#AgentSessionCombo {{
+    background-color: {t.bg};
+    color: {t.text};
+    border: 1px solid {t.line};
+    border-radius: 2px;
+    padding: 0px 22px 0px 6px;
+    min-height: 22px;
+    max-height: 22px;
+    font-size: 11px;
+}}
+QToolButton#AgentHeadBtn {{
+    background-color: {t.cell};
+    color: {t.soft};
+    border: 1px solid {t.line};
+    border-radius: 2px;
+    padding: 0px;
+    min-height: 22px;
+    max-height: 22px;
+    min-width: 22px;
+    max-width: 22px;
+}}
+QToolButton#AgentHeadBtn:hover {{
+    background-color: {t.raised};
+    border-color: {t.muted};
+    color: {t.text};
+}}
+QPushButton#AgentSubBtn, QToolButton#AgentSubBtn {{
+    background-color: {t.cell};
+    color: {t.text};
+    border: 1px solid {t.line};
+    border-radius: 2px;
+    padding: 0px 8px;
+    min-height: 22px;
+    max-height: 22px;
+    font-size: 11px;
+    font-weight: 500;
+}}
+QPushButton#AgentSubBtn:hover, QToolButton#AgentSubBtn:hover {{
+    background-color: {t.raised};
+    border-color: {t.cyan};
+    color: {t.cyan};
+}}
+QPushButton#AgentMiniBtn, QToolButton#AgentMiniBtn {{
+    background-color: {t.cell};
+    color: {t.soft};
+    border: 1px solid {t.line};
+    border-radius: 2px;
+    padding: 0px 5px;
+    min-height: 20px;
+    max-height: 20px;
+    font-size: 10px;
+    font-weight: 500;
+}}
+QPushButton#AgentMiniBtn:hover, QToolButton#AgentMiniBtn:hover {{
+    background-color: {t.raised};
+    border-color: {t.muted};
+    color: {t.text};
+}}
+QPushButton#AgentMiniBtn:disabled, QToolButton#AgentMiniBtn:disabled {{
+    color: {t.muted};
+    border-color: {t.thin};
+}}
+QPushButton#AgentMiniBtn[warn="true"] {{
+    color: {t.amber};
+    border-color: {t.amber};
+}}
+QPushButton#AgentMiniBtn[busy="true"] {{
+    color: {t.cyan};
+    border-color: {t.cyan};
+}}
+QPushButton#AgentMiniBtn:checked, QToolButton#AgentMiniBtn:checked {{
+    color: {t.cyan};
+    border-color: {t.cyan};
     background-color: {t.raised};
 }}
 
@@ -634,8 +742,16 @@ QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QTextEdi
     border-color: {t.cyan};
 }}
 QComboBox::drop-down {{
-    border: none;
-    width: 18px;
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 20px;
+    border-left: 1px solid {t.thin};
+    border-top-right-radius: 3px;
+    border-bottom-right-radius: 3px;
+    background: transparent;
+}}
+QComboBox::down-arrow {{
+    {arrow_rule}
 }}
 QComboBox QAbstractItemView {{
     background-color: {t.surface};

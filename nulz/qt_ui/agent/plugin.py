@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEventLoop
+from PySide6.QtCore import QEventLoop, QSize
 from PySide6.QtWidgets import QPushButton
 
 from tools.can_dashboard.agent.chat_agent import ChatAgent, EngineFactory
@@ -26,6 +26,7 @@ from tools.can_dashboard.qt_ui.agent.element_picker import ElementPickerControll
 from tools.can_dashboard.qt_ui.agent.external_dialog import ExternalAgentDialog
 from tools.can_dashboard.qt_ui.agent.qt_bridge import QtWorkbenchBridge
 from tools.can_dashboard.qt_ui.agent.settings_dialog import AgentSettingsDialog
+from tools.can_dashboard.qt_ui.icons import render_icon
 from tools.can_dashboard.qt_ui.theme import ThemeTokens
 
 if TYPE_CHECKING:
@@ -119,9 +120,10 @@ class AgentWorkbenchPlugin:
         self.status_pill.clicked.connect(self.open_external_agent_dialog)
         window.add_topbar_extension_widget(self.status_pill)
 
-        # AI Chat toggle button in the tab bar
+        # AI Chat toggle button in the tab bar (matches ROM and Channels icon style)
         self.chat_toggle_btn = QPushButton("AI", window.tab_bar)
         self.chat_toggle_btn.setObjectName("DockToolBtn")
+        self.chat_toggle_btn.setIconSize(QSize(13, 13))
         self.chat_toggle_btn.setToolTip("AI Chat Assistant (Alt+I)")
         self.chat_toggle_btn.clicked.connect(self.toggle_chat_dock)
         window.add_tabbar_tool_button(self.chat_toggle_btn, prepend=True)
@@ -385,25 +387,28 @@ class AgentWorkbenchPlugin:
         t = self.window.theme
         if self.server.running and self.server.port is not None:
             self.status_pill.setText(f"MCP :{self.server.port}")
-            self.status_pill.setStyleSheet(
-                f"color: {t.cyan}; border: 1px solid {t.line}; border-radius: 2px; padding: 0 7px;"
-            )
+            self.status_pill.setProperty("active", "true")
         else:
             self.status_pill.setText("MCP: off")
-            self.status_pill.setStyleSheet(
-                f"color: {t.muted}; border: 1px solid {t.line}; border-radius: 2px; padding: 0 7px;"
-            )
+            self.status_pill.setProperty("active", "false")
+        self.status_pill.setStyleSheet("")
+        self.status_pill.style().unpolish(self.status_pill)
+        self.status_pill.style().polish(self.status_pill)
 
         chat_open = self.window.dock_host.is_dock_visible(AGENT_DOCK_ID)
+        icon_color = t.cyan if chat_open else t.soft
         if self._chat_status == "waiting_question":
             self.chat_toggle_btn.setText("AI ?")
+            icon_color = t.amber
             self.chat_toggle_btn.setStyleSheet(f"color: {t.amber}; font-weight: 700;")
         elif self._chat_status in {"running", "compacting"}:
             self.chat_toggle_btn.setText("AI *")
+            icon_color = t.cyan
             self.chat_toggle_btn.setStyleSheet(f"color: {t.cyan}; font-weight: 700;")
         else:
             self.chat_toggle_btn.setText("AI")
             self.chat_toggle_btn.setStyleSheet("")
+        self.chat_toggle_btn.setIcon(render_icon("sparkle", icon_color, 13))
         self.chat_toggle_btn.setProperty("active", "true" if chat_open else "false")
         self.chat_toggle_btn.style().unpolish(self.chat_toggle_btn)
         self.chat_toggle_btn.style().polish(self.chat_toggle_btn)

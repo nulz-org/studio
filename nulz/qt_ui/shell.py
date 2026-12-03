@@ -262,7 +262,6 @@ class DashboardMainWindow(QMainWindow):
         self.schema_warn_badge = QLabel("SCHEMA MISMATCH")
         self.schema_warn_badge.setTextFormat(Qt.TextFormat.RichText)
         self.schema_warn_badge.hide()
-        top.addSpacing(6)
         top.addWidget(self.schema_warn_badge)
 
         self._top_bar_layout = top
@@ -271,10 +270,8 @@ class DashboardMainWindow(QMainWindow):
         self.brand_label = QLabel("")
         self.brand_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
         self.brand_label.hide()
-        top.addSpacing(6)
         top.addWidget(self.brand_label)
 
-        top.addSpacing(10)
         self.trc_badge = QLabel("TRC")
         self.trc_badge.hide()
         top.addWidget(self.trc_badge)
