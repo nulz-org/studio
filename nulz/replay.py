@@ -28,6 +28,7 @@ from tools.can_dashboard.events import (
     SeriesWindow,
     compute_stats,
     decimate_minmax,
+    decimate_minmax_values,
     detect_gaps,
     load_sidecar,
     merge_events,
@@ -123,13 +124,25 @@ class ReplaySeries:
             )
         lo = bisect_left(self.times, t_start)
         hi = bisect_right(self.times, t_end)
-        win_times = tuple(self.times[lo:hi])
         win_gaps = tuple(
             (max(g0, t_start), min(g1, t_end))
             for g0, g1 in self.gaps
             if g1 >= t_start and g0 <= t_end
         )
         n = hi - lo
+        sample_idxs: tuple[int, ...] | None = None
+        if max_points is not None and n > max_points > 0 and len(keys) > 1:
+            if max_points == 1:
+                sample_idxs = (lo,)
+            else:
+                step = (n - 1) / (max_points - 1)
+                sample_idxs = tuple(lo + int(round(i * step)) for i in range(max_points))
+            win_times = tuple(self.times[idx] for idx in sample_idxs)
+            out_n = len(sample_idxs)
+        else:
+            win_times = tuple(self.times[lo:hi])
+            out_n = n
+
         base_needed: set[str] = set()
         virtual_keys: list[str] = []
         for key in keys:
@@ -143,7 +156,12 @@ class ReplaySeries:
         for key in base_needed:
             col = self.columns.get(key)
             if col is None:
-                raw_slices[key] = [None] * n
+                raw_slices[key] = [None] * out_n
+            elif sample_idxs is not None:
+                raw_slices[key] = [
+                    (v if v == v else None)
+                    for v in (col[idx] for idx in sample_idxs)
+                ]
             else:
                 raw_slices[key] = [
                     v if v == v else None
@@ -154,10 +172,11 @@ class ReplaySeries:
         for key in keys:
             if key in virtual_keys and virtual_engine is not None:
                 evaluated: list[float | None] = []
-                for pos in range(n):
+                for pos in range(out_n):
                     page_cfg = None
                     if self.page_configs is not None:
-                        raw_cfg = self.page_configs[lo + pos]
+                        src_idx = sample_idxs[pos] if sample_idxs is not None else (lo + pos)
+                        raw_cfg = self.page_configs[src_idx]
                         page_cfg = None if raw_cfg < 0 else int(raw_cfg)
                     row_map = {
                         dep: raw_slices[dep][pos]
@@ -174,7 +193,7 @@ class ReplaySeries:
                     )
                 series[key] = tuple(evaluated)
             else:
-                series[key] = tuple(raw_slices.get(key, [None] * n))
+                series[key] = tuple(raw_slices.get(key, [None] * out_n))
 
         if max_points is not None and len(win_times) > max_points > 0 and len(keys) == 1:
             only = keys[0]
@@ -195,6 +214,46 @@ class ReplaySeries:
             t_end=t_end,
         )
 
+    def sparklines(
+        self,
+        channel_keys,
+        t_start: float,
+        t_end: float,
+        *,
+        virtual_engine=None,
+        max_points: int = 48,
+    ) -> dict[str, tuple[float | None, ...]]:
+        """Return peak-preserving decimated sparklines directly from columnar arrays."""
+        keys = tuple(channel_keys)
+        if not len(self.times) or t_end < t_start:
+            return {key: () for key in keys}
+        lo = bisect_left(self.times, t_start)
+        hi = bisect_right(self.times, t_end)
+        if lo >= hi:
+            return {key: () for key in keys}
+        out: dict[str, tuple[float | None, ...]] = {}
+        fx_keys: list[str] = []
+        for key in keys:
+            if virtual_engine is not None and key.startswith("fx:"):
+                fx_keys.append(key)
+                continue
+            col = self.columns.get(key)
+            if col is None:
+                out[key] = ()
+            else:
+                out[key] = decimate_minmax_values(col[lo:hi], max_points)
+        if fx_keys:
+            win = self.query(
+                fx_keys,
+                t_start,
+                t_end,
+                virtual_engine=virtual_engine,
+                max_points=max_points,
+            )
+            for key in fx_keys:
+                out[key] = win.series.get(key, ())
+        return out
+
     def stats(
         self,
         channel_keys,
@@ -203,13 +262,34 @@ class ReplaySeries:
         *,
         virtual_engine=None,
     ) -> dict[str, ChannelStats]:
-        window = self.query(
-            channel_keys,
-            t_start,
-            t_end,
-            virtual_engine=virtual_engine,
-        )
-        return {key: compute_stats(values) for key, values in window.series.items()}
+        keys = tuple(channel_keys)
+        if not len(self.times) or t_end < t_start:
+            return {key: ChannelStats(None, None, None, 0) for key in keys}
+        lo = bisect_left(self.times, t_start)
+        hi = bisect_right(self.times, t_end)
+        if lo >= hi:
+            return {key: ChannelStats(None, None, None, 0) for key in keys}
+        out: dict[str, ChannelStats] = {}
+        fx_keys: list[str] = []
+        for key in keys:
+            if virtual_engine is not None and key.startswith("fx:"):
+                fx_keys.append(key)
+                continue
+            col = self.columns.get(key)
+            if col is None:
+                out[key] = ChannelStats(None, None, None, 0)
+            else:
+                out[key] = compute_stats(col[lo:hi])
+        if fx_keys:
+            window = self.query(
+                fx_keys,
+                t_start,
+                t_end,
+                virtual_engine=virtual_engine,
+            )
+            for key in fx_keys:
+                out[key] = compute_stats(window.series.get(key, ()))
+        return out
 
 
 class Timeline:

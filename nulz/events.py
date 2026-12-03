@@ -52,22 +52,69 @@ class SeriesWindow:
 
 def compute_stats(values: Sequence[float | None]) -> ChannelStats:
     """Compute min, max, and mean over finite values in ``values``."""
-    minimum: float | None = None
-    maximum: float | None = None
+    inf = math.inf
+    neg_inf = -math.inf
+    minimum = inf
+    maximum = neg_inf
     total = 0.0
     count = 0
     for item in values:
-        if item is None or not math.isfinite(item):
+        if item is None or item != item or item == inf or item == neg_inf:
             continue
-        if minimum is None or item < minimum:
+        if item < minimum:
             minimum = item
-        if maximum is None or item > maximum:
+        if item > maximum:
             maximum = item
         total += item
         count += 1
     if count == 0:
         return ChannelStats(None, None, None, 0)
     return ChannelStats(minimum, maximum, total / count, count)
+
+
+def decimate_minmax_values(
+    values: Sequence[float | None],
+    max_points: int,
+) -> tuple[float | None, ...]:
+    """Bucket min/max decimation for sparklines preserving sharp peaks and missing gaps."""
+    n = len(values)
+    if max_points <= 0 or n <= max_points:
+        return tuple(None if (v is None or v != v) else float(v) for v in values)
+    buckets = max(1, max_points // 2)
+    out_v: list[float | None] = []
+    out_v_append = out_v.append
+    inf = math.inf
+    neg_inf = -math.inf
+    for bucket in range(buckets):
+        start = (bucket * n) // buckets
+        end = ((bucket + 1) * n) // buckets
+        if start >= end:
+            continue
+        min_idx = -1
+        max_idx = -1
+        min_val = inf
+        max_val = neg_inf
+        for idx in range(start, end):
+            val = values[idx]
+            if val is None:
+                continue
+            if val < min_val and val != neg_inf:
+                min_val = val
+                min_idx = idx
+            if val > max_val and val != inf:
+                max_val = val
+                max_idx = idx
+        if min_idx < 0:
+            out_v_append(None)
+        elif min_idx == max_idx:
+            out_v_append(min_val)
+        elif min_idx < max_idx:
+            out_v_append(min_val)
+            out_v_append(max_val)
+        else:
+            out_v_append(max_val)
+            out_v_append(min_val)
+    return tuple(out_v)
 
 
 def decimate_minmax(
@@ -318,14 +365,38 @@ class TimeSeriesBuffer:
             else ()
         )
         n = hi - lo
-        if max_points is not None and n > max_points > 0 and len(channel_keys) == 1:
-            key = channel_keys[0]
-            col_list = self._col_list(key)
-            raw_vals = col_list[lo:hi] if col_list is not None else [None] * n
-            dec_t, dec_v = decimate_minmax(win_times, raw_vals, max_points)
+        if max_points is not None and n > max_points > 0:
+            if len(channel_keys) == 1:
+                key = channel_keys[0]
+                col_list = self._col_list(key)
+                raw_vals = col_list[lo:hi] if col_list is not None else [None] * n
+                dec_t, dec_v = decimate_minmax(win_times, raw_vals, max_points)
+                return SeriesWindow(
+                    times=dec_t,
+                    series={key: dec_v},
+                    gaps=gaps,
+                    t_start=t_start,
+                    t_end=t_end,
+                )
+            if max_points == 1:
+                sample_idxs = (lo,)
+            else:
+                step = (n - 1) / (max_points - 1)
+                sample_idxs = tuple(lo + int(round(i * step)) for i in range(max_points))
+            dec_times = tuple(times_list[idx] for idx in sample_idxs)
+            dec_series: dict[str, tuple[float | None, ...]] = {}
+            empty_dec: tuple[float | None, ...] | None = None
+            for key in channel_keys:
+                col_list = self._col_list(key)
+                if col_list is not None:
+                    dec_series[key] = tuple(col_list[idx] for idx in sample_idxs)
+                else:
+                    if empty_dec is None:
+                        empty_dec = (None,) * len(sample_idxs)
+                    dec_series[key] = empty_dec
             return SeriesWindow(
-                times=dec_t,
-                series={key: dec_v},
+                times=dec_times,
+                series=dec_series,
                 gaps=gaps,
                 t_start=t_start,
                 t_end=t_end,
@@ -348,14 +419,54 @@ class TimeSeriesBuffer:
             t_end=t_end,
         )
 
+    def sparklines(
+        self,
+        channel_keys: Sequence[str],
+        t_start: float,
+        t_end: float,
+        *,
+        max_points: int = 48,
+    ) -> dict[str, tuple[float | None, ...]]:
+        """Return peak-preserving decimated sparkline sequences for ``channel_keys``."""
+        if not self._times or t_end < t_start:
+            return {key: () for key in channel_keys}
+        self._ensure_times_cache()
+        times_list = self._cached_times
+        lo = bisect_left(times_list, t_start)
+        hi = bisect_right(times_list, t_end)
+        if lo >= hi:
+            return {key: () for key in channel_keys}
+        out: dict[str, tuple[float | None, ...]] = {}
+        for key in channel_keys:
+            col_list = self._col_list(key)
+            if col_list is None:
+                out[key] = ()
+            else:
+                out[key] = decimate_minmax_values(col_list[lo:hi], max_points)
+        return out
+
     def stats(
         self,
         channel_keys: Sequence[str],
         t_start: float,
         t_end: float,
     ) -> dict[str, ChannelStats]:
-        window = self.query(channel_keys, t_start, t_end)
-        return {key: compute_stats(values) for key, values in window.series.items()}
+        if not self._times or t_end < t_start:
+            return {key: ChannelStats(None, None, None, 0) for key in channel_keys}
+        self._ensure_times_cache()
+        times_list = self._cached_times
+        lo = bisect_left(times_list, t_start)
+        hi = bisect_right(times_list, t_end)
+        if lo >= hi:
+            return {key: ChannelStats(None, None, None, 0) for key in channel_keys}
+        out: dict[str, ChannelStats] = {}
+        for key in channel_keys:
+            col_list = self._col_list(key)
+            if col_list is None:
+                out[key] = ChannelStats(None, None, None, 0)
+            else:
+                out[key] = compute_stats(col_list[lo:hi])
+        return out
 
 
 @dataclass(frozen=True, slots=True)

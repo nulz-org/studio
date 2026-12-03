@@ -86,12 +86,21 @@ class EventsAndSidecarTest(unittest.TestCase):
         for idx in range(100):
             t = idx * 0.2  # 0..19.8s, trims older than 9.8s
             val = 1000.0 + (500.0 if idx == 70 else idx)
-            buf.append(t, {"rpm": val})
+            buf.append(t, {"rpm": val, "afr": 14.0 + (idx % 5) * 0.1})
         self.assertGreaterEqual(buf.earliest_time, 9.7)
         win = buf.query(["rpm"], 10.0, 20.0, max_points=10)
         self.assertLessEqual(len(win.times), 10)
         # Peak at idx=70 (1500.0) must survive min/max decimation.
         self.assertIn(1500.0, win.series["rpm"])
+        # Multi-channel query must also honor max_points and keep alignment.
+        multi = buf.query(["rpm", "afr"], 10.0, 20.0, max_points=12)
+        self.assertLessEqual(len(multi.times), 12)
+        self.assertEqual(len(multi.series["rpm"]), len(multi.times))
+        self.assertEqual(len(multi.series["afr"]), len(multi.times))
+        # Peak-preserving multi-channel sparklines must cap points and preserve sharp peaks.
+        sparks = buf.sparklines(["rpm", "afr"], 10.0, 20.0, max_points=10)
+        self.assertLessEqual(len(sparks["rpm"]), 10)
+        self.assertIn(1500.0, sparks["rpm"])
         stats = buf.stats(["rpm"], 10.0, 20.0)
         self.assertEqual(stats["rpm"].maximum, 1500.0)
         self.assertGreater(stats["rpm"].count, 40)

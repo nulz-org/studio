@@ -7,7 +7,7 @@ import math
 import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
@@ -131,7 +131,6 @@ class _NumberScaleCanvas(QWidget):
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         t = self._theme
         w, h = self.width(), self.height()
         if w <= 4 or h <= 4:
@@ -213,36 +212,46 @@ class _NumberScaleCanvas(QWidget):
 
     def _paint_sparkline(self, painter: QPainter, area: QRectF) -> None:
         t = self._theme
-        finite = [v for v in self._series if v is not None and math.isfinite(v)]
-        if len(finite) < 2:
+        series = self._series
+        lo = math.inf
+        hi = -math.inf
+        cnt = 0
+        for v in series:
+            if v is not None and v == v:
+                if v < lo:
+                    lo = v
+                if v > hi:
+                    hi = v
+                cnt += 1
+        if cnt < 2:
             painter.setPen(QPen(QColor(t.thin), 0.8))
             painter.drawLine(
                 QPointF(area.left(), area.bottom() - 2.0),
                 QPointF(area.right(), area.bottom() - 2.0),
             )
             return
-        lo = min(finite)
-        hi = max(finite)
         span = (hi - lo) if hi > lo else 1.0
         stroke = 1.7 if self.height() >= 100 else 1.4
-        pen = QPen(QColor(t.red) if self._alert_active else self._color, stroke)
-        painter.setPen(pen)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QPen(QColor(t.red) if self._alert_active else self._color, stroke))
 
-        path = QPainterPath()
-        started = False
-        n = len(self._series)
-        for idx, val in enumerate(self._series):
-            if val is None or not math.isfinite(val):
-                started = False
+        n = len(series)
+        inv_n = area.width() / max(1, n - 1)
+        inv_span = (area.height() - 3.0) / span
+        left = area.left()
+        bottom = area.bottom() - 1.5
+        pts: list[QPointF] = []
+        append_pt = pts.append
+        for idx, val in enumerate(series):
+            if val is None or val != val:
+                if len(pts) >= 2:
+                    painter.drawPolyline(QPolygonF(pts))
+                pts.clear()
                 continue
-            x = area.left() + (idx / max(1, n - 1)) * area.width()
-            y = area.bottom() - ((val - lo) / span) * (area.height() - 3.0) - 1.5
-            if not started:
-                path.moveTo(x, y)
-                started = True
-            else:
-                path.lineTo(x, y)
-        painter.drawPath(path)
+            append_pt(QPointF(left + idx * inv_n, bottom - (val - lo) * inv_span))
+        if len(pts) >= 2:
+            painter.drawPolyline(QPolygonF(pts))
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
     def _paint_scale(self, painter: QPainter, area: QRectF) -> None:
         t = self._theme
@@ -332,16 +341,17 @@ class NumberWidgetCard(WidgetCardBase):
             hist_ver = getattr(ctx.controller.history, "version", None)
             player = getattr(ctx.controller, "player", None)
             replay_pos = player.position if (ctx.replay_active and player is not None) else None
+            replay_playing = bool(ctx.replay_active and player is not None and player.playing)
             spark_key = (key, hist_ver, replay_pos, ctx.replay_active)
             now_mono = time.monotonic()
             due = (
-                ctx.replay_active
+                (ctx.replay_active and not replay_playing)
                 or self._last_spark_key is None
                 or self._last_spark_key[0] != key
                 or (now_mono - self._last_spark_at) >= 0.08
             )
             if (hist_ver is None or spark_key != self._last_spark_key) and due:
-                win = ctx.controller.series_window((key,), window_seconds=30.0, max_points=100)
+                win = ctx.controller.series_window((key,), window_seconds=30.0, max_points=80)
                 self._cached_series = win.series.get(key, ())
                 self._last_spark_key = spark_key
                 self._last_spark_at = now_mono

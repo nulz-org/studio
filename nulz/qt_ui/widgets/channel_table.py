@@ -30,6 +30,7 @@ SPARKLINE_ROLE = Qt.ItemDataRole.UserRole + 10
 COLOR_ROLE = Qt.ItemDataRole.UserRole + 11
 ALERT_ROLE = Qt.ItemDataRole.UserRole + 12
 STATS_CACHE_SECONDS = 0.25
+SPARK_CACHE_SECONDS = 0.16
 
 _BANK_SUFFIX_RE = re.compile(r"\s*(?:bank\s*[12]|b[12])$", re.IGNORECASE)
 
@@ -72,6 +73,8 @@ class _SignalRowDelegate(QStyledItemDelegate):
         self._alert_color = QColor(DARK_THEME.red)
         self._cyan_color = QColor(DARK_THEME.cyan)
         self._spark_col: int = -1
+        self._alerts: dict[int, bool] = {}
+        self._sparklines: dict[int, tuple[QColor, tuple[float | None, ...], float, float]] = {}
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
@@ -82,55 +85,71 @@ class _SignalRowDelegate(QStyledItemDelegate):
     def set_spark_col(self, col: int) -> None:
         self._spark_col = int(col)
 
+    def set_row_alert(self, row: int, alerted: bool) -> None:
+        self._alerts[row] = bool(alerted)
+
+    def set_row_sparkline(self, row: int, color: QColor, series: tuple[float | None, ...]) -> None:
+        if not series or len(series) < 2:
+            self._sparklines.pop(row, None)
+            return
+        lo = math.inf
+        hi = -math.inf
+        cnt = 0
+        for v in series:
+            if v is not None and v == v:
+                if v < lo:
+                    lo = v
+                if v > hi:
+                    hi = v
+                cnt += 1
+        if cnt < 2:
+            self._sparklines.pop(row, None)
+            return
+        span = (hi - lo) if hi > lo else 1.0
+        self._sparklines[row] = (color, series, lo, span)
+
+    def clear_row_state(self) -> None:
+        self._alerts.clear()
+        self._sparklines.clear()
+
     def paint(self, painter: QPainter, option, index) -> None:
         super().paint(painter, option, index)
         rect = option.rect
         col = index.column()
+        row = index.row()
 
         painter.setPen(self._divider_pen)
         painter.drawLine(rect.left(), rect.bottom(), rect.right(), rect.bottom())
 
-        if col == 0 and index.data(ALERT_ROLE):
+        if col == 0 and self._alerts.get(row):
             painter.fillRect(rect.left(), rect.top(), 2, rect.height(), self._alert_color)
 
         if col == self._spark_col:
-            series = index.data(SPARKLINE_ROLE)
-            if series and len(series) >= 2:
-                lo = math.inf
-                hi = -math.inf
-                cnt = 0
-                for v in series:
-                    if v is not None and v == v:
-                        if v < lo:
-                            lo = v
-                        if v > hi:
-                            hi = v
-                        cnt += 1
-                if cnt >= 2:
-                    color = index.data(COLOR_ROLE)
-                    qcol = color if isinstance(color, QColor) else self._cyan_color
-                    span = (hi - lo) if hi > lo else 1.0
-                    srect = QRectF(rect.adjusted(4, 3, -4, -3))
-                    if srect.width() > 4 and srect.height() > 4:
-                        painter.save()
-                        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                        painter.setPen(QPen(qcol, 1.3))
-                        pts: list[QPointF] = []
-                        n = len(series)
-                        inv_n = srect.width() / max(1, n - 1)
-                        inv_span = srect.height() / span
-                        left = srect.left()
-                        bottom = srect.bottom()
-                        for idx, val in enumerate(series):
-                            if val is None or val != val:
-                                if len(pts) >= 2:
-                                    painter.drawPolyline(QPolygonF(pts))
-                                pts.clear()
-                                continue
-                            pts.append(QPointF(left + idx * inv_n, bottom - (val - lo) * inv_span))
-                        if len(pts) >= 2:
-                            painter.drawPolyline(QPolygonF(pts))
-                        painter.restore()
+            entry = self._sparklines.get(row)
+            if entry is not None:
+                qcol, series, lo, span = entry
+                srect = QRectF(rect.adjusted(4, 3, -4, -3))
+                if srect.width() > 4 and srect.height() > 4:
+                    painter.save()
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                    painter.setPen(QPen(qcol, 1.3))
+                    pts: list[QPointF] = []
+                    append_pt = pts.append
+                    n = len(series)
+                    inv_n = srect.width() / max(1, n - 1)
+                    inv_span = srect.height() / span
+                    left = srect.left()
+                    bottom = srect.bottom()
+                    for idx, val in enumerate(series):
+                        if val is None or val != val:
+                            if len(pts) >= 2:
+                                painter.drawPolyline(QPolygonF(pts))
+                            pts.clear()
+                            continue
+                        append_pt(QPointF(left + idx * inv_n, bottom - (val - lo) * inv_span))
+                    if len(pts) >= 2:
+                        painter.drawPolyline(QPolygonF(pts))
+                    painter.restore()
 
 
 class ChannelTableWidgetCard(WidgetCardBase):
@@ -139,6 +158,12 @@ class ChannelTableWidgetCard(WidgetCardBase):
     def __init__(self, spec: WidgetSpec, parent: QWidget | None = None) -> None:
         super().__init__(spec, parent)
         self._last_stats_at: float = -1.0
+        self._last_spark_at: float = -1.0
+        self._last_spark_sig: tuple | None = None
+        self._spark_cache: dict[str, tuple[float | None, ...]] = {}
+        # Spread periodic stats/sparkline recomputations across adjacent frames so
+        # multiple tables on one tab do not all spike on the exact same 60 Hz tick.
+        self._phase_offset: float = (id(self) % 7) * 0.021
         self._last_refresh_at: float = -1.0
         self._last_refresh_sig: tuple | None = None
         self._stats_cache: dict[str, ChannelStats] = {}
@@ -404,14 +429,13 @@ class ChannelTableWidgetCard(WidgetCardBase):
         self._cell_cache[(row, col)] = sig
         item = self._ensure_cell(row, col)
         item.setText(text)
-        item.setData(SPARKLINE_ROLE, None)
         item.setForeground(fg)
         if font is not None:
             item.setFont(font)
         if align is not None:
             item.setTextAlignment(align)
-        if alert is not None:
-            item.setData(ALERT_ROLE, alert)
+        if alert is not None and col == 0:
+            self._delegate.set_row_alert(row, alert)
         # Grow auto-sized non-label columns lazily unless the user manually resized them.
         if col > 0 and text and col not in self._user_resized_cols:
             char_w = self._val_fm_w if font is self._val_font else self._unit_fm_w
@@ -447,7 +471,8 @@ class ChannelTableWidgetCard(WidgetCardBase):
             data_epoch,
             self.body.height(),
         )
-        if cfg_sig == self._last_refresh_sig and (now - self._last_refresh_at) < 0.05:
+        cfg_changed = cfg_sig != self._last_refresh_sig
+        if not cfg_changed and (now - self._last_refresh_at) < 0.05:
             return
         self._last_refresh_sig = cfg_sig
         self._last_refresh_at = now
@@ -471,21 +496,43 @@ class ChannelTableWidgetCard(WidgetCardBase):
         self._configure_columns(headers, show_header=show_header)
 
         if (show_minmax or show_mean) and (
-            self._last_stats_at < 0 or (now - self._last_stats_at) >= STATS_CACHE_SECONDS
+            self._last_stats_at < 0
+            or cfg_changed
+            or (now - self._last_stats_at) >= STATS_CACHE_SECONDS
         ):
             self._stats_cache = ctx.controller.range_stats(self.spec.ids, window_seconds=30.0)
-            self._last_stats_at = now
+            self._last_stats_at = now - self._phase_offset if self._last_stats_at < 0 else now
 
-        spark_win = (
-            ctx.controller.series_window(self.spec.ids, window_seconds=30.0, max_points=60)
-            if show_spark and self.spec.ids
-            else None
-        )
+        spark_series_map: dict[str, tuple[float | None, ...]] = {}
+        if show_spark and self.spec.ids:
+            hist_ver = getattr(ctx.controller.history, "version", None)
+            player = getattr(ctx.controller, "player", None)
+            replay_pos = player.position if (ctx.replay_active and player is not None) else None
+            replay_playing = bool(ctx.replay_active and player is not None and player.playing)
+            sp_sig_key = (self.spec.ids, data_epoch, hist_ver, replay_pos, ctx.replay_active)
+            spark_due = (
+                self._last_spark_at < 0
+                or self._last_spark_sig is None
+                or self._last_spark_sig[:2] != sp_sig_key[:2]
+                or (ctx.replay_active and not replay_playing and sp_sig_key != self._last_spark_sig)
+                or (now - self._last_spark_at) >= SPARK_CACHE_SECONDS
+            )
+            if spark_due and (hist_ver is None or sp_sig_key != self._last_spark_sig):
+                self._spark_cache = ctx.controller.sparkline_series(
+                    self.spec.ids, window_seconds=30.0, max_points=48
+                )
+                self._last_spark_sig = sp_sig_key
+                self._last_spark_at = now - self._phase_offset if self._last_spark_at < 0 else now
+            spark_series_map = self._spark_cache
+        else:
+            self._spark_cache = {}
+            self._last_spark_sig = None
 
         rows_plan = self._build_rows_plan(ctx)
         if self.table.rowCount() != len(rows_plan):
             self.table.setRowCount(len(rows_plan))
             self._cell_cache.clear()
+            self._delegate.clear_row_state()
 
         avail_h = max(60, self.body.height() - (20 if show_header else 0) - 2)
         if rows_plan:
@@ -502,97 +549,105 @@ class ChannelTableWidgetCard(WidgetCardBase):
         right_align = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         left_align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
 
-        for r_idx, (label, k1, k2) in enumerate(rows_plan):
-            spec1 = ctx.catalog.get(k1) if ctx.catalog is not None else None
-            d1 = spec1.digits if spec1 is not None else 2
-            u1 = spec1.unit if spec1 is not None else ""
-            inact1 = ctx.catalog.inactive_dynamic_page(k1, ctx.active_page_id) if ctx.catalog else None
-            v1 = None if inact1 else ctx.controller.metric_value(k1)
-            row_alert = inact1 is None and self._row_alert(k1, v1)
+        spark_dirty = False
+        self.table.setUpdatesEnabled(False)
+        try:
+            for r_idx, (label, k1, k2) in enumerate(rows_plan):
+                spec1 = ctx.catalog.get(k1) if ctx.catalog is not None else None
+                d1 = spec1.digits if spec1 is not None else 2
+                u1 = spec1.unit if spec1 is not None else ""
+                inact1 = ctx.catalog.inactive_dynamic_page(k1, ctx.active_page_id) if ctx.catalog else None
+                v1 = None if inact1 else ctx.controller.metric_value(k1)
+                row_alert = inact1 is None and self._row_alert(k1, v1)
 
-            inact2 = None
-            v2 = None
-            if k2 is not None:
-                inact2 = ctx.catalog.inactive_dynamic_page(k2, ctx.active_page_id) if ctx.catalog else None
-                v2 = None if inact2 else ctx.controller.metric_value(k2)
-                row_alert = row_alert or (inact2 is None and self._row_alert(k2, v2))
+                inact2 = None
+                v2 = None
+                if k2 is not None:
+                    inact2 = ctx.catalog.inactive_dynamic_page(k2, ctx.active_page_id) if ctx.catalog else None
+                    v2 = None if inact2 else ctx.controller.metric_value(k2)
+                    row_alert = row_alert or (inact2 is None and self._row_alert(k2, v2))
 
-            c1_spec = ctx.colors.get(k1)
-            has_color1 = bool(c1_spec and c1_spec not in ("neutral", "white"))
-            c1 = ctx.theme.trace_color(c1_spec) if has_color1 else text_fg
+                c1_spec = ctx.colors.get(k1)
+                has_color1 = bool(c1_spec and c1_spec not in ("neutral", "white"))
+                c1 = ctx.theme.trace_color(c1_spec) if has_color1 else text_fg
 
-            self._update_cell(
-                r_idx,
-                0,
-                label,
-                red_fg if row_alert else (c1 if has_color1 else text_fg),
-                alert=row_alert,
-            )
-
-            col = 1
-            if inact1 is not None:
                 self._update_cell(
-                    r_idx, col, f"N/A \u00b7 {inact1}", amber_fg,
-                    font=self._val_font, align=right_align,
+                    r_idx,
+                    0,
+                    label,
+                    red_fg if row_alert else (c1 if has_color1 else text_fg),
+                    alert=row_alert,
                 )
-            else:
-                self._update_cell(
-                    r_idx, col, _fmt(v1, d1, spec1.hexadecimal if spec1 else False),
-                    red_fg if row_alert else c1,
-                    font=self._val_font, align=right_align,
-                )
-            col += 1
 
-            if paired:
-                if k2 is None:
+                col = 1
+                if inact1 is not None:
                     self._update_cell(
-                        r_idx, col, "", muted_fg, font=self._val_font, align=right_align
-                    )
-                elif inact2 is not None:
-                    self._update_cell(
-                        r_idx, col, f"N/A \u00b7 {inact2}", amber_fg,
+                        r_idx, col, f"N/A \u00b7 {inact1}", amber_fg,
                         font=self._val_font, align=right_align,
                     )
                 else:
-                    spec2 = ctx.catalog.get(k2) if ctx.catalog is not None else None
-                    d2 = spec2.digits if spec2 is not None else d1
-                    c2_spec = ctx.colors.get(k2)
-                    c2 = ctx.theme.trace_color(c2_spec) if (c2_spec and c2_spec not in ("neutral", "white")) else text_fg
                     self._update_cell(
-                        r_idx, col, _fmt(v2, d2, spec2.hexadecimal if spec2 else False),
-                        red_fg if row_alert else c2,
+                        r_idx, col, _fmt(v1, d1, spec1.hexadecimal if spec1 else False),
+                        red_fg if row_alert else c1,
                         font=self._val_font, align=right_align,
                     )
                 col += 1
 
-            st = self._stats_cache.get(k1)
-            if show_minmax:
-                for stat_val in (st.minimum if st else None, st.maximum if st else None):
+                if paired:
+                    if k2 is None:
+                        self._update_cell(
+                            r_idx, col, "", muted_fg, font=self._val_font, align=right_align
+                        )
+                    elif inact2 is not None:
+                        self._update_cell(
+                            r_idx, col, f"N/A \u00b7 {inact2}", amber_fg,
+                            font=self._val_font, align=right_align,
+                        )
+                    else:
+                        spec2 = ctx.catalog.get(k2) if ctx.catalog is not None else None
+                        d2 = spec2.digits if spec2 is not None else d1
+                        c2_spec = ctx.colors.get(k2)
+                        c2 = ctx.theme.trace_color(c2_spec) if (c2_spec and c2_spec not in ("neutral", "white")) else text_fg
+                        self._update_cell(
+                            r_idx, col, _fmt(v2, d2, spec2.hexadecimal if spec2 else False),
+                            red_fg if row_alert else c2,
+                            font=self._val_font, align=right_align,
+                        )
+                    col += 1
+
+                st = self._stats_cache.get(k1)
+                if show_minmax:
+                    for stat_val in (st.minimum if st else None, st.maximum if st else None):
+                        self._update_cell(
+                            r_idx, col, _fmt(stat_val, d1), muted_fg,
+                            font=self._val_font, align=right_align,
+                        )
+                        col += 1
+
+                if show_mean:
                     self._update_cell(
-                        r_idx, col, _fmt(stat_val, d1), muted_fg,
+                        r_idx, col, _fmt(st.mean if st else None, d1), muted_fg,
                         font=self._val_font, align=right_align,
                     )
                     col += 1
 
-            if show_mean:
+                if show_spark:
+                    series = spark_series_map.get(k1, ()) if inact1 is None else ()
+                    sp_sig = ("spark", id(series), len(series), c1.rgba())
+                    if self._cell_cache.get((r_idx, col)) != sp_sig:
+                        self._cell_cache[(r_idx, col)] = sp_sig
+                        sp_item = self._ensure_cell(r_idx, col)
+                        if sp_item.text():
+                            sp_item.setText("")
+                        self._delegate.set_row_sparkline(r_idx, c1, series)
+                        spark_dirty = True
+                    col += 1
+
                 self._update_cell(
-                    r_idx, col, _fmt(st.mean if st else None, d1), muted_fg,
-                    font=self._val_font, align=right_align,
+                    r_idx, col, u1, red_fg if row_alert else muted_fg,
+                    font=self._unit_font, align=left_align,
                 )
-                col += 1
-
-            if show_spark:
-                series = spark_win.series.get(k1, ()) if spark_win is not None and inact1 is None else ()
-                sp_sig = ("spark", len(series), series[-1] if series else None, c1.rgba())
-                if self._cell_cache.get((r_idx, col)) != sp_sig:
-                    self._cell_cache[(r_idx, col)] = sp_sig
-                    sp_item = self._ensure_cell(r_idx, col)
-                    sp_item.setText("")
-                    sp_item.setData(SPARKLINE_ROLE, series)
-                    sp_item.setData(COLOR_ROLE, c1)
-                col += 1
-
-            self._update_cell(
-                r_idx, col, u1, red_fg if row_alert else muted_fg,
-                font=self._unit_font, align=left_align,
-            )
+        finally:
+            self.table.setUpdatesEnabled(True)
+        if spark_dirty:
+            self.table.viewport().update()

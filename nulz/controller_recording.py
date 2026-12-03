@@ -421,6 +421,35 @@ class _ControllerRecordingMixin:
         lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
         return self.history.query(keys, lo, hi, max_points=max_points)
 
+    def sparkline_series(
+        self,
+        channel_keys,
+        t_start: float | None = None,
+        t_end: float | None = None,
+        *,
+        window_seconds: float = 30.0,
+        max_points: int = 48,
+    ) -> dict[str, tuple[float | None, ...]]:
+        """Return peak-preserving decimated sparkline tuples for ``channel_keys``."""
+        keys = tuple(channel_keys)
+        if self.player is not None:
+            series = self.player.timeline.series
+            hi = self.player.position if t_end is None else float(t_end)
+            lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
+            if series is None:
+                return {key: () for key in keys}
+            return series.sparklines(
+                keys,
+                lo,
+                hi,
+                virtual_engine=self.virtual_engine,
+                max_points=max_points,
+            )
+        latest = self.history.latest_time
+        hi = (0.0 if latest is None else latest) if t_end is None else float(t_end)
+        lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
+        return self.history.sparklines(keys, lo, hi, max_points=max_points)
+
     def range_stats(
         self,
         channel_keys,
@@ -430,13 +459,15 @@ class _ControllerRecordingMixin:
         window_seconds: float = 30.0,
     ) -> dict[str, ChannelStats]:
         """Compute Min/Max/Mean statistics for channels over the active window."""
-        window = self.series_window(
-            channel_keys,
-            t_start,
-            t_end,
-            window_seconds=window_seconds,
-        )
-        return {
-            key: dashboard_events.compute_stats(values)
-            for key, values in window.series.items()
-        }
+        keys = tuple(channel_keys)
+        if self.player is not None:
+            series = self.player.timeline.series
+            hi = self.player.position if t_end is None else float(t_end)
+            lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
+            if series is None:
+                return {key: ChannelStats(None, None, None, 0) for key in keys}
+            return series.stats(keys, lo, hi, virtual_engine=self.virtual_engine)
+        latest = self.history.latest_time
+        hi = (0.0 if latest is None else latest) if t_end is None else float(t_end)
+        lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
+        return self.history.stats(keys, lo, hi)
