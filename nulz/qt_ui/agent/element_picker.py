@@ -88,6 +88,17 @@ def build_channel_attachment(
 
 def build_widget_attachment(card: WidgetCardBase) -> UiAttachment:
     spec = card.spec
+    opts = dict(spec.options)
+    if spec.type == "note" and isinstance(opts.get("images"), list):
+        opts["images"] = [
+            {
+                "id": str(img.get("id", "")),
+                "name": str(img.get("name", "")),
+                "mime": str(img.get("mime", "image/png")),
+            }
+            for img in opts["images"]
+            if isinstance(img, dict)
+        ]
     return UiAttachment(
         id=new_agent_id("att"),
         kind="widget",
@@ -98,7 +109,7 @@ def build_widget_attachment(card: WidgetCardBase) -> UiAttachment:
             "type": spec.type,
             "title": spec.title,
             "ids": list(spec.ids),
-            "options": dict(spec.options),
+            "options": opts,
         },
     )
 

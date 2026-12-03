@@ -1,83 +1,203 @@
-"""Pure-stdlib Markdown -> HTML renderer with clickable rom:// and replay:// deeplinks."""
+"""Pure-stdlib GFM Markdown -> Qt rich-text HTML renderer with rom:// and replay:// deeplinks."""
 
 from __future__ import annotations
 
 import html
 import re
+from typing import Any, Mapping
+from urllib.parse import quote
 
 from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
 
-_FENCE_RE = re.compile(r"```([A-Za-z0-9_+-]*)\n(.*?)```", re.DOTALL)
-_LINK_RE = re.compile(r"\[([^\]]+)\]\(((?:rom|replay|https?)://[^)\s]+)\)")
+_FENCE_OPEN_RE = re.compile(r"^(\s*)(`{3,}|~{3,})([A-Za-z0-9_+-]*)\s*$")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)(?:\s+#+\s*)?$")
+_HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
+_BLOCKQUOTE_RE = re.compile(r"^\s*>\s?(.*)$")
+_TASK_RE = re.compile(r"^(\s*)[-*+]\s+\[([ xX])\]\s+(.*)$")
+_UL_RE = re.compile(r"^(\s*)[-*+]\s+(.*)$")
+_OL_RE = re.compile(r"^(\s*)(\d+)[.)]\s+(.*)$")
+_TABLE_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
+
+# Inline regexes (applied after html.escape and code-span protection).
+_DOUBLE_CODE_RE = re.compile(r"``([^`\n]+?)``")
 _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
-_BOLD_RE = re.compile(r"\*\*([^\*\n]+)\*\*")
-_ITALIC_RE = re.compile(r"(?<!\*)\*([^\*\n]+)\*(?!\*)")
-_OL_RE = re.compile(r"^(\d+)\.\s+(.*)$")
-_UL_RE = re.compile(r"^[-*]\s+(.*)$")
+_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\n]+)\)")
+_LINK_RE = re.compile(r"\[([^\]]+)\]\(((?:rom|replay)://[^)\n]+|https?://[^)\s]+)\)")
+_BOLD_ITALIC_STAR_RE = re.compile(r"\*\*\*([^\*\n]+)\*\*\*")
+_BOLD_ITALIC_UNDER_RE = re.compile(r"(?<!\w)___([^_\n]+)___(?!\w)")
+_BOLD_STAR_RE = re.compile(r"\*\*([^\*\n]+)\*\*")
+_BOLD_UNDER_RE = re.compile(r"(?<!\w)__([^_\n]+)__(?!\w)")
+_ITALIC_STAR_RE = re.compile(r"(?<!\*)\*([^\*\n]+)\*(?!\*)")
+_ITALIC_UNDER_RE = re.compile(r"(?<!\w)_([^_\n]+)_(?!\w)")
+_STRIKE_RE = re.compile(r"~~([^~\n]+)~~")
 
 
-def _render_inline(text: str, theme: ThemeTokens) -> str:
+def _split_table_row(line: str) -> list[str]:
+    """Split a GFM table row into cell strings, respecting escaped ``\\|`` and inline code."""
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|") and not s.endswith("\\|"):
+        s = s[:-1]
+    cells: list[str] = []
+    cur: list[str] = []
+    in_code = False
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and i + 1 < n and s[i + 1] == "|":
+            cur.append("|")
+            i += 2
+            continue
+        if ch == "`":
+            in_code = not in_code
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == "|" and not in_code:
+            cells.append("".join(cur).strip())
+            cur.clear()
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    cells.append("".join(cur).strip())
+    return cells
+
+
+def _parse_table_separator(line: str) -> list[str] | None:
+    """Return column alignments ('left'|'center'|'right') if ``line`` is a GFM separator row."""
+    if "|" not in line and "-" not in line:
+        return None
+    cells = _split_table_row(line)
+    if not cells:
+        return None
+    aligns: list[str] = []
+    for cell in cells:
+        token = cell.replace(" ", "")
+        if not token or _TABLE_SEP_CELL_RE.match(token) is None:
+            return None
+        if token.startswith(":") and token.endswith(":"):
+            aligns.append("center")
+        elif token.endswith(":"):
+            aligns.append("right")
+        else:
+            aligns.append("left")
+    return aligns
+
+
+def _is_safe_image_src(src: str) -> bool:
+    low = src.strip().lower()
+    return (
+        low.startswith("note-img://")
+        or low.startswith("data:image/")
+        or low.startswith("file://")
+    )
+
+
+def _render_inline(
+    text: str,
+    theme: ThemeTokens,
+    *,
+    allow_images: bool = False,
+    image_widths: Mapping[str, int] | None = None,
+) -> str:
     escaped = html.escape(text, quote=True)
-    # Protect inline code spans first so link/bold regexes do not alter code.
-    code_tokens: list[str] = []
+    tokens: list[str] = []
     code_bg = "#1e232c" if theme.is_dark else "#e6eaef"
 
+    def _stash(snippet: str) -> str:
+        idx = len(tokens)
+        tokens.append(snippet)
+        return f"\x00TOK{idx}\x00"
+
     def _code_sub(match: re.Match[str]) -> str:
-        idx = len(code_tokens)
-        code_tokens.append(
+        return _stash(
             f'<code style="font-family:{MONO_CSS};font-size:11px;background:{code_bg};'
             f'color:{theme.cyan};">{match.group(1)}</code>'
         )
-        return f"\x00CODE{idx}\x00"
 
+    escaped = _DOUBLE_CODE_RE.sub(_code_sub, escaped)
     escaped = _INLINE_CODE_RE.sub(_code_sub, escaped)
+
+    def _image_sub(match: re.Match[str]) -> str:
+        alt = match.group(1).strip()
+        raw_src = html.unescape(match.group(2).strip())
+        if allow_images and _is_safe_image_src(raw_src):
+            safe_src = html.escape(raw_src, quote=True)
+            width_attr = ""
+            if image_widths and raw_src in image_widths and image_widths[raw_src] > 0:
+                width_attr = f' width="{int(image_widths[raw_src])}"'
+            return _stash(f'<img src="{safe_src}" alt="{alt}"{width_attr}/>')
+        label = alt or raw_src
+        return _stash(f'<span style="color:{theme.muted};">[image: {html.escape(label, quote=True)}]</span>')
+
+    escaped = _IMAGE_RE.sub(_image_sub, escaped)
 
     def _link_sub(match: re.Match[str]) -> str:
         label = match.group(1)
-        href = match.group(2)
-        color = theme.amber if href.startswith("replay://") else theme.cyan
-        return (
-            f'<a href="{href}" style="color:{color};text-decoration:underline;'
+        raw_href = html.unescape(match.group(2).strip())
+        # Preserve scheme:// and percent-encode spaces for rom:// IDs containing spaces.
+        if raw_href.startswith(("rom://", "replay://")):
+            scheme, rest = raw_href.split("://", 1)
+            safe_href = f"{scheme}://{quote(rest, safe=':/._-+@,;=%')}"
+        else:
+            safe_href = raw_href
+        href_attr = html.escape(safe_href, quote=True)
+        color = theme.amber if raw_href.startswith("replay://") else theme.cyan
+        return _stash(
+            f'<a href="{href_attr}" style="color:{color};text-decoration:underline;'
             f'font-weight:600;">{label}</a>'
         )
 
     escaped = _LINK_RE.sub(_link_sub, escaped)
-    escaped = _BOLD_RE.sub(r"<b>\1</b>", escaped)
-    escaped = _ITALIC_RE.sub(r"<i>\1</i>", escaped)
+    escaped = _STRIKE_RE.sub(r"<s>\1</s>", escaped)
+    escaped = _BOLD_ITALIC_STAR_RE.sub(r"<b><i>\1</i></b>", escaped)
+    escaped = _BOLD_ITALIC_UNDER_RE.sub(r"<b><i>\1</i></b>", escaped)
+    escaped = _BOLD_STAR_RE.sub(r"<b>\1</b>", escaped)
+    escaped = _BOLD_UNDER_RE.sub(r"<b>\1</b>", escaped)
+    escaped = _ITALIC_STAR_RE.sub(r"<i>\1</i>", escaped)
+    escaped = _ITALIC_UNDER_RE.sub(r"<i>\1</i>", escaped)
 
-    for idx, snippet in enumerate(code_tokens):
-        escaped = escaped.replace(f"\x00CODE{idx}\x00", snippet)
+    for idx, snippet in enumerate(tokens):
+        escaped = escaped.replace(f"\x00TOK{idx}\x00", snippet)
     return escaped
 
 
-def render_markdown_html(markdown: str, theme: ThemeTokens = DARK_THEME) -> str:
-    """Convert Markdown text into compact Qt rich-text HTML preserving rom:// and replay:// links."""
+def _indent_level(leading_ws: str) -> int:
+    spaces = len(leading_ws.replace("\t", "    "))
+    return max(1, min(4, 1 + (spaces // 2)))
+
+
+def render_markdown_html(
+    markdown: str,
+    theme: ThemeTokens = DARK_THEME,
+    *,
+    allow_images: bool = False,
+    image_widths: Mapping[str, int] | None = None,
+) -> str:
+    """Convert GFM Markdown text into compact Qt rich-text HTML preserving rom:// and replay:// links."""
     cleaned = markdown.strip() if markdown else ""
     if not cleaned:
         return ""
 
-    fenced_blocks: list[str] = []
-    pre_bg = "#101318" if theme.is_dark else "#eef1f5"
-
-    def _fence_sub(match: re.Match[str]) -> str:
-        idx = len(fenced_blocks)
-        body = html.escape(match.group(2).rstrip("\n"), quote=False)
-        fenced_blocks.append(body)
-        return f"\n\x00FENCE{idx}\x00\n"
-
-    working = _FENCE_RE.sub(_fence_sub, cleaned)
-    lines = working.splitlines()
-
-    # Collect structured blocks first so we can strip bottom margin on the final block.
+    lines = cleaned.splitlines()
     blocks: list[tuple[str, Any]] = []
     para_lines: list[str] = []
-    list_kind: str | None = None  # "ul" | "ol"
-    list_items: list[str] = []
+    quote_lines: list[str] = []
+    list_kind: str | None = None  # "ul" | "ol" | "task"
+    list_items: list[tuple[int, str, bool]] = []  # (indent_level, text, checked)
 
     def _flush_para() -> None:
         if para_lines:
             blocks.append(("p", list(para_lines)))
             para_lines.clear()
+
+    def _flush_quote() -> None:
+        if quote_lines:
+            blocks.append(("blockquote", list(quote_lines)))
+            quote_lines.clear()
 
     def _flush_list() -> None:
         nonlocal list_kind
@@ -86,54 +206,143 @@ def render_markdown_html(markdown: str, theme: ThemeTokens = DARK_THEME) -> str:
         list_kind = None
         list_items.clear()
 
-    for raw_line in lines:
+    def _flush_all() -> None:
+        _flush_para()
+        _flush_quote()
+        _flush_list()
+
+    i = 0
+    n = len(lines)
+    while i < n:
+        raw_line = lines[i]
         stripped = raw_line.strip()
+
+        # Fenced code block (``` or ~~~), also resilient to unclosed streaming fences.
+        fence_m = _FENCE_OPEN_RE.match(raw_line)
+        if fence_m is not None:
+            _flush_all()
+            fence_char = fence_m.group(2)[0]
+            fence_len = len(fence_m.group(2))
+            lang = fence_m.group(3).strip()
+            code_lines: list[str] = []
+            i += 1
+            while i < n:
+                close_s = lines[i].strip()
+                if close_s and all(c == fence_char for c in close_s) and len(close_s) >= fence_len:
+                    i += 1
+                    break
+                code_lines.append(lines[i])
+                i += 1
+            blocks.append(("pre", (lang, "\n".join(code_lines))))
+            continue
+
         if not stripped:
+            _flush_all()
+            i += 1
+            continue
+
+        # GFM table: header row containing '|' followed by valid separator row.
+        if "|" in raw_line and (i + 1) < n:
+            aligns = _parse_table_separator(lines[i + 1])
+            if aligns is not None:
+                _flush_all()
+                headers = _split_table_row(raw_line)
+                col_count = max(len(headers), len(aligns))
+                while len(headers) < col_count:
+                    headers.append("")
+                while len(aligns) < col_count:
+                    aligns.append("left")
+                rows: list[list[str]] = []
+                i += 2
+                while i < n:
+                    row_line = lines[i]
+                    if not row_line.strip() or "|" not in row_line:
+                        break
+                    if _FENCE_OPEN_RE.match(row_line) or _HEADING_RE.match(row_line.strip()):
+                        break
+                    cells = _split_table_row(row_line)
+                    while len(cells) < col_count:
+                        cells.append("")
+                    rows.append(cells[:col_count])
+                    i += 1
+                blocks.append(("table", (headers[:col_count], aligns[:col_count], rows)))
+                continue
+
+        # Horizontal rule (---, ***, ___)
+        if _HR_RE.match(raw_line) is not None:
+            _flush_all()
+            blocks.append(("hr", None))
+            i += 1
+            continue
+
+        # Headings h1..h6
+        hm = _HEADING_RE.match(stripped)
+        if hm is not None:
+            _flush_all()
+            level = len(hm.group(1))
+            blocks.append((f"h{level}", hm.group(2).strip()))
+            i += 1
+            continue
+
+        # Blockquote
+        bm = _BLOCKQUOTE_RE.match(raw_line)
+        if bm is not None:
             _flush_para()
             _flush_list()
+            quote_lines.append(bm.group(1))
+            i += 1
             continue
-        if stripped.startswith("\x00FENCE") and stripped.endswith("\x00"):
+        _flush_quote()
+
+        # Task list item (- [ ] / - [x])
+        tm = _TASK_RE.match(raw_line)
+        if tm is not None:
             _flush_para()
-            _flush_list()
-            idx = int(stripped[len("\x00FENCE") : -1])
-            blocks.append(("pre", fenced_blocks[idx]))
+            if list_kind != "task":
+                _flush_list()
+                list_kind = "task"
+            list_items.append((_indent_level(tm.group(1)), tm.group(3), tm.group(2).lower() == "x"))
+            i += 1
             continue
-        if stripped.startswith("### "):
-            _flush_para()
-            _flush_list()
-            blocks.append(("h3", stripped[4:]))
-            continue
-        if stripped.startswith("## "):
-            _flush_para()
-            _flush_list()
-            blocks.append(("h2", stripped[3:]))
-            continue
-        if stripped.startswith("# "):
-            _flush_para()
-            _flush_list()
-            blocks.append(("h1", stripped[2:]))
-            continue
-        ul_m = _UL_RE.match(stripped)
+
+        # Unordered list item
+        ul_m = _UL_RE.match(raw_line)
         if ul_m is not None:
             _flush_para()
             if list_kind != "ul":
                 _flush_list()
                 list_kind = "ul"
-            list_items.append(ul_m.group(1))
+            list_items.append((_indent_level(ul_m.group(1)), ul_m.group(2), False))
+            i += 1
             continue
-        ol_m = _OL_RE.match(stripped)
+
+        # Ordered list item
+        ol_m = _OL_RE.match(raw_line)
         if ol_m is not None:
             _flush_para()
             if list_kind != "ol":
                 _flush_list()
                 list_kind = "ol"
-            list_items.append(ol_m.group(2))
+            list_items.append((_indent_level(ol_m.group(1)), ol_m.group(3), False))
+            i += 1
             continue
+
         _flush_list()
         para_lines.append(stripped)
+        i += 1
 
-    _flush_para()
-    _flush_list()
+    _flush_all()
+
+    pre_bg = "#101318" if theme.is_dark else "#eef1f5"
+    tbl_border = "#2d333d" if theme.is_dark else "#cfd5de"
+    th_bg = "#1a1f27" if theme.is_dark else "#e6eaf0"
+    td_alt = "#171a20" if theme.is_dark else "#f7f8fa"
+    quote_bg = "#161a20" if theme.is_dark else "#eef1f5"
+
+    def _inl(txt: str) -> str:
+        return _render_inline(
+            txt, theme, allow_images=allow_images, image_widths=image_widths
+        )
 
     out: list[str] = []
     last_idx = len(blocks) - 1
@@ -143,36 +352,124 @@ def render_markdown_html(markdown: str, theme: ThemeTokens = DARK_THEME) -> str:
         mb = "0px" if is_last else "5px"
 
         if kind == "pre":
+            lang, raw_code = payload
             mt = "0px" if is_first else "4px"
-            out.append(
-                f'<pre style="font-family:{MONO_CSS};font-size:11px;background:{pre_bg};'
-                f'color:{theme.text};border:1px solid {theme.thin};border-radius:6px;'
-                f'padding:5px 7px;margin-top:{mt};margin-bottom:{mb};white-space:pre-wrap;">'
-                f'{payload}</pre>'
+            body = html.escape(raw_code, quote=False)
+            lang_hdr = (
+                f'<div style="font-family:{MONO_CSS};font-size:9px;color:{theme.muted};'
+                f'margin-bottom:2px;">{html.escape(lang)}</div>'
+                if lang
+                else ""
             )
-        elif kind in ("h1", "h2", "h3"):
+            out.append(
+                f'<div style="background:{pre_bg};border:1px solid {theme.thin};'
+                f'border-radius:6px;padding:5px 7px;margin-top:{mt};margin-bottom:{mb};">'
+                f'{lang_hdr}<pre style="font-family:{MONO_CSS};font-size:11px;'
+                f'color:{theme.text};margin:0px;white-space:pre-wrap;">{body}</pre></div>'
+            )
+        elif kind == "table":
+            headers, aligns, rows = payload
+            mt = "0px" if is_first else "4px"
+            th_cells = "".join(
+                f'<th align="{aligns[ci]}" style="background:{th_bg};color:{theme.text};'
+                f'font-weight:700;padding:4px 6px;border:1px solid {tbl_border};'
+                f'text-align:{aligns[ci]};">{_inl(h)}</th>'
+                for ci, h in enumerate(headers)
+            )
+            tr_rows: list[str] = [f"<tr>{th_cells}</tr>"]
+            for ri, row in enumerate(rows):
+                bg_css = f"background:{td_alt};" if (ri % 2 == 1) else ""
+                td_cells = "".join(
+                    f'<td align="{aligns[ci]}" style="{bg_css}color:{theme.text};'
+                    f'padding:3px 6px;border:1px solid {tbl_border};'
+                    f'text-align:{aligns[ci]};">{_inl(cell)}</td>'
+                    for ci, cell in enumerate(row)
+                )
+                tr_rows.append(f"<tr>{td_cells}</tr>")
+            out.append(
+                f'<table width="100%" cellspacing="0" cellpadding="0" '
+                f'style="border-collapse:collapse;border:1px solid {tbl_border};'
+                f'font-size:11px;margin-top:{mt};margin-bottom:{mb};">'
+                f'{"".join(tr_rows)}</table>'
+            )
+        elif kind == "hr":
+            mt = "2px" if is_first else "6px"
+            out.append(
+                f'<hr style="height:1px;border:none;background-color:{theme.line};'
+                f'margin-top:{mt};margin-bottom:{mb};"/>'
+            )
+        elif kind == "blockquote":
+            mt = "0px" if is_first else "4px"
+            inner = "<br/>".join(_inl(ln) if ln.strip() else "" for ln in payload)
+            out.append(
+                f'<table width="100%" cellspacing="0" cellpadding="0" '
+                f'style="border-collapse:collapse;margin-top:{mt};margin-bottom:{mb};">'
+                f'<tr>'
+                f'<td width="3" style="background:{theme.muted};padding:0px;"></td>'
+                f'<td style="background:{quote_bg};color:{theme.soft};padding:4px 8px;">'
+                f'{inner}</td>'
+                f'</tr></table>'
+            )
+        elif kind in ("h1", "h2", "h3", "h4", "h5", "h6"):
             mt = "0px" if is_first else "6px"
-            fs = {"h1": "13px", "h2": "12px", "h3": "12px"}[kind]
+            fs = {
+                "h1": "15px",
+                "h2": "14px",
+                "h3": "13px",
+                "h4": "12px",
+                "h5": "12px",
+                "h6": "11px",
+            }[kind]
             out.append(
                 f'<div style="font-size:{fs};font-weight:700;color:{theme.text};'
                 f'margin-top:{mt};margin-bottom:{"0px" if is_last else "3px"};">'
-                f'{_render_inline(payload, theme)}</div>'
+                f'{_inl(payload)}</div>'
+            )
+        elif kind == "task":
+            mt = "0px" if is_first else "2px"
+            rows_html: list[str] = []
+            for item_i, (lvl, item_text, checked) in enumerate(payload):
+                item_mb = "0px" if item_i == len(payload) - 1 else "2px"
+                pad_l = max(0, (lvl - 1) * 14)
+                box = "&#9745;" if checked else "&#9744;"
+                box_col = theme.green if checked else theme.muted
+                txt_col = theme.soft if checked else theme.text
+                rows_html.append(
+                    f'<div style="margin-left:{pad_l}px;margin-bottom:{item_mb};color:{txt_col};">'
+                    f'<span style="color:{box_col};font-weight:700;">{box}</span> '
+                    f'{_inl(item_text)}</div>'
+                )
+            out.append(
+                f'<div style="margin-top:{mt};margin-bottom:{mb};">{"".join(rows_html)}</div>'
             )
         elif kind in ("ul", "ol"):
             mt = "0px" if is_first else "2px"
-            items_html: list[str] = []
-            for item_i, item_text in enumerate(payload):
-                item_mb = "0px" if item_i == len(payload) - 1 else "2px"
-                items_html.append(
-                    f'<li style="margin-top:0px;margin-bottom:{item_mb};">'
-                    f'{_render_inline(item_text, theme)}</li>'
+            # Group consecutive items by nesting level so Qt renders nested indents cleanly.
+            chunks: list[str] = []
+            gi = 0
+            while gi < len(payload):
+                lvl = payload[gi][0]
+                grp: list[str] = []
+                while gi < len(payload) and payload[gi][0] == lvl:
+                    grp.append(payload[gi][1])
+                    gi += 1
+                is_last_grp = gi >= len(payload)
+                g_mt = mt if not chunks else "2px"
+                g_mb = mb if is_last_grp else "2px"
+                items_html: list[str] = []
+                for item_i, item_text in enumerate(grp):
+                    item_mb = "0px" if item_i == len(grp) - 1 else "2px"
+                    items_html.append(
+                        f'<li style="margin-top:0px;margin-bottom:{item_mb};">'
+                        f'{_inl(item_text)}</li>'
+                    )
+                chunks.append(
+                    f'<{kind} style="margin-top:{g_mt};margin-bottom:{g_mb};margin-left:0px;'
+                    f'padding-left:0px;-qt-list-indent:{lvl};">{"".join(items_html)}</{kind}>'
                 )
-            out.append(
-                f'<{kind} style="margin-top:{mt};margin-bottom:{mb};margin-left:0px;'
-                f'padding-left:0px;-qt-list-indent:1;">{"".join(items_html)}</{kind}>'
-            )
+            out.append("".join(chunks))
         else:
-            joined = "<br/>".join(_render_inline(line, theme) for line in payload)
+            joined = "<br/>".join(_inl(line) for line in payload)
             out.append(
                 f'<p style="margin-top:0px;margin-bottom:{mb};">{joined}</p>'
             )
@@ -182,7 +479,3 @@ def render_markdown_html(markdown: str, theme: ThemeTokens = DARK_THEME) -> str:
         f'<div style="color:{theme.text};font-size:12px;'
         f'word-wrap:break-word;overflow-wrap:anywhere;">{body}</div>'
     )
-
-
-# Local import alias kept for type clarity without runtime overhead
-Any = object

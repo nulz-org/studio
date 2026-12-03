@@ -94,7 +94,10 @@ def _run_proxy_command(
     try:
         code, stdout, stderr = runner(cmd, repo_root, timeout_s)
     except subprocess.TimeoutExpired as error:
-        raise McpToolError(f"Repository query timed out after {timeout_s:.0f}s.") from error
+        raise McpToolError(
+            f"Repository query timed out after {timeout_s:.0f}s "
+            "(the KB index may be synchronizing under .kb/lock)."
+        ) from error
     except OSError as error:
         raise McpToolError(f"Failed to launch repository query: {error}") from error
     if code != 0:
@@ -154,7 +157,7 @@ def build_vq_kb_handler(
         if subcmd not in READ_ONLY_KB_COMMANDS:
             raise ValidationError(f"KB command {subcmd!r} is not permitted in read-only proxy.")
         cmd = _resolve_repo_kb_cmd(repo_root, subcmd, argv)
-        return _run_proxy_command(exec_runner, cmd, repo_root)
+        return _run_proxy_command(exec_runner, cmd, repo_root, timeout_s=90.0)
 
     def _kb_brief(_args: dict[str, Any]) -> dict[str, Any]:
         return _run_kb("brief", [])

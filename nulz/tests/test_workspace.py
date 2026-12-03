@@ -64,7 +64,7 @@ class ExtensionRegistryTest(unittest.TestCase):
         registry = default_widget_registry()
         self.assertEqual(
             registry.type_ids(),
-            {"instrument", "scale", "plot", "table", "bars", "timers"},
+            {"instrument", "scale", "plot", "table", "bars", "timers", "note"},
         )
         self.assertEqual(registry.min_width("instrument"), 3)
         self.assertEqual(registry.min_width("plot"), 4)

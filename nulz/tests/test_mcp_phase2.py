@@ -764,3 +764,88 @@ def test_mcp_stdio_cli_subprocess_runs_without_pyside6_and_frozen_command(tmp_pa
         assert replies[1]["id"] == 2 and replies[1]["result"]["isError"] is False
     finally:
         server.stop()
+
+
+def test_mcp_batch_note_widget_and_compact_channels(tmp_path: Path) -> None:
+    """Batch manage_widgets, Note widget with image_paths, compact list_channels, and widget_catalog."""
+    ctrl = DashboardController(settings_path=tmp_path / "settings_batch.json")
+    bridge = HeadlessWorkbenchBridge(ctrl)
+    server = DashboardMcpServer(
+        bridge,
+        auth=AuthStore(config_dir=tmp_path / "cfg_batch"),
+        port=0,
+        write_runtime_file=False,
+        auto_register_repo_proxies=False,
+    )
+    # Minimal 1x1 PNG file for Note image_paths hydration
+    img_path = tmp_path / "sample.png"
+    img_path.write_bytes(
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc`\x00\x00\x00\x02\x00\x01"
+        b"\xe2!\xbc3\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+    def _call(name: str, arguments: dict) -> dict:
+        resp = server.protocol.handle_payload(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+        )
+        assert resp["result"]["isError"] is False, resp
+        return json.loads(resp["result"]["content"][0]["text"])
+
+    # 1. list_channels returns groups list and omits verbose descriptions by default when unfiltered
+    ch_all = _call("list_channels", {})
+    assert isinstance(ch_all.get("groups"), list) and len(ch_all["groups"]) > 0
+    assert ch_all["count"] > 0
+    assert all("description" not in row for row in ch_all["channels"])
+
+    # 2. manage_widgets batch adds telemetry + Note widget (with image_paths) in one call
+    batch = _call(
+        "manage_widgets",
+        {
+            "action": "batch",
+            "operations": [
+                {"action": "add", "type": "instrument", "title": "RPM", "ids": ["rpm"], "x": 0, "y": 0, "w": 4, "h": 3},
+                {
+                    "action": "add",
+                    "type": "note",
+                    "title": "Run Notes",
+                    "x": 4,
+                    "y": 0,
+                    "w": 8,
+                    "h": 6,
+                    "options": {
+                        "markdown": "# Checklist\n- [x] Warmup\n\n| A | B |\n|---|---|\n| 1 | 2 |",
+                        "image_paths": [str(img_path)],
+                    },
+                },
+            ],
+        },
+    )
+    assert batch["action"] == "batch"
+    assert batch["count"] == 2
+    note_id = batch["results"][1]["widget_id"]
+
+    # 3. get_workspace exposes widget_catalog and strips large data_b64 blobs from note images
+    ws_doc = _call("get_workspace", {})
+    assert any(entry["type"] == "note" for entry in ws_doc["widget_catalog"])
+    assert any(entry["type"] == "romparams" and "category" in entry["options"] for entry in ws_doc["widget_catalog"])
+    active_tab = next(t for t in ws_doc["workspace"]["tabs"] if t["id"] == ws_doc["workspace"]["active"])
+    note_w = next(w for w in active_tab["widgets"] if w["id"] == note_id)
+    assert "note-img://" in note_w["options"]["markdown"]
+    assert len(note_w["options"]["images"]) == 1
+    assert note_w["options"]["images"][0]["has_data"] is True
+    assert "data_b64" not in note_w["options"]["images"][0]
+
+    # 4. batch update + remove
+    batch2 = _call(
+        "manage_widgets",
+        {
+            "action": "batch",
+            "operations": [
+                {"action": "update", "widget_id": note_id, "title": "Updated Notes"},
+                {"action": "remove", "widget_id": batch["results"][0]["widget_id"]},
+            ],
+        },
+    )
+    assert batch2["count"] == 2
+    assert batch2["results"][0]["title"] == "Updated Notes"

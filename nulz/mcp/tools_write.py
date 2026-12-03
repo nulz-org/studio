@@ -8,9 +8,11 @@ from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import math
+import mimetypes
 from pathlib import Path
 import re
 from typing import Any
+import uuid
 
 from tools.can_dashboard import presets as dashboard_presets
 from tools.can_dashboard import settings as dashboard_settings
@@ -1172,9 +1174,44 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
         return bridge.invoke(_run)
 
     # 12. manage_widgets
+    def _hydrate_note_options(w_type: str, opts: dict[str, Any]) -> dict[str, Any]:
+        if w_type != "note":
+            return opts
+        raw_paths = opts.pop("image_paths", None)
+        if not isinstance(raw_paths, list) or not raw_paths:
+            return opts
+        images = [dict(im) for im in opts.get("images", ()) if isinstance(im, dict)]
+        md = str(opts.get("markdown", ""))
+        added_refs: list[str] = []
+        for raw_p in raw_paths[:16]:
+            p = Path(str(raw_p)).expanduser().resolve()
+            if not p.is_file():
+                raise McpToolError(f"Note image file not found: {p}")
+            data = p.read_bytes()
+            if len(data) > 8 * 1024 * 1024:
+                raise ValidationError(f"Note image file too large (>8 MiB): {p.name}")
+            mime = mimetypes.guess_type(p.name)[0] or "image/png"
+            if not mime.startswith("image/"):
+                mime = "image/png"
+            img_id = f"img-{uuid.uuid4().hex[:8]}"
+            images.append(
+                {
+                    "id": img_id,
+                    "name": p.name,
+                    "mime": mime,
+                    "data_b64": base64.b64encode(data).decode("ascii"),
+                }
+            )
+            added_refs.append(f"![{p.name}](note-img://{img_id})")
+        if added_refs:
+            snippet = "\n".join(added_refs)
+            opts["markdown"] = f"{md.rstrip()}\n\n{snippet}" if md.strip() else snippet
+        opts["images"] = images[:24]
+        return opts
+
     def _manage_widgets(args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action", "")).strip()
-        valid = {"add", "update", "remove", "duplicate", "focus", "open_rom_table"}
+        valid = {"add", "update", "remove", "duplicate", "focus", "open_rom_table", "batch"}
         if action not in valid:
             raise ValidationError(f"action must be one of {sorted(valid)}")
 
@@ -1220,24 +1257,25 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
             if tab is None:
                 raise McpToolError("No workspace tab exists; create a tab first.")
 
-            if action == "add":
-                if len(tab.widgets) >= MAX_WIDGETS_PER_TAB:
+            w_reg = default_widget_registry()
+
+            def _apply_add(cur_widgets: list[WidgetSpec], item: dict[str, Any]) -> tuple[list[WidgetSpec], dict[str, Any]]:
+                if len(cur_widgets) >= MAX_WIDGETS_PER_TAB:
                     raise ValidationError(f"Maximum of {MAX_WIDGETS_PER_TAB} widgets per tab reached.")
-                w_type = str(args.get("type", "instrument")).strip()
-                w_reg = default_widget_registry()
+                w_type = str(item.get("type", "instrument")).strip()
                 type_spec = w_reg.get(w_type)
-                dw = int(args.get("w", type_spec.default_w if type_spec else 8))
-                dh = int(args.get("h", type_spec.default_h if type_spec else 5))
-                if "x" in args and "y" in args:
-                    wx, wy = max(0, int(args["x"])), max(0, int(args["y"]))
+                dw = int(item.get("w", type_spec.default_w if type_spec else 8))
+                dh = int(item.get("h", type_spec.default_h if type_spec else 5))
+                if "x" in item and "y" in item:
+                    wx, wy = max(0, int(item["x"])), max(0, int(item["y"]))
                 else:
-                    rect = find_free_rect(tab.widgets, dw, dh, max_cols=GRID_COLS)
+                    rect = find_free_rect(cur_widgets, dw, dh, max_cols=GRID_COLS)
                     wx, wy = (rect.x, rect.y) if rect is not None else (0, 0)
-                ids = tuple(str(ch) for ch in (args.get("ids") or ()))
-                title = str(args.get("title", "")).strip() or (
+                ids = tuple(str(ch) for ch in (item.get("ids") or ()))
+                title = str(item.get("title", "")).strip() or (
                     ids[0] if ids else (type_spec.label if type_spec else w_type)
                 )
-                options = dict(args.get("options") or {})
+                options = _hydrate_note_options(w_type, dict(item.get("options") or {}))
                 spec = WidgetSpec(
                     id=new_id("w"),
                     type=w_type,
@@ -1249,11 +1287,8 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     h=dh,
                     options=options,
                 )
-                next_ws = _workspace_with_tab(
-                    ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=(*tab.widgets, spec))
-                )
-                bridge.commit_workspace(next_ws, notice=f"Added widget · {title}")
-                return {
+                cur_widgets.append(spec)
+                return cur_widgets, {
                     "action": "add",
                     "tab_id": tab.id,
                     "widget_id": spec.id,
@@ -1261,6 +1296,84 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     "title": spec.title,
                     "rect": {"x": spec.x, "y": spec.y, "w": spec.w, "h": spec.h},
                 }
+
+            def _apply_update(cur_widgets: list[WidgetSpec], item: dict[str, Any]) -> tuple[list[WidgetSpec], dict[str, Any]]:
+                wid = str(item.get("widget_id", "")).strip()
+                idx = next((i for i, w in enumerate(cur_widgets) if w.id == wid), -1)
+                if idx < 0:
+                    raise McpToolError(f"Widget {wid!r} not found on tab {tab.id!r}.")
+                target = cur_widgets[idx]
+                next_type = str(item.get("type", target.type))
+                new_opts = copy.deepcopy(target.options)
+                if isinstance(item.get("options"), dict):
+                    new_opts.update(item["options"])
+                new_opts = _hydrate_note_options(next_type, new_opts)
+                updated = WidgetSpec(
+                    id=target.id,
+                    type=next_type,
+                    title=str(item.get("title", target.title)),
+                    ids=tuple(str(c) for c in item["ids"]) if "ids" in item else target.ids,
+                    x=int(item.get("x", target.x)),
+                    y=int(item.get("y", target.y)),
+                    w=int(item.get("w", target.w)),
+                    h=int(item.get("h", target.h)),
+                    options=new_opts,
+                )
+                cur_widgets[idx] = updated
+                return cur_widgets, {
+                    "action": "update",
+                    "tab_id": tab.id,
+                    "widget_id": updated.id,
+                    "type": updated.type,
+                    "title": updated.title,
+                }
+
+            if action == "batch":
+                ops = args.get("operations")
+                if not isinstance(ops, list) or not ops:
+                    raise ValidationError("operations must be a non-empty list for action='batch'.")
+                cur_widgets = list(tab.widgets)
+                results: list[dict[str, Any]] = []
+                for idx, op_item in enumerate(ops):
+                    if not isinstance(op_item, dict):
+                        raise ValidationError(f"operations[{idx}] must be an object.")
+                    sub = str(op_item.get("action", "")).strip()
+                    if sub == "add":
+                        cur_widgets, res = _apply_add(cur_widgets, op_item)
+                        results.append(res)
+                    elif sub == "update":
+                        cur_widgets, res = _apply_update(cur_widgets, op_item)
+                        results.append(res)
+                    elif sub == "remove":
+                        wid = str(op_item.get("widget_id", "")).strip()
+                        before = len(cur_widgets)
+                        cur_widgets = [w for w in cur_widgets if w.id != wid]
+                        if len(cur_widgets) == before:
+                            raise McpToolError(f"Widget {wid!r} not found on tab {tab.id!r}.")
+                        results.append({"action": "remove", "tab_id": tab.id, "widget_id": wid})
+                    else:
+                        raise ValidationError(
+                            f"operations[{idx}].action must be 'add', 'update', or 'remove'."
+                        )
+                next_ws = _workspace_with_tab(
+                    ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=tuple(cur_widgets))
+                )
+                bridge.commit_workspace(next_ws, notice=f"Updated {len(results)} widgets · {tab.name}")
+                return {
+                    "action": "batch",
+                    "tab_id": tab.id,
+                    "count": len(results),
+                    "results": results,
+                }
+
+            if action == "add":
+                cur_widgets = list(tab.widgets)
+                cur_widgets, res = _apply_add(cur_widgets, args)
+                next_ws = _workspace_with_tab(
+                    ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=tuple(cur_widgets))
+                )
+                bridge.commit_workspace(next_ws, notice=f"Added widget · {res['title']}")
+                return res
 
             wid = str(args.get("widget_id", "")).strip()
             target = next((w for w in tab.widgets if w.id == wid), None)
@@ -1301,37 +1414,13 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 return {"action": "duplicate", "tab_id": tab.id, "widget_id": cloned.id}
 
             # update
-            new_opts = copy.deepcopy(target.options)
-            if isinstance(args.get("options"), dict):
-                new_opts.update(args["options"])
-            updated = WidgetSpec(
-                id=target.id,
-                type=str(args.get("type", target.type)),
-                title=str(args.get("title", target.title)),
-                ids=tuple(str(c) for c in args["ids"]) if "ids" in args else target.ids,
-                x=int(args.get("x", target.x)),
-                y=int(args.get("y", target.y)),
-                w=int(args.get("w", target.w)),
-                h=int(args.get("h", target.h)),
-                options=new_opts,
-            )
+            cur_widgets = list(tab.widgets)
+            cur_widgets, res = _apply_update(cur_widgets, args)
             next_ws = _workspace_with_tab(
-                ws,
-                tab.id,
-                TabSpec(
-                    id=tab.id,
-                    name=tab.name,
-                    widgets=tuple(updated if w.id == wid else w for w in tab.widgets),
-                ),
+                ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=tuple(cur_widgets))
             )
             bridge.commit_workspace(next_ws)
-            return {
-                "action": "update",
-                "tab_id": tab.id,
-                "widget_id": updated.id,
-                "type": updated.type,
-                "title": updated.title,
-            }
+            return res
 
         return bridge.invoke(_run)
 
@@ -1874,18 +1963,26 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
     registry.register(
         ToolSpec(
             name="manage_widgets",
-            description="Add, update, remove, duplicate, or focus widgets on the workspace, or open a ROM table widget with optional cell selection.",
+            description=(
+                "Add, update, remove, duplicate, focus, or batch-mutate widgets on the 28-col workspace, "
+                "or open a ROM table widget. Types: instrument, scale, plot, table, bars, timers, note, "
+                "rom3d, rom2d, romparams. Key options: romparams={category}, table={paired,extrema,mean,history}, "
+                "plot={yMode,panes}, note={markdown,images,image_paths}, alerts=[{channel,op,value}]."
+            ),
             input_schema={
                 "type": "object",
                 "required": ["action"],
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["add", "update", "remove", "duplicate", "focus", "open_rom_table"],
+                        "enum": ["add", "update", "remove", "duplicate", "focus", "open_rom_table", "batch"],
                     },
                     "tab_id": {"type": "string"},
                     "widget_id": {"type": "string"},
-                    "type": {"type": "string"},
+                    "type": {
+                        "type": "string",
+                        "enum": ["instrument", "scale", "plot", "table", "bars", "timers", "note", "rom3d", "rom2d", "romparams"],
+                    },
                     "title": {"type": "string"},
                     "ids": {"type": "array", "items": {"type": "string"}},
                     "x": {"type": "integer"},
@@ -1893,6 +1990,11 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     "w": {"type": "integer"},
                     "h": {"type": "integer"},
                     "options": {"type": "object"},
+                    "operations": {
+                        "type": "array",
+                        "description": "List of {action: 'add'|'update'|'remove', ...} items for action='batch'.",
+                        "items": {"type": "object"},
+                    },
                     "table_id": {"type": "string"},
                     "select_cells": {
                         "type": "array",

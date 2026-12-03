@@ -424,6 +424,7 @@ class AgentEvent:
         "can_tx_confirm_resolved",
         "queue_changed",
         "agreements_changed",
+        "session_updated",
         "compacted",
         "message_added",
         "turn_done",
@@ -440,6 +441,7 @@ class SessionMetadata:
 
     id: str
     title: str = "New Session"
+    title_source: str = "default"
     engine: str = ""
     model: str = ""
     effort: str = ""
@@ -455,6 +457,7 @@ class SessionMetadata:
             "version": 1,
             "id": self.id,
             "title": self.title,
+            "title_source": self.title_source,
             "engine": self.engine,
             "model": self.model,
             "effort": self.effort,
@@ -469,9 +472,14 @@ class SessionMetadata:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SessionMetadata:
         now = time.time()
+        title = str(data.get("title") or "New Session")
+        raw_src = str(data.get("title_source") or "").strip()
+        if not raw_src:
+            raw_src = "default" if title == "New Session" else "heuristic"
         return cls(
             id=str(data.get("id") or new_agent_id("sess")),
-            title=str(data.get("title") or "New Session"),
+            title=title,
+            title_source=raw_src,
             engine=str(data.get("engine") or ""),
             model=str(data.get("model") or ""),
             effort=str(data.get("effort") or ""),

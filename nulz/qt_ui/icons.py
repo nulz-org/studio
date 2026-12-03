@@ -55,6 +55,8 @@ SVG_SHAPES: dict[str, str] = {
     "chevronRight": '<path d="M9 6l6 6-6 6"/>',
     "chevronDown": '<path d="M6 9l6 6 6-6"/>',
     "notes": '<path d="M5 6h14"/><path d="M5 12h14"/><path d="M5 18h9"/>',
+    "pencil": '<path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+    "image": '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5" fill="currentColor" stroke="none"/><path d="M21 15l-5-5L5 20"/>',
     "wrench": '<path d="M14.7 6.3a4.5 4.5 0 0 0-5.8 5.8L4 17a2 2 0 1 0 2.8 2.8l4.9-4.9a4.5 4.5 0 0 0 5.8-5.8l-2.6 2.6-2.8-2.8z"/>',
 }
 

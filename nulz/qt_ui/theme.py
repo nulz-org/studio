@@ -659,12 +659,12 @@ QTextBrowser#AgentMarkdownView {{
 }}
 QPushButton#AgentSendBtn {{
     background-color: {t.cell};
-    color: {t.cyan};
-    border: 1px solid {t.cyan};
+    color: {t.soft};
+    border: 1px solid {t.line};
     border-radius: 3px;
     padding: 0px;
-    min-width: 62px;
-    max-width: 62px;
+    min-width: 38px;
+    max-width: 38px;
     min-height: 62px;
     max-height: 62px;
 }}
@@ -674,26 +674,32 @@ QPushButton#AgentSendBtn[split="true"] {{
 }}
 QPushButton#AgentSendBtn:hover {{
     background-color: {t.raised};
+    border-color: {t.muted};
+    color: {t.text};
 }}
 QPushButton#AgentSendBtn[busy="true"] {{
-    color: {t.red};
-    border-color: {t.red};
+    color: {t.text};
+    border-color: {t.line};
+}}
+QPushButton#AgentSendBtn[busy="true"]:hover {{
+    background-color: {t.raised};
+    border-color: {t.muted};
 }}
 QPushButton#AgentQueueBtn {{
     background-color: {t.cell};
-    color: {t.cyan};
+    color: {t.soft};
     border: 1px solid {t.line};
     border-radius: 3px;
     padding: 0px;
-    min-width: 62px;
-    max-width: 62px;
+    min-width: 38px;
+    max-width: 38px;
     min-height: 28px;
     max-height: 28px;
 }}
 QPushButton#AgentQueueBtn:hover {{
     background-color: {t.raised};
-    border-color: {t.cyan};
-    color: {t.cyan};
+    border-color: {t.muted};
+    color: {t.text};
 }}
 QToolButton#AgentScrollLatestBtn {{
     background-color: {t.raised};

@@ -7,6 +7,7 @@ import html as _html
 import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
+from urllib.parse import unquote
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QKeyEvent, QTextOption
@@ -182,10 +183,16 @@ class _AutoHeightBrowser(QTextBrowser):
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setMinimumWidth(36)
         self.document().setDocumentMargin(0.0)
+        self.document().setIndentWidth(16.0)
         opt = self.document().defaultTextOption()
         opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.document().setDefaultTextOption(opt)
         self.document().documentLayout().documentSizeChanged.connect(self._fit_height)
+
+    def setHtml(self, text: str) -> None:  # type: ignore[override]
+        super().setHtml(text)
+        self._fit_height()
+        QTimer.singleShot(0, self._fit_height)
 
     def _fit_height(self) -> None:
         vw = self.viewport().width()
@@ -304,15 +311,10 @@ class _WorkStepItem(QWidget):
 
     def _refresh_header(self) -> None:
         t = self._theme
-        is_err = self._activity is not None and self._activity.status == "error"
         icon_name = "chevronDown" if self.toggle_btn.isChecked() else "chevronRight"
-        icon_col = t.red if is_err else t.muted
-        self.toggle_btn.setIcon(render_icon(icon_name, icon_col, 10))
+        self.toggle_btn.setIcon(render_icon(icon_name, t.muted, 10))
         self.toggle_btn.set_full_text(self._summary_text())
-        if is_err:
-            self.toggle_btn.setStyleSheet(f"color: {t.red};")
-        else:
-            self.toggle_btn.setStyleSheet("")
+        self.toggle_btn.setStyleSheet("")
 
     def _render_detail(self) -> None:
         if self._detail_widget is None:
@@ -490,21 +492,12 @@ class _WorkGroupWidget(QFrame):
 
     def _refresh_summary(self) -> None:
         t = self._theme
-        has_err = any(
-            s["kind"] == "tool" and s["activity"].status == "error" for s in self._steps
-        )
         icon_name = "chevronDown" if self._expanded else "chevronRight"
-        icon_col = t.red if has_err else (t.cyan if self._working else t.muted)
-        self.header_btn.setIcon(render_icon(icon_name, icon_col, 11))
+        self.header_btn.setIcon(render_icon(icon_name, t.muted, 11))
         text = self._build_summary_text()
         self.header_btn.setText(text)
         self.header_btn.setToolTip(text)
-        if has_err:
-            self.header_btn.setStyleSheet(f"color: {t.red};")
-        elif self._working:
-            self.header_btn.setStyleSheet(f"color: {t.cyan};")
-        else:
-            self.header_btn.setStyleSheet("")
+        self.header_btn.setStyleSheet("")
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
@@ -906,8 +899,8 @@ class AgentChatDock(QFrame):
 
         self.queue_send_btn = QPushButton("", comp)
         self.queue_send_btn.setObjectName("AgentQueueBtn")
-        self.queue_send_btn.setFixedSize(64, 30)
-        self.queue_send_btn.setIconSize(QSize(14, 14))
+        self.queue_send_btn.setFixedSize(40, 30)
+        self.queue_send_btn.setIconSize(QSize(13, 13))
         self.queue_send_btn.setToolTip("Queue message for next turn (Enter)")
         self.queue_send_btn.clicked.connect(self.submit_prompt)
         self.queue_send_btn.hide()
@@ -915,8 +908,8 @@ class AgentChatDock(QFrame):
 
         self.send_btn = QPushButton("", comp)
         self.send_btn.setObjectName("AgentSendBtn")
-        self.send_btn.setFixedSize(64, 64)
-        self.send_btn.setIconSize(QSize(18, 18))
+        self.send_btn.setFixedSize(40, 64)
+        self.send_btn.setIconSize(QSize(15, 15))
         self.send_btn.setToolTip("Send message (Enter)")
         self.send_btn.clicked.connect(self._on_send_or_stop)
         btn_col.addWidget(self.send_btn)
@@ -954,7 +947,7 @@ class AgentChatDock(QFrame):
         self.add_shot_btn.setIcon(render_icon("camera", theme.soft, 11))
         self.add_file_btn.setIcon(render_icon("paperclip", theme.soft, 11))
         self.scroll_latest_btn.setIcon(render_icon("arrowDown", theme.text, 14))
-        self.queue_send_btn.setIcon(render_icon("send", theme.cyan, 12))
+        self.queue_send_btn.setIcon(render_icon("send", theme.soft, 12))
         self._sync_composer_buttons()
         for idx in range(self._feed_layout.count()):
             w = self._feed_layout.itemAt(idx).widget()
@@ -967,18 +960,18 @@ class AgentChatDock(QFrame):
             has_draft = bool(self.prompt_edit.toPlainText().strip() or self._draft_attachments)
             self.queue_send_btn.setVisible(has_draft)
             self.send_btn.setProperty("split", "true" if has_draft else "false")
-            self.send_btn.setFixedSize(64, 30 if has_draft else 64)
-            icon_sz = 14 if has_draft else 16
+            self.send_btn.setFixedSize(40, 30 if has_draft else 64)
+            icon_sz = 12 if has_draft else 14
             self.send_btn.setIconSize(QSize(icon_sz, icon_sz))
-            self.send_btn.setIcon(render_icon("streamStop", t.red, icon_sz))
+            self.send_btn.setIcon(render_icon("streamStop", t.text, icon_sz))
             self.send_btn.setToolTip("Stop generation")
             self.send_btn.setProperty("busy", "true")
         else:
             self.queue_send_btn.hide()
             self.send_btn.setProperty("split", "false")
-            self.send_btn.setFixedSize(64, 64)
-            self.send_btn.setIconSize(QSize(18, 18))
-            self.send_btn.setIcon(render_icon("send", t.cyan, 18))
+            self.send_btn.setFixedSize(40, 64)
+            self.send_btn.setIconSize(QSize(15, 15))
+            self.send_btn.setIcon(render_icon("send", t.text, 15))
             self.send_btn.setToolTip("Send message (Enter)")
             self.send_btn.setProperty("busy", "false")
         self.send_btn.style().unpolish(self.send_btn)
@@ -1089,11 +1082,25 @@ class AgentChatDock(QFrame):
 
     def _open_session_menu(self) -> None:
         menu = QMenu(self)
+        menu.addAction("Rename Session...", self._rename_session)
+        menu.addSeparator()
         menu.addAction("Export Session (.tar.gz)...", self._export_session)
         menu.addAction("Import Session (.tar.gz)...", self._import_session)
         menu.addSeparator()
         menu.addAction("Delete Current Session", self._delete_session)
         menu.exec(self.session_menu_btn.mapToGlobal(self.session_menu_btn.rect().bottomLeft()))
+
+    def _rename_session(self) -> None:
+        meta = self.agent.active_metadata()
+        text, ok = QInputDialog.getText(
+            self,
+            "Rename Chat Session",
+            "Session title:",
+            text=meta.title,
+        )
+        if ok and text.strip():
+            self.agent.rename_session(meta.id, text.strip(), source="user")
+            self.refresh_sessions_combo()
 
     def _export_session(self) -> None:
         chosen, _ = QFileDialog.getSaveFileName(
@@ -1354,12 +1361,9 @@ class AgentChatDock(QFrame):
         self.compact_btn.setProperty("busy", "true")
         self.compact_btn.style().unpolish(self.compact_btn)
         self.compact_btn.style().polish(self.compact_btn)
-        self.activity_banner.setText("Compacting conversation context...")
-        self.activity_banner.show()
         res = self.agent.send_message("/compact")
         if not res.get("accepted"):
             self._reset_compact_btn()
-            self.activity_banner.hide()
             reason = str(res.get("error") or "Cannot compact session right now.")
             self.window.toasts.push(reason)
 
@@ -1384,7 +1388,7 @@ class AgentChatDock(QFrame):
 
     def handle_deeplink(self, url: QUrl) -> None:
         scheme = url.scheme().lower()
-        target = (url.host() + url.path()).strip("/")
+        target = unquote((url.host() + url.path()).strip("/"))
         if scheme == "rom" and target:
             try:
                 self.agent.bridge.open_rom_table_widget(target)
@@ -1646,24 +1650,18 @@ class AgentChatDock(QFrame):
                 self.compact_btn.setProperty("busy", "true")
                 self.compact_btn.style().unpolish(self.compact_btn)
                 self.compact_btn.style().polish(self.compact_btn)
-                self.activity_banner.setText(detail or "Compacting conversation context...")
-                self.activity_banner.show()
             elif st == "running":
                 self.compact_btn.setEnabled(False)
-                self.activity_banner.setText(detail or "Agent is working...")
-                self.activity_banner.show()
                 if not self._active_turn_widgets:
                     self._ensure_active_work_group()
                     self._scroll_if_following()
             elif st == "waiting_question":
                 self.compact_btn.setEnabled(False)
-                self.activity_banner.setText("Waiting for your answer...")
-                self.activity_banner.show()
             else:
                 self._reset_compact_btn()
-                self.activity_banner.hide()
                 if self._active_work_group is not None:
                     self._active_work_group.set_working(False)
+            self.activity_banner.hide()
             self.status_changed.emit(st)
         elif kind == "text_delta":
             delta = str(payload.get("delta", ""))
@@ -1713,6 +1711,8 @@ class AgentChatDock(QFrame):
                 self.queue_bar.hide()
         elif kind == "agreements_changed":
             self._update_agreements_bar(list(payload.get("agreements") or ()))
+        elif kind == "session_updated":
+            self.refresh_sessions_combo()
         elif kind == "compacted":
             if isinstance(payload.get("context_usage"), dict):
                 self._update_context_bar(ContextUsage.from_dict(payload["context_usage"]))

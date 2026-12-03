@@ -378,11 +378,34 @@ for line in sys.stdin:
         encoding="utf-8",
     )
 
-    # 1. Markdown renderer preserves rom:// and replay:// links safely
-    html_out = render_markdown_html("Check **[Map](rom://ign_hi)** & [5.2s](replay://5.2) <script>x</script>")
-    assert 'href="rom://ign_hi"' in html_out
+    # 1. Markdown renderer: GFM tables, headings h1..h6, checklists, blockquotes, hr, strike, links with spaces
+    html_out = render_markdown_html("Check **[Map](rom://0xD8005:Rotational Idle Enable)** & [5.2s](replay://5.2) <script>x</script>")
+    assert 'href="rom://0xD8005:Rotational%20Idle%20Enable"' in html_out
     assert 'href="replay://5.2"' in html_out
     assert "<script>" not in html_out
+
+    rich_md = (
+        "#### Subheading\n\n"
+        "| Zone | Channel | Threshold |\n"
+        "|---|:---:|---:|\n"
+        "| **Idle** | `rpm` | `< 550` |\n"
+        "| Cut | `apc_command` | `> 18` |\n\n"
+        "> Safety note with ~~old~~ and _italic_ text\n\n"
+        "---\n\n"
+        "- [x] Warmup complete\n"
+        "- [ ] Check STFT\n\n"
+        "- Parent item\n"
+        "  - Nested item\n\n"
+        "```json\n{\"unclosed\": true}\n"
+    )
+    rich_html = render_markdown_html(rich_md)
+    assert "<table" in rich_html and "<th" in rich_html and "<td" in rich_html
+    assert "Subheading" in rich_html
+    assert "<s>old</s>" in rich_html and "<i>italic</i>" in rich_html
+    assert "<hr" in rich_html
+    assert "&#9745;" in rich_html and "&#9744;" in rich_html
+    assert "-qt-list-indent:2" in rich_html
+    assert '"unclosed": true' in rich_html
 
     # 2. Inline QuestionCard & CanTxConfirmCard
     q_req = QuestionRequest(
@@ -661,11 +684,77 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
         assert dock._follow_bottom is False
         dock.show_latest()
         assert dock._follow_bottom is True
-        # Compact control is a flat link button; Send/Stop button matches 64px prompt height
+        # Compact control is a flat link button; Send/Stop button is compact 40x64, neutral (not red/blue)
         assert dock.compact_btn.objectName() == "AgentLinkBtn"
-        assert dock.send_btn.width() == 64 and dock.send_btn.height() == 64
+        assert dock.send_btn.width() == 40 and dock.send_btn.height() == 64
+        assert dock.activity_banner.isHidden()
+        assert dock._active_work_group.header_btn.styleSheet() == ""
         # Topbar IconBarBtn controls stay exact 24x24 squares
         assert window.connect_btn.width() == 24 and window.connect_btn.height() == 24
+        # ROM dock Search & Mod filter share exact 26px height
+        assert rom_plugin.tree_dock.search_input.height() == rom_plugin.tree_dock.modified_only_btn.height() == 26
+
+        # Note widget card: preview GFM + embedded image + inline edit mode + WidgetEditorDialog
+        from PySide6.QtGui import QImage
+        from tools.can_dashboard.qt_ui.dialogs.widget_editor import WidgetEditorDialog
+        from tools.can_dashboard.qt_ui.widgets.note import NoteWidgetCard, encode_qimage_to_note_entry
+        from tools.can_dashboard.workspace import WidgetSpec
+
+        test_img = QImage(32, 24, QImage.Format.Format_ARGB32)
+        test_img.fill(0xFF2288CC)
+        img_entry = encode_qimage_to_note_entry(test_img, name="demo.png")
+        assert img_entry is not None
+        note_spec = WidgetSpec(
+            id="w-note-1",
+            type="note",
+            title="Tuning Notes",
+            ids=(),
+            x=0,
+            y=0,
+            w=8,
+            h=6,
+            options={"markdown": "# Test\n\n| K | V |\n|---|---|\n| rpm | 700 |", "images": [img_entry]},
+        )
+        note_card = NoteWidgetCard(note_spec, parent=window)
+        try:
+            assert note_card.viewer.document().indentWidth() == 16.0
+            assert "<table" in note_card.viewer.toHtml()
+            assert "note-img://" in note_card.viewer.toHtml()
+            note_card.set_edit_mode(True)
+            assert note_card.is_editing is True
+            note_card.editor.setPlainText("## Updated\n- [x] Ready")
+            note_card.set_edit_mode(False)
+            assert note_card.is_editing is False
+            assert note_card.spec.options["markdown"] == "## Updated\n- [x] Ready"
+        finally:
+            note_card.close()
+
+        note_dlg = WidgetEditorDialog(
+            widget=note_spec,
+            catalog=window.controller.catalog,
+            widget_registry=window.widget_registry,
+            colors={},
+            theme=window.theme,
+            parent=window,
+        )
+        try:
+            assert note_dlg._current_type() == "note"
+            note_dlg._on_save()
+            assert note_dlg.result_spec is not None
+            assert note_dlg.result_spec.type == "note"
+            assert len(note_dlg.result_spec.options["images"]) == 1
+        finally:
+            note_dlg.close()
+
+        # Regression: 2D ROM card Fit toggle does not crash with AttributeError('with_options')
+        first_2d = next(t for t in rom_plugin.session.definition.tables if t.type == "2D")
+        spec_2d = rom_plugin.open_table_widget(first_2d.id)
+        assert spec_2d is not None
+        qt_app.processEvents()
+        card_2d = next((c for c in window.workspace_area.canvas.cards() if c.spec.id == spec_2d.id), None)
+        assert card_2d is not None
+        card_2d._on_fit_toggled(True)
+        assert card_2d.spec.options.get("fit_to_card") is True
 
         window.shutdown()
     finally:

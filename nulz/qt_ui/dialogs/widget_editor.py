@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from pathlib import Path
 from typing import Callable, Sequence
 import uuid
 
@@ -12,6 +13,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -20,6 +22,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QStackedWidget,
@@ -399,6 +402,83 @@ class WidgetEditorDialog(QDialog):
         rbox.addWidget(self.rom_hint_label)
         self.options_stack.addWidget(rom_page)
 
+        # Page 6: Note (Markdown + embedded images)
+        note_page = QWidget()
+        nbox = QVBoxLayout(note_page)
+        nbox.setContentsMargins(0, 4, 0, 4)
+        nbox.setSpacing(6)
+        self._note_images: list[dict[str, str]] = (
+            [dict(im) for im in widget.options.get("images", []) if isinstance(im, dict)]
+            if widget is not None and widget.type == "note"
+            else []
+        )
+        self.note_markdown_edit = QPlainTextEdit(note_page)
+        self.note_markdown_edit.setMinimumHeight(140)
+        self.note_markdown_edit.setPlaceholderText(
+            "Markdown text (tables, checklists, links like [Map](rom://...), images)..."
+        )
+        if widget is not None and widget.type == "note":
+            self.note_markdown_edit.setPlainText(str(widget.options.get("markdown", "")))
+        nbox.addWidget(self.note_markdown_edit, 1)
+
+        img_row = QHBoxLayout()
+        self.note_images_list = QListWidget(note_page)
+        self.note_images_list.setMaximumHeight(68)
+        img_row.addWidget(self.note_images_list, 1)
+        img_btns = QVBoxLayout()
+        add_img_btn = QPushButton("Add Image...", note_page)
+        add_img_btn.clicked.connect(self._note_add_image)
+        rem_img_btn = QPushButton("Remove", note_page)
+        rem_img_btn.clicked.connect(self._note_remove_image)
+        img_btns.addWidget(add_img_btn)
+        img_btns.addWidget(rem_img_btn)
+        img_btns.addStretch(1)
+        img_row.addLayout(img_btns)
+        nbox.addLayout(img_row)
+        self.options_stack.addWidget(note_page)
+        self._rebuild_note_images()
+
+    def _rebuild_note_images(self) -> None:
+        self.note_images_list.clear()
+        for entry in self._note_images:
+            lbl = f"{entry.get('name', entry.get('id', 'image'))}  (note-img://{entry.get('id', '')})"
+            item = QListWidgetItem(lbl)
+            item.setData(Qt.ItemDataRole.UserRole, entry.get("id", ""))
+            self.note_images_list.addItem(item)
+
+    def _note_add_image(self) -> None:
+        from tools.can_dashboard.qt_ui.widgets.note import (
+            MAX_NOTE_IMAGES,
+            encode_image_file_to_note_entry,
+        )
+
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Insert Image into Note",
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif)",
+        )
+        for f in files:
+            if len(self._note_images) >= MAX_NOTE_IMAGES:
+                break
+            entry = encode_image_file_to_note_entry(Path(f))
+            if entry is not None:
+                self._note_images.append(entry)
+                cur = self.note_markdown_edit.toPlainText()
+                prefix = "\n" if (cur and not cur.endswith("\n")) else ""
+                self.note_markdown_edit.setPlainText(
+                    f"{cur}{prefix}![{entry['name']}](note-img://{entry['id']})\n"
+                )
+        self._rebuild_note_images()
+
+    def _note_remove_image(self) -> None:
+        item = self.note_images_list.currentItem()
+        if item is None:
+            return
+        img_id = item.data(Qt.ItemDataRole.UserRole)
+        self._note_images = [e for e in self._note_images if e.get("id") != img_id]
+        self._rebuild_note_images()
+
     def _sync_bars_fixed_inputs(self) -> None:
         is_fixed = str(self.bars_scale.currentData()) == "fixed"
         self.bars_min_spin.setEnabled(is_fixed)
@@ -451,6 +531,7 @@ class WidgetEditorDialog(QDialog):
             "rom3d": 5,
             "rom2d": 5,
             "romparams": 5,
+            "note": 6,
         }
         page_idx = page_map.get(wtype, 0)
         self.options_stack.setCurrentIndex(page_idx)
@@ -746,6 +827,11 @@ class WidgetEditorDialog(QDialog):
             options["table_id"] = str(tid) if isinstance(tid, str) else ""
         elif wtype == "romparams":
             options = {}
+        elif wtype == "note":
+            options = {
+                "markdown": self.note_markdown_edit.toPlainText(),
+                "images": [dict(im) for im in self._note_images],
+            }
 
         self.action_taken = "save"
 
@@ -762,7 +848,7 @@ class WidgetEditorDialog(QDialog):
             id=wid,
             type=wtype,
             title=title,
-            ids=() if wtype == "timers" else tuple(self._selected_ids),
+            ids=() if wtype in ("timers", "note") else tuple(self._selected_ids),
             x=x,
             y=y,
             w=w,

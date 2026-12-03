@@ -1263,3 +1263,104 @@ for raw in sys.stdin:
     )
     assert resp["result"]["isError"] is True
     assert "query is required" in resp["result"]["content"][0]["text"]
+
+
+def test_session_auto_titling_and_rename_locking(tmp_path: Path) -> None:
+    """Session titling skips trivial greetings, flags session_title_needed on turn 2+, and respects user rename."""
+    from urllib.request import Request, urlopen
+    from tools.can_dashboard.agent.chat_agent import _heuristic_title
+    from tools.can_dashboard.settings import AgentSettings
+
+    assert _heuristic_title("привет") is None
+    assert _heuristic_title("Hi!") is None
+    assert _heuristic_title("Собери новую вкладку для обкатки rotational idle и графиков") is not None
+    assert not _heuristic_title("Собери новую вкладку для обкатки rotational idle и графиков").endswith("об")
+
+    ctrl = DashboardController(settings_path=tmp_path / "settings_title.json")
+    ctrl.store_settings(agent=AgentSettings(engine="codex"))
+    bridge = HeadlessWorkbenchBridge(ctrl)
+    server = DashboardMcpServer(
+        bridge,
+        auth=AuthStore(config_dir=tmp_path / "cfg_title"),
+        port=0,
+        write_runtime_file=False,
+        auto_register_repo_proxies=False,
+    )
+    server.start()
+    store = SessionStore(tmp_path / "sessions_title")
+
+    seen_prompts: list[str] = []
+
+    class _TitlingEngine:
+        engine_name = "codex"
+
+        def list_models(self, config):
+            raise NotImplementedError
+
+        def run_turn(self, config, request: EngineTurnRequest, callbacks: EngineTurnCallbacks | None = None):
+            seen_prompts.append(request.prompt)
+            if '"session_title_needed":true' in request.prompt and request.mcp_servers:
+                ep = request.mcp_servers[0]
+                req = Request(
+                    ep.url,
+                    data=json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "set_session_title",
+                            "arguments": {"title": "Rotational Idle Tuning Tab"},
+                        },
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {ep.bearer_token}"},
+                )
+                with urlopen(req, timeout=5.0) as r:
+                    body = json.loads(r.read().decode("utf-8"))
+                    assert body["result"]["isError"] is False
+            return EngineTurnResult(text="Done", thread_id="thr-title-1")
+
+        def compact(self, *args, **kwargs):
+            raise NotImplementedError
+
+        def cancel(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    agent = ChatAgent(server, store=store, engine_factory=lambda _n: _TitlingEngine())
+    try:
+        # Turn 1: trivial greeting keeps default title and does NOT request model title yet.
+        agent.send_message("Привет", blocking=True)
+        meta1 = agent.active_metadata()
+        assert meta1.title == "New Session"
+        assert '"session_title_needed":true' not in seen_prompts[-1]
+
+        # Turn 2: substantive follow-up triggers session_title_needed -> model calls set_session_title.
+        agent.send_message("Собери вкладку для обкатки rotational idle", blocking=True)
+        meta2 = agent.active_metadata()
+        assert '"session_title_needed":true' in seen_prompts[-1]
+        assert meta2.title == "Rotational Idle Tuning Tab"
+        assert meta2.title_source == "auto_model"
+
+        # Turn 3: already auto-titled -> session_title_needed is no longer set.
+        agent.send_message("Добавь пороги", blocking=True)
+        assert '"session_title_needed":true' not in seen_prompts[-1]
+
+        # Manual rename locks against model overwrite via set_session_title.
+        agent.rename_session(meta2.id, "My Custom Session", source="user")
+        resp = server.protocol.handle_payload(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "set_session_title", "arguments": {"title": "Attempted Overwrite"}},
+            }
+        )
+        payload = json.loads(resp["result"]["content"][0]["text"])
+        assert payload["updated"] is False
+        assert payload["reason"] == "user_locked"
+        assert agent.active_metadata().title == "My Custom Session"
+    finally:
+        agent.close()
+        server.stop()

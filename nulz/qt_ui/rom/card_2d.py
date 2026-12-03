@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 import textwrap
 from typing import Callable
@@ -668,11 +669,13 @@ class Rom2DWidgetCard(WidgetCardBase):
 
     def _on_fit_toggled(self, checked: bool) -> None:
         self._fit_to_card = bool(checked)
-        opts = dict(self.spec.options)
-        opts["fit_to_card"] = self._fit_to_card
-        self.spec = self.spec.with_options(opts)
         self._sync_table_canvas_geometry()
         self._sync_tb_styles()
+        opts = dict(self.spec.options)
+        if opts.get("fit_to_card") != self._fit_to_card:
+            opts["fit_to_card"] = self._fit_to_card
+            self.spec = replace(self.spec, options=opts)
+            self.options_updated.emit(self.spec.id, opts)
 
     def _sync_table_canvas_geometry(self) -> None:
         if self._fit_to_card:

@@ -328,6 +328,20 @@ BUILTIN_WIDGET_SPECS: tuple[WidgetTypeSpec, ...] = (
             "ranges": [{"from": 0.0, "to": 100.0}, {"from": 100.0, "to": 200.0}]
         },
     ),
+    WidgetTypeSpec(
+        type_id="note",
+        label="Note",
+        category="custom",
+        default_w=8,
+        default_h=8,
+        min_w=4,
+        min_h=3,
+        max_channels=0,
+        requires_channels=False,
+        supports_alerts=False,
+        compact=False,
+        default_options_factory=lambda: {"markdown": "", "images": []},
+    ),
 )
 
 BUILTIN_DOCK_SPECS: tuple[DockSpec, ...] = (

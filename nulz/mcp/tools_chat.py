@@ -34,6 +34,7 @@ class ChatToolsBroker:
         self._on_question_asked: Callable[[QuestionRequest], None] | None = None
         self._on_question_resolved: Callable[[QuestionResponse], None] | None = None
         self._on_agreements_changed: Callable[[str, list[SessionAgreement]], None] | None = None
+        self._on_title_changed: Callable[[str, str], None] | None = None
         self._pending_questions: dict[str, tuple[threading.Event, list[QuestionResponse]]] = {}
 
     def bind_session(
@@ -43,6 +44,7 @@ class ChatToolsBroker:
         on_question_asked: Callable[[QuestionRequest], None] | None = None,
         on_question_resolved: Callable[[QuestionResponse], None] | None = None,
         on_agreements_changed: Callable[[str, list[SessionAgreement]], None] | None = None,
+        on_title_changed: Callable[[str, str], None] | None = None,
     ) -> None:
         with self._lock:
             self._active_session_id = session_id
@@ -52,6 +54,8 @@ class ChatToolsBroker:
                 self._on_question_resolved = on_question_resolved
             if on_agreements_changed is not None:
                 self._on_agreements_changed = on_agreements_changed
+            if on_title_changed is not None:
+                self._on_title_changed = on_title_changed
 
     def is_waiting_for_question(self) -> bool:
         with self._lock:
@@ -140,6 +144,15 @@ class ChatToolsBroker:
         if cb is not None:
             try:
                 cb(session_id, agreements)
+            except Exception:
+                pass
+
+    def notify_title(self, session_id: str, title: str) -> None:
+        with self._lock:
+            cb = self._on_title_changed
+        if cb is not None:
+            try:
+                cb(session_id, title)
             except Exception:
                 pass
 
@@ -309,6 +322,32 @@ def register_chat_tools(
         broker.notify_agreements(session_id, list(meta.agreements))
         return {"action": action, "agreement": updated.to_dict()}
 
+    def _set_session_title(args: dict[str, Any]) -> dict[str, Any]:
+        raw = str(args.get("title", "")).strip()
+        cleaned = " ".join(raw.splitlines()).strip(" \"'`«».,:;!?-")
+        if not cleaned:
+            raise ValidationError("title must be a non-empty string.")
+        if len(cleaned) > 64:
+            cleaned = cleaned[:64].rsplit(" ", 1)[0].strip() or cleaned[:64].strip()
+        session_id = str(args.get("session_id", "")).strip() or broker.active_session_id()
+        meta = broker.store.load_metadata(session_id)
+        if meta.title_source == "user":
+            return {
+                "session_id": session_id,
+                "updated": False,
+                "reason": "user_locked",
+                "title": meta.title,
+            }
+        meta.title = cleaned
+        meta.title_source = "auto_model"
+        broker.store.save_metadata(meta)
+        broker.notify_title(session_id, cleaned)
+        return {
+            "session_id": session_id,
+            "updated": True,
+            "title": cleaned,
+        }
+
     registry.register(
         ToolSpec(
             name="ask_user_question",
@@ -389,6 +428,30 @@ def register_chat_tools(
             },
             handler=_manage_session_agreements,
             read_only=False,
+        ),
+        replace=replace_existing,
+    )
+
+    registry.register(
+        ToolSpec(
+            name="set_session_title",
+            description=(
+                "Set a concise 3-6 word descriptive title for the current chat session "
+                "(in the user's language) once the conversation topic is clear (after 2-3 turns)."
+            ),
+            input_schema={
+                "type": "object",
+                "required": ["title"],
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Concise 3-6 word session title without quotes.",
+                    },
+                    "session_id": {"type": "string"},
+                },
+            },
+            handler=_set_session_title,
+            read_only=True,
         ),
         replace=replace_existing,
     )

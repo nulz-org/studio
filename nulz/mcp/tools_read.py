@@ -384,13 +384,20 @@ def register_read_tools(
             only_active = bool(filters.get("only_active", False))
             include_virtual = filters.get("include_virtual", True) is not False
             include_dynamic = filters.get("include_dynamic", True) is not False
+            raw_inc_desc = filters.get("include_descriptions")
+            include_descriptions = (
+                bool(raw_inc_desc)
+                if raw_inc_desc is not None
+                else bool(group_filter or search)
+            )
 
             def _collect() -> dict[str, Any]:
                 ctrl = bridge.controller()
                 catalog = ctrl.catalog
                 if catalog is None:
-                    return {"count": 0, "channels": []}
+                    return {"count": 0, "groups": [], "channels": []}
                 active_page = getattr(ctrl.model, "page_configuration_id", None)
+                groups = sorted({spec.group for spec in catalog if spec.group})
                 rows: list[dict[str, Any]] = []
                 for spec in catalog:
                     if not include_virtual and spec.is_virtual:
@@ -410,24 +417,51 @@ def register_read_tools(
                     val = _finite_or_none(ctrl.metric_value(spec.key))
                     if only_active and val is None:
                         continue
-                    rows.append({
-                        "key": spec.key,
-                        "label": spec.label,
-                        "alias": spec.alias,
-                        "group": spec.group,
-                        "unit": spec.unit,
-                        "digits": spec.digits,
-                        "is_virtual": spec.is_virtual,
-                        "dynamic_config_ids": list(spec.dynamic_config_ids),
-                        "dynamic_active": (
-                            active_page in spec.dynamic_config_ids
-                            if is_dyn and active_page is not None
-                            else not is_dyn
-                        ),
-                        "value": val,
-                        "description": spec.description,
-                    })
-                return {"count": len(rows), "active_page_id": active_page, "channels": rows}
+                    if include_descriptions:
+                        row: dict[str, Any] = {
+                            "key": spec.key,
+                            "label": spec.label,
+                            "alias": spec.alias,
+                            "group": spec.group,
+                            "unit": spec.unit,
+                            "digits": spec.digits,
+                            "is_virtual": spec.is_virtual,
+                            "dynamic_config_ids": list(spec.dynamic_config_ids),
+                            "dynamic_active": (
+                                active_page in spec.dynamic_config_ids
+                                if is_dyn and active_page is not None
+                                else not is_dyn
+                            ),
+                            "value": val,
+                        }
+                        if spec.description:
+                            row["description"] = spec.description
+                    else:
+                        row = {
+                            "key": spec.key,
+                            "label": spec.label,
+                            "group": spec.group,
+                        }
+                        if spec.unit:
+                            row["unit"] = spec.unit
+                        if spec.is_virtual:
+                            row["is_virtual"] = True
+                        if is_dyn:
+                            row["dynamic_config_ids"] = list(spec.dynamic_config_ids)
+                            row["dynamic_active"] = (
+                                active_page in spec.dynamic_config_ids
+                                if active_page is not None
+                                else False
+                            )
+                        if val is not None:
+                            row["value"] = val
+                    rows.append(row)
+                return {
+                    "count": len(rows),
+                    "active_page_id": active_page,
+                    "groups": groups,
+                    "channels": rows,
+                }
 
             return bridge.invoke(_collect)
 
@@ -448,6 +482,10 @@ def register_read_tools(
                     "only_active": {"type": "boolean", "description": "Return only channels with a current value."},
                     "include_virtual": {"type": "boolean", "description": "Include virtual (fx) channels (default true)."},
                     "include_dynamic": {"type": "boolean", "description": "Include dynamic page channels (default true)."},
+                    "include_descriptions": {
+                        "type": "boolean",
+                        "description": "Include verbose channel descriptions (default: true when filtering by group/search, false for unfiltered listing).",
+                    },
                     **page_props,
                 },
                 "additionalProperties": False,
@@ -1330,13 +1368,45 @@ def register_read_tools(
     )
 
     # 15. get_workspace
+    _WIDGET_CATALOG: list[dict[str, Any]] = [
+        {"type": "instrument", "default": [4, 3], "channels": "1", "options": "face ('history'|'plain'), min, max, alerts"},
+        {"type": "scale", "default": [4, 3], "channels": "1", "options": "face ('scale'), min, max, alerts"},
+        {"type": "plot", "default": [14, 9], "channels": "many", "options": "yMode ('auto'|'shared'|'normalized'), panes (list[list[key]]), alerts"},
+        {"type": "table", "default": [7, 9], "channels": "many", "options": "paired (bool), extrema (bool), mean (bool), history (bool), alerts"},
+        {"type": "bars", "default": [7, 6], "channels": "many", "options": "orientation ('vertical'|'horizontal'), scaleMode ('auto'|'fixed'|'per-channel'), min, max, alerts"},
+        {"type": "timers", "default": [10, 5], "channels": "0", "options": "ranges ([{from, to}])"},
+        {"type": "note", "default": [8, 8], "channels": "0", "options": "markdown (GFM string with tables/checklists/rom:// links), images ([{id,name,mime,data_b64}]), image_paths ([local file paths])"},
+        {"type": "rom3d", "default": [14, 10], "channels": "0", "options": "table_id, fit_to_card (bool)"},
+        {"type": "rom2d", "default": [12, 7], "channels": "0", "options": "table_id, fit_to_card (bool)"},
+        {"type": "romparams", "default": [10, 9], "channels": "0", "options": "category (string prefix, e.g. 'Rotational Idle')"},
+    ]
+
+    def _strip_large_blobs(ws_dict: dict[str, Any]) -> dict[str, Any]:
+        for tab in ws_dict.get("tabs", ()):
+            for w in tab.get("widgets", ()):
+                opts = w.get("options")
+                if w.get("type") == "note" and isinstance(opts, dict) and isinstance(opts.get("images"), list):
+                    opts["images"] = [
+                        {
+                            "id": str(im.get("id", "")),
+                            "name": str(im.get("name", "")),
+                            "mime": str(im.get("mime", "image/png")),
+                            "has_data": bool(im.get("data_b64")),
+                        }
+                        for im in opts["images"]
+                        if isinstance(im, dict)
+                    ]
+        return ws_dict
+
     def _get_workspace(_args: dict[str, Any]) -> dict[str, Any]:
         def _collect() -> dict[str, Any]:
             ctrl = bridge.controller()
             ws = bridge.workspace()
             focus = bridge.ui_focus()
             return {
-                "workspace": ws.to_dict(),
+                "workspace": _strip_large_blobs(ws.to_dict()),
+                "widget_catalog": _WIDGET_CATALOG,
+                "grid_cols": 28,
                 "ui": focus.to_dict(),
                 "presets": [
                     {"id": p.id, "name": p.name, "tabs_count": len(p.workspace.tabs)}

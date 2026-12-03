@@ -51,6 +51,51 @@ EngineFactory = Callable[[str], AgentEngine]
 
 KNOWN_SLASH_COMMANDS: frozenset[str] = frozenset({"/compact", "/debug", "/selfcheck"})
 _SLASH_TOKEN_RE = re.compile(r"^(/[A-Za-z][A-Za-z0-9_-]*)(?:\s+(.*))?$", re.DOTALL)
+_TRIVIAL_OPENERS: frozenset[str] = frozenset({
+    "hi",
+    "hello",
+    "hey",
+    "test",
+    "ok",
+    "okay",
+    "yes",
+    "no",
+    "привет",
+    "здравствуй",
+    "здравствуйте",
+    "хай",
+    "ку",
+    "тест",
+    "да",
+    "нет",
+    "ок",
+})
+
+
+def _clean_session_title(raw: str, *, max_len: int = 56) -> str:
+    """Normalize a candidate session title to a single clean line without mid-word truncation."""
+    single = " ".join((raw or "").splitlines()).strip()
+    for prefix in ("title:", "session title:", "название:", "заголовок:"):
+        if single.lower().startswith(prefix):
+            single = single[len(prefix) :].strip()
+    single = single.strip(" \"'`«»*#-_.,:;!?")
+    if not single:
+        return ""
+    if len(single) <= max_len:
+        return single
+    cut = single[:max_len].rsplit(" ", 1)[0].strip()
+    return (cut or single[:max_len].strip()) + "..."
+
+
+def _heuristic_title(text: str) -> str | None:
+    """Derive a temporary word-boundary title from the first substantive user prompt."""
+    cleaned = " ".join((text or "").splitlines()).strip()
+    if not cleaned:
+        return None
+    low = cleaned.strip(" !?.:;,").lower()
+    if low in _TRIVIAL_OPENERS or len(low) < 8:
+        return None
+    return _clean_session_title(cleaned, max_len=44) or None
 
 
 def parse_slash_command(text: str) -> tuple[str, str] | None:
@@ -166,6 +211,7 @@ class ChatAgent:
         self._cancel_requested = threading.Event()
         self._queue = ChatQueue()
         self._model_catalog_cache: dict[str, ModelCatalog] = {}
+        self._auto_title_inflight: set[str] = set()
 
         # Load most recent session or create an initial empty session.
         existing = self.store.list_sessions()
@@ -266,6 +312,7 @@ class ChatAgent:
             on_question_asked=self._on_question_asked,
             on_question_resolved=self._on_question_resolved,
             on_agreements_changed=self._on_agreements_changed,
+            on_title_changed=self._on_title_changed,
         )
         self._emit("context_usage", meta.context_usage.to_dict())
         self._emit("agreements_changed", {"agreements": [a.to_dict() for a in meta.agreements]})
@@ -308,6 +355,85 @@ class ChatAgent:
     def _on_agreements_changed(self, session_id: str, agreements: list[SessionAgreement]) -> None:
         if session_id == self._active_session_id:
             self._emit("agreements_changed", {"agreements": [a.to_dict() for a in agreements]})
+
+    def _on_title_changed(self, session_id: str, title: str) -> None:
+        self._emit("session_updated", {"session_id": session_id, "title": title})
+
+    def rename_session(
+        self, session_id: str, title: str, *, source: str = "user"
+    ) -> SessionMetadata:
+        cleaned = _clean_session_title(title, max_len=64)
+        meta = self.store.load_metadata(session_id)
+        if cleaned:
+            meta.title = cleaned
+            meta.title_source = source
+            self.store.save_metadata(meta)
+            self._emit("session_updated", {"session_id": session_id, "title": cleaned})
+        return meta
+
+    def _schedule_auto_title(self, session_id: str, cfg: EngineConfig) -> None:
+        """Ask the configured engine in an isolated one-shot worker to summarize the session title."""
+        with self._lock:
+            if session_id in self._auto_title_inflight:
+                return
+            self._auto_title_inflight.add(session_id)
+
+        def _worker() -> None:
+            temp_engine: AgentEngine | None = None
+            try:
+                meta = self.store.load_metadata(session_id)
+                if meta.title_source in {"auto_model", "user"}:
+                    return
+                msgs = self.store.load_messages(session_id)
+                excerpt_lines: list[str] = []
+                for msg in msgs[:8]:
+                    if msg.role not in {"user", "assistant"}:
+                        continue
+                    snippet = " ".join((msg.text or "").split())[:240]
+                    if snippet:
+                        excerpt_lines.append(f"{msg.role}: {snippet}")
+                if not excerpt_lines:
+                    return
+                title_prompt = (
+                    "Generate a concise 3-6 word session title summarizing the goal of this "
+                    "conversation in the user's language. Return ONLY the plain title text "
+                    "(no quotes, no markdown, no trailing period).\n\n"
+                    + "\n".join(excerpt_lines)
+                )
+                temp_engine = self._engine_factory(cfg.engine)
+                res = temp_engine.run_turn(
+                    cfg,
+                    EngineTurnRequest(
+                        prompt=title_prompt,
+                        system_prompt="You produce short 3-6 word titles only. Do not call tools.",
+                        thread_id=None,
+                        mcp_servers=(),
+                        read_only=True,
+                        idle_timeout_s=25.0,
+                    ),
+                )
+                candidate = _clean_session_title(res.text, max_len=56)
+                if not candidate:
+                    return
+                latest = self.store.load_metadata(session_id)
+                if latest.title_source in {"auto_model", "user"}:
+                    return
+                latest.title = candidate
+                latest.title_source = "auto_model"
+                self.store.save_metadata(latest)
+                self._emit("session_updated", {"session_id": session_id, "title": candidate})
+            except Exception:
+                pass
+            finally:
+                if temp_engine is not None:
+                    try:
+                        temp_engine.close()
+                    except Exception:
+                        pass
+                with self._lock:
+                    self._auto_title_inflight.discard(session_id)
+
+        threading.Thread(target=_worker, daemon=True, name="dashboard-auto-title").start()
 
     def submit_question_answer(
         self, request_id: str, answers: dict[str, Any], *, cancelled: bool = False
@@ -499,7 +625,7 @@ class ChatAgent:
             return {"accepted": False, "duplicate": True, "client_message_id": msg_id}
 
         return self._launch_background(
-            lambda: self._run_turn_and_drain(item),
+            lambda: self._run_turn_and_drain(item, allow_auto_title=not blocking),
             blocking=blocking,
         )
 
@@ -512,7 +638,10 @@ class ChatAgent:
         if nxt is None:
             return False
         self._emit_queue()
-        self._launch_background(lambda: self._run_turn_and_drain(nxt), blocking=blocking)
+        self._launch_background(
+            lambda: self._run_turn_and_drain(nxt, allow_auto_title=not blocking),
+            blocking=blocking,
+        )
         return True
 
     def remove_queued(self, client_message_id: str) -> bool:
@@ -549,7 +678,9 @@ class ChatAgent:
         worker.start()
         return {"accepted": True, "preserve_draft": preserve_draft}
 
-    def _run_turn_and_drain(self, first: QueuedMessage) -> None:
+    def _run_turn_and_drain(
+        self, first: QueuedMessage, *, allow_auto_title: bool = True
+    ) -> None:
         current: QueuedMessage | None = first
         while current is not None:
             ok = self._execute_turn(
@@ -558,6 +689,7 @@ class ChatAgent:
                 client_message_id=current.client_message_id,
                 read_only=False,
                 isolated_thread=False,
+                allow_auto_title=allow_auto_title,
             )
             if not ok:
                 self._queue.set_paused(True)
@@ -575,6 +707,7 @@ class ChatAgent:
         client_message_id: str | None = None,
         read_only: bool = False,
         isolated_thread: bool = False,
+        allow_auto_title: bool = True,
     ) -> bool:
         self._cancel_requested.clear()
         sid = self.active_session_id
@@ -601,9 +734,19 @@ class ChatAgent:
             metadata={"read_only": read_only},
         )
         self.store.append_message(sid, user_msg)
-        if meta.title == "New Session" and text:
-            meta.title = text[:48].strip() or "New Session"
-            self.store.save_metadata(meta)
+        if meta.title_source == "default" and text:
+            candidate = _heuristic_title(text)
+            if candidate:
+                meta.title = candidate
+                meta.title_source = "heuristic"
+                self.store.save_metadata(meta)
+        user_turns = sum(1 for m in self.store.load_messages(sid) if m.role == "user")
+        title_needed = (
+            not read_only
+            and not isolated_thread
+            and user_turns >= 2
+            and meta.title_source not in {"auto_model", "user"}
+        )
         self._emit("message_added", user_msg.to_dict())
         self._set_status("running", "Starting agent turn")
 
@@ -671,6 +814,7 @@ class ChatAgent:
                 agreements=meta.agreements,
                 extra_servers=extra_names,
                 read_only_turn=read_only,
+                session_title_needed=title_needed,
             )
             prompt_payload = f"{ctx_block}\n\n{text}"
             images = self._resolve_images(sid, attachments)
@@ -731,10 +875,17 @@ class ChatAgent:
             with parts_lock:
                 final_parts = tuple(dict(p) for p in turn_parts)
                 final_activities = tuple(activities)
+            final_text = result.text
+            if not final_text.strip() and not result.stopped and final_activities:
+                final_text = (
+                    "_(Turn ended without a final reply after tool calls. "
+                    "Send a follow-up message if you want me to continue.)_"
+                )
+                final_parts = (*final_parts, {"type": "text", "text": final_text})
             assistant_msg = ChatMessage(
                 id=new_agent_id("msg"),
                 role="assistant",
-                text=result.text,
+                text=final_text,
                 thinking=result.thinking,
                 tool_activities=final_activities,
                 parts=final_parts,
@@ -756,6 +907,15 @@ class ChatAgent:
                 },
             )
             self._set_status("idle")
+            if (
+                allow_auto_title
+                and not result.stopped
+                and not read_only
+                and not isolated_thread
+                and user_turns in (2, 3)
+                and meta.title_source not in {"auto_model", "user"}
+            ):
+                self._schedule_auto_title(sid, cfg)
             return not result.stopped
         except Exception as error:
             err_text = str(error) or type(error).__name__

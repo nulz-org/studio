@@ -195,6 +195,31 @@ def sanitize_widget_options(
                     opts.pop("panes", None)
             else:
                 opts.pop("panes", None)
+    elif widget_type == "note":
+        opts["markdown"] = str(opts.get("markdown", ""))
+        raw_imgs = opts.get("images")
+        clean_imgs: list[dict[str, str]] = []
+        if isinstance(raw_imgs, list):
+            for item in raw_imgs[:24]:
+                if not isinstance(item, Mapping):
+                    continue
+                img_id = str(item.get("id", "")).strip()
+                data_b64 = str(item.get("data_b64", "")).strip()
+                if not img_id or not data_b64:
+                    continue
+                mime = str(item.get("mime", "image/png")).strip() or "image/png"
+                if not mime.startswith("image/"):
+                    mime = "image/png"
+                name = str(item.get("name", img_id)).strip() or img_id
+                clean_imgs.append(
+                    {
+                        "id": img_id,
+                        "name": name,
+                        "mime": mime,
+                        "data_b64": data_b64,
+                    }
+                )
+        opts["images"] = clean_imgs
 
     return opts
 

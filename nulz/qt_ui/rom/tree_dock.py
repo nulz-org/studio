@@ -187,7 +187,7 @@ class RomCalibrationTreeDock(QFrame):
 
         quick = QHBoxLayout()
         quick.setSpacing(4)
-        compact_btn_css = "padding: 2px 6px; font-size: 11px; min-height: 20px; max-height: 26px;"
+        compact_btn_css = "padding: 0px 6px; font-size: 11px; min-height: 24px; max-height: 24px;"
         self.open_btn = _ElidedPushButton("Open", top_controls)
         self.open_btn.setIconSize(QSize(13, 13))
         self.open_btn.setStyleSheet(compact_btn_css)
@@ -213,10 +213,13 @@ class RomCalibrationTreeDock(QFrame):
         quick.addWidget(self.export_btn, 1)
         top_v.addLayout(quick)
 
-        # Search + Mod filter button (exact matched 26px height).
+        # Search + Mod filter button (exact matched 26px height: 24px content + 2px border).
         search_row = QHBoxLayout()
         search_row.setSpacing(4)
         self.search_input = QLineEdit(top_controls)
+        self.search_input.setStyleSheet(
+            "padding: 0px 6px; min-height: 24px; max-height: 24px; font-size: 12px;"
+        )
         self.search_input.setFixedHeight(26)
         self.search_input.setPlaceholderText("Find map or parameter")
         self.search_input.setClearButtonEnabled(True)
@@ -250,7 +253,7 @@ class RomCalibrationTreeDock(QFrame):
         footer_row.setContentsMargins(6, 5, 6, 5)
         footer_row.setSpacing(4)
 
-        foot_btn_css = "padding: 2px 6px; font-size: 11px; min-height: 20px; max-height: 26px;"
+        foot_btn_css = "padding: 0px 6px; font-size: 11px; min-height: 24px; max-height: 24px;"
         self.diff_btn = _ElidedPushButton("Diff (0)", foot)
         self.diff_btn.setIconSize(QSize(13, 13))
         self.diff_btn.setStyleSheet(foot_btn_css)
@@ -283,12 +286,14 @@ class RomCalibrationTreeDock(QFrame):
         t = self._theme
         if checked:
             self.modified_only_btn.setStyleSheet(
-                f"color: {t.amber}; border: 1px solid {t.amber}; padding: 0 8px; "
+                f"color: {t.amber}; border: 1px solid {t.amber}; padding: 0px 8px; "
+                f"min-height: 24px; max-height: 24px; "
                 f"font-family: {MONO_CSS}; font-size: 11px; font-weight: 600;"
             )
         else:
             self.modified_only_btn.setStyleSheet(
-                f"color: {t.muted}; padding: 0 8px; "
+                f"color: {t.muted}; padding: 0px 8px; "
+                f"min-height: 24px; max-height: 24px; "
                 f"font-family: {MONO_CSS}; font-size: 11px; font-weight: 600;"
             )
         self.rebuild_tree()
