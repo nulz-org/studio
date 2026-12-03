@@ -58,6 +58,12 @@ class AgentSettingsDialog(QDialog):
         super().__init__(parent)
         self._initial = current
         self._cli_paths = dict(current.cli_paths)
+        self._model_by_engine: dict[str, str] = (
+            {current.engine: current.model} if current.engine and current.model else {}
+        )
+        self._effort_by_engine: dict[str, str] = (
+            {current.engine: current.effort} if current.engine and current.effort else {}
+        )
         self._on_load_models = on_load_models
         self._catalog: ModelCatalog | None = None
         self._result: AgentSettings | None = None
@@ -120,6 +126,7 @@ class AgentSettingsDialog(QDialog):
             ("low", "medium", "high", "xhigh"),
             selected=current.effort,
         )
+        self.effort_combo.currentIndexChanged.connect(self._on_effort_changed)
         eff_row.addWidget(self.effort_combo, 1)
 
         self.fast_check = QCheckBox("Fast mode", eng_box)
@@ -264,10 +271,42 @@ class AgentSettingsDialog(QDialog):
 
     def _on_engine_changed(self) -> None:
         eng = self.selected_engine()
+        self._catalog = None
         self.binary_edit.setText(self._cli_paths.get(eng, ""))
         self.load_models_btn.setEnabled(bool(eng))
+
+        # Reset model and effort selectors to values belonging strictly to ``eng``.
+        saved_model = self._model_by_engine.get(eng, "")
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        self.model_combo.addItem("(engine default)", "")
+        if saved_model:
+            self.model_combo.addItem(saved_model, saved_model)
+            self.model_combo.setCurrentIndex(1)
+        else:
+            self.model_combo.setCurrentIndex(0)
+        self.model_combo.blockSignals(False)
+
+        self._populate_effort_options(
+            ("low", "medium", "high", "xhigh"),
+            selected=self._effort_by_engine.get(eng, ""),
+        )
+        self.fast_check.setEnabled(eng == "codex")
+
         if eng and self._on_load_models is not None:
             self.trigger_load_models()
+        elif not eng:
+            self._load_seq += 1
+            self.model_status_label.setText("Select a CLI engine to load its available models.")
+
+    def _on_effort_changed(self) -> None:
+        eng = self.selected_engine()
+        if eng:
+            eff = str(self.effort_combo.currentData() or "").strip()
+            if eff:
+                self._effort_by_engine[eng] = eff
+            else:
+                self._effort_by_engine.pop(eng, None)
 
     def _on_binary_edited(self, text: str) -> None:
         eng = self.selected_engine()
@@ -321,25 +360,31 @@ class AgentSettingsDialog(QDialog):
     ) -> None:
         if seq != self._load_seq:
             return
-        self.load_models_btn.setEnabled(True)
+        self.load_models_btn.setEnabled(bool(self.selected_engine()))
         if error or catalog is None:
             self.model_status_label.setText(f"Model discovery failed: {error or 'unknown error'}")
             return
+        if catalog.engine and catalog.engine != self.selected_engine():
+            return
         self._catalog = catalog
-        prev_model = str(self.model_combo.currentData() or "").strip()
+        eng = self.selected_engine()
+        desired_model = self._model_by_engine.get(eng, "")
         self.model_combo.blockSignals(True)
         self.model_combo.clear()
         self.model_combo.addItem("(engine default)", "")
         for opt in catalog.models:
             ctx = f" ({opt.context_window // 1000}k)" if opt.context_window else ""
             self.model_combo.addItem(f"{opt.name}{ctx}", opt.id)
-        if prev_model:
-            idx = self.model_combo.findData(prev_model)
+        if desired_model:
+            idx = self.model_combo.findData(desired_model)
             if idx >= 0:
                 self.model_combo.setCurrentIndex(idx)
-            else:
-                self.model_combo.addItem(f"{prev_model} (saved)", prev_model)
+            elif eng == self._initial.engine and desired_model == self._initial.model:
+                self.model_combo.addItem(f"{desired_model} (saved)", desired_model)
                 self.model_combo.setCurrentIndex(self.model_combo.count() - 1)
+            elif catalog.default_model:
+                d_idx = self.model_combo.findData(catalog.default_model)
+                self.model_combo.setCurrentIndex(max(0, d_idx))
         elif catalog.default_model:
             idx = self.model_combo.findData(catalog.default_model)
             if idx >= 0:
@@ -351,19 +396,25 @@ class AgentSettingsDialog(QDialog):
         )
 
     def _on_model_changed(self) -> None:
+        eng = self.selected_engine()
+        mid = str(self.model_combo.currentData() or "").strip()
+        if eng:
+            if mid:
+                self._model_by_engine[eng] = mid
+            else:
+                self._model_by_engine.pop(eng, None)
         if self._catalog is None:
             return
-        mid = str(self.model_combo.currentData() or "").strip()
         opt = self._catalog.by_id(mid) if mid else None
         if opt is None and self._catalog.default_model:
             opt = self._catalog.by_id(self._catalog.default_model)
         if opt is None:
             return
-        prev_eff = str(self.effort_combo.currentData() or "").strip()
+        prev_eff = self._effort_by_engine.get(eng, "")
         efforts = opt.efforts or ("low", "medium", "high", "xhigh")
         target_eff = prev_eff if prev_eff in efforts else opt.default_effort
         self._populate_effort_options(efforts, selected=target_eff)
-        self.fast_check.setEnabled(bool(opt.supports_fast) or self.selected_engine() == "codex")
+        self.fast_check.setEnabled(bool(opt.supports_fast) or eng == "codex")
 
     def _on_save(self) -> None:
         eng = self.selected_engine()

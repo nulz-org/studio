@@ -504,8 +504,9 @@ QPushButton#DockToolBtn {{
     color: {t.text};
     border: 1px solid {t.line};
     border-radius: 3px;
-    padding: 1px 8px;
-    min-height: 20px;
+    padding: 0px 8px 1px 8px;
+    min-height: 22px;
+    max-height: 24px;
     font-size: 11px;
     font-weight: 500;
 }}
@@ -619,6 +620,92 @@ QPushButton#AgentMiniBtn:checked, QToolButton#AgentMiniBtn:checked {{
     color: {t.cyan};
     border-color: {t.cyan};
     background-color: {t.raised};
+}}
+QTextBrowser#AgentMarkdownView {{
+    background: transparent;
+    border: none;
+    padding: 0px;
+    margin: 0px;
+    min-height: 0px;
+    font-size: 12px;
+}}
+QPushButton#AgentSendBtn {{
+    background-color: {t.cell};
+    color: {t.cyan};
+    border: 1px solid {t.cyan};
+    border-radius: 9px;
+    padding: 0px;
+    min-height: 36px;
+    max-height: 36px;
+    min-width: 36px;
+    max-width: 36px;
+}}
+QPushButton#AgentSendBtn:hover {{
+    background-color: {t.raised};
+}}
+QPushButton#AgentSendBtn[busy="true"] {{
+    color: {t.red};
+    border-color: {t.red};
+}}
+QPushButton#AgentQueueBtn {{
+    background-color: {t.cell};
+    color: {t.soft};
+    border: 1px solid {t.line};
+    border-radius: 7px;
+    padding: 0px;
+    min-height: 24px;
+    max-height: 24px;
+    min-width: 36px;
+    max-width: 36px;
+}}
+QPushButton#AgentQueueBtn:hover {{
+    background-color: {t.raised};
+    border-color: {t.cyan};
+    color: {t.cyan};
+}}
+QToolButton#AgentScrollLatestBtn {{
+    background-color: {t.raised};
+    color: {t.text};
+    border: 1px solid {t.line};
+    border-radius: 14px;
+    padding: 0px;
+    min-width: 28px;
+    max-width: 28px;
+    min-height: 28px;
+    max-height: 28px;
+}}
+QToolButton#AgentScrollLatestBtn:hover {{
+    border-color: {t.cyan};
+    background-color: {t.cell};
+}}
+QToolButton#AgentWorkToggleBtn {{
+    background: transparent;
+    color: {t.muted};
+    border: none;
+    border-radius: 6px;
+    padding: 2px 6px;
+    min-height: 20px;
+    max-height: 24px;
+    font-size: 11px;
+    text-align: left;
+}}
+QToolButton#AgentWorkToggleBtn:hover {{
+    background-color: {t.raised};
+    color: {t.text};
+}}
+QToolButton#AgentStepToggleBtn {{
+    background: transparent;
+    color: {t.soft};
+    border: none;
+    border-radius: 5px;
+    padding: 2px 5px;
+    min-height: 19px;
+    font-size: 10px;
+    text-align: left;
+}}
+QToolButton#AgentStepToggleBtn:hover {{
+    background-color: {t.raised};
+    color: {t.text};
 }}
 
 /* Widget cards & flat borderless ellipsis menu button */

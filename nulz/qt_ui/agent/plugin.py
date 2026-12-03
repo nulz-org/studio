@@ -124,6 +124,7 @@ class AgentWorkbenchPlugin:
         self.chat_toggle_btn = QPushButton("AI", window.tab_bar)
         self.chat_toggle_btn.setObjectName("DockToolBtn")
         self.chat_toggle_btn.setIconSize(QSize(13, 13))
+        self.chat_toggle_btn.setFixedHeight(24)
         self.chat_toggle_btn.setToolTip("AI Chat Assistant (Alt+I)")
         self.chat_toggle_btn.clicked.connect(self.toggle_chat_dock)
         window.add_tabbar_tool_button(self.chat_toggle_btn, prepend=True)
@@ -298,6 +299,7 @@ class AgentWorkbenchPlugin:
         agent_cfg = ctrl.settings.agent
         updated_agent = replace(agent_cfg, mcp_auto_start=not agent_cfg.mcp_auto_start)
         ctrl.store_settings(agent=updated_agent)
+        ctrl.flush_settings()
         self._refresh_chrome()
 
     def rotate_token(self) -> str:
@@ -316,22 +318,17 @@ class AgentWorkbenchPlugin:
         self._refresh_chrome()
 
     def _load_models_for_dialog(self, engine_name: str, binary_override: str) -> ModelCatalog:
-        ctrl = self.window.controller
-        prev_cfg = ctrl.settings.agent
-        paths = dict(prev_cfg.cli_paths)
-        if binary_override.strip():
-            paths[engine_name] = binary_override.strip()
-        temp_cfg = replace(prev_cfg, engine=engine_name, cli_paths=paths)
-        ctrl.store_settings(agent=temp_cfg)
-        try:
-            return self.chat_agent.load_models(engine_name=engine_name, force=True)
-        finally:
-            ctrl.store_settings(agent=prev_cfg)
+        return self.chat_agent.load_models(
+            engine_name=engine_name,
+            binary_override=binary_override,
+            force=True,
+        )
 
     def open_agent_settings_dialog(self) -> None:
         ctrl = self.window.controller
+        prev = ctrl.settings.agent
         dlg = AgentSettingsDialog(
-            ctrl.settings.agent,
+            prev,
             on_load_models=self._load_models_for_dialog,
             parent=self.window,
         )
@@ -339,6 +336,17 @@ class AgentWorkbenchPlugin:
             updated = dlg.result_settings()
             if updated is not None:
                 ctrl.store_settings(agent=updated)
+                ctrl.flush_settings()
+                self.server.preferred_port = int(updated.mcp_port)
+                if (
+                    updated.repo_root != prev.repo_root
+                    or updated.expose_vq_kb != prev.expose_vq_kb
+                    or updated.expose_vq_consult != prev.expose_vq_consult
+                ):
+                    self.server.reload_repo_proxies(updated)
+                if self.server.running and updated.mcp_port != prev.mcp_port:
+                    self.server.stop()
+                    self.start_server()
                 self.chat_dock.refresh_engine_badge()
                 self.window.toasts.push(
                     f"Agent settings saved ({updated.engine or 'unconfigured'})"

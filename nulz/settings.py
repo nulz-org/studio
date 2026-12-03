@@ -200,6 +200,8 @@ class Settings:
     logs_dir: str = ""
     # Last loaded ROM definition pack path (.json / .zip).
     last_defs_path: str = ""
+    # Last opened ROM image path (.bin) for automatic reload on launch.
+    last_rom_path: str = ""
     # Last visited directory per file-dialog category (replay, rom, defs, session, etc.).
     last_dirs: dict[str, str] = field(default_factory=dict)
     # Optional HUD showing live FPS and frame-time sparkline.
@@ -477,6 +479,7 @@ def normalize(
         presets=normalize_presets(document.get("presets"), registry=reg),
         logs_dir=normalize_path_str(document.get("logs_dir")),
         last_defs_path=normalize_path_str(document.get("last_defs_path")),
+        last_rom_path=normalize_path_str(document.get("last_rom_path")),
         last_dirs=normalize_last_dirs(document.get("last_dirs")),
         show_fps_overlay=document.get("show_fps_overlay") is True,
         agent=normalize_agent(document.get("agent")),
@@ -533,6 +536,7 @@ def to_document(settings: Settings) -> dict[str, Any]:
         "presets": [preset.to_dict() for preset in settings.presets],
         "logs_dir": normalize_path_str(settings.logs_dir),
         "last_defs_path": normalize_path_str(settings.last_defs_path),
+        "last_rom_path": normalize_path_str(settings.last_rom_path),
         "last_dirs": normalize_last_dirs(settings.last_dirs),
         "show_fps_overlay": bool(settings.show_fps_overlay),
         "agent": {

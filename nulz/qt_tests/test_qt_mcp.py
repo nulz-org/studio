@@ -556,3 +556,129 @@ for line in sys.stdin:
     finally:
         if not window.closed:
             window.shutdown()
+
+
+def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_scroll(qt_app, tmp_path):
+    """Regression: MCP/agent settings persist without race, switching engine resets model, ROM auto-loads, smart scroll works."""
+    import time
+    from tools.can_dashboard.agent.types import ModelCatalog, ModelOption
+    from tools.can_dashboard.settings import AgentSettings
+
+    settings_file = tmp_path / "persist_settings.json"
+    plan = cli.parse_cli(
+        [
+            "--demo",
+            "--no-auto-connect",
+            "--no-log-file",
+            "--settings",
+            str(settings_file),
+        ]
+    )
+    assert isinstance(plan, cli.LaunchDashboard)
+    window = DashboardMainWindow(plan)
+    try:
+        rom_plugin = install_rom_plugin(window)
+        pack_path = default_definition_pack_path()
+        assert pack_path is not None
+        rom_plugin.load_definition_pack(pack_path, persist=True)
+        stock_rom = _stock_rom_path("JK08A")
+        rom_plugin.open_rom(stock_rom)
+
+        agent_plugin = install_agent_plugin(
+            window,
+            config_dir=tmp_path / "mcp_cfg_persist",
+            auto_start=False,
+            write_runtime_file=False,
+        )
+
+        # 1. Switching provider in AgentSettingsDialog must not carry previous provider's saved model.
+        def _fake_loader(eng: str, _bin: str) -> ModelCatalog:
+            if eng == "antigravity":
+                return ModelCatalog(
+                    engine="antigravity",
+                    models=(ModelOption(id="gemini-4-neon", name="Gemini 4 Neon"),),
+                    default_model="gemini-4-neon",
+                )
+            return ModelCatalog(
+                engine="codex",
+                models=(ModelOption(id="gpt-5-codex", name="GPT-5 Codex", context_window=272000),),
+                default_model="gpt-5-codex",
+            )
+
+        initial_cfg = AgentSettings(
+            engine="antigravity",
+            model="gemini-4-neon",
+            effort="high",
+            mcp_port=47911,
+            mcp_auto_start=False,
+            expose_vq_kb=False,
+        )
+        dlg = AgentSettingsDialog(initial_cfg, on_load_models=_fake_loader, parent=window)
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and dlg.model_combo.findData("gemini-4-neon") < 0:
+                qt_app.processEvents()
+                time.sleep(0.01)
+            dlg.engine_combo.setCurrentIndex(dlg.engine_combo.findData("codex"))
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and dlg.model_combo.findData("gpt-5-codex") < 0:
+                qt_app.processEvents()
+                time.sleep(0.01)
+            # Antigravity model must not leak into Codex model list!
+            assert dlg.model_combo.findData("gemini-4-neon") == -1
+            assert dlg.model_combo.currentData() == "gpt-5-codex"
+            dlg._on_save()
+            saved = dlg.result_settings()
+            assert saved is not None
+            assert saved.engine == "codex"
+            assert saved.model == "gpt-5-codex"
+            assert saved.mcp_port == 47911
+            assert saved.mcp_auto_start is False
+            assert saved.expose_vq_kb is False
+            window.controller.store_settings(agent=saved)
+            window.controller.flush_settings()
+        finally:
+            dlg.close()
+
+        # 2. Smart scroll & no empty text bubble during thinking
+        dock = agent_plugin.chat_dock
+        dock._handle_agent_event(
+            type("Ev", (), {"kind": "status", "payload": {"status": "running", "detail": "Thinking"}})()
+        )
+        dock._handle_agent_event(
+            type("Ev", (), {"kind": "thinking_delta", "payload": {"delta": "Inspecting telemetry"}})()
+        )
+        assert dock._active_work_group is not None
+        assert dock._active_text_bubble is None  # No empty text bubble while thinking!
+        assert dock._follow_bottom is True
+        dock._set_follow_bottom(False)
+        assert dock._follow_bottom is False
+        dock.show_latest()
+        assert dock._follow_bottom is True
+
+        window.shutdown()
+    finally:
+        if not window.closed:
+            window.shutdown()
+
+    # 3. Relaunch with same settings.json: MCP/agent settings AND last ROM must be restored automatically.
+    window2 = DashboardMainWindow(plan)
+    try:
+        rom_plugin2 = install_rom_plugin(window2)
+        agent_plugin2 = install_agent_plugin(
+            window2,
+            config_dir=tmp_path / "mcp_cfg_persist",
+            auto_start=False,
+            write_runtime_file=False,
+        )
+        assert window2.controller.settings.agent.engine == "codex"
+        assert window2.controller.settings.agent.model == "gpt-5-codex"
+        assert window2.controller.settings.agent.mcp_port == 47911
+        assert window2.controller.settings.agent.mcp_auto_start is False
+        assert window2.controller.settings.agent.expose_vq_kb is False
+        assert rom_plugin2.session is not None
+        assert rom_plugin2.session.definition.rom_id.xmlid == "JK08A"
+        assert agent_plugin2.server.preferred_port == 47911
+    finally:
+        if not window2.closed:
+            window2.shutdown()

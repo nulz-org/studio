@@ -333,11 +333,25 @@ class ChatMessage:
     thinking: str = ""
     attachments: tuple[UiAttachment, ...] = ()
     tool_activities: tuple[ToolActivityRecord, ...] = ()
+    parts: tuple[dict[str, Any], ...] = ()
     client_message_id: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
+    def normalized_parts(self) -> tuple[dict[str, Any], ...]:
+        """Return ordered turn parts, synthesizing them for legacy messages without ``parts``."""
+        if self.parts:
+            return self.parts
+        synthesized: list[dict[str, Any]] = []
+        if self.thinking.strip():
+            synthesized.append({"type": "thinking", "text": self.thinking})
+        for act in self.tool_activities:
+            synthesized.append({"type": "tool", "activity": act.to_dict()})
+        if self.text.strip():
+            synthesized.append({"type": "text", "text": self.text})
+        return tuple(synthesized)
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        doc: dict[str, Any] = {
             "id": self.id,
             "role": self.role,
             "text": self.text,
@@ -348,9 +362,14 @@ class ChatMessage:
             "client_message_id": self.client_message_id,
             "metadata": dict(self.metadata),
         }
+        if self.parts:
+            doc["parts"] = [dict(p) for p in self.parts]
+        return doc
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ChatMessage:
+        raw_parts = data.get("parts") or ()
+        parsed_parts = tuple(dict(p) for p in raw_parts if isinstance(p, dict) and p.get("type"))
         return cls(
             id=str(data.get("id") or new_agent_id("msg")),
             role=str(data.get("role", "assistant")),  # type: ignore[arg-type]
@@ -367,6 +386,7 @@ class ChatMessage:
                 for item in (data.get("tool_activities") or ())
                 if isinstance(item, dict)
             ),
+            parts=parsed_parts,
             client_message_id=data.get("client_message_id"),
             metadata=dict(data.get("metadata") or {}),
         )

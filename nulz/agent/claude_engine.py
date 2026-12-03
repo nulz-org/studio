@@ -325,6 +325,8 @@ class ClaudeEngine:
                                 t_name,
                                 config.cli_tool_policy,
                                 read_only_turn=request.read_only,
+                                known_mcp_tools=request.known_mcp_tools,
+                                mcp_server_names=tuple(ep.name for ep in request.mcp_servers),
                             )
                             self._write_json(
                                 proc,

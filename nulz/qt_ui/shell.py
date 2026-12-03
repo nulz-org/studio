@@ -311,6 +311,8 @@ class DashboardMainWindow(QMainWindow):
         self.tab_bar = WorkspaceTabBar(self)
         self.channels_btn = QPushButton("Channels", self.tab_bar)
         self.channels_btn.setObjectName("DockToolBtn")
+        self.channels_btn.setIconSize(QSize(13, 13))
+        self.channels_btn.setFixedHeight(24)
         self.channels_btn.setToolTip("Toggle Channel Catalog (Ctrl+K)")
         self.channels_btn.clicked.connect(self.toggle_channel_catalog)
         self.tab_bar.add_tool_button(self.channels_btn)

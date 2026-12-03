@@ -135,6 +135,22 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
     def do_POST(self) -> None:
+        try:
+            self._handle_post()
+        except Exception as error:
+            try:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32603, "message": f"Internal server error: {error}"},
+                    },
+                )
+            except OSError:
+                pass
+
+    def _handle_post(self) -> None:
         path = urlparse(self.path).path
         token = _parse_bearer_token(self.headers.get("Authorization"))
 
@@ -221,17 +237,12 @@ class DashboardMcpServer:
         register_write_tools(self.registry, self.bridge)
         register_correlate_tools(self.registry, self.bridge, self.read_results)
         self.protocol = McpProtocolHandler(self.registry)
+        self._auto_register_repo_proxies = bool(auto_register_repo_proxies)
         self._extra_servers: dict[str, McpProtocolHandler] = {}
-        if auto_register_repo_proxies:
+        self._repo_proxy_names: set[str] = set()
+        if self._auto_register_repo_proxies:
             agent_cfg = bridge.controller().settings.agent
-            root = detect_repo_root(agent_cfg.repo_root)
-            self._extra_servers.update(
-                build_optional_repo_servers(
-                    root,
-                    expose_vq_kb=agent_cfg.expose_vq_kb,
-                    expose_vq_consult=agent_cfg.expose_vq_consult,
-                )
-            )
+            self._apply_repo_proxies_unlocked(agent_cfg)
         if extra_agent_servers:
             self._extra_servers.update(extra_agent_servers)
 
@@ -240,6 +251,35 @@ class DashboardMcpServer:
         self._thread: threading.Thread | None = None
         self._started_at: float | None = None
         self._bound_port: int | None = None
+
+    def _apply_repo_proxies_unlocked(self, agent_cfg: Any) -> None:
+        for old_name in self._repo_proxy_names:
+            self._extra_servers.pop(old_name, None)
+        self._repo_proxy_names.clear()
+        root = detect_repo_root(getattr(agent_cfg, "repo_root", ""))
+        built = build_optional_repo_servers(
+            root,
+            expose_vq_kb=bool(getattr(agent_cfg, "expose_vq_kb", True)),
+            expose_vq_consult=bool(getattr(agent_cfg, "expose_vq_consult", True)),
+        )
+        self._extra_servers.update(built)
+        self._repo_proxy_names.update(built.keys())
+
+    def reload_repo_proxies(self, agent_cfg: Any | None = None) -> tuple[str, ...]:
+        """Rebuild optional read-only repo proxy servers from updated AgentSettings."""
+        cfg = agent_cfg if agent_cfg is not None else self.bridge.controller().settings.agent
+        with self._lock:
+            self._apply_repo_proxies_unlocked(cfg)
+            return tuple(sorted(self._extra_servers.keys()))
+
+    def all_tool_names(self) -> frozenset[str]:
+        """Return all registered tool names across the dashboard and extra MCP servers."""
+        names = {spec.name for spec in self.registry.list_specs()}
+        with self._lock:
+            extras = list(self._extra_servers.values())
+        for handler in extras:
+            names.update(spec.name for spec in handler.registry.list_specs())
+        return frozenset(names)
 
     def register_extra_server(self, name: str, handler: McpProtocolHandler) -> None:
         with self._lock:

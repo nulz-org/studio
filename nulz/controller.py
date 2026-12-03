@@ -375,6 +375,13 @@ class DashboardController(
         self._ensure_settings_writer().submit(self.settings_path, self.settings)
         return None
 
+    def flush_settings(self, timeout: float = 2.0) -> bool:
+        """Wait for any queued settings.json write to finish on disk."""
+        writer = self._settings_writer
+        if writer is None:
+            return True
+        return writer.wait_idle(timeout=timeout)
+
     def sync_workspace_runtime(self) -> None:
         """Rebuild channel catalog, virtual engine, and custom timer ranges from settings."""
         decoder = getattr(self.model, "decoder", None)

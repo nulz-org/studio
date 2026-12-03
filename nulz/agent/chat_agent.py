@@ -304,7 +304,12 @@ class ChatAgent:
 
     # --- Engine configuration & model discovery ---
 
-    def _build_engine_config(self, engine_override: str | None = None) -> EngineConfig:
+    def _build_engine_config(
+        self,
+        engine_override: str | None = None,
+        *,
+        binary_override: str | None = None,
+    ) -> EngineConfig:
         agent_cfg = self.bridge.controller().settings.agent
         eng_name = (engine_override or agent_cfg.engine).strip().lower()
         if not eng_name:
@@ -315,9 +320,14 @@ class ChatAgent:
         if repo_root is not None and not repo_root.is_dir():
             repo_root = None
         sdir = self.store.session_dir(self.active_session_id)
+        resolved_binary = (
+            binary_override.strip()
+            if binary_override is not None
+            else agent_cfg.cli_paths.get(eng_name, "")
+        )
         return EngineConfig(
             engine=eng_name,
-            binary_override=agent_cfg.cli_paths.get(eng_name, ""),
+            binary_override=resolved_binary,
             model=agent_cfg.model,
             effort=agent_cfg.effort,
             fast=bool(agent_cfg.fast),
@@ -341,8 +351,17 @@ class ChatAgent:
             self._engine_name = engine_name
             return self._engine
 
-    def load_models(self, *, engine_name: str | None = None, force: bool = False) -> ModelCatalog:
-        cfg = self._build_engine_config(engine_override=engine_name)
+    def load_models(
+        self,
+        *,
+        engine_name: str | None = None,
+        binary_override: str | None = None,
+        force: bool = False,
+    ) -> ModelCatalog:
+        cfg = self._build_engine_config(
+            engine_override=engine_name,
+            binary_override=binary_override,
+        )
         if not force and cfg.engine in self._model_catalog_cache:
             return self._model_catalog_cache[cfg.engine]
         eng = self._get_engine(cfg.engine)
@@ -577,6 +596,8 @@ class ChatAgent:
         self._set_status("running", "Starting agent turn")
 
         activities: list[ToolActivityRecord] = []
+        turn_parts: list[dict[str, Any]] = []
+        parts_lock = threading.Lock()
         deactivate_grant: Callable[[], None] = lambda: None
         try:
             cfg = self._build_engine_config()
@@ -586,18 +607,42 @@ class ChatAgent:
             if grant is None:
                 raise EngineError("No active MCP session grant.")
 
+            def _record_text_part(delta: str) -> None:
+                if not delta:
+                    return
+                with parts_lock:
+                    if turn_parts and turn_parts[-1].get("type") == "text":
+                        turn_parts[-1]["text"] += delta
+                    else:
+                        turn_parts.append({"type": "text", "text": delta})
+                self._emit("text_delta", {"delta": delta})
+
+            def _record_thinking_part(delta: str) -> None:
+                if not delta:
+                    return
+                with parts_lock:
+                    if turn_parts and turn_parts[-1].get("type") == "thinking":
+                        turn_parts[-1]["text"] += delta
+                    else:
+                        turn_parts.append({"type": "thinking", "text": delta})
+                self._emit("thinking_delta", {"delta": delta})
+
             def _on_tool_activity(act: ToolActivity) -> None:
+                status_norm = "done" if act.status == "ok" else str(act.status)
+                err_detail = act.text if act.status == "error" else ""
                 rec = ToolActivityRecord(
                     tool=act.tool,
-                    label=act.label,
-                    status=act.status,
-                    duration_ms=act.duration_ms,
-                    arguments_preview=act.arguments_preview,
-                    result_preview=act.result_preview,
-                    error=act.error,
+                    label=act.text or act.tool,
+                    status=status_norm,
+                    duration_ms=int(round(act.duration_ms)),
+                    arguments_preview=act.input_json or "",
+                    result_preview=act.output_json or "",
+                    error=err_detail,
                 )
-                if act.status != "running":
-                    activities.append(rec)
+                with parts_lock:
+                    if status_norm != "running":
+                        activities.append(rec)
+                        turn_parts.append({"type": "tool", "activity": rec.to_dict()})
                 self._emit("tool_activity", rec.to_dict())
 
             deactivate_grant = grant.activate(
@@ -605,6 +650,7 @@ class ChatAgent:
                 read_only=read_only,
             )
             endpoints = self._build_mcp_endpoints(grant.token, read_only=read_only)
+            known_tools = self.server.all_tool_names()
             extra_names = [ep.name for ep in endpoints if ep.name != "vq_dashboard"]
             sys_prompt = build_system_prompt(extra_servers=extra_names)
             ctx_block = build_dynamic_context_snapshot(
@@ -618,8 +664,8 @@ class ChatAgent:
             images = self._resolve_images(sid, attachments)
 
             callbacks = EngineTurnCallbacks(
-                on_text_delta=lambda delta: self._emit("text_delta", {"delta": delta}),
-                on_thinking_delta=lambda delta: self._emit("thinking_delta", {"delta": delta}),
+                on_text_delta=_record_text_part,
+                on_thinking_delta=_record_thinking_part,
                 on_context_usage=lambda usage: self._emit("context_usage", usage.to_dict()),
             )
 
@@ -629,6 +675,7 @@ class ChatAgent:
                 system_prompt=sys_prompt,
                 thread_id=thread_id,
                 mcp_servers=endpoints,
+                known_mcp_tools=known_tools,
                 images=images,
                 read_only=read_only,
                 is_waiting_for_user=self.broker.is_waiting_for_question,
@@ -641,11 +688,15 @@ class ChatAgent:
                     # Automatic thread recovery with current workbench context and surviving agreements.
                     meta.thread_id = None
                     self.store.save_metadata(meta)
+                    with parts_lock:
+                        activities.clear()
+                        turn_parts.clear()
                     retry_req = EngineTurnRequest(
                         prompt=prompt_payload,
                         system_prompt=sys_prompt,
                         thread_id=None,
                         mcp_servers=endpoints,
+                        known_mcp_tools=known_tools,
                         images=images,
                         read_only=read_only,
                         is_waiting_for_user=self.broker.is_waiting_for_question,
@@ -665,12 +716,16 @@ class ChatAgent:
                 meta.context_usage = result.context_usage
             self.store.save_metadata(meta)
 
+            with parts_lock:
+                final_parts = tuple(dict(p) for p in turn_parts)
+                final_activities = tuple(activities)
             assistant_msg = ChatMessage(
                 id=new_agent_id("msg"),
                 role="assistant",
                 text=result.text,
                 thinking=result.thinking,
-                tool_activities=tuple(activities),
+                tool_activities=final_activities,
+                parts=final_parts,
                 metadata={
                     "stopped": result.stopped,
                     "read_only": read_only,

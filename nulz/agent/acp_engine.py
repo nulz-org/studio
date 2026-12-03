@@ -426,17 +426,23 @@ class AcpEngine:
         def _on_server_request(method: str, params: dict[str, Any]) -> dict[str, Any]:
             if method == "session/request_permission":
                 tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
-                tool_name = str(
-                    tool_call.get("title")
-                    or tool_call.get("name")
-                    or tool_call.get("kind")
-                    or params.get("tool")
-                    or ""
-                )
-                allowed = is_tool_allowed_by_policy(
-                    tool_name,
-                    config.cli_tool_policy,
-                    read_only_turn=request.read_only,
+                meta = tool_call.get("_meta") if isinstance(tool_call.get("_meta"), dict) else {}
+                candidates: list[str] = []
+                for src in (tool_call, meta, params):
+                    for key in ("name", "toolName", "tool_name", "serverName", "server", "title", "tool", "kind", "toolCallId"):
+                        val = src.get(key)
+                        if isinstance(val, str) and val.strip():
+                            candidates.append(val.strip())
+                mcp_servers_names = tuple(ep.name for ep in request.mcp_servers)
+                allowed = any(
+                    is_tool_allowed_by_policy(
+                        cand,
+                        config.cli_tool_policy,
+                        read_only_turn=request.read_only,
+                        known_mcp_tools=request.known_mcp_tools,
+                        mcp_server_names=mcp_servers_names,
+                    )
+                    for cand in (candidates or [""])
                 )
                 options = params.get("options") if isinstance(params.get("options"), list) else []
                 chosen_id = None
@@ -696,7 +702,6 @@ class AcpEngine:
             self._rpc = None
         self._active_session_id = None
         self._proc_sig = None
-        self._active_session_id = None
 
     def close(self) -> None:
         with self._lock:

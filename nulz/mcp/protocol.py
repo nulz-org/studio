@@ -279,43 +279,52 @@ class McpProtocolHandler:
             call_result = _format_tool_result(raw_result)
             duration_ms = (time.perf_counter() - started) * 1000.0
             if on_activity is not None:
-                on_activity(
-                    ToolActivity(
-                        tool=spec.name,
-                        text=label,
-                        status="error" if call_result.get("isError") else "ok",
-                        duration_ms=duration_ms,
-                        input_json=_truncate_json(arguments),
-                        output_json=_truncate_json(raw_result),
+                try:
+                    on_activity(
+                        ToolActivity(
+                            tool=spec.name,
+                            text=label,
+                            status="error" if call_result.get("isError") else "ok",
+                            duration_ms=duration_ms,
+                            input_json=_truncate_json(arguments),
+                            output_json=_truncate_json(raw_result),
+                        )
                     )
-                )
+                except Exception:
+                    pass
             return {"jsonrpc": "2.0", "id": ident, "result": call_result}
         except (McpToolError, ValidationError) as error:
             duration_ms = (time.perf_counter() - started) * 1000.0
             if on_activity is not None:
-                on_activity(
-                    ToolActivity(
-                        tool=spec.name,
-                        text=f"{label}: {error}",
-                        status="error",
-                        duration_ms=duration_ms,
-                        input_json=_truncate_json(arguments),
-                        output_json=_truncate_json({"error": str(error), "code": error.code}),
+                try:
+                    on_activity(
+                        ToolActivity(
+                            tool=spec.name,
+                            text=f"{label}: {error}",
+                            status="error",
+                            duration_ms=duration_ms,
+                            input_json=_truncate_json(arguments),
+                            output_json=_truncate_json({"error": str(error), "code": error.code}),
+                        )
                     )
-                )
+                except Exception:
+                    pass
             return {"jsonrpc": "2.0", "id": ident, "result": _format_tool_error(error)}
         except Exception as error:
             duration_ms = (time.perf_counter() - started) * 1000.0
             if on_activity is not None:
-                on_activity(
-                    ToolActivity(
-                        tool=spec.name,
-                        text=f"{label}: {type(error).__name__}: {error}",
-                        status="error",
-                        duration_ms=duration_ms,
-                        input_json=_truncate_json(arguments),
+                try:
+                    on_activity(
+                        ToolActivity(
+                            tool=spec.name,
+                            text=f"{label}: {type(error).__name__}: {error}",
+                            status="error",
+                            duration_ms=duration_ms,
+                            input_json=_truncate_json(arguments),
+                        )
                     )
-                )
+                except Exception:
+                    pass
             return {"jsonrpc": "2.0", "id": ident, "result": _format_tool_error(error)}
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import uuid
 
+from PySide6.QtCore import QSize
 from PySide6.QtWidgets import QFileDialog, QMessageBox, QPushButton
 
 from tools.can_dashboard import settings as dashboard_settings
@@ -147,6 +148,8 @@ class RomWorkbenchPlugin:
         # Add ROM Calibration Tree toggle button next to Channels in the tab bar (matches prototype #romToggle).
         self.rom_toggle_btn = QPushButton("ROM", window.tab_bar)
         self.rom_toggle_btn.setObjectName("DockToolBtn")
+        self.rom_toggle_btn.setIconSize(QSize(13, 13))
+        self.rom_toggle_btn.setFixedHeight(24)
         self.rom_toggle_btn.setToolTip("ROM Calibration Tree (Alt+M)")
         self.rom_toggle_btn.clicked.connect(self.toggle_tree_dock)
         window.add_tabbar_tool_button(self.rom_toggle_btn, prepend=True)
@@ -175,6 +178,14 @@ class RomWorkbenchPlugin:
         if candidate_defs is not None:
             try:
                 self.load_definition_pack(candidate_defs, persist=False)
+            except Exception:
+                pass
+        # Auto-load the last opened ROM image on startup when definitions are ready.
+        smoke = bool(getattr(window.plan, "smoke_test", False))
+        saved_rom = window.controller.settings.last_rom_path.strip()
+        if not smoke and self.pack is not None and saved_rom and Path(saved_rom).is_file():
+            try:
+                self.open_rom(Path(saved_rom), persist=False, reveal_dock=False)
             except Exception:
                 pass
         self._refresh_chrome()
@@ -405,16 +416,26 @@ class RomWorkbenchPlugin:
         self.window.update_ecu_identity_label()
         return self.pack
 
-    def open_rom(self, path: Path | str) -> RomSession:
+    def open_rom(
+        self,
+        path: Path | str,
+        *,
+        persist: bool = True,
+        reveal_dock: bool = True,
+    ) -> RomSession:
         if self.pack is None:
             raise ValueError("Load a ROM definition pack (.json or .zip) first.")
-        self.session = RomSession.open_image(path, self.pack)
+        resolved = Path(path).resolve()
+        self.session = RomSession.open_image(resolved, self.pack)
+        if persist:
+            self.window.controller.store_settings(last_rom_path=str(resolved))
         self.tracker.set_session(self.session)
         self.tree_dock.set_session(self.session)
         self._autobind_rom_placeholders()
         self._refresh_chrome()
         self.window.update_ecu_identity_label()
-        self.window.dock_host.set_dock_visible(ROM_DOCK_ID, True)
+        if reveal_dock:
+            self.window.dock_host.set_dock_visible(ROM_DOCK_ID, True)
         self.window.toasts.push(
             f"Loaded ROM {self.session.definition.rom_id.xmlid} \u00b7 "
             f"{len(self.session.definition.tables)} tables"

@@ -878,3 +878,184 @@ def test_chat_agent_tools_chat_queue_auto_compact_recovery_and_selfcheck(tmp_pat
     finally:
         agent.close()
         server.stop()
+
+
+def test_agent_mcp_http_tool_call_activity_and_acp_permission_for_known_mcp_tools(tmp_path):
+    """Regression: live /agent-mcp/dashboard calls must not EOF in _on_tool_activity, and ACP must allow known MCP tools."""
+    from urllib.request import Request, urlopen
+
+    from tools.can_dashboard.agent.acp_engine import AcpEngine
+    from tools.can_dashboard.agent.engine import (
+        EngineConfig,
+        EngineTurnCallbacks,
+        EngineTurnRequest,
+        EngineTurnResult,
+        McpServerEndpoint,
+    )
+    from tools.can_dashboard.controller import DashboardController
+    from tools.can_dashboard.mcp.bridge import HeadlessWorkbenchBridge
+    from tools.can_dashboard.mcp.grants import AuthStore
+    from tools.can_dashboard.mcp.server import DashboardMcpServer
+    from tools.can_dashboard.settings import AgentSettings
+
+    # 1. ACP permission check allows known MCP tool names even when title lacks server prefix
+    perm_script = tmp_path / "fake_acp_perm.py"
+    perm_script.write_text(
+        """import json, sys
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+def recv():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+pending = []
+while True:
+    msg = pending.pop(0) if pending else recv()
+    if msg is None:
+        break
+    mid, m = msg.get("id"), msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-perm-1", "configOptions": []}})
+    elif m == "session/prompt":
+        send({
+            "jsonrpc": "2.0",
+            "id": "p1",
+            "method": "session/request_permission",
+            "params": {
+                "toolCall": {"title": "Call get_workspace", "kind": "other"},
+                "options": [
+                    {"optionId": "allow_once", "kind": "allow_once"},
+                    {"optionId": "reject_once", "kind": "reject_once"},
+                ],
+            },
+        })
+        r1 = recv()
+        send({
+            "jsonrpc": "2.0",
+            "id": "p2",
+            "method": "session/request_permission",
+            "params": {
+                "toolCall": {"title": "bash", "kind": "execute"},
+                "options": [
+                    {"optionId": "allow_once", "kind": "allow_once"},
+                    {"optionId": "reject_once", "kind": "reject_once"},
+                ],
+            },
+        })
+        r2 = recv()
+        out = json.dumps({
+            "get_workspace": r1["result"]["outcome"]["optionId"],
+            "bash": r2["result"]["outcome"]["optionId"],
+        })
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": out}}}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+""",
+        encoding="utf-8",
+    )
+    acp = AcpEngine("antigravity")
+    try:
+        res = acp.run_turn(
+            EngineConfig(engine="antigravity", binary_override=str(perm_script), cli_tool_policy="read_only"),
+            EngineTurnRequest(
+                prompt="check",
+                mcp_servers=(McpServerEndpoint("vq_dashboard", "http://127.0.0.1:1/agent-mcp/dashboard", "tok"),),
+                known_mcp_tools=frozenset({"get_workspace", "read_chat_attachment"}),
+            ),
+        )
+        verdicts = json.loads(res.text)
+        assert verdicts["get_workspace"] == "allow_once"
+        assert verdicts["bash"] == "reject_once"
+    finally:
+        acp.close()
+
+    # 2. Live HTTP /agent-mcp/dashboard call to read_chat_attachment & get_workspace during a ChatAgent turn
+    ctrl = DashboardController(settings_path=tmp_path / "settings_http.json")
+    ctrl.store_settings(agent=AgentSettings(engine="codex"))
+    bridge = HeadlessWorkbenchBridge(ctrl)
+    server = DashboardMcpServer(
+        bridge,
+        auth=AuthStore(config_dir=tmp_path / "cfg_http"),
+        port=0,
+        write_runtime_file=False,
+        auto_register_repo_proxies=False,
+    )
+    server.start()
+    store = SessionStore(tmp_path / "sessions_http")
+
+    class _CallingEngine:
+        engine_name = "codex"
+
+        def list_models(self, config):
+            raise NotImplementedError
+
+        def run_turn(self, config, request: EngineTurnRequest, callbacks: EngineTurnCallbacks | None = None):
+            assert "get_workspace" in request.known_mcp_tools
+            assert "read_chat_attachment" in request.known_mcp_tools
+            cb = callbacks or EngineTurnCallbacks()
+            cb.on_thinking_delta("Reading attached file...")
+            ep = request.mcp_servers[0]
+            for cid, tool, args in (
+                (1, "read_chat_attachment", {"attachment_id": "att-md-1"}),
+                (2, "get_workspace", {}),
+            ):
+                http_req = Request(
+                    ep.url,
+                    data=json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": cid,
+                        "method": "tools/call",
+                        "params": {"name": tool, "arguments": args},
+                    }).encode("utf-8"),
+                    method="POST",
+                    headers={
+                        "Authorization": f"Bearer {ep.bearer_token}",
+                        "Content-Type": "application/json",
+                    },
+                )
+                with urlopen(http_req, timeout=5.0) as resp:
+                    doc = json.loads(resp.read().decode("utf-8"))
+                assert doc["result"]["isError"] is False, doc
+                if tool == "read_chat_attachment":
+                    assert "ROTATIONAL IDLE" in doc["result"]["content"][0]["text"]
+            cb.on_text_delta("Done reading attachment and workspace.")
+            return EngineTurnResult(text="Done reading attachment and workspace.", thinking="Reading attached file...", thread_id="thr-1")
+
+        def compact(self, *args, **kwargs):
+            raise NotImplementedError
+
+        def cancel(self):
+            pass
+
+        def close(self):
+            pass
+
+    agent = ChatAgent(server, store=store, engine_factory=lambda _n: _CallingEngine())
+    try:
+        aid, _p, mime, sz = store.store_asset_bytes(
+            agent.active_session_id,
+            "ROTATIONAL IDLE GUIDE\n".encode("utf-8"),
+            filename="инструкция-выкатки-v3-7.md",
+            mime_type="text/markdown",
+        )
+        att = UiAttachment(
+            id="att-md-1",
+            kind="file",
+            label="инструкция-выкатки-v3-7.md",
+            dedupe_key="file:guide.md",
+            asset_id=aid,
+            mime_type=mime,
+            size_bytes=sz,
+        )
+        agent.send_message("Build tab", attachments=(att,), blocking=True)
+        msgs = agent.active_messages()
+        assistant = [m for m in msgs if m.role == "assistant"][-1]
+        assert assistant.text == "Done reading attachment and workspace."
+        assert [a.tool for a in assistant.tool_activities] == ["read_chat_attachment", "get_workspace"]
+        assert all(a.status == "done" for a in assistant.tool_activities)
+        part_types = [p["type"] for p in assistant.parts]
+        assert part_types == ["thinking", "tool", "tool", "text"]
+    finally:
+        agent.close()
+        server.stop()

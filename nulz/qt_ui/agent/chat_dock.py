@@ -1,12 +1,14 @@
-"""Left-side embedded AgentChatDock with Markdown, deeplinks, chips, D&D, and inline cards."""
+"""Left-side embedded AgentChatDock with rounded bubbles, collapsible work groups, and smart scroll."""
 
 from __future__ import annotations
 
 from dataclasses import replace
+import html as _html
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QKeyEvent, QTextOption
 from PySide6.QtWidgets import (
     QApplication,
@@ -58,6 +60,16 @@ from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
 
 if TYPE_CHECKING:
     from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
+
+NEAR_BOTTOM_PX = 48
+
+
+def _format_duration_ms(ms: int) -> str:
+    if ms <= 0:
+        return ""
+    if ms < 1000:
+        return f"{ms} ms"
+    return f"{ms / 1000.0:.1f}s"
 
 
 class _PromptInput(QPlainTextEdit):
@@ -126,6 +138,8 @@ class _ElidedChipButton(QPushButton):
 class _FitWidthScrollArea(QScrollArea):
     """QScrollArea that strictly locks its inner feed widget width to the viewport."""
 
+    viewport_resized = Signal()
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWidgetResizable(True)
@@ -145,38 +159,365 @@ class _FitWidthScrollArea(QScrollArea):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._sync_widget_width()
+        self.viewport_resized.emit()
 
 
 class _AutoHeightBrowser(QTextBrowser):
-    """QTextBrowser that expands cleanly to fit its rendered Markdown document."""
+    """Frameless QTextBrowser that fits its rendered document height cleanly with zero extra bottom gap."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, max_height: int | None = None) -> None:
         super().__init__(parent)
+        self._max_height = max_height
+        self.setObjectName("AgentMarkdownView")
         self.setOpenLinks(False)
         self.setOpenExternalLinks(False)
         self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+            if max_height is not None
+            else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         self.setLineWrapMode(QTextBrowser.LineWrapMode.WidgetWidth)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.setMinimumWidth(40)
+        self.setMinimumWidth(36)
+        self.document().setDocumentMargin(0.0)
         opt = self.document().defaultTextOption()
         opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.document().setDefaultTextOption(opt)
         self.document().documentLayout().documentSizeChanged.connect(self._fit_height)
 
     def _fit_height(self) -> None:
-        doc_h = int(self.document().size().height()) + 8
-        self.setFixedHeight(max(24, doc_h))
+        vw = self.viewport().width()
+        if vw > 20:
+            self.document().setTextWidth(float(vw))
+        doc_h = math.ceil(self.document().size().height())
+        target = max(16, doc_h + 2)
+        if self._max_height is not None:
+            target = min(target, self._max_height)
+        if self.height() != target or self.minimumHeight() != target:
+            self.setFixedHeight(target)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self.document().setTextWidth(max(60, self.viewport().width()))
+        vw = max(40, self.viewport().width())
+        self.document().setTextWidth(float(vw))
         self._fit_height()
 
 
-class _MessageBubble(QFrame):
-    """Rendered chat message card with lazy collapsible Thinking and Tool Activity sections."""
+class _ElidedToolButton(QToolButton):
+    """QToolButton that elides its label cleanly on the right to fit narrow containers."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._full_text = ""
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(36)
+
+    def set_full_text(self, text: str) -> None:
+        self._full_text = text
+        self.setToolTip(text)
+        self._apply_elide()
+
+    def _apply_elide(self) -> None:
+        avail = max(40, self.width() - self.iconSize().width() - 22)
+        super().setText(
+            self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight, avail)
+        )
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_elide()
+
+
+class _WorkStepItem(QWidget):
+    """One collapsible thinking or tool-call step inside a _WorkGroupWidget."""
+
+    def __init__(
+        self,
+        kind: str,
+        *,
+        thinking_text: str = "",
+        activity: ToolActivityRecord | None = None,
+        theme: ThemeTokens = DARK_THEME,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.kind = kind
+        self._thinking_text = thinking_text
+        self._activity = activity
+        self._theme = theme
+        self._detail_widget: _AutoHeightBrowser | None = None
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+
+        self.toggle_btn = _ElidedToolButton(self)
+        self.toggle_btn.setObjectName("AgentStepToggleBtn")
+        self.toggle_btn.setCheckable(True)
+        self.toggle_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.toggle_btn.setIconSize(QSize(10, 10))
+        self.toggle_btn.toggled.connect(self._on_toggled)
+        lay.addWidget(self.toggle_btn)
+
+        self._detail_host = QWidget(self)
+        self._detail_layout = QVBoxLayout(self._detail_host)
+        self._detail_layout.setContentsMargins(14, 1, 2, 3)
+        self._detail_layout.setSpacing(2)
+        self._detail_host.hide()
+        lay.addWidget(self._detail_host)
+
+        self._refresh_header()
+
+    def append_thinking(self, delta: str) -> None:
+        self._thinking_text += delta
+        self._refresh_header()
+        if self._detail_widget is not None and self.toggle_btn.isChecked():
+            self._render_detail()
+
+    def set_theme(self, theme: ThemeTokens) -> None:
+        self._theme = theme
+        self._refresh_header()
+        if self._detail_widget is not None:
+            self._render_detail()
+
+    def _summary_text(self) -> str:
+        if self.kind == "thinking":
+            first_line = next(
+                (ln.strip() for ln in self._thinking_text.splitlines() if ln.strip()),
+                "",
+            )
+            if first_line:
+                return f"Thinking · {first_line}"
+            return "Thinking"
+        act = self._activity
+        if act is None:
+            return "Tool call"
+        dur = _format_duration_ms(act.duration_ms)
+        suffix = f" ({dur})" if dur else ""
+        if act.status == "error":
+            return f"{act.tool} · error{suffix}"
+        if act.status == "running":
+            return f"{act.tool}..."
+        return f"{act.tool}{suffix}"
+
+    def _refresh_header(self) -> None:
+        t = self._theme
+        is_err = self._activity is not None and self._activity.status == "error"
+        icon_name = "chevronDown" if self.toggle_btn.isChecked() else "chevronRight"
+        icon_col = t.red if is_err else t.muted
+        self.toggle_btn.setIcon(render_icon(icon_name, icon_col, 10))
+        self.toggle_btn.set_full_text(self._summary_text())
+        if is_err:
+            self.toggle_btn.setStyleSheet(f"color: {t.red};")
+        else:
+            self.toggle_btn.setStyleSheet("")
+
+    def _render_detail(self) -> None:
+        if self._detail_widget is None:
+            self._detail_widget = _AutoHeightBrowser(self._detail_host, max_height=220)
+            self._detail_layout.addWidget(self._detail_widget)
+        t = self._theme
+        if self.kind == "thinking":
+            escaped = _html.escape(self._thinking_text.strip())
+            html_doc = (
+                f'<div style="font-family:{MONO_CSS};font-size:10px;color:{t.muted};'
+                f'white-space:pre-wrap;line-height:124%;">{escaped}</div>'
+            )
+            self._detail_widget.setHtml(html_doc)
+            return
+        act = self._activity
+        if act is None:
+            return
+        sections: list[str] = []
+        if act.error:
+            sections.append(
+                f'<div style="color:{t.red};font-family:{MONO_CSS};font-size:10px;'
+                f'margin-bottom:3px;white-space:pre-wrap;">{_html.escape(act.error)}</div>'
+            )
+        if act.arguments_preview:
+            sections.append(
+                f'<div style="color:{t.muted};font-family:{MONO_CSS};font-size:10px;'
+                f'margin-bottom:3px;white-space:pre-wrap;"><b>Args:</b> '
+                f'{_html.escape(act.arguments_preview[:1200])}</div>'
+            )
+        if act.result_preview:
+            sections.append(
+                f'<div style="color:{t.soft};font-family:{MONO_CSS};font-size:10px;'
+                f'white-space:pre-wrap;"><b>Result:</b> '
+                f'{_html.escape(act.result_preview[:1600])}</div>'
+            )
+        if not sections:
+            sections.append(
+                f'<div style="color:{t.muted};font-family:{MONO_CSS};font-size:10px;">'
+                f'{_html.escape(act.label or act.tool)}</div>'
+            )
+        self._detail_widget.setHtml("".join(sections))
+
+    def _on_toggled(self, checked: bool) -> None:
+        if checked:
+            self._render_detail()
+            self._detail_host.show()
+        else:
+            self._detail_host.hide()
+        self._refresh_header()
+
+
+class _WorkGroupWidget(QFrame):
+    """Compact collapsible thinking & tool-use timeline block placed between message bubbles."""
+
+    def __init__(
+        self,
+        *,
+        working: bool = False,
+        theme: ThemeTokens = DARK_THEME,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("AgentWorkGroup")
+        self._theme = theme
+        self._working = working
+        self._steps: list[dict[str, Any]] = []
+        self._step_widgets: list[_WorkStepItem] = []
+        self._expanded = False
+
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
+        self.setMinimumWidth(40)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(4, 1, 4, 1)
+        root.setSpacing(2)
+
+        self.header_btn = QToolButton(self)
+        self.header_btn.setObjectName("AgentWorkToggleBtn")
+        self.header_btn.setCheckable(True)
+        self.header_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.header_btn.setIconSize(QSize(11, 11))
+        self.header_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.header_btn.toggled.connect(self._on_toggled)
+        root.addWidget(self.header_btn)
+
+        self._body = QFrame(self)
+        self._body.setObjectName("AgentWorkBody")
+        self._body_layout = QVBoxLayout(self._body)
+        self._body_layout.setContentsMargins(10, 2, 2, 2)
+        self._body_layout.setSpacing(2)
+        self._body.hide()
+        root.addWidget(self._body)
+
+        self.set_theme(theme)
+
+    @property
+    def has_steps(self) -> bool:
+        return bool(self._steps)
+
+    def set_working(self, working: bool) -> None:
+        self._working = working
+        self._refresh_summary()
+
+    def append_thinking(self, delta: str) -> None:
+        if not delta:
+            return
+        if self._steps and self._steps[-1]["kind"] == "thinking":
+            self._steps[-1]["text"] += delta
+            if self._expanded and self._step_widgets:
+                self._step_widgets[-1].append_thinking(delta)
+        else:
+            step = {"kind": "thinking", "text": delta}
+            self._steps.append(step)
+            if self._expanded:
+                self._mount_step_widget(step)
+        self._refresh_summary()
+
+    def add_tool_activity(self, rec: ToolActivityRecord) -> None:
+        step = {"kind": "tool", "activity": rec}
+        self._steps.append(step)
+        if self._expanded:
+            self._mount_step_widget(step)
+        self._refresh_summary()
+
+    def _mount_step_widget(self, step: dict[str, Any]) -> None:
+        if step["kind"] == "thinking":
+            w = _WorkStepItem("thinking", thinking_text=step["text"], theme=self._theme, parent=self._body)
+        else:
+            w = _WorkStepItem("tool", activity=step["activity"], theme=self._theme, parent=self._body)
+        self._step_widgets.append(w)
+        self._body_layout.addWidget(w)
+
+    def _rebuild_steps_ui(self) -> None:
+        while self._body_layout.count():
+            item = self._body_layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        self._step_widgets.clear()
+        for step in self._steps:
+            self._mount_step_widget(step)
+
+    def _on_toggled(self, checked: bool) -> None:
+        self._expanded = checked
+        if checked and self._steps:
+            self._rebuild_steps_ui()
+            self._body.show()
+        else:
+            self._body.hide()
+        self._refresh_summary()
+
+    def _build_summary_text(self) -> str:
+        has_thinking = any(s["kind"] == "thinking" for s in self._steps)
+        tools: list[ToolActivityRecord] = [
+            s["activity"] for s in self._steps if s["kind"] == "tool"
+        ]
+        errors = sum(1 for a in tools if a.status == "error")
+        total_ms = sum(max(0, a.duration_ms) for a in tools)
+
+        parts: list[str] = []
+        if has_thinking:
+            parts.append("Thinking..." if self._working and not tools else "Thinking")
+        if tools:
+            noun = "tool" if len(tools) == 1 else "tools"
+            dur = _format_duration_ms(total_ms)
+            t_str = f"{len(tools)} {noun}" + (f" ({dur})" if dur else "")
+            if errors:
+                t_str += f", {errors} error" + ("" if errors == 1 else "s")
+            parts.append(t_str)
+        if not parts:
+            return "Working..." if self._working else "Process"
+        label = " · ".join(parts)
+        if self._working and not label.endswith("..."):
+            label += "..."
+        return label
+
+    def _refresh_summary(self) -> None:
+        t = self._theme
+        has_err = any(
+            s["kind"] == "tool" and s["activity"].status == "error" for s in self._steps
+        )
+        icon_name = "chevronDown" if self._expanded else "chevronRight"
+        icon_col = t.red if has_err else (t.cyan if self._working else t.muted)
+        self.header_btn.setIcon(render_icon(icon_name, icon_col, 11))
+        text = self._build_summary_text()
+        self.header_btn.setText(text)
+        self.header_btn.setToolTip(text)
+        if has_err:
+            self.header_btn.setStyleSheet(f"color: {t.red};")
+        elif self._working:
+            self.header_btn.setStyleSheet(f"color: {t.cyan};")
+        else:
+            self.header_btn.setStyleSheet("")
+
+    def set_theme(self, theme: ThemeTokens) -> None:
+        self._theme = theme
+        self._body.setStyleSheet(
+            f"#AgentWorkBody {{ border-left: 2px solid {theme.line}; margin-left: 6px; }}"
+        )
+        self._refresh_summary()
+        for w in self._step_widgets:
+            w.set_theme(theme)
+
+
+class _MessageBubble(QWidget):
+    """Rounded chat message bubble with frameless auto-height Markdown and optional attachment chips."""
 
     link_clicked = Signal(QUrl)
     attachment_clicked = Signal(object)
@@ -186,84 +527,54 @@ class _MessageBubble(QFrame):
         role: str,
         text: str,
         *,
-        thinking: str = "",
         attachments: tuple[UiAttachment, ...] = (),
-        tool_activities: tuple[ToolActivityRecord, ...] = (),
+        is_error: bool = False,
         theme: ThemeTokens = DARK_THEME,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.role = role
         self._text = text
-        self._thinking = thinking
-        self._activities = list(tool_activities)
+        self._is_error = is_error
         self._theme = theme
-        self.setObjectName(f"AgentMsg_{role}")
 
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
         self.setMinimumWidth(40)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(8, 6, 8, 6)
+        outer = QHBoxLayout(self)
+        outer.setSpacing(0)
+        if role == "user":
+            outer.setContentsMargins(24, 0, 0, 0)
+        elif role == "assistant":
+            outer.setContentsMargins(0, 0, 10, 0)
+        else:
+            outer.setContentsMargins(4, 0, 4, 0)
+
+        self._bubble = QFrame(self)
+        self._bubble.setObjectName(f"AgentBubble_{role}")
+        self._bubble.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
+        outer.addWidget(self._bubble, 1)
+
+        root = QVBoxLayout(self._bubble)
+        root.setContentsMargins(10, 7, 10, 7)
         root.setSpacing(4)
 
-        role_lbl = QLabel(
-            "You" if role == "user" else ("System" if role == "system" else "Agent"),
-            self,
-        )
-        role_color = theme.cyan if role == "user" else (theme.amber if role == "system" else theme.green)
-        role_lbl.setStyleSheet(f"font-size: 10px; font-weight: 700; color: {role_color};")
-        root.addWidget(role_lbl)
-
+        self._att_buttons: list[_ElidedChipButton] = []
         if attachments:
             att_col = QVBoxLayout()
             att_col.setContentsMargins(0, 0, 0, 0)
             att_col.setSpacing(3)
             for att in attachments:
                 label = f"{att.label} ({att.comment})" if att.comment else att.label
-                btn = _ElidedChipButton(label, self)
+                btn = _ElidedChipButton(label, self._bubble)
                 btn.setObjectName("AgentMiniBtn")
-                btn.setStyleSheet("text-align: left;")
                 btn.clicked.connect(lambda _c=False, a=att: self.attachment_clicked.emit(a))
                 att_col.addWidget(btn)
+                self._att_buttons.append(btn)
             root.addLayout(att_col)
 
-        # Collapsible Thinking section (lazy populated on expand)
-        self._thinking_btn = QToolButton(self)
-        self._thinking_btn.setObjectName("AgentMiniBtn")
-        self._thinking_btn.setCheckable(True)
-        self._thinking_btn.setText("Thinking")
-        self._thinking_btn.toggled.connect(self._toggle_thinking)
-        self._thinking_view = QLabel("", self)
-        self._thinking_view.setWordWrap(True)
-        self._thinking_view.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self._thinking_view.setStyleSheet(
-            f"font-family: {MONO_CSS}; font-size: 10px; color: {theme.muted}; padding: 4px;"
-        )
-        self._thinking_view.hide()
-        root.addWidget(self._thinking_btn)
-        root.addWidget(self._thinking_view)
-        self._thinking_btn.setVisible(bool(thinking))
-
-        # Collapsible Tool Activity section
-        self._tools_btn = QToolButton(self)
-        self._tools_btn.setObjectName("AgentMiniBtn")
-        self._tools_btn.setCheckable(True)
-        self._tools_btn.toggled.connect(self._toggle_tools)
-        self._tools_view = QLabel("", self)
-        self._tools_view.setWordWrap(True)
-        self._tools_view.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self._tools_view.setStyleSheet(
-            f"font-family: {MONO_CSS}; font-size: 10px; color: {theme.soft}; padding: 4px;"
-        )
-        self._tools_view.hide()
-        root.addWidget(self._tools_btn)
-        root.addWidget(self._tools_view)
-        self._refresh_tools_btn()
-
-        self.browser = _AutoHeightBrowser(self)
+        self.browser = _AutoHeightBrowser(self._bubble)
         self.browser.anchorClicked.connect(self.link_clicked.emit)
-        self.browser.setStyleSheet("background: transparent;")
         root.addWidget(self.browser)
 
         self.set_theme(theme)
@@ -271,65 +582,52 @@ class _MessageBubble(QFrame):
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
-        bg = theme.raised if self.role == "user" else theme.cell
-        self.setStyleSheet(
-            f"QFrame#{self.objectName()} {{ background: {bg}; "
-            f"border: 1px solid {theme.line}; border-radius: 5px; }}"
+        if self.role == "user":
+            bg = "#162638" if theme.is_dark else "#e6f0fb"
+            border = "#284669" if theme.is_dark else "#b6d0ec"
+            radius = "12px"
+        elif self.role == "system":
+            bg = "#1e1515" if (self._is_error and theme.is_dark) else (
+                "#fdeeee" if self._is_error else (
+                    "#1a1914" if theme.is_dark else "#f8f4e8"
+                )
+            )
+            border = theme.red if self._is_error else theme.amber
+            radius = "10px"
+        else:
+            bg = "#14161a" if theme.is_dark else "#f4f5f8"
+            border = "#2a2e36" if theme.is_dark else "#d6dae2"
+            radius = "12px"
+        self._bubble.setStyleSheet(
+            f"QFrame#{self._bubble.objectName()} {{ background: {bg}; "
+            f"border: 1px solid {border}; border-radius: {radius}; }}"
         )
-        self.browser.setHtml(render_markdown_html(self._text, theme))
+        chip_bg = "rgba(255, 255, 255, 0.07)" if theme.is_dark else "rgba(0, 0, 0, 0.06)"
+        chip_border = "rgba(255, 255, 255, 0.14)" if theme.is_dark else "rgba(0, 0, 0, 0.14)"
+        for btn in self._att_buttons:
+            btn.setStyleSheet(
+                f"text-align: left; background: {chip_bg}; border: 1px solid {chip_border}; "
+                f"border-radius: 6px; color: {theme.text}; padding: 1px 7px;"
+            )
+        self._sync_html()
+
+    def _sync_html(self) -> None:
+        has_text = bool(self._text and self._text.strip())
+        self.browser.setVisible(has_text)
+        if has_text:
+            self.browser.setHtml(render_markdown_html(self._text, self._theme))
 
     def set_text(self, text: str) -> None:
         self._text = text
-        self.browser.setHtml(render_markdown_html(text, self._theme))
+        self._sync_html()
 
     def append_text(self, delta: str) -> None:
         self._text += delta
-        self.browser.setHtml(render_markdown_html(self._text, self._theme))
-
-    def append_thinking(self, delta: str) -> None:
-        self._thinking += delta
-        self._thinking_btn.setVisible(True)
-        if self._thinking_btn.isChecked():
-            self._thinking_view.setText(self._thinking)
-
-    def add_tool_activity(self, rec: ToolActivityRecord) -> None:
-        self._activities.append(rec)
-        self._refresh_tools_btn()
-        if self._tools_btn.isChecked():
-            self._render_tools_text()
-
-    def _refresh_tools_btn(self) -> None:
-        if not self._activities:
-            self._tools_btn.hide()
-            return
-        self._tools_btn.show()
-        self._tools_btn.setText(f"Tools ({len(self._activities)})")
-
-    def _toggle_thinking(self, checked: bool) -> None:
-        if checked:
-            self._thinking_view.setText(self._thinking)
-            self._thinking_view.show()
-        else:
-            self._thinking_view.hide()
-
-    def _render_tools_text(self) -> None:
-        lines = [
-            f"- [{a.status}] {a.tool} ({a.duration_ms} ms)"
-            + (f": {a.error}" if a.error else "")
-            for a in self._activities
-        ]
-        self._tools_view.setText("\n".join(lines))
-
-    def _toggle_tools(self, checked: bool) -> None:
-        if checked:
-            self._render_tools_text()
-            self._tools_view.show()
-        else:
-            self._tools_view.hide()
+        self._sync_html()
 
 
 class AgentChatDock(QFrame):
-    """Left-side AI Chat workbench dock with UiAttachment chips, Markdown, and inline cards."""
+    """Left-side AI Chat workbench dock with rounded bubbles, collapsible work groups, and smart scroll."""
 
     close_requested = Signal()
     settings_requested = Signal()
@@ -352,9 +650,14 @@ class AgentChatDock(QFrame):
         self.agent = agent
         self._theme: ThemeTokens = window.theme
         self._draft_attachments: list[UiAttachment] = []
-        self._streaming_bubble: _MessageBubble | None = None
+        self._active_turn_widgets: list[QWidget] = []
+        self._active_work_group: _WorkGroupWidget | None = None
+        self._active_text_bubble: _MessageBubble | None = None
         self._active_question_card: QuestionCard | None = None
         self._active_can_tx_card: CanTxConfirmCard | None = None
+        self._is_busy = False
+        self._follow_bottom = True
+        self._programmatic_scroll = False
 
         self._agent_event_signal.connect(
             self._handle_agent_event,
@@ -456,15 +759,33 @@ class AgentChatDock(QFrame):
         self.agreements_label.hide()
         root.addWidget(self.agreements_label)
 
-        # --- Scrollable message feed (width locked to viewport so content never overflows) ---
-        self.scroll = _FitWidthScrollArea(self)
+        # --- Scrollable message feed with floating scroll-to-latest overlay button ---
+        self._feed_frame = QWidget(self)
+        feed_frame_lay = QVBoxLayout(self._feed_frame)
+        feed_frame_lay.setContentsMargins(0, 0, 0, 0)
+        feed_frame_lay.setSpacing(0)
+
+        self.scroll = _FitWidthScrollArea(self._feed_frame)
         self._feed_host = QWidget(self.scroll)
         self._feed_layout = QVBoxLayout(self._feed_host)
         self._feed_layout.setContentsMargins(8, 8, 8, 8)
-        self._feed_layout.setSpacing(8)
+        self._feed_layout.setSpacing(6)
         self._feed_layout.addStretch(1)
         self.scroll.setWidget(self._feed_host)
-        root.addWidget(self.scroll, 1)
+        feed_frame_lay.addWidget(self.scroll, 1)
+
+        vbar = self.scroll.verticalScrollBar()
+        vbar.valueChanged.connect(self._on_scroll_value_changed)
+        vbar.rangeChanged.connect(self._on_scroll_range_changed)
+        self.scroll.viewport_resized.connect(self._on_feed_resized)
+
+        self.scroll_latest_btn = QToolButton(self._feed_frame)
+        self.scroll_latest_btn.setObjectName("AgentScrollLatestBtn")
+        self.scroll_latest_btn.setIconSize(QSize(14, 14))
+        self.scroll_latest_btn.setToolTip("Jump to latest message")
+        self.scroll_latest_btn.clicked.connect(self.show_latest)
+        self.scroll_latest_btn.hide()
+        root.addWidget(self._feed_frame, 1)
 
         # --- Inline interactive card host (QuestionCard / CanTxConfirmCard) ---
         self._inline_card_host = QWidget(self)
@@ -575,12 +896,29 @@ class AgentChatDock(QFrame):
         self.prompt_edit.setFixedHeight(64)
         self.prompt_edit.submit_requested.connect(self.submit_prompt)
         self.prompt_edit.image_pasted.connect(self.attach_pasted_png)
+        self.prompt_edit.textChanged.connect(self._sync_composer_buttons)
         comp_row.addWidget(self.prompt_edit, 1)
 
-        self.send_btn = QPushButton("Send", comp)
-        self.send_btn.setFixedSize(62, 64)
+        btn_col = QVBoxLayout()
+        btn_col.setContentsMargins(0, 0, 0, 0)
+        btn_col.setSpacing(4)
+        btn_col.addStretch(1)
+
+        self.queue_send_btn = QPushButton("", comp)
+        self.queue_send_btn.setObjectName("AgentQueueBtn")
+        self.queue_send_btn.setIconSize(QSize(12, 12))
+        self.queue_send_btn.setToolTip("Queue message for next turn (Enter)")
+        self.queue_send_btn.clicked.connect(self.submit_prompt)
+        self.queue_send_btn.hide()
+        btn_col.addWidget(self.queue_send_btn, 0, Qt.AlignmentFlag.AlignRight)
+
+        self.send_btn = QPushButton("", comp)
+        self.send_btn.setObjectName("AgentSendBtn")
+        self.send_btn.setIconSize(QSize(15, 15))
+        self.send_btn.setToolTip("Send message (Enter)")
         self.send_btn.clicked.connect(self._on_send_or_stop)
-        comp_row.addWidget(self.send_btn)
+        btn_col.addWidget(self.send_btn, 0, Qt.AlignmentFlag.AlignRight)
+        comp_row.addLayout(btn_col)
         root.addWidget(comp)
 
         self.refresh_sessions_combo()
@@ -598,7 +936,7 @@ class AgentChatDock(QFrame):
         )
         self.onboarding_card.setStyleSheet(
             f"#AgentOnboardingCard {{ background: {theme.raised}; border: 1px solid {theme.amber}; "
-            f"border-radius: 4px; margin: 6px; }}"
+            f"border-radius: 6px; margin: 6px; }}"
         )
         self.activity_banner.setStyleSheet(
             f"font-family: {MONO_CSS}; font-size: 10px; color: {theme.cyan}; "
@@ -614,10 +952,29 @@ class AgentChatDock(QFrame):
         self.add_rom_btn.setIcon(render_icon("chip", theme.soft, 11))
         self.add_shot_btn.setIcon(render_icon("camera", theme.soft, 11))
         self.add_file_btn.setIcon(render_icon("paperclip", theme.soft, 11))
+        self.scroll_latest_btn.setIcon(render_icon("arrowDown", theme.text, 14))
+        self.queue_send_btn.setIcon(render_icon("send", theme.cyan, 12))
+        self._sync_composer_buttons()
         for idx in range(self._feed_layout.count()):
             w = self._feed_layout.itemAt(idx).widget()
-            if isinstance(w, _MessageBubble):
+            if isinstance(w, (_MessageBubble, _WorkGroupWidget)):
                 w.set_theme(theme)
+
+    def _sync_composer_buttons(self) -> None:
+        t = self._theme
+        if self._is_busy:
+            self.send_btn.setIcon(render_icon("streamStop", t.red, 14))
+            self.send_btn.setToolTip("Stop generation")
+            self.send_btn.setProperty("busy", "true")
+            has_draft = bool(self.prompt_edit.toPlainText().strip() or self._draft_attachments)
+            self.queue_send_btn.setVisible(has_draft)
+        else:
+            self.send_btn.setIcon(render_icon("send", t.cyan, 15))
+            self.send_btn.setToolTip("Send message (Enter)")
+            self.send_btn.setProperty("busy", "false")
+            self.queue_send_btn.hide()
+        self.send_btn.style().unpolish(self.send_btn)
+        self.send_btn.style().polish(self.send_btn)
 
     def refresh_engine_badge(self) -> None:
         cfg = self.window.controller.settings.agent
@@ -629,6 +986,72 @@ class AgentChatDock(QFrame):
             self.engine_badge_btn.setText(label if len(label) <= 34 else label[:31] + "...")
         else:
             self.engine_badge_btn.setText("Select CLI Engine...")
+
+    # --- Smart Scroll (follow-bottom + jump-to-latest button) ---
+
+    def _is_near_bottom(self) -> bool:
+        bar = self.scroll.verticalScrollBar()
+        return (bar.maximum() - bar.value()) <= NEAR_BOTTOM_PX
+
+    def _set_follow_bottom(self, value: bool) -> None:
+        if self._follow_bottom == value:
+            return
+        self._follow_bottom = value
+        self._update_scroll_latest_btn()
+
+    def _position_scroll_latest_btn(self) -> None:
+        fw = self._feed_frame.width()
+        fh = self._feed_frame.height()
+        bw = self.scroll_latest_btn.width() or 28
+        bh = self.scroll_latest_btn.height() or 28
+        self.scroll_latest_btn.move(max(4, fw - bw - 14), max(4, fh - bh - 10))
+        self.scroll_latest_btn.raise_()
+
+    def _update_scroll_latest_btn(self) -> None:
+        bar = self.scroll.verticalScrollBar()
+        show_btn = (not self._follow_bottom) and bar.maximum() > 0
+        self.scroll_latest_btn.setVisible(show_btn)
+        if show_btn:
+            self._position_scroll_latest_btn()
+
+    def _scroll_to_max(self) -> None:
+        bar = self.scroll.verticalScrollBar()
+        self._programmatic_scroll = True
+        try:
+            bar.setValue(bar.maximum())
+        finally:
+            self._programmatic_scroll = False
+
+    def _scroll_if_following(self) -> None:
+        if self._follow_bottom:
+            self._scroll_to_max()
+
+    def show_latest(self) -> None:
+        """Re-engage bottom follow mode and jump to the latest message."""
+        self._set_follow_bottom(True)
+        self._scroll_to_max()
+        QTimer.singleShot(0, self._scroll_if_following)
+
+    def _on_scroll_value_changed(self, _value: int) -> None:
+        if self._programmatic_scroll:
+            return
+        self._set_follow_bottom(self._is_near_bottom())
+
+    def _on_scroll_range_changed(self, _minimum: int, _maximum: int) -> None:
+        if self._follow_bottom:
+            self._scroll_to_max()
+        else:
+            if self._is_near_bottom():
+                self._set_follow_bottom(True)
+            else:
+                self._update_scroll_latest_btn()
+
+    def _on_feed_resized(self) -> None:
+        self._position_scroll_latest_btn()
+        if self._follow_bottom:
+            self._scroll_to_max()
+        else:
+            self._set_follow_bottom(self._is_near_bottom())
 
     # --- Sessions ---
 
@@ -704,6 +1127,7 @@ class AgentChatDock(QFrame):
                 return False
         self._draft_attachments.append(attachment)
         self._rebuild_chips_ui()
+        self._sync_composer_buttons()
         return True
 
     def set_attachment_comment(self, attachment_id: str, comment: str) -> bool:
@@ -719,12 +1143,14 @@ class AgentChatDock(QFrame):
         self._draft_attachments = [a for a in self._draft_attachments if a.id != attachment_id]
         if len(self._draft_attachments) != before:
             self._rebuild_chips_ui()
+            self._sync_composer_buttons()
             return True
         return False
 
     def clear_attachments(self) -> None:
         self._draft_attachments.clear()
         self._rebuild_chips_ui()
+        self._sync_composer_buttons()
 
     def _rebuild_chips_ui(self) -> None:
         while self._chips_layout.count():
@@ -738,7 +1164,7 @@ class AgentChatDock(QFrame):
         for att in self._draft_attachments:
             row_frame = QFrame(self._chips_frame)
             row_frame.setStyleSheet(
-                f"background: {self._theme.raised}; border: 1px solid {self._theme.line}; border-radius: 3px;"
+                f"background: {self._theme.raised}; border: 1px solid {self._theme.line}; border-radius: 5px;"
             )
             row = QHBoxLayout(row_frame)
             row.setContentsMargins(6, 2, 4, 2)
@@ -967,49 +1393,125 @@ class AgentChatDock(QFrame):
 
     # --- Feed & Inline Cards ---
 
+    def _insert_feed_widget(self, widget: QWidget) -> None:
+        self._feed_layout.insertWidget(self._feed_layout.count() - 1, widget)
+
+    def _clear_active_turn_widgets(self) -> None:
+        for w in self._active_turn_widgets:
+            self._feed_layout.removeWidget(w)
+            w.hide()
+            w.setParent(None)
+            w.deleteLater()
+        self._active_turn_widgets.clear()
+        self._active_work_group = None
+        self._active_text_bubble = None
+
     def reload_active_session_view(self) -> None:
-        self._streaming_bubble = None
+        self._active_turn_widgets.clear()
+        self._active_work_group = None
+        self._active_text_bubble = None
         while self._feed_layout.count() > 1:
             item = self._feed_layout.takeAt(0)
             if item.widget() is not None:
                 item.widget().deleteLater()
         meta = self.agent.active_metadata()
         for msg in self.agent.active_messages():
-            self._append_message_bubble(msg)
+            self._append_message(msg)
         self._update_context_bar(meta.context_usage)
         self._update_agreements_bar([a.to_dict() for a in meta.agreements])
-        self._scroll_to_bottom()
+        self.show_latest()
 
-    def _append_message_bubble(self, msg: ChatMessage) -> _MessageBubble:
+    def _make_bubble(
+        self,
+        role: str,
+        text: str,
+        *,
+        attachments: tuple[UiAttachment, ...] = (),
+        is_error: bool = False,
+    ) -> _MessageBubble:
         bubble = _MessageBubble(
-            msg.role,
-            msg.text,
-            thinking=msg.thinking,
-            attachments=msg.attachments,
-            tool_activities=msg.tool_activities,
+            role,
+            text,
+            attachments=attachments,
+            is_error=is_error,
             theme=self._theme,
             parent=self._feed_host,
         )
         bubble.link_clicked.connect(self.handle_deeplink)
         bubble.attachment_clicked.connect(self.focus_attachment_in_ui)
-        self._feed_layout.insertWidget(self._feed_layout.count() - 1, bubble)
         return bubble
 
-    def _ensure_streaming_bubble(self) -> _MessageBubble:
-        if self._streaming_bubble is None:
-            self._streaming_bubble = _MessageBubble(
-                "assistant",
-                "",
-                theme=self._theme,
-                parent=self._feed_host,
-            )
-            self._streaming_bubble.link_clicked.connect(self.handle_deeplink)
-            self._feed_layout.insertWidget(self._feed_layout.count() - 1, self._streaming_bubble)
-        return self._streaming_bubble
+    def _append_message(self, msg: ChatMessage) -> None:
+        if msg.role in ("user", "system"):
+            is_err = bool(msg.metadata.get("error")) or msg.text.startswith("**Error:**")
+            if msg.text.strip() or msg.attachments:
+                bubble = self._make_bubble(
+                    msg.role,
+                    msg.text,
+                    attachments=msg.attachments,
+                    is_error=is_err,
+                )
+                self._insert_feed_widget(bubble)
+            return
 
-    def _scroll_to_bottom(self) -> None:
-        bar = self.scroll.verticalScrollBar()
-        bar.setValue(bar.maximum())
+        # Assistant message: interleave collapsible work groups and rounded text bubbles chronologically.
+        parts = msg.normalized_parts()
+        cur_work: _WorkGroupWidget | None = None
+        for part in parts:
+            ptype = part.get("type")
+            if ptype == "thinking":
+                t_text = str(part.get("text") or "")
+                if not t_text.strip():
+                    continue
+                if cur_work is None:
+                    cur_work = _WorkGroupWidget(working=False, theme=self._theme, parent=self._feed_host)
+                    self._insert_feed_widget(cur_work)
+                cur_work.append_thinking(t_text)
+            elif ptype == "tool":
+                act_data = part.get("activity")
+                if not isinstance(act_data, dict):
+                    continue
+                rec = ToolActivityRecord.from_dict(act_data)
+                if cur_work is None:
+                    cur_work = _WorkGroupWidget(working=False, theme=self._theme, parent=self._feed_host)
+                    self._insert_feed_widget(cur_work)
+                cur_work.add_tool_activity(rec)
+            elif ptype == "text":
+                txt = str(part.get("text") or "")
+                if not txt.strip():
+                    continue
+                cur_work = None
+                bubble = self._make_bubble("assistant", txt)
+                self._insert_feed_widget(bubble)
+
+    def _ensure_active_work_group(self) -> _WorkGroupWidget:
+        if self._active_text_bubble is not None:
+            self._active_text_bubble = None
+        if self._active_work_group is None:
+            wg = _WorkGroupWidget(working=True, theme=self._theme, parent=self._feed_host)
+            self._insert_feed_widget(wg)
+            self._active_turn_widgets.append(wg)
+            self._active_work_group = wg
+        return self._active_work_group
+
+    def _ensure_active_text_bubble(self) -> _MessageBubble:
+        if self._active_work_group is not None:
+            self._active_work_group.set_working(False)
+            if not self._active_work_group.has_steps:
+                wg = self._active_work_group
+                self._feed_layout.removeWidget(wg)
+                if wg in self._active_turn_widgets:
+                    self._active_turn_widgets.remove(wg)
+                wg.hide()
+                wg.setParent(None)
+                wg.deleteLater()
+            self._active_work_group = None
+        if self._active_text_bubble is None:
+            bubble = self._make_bubble("assistant", "")
+            self._insert_feed_widget(bubble)
+            self._active_turn_widgets.append(bubble)
+            self._active_text_bubble = bubble
+        return self._active_text_bubble
 
     def show_inline_can_tx_confirm(
         self,
@@ -1027,7 +1529,7 @@ class AgentChatDock(QFrame):
         self._active_can_tx_card = card
         self._inline_card_layout.addWidget(card)
         self._inline_card_host.show()
-        self._scroll_to_bottom()
+        self.show_latest()
         return card
 
     def clear_inline_can_tx_card(self) -> None:
@@ -1071,6 +1573,7 @@ class AgentChatDock(QFrame):
         self._active_question_card = card
         self._inline_card_layout.addWidget(card)
         self._inline_card_host.show()
+        self.show_latest()
 
     def _clear_question_card(self) -> None:
         if self._active_question_card is not None:
@@ -1127,8 +1630,8 @@ class AgentChatDock(QFrame):
         if kind == "status":
             st = str(payload.get("status", "idle"))
             detail = str(payload.get("detail") or "")
-            busy = st not in {"idle", "error"}
-            self.send_btn.setText("Stop" if busy else "Send")
+            self._is_busy = st not in {"idle", "error"}
+            self._sync_composer_buttons()
             if st == "compacting":
                 self.compact_btn.setEnabled(False)
                 self.compact_btn.setText("Compacting...")
@@ -1141,6 +1644,9 @@ class AgentChatDock(QFrame):
                 self.compact_btn.setEnabled(False)
                 self.activity_banner.setText(detail or "Agent is working...")
                 self.activity_banner.show()
+                if not self._active_turn_widgets:
+                    self._ensure_active_work_group()
+                    self._scroll_if_following()
             elif st == "waiting_question":
                 self.compact_btn.setEnabled(False)
                 self.activity_banner.setText("Waiting for your answer...")
@@ -1148,24 +1654,38 @@ class AgentChatDock(QFrame):
             else:
                 self._reset_compact_btn()
                 self.activity_banner.hide()
+                if self._active_work_group is not None:
+                    self._active_work_group.set_working(False)
             self.status_changed.emit(st)
         elif kind == "text_delta":
-            self._ensure_streaming_bubble().append_text(str(payload.get("delta", "")))
-            self._scroll_to_bottom()
+            delta = str(payload.get("delta", ""))
+            if delta and (self._active_text_bubble is not None or delta.strip()):
+                self._ensure_active_text_bubble().append_text(delta)
+                self._scroll_if_following()
         elif kind == "thinking_delta":
-            self._ensure_streaming_bubble().append_thinking(str(payload.get("delta", "")))
+            delta = str(payload.get("delta", ""))
+            if delta:
+                self._ensure_active_work_group().append_thinking(delta)
+                self._scroll_if_following()
         elif kind == "tool_activity":
             rec = ToolActivityRecord.from_dict(payload)
-            self._ensure_streaming_bubble().add_tool_activity(rec)
+            self._ensure_active_work_group().add_tool_activity(rec)
+            self._scroll_if_following()
         elif kind == "message_added":
             msg = ChatMessage.from_dict(payload)
-            if msg.role == "assistant" and self._streaming_bubble is not None:
-                self._streaming_bubble.set_text(msg.text)
-                self._streaming_bubble = None
+            if msg.role == "assistant":
+                self._clear_active_turn_widgets()
+                self._append_message(msg)
+                self.refresh_sessions_combo()
+                self._scroll_if_following()
+            elif msg.role == "user":
+                self._append_message(msg)
+                self.refresh_sessions_combo()
+                self.show_latest()
             else:
-                self._append_message_bubble(msg)
-            self.refresh_sessions_combo()
-            self._scroll_to_bottom()
+                self._append_message(msg)
+                self.refresh_sessions_combo()
+                self._scroll_if_following()
         elif kind == "context_usage":
             self._update_context_bar(ContextUsage.from_dict(payload))
         elif kind == "question_asked":
@@ -1192,14 +1712,15 @@ class AgentChatDock(QFrame):
             detail = str(payload.get("detail") or ("Context compacted." if ok else "Compaction failed."))
             self.window.toasts.push(detail)
         elif kind == "error":
-            self._streaming_bubble = None
+            self._clear_active_turn_widgets()
             err_msg = ChatMessage(
                 id=new_agent_id("err"),
                 role="system",
                 text=f"**Error:** {payload.get('error', 'Unknown agent error')}",
+                metadata={"error": True},
             )
-            self._append_message_bubble(err_msg)
-            self._scroll_to_bottom()
+            self._append_message(err_msg)
+            self._scroll_if_following()
 
     def shutdown(self) -> None:
         self._unsubscribe()

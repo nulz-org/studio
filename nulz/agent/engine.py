@@ -72,6 +72,7 @@ class EngineTurnRequest:
     system_prompt: str = ""
     thread_id: str | None = None
     mcp_servers: tuple[McpServerEndpoint, ...] = ()
+    known_mcp_tools: frozenset[str] = field(default_factory=frozenset)
     images: tuple[ImageInput, ...] = ()
     read_only: bool = False
     idle_timeout_s: float = 300.0
@@ -102,16 +103,40 @@ class CompactionResult:
     detail: str = ""
 
 
-def is_mcp_tool_name(tool_name: str) -> bool:
-    """Return True if a CLI tool name belongs to an MCP server."""
+def is_mcp_tool_name(
+    tool_name: str,
+    *,
+    known_mcp_tools: frozenset[str] | tuple[str, ...] = (),
+    mcp_server_names: frozenset[str] | tuple[str, ...] = (),
+) -> bool:
+    """Return True if a CLI tool identifier refers to an MCP server or known MCP tool."""
     lower = tool_name.strip().lower()
-    return (
+    if not lower:
+        return False
+    if (
         lower.startswith("mcp__")
         or lower.startswith("mcp:")
-        or lower.startswith("vq_dashboard")
-        or lower.startswith("vq_kb")
-        or lower.startswith("vq_consult")
-    )
+        or "mcp__" in lower
+        or "mcp:" in lower
+        or "vq_dashboard" in lower
+        or "vq_kb" in lower
+        or "vq_consult" in lower
+    ):
+        return True
+    for srv in mcp_server_names:
+        s = srv.strip().lower()
+        if s and (lower == s or lower.startswith(f"{s}/") or lower.startswith(f"{s}:") or f" {s}" in lower):
+            return True
+    if known_mcp_tools:
+        if lower in known_mcp_tools:
+            return True
+        # Match titles such as "vq_dashboard/get_workspace", "Call get_workspace", or "mcp:get_workspace(...)".
+        import re as _re
+
+        tokens = set(_re.findall(r"[a-z0-9_]+", lower))
+        if tokens & set(known_mcp_tools):
+            return True
+    return False
 
 
 _READ_ONLY_LOCAL_TOOLS: frozenset[str] = frozenset({
@@ -136,9 +161,15 @@ def is_tool_allowed_by_policy(
     policy: str,
     *,
     read_only_turn: bool = False,
+    known_mcp_tools: frozenset[str] | tuple[str, ...] = (),
+    mcp_server_names: frozenset[str] | tuple[str, ...] = (),
 ) -> bool:
     """Evaluate whether a CLI tool call is permitted under ``cli_tool_policy``."""
-    if is_mcp_tool_name(tool_name):
+    if is_mcp_tool_name(
+        tool_name,
+        known_mcp_tools=known_mcp_tools,
+        mcp_server_names=mcp_server_names,
+    ):
         # MCP endpoints enforce their own read_only gate via AgentGrants.
         return True
     if policy == "mcp_only":
