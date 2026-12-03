@@ -45,7 +45,7 @@ SVG_SHAPES: dict[str, str] = {
     "param": '<path d="M4 7h16"/><circle cx="9" cy="7" r="2.2" fill="currentColor"/><path d="M4 17h16"/><circle cx="15" cy="17" r="2.2" fill="currentColor"/>',
     "fx": '<path d="M5 18l2-11a3 3 0 0 1 3-2h1.5"/><path d="M4 11h6"/><path d="M13 11l6 7"/><path d="M19 11l-6 7"/>',
     "revert": '<path d="M3 10a9 9 0 1 0 3-6.7L3 6"/><path d="M3 2v4h4"/>',
-    "sparkle": '<path d="M12 3.5l2.1 6.4L20.5 12l-6.4 2.1L12 20.5l-2.1-6.4L3.5 12l6.4-2.1z"/><path d="M19 3.5v3M17.5 5h3"/>',
+    "sparkle": '<path d="M12 3.5l2.2 6.3L20.5 12l-6.3 2.2L12 20.5l-2.2-6.3L3.5 12l6.3-2.2z"/>',
     "crosshair": '<circle cx="12" cy="12" r="6"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/>',
     "camera": '<path d="M4 7h3l1.6-2h6.8L17 7h3a1.5 1.5 0 0 1 1.5 1.5v10A1.5 1.5 0 0 1 20 20H4a1.5 1.5 0 0 1-1.5-1.5v-10A1.5 1.5 0 0 1 4 7z"/><circle cx="12" cy="13.2" r="3.4"/>',
     "paperclip": '<path d="M21.4 11.1l-8.5 8.5a5 5 0 0 1-7.1-7.1l9.2-9.2a3.3 3.3 0 0 1 4.7 4.7l-9.2 9.2a1.7 1.7 0 0 1-2.4-2.4l8.5-8.5"/>',

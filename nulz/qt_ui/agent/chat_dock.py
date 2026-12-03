@@ -192,7 +192,7 @@ class _AutoHeightBrowser(QTextBrowser):
         if vw > 20:
             self.document().setTextWidth(float(vw))
         doc_h = math.ceil(self.document().size().height())
-        target = max(16, doc_h + 2)
+        target = max(14, doc_h)
         if self._max_height is not None:
             target = min(target, self._max_height)
         if self.height() != target or self.minimumHeight() != target:
@@ -587,12 +587,12 @@ class _MessageBubble(QWidget):
             border = "#284669" if theme.is_dark else "#b6d0ec"
             radius = "12px"
         elif self.role == "system":
-            bg = "#1e1515" if (self._is_error and theme.is_dark) else (
-                "#fdeeee" if self._is_error else (
-                    "#1a1914" if theme.is_dark else "#f8f4e8"
-                )
-            )
-            border = theme.red if self._is_error else theme.amber
+            if self._is_error:
+                bg = "#1e1515" if theme.is_dark else "#fdeeee"
+                border = theme.red
+            else:
+                bg = "#111317" if theme.is_dark else "#f1f2f5"
+                border = theme.line
             radius = "10px"
         else:
             bg = "#14161a" if theme.is_dark else "#f4f5f8"
@@ -810,8 +810,9 @@ class AgentChatDock(QFrame):
         self.context_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 10px;")
         ctx_row.addWidget(self.context_label, 1)
         self.compact_btn = QPushButton("Compact", ctx_bar)
-        self.compact_btn.setObjectName("AgentMiniBtn")
-        self.compact_btn.setIconSize(QSize(11, 11))
+        self.compact_btn.setObjectName("AgentLinkBtn")
+        self.compact_btn.setFlat(True)
+        self.compact_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.compact_btn.setToolTip("Compact conversation context (/compact)")
         self.compact_btn.clicked.connect(self._on_compact_clicked)
         ctx_row.addWidget(self.compact_btn)
@@ -902,22 +903,23 @@ class AgentChatDock(QFrame):
         btn_col = QVBoxLayout()
         btn_col.setContentsMargins(0, 0, 0, 0)
         btn_col.setSpacing(4)
-        btn_col.addStretch(1)
 
         self.queue_send_btn = QPushButton("", comp)
         self.queue_send_btn.setObjectName("AgentQueueBtn")
-        self.queue_send_btn.setIconSize(QSize(12, 12))
+        self.queue_send_btn.setFixedSize(64, 30)
+        self.queue_send_btn.setIconSize(QSize(14, 14))
         self.queue_send_btn.setToolTip("Queue message for next turn (Enter)")
         self.queue_send_btn.clicked.connect(self.submit_prompt)
         self.queue_send_btn.hide()
-        btn_col.addWidget(self.queue_send_btn, 0, Qt.AlignmentFlag.AlignRight)
+        btn_col.addWidget(self.queue_send_btn)
 
         self.send_btn = QPushButton("", comp)
         self.send_btn.setObjectName("AgentSendBtn")
-        self.send_btn.setIconSize(QSize(15, 15))
+        self.send_btn.setFixedSize(64, 64)
+        self.send_btn.setIconSize(QSize(18, 18))
         self.send_btn.setToolTip("Send message (Enter)")
         self.send_btn.clicked.connect(self._on_send_or_stop)
-        btn_col.addWidget(self.send_btn, 0, Qt.AlignmentFlag.AlignRight)
+        btn_col.addWidget(self.send_btn)
         comp_row.addLayout(btn_col)
         root.addWidget(comp)
 
@@ -946,7 +948,6 @@ class AgentChatDock(QFrame):
         self.session_menu_btn.setIcon(render_icon("ellipsis", theme.soft, 12))
         self.close_btn.setIcon(render_icon("close", theme.muted, 11))
         self.mcp_btn.setIcon(render_icon("plug", theme.cyan, 11))
-        self.compact_btn.setIcon(render_icon("compact", theme.soft, 11))
         self.pick_btn.setIcon(render_icon("crosshair", theme.soft, 11))
         self.add_replay_btn.setIcon(render_icon("replay", theme.soft, 11))
         self.add_rom_btn.setIcon(render_icon("chip", theme.soft, 11))
@@ -963,16 +964,23 @@ class AgentChatDock(QFrame):
     def _sync_composer_buttons(self) -> None:
         t = self._theme
         if self._is_busy:
-            self.send_btn.setIcon(render_icon("streamStop", t.red, 14))
-            self.send_btn.setToolTip("Stop generation")
-            self.send_btn.setProperty("busy", "true")
             has_draft = bool(self.prompt_edit.toPlainText().strip() or self._draft_attachments)
             self.queue_send_btn.setVisible(has_draft)
+            self.send_btn.setProperty("split", "true" if has_draft else "false")
+            self.send_btn.setFixedSize(64, 30 if has_draft else 64)
+            icon_sz = 14 if has_draft else 16
+            self.send_btn.setIconSize(QSize(icon_sz, icon_sz))
+            self.send_btn.setIcon(render_icon("streamStop", t.red, icon_sz))
+            self.send_btn.setToolTip("Stop generation")
+            self.send_btn.setProperty("busy", "true")
         else:
-            self.send_btn.setIcon(render_icon("send", t.cyan, 15))
+            self.queue_send_btn.hide()
+            self.send_btn.setProperty("split", "false")
+            self.send_btn.setFixedSize(64, 64)
+            self.send_btn.setIconSize(QSize(18, 18))
+            self.send_btn.setIcon(render_icon("send", t.cyan, 18))
             self.send_btn.setToolTip("Send message (Enter)")
             self.send_btn.setProperty("busy", "false")
-            self.queue_send_btn.hide()
         self.send_btn.style().unpolish(self.send_btn)
         self.send_btn.style().polish(self.send_btn)
 

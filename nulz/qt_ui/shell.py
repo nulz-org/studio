@@ -276,21 +276,19 @@ class DashboardMainWindow(QMainWindow):
         self.trc_badge.hide()
         top.addWidget(self.trc_badge)
 
-        self.clock_icon_label = QLabel(self)
+        self._clock_group = QWidget(self)
+        clock_lay = QHBoxLayout(self._clock_group)
+        clock_lay.setContentsMargins(4, 0, 0, 0)
+        clock_lay.setSpacing(3)
+        self.clock_icon_label = QLabel(self._clock_group)
         self.clock_icon_label.setFixedSize(13, 13)
-        self.clock_icon_label.hide()
-        top.addSpacing(4)
-        top.addWidget(self.clock_icon_label)
-
-        self.clock_title_label = QLabel("REC")
-        self.clock_title_label.hide()
-        top.addSpacing(2)
-        top.addWidget(self.clock_title_label)
-
-        self.clock_label = QLabel("00:00")
-        self.clock_label.hide()
-        top.addSpacing(2)
-        top.addWidget(self.clock_label)
+        clock_lay.addWidget(self.clock_icon_label)
+        self.clock_title_label = QLabel("REC", self._clock_group)
+        clock_lay.addWidget(self.clock_title_label)
+        self.clock_label = QLabel("00:00", self._clock_group)
+        clock_lay.addWidget(self.clock_label)
+        self._clock_group.hide()
+        top.addWidget(self._clock_group)
         main_layout.addWidget(self.top_bar)
 
         # Replay transport bar (hidden in live mode).
@@ -311,7 +309,7 @@ class DashboardMainWindow(QMainWindow):
         self.tab_bar = WorkspaceTabBar(self)
         self.channels_btn = QPushButton("Channels", self.tab_bar)
         self.channels_btn.setObjectName("DockToolBtn")
-        self.channels_btn.setIconSize(QSize(13, 13))
+        self.channels_btn.setIconSize(QSize(14, 14))
         self.channels_btn.setFixedHeight(24)
         self.channels_btn.setToolTip("Toggle Channel Catalog (Ctrl+K)")
         self.channels_btn.clicked.connect(self.toggle_channel_catalog)
@@ -635,7 +633,7 @@ class DashboardMainWindow(QMainWindow):
 
         self.settings_btn.setIcon(render_icon("gear", t.soft, 14))
 
-        self.channels_btn.setIcon(render_icon("channels", t.cyan if ch_open else t.soft, 13))
+        self.channels_btn.setIcon(render_icon("channels", t.cyan if ch_open else t.soft, 14))
         self._set_btn_prop(self.channels_btn, "active", "true" if ch_open else "false")
 
         self.clock_icon_label.setPixmap(render_pixmap("clock", t.soft, 13))
@@ -814,20 +812,16 @@ class DashboardMainWindow(QMainWindow):
                 self._record_started_mono = now
             sec = max(0, int(now - self._record_started_mono))
             clock_pair = ("REC", f"{sec // 60:02d}:{sec % 60:02d}")
-            if not self.clock_label.isVisible():
-                self.clock_icon_label.show()
-                self.clock_title_label.show()
-                self.clock_label.show()
+            if not self._clock_group.isVisible():
+                self._clock_group.show()
             if clock_pair != self._last_clock_text:
                 self._last_clock_text = clock_pair
                 self.clock_title_label.setText(clock_pair[0])
                 self.clock_label.setText(clock_pair[1])
         else:
             self._record_started_mono = None
-            if self.clock_label.isVisible():
-                self.clock_icon_label.hide()
-                self.clock_title_label.hide()
-                self.clock_label.hide()
+            if self._clock_group.isVisible():
+                self._clock_group.hide()
             self._last_clock_text = ("", "")
 
         self.channel_dock.set_active_page(self.controller.model.page_configuration_id)

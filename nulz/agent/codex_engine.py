@@ -76,17 +76,18 @@ def _prepare_runtime_codex_home(
     temp_dir = tempfile.TemporaryDirectory(prefix="vq-codex-home-")
     rt_home = Path(temp_dir.name)
 
-    # Link or copy auth.json so the user's Codex authentication stays intact.
-    src_auth = src_home / "auth.json"
-    if src_auth.is_file():
-        dst_auth = rt_home / "auth.json"
-        try:
-            os.symlink(src_auth, dst_auth)
-        except OSError:
+    # Link or copy auth.json and models_cache.json so auth and cached model metadata stay intact.
+    for filename in ("auth.json", "models_cache.json"):
+        src_file = src_home / filename
+        if src_file.is_file():
+            dst_file = rt_home / filename
             try:
-                shutil.copy2(src_auth, dst_auth)
+                os.symlink(src_file, dst_file)
             except OSError:
-                pass
+                try:
+                    shutil.copy2(src_file, dst_file)
+                except OSError:
+                    pass
 
     existing_toml = ""
     existing_mcp_names: set[str] = set()
@@ -206,22 +207,38 @@ class CodexEngine:
 
     def list_models(self, config: EngineConfig) -> ModelCatalog:
         rpc, binary = self._ensure_client(config, ())
-        resp = rpc.request("model/list", {}, timeout_s=20.0)
         cache = _load_codex_models_cache(self._user_codex_home)
-        raw_items = []
-        if isinstance(resp, dict):
-            raw_items = resp.get("data") or resp.get("models") or []
-        elif isinstance(resp, list):
-            raw_items = resp
+        raw_items: list[Any] = []
+        cursor: str | None = None
+        for _page in range(10):
+            params: dict[str, Any] = {}
+            if cursor:
+                params["cursor"] = cursor
+            resp = rpc.request("model/list", params, timeout_s=20.0)
+            if isinstance(resp, dict):
+                page_items = resp.get("data") or resp.get("models") or []
+                if isinstance(page_items, list):
+                    raw_items.extend(page_items)
+                nxt = resp.get("nextCursor") or resp.get("next_cursor")
+                if isinstance(nxt, str) and nxt.strip():
+                    cursor = nxt.strip()
+                    continue
+            elif isinstance(resp, list):
+                raw_items.extend(resp)
+            break
 
         models: list[ModelOption] = []
+        seen_ids: set[str] = set()
         default_model = ""
         for item in raw_items:
             if not isinstance(item, dict):
                 continue
-            mid = str(item.get("id") or item.get("model") or item.get("slug") or "").strip()
-            if not mid:
+            if item.get("hidden") is True:
                 continue
+            mid = str(item.get("id") or item.get("model") or item.get("slug") or "").strip()
+            if not mid or mid in seen_ids:
+                continue
+            seen_ids.add(mid)
             cached = cache.get(mid, {})
             name = str(item.get("displayName") or item.get("name") or cached.get("display_name") or mid)
             ctx = item.get("contextWindow") or item.get("context_window") or cached.get("context_window")
@@ -234,21 +251,33 @@ class CodexEngine:
             )
             efforts: list[str] = []
             for eff in raw_efforts:
-                if isinstance(eff, str):
-                    efforts.append(eff)
-                elif isinstance(eff, dict) and eff.get("effort"):
-                    efforts.append(str(eff["effort"]))
+                if isinstance(eff, str) and eff.strip():
+                    efforts.append(eff.strip())
+                elif isinstance(eff, dict):
+                    eff_val = eff.get("reasoningEffort") or eff.get("effort")
+                    if isinstance(eff_val, str) and eff_val.strip():
+                        efforts.append(eff_val.strip())
             default_eff = str(
                 item.get("defaultReasoningEffort")
                 or item.get("default_effort")
                 or cached.get("default_reasoning_level")
                 or (efforts[0] if efforts else "")
             )
+            speed_tiers = item.get("additionalSpeedTiers") or ()
+            service_tiers = item.get("serviceTiers") or ()
             supports_fast = bool(
                 item.get("supportsFast")
                 or item.get("fast")
                 or cached.get("supports_fast")
-                or False
+                or (isinstance(speed_tiers, list) and "fast" in speed_tiers)
+                or (
+                    isinstance(service_tiers, list)
+                    and any(
+                        isinstance(t, dict)
+                        and str(t.get("id") or "").lower() in {"fast", "priority"}
+                        for t in service_tiers
+                    )
+                )
             )
             if item.get("isDefault") and not default_model:
                 default_model = mid

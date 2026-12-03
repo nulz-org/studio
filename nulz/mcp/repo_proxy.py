@@ -8,6 +8,7 @@ Write commands such as ``kb_apply`` are strictly excluded.
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from typing import Any, Callable, Sequence
@@ -106,6 +107,38 @@ def _run_proxy_command(
     }
 
 
+def _resolve_repo_kb_cmd(repo_root: Path, subcmd: str, argv: list[str]) -> list[str]:
+    """Resolve an executable invocation for the workspace ``kb`` CLI."""
+    if sys.platform == "win32":
+        venv_kb = repo_root / ".venv" / "Scripts" / "kb.exe"
+        venv_py = repo_root / ".venv" / "Scripts" / "python.exe"
+    else:
+        venv_kb = repo_root / ".venv" / "bin" / "kb"
+        venv_py = repo_root / ".venv" / "bin" / "python"
+    if venv_kb.is_file():
+        return [str(venv_kb), subcmd, *argv]
+    if venv_py.is_file():
+        return [str(venv_py), "-c", "import sys; from kb.cli import main; raise SystemExit(main(sys.argv[1:]))", subcmd, *argv]
+    uv_bin = shutil.which("uv")
+    if uv_bin:
+        return [uv_bin, "run", "kb", subcmd, *argv]
+    return [sys.executable, "-c", "import sys; from kb.cli import main; raise SystemExit(main(sys.argv[1:]))", subcmd, *argv]
+
+
+def _resolve_repo_python(repo_root: Path) -> str:
+    """Resolve a Python interpreter for repository scripts (safe in frozen .app bundles)."""
+    venv_py = (
+        repo_root / ".venv" / "Scripts" / "python.exe"
+        if sys.platform == "win32"
+        else repo_root / ".venv" / "bin" / "python"
+    )
+    if venv_py.is_file():
+        return str(venv_py)
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    return shutil.which("python3") or shutil.which("python") or sys.executable
+
+
 def build_vq_kb_handler(
     repo_root: Path,
     *,
@@ -120,7 +153,7 @@ def build_vq_kb_handler(
     def _run_kb(subcmd: str, argv: list[str]) -> dict[str, Any]:
         if subcmd not in READ_ONLY_KB_COMMANDS:
             raise ValidationError(f"KB command {subcmd!r} is not permitted in read-only proxy.")
-        cmd = [sys.executable, "-m", "tools.kb", subcmd, *argv]
+        cmd = _resolve_repo_kb_cmd(repo_root, subcmd, argv)
         return _run_proxy_command(exec_runner, cmd, repo_root)
 
     def _kb_brief(_args: dict[str, Any]) -> dict[str, Any]:
@@ -235,13 +268,17 @@ def build_vq_consult_handler(
     def _run_consult(subcmd: str, argv: list[str]) -> dict[str, Any]:
         if subcmd not in READ_ONLY_CONSULT_COMMANDS:
             raise ValidationError(f"CONSULT command {subcmd!r} is not permitted.")
-        cmd = [sys.executable, str(script), subcmd, *argv]
+        cmd = [_resolve_repo_python(repo_root), str(script), subcmd, *argv]
         return _run_proxy_command(exec_runner, cmd, repo_root)
 
     def _build_query_handler(subcmd: str):
         def _handler(args: dict[str, Any]) -> dict[str, Any]:
             argv: list[str] = []
             query = str(args.get("query", "")).strip()
+            if subcmd == "vehicle" and not query:
+                raise ValidationError(
+                    "query is required for consult_vehicle (e.g. 'V36', 'VQ25HR', 'G37')."
+                )
             if query:
                 argv.append(query)
             if args.get("family") is not None:
@@ -266,19 +303,22 @@ def build_vq_consult_handler(
     )
     for tool_name, desc in consult_specs:
         subcmd = tool_name.removeprefix("consult_")
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "family": {"type": ["integer", "string"]},
+                "ev": {"type": ["integer", "string"]},
+                "limit": {"type": "integer"},
+            },
+        }
+        if subcmd == "vehicle":
+            schema["required"] = ["query"]
         registry.register(
             ToolSpec(
                 name=tool_name,
                 description=desc,
-                input_schema={
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string"},
-                        "family": {"type": ["integer", "string"]},
-                        "ev": {"type": ["integer", "string"]},
-                        "limit": {"type": "integer"},
-                    },
-                },
+                input_schema=schema,
                 handler=_build_query_handler(subcmd),
                 read_only=True,
             )

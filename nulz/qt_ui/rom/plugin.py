@@ -148,7 +148,7 @@ class RomWorkbenchPlugin:
         # Add ROM Calibration Tree toggle button next to Channels in the tab bar (matches prototype #romToggle).
         self.rom_toggle_btn = QPushButton("ROM", window.tab_bar)
         self.rom_toggle_btn.setObjectName("DockToolBtn")
-        self.rom_toggle_btn.setIconSize(QSize(13, 13))
+        self.rom_toggle_btn.setIconSize(QSize(14, 14))
         self.rom_toggle_btn.setFixedHeight(24)
         self.rom_toggle_btn.setToolTip("ROM Calibration Tree (Alt+M)")
         self.rom_toggle_btn.clicked.connect(self.toggle_tree_dock)
@@ -162,7 +162,7 @@ class RomWorkbenchPlugin:
         # Subscribe to theme changes, default workspace composition, and shutdown cleanup.
         window.register_theme_listener(self._on_theme_changed)
         window.register_default_workspace_hook(self._append_rom_tuning_tab)
-        window.register_shutdown_listener(self.tracker.detach_controller)
+        window.register_shutdown_listener(self._on_shutdown)
 
         # Re-hydrate saved workspace with calibration widget specs if present,
         # or append the starter ROM Tuning tab to a fresh default workspace.
@@ -402,6 +402,14 @@ class RomWorkbenchPlugin:
             parent=parent,
         )
 
+    def _on_shutdown(self) -> None:
+        if self.session is not None and self.session.source_path is not None:
+            resolved = str(self.session.source_path.resolve())
+            if self.window.controller.settings.last_rom_path != resolved:
+                self.window.controller.store_settings(last_rom_path=resolved)
+                self.window.controller.flush_settings()
+        self.tracker.detach_controller()
+
     def load_definition_pack(
         self, path: Path | str, *, persist: bool = True
     ) -> RomDefinitionPack:
@@ -409,6 +417,7 @@ class RomWorkbenchPlugin:
         self.pack = load_definition_pack(resolved)
         if persist:
             self.window.controller.store_settings(last_defs_path=str(resolved))
+            self.window.controller.flush_settings()
         self.tree_dock.set_pack_summary(
             f"Defs loaded: {len(self.pack.roms)} ROMs ({resolved.name})"
         )
@@ -429,6 +438,7 @@ class RomWorkbenchPlugin:
         self.session = RomSession.open_image(resolved, self.pack)
         if persist:
             self.window.controller.store_settings(last_rom_path=str(resolved))
+            self.window.controller.flush_settings()
         self.tracker.set_session(self.session)
         self.tree_dock.set_session(self.session)
         self._autobind_rom_placeholders()
@@ -941,7 +951,7 @@ class RomWorkbenchPlugin:
             self.tree_dock.refresh_modified_state()
         t = self.window.theme
         rom_open = self.window.dock_host.is_dock_visible(ROM_DOCK_ID)
-        self.rom_toggle_btn.setIcon(render_icon("chip", t.cyan if rom_open else t.soft, 13))
+        self.rom_toggle_btn.setIcon(render_icon("chip", t.cyan if rom_open else t.soft, 14))
         self.rom_toggle_btn.setProperty("active", "true" if rom_open else "false")
         self.rom_toggle_btn.style().unpolish(self.rom_toggle_btn)
         self.rom_toggle_btn.style().polish(self.rom_toggle_btn)

@@ -108,7 +108,7 @@ def test_agent_plugin_serves_mcp_over_qt_bridge_and_reads_rom_focus(qt_app, tmp_
         assert url is not None
         assert agent_plugin.server.running
         assert any(m.menu_id == AGENT_MENU_ID for m in window.menu_registry.menus())
-        assert f":{agent_plugin.server.port}" in agent_plugin.status_pill.text()
+        assert agent_plugin.status_pill.text() == f"MCP: {agent_plugin.server.port}"
 
         # Run MCP HTTP calls from a worker thread while pumping Qt events on main thread.
         results: dict[str, dict] = {}
@@ -478,8 +478,11 @@ for line in sys.stdin:
             dlg.binary_edit.setText(str(fake_codex))
             dlg._on_binary_edited(str(fake_codex))
             dlg.trigger_load_models()
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and not dlg.load_models_btn.isEnabled():
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline and (
+                not dlg.load_models_btn.isEnabled()
+                or dlg.model_combo.findData("gpt-5-codex") < 0
+            ):
                 qt_app.processEvents()
                 time.sleep(0.02)
             assert dlg.model_combo.findData("gpt-5-codex") >= 0
@@ -512,7 +515,10 @@ for line in sys.stdin:
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
             qt_app.processEvents()
-            if any(m.role == "assistant" for m in agent_plugin.chat_agent.active_messages()):
+            if (
+                any(m.role == "assistant" for m in agent_plugin.chat_agent.active_messages())
+                and "85%" in dock.context_label.text()
+            ):
                 break
             time.sleep(0.02)
         assert any(m.role == "assistant" for m in agent_plugin.chat_agent.active_messages())
@@ -655,6 +661,11 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
         assert dock._follow_bottom is False
         dock.show_latest()
         assert dock._follow_bottom is True
+        # Compact control is a flat link button; Send/Stop button matches 64px prompt height
+        assert dock.compact_btn.objectName() == "AgentLinkBtn"
+        assert dock.send_btn.width() == 64 and dock.send_btn.height() == 64
+        # Topbar IconBarBtn controls stay exact 24x24 squares
+        assert window.connect_btn.width() == 24 and window.connect_btn.height() == 24
 
         window.shutdown()
     finally:

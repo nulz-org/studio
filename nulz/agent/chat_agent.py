@@ -160,6 +160,7 @@ class ChatAgent:
         self._status_before_question: AgentTurnStatus = "idle"
         self._engine_name: str = ""
         self._engine: AgentEngine | None = None
+        self._grants_by_session: dict[str, ConnectionGrant] = {}
         self._grant: ConnectionGrant | None = None
         self._worker: threading.Thread | None = None
         self._cancel_requested = threading.Event()
@@ -254,10 +255,12 @@ class ChatAgent:
     def select_session(self, session_id: str) -> SessionMetadata:
         meta = self.store.load_metadata(session_id)
         with self._lock:
-            if self._grant is not None:
-                self._grant.revoke()
             self._active_session_id = meta.id
-            self._grant = self.server.grants.issue_connection(meta.id)
+            grant = self._grants_by_session.get(meta.id)
+            if grant is None:
+                grant = self.server.grants.issue_connection(meta.id)
+                self._grants_by_session[meta.id] = grant
+            self._grant = grant
         self.broker.bind_session(
             meta.id,
             on_question_asked=self._on_question_asked,
@@ -271,6 +274,15 @@ class ChatAgent:
     def delete_session(self, session_id: str) -> bool:
         if session_id == self._active_session_id and self.is_busy:
             self.stop()
+        with self._lock:
+            revoked_grant = self._grants_by_session.pop(session_id, None)
+            if self._grant is revoked_grant:
+                self._grant = None
+        if revoked_grant is not None:
+            try:
+                revoked_grant.revoke()
+            except Exception:
+                pass
         deleted = self.store.delete_session(session_id)
         if session_id == self._active_session_id:
             remaining = self.store.list_sessions()
@@ -871,14 +883,15 @@ class ChatAgent:
         with self._lock:
             engine = self._engine
             self._engine = None
-            grant = self._grant
+            grants = list(self._grants_by_session.values())
+            self._grants_by_session.clear()
             self._grant = None
         if engine is not None:
             try:
                 engine.close()
             except Exception:
                 pass
-        if grant is not None:
+        for grant in grants:
             try:
                 grant.revoke()
             except Exception:

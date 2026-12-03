@@ -428,8 +428,10 @@ QPushButton[recording="true"], QToolButton[recording="true"] {{
 QToolButton#IconBarBtn {{
     padding: 0px;
     margin: 0px;
-    min-height: 0px;
-    min-width: 0px;
+    min-width: 22px;
+    max-width: 22px;
+    min-height: 22px;
+    max-height: 22px;
     border-radius: 3px;
     border: 1px solid {t.line};
     background-color: {t.cell};
@@ -504,9 +506,9 @@ QPushButton#DockToolBtn {{
     color: {t.text};
     border: 1px solid {t.line};
     border-radius: 3px;
-    padding: 0px 8px 1px 8px;
+    padding: 0px 8px;
     min-height: 22px;
-    max-height: 24px;
+    max-height: 22px;
     font-size: 11px;
     font-weight: 500;
 }}
@@ -621,6 +623,32 @@ QPushButton#AgentMiniBtn:checked, QToolButton#AgentMiniBtn:checked {{
     border-color: {t.cyan};
     background-color: {t.raised};
 }}
+QPushButton#AgentLinkBtn {{
+    background: transparent;
+    color: {t.cyan};
+    border: none;
+    border-radius: 0px;
+    padding: 0px 2px;
+    min-height: 16px;
+    max-height: 18px;
+    font-size: 11px;
+    font-weight: 500;
+}}
+QPushButton#AgentLinkBtn:hover {{
+    color: {t.text};
+    text-decoration: underline;
+    background: transparent;
+}}
+QPushButton#AgentLinkBtn:disabled {{
+    color: {t.muted};
+}}
+QPushButton#AgentLinkBtn[warn="true"] {{
+    color: {t.amber};
+    font-weight: 600;
+}}
+QPushButton#AgentLinkBtn[busy="true"] {{
+    color: {t.muted};
+}}
 QTextBrowser#AgentMarkdownView {{
     background: transparent;
     border: none;
@@ -633,12 +661,16 @@ QPushButton#AgentSendBtn {{
     background-color: {t.cell};
     color: {t.cyan};
     border: 1px solid {t.cyan};
-    border-radius: 9px;
+    border-radius: 3px;
     padding: 0px;
-    min-height: 36px;
-    max-height: 36px;
-    min-width: 36px;
-    max-width: 36px;
+    min-width: 62px;
+    max-width: 62px;
+    min-height: 62px;
+    max-height: 62px;
+}}
+QPushButton#AgentSendBtn[split="true"] {{
+    min-height: 28px;
+    max-height: 28px;
 }}
 QPushButton#AgentSendBtn:hover {{
     background-color: {t.raised};
@@ -649,14 +681,14 @@ QPushButton#AgentSendBtn[busy="true"] {{
 }}
 QPushButton#AgentQueueBtn {{
     background-color: {t.cell};
-    color: {t.soft};
+    color: {t.cyan};
     border: 1px solid {t.line};
-    border-radius: 7px;
+    border-radius: 3px;
     padding: 0px;
-    min-height: 24px;
-    max-height: 24px;
-    min-width: 36px;
-    max-width: 36px;
+    min-width: 62px;
+    max-width: 62px;
+    min-height: 28px;
+    max-height: 28px;
 }}
 QPushButton#AgentQueueBtn:hover {{
     background-color: {t.raised};

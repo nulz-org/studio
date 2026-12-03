@@ -164,7 +164,7 @@ def render_markdown_html(markdown: str, theme: ThemeTokens = DARK_THEME) -> str:
             for item_i, item_text in enumerate(payload):
                 item_mb = "0px" if item_i == len(payload) - 1 else "2px"
                 items_html.append(
-                    f'<li style="margin-top:0px;margin-bottom:{item_mb};line-height:126%;">'
+                    f'<li style="margin-top:0px;margin-bottom:{item_mb};">'
                     f'{_render_inline(item_text, theme)}</li>'
                 )
             out.append(
@@ -174,7 +174,7 @@ def render_markdown_html(markdown: str, theme: ThemeTokens = DARK_THEME) -> str:
         else:
             joined = "<br/>".join(_render_inline(line, theme) for line in payload)
             out.append(
-                f'<p style="margin-top:0px;margin-bottom:{mb};line-height:126%;">{joined}</p>'
+                f'<p style="margin-top:0px;margin-bottom:{mb};">{joined}</p>'
             )
 
     body = "".join(out)

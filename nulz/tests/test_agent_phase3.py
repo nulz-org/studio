@@ -1059,3 +1059,207 @@ while True:
     finally:
         agent.close()
         server.stop()
+
+
+def test_session_switch_preserves_grant_and_acp_reloads_on_mcp_change(tmp_path):
+    """Regression: switching sessions must not revoke active MCP grants, and ACP must reload when MCP endpoints change."""
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    from tools.can_dashboard.agent.acp_engine import AcpEngine
+    from tools.can_dashboard.agent.codex_engine import CodexEngine
+    from tools.can_dashboard.agent.engine import (
+        EngineConfig,
+        EngineTurnRequest,
+        McpServerEndpoint,
+    )
+    from tools.can_dashboard.controller import DashboardController
+    from tools.can_dashboard.mcp.bridge import HeadlessWorkbenchBridge
+    from tools.can_dashboard.mcp.grants import AuthStore
+    from tools.can_dashboard.mcp.repo_proxy import build_vq_consult_handler
+    from tools.can_dashboard.mcp.server import DashboardMcpServer
+
+    # 1. ChatAgent preserves per-session grant tokens across session switching; only delete/close revokes.
+    ctrl = DashboardController(settings_path=tmp_path / "s_grants.json")
+    bridge = HeadlessWorkbenchBridge(ctrl)
+    server = DashboardMcpServer(
+        bridge,
+        auth=AuthStore(config_dir=tmp_path / "cfg_grants"),
+        port=0,
+        write_runtime_file=False,
+        auto_register_repo_proxies=False,
+    )
+    url = server.start()
+    store = SessionStore(tmp_path / "sessions_grants")
+    agent = ChatAgent(server, store=store)
+    try:
+        s1 = agent.active_session_id
+        tok1 = agent._grant.token
+        assert server.grants.find(tok1) is not None
+
+        # GET /agent-mcp/dashboard returns 405 (not 404) and DELETE returns 204 for valid grant
+        req_get = Request(
+            f"{url}/agent-mcp/dashboard",
+            method="GET",
+            headers={"Authorization": f"Bearer {tok1}"},
+        )
+        try:
+            urlopen(req_get, timeout=5.0)
+            assert False, "Expected HTTP 405"
+        except HTTPError as err:
+            assert err.code == 405
+        req_del = Request(
+            f"{url}/agent-mcp/dashboard",
+            method="DELETE",
+            headers={"Authorization": f"Bearer {tok1}"},
+        )
+        with urlopen(req_del, timeout=5.0) as resp:
+            assert resp.status == 204
+
+        s2 = agent.create_session(title="Second").id
+        tok2 = agent._grant.token
+        assert tok2 != tok1
+        # S1 grant remains valid while viewing S2!
+        assert server.grants.find(tok1) is not None
+        assert server.grants.find(tok2) is not None
+
+        # Returning to S1 reuses tok1 (prevents 401 on live ACP MCP connections)
+        agent.select_session(s1)
+        assert agent._grant.token == tok1
+        assert server.grants.find(tok1) is not None
+
+        # Deleting S2 revokes only S2's grant
+        agent.delete_session(s2)
+        assert server.grants.find(tok2) is None
+        assert server.grants.find(tok1) is not None
+    finally:
+        agent.close()
+        server.stop()
+
+    # 2. AcpEngine skips session/load when mcpServers are unchanged, but reloads when token/port changes.
+    acp_script = tmp_path / "fake_acp_mcp_sig.py"
+    acp_script.write_text(
+        """import json, sys
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+loads = 0
+last_tok = ""
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid, m = msg.get("id"), msg.get("method")
+    params = msg.get("params") or {}
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+    elif m == "session/new":
+        srvs = params.get("mcpServers") or []
+        last_tok = srvs[0]["headers"][0]["value"] if srvs else ""
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "acp-sig-1", "configOptions": []}})
+    elif m == "session/load":
+        loads += 1
+        srvs = params.get("mcpServers") or []
+        last_tok = srvs[0]["headers"][0]["value"] if srvs else ""
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": params.get("sessionId")}})
+    elif m == "session/prompt":
+        txt = json.dumps({"loads": loads, "tok": last_tok})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": txt}}}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+""",
+        encoding="utf-8",
+    )
+    acp = AcpEngine("antigravity")
+    try:
+        cfg = EngineConfig(engine="antigravity", binary_override=str(acp_script))
+        ep1 = McpServerEndpoint("vq_dashboard", "http://127.0.0.1:1/agent-mcp/dashboard", "tok-A")
+        ep2 = McpServerEndpoint("vq_dashboard", "http://127.0.0.1:1/agent-mcp/dashboard", "tok-B")
+        r1 = acp.run_turn(cfg, EngineTurnRequest(prompt="t1", mcp_servers=(ep1,)))
+        assert json.loads(r1.text) == {"loads": 0, "tok": "Bearer tok-A"}
+        r2 = acp.run_turn(cfg, EngineTurnRequest(prompt="t2", thread_id=r1.thread_id, mcp_servers=(ep1,)))
+        assert json.loads(r2.text) == {"loads": 0, "tok": "Bearer tok-A"}
+        # Token changed -> must restart/reload with tok-B
+        r3 = acp.run_turn(cfg, EngineTurnRequest(prompt="t3", thread_id=r1.thread_id, mcp_servers=(ep2,)))
+        assert json.loads(r3.text) == {"loads": 1, "tok": "Bearer tok-B"}
+    finally:
+        acp.close()
+
+    # 3. Codex list_models parses reasoningEffort, additionalSpeedTiers/serviceTiers, hidden filter & pagination.
+    codex_home = tmp_path / "fake_codex_home"
+    codex_home.mkdir()
+    (codex_home / "models_cache.json").write_text(
+        json.dumps({"models": [{"slug": "gpt-6.2-sol", "context_window": 400000}]}),
+        encoding="utf-8",
+    )
+    codex_script = tmp_path / "fake_codex_models.py"
+    codex_script.write_text(
+        """import json, os, sys
+from pathlib import Path
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid, m = msg.get("id"), msg.get("method")
+    params = msg.get("params") or {}
+    if m == "initialize":
+        has_cache = (Path(os.environ["CODEX_HOME"]) / "models_cache.json").is_file()
+        send_ok = {"codexHome": os.environ["CODEX_HOME"], "hasCache": has_cache}
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": send_ok}) + "\\n")
+        sys.stdout.flush()
+    elif m == "model/list":
+        if not params.get("cursor"):
+            res = {
+                "data": [
+                    {
+                        "id": "gpt-6.2-sol",
+                        "displayName": "GPT-6.2-Sol",
+                        "hidden": False,
+                        "isDefault": True,
+                        "supportedReasoningEfforts": [
+                            {"reasoningEffort": "low"},
+                            {"reasoningEffort": "high"},
+                            {"reasoningEffort": "xhigh"},
+                        ],
+                        "defaultReasoningEffort": "high",
+                        "additionalSpeedTiers": ["fast"],
+                    },
+                    {"id": "gpt-hidden", "displayName": "Hidden", "hidden": True},
+                ],
+                "nextCursor": "page2",
+            }
+        else:
+            res = {
+                "data": [
+                    {
+                        "id": "gpt-6.2-astra",
+                        "displayName": "GPT-6.2-Astra",
+                        "hidden": False,
+                        "serviceTiers": [{"id": "priority", "name": "Fast"}],
+                    }
+                ],
+                "nextCursor": None,
+            }
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\\n")
+        sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+    codex = CodexEngine(user_codex_home=codex_home)
+    try:
+        cat = codex.list_models(EngineConfig(engine="codex", binary_override=str(codex_script)))
+        assert [m.id for m in cat.models] == ["gpt-6.2-sol", "gpt-6.2-astra"]
+        assert cat.default_model == "gpt-6.2-sol"
+        assert cat.models[0].efforts == ("low", "high", "xhigh")
+        assert cat.models[0].default_effort == "high"
+        assert cat.models[0].supports_fast is True
+        assert cat.models[0].context_window == 400000
+        assert cat.models[1].supports_fast is True
+    finally:
+        codex.close()
+
+    # 4. consult_vehicle rejects empty query cleanly with ValidationError instead of argparse crash.
+    (tmp_path / "tools").mkdir(exist_ok=True)
+    (tmp_path / "tools" / "consult_kb.py").write_text("# stub\n", encoding="utf-8")
+    consult = build_vq_consult_handler(tmp_path, runner=lambda *_a: (0, "ok", ""))
+    assert consult is not None
+    resp = consult.handle_payload(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "consult_vehicle", "arguments": {}}}
+    )
+    assert resp["result"]["isError"] is True
+    assert "query is required" in resp["result"]["content"][0]["text"]

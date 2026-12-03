@@ -123,7 +123,7 @@ class AgentWorkbenchPlugin:
         # AI Chat toggle button in the tab bar (matches ROM and Channels icon style)
         self.chat_toggle_btn = QPushButton("AI", window.tab_bar)
         self.chat_toggle_btn.setObjectName("DockToolBtn")
-        self.chat_toggle_btn.setIconSize(QSize(13, 13))
+        self.chat_toggle_btn.setIconSize(QSize(14, 14))
         self.chat_toggle_btn.setFixedHeight(24)
         self.chat_toggle_btn.setToolTip("AI Chat Assistant (Alt+I)")
         self.chat_toggle_btn.clicked.connect(self.toggle_chat_dock)
@@ -394,7 +394,7 @@ class AgentWorkbenchPlugin:
     def _refresh_chrome(self) -> None:
         t = self.window.theme
         if self.server.running and self.server.port is not None:
-            self.status_pill.setText(f"MCP :{self.server.port}")
+            self.status_pill.setText(f"MCP: {self.server.port}")
             self.status_pill.setProperty("active", "true")
         else:
             self.status_pill.setText("MCP: off")
@@ -416,7 +416,7 @@ class AgentWorkbenchPlugin:
         else:
             self.chat_toggle_btn.setText("AI")
             self.chat_toggle_btn.setStyleSheet("")
-        self.chat_toggle_btn.setIcon(render_icon("sparkle", icon_color, 13))
+        self.chat_toggle_btn.setIcon(render_icon("sparkle", icon_color, 14))
         self.chat_toggle_btn.setProperty("active", "true" if chat_open else "false")
         self.chat_toggle_btn.style().unpolish(self.chat_toggle_btn)
         self.chat_toggle_btn.style().polish(self.chat_toggle_btn)

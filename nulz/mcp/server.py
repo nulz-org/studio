@@ -121,6 +121,17 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
             # Stateless Streamable HTTP: SSE push streams are not required for tools/call.
             self._send_empty(HTTPStatus.METHOD_NOT_ALLOWED, extra_headers={"Allow": "POST, DELETE"})
             return
+        if path.startswith("/agent-mcp/"):
+            server_name = path[len("/agent-mcp/"):].strip("/")
+            token = _parse_bearer_token(self.headers.get("Authorization"))
+            if self._owner.grants.find(token) is None:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid agent grant token"})
+                return
+            if self._owner.resolve_agent_server(server_name) is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown MCP server {server_name!r}"})
+                return
+            self._send_empty(HTTPStatus.METHOD_NOT_ALLOWED, extra_headers={"Allow": "POST, DELETE"})
+            return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
     def do_DELETE(self) -> None:
@@ -129,6 +140,13 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
             token = _parse_bearer_token(self.headers.get("Authorization"))
             if not self._owner.auth.verify(token):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid or missing bearer token"})
+                return
+            self._send_empty(HTTPStatus.NO_CONTENT)
+            return
+        if path.startswith("/agent-mcp/"):
+            token = _parse_bearer_token(self.headers.get("Authorization"))
+            if self._owner.grants.find(token) is None:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid agent grant token"})
                 return
             self._send_empty(HTTPStatus.NO_CONTENT)
             return

@@ -85,25 +85,25 @@ def augmented_path(base_env: Mapping[str, str] | None = None) -> str:
         _add(str(home / ".local" / "bin"))
         _add(str(home / ".cargo" / "bin"))
     else:
+        login_path = _read_macos_login_path()
+        if login_path:
+            for item in login_path.split(os.pathsep):
+                _add(item)
         for candidate in (
-            "/opt/homebrew/bin",
-            "/opt/homebrew/sbin",
-            "/usr/local/bin",
             str(home / ".local" / "bin"),
             str(home / ".cargo" / "bin"),
             str(home / ".bun" / "bin"),
             str(home / ".opencode" / "bin"),
             str(home / ".npm-global" / "bin"),
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+            "/usr/local/bin",
         ):
             _add(candidate)
         nvm_versions = home / ".nvm" / "versions" / "node"
         if nvm_versions.is_dir():
             for child in sorted(nvm_versions.iterdir(), reverse=True):
                 _add(str(child / "bin"))
-        login_path = _read_macos_login_path()
-        if login_path:
-            for item in login_path.split(os.pathsep):
-                _add(item)
 
     return os.pathsep.join(parts)
 

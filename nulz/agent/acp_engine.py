@@ -190,6 +190,7 @@ class AcpEngine:
         self._proc_sig: tuple[Any, ...] | None = None
         self._last_used: float = 0.0
         self._active_session_id: str | None = None
+        self._active_mcp_sig: tuple[tuple[str, str, str], ...] | None = None
         self._cancel_event = threading.Event()
         self._last_config_options: list[dict[str, Any]] = []
 
@@ -476,10 +477,27 @@ class AcpEngine:
             on_server_request=_on_server_request,
         )
 
+        mcp_sig = tuple(
+            (ep.name, ep.url, ep.bearer_token) for ep in request.mcp_servers
+        )
         session_id = request.thread_id
         try:
             if session_id:
-                if session_id != self._active_session_id:
+                mcp_changed = (
+                    self._active_mcp_sig is not None
+                    and mcp_sig != self._active_mcp_sig
+                )
+                if session_id == self._active_session_id and mcp_changed:
+                    # MCP endpoints/tokens changed while this session was live; restart
+                    # the ACP process cleanly before session/load so fresh mcpServers attach.
+                    with self._lock:
+                        self._close_rpc_locked()
+                    rpc, binary = self._ensure_client(config)
+                    rpc.set_handlers(
+                        on_notification=_on_notification,
+                        on_server_request=_on_server_request,
+                    )
+                if session_id != self._active_session_id or mcp_changed:
                     try:
                         rpc.request(
                             "session/load",
@@ -500,6 +518,7 @@ class AcpEngine:
             raise
 
         self._active_session_id = session_id
+        self._active_mcp_sig = mcp_sig
         self._apply_config_options(rpc, session_id, config)
 
         full_text = (
@@ -701,6 +720,7 @@ class AcpEngine:
             self._rpc.close()
             self._rpc = None
         self._active_session_id = None
+        self._active_mcp_sig = None
         self._proc_sig = None
 
     def close(self) -> None:
