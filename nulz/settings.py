@@ -47,7 +47,8 @@ AGENT_ENGINES: tuple[str, ...] = (
     "kimi",
 )
 MCP_SCOPES: tuple[str, ...] = ("inherit_harness", "dashboard_only")
-CLI_TOOL_POLICIES: tuple[str, ...] = ("read_only", "full", "mcp_only")
+CLI_TOOL_POLICIES: tuple[str, ...] = ("allow_all", "read_only", "ask", "mcp_only")
+CLI_TOOL_POLICY_ALIASES: dict[str, str] = {"full": "allow_all"}
 ROM_EDIT_POLICIES: tuple[str, ...] = ("direct_in_memory", "confirm")
 HERO_LIMIT = 12
 FILE_NAME = "settings.json"
@@ -385,6 +386,8 @@ def normalize_agent(document: Any) -> AgentSettings:
     if not isinstance(mcp_scope, str) or mcp_scope not in MCP_SCOPES:
         mcp_scope = defaults.mcp_scope
     cli_tool_policy = document.get("cli_tool_policy")
+    if isinstance(cli_tool_policy, str):
+        cli_tool_policy = CLI_TOOL_POLICY_ALIASES.get(cli_tool_policy, cli_tool_policy)
     if not isinstance(cli_tool_policy, str) or cli_tool_policy not in CLI_TOOL_POLICIES:
         cli_tool_policy = defaults.cli_tool_policy
     rom_edit_policy = document.get("rom_edit_policy")

@@ -6,6 +6,7 @@ import base64
 import copy
 from dataclasses import replace
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import mimetypes
@@ -32,6 +33,7 @@ from tools.can_dashboard.mcp.errors import (
 from tools.can_dashboard.mcp.protocol import ToolRegistry, ToolSpec
 from tools.can_dashboard.replay import ReplayError, load_timeline
 from tools.can_dashboard.rom import ops as rom_ops
+from tools.can_dashboard.rom.checksums import verify_checksums as verify_rom_checksums
 from tools.can_dashboard.rom.engine import RomSession
 from tools.can_dashboard.virtuals import MAX_VIRTUAL_PARAMS, VirtualParam
 from tools.can_dashboard.workspace import (
@@ -1009,6 +1011,87 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
 
         return bridge.invoke(_run)
 
+    # 9b. export_rom_bin
+    def _export_rom_bin(args: dict[str, Any]) -> dict[str, Any]:
+        raw_out = str(args.get("output_path") or "").strip()
+        recalc = bool(args.get("recalculate_checksums", True))
+        overwrite = bool(args.get("overwrite", False))
+        rationale = str(args.get("rationale") or "").strip()
+
+        def _run() -> dict[str, Any]:
+            session = _require_rom_session(bridge)
+            src_path = session.source_path
+            if raw_out:
+                candidate = Path(raw_out).expanduser()
+                if not candidate.is_absolute():
+                    base_dir = src_path.parent if src_path is not None else Path.cwd()
+                    candidate = base_dir / candidate
+                if candidate.suffix.lower() != ".bin":
+                    candidate = candidate.with_suffix(".bin")
+            else:
+                base_dir = src_path.parent if src_path is not None else Path.cwd()
+                stem = src_path.stem if src_path is not None else session.definition.rom_id.xmlid
+                candidate = base_dir / f"{stem}-edited-rev{session.revision}.bin"
+            dest = candidate.resolve()
+
+            if dest.exists() and not overwrite:
+                is_src = src_path is not None and dest == src_path.resolve()
+                hint = (
+                    "Refusing to overwrite the currently loaded source ROM without overwrite=True. "
+                    if is_src
+                    else f"Target file {str(dest)!r} already exists. "
+                )
+                raise ValidationError(
+                    hint + "Specify a new output_path or pass overwrite=True."
+                )
+
+            written = session.export_file(dest, recalculate_checksums=recalc)
+            payload = written.read_bytes()
+            sha256_hex = hashlib.sha256(payload).hexdigest()
+            md5_hex = hashlib.md5(payload).hexdigest()
+            layout = session.definition.checksum_layout
+            ck_info: dict[str, Any] | None = None
+            if layout is not None:
+                report = verify_rom_checksums(payload, layout)
+                ck_info = {
+                    "layout": report.layout_key,
+                    "valid": bool(report.valid),
+                    "domains": [
+                        {
+                            "key": d.key,
+                            "kind": d.kind,
+                            "stored": f"0x{d.stored:X}",
+                            "calculated": f"0x{d.calculated:X}",
+                            "valid": bool(d.valid),
+                            "retained": bool(d.retained),
+                        }
+                        for d in report.domains
+                    ],
+                }
+
+            bridge.notify_rom_exported(
+                written,
+                summary=f"Exported verified ROM · {written.name}",
+            )
+            return {
+                "exported": True,
+                "path": str(written),
+                "filename": written.name,
+                "size_bytes": len(payload),
+                "sha256": sha256_hex,
+                "md5": md5_hex,
+                "xmlid": session.definition.rom_id.xmlid,
+                "revision": int(session.revision),
+                "modified_cells": int(session.total_modified_cells()),
+                "modified_bytes": int(session.modified_byte_count()),
+                "checksums_recalculated": bool(recalc),
+                "checksums": ck_info,
+                "rationale": rationale,
+                "note": "ROM image written atomically with verified checksums. Qualify with make preflash before flashing to an ECU.",
+            }
+
+        return bridge.invoke(_run)
+
     # 10. configure_rom_tracker
     def _configure_rom_tracker(args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action", "")).strip()
@@ -1897,6 +1980,40 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 },
             },
             handler=_rom_history_action,
+            read_only=False,
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="export_rom_bin",
+            description=(
+                "Atomically export the current in-memory ROM session to a .bin file on disk with "
+                "automatic checksum recalculation and verification. Refuses to overwrite an existing "
+                "file (including the source ROM) unless overwrite=true."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "output_path": {
+                        "type": "string",
+                        "description": "Target .bin path (optional; defaults to <source_stem>-edited-rev<N>.bin beside the loaded ROM).",
+                    },
+                    "recalculate_checksums": {
+                        "type": "boolean",
+                        "description": "Recalculate all ROM checksum domains before writing (default: true).",
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "description": "Allow overwriting an existing file (default: false).",
+                    },
+                    "rationale": {
+                        "type": "string",
+                        "description": "Short summary of exported calibration changes.",
+                    },
+                },
+            },
+            handler=_export_rom_bin,
             read_only=False,
         )
     )

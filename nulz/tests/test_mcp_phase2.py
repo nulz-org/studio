@@ -407,9 +407,49 @@ def test_rom_edits_history_confirm_policy_and_correlation(tmp_path):
         auto_register_repo_proxies=False,
     )
 
-    # Confirm NO .bin export tool exists in the registry.
+    # Confirm export_rom_bin is registered and atomically exports checksum-verified .bin images.
     tool_names = {spec.name for spec in server.registry.list_specs()}
-    assert not any("export_rom" in name or "save_rom" in name for name in tool_names)
+    assert "export_rom_bin" in tool_names
+
+    # Refuses to overwrite existing source ROM unless overwrite=True.
+    src_overwrite_err = _call_tool(
+        server,
+        "export_rom_bin",
+        {"output_path": str(session.source_path)},
+    )
+    assert src_overwrite_err["isError"] is True
+    assert "overwrite=True" in src_overwrite_err["content"][0]["text"]
+
+    # Exporting to a fresh path succeeds and writes exact bytes with hashes.
+    exported_path = tmp_path / "exported_tune.bin"
+    exp = _tool_json(
+        server,
+        "export_rom_bin",
+        {
+            "output_path": str(exported_path),
+            "recalculate_checksums": True,
+            "rationale": "Export test image",
+        },
+    )
+    assert exp["exported"] is True
+    assert Path(exp["path"]) == exported_path.resolve()
+    assert exported_path.is_file()
+    assert exp["size_bytes"] == len(session.working)
+    assert len(exp["sha256"]) == 64 and len(exp["md5"]) == 32
+    assert any(n.get("exported_path") == str(exported_path.resolve()) for n in bridge.rom_edit_notifications)
+    bridge.rom_edit_notifications.clear()
+
+    # Read-only mode blocks export_rom_bin.
+    ro_resp = server.protocol.handle_payload(
+        {
+            "jsonrpc": "2.0",
+            "id": 9902,
+            "method": "tools/call",
+            "params": {"name": "export_rom_bin", "arguments": {}},
+        },
+        read_only=True,
+    )
+    assert ro_resp is not None and ro_resp["result"]["isError"] is True
 
     # Dry run does not bump revision or mutate working bytes.
     rev0 = session.revision

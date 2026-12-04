@@ -29,6 +29,7 @@ from tools.can_dashboard.agent.engine import (
     McpServerEndpoint,
     is_tool_allowed_by_policy,
     looks_like_missing_thread,
+    parse_tool_permission_request,
 )
 from tools.can_dashboard.agent.rpc import StdioJsonRpcClient
 from tools.can_dashboard.agent.types import ContextUsage, ModelCatalog, ModelOption
@@ -378,17 +379,36 @@ class CodexEngine:
                 or params.get("serverName")
                 or method
             )
-            if "mcp" in method.lower() or params.get("serverName") in {
-                ep.name for ep in request.mcp_servers
-            }:
+            server_name = str(params.get("serverName") or "")
+            mcp_names = tuple(ep.name for ep in request.mcp_servers)
+            if ("mcp" in method.lower() and not server_name) or (
+                server_name and server_name in set(mcp_names)
+            ):
                 return {"decision": "accept", "approved": True}
             allowed = is_tool_allowed_by_policy(
-                tool_name,
+                f"{server_name}/{tool_name}" if server_name and server_name != tool_name else tool_name,
                 config.cli_tool_policy,
                 read_only_turn=request.read_only,
                 known_mcp_tools=request.known_mcp_tools,
-                mcp_server_names=tuple(ep.name for ep in request.mcp_servers),
+                mcp_server_names=mcp_names,
             )
+            if not allowed and request.on_permission_request is not None and not request.read_only:
+                perm_req = parse_tool_permission_request(
+                    tool_name=tool_name,
+                    server_name=server_name,
+                    kind="mcp" if ("mcp" in method.lower() or server_name) else "",
+                    title=str(params.get("title") or ""),
+                    raw_input=params.get("arguments") or params.get("input") or params.get("command"),
+                    known_mcp_tools=request.known_mcp_tools,
+                    mcp_server_names=mcp_names,
+                )
+                can_prompt = (
+                    config.cli_tool_policy != "mcp_only"
+                    or (perm_req.is_mcp and config.mcp_scope == "inherit_harness")
+                )
+                if can_prompt:
+                    decision = request.on_permission_request(perm_req)
+                    allowed = bool(decision.allowed)
             return {"decision": "accept" if allowed else "decline", "approved": allowed}
 
         rpc.set_handlers(
@@ -398,7 +418,7 @@ class CodexEngine:
 
         sandbox = (
             "workspaceWrite"
-            if (config.cli_tool_policy == "full" and not request.read_only)
+            if (config.cli_tool_policy in {"allow_all", "full"} and not request.read_only)
             else "readOnly"
         )
         thread_id = request.thread_id

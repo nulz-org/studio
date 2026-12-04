@@ -1546,3 +1546,213 @@ def test_queue_autodrain_qa_persistence_agreements_crud_and_selfcheck_tools(tmp_
     finally:
         agent.close()
         server.stop()
+
+
+def test_tool_permission_policies_interactive_approval_and_allow_all(tmp_path):
+    """Regression: allow_all auto-approves external MCP/CLI; read_only/ask prompts interactively and honors session grants."""
+    from tools.can_dashboard.agent.engine import (
+        EngineTurnCallbacks,
+        EngineTurnRequest,
+        EngineTurnResult,
+        ToolPermissionDecision,
+        ToolPermissionRequest,
+        is_tool_allowed_by_policy,
+        parse_tool_permission_request,
+    )
+    from tools.can_dashboard.agent.types import AgentEvent, ModelCatalog, ModelOption
+    from tools.can_dashboard.settings import AgentSettings, normalize_agent
+
+    # 1. Policy matrix & legacy "full" -> "allow_all" migration.
+    migrated = normalize_agent({"cli_tool_policy": "full"})
+    assert migrated.cli_tool_policy == "allow_all"
+    assert is_tool_allowed_by_policy("engine-calibration-kb/ecal_bootstrap", "allow_all") is True
+    assert is_tool_allowed_by_policy("bash", "allow_all") is True
+    assert is_tool_allowed_by_policy("engine-calibration-kb/ecal_bootstrap", "read_only") is False
+    assert is_tool_allowed_by_policy("engine-calibration-kb/ecal_bootstrap", "ask") is False
+    assert is_tool_allowed_by_policy("read_file", "ask") is False
+    assert is_tool_allowed_by_policy("vq_dashboard/get_workspace", "ask") is True
+
+    parsed = parse_tool_permission_request(
+        title="engine-calibration-kb/ecal_bootstrap",
+        raw_input={"topic": "knock"},
+    )
+    assert parsed.is_mcp is True
+    assert parsed.server_name == "engine-calibration-kb"
+    assert parsed.tool_name == "ecal_bootstrap"
+    assert parsed.scope_key == "mcp:engine-calibration-kb"
+
+    # 2. AcpEngine invokes on_permission_request for inherited external MCP tool and honors allow_all.
+    perm_script = tmp_path / "fake_acp_ext_mcp.py"
+    perm_script.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\\n"); sys.stdout.flush()
+def recv():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+while True:
+    msg = recv()
+    if msg is None:
+        break
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s1", "configOptions": []}})
+    elif m == "session/prompt":
+        send({
+            "jsonrpc": "2.0",
+            "id": "p_ext",
+            "method": "session/request_permission",
+            "params": {
+                "toolCall": {
+                    "title": "engine-calibration-kb/ecal_bootstrap",
+                    "kind": "mcp",
+                    "rawInput": {"mode": "compact"},
+                },
+                "options": [
+                    {"optionId": "allow_once", "kind": "allow_once"},
+                    {"optionId": "reject_once", "kind": "reject_once"},
+                ],
+            },
+        })
+        resp = recv()
+        out = json.dumps({"ext": resp["result"]["outcome"]["optionId"]})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": out}}}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+""",
+        encoding="utf-8",
+    )
+    acp = AcpEngine("antigravity")
+    try:
+        # With allow_all: auto-approved without callback.
+        res_all = acp.run_turn(
+            EngineConfig(engine="antigravity", binary_override=str(perm_script), cli_tool_policy="allow_all"),
+            EngineTurnRequest(prompt="test"),
+        )
+        assert json.loads(res_all.text)["ext"] == "allow_once"
+
+        # With read_only + on_permission_request: prompts interactively instead of silent reject.
+        asked_reqs: list[ToolPermissionRequest] = []
+
+        def _approve_cb(preq: ToolPermissionRequest) -> ToolPermissionDecision:
+            asked_reqs.append(preq)
+            return ToolPermissionDecision("allow_once", "Approved in test")
+
+        res_prompt = acp.run_turn(
+            EngineConfig(engine="antigravity", binary_override=str(perm_script), cli_tool_policy="read_only"),
+            EngineTurnRequest(prompt="test", on_permission_request=_approve_cb),
+        )
+        assert json.loads(res_prompt.text)["ext"] == "allow_once"
+        assert len(asked_reqs) == 1
+        assert asked_reqs[0].server_name == "engine-calibration-kb"
+        assert asked_reqs[0].tool_name == "ecal_bootstrap"
+    finally:
+        acp.close()
+
+    # 3. ChatAgent interactive permission flow + session scope & allow_all grants.
+    ctrl = DashboardController(settings_path=tmp_path / "perm_settings.json")
+    ctrl.store_settings(agent=AgentSettings(engine="antigravity", cli_tool_policy="read_only"))
+    bridge = HeadlessWorkbenchBridge(ctrl)
+    server = DashboardMcpServer(
+        bridge,
+        auth=AuthStore(config_dir=tmp_path / "perm_cfg"),
+        port=0,
+        write_runtime_file=False,
+        auto_register_repo_proxies=False,
+    )
+    server.start()
+    store = SessionStore(tmp_path / "perm_sessions")
+
+    decisions_seen: list[str] = []
+
+    class _PermEngine:
+        engine_name = "antigravity"
+
+        def list_models(self, config):
+            return ModelCatalog(engine="antigravity", models=(ModelOption("m1", "M1"),), default_model="m1")
+
+        def run_turn(self, config, request: EngineTurnRequest, callbacks: EngineTurnCallbacks | None = None):
+            assert request.on_permission_request is not None
+            d1 = request.on_permission_request(
+                ToolPermissionRequest(
+                    tool_name="ecal_bootstrap",
+                    server_name="engine-calibration-kb",
+                    is_mcp=True,
+                )
+            )
+            d2 = request.on_permission_request(
+                ToolPermissionRequest(
+                    tool_name="ecal_search",
+                    server_name="engine-calibration-kb",
+                    is_mcp=True,
+                )
+            )
+            d3 = request.on_permission_request(
+                ToolPermissionRequest(
+                    tool_name="bash",
+                    is_mcp=False,
+                )
+            )
+            decisions_seen.extend([d1.decision, d2.decision, d3.decision])
+            return EngineTurnResult(text="Done", thread_id="thr-perm")
+
+        def compact(self, config, **kwargs):
+            raise NotImplementedError
+
+        def cancel(self):
+            pass
+
+        def close(self):
+            pass
+
+    agent = ChatAgent(server, store=store, engine_factory=lambda _n: _PermEngine())
+    agent.set_interactive_permissions(True)
+    events: list[AgentEvent] = []
+    agent.subscribe(events.append)
+    try:
+        t = threading.Thread(
+            target=lambda: agent.send_message("Check ecal", blocking=True),
+            daemon=True,
+        )
+        t.start()
+
+        # First prompt: engine-calibration-kb -> approve for session (so second call auto-approves!).
+        deadline = time.monotonic() + 3.0
+        rid1 = None
+        while time.monotonic() < deadline:
+            asked = [e for e in events if e.kind == "permission_asked"]
+            if asked:
+                rid1 = asked[0].payload["request_id"]
+                assert asked[0].payload["server_name"] == "engine-calibration-kb"
+                break
+            time.sleep(0.01)
+        assert rid1 is not None
+        assert agent.submit_tool_permission(rid1, "allow_scope_session") is True
+
+        # Second prompt should be for "bash" (ecal_search auto-approved via mcp:engine-calibration-kb grant).
+        deadline = time.monotonic() + 3.0
+        rid2 = None
+        while time.monotonic() < deadline:
+            asked = [e for e in events if e.kind == "permission_asked"]
+            if len(asked) >= 2:
+                rid2 = asked[1].payload["request_id"]
+                assert asked[1].payload["tool_name"] == "bash"
+                break
+            time.sleep(0.01)
+        assert rid2 is not None
+        assert agent.submit_tool_permission(rid2, "allow_all_session") is True
+        t.join(timeout=5.0)
+
+        assert decisions_seen == ["allow_scope_session", "allow_scope_session", "allow_all_session"]
+        # Subsequent request in same session is auto-approved immediately by Allow All grant.
+        auto_dec = agent.request_tool_permission(
+            agent.active_session_id,
+            ToolPermissionRequest(tool_name="anything_else", server_name="memgraph", is_mcp=True),
+        )
+        assert auto_dec.decision == "allow_all_session"
+    finally:
+        agent.close()
+        server.stop()

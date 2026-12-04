@@ -58,6 +58,7 @@ from tools.can_dashboard.qt_ui.agent.markdown_view import (
     render_markdown_html,
 )
 from tools.can_dashboard.qt_ui.agent.question_card import QuestionCard
+from tools.can_dashboard.qt_ui.agent.tool_permission_card import ToolPermissionCard
 from tools.can_dashboard.qt_ui.docks import CHANNEL_MIME_TYPE
 from tools.can_dashboard.qt_ui.icons import render_icon
 from tools.can_dashboard.qt_ui.rom.tree_dock import ROM_TABLE_MIME_TYPE
@@ -173,6 +174,7 @@ class _AutoHeightBrowser(QTextBrowser):
     def __init__(self, parent: QWidget | None = None, *, max_height: int | None = None) -> None:
         super().__init__(parent)
         self._max_height = max_height
+        self._fitting = False
         self.setObjectName("AgentMarkdownView")
         self.setOpenLinks(False)
         self.setOpenExternalLinks(False)
@@ -193,21 +195,54 @@ class _AutoHeightBrowser(QTextBrowser):
         self.document().setDefaultTextOption(opt)
         self.document().documentLayout().documentSizeChanged.connect(self._fit_height)
 
+    def wheelEvent(self, event) -> None:
+        if self._max_height is None:
+            event.ignore()
+            return
+        super().wheelEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        QTimer.singleShot(0, self._fit_height)
+
     def setHtml(self, text: str) -> None:  # type: ignore[override]
         super().setHtml(text)
         self._fit_height()
         QTimer.singleShot(0, self._fit_height)
 
     def _fit_height(self) -> None:
-        vw = self.viewport().width()
-        if vw > 20:
-            self.document().setTextWidth(float(vw))
-        doc_h = math.ceil(self.document().size().height())
-        target = max(14, doc_h)
-        if self._max_height is not None:
-            target = min(target, self._max_height)
-        if self.height() != target or self.minimumHeight() != target:
-            self.setFixedHeight(target)
+        if self._fitting:
+            return
+        self._fitting = True
+        try:
+            vw = self.viewport().width()
+            if vw > 20:
+                self.document().setTextWidth(float(vw))
+            margins = self.contentsMargins()
+            extra = self.frameWidth() * 2 + margins.top() + margins.bottom()
+            doc_h = math.ceil(self.document().size().height()) + extra
+            target = max(14, doc_h)
+            if self._max_height is not None:
+                target = min(target, self._max_height)
+                if self.height() != target or self.minimumHeight() != target:
+                    self.setFixedHeight(target)
+                return
+
+            if self.height() != target or self.minimumHeight() != target:
+                self.setFixedHeight(target)
+            # Eliminate any small residual QTextEdit scroll range caused by font/margin rounding
+            # once the widget has been laid out at target height.
+            if self.isVisible() and self.viewport().height() >= target - extra - 4:
+                for _ in range(2):
+                    overflow = self.verticalScrollBar().maximum()
+                    if overflow <= 0 or overflow > 96:
+                        break
+                    target += overflow + 2
+                    self.setFixedHeight(target)
+            self.verticalScrollBar().setValue(0)
+            self.updateGeometry()
+        finally:
+            self._fitting = False
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -751,6 +786,7 @@ class AgentChatDock(QFrame):
         self._active_work_group: _WorkGroupWidget | None = None
         self._active_text_bubble: _MessageBubble | None = None
         self._active_question_card: QuestionCard | None = None
+        self._active_permission_card: ToolPermissionCard | None = None
         self._active_can_tx_card: CanTxConfirmCard | None = None
         self._is_busy = False
         self._queued_items: list[dict[str, Any]] = []
@@ -763,6 +799,7 @@ class AgentChatDock(QFrame):
             Qt.ConnectionType.QueuedConnection,
         )
         self._unsubscribe = self.agent.subscribe(self._on_agent_event_from_thread)
+        self.agent.set_interactive_permissions(True)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -1066,6 +1103,10 @@ class AgentChatDock(QFrame):
                 w.set_theme(theme)
         if self._active_question_card is not None:
             self._active_question_card.set_theme(theme)
+        if self._active_permission_card is not None:
+            self._active_permission_card.set_theme(theme)
+        if self._active_can_tx_card is not None:
+            self._active_can_tx_card.set_theme(theme)
 
     def _sync_composer_buttons(self) -> None:
         t = self._theme
@@ -1523,7 +1564,12 @@ class AgentChatDock(QFrame):
 
     # --- Feed & Inline Cards ---
 
-    def _insert_feed_widget(self, widget: QWidget) -> None:
+    def _insert_feed_widget(self, widget: QWidget, *, before_active_turn: bool = False) -> None:
+        if before_active_turn and self._active_turn_widgets:
+            idx = self._feed_layout.indexOf(self._active_turn_widgets[0])
+            if idx >= 0:
+                self._feed_layout.insertWidget(idx, widget)
+                return
         self._feed_layout.insertWidget(self._feed_layout.count() - 1, widget)
 
     def _clear_active_turn_widgets(self) -> None:
@@ -1575,7 +1621,7 @@ class AgentChatDock(QFrame):
         bubble.attachment_clicked.connect(self.focus_attachment_in_ui)
         return bubble
 
-    def _append_message(self, msg: ChatMessage) -> None:
+    def _append_message(self, msg: ChatMessage, *, before_active_turn: bool = False) -> None:
         if msg.role in ("user", "system"):
             is_err = bool(msg.metadata.get("error")) or msg.text.startswith("**Error:**")
             if msg.text.strip() or msg.attachments:
@@ -1585,7 +1631,7 @@ class AgentChatDock(QFrame):
                     attachments=msg.attachments,
                     is_error=is_err,
                 )
-                self._insert_feed_widget(bubble)
+                self._insert_feed_widget(bubble, before_active_turn=before_active_turn)
             return
 
         # Assistant message: interleave collapsible work groups and rounded text bubbles chronologically.
@@ -1670,14 +1716,21 @@ class AgentChatDock(QFrame):
         self.show_latest()
         return card
 
+    def _sync_inline_card_host_visibility(self) -> None:
+        has_any = (
+            self._active_question_card is not None
+            or self._active_permission_card is not None
+            or self._active_can_tx_card is not None
+        )
+        self._inline_card_host.setVisible(has_any)
+
     def clear_inline_can_tx_card(self) -> None:
         if self._active_can_tx_card is not None:
             self._active_can_tx_card.hide()
             self._active_can_tx_card.setParent(None)
             self._active_can_tx_card.deleteLater()
             self._active_can_tx_card = None
-        if self._active_question_card is None:
-            self._inline_card_host.hide()
+        self._sync_inline_card_host_visibility()
 
     def _show_question_card(self, payload: dict[str, Any]) -> None:
         self._clear_question_card()
@@ -1719,8 +1772,26 @@ class AgentChatDock(QFrame):
             self._active_question_card.setParent(None)
             self._active_question_card.deleteLater()
             self._active_question_card = None
-        if self._active_can_tx_card is None:
-            self._inline_card_host.hide()
+        self._sync_inline_card_host_visibility()
+
+    def _show_permission_card(self, payload: dict[str, Any]) -> None:
+        self._clear_permission_card()
+        card = ToolPermissionCard(payload, theme=self._theme, parent=self._inline_card_host)
+        card.decided.connect(
+            lambda rid, dec: self.agent.submit_tool_permission(rid, dec)
+        )
+        self._active_permission_card = card
+        self._inline_card_layout.addWidget(card)
+        self._inline_card_host.show()
+        self.show_latest()
+
+    def _clear_permission_card(self) -> None:
+        if self._active_permission_card is not None:
+            self._active_permission_card.hide()
+            self._active_permission_card.setParent(None)
+            self._active_permission_card.deleteLater()
+            self._active_permission_card = None
+        self._sync_inline_card_host_visibility()
 
     def _update_context_bar(self, usage: ContextUsage) -> None:
         if usage.window_tokens > 0:
@@ -1847,7 +1918,7 @@ class AgentChatDock(QFrame):
                 self.refresh_sessions_combo()
                 self._scroll_if_following()
             elif msg.role == "user":
-                self._append_message(msg)
+                self._append_message(msg, before_active_turn=True)
                 self.refresh_sessions_combo()
                 self.show_latest()
             else:
@@ -1858,6 +1929,10 @@ class AgentChatDock(QFrame):
             self._update_context_bar(ContextUsage.from_dict(payload))
         elif kind == "question_asked":
             self._show_question_card(payload)
+        elif kind == "permission_asked":
+            self._show_permission_card(payload)
+        elif kind == "permission_resolved":
+            self._clear_permission_card()
         elif kind == "question_resolved":
             self._clear_question_card()
             qa = payload.get("qa")
@@ -1896,6 +1971,8 @@ class AgentChatDock(QFrame):
             self._scroll_if_following()
 
     def shutdown(self) -> None:
+        self.agent.set_interactive_permissions(False)
         self._unsubscribe()
         self._clear_question_card()
+        self._clear_permission_card()
         self.clear_inline_can_tx_card()

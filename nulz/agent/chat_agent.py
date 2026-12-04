@@ -21,6 +21,8 @@ from tools.can_dashboard.agent.engine import (
     EngineTurnRequest,
     ImageInput,
     McpServerEndpoint,
+    ToolPermissionDecision,
+    ToolPermissionRequest,
 )
 from tools.can_dashboard.agent.selfcheck import SelfCheckReport, run_selfcheck
 from tools.can_dashboard.agent.session_store import SessionStore
@@ -240,6 +242,12 @@ class ChatAgent:
         self._auto_title_inflight: set[str] = set()
         self._pending_question_requests: dict[str, QuestionRequest] = {}
         self._active_turn_qa_recorder: Callable[[dict[str, Any]], None] | None = None
+        self._session_allow_all: set[str] = set()
+        self._session_allowed_scopes: dict[str, set[str]] = {}
+        self._interactive_permissions: bool = False
+        self._pending_permissions: dict[
+            str, tuple[threading.Event, list[ToolPermissionDecision], ToolPermissionRequest]
+        ] = {}
 
         # Load most recent session or create an initial empty session.
         existing = self.store.list_sessions()
@@ -353,6 +361,8 @@ class ChatAgent:
             revoked_grant = self._grants_by_session.pop(session_id, None)
             if self._grant is revoked_grant:
                 self._grant = None
+            self._session_allow_all.discard(session_id)
+            self._session_allowed_scopes.pop(session_id, None)
         if revoked_grant is not None:
             try:
                 revoked_grant.revoke()
@@ -588,6 +598,118 @@ class ChatAgent:
         self, request_id: str, answers: dict[str, Any], *, cancelled: bool = False
     ) -> bool:
         return self.broker.submit_question_answer(request_id, answers, cancelled=cancelled)
+
+    def is_waiting_for_permission(self) -> bool:
+        with self._lock:
+            return bool(self._pending_permissions)
+
+    def set_interactive_permissions(self, enabled: bool) -> None:
+        with self._lock:
+            self._interactive_permissions = bool(enabled)
+
+    def revoke_tool_permission_grants(self, session_id: str | None = None) -> None:
+        sid = session_id or self.active_session_id
+        with self._lock:
+            self._session_allow_all.discard(sid)
+            self._session_allowed_scopes.pop(sid, None)
+
+    def submit_tool_permission(
+        self,
+        request_id: str,
+        decision: str,
+        *,
+        note: str = "",
+    ) -> bool:
+        norm = decision if decision in {
+            "deny",
+            "allow_once",
+            "allow_scope_session",
+            "allow_all_session",
+        } else "deny"
+        with self._lock:
+            entry = self._pending_permissions.get(request_id)
+            if entry is None:
+                return False
+            ev, box, _req = entry
+            if not box:
+                box.append(ToolPermissionDecision(decision=norm, note=note))
+            ev.set()
+            return True
+
+    def cancel_all_permissions(self) -> None:
+        with self._lock:
+            entries = list(self._pending_permissions.items())
+        for rid, (ev, box, _req) in entries:
+            if not box:
+                box.append(ToolPermissionDecision(decision="deny", note="Cancelled"))
+            ev.set()
+            self._emit("permission_resolved", {"request_id": rid, "decision": "deny"})
+
+    def request_tool_permission(
+        self,
+        session_id: str,
+        req: ToolPermissionRequest,
+        *,
+        timeout_s: float = 300.0,
+    ) -> ToolPermissionDecision:
+        """Evaluate session tool grants or block for interactive UI approval."""
+        with self._lock:
+            if session_id in self._session_allow_all:
+                return ToolPermissionDecision("allow_all_session", "Approved via session Allow All")
+            if req.scope_key in self._session_allowed_scopes.get(session_id, set()):
+                return ToolPermissionDecision(
+                    "allow_scope_session",
+                    f"Approved via session grant ({req.scope_key})",
+                )
+            interactive = self._interactive_permissions
+
+        if not interactive:
+            return ToolPermissionDecision(
+                "deny",
+                f"Tool {req.display_label!r} requires interactive approval (no interactive UI attached).",
+            )
+
+        rid = req.request_id or new_agent_id("perm")
+        full_req = replace(req, request_id=rid)
+        ev = threading.Event()
+        box: list[ToolPermissionDecision] = []
+        with self._lock:
+            prev_status = self._status
+            self._pending_permissions[rid] = (ev, box, full_req)
+
+        self._set_status("waiting_question", f"Approve tool: {full_req.display_label}")
+        self._emit("permission_asked", full_req.to_dict())
+        try:
+            ev.wait(timeout=max(1.0, float(timeout_s)))
+            dec = (
+                box[0]
+                if box
+                else ToolPermissionDecision("deny", "Tool permission request timed out.")
+            )
+            if dec.decision == "allow_scope_session":
+                with self._lock:
+                    self._session_allowed_scopes.setdefault(session_id, set()).add(
+                        full_req.scope_key
+                    )
+            elif dec.decision == "allow_all_session":
+                with self._lock:
+                    self._session_allow_all.add(session_id)
+            return dec
+        finally:
+            with self._lock:
+                self._pending_permissions.pop(rid, None)
+                cur_status = self._status
+            self._emit(
+                "permission_resolved",
+                {
+                    "request_id": rid,
+                    "decision": box[0].decision if box else "deny",
+                    "display_label": full_req.display_label,
+                },
+            )
+            if cur_status == "waiting_question":
+                restore = prev_status if prev_status not in {"idle", "error"} else "running"
+                self._set_status(restore)
 
     # --- Engine configuration & model discovery ---
 
@@ -1049,6 +1171,26 @@ class ChatAgent:
                 on_context_usage=lambda usage: self._emit("context_usage", usage.to_dict()),
             )
 
+            def _on_permission_request(preq: ToolPermissionRequest) -> ToolPermissionDecision:
+                dec = self.request_tool_permission(sid, preq)
+                rec = ToolActivityRecord(
+                    tool=preq.display_label,
+                    label=preq.display_label if dec.allowed else f"{preq.display_label} (denied)",
+                    status="done" if dec.allowed else "error",
+                    duration_ms=0,
+                    arguments_preview=preq.arguments_preview,
+                    result_preview=dec.note if dec.allowed else "",
+                    error="" if dec.allowed else (dec.note or "Denied by operator"),
+                )
+                with parts_lock:
+                    activities.append(rec)
+                    turn_parts.append({"type": "tool", "activity": rec.to_dict()})
+                self._emit("tool_activity", rec.to_dict())
+                return dec
+
+            def _is_waiting_user() -> bool:
+                return self.broker.is_waiting_for_question() or self.is_waiting_for_permission()
+
             thread_id = None if isolated_thread else meta.thread_id
             req = EngineTurnRequest(
                 prompt=prompt_payload,
@@ -1058,7 +1200,8 @@ class ChatAgent:
                 known_mcp_tools=known_tools,
                 images=images,
                 read_only=read_only,
-                is_waiting_for_user=self.broker.is_waiting_for_question,
+                is_waiting_for_user=_is_waiting_user,
+                on_permission_request=_on_permission_request,
             )
 
             try:
@@ -1079,7 +1222,8 @@ class ChatAgent:
                         known_mcp_tools=known_tools,
                         images=images,
                         read_only=read_only,
-                        is_waiting_for_user=self.broker.is_waiting_for_question,
+                        is_waiting_for_user=_is_waiting_user,
+                        on_permission_request=_on_permission_request,
                     )
                     result = engine.run_turn(cfg, retry_req, callbacks=callbacks)
                 else:
@@ -1257,6 +1401,7 @@ class ChatAgent:
         if was_busy:
             self._set_status("stopping", "Stopping active turn")
         self.broker.cancel_all_questions()
+        self.cancel_all_permissions()
         self._queue.pause_if_non_empty()
         self._emit_queue()
         with self._lock:

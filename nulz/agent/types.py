@@ -420,6 +420,8 @@ class AgentEvent:
         "context_usage",
         "question_asked",
         "question_resolved",
+        "permission_asked",
+        "permission_resolved",
         "can_tx_confirm_asked",
         "can_tx_confirm_resolved",
         "queue_changed",

@@ -845,6 +845,84 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
         card_2d._on_fit_toggled(True)
         assert card_2d.spec.options.get("fit_to_card") is True
 
+        # Regression (v12.9.0):
+        # 1. status='running' arriving before message_added(role='user') keeps user bubble ABOVE _WorkGroupWidget.
+        from tools.can_dashboard.agent.types import AgentEvent
+        from tools.can_dashboard.qt_ui.agent.chat_dock import _MessageBubble, _WorkGroupWidget
+
+        dock_p.reload_active_session_view()
+        qt_app.processEvents()
+        dock_p._handle_agent_event(AgentEvent(kind="status", session_id="s1", payload={"status": "running"}))
+        user_m = ChatMessage(id="msg-u-order", role="user", text="Какие mcp доступны?")
+        dock_p._handle_agent_event(AgentEvent(kind="message_added", session_id="s1", payload=user_m.to_dict()))
+        qt_app.processEvents()
+        widgets_now = [
+            dock_p._feed_layout.itemAt(i).widget()
+            for i in range(dock_p._feed_layout.count())
+            if dock_p._feed_layout.itemAt(i).widget() is not None
+        ]
+        user_idx = next(i for i, w in enumerate(widgets_now) if isinstance(w, _MessageBubble) and w.role == "user")
+        wg_idx = next(i for i, w in enumerate(widgets_now) if isinstance(w, _WorkGroupWidget))
+        assert user_idx < wg_idx, f"user bubble ({user_idx}) must appear above work group ({wg_idx})"
+
+        # 2. Long assistant reply bubble must have zero internal vertical scroll range.
+        window.dock_host.set_dock_visible("agent_chat", True)
+        window.resize(1200, 760)
+        window.show()
+        qt_app.processEvents()
+        long_md = (
+            "Оценка таблицы `0x09A1A`.\n\n"
+            "> **Контекст:** длинный блок цитаты с переносами строк и `inline_code`.\n\n"
+            + "\n".join(
+                f"### Раздел {i}\n- Пункт A `{i}` с подробным описанием и формулой `x - 64`.\n- Пункт B `{i}`."
+                for i in range(1, 14)
+            )
+        )
+        long_msg = ChatMessage(id="msg-a-long", role="assistant", text=long_md)
+        dock_p._handle_agent_event(AgentEvent(kind="message_added", session_id="s1", payload=long_msg.to_dict()))
+        for _ in range(4):
+            qt_app.processEvents()
+        last_asst = [
+            dock_p._feed_layout.itemAt(i).widget()
+            for i in range(dock_p._feed_layout.count())
+            if isinstance(dock_p._feed_layout.itemAt(i).widget(), _MessageBubble)
+            and dock_p._feed_layout.itemAt(i).widget().role == "assistant"
+        ][-1]
+        assert last_asst.browser.verticalScrollBar().maximum() == 0
+
+        # 3. Inline ToolPermissionCard appears on permission_asked and clears on permission_resolved.
+        dock_p._handle_agent_event(
+            AgentEvent(
+                kind="permission_asked",
+                session_id="s1",
+                payload={
+                    "request_id": "perm-ui-1",
+                    "tool_name": "ecal_bootstrap",
+                    "server_name": "engine-calibration-kb",
+                    "display_label": "engine-calibration-kb/ecal_bootstrap",
+                    "arguments_preview": '{"mode":"compact"}',
+                    "is_mcp": True,
+                },
+            )
+        )
+        qt_app.processEvents()
+        assert dock_p._active_permission_card is not None
+        assert not dock_p._inline_card_host.isHidden()
+        assert "Allow All" in dock_p._active_permission_card.allow_all_btn.text()
+        dock_p._handle_agent_event(
+            AgentEvent(kind="permission_resolved", session_id="s1", payload={"request_id": "perm-ui-1"})
+        )
+        qt_app.processEvents()
+        assert dock_p._active_permission_card is None
+
+        # 4. AgentSettingsDialog exposes Allow all & Ask tool permission policies.
+        sdlg = AgentSettingsDialog(window.controller.settings.agent, parent=window)
+        try:
+            assert sdlg.tool_policy_combo.findData("allow_all") >= 0
+            assert sdlg.tool_policy_combo.findData("ask") >= 0
+        finally:
+            sdlg.close()
+
         window.shutdown()
     finally:
         if not window.closed:

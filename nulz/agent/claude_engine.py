@@ -28,6 +28,7 @@ from tools.can_dashboard.agent.engine import (
     McpServerEndpoint,
     is_tool_allowed_by_policy,
     looks_like_missing_thread,
+    parse_tool_permission_request,
 )
 from tools.can_dashboard.agent.types import ContextUsage, ModelCatalog, ModelOption
 
@@ -321,13 +322,31 @@ class ClaudeEngine:
                         subtype = req_body.get("subtype")
                         if subtype == "can_use_tool":
                             t_name = str(req_body.get("tool_name") or req_body.get("toolName") or "")
+                            mcp_names = tuple(ep.name for ep in request.mcp_servers)
                             allowed = is_tool_allowed_by_policy(
                                 t_name,
                                 config.cli_tool_policy,
                                 read_only_turn=request.read_only,
                                 known_mcp_tools=request.known_mcp_tools,
-                                mcp_server_names=tuple(ep.name for ep in request.mcp_servers),
+                                mcp_server_names=mcp_names,
                             )
+                            deny_msg = f"Tool {t_name!r} blocked by cli_tool_policy={config.cli_tool_policy!r}"
+                            if not allowed and request.on_permission_request is not None and not request.read_only:
+                                perm_req = parse_tool_permission_request(
+                                    tool_name=t_name,
+                                    raw_input=req_body.get("input"),
+                                    known_mcp_tools=request.known_mcp_tools,
+                                    mcp_server_names=mcp_names,
+                                )
+                                can_prompt = (
+                                    config.cli_tool_policy != "mcp_only"
+                                    or (perm_req.is_mcp and config.mcp_scope == "inherit_harness")
+                                )
+                                if can_prompt:
+                                    decision = request.on_permission_request(perm_req)
+                                    allowed = bool(decision.allowed)
+                                    if not allowed and decision.note:
+                                        deny_msg = decision.note
                             self._write_json(
                                 proc,
                                 {
@@ -340,7 +359,7 @@ class ClaudeEngine:
                                             "message": (
                                                 "Allowed by dashboard policy"
                                                 if allowed
-                                                else f"Tool {t_name!r} blocked by cli_tool_policy={config.cli_tool_policy!r}"
+                                                else deny_msg
                                             ),
                                         },
                                     },

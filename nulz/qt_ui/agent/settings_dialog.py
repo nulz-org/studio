@@ -71,7 +71,7 @@ class AgentSettingsDialog(QDialog):
 
         self.setWindowTitle("Agent & MCP Settings")
         self.setModal(True)
-        self.resize(580, 560)
+        self.setMinimumWidth(620)
 
         self._models_loaded.connect(self._apply_loaded_catalog)
 
@@ -82,6 +82,7 @@ class AgentSettingsDialog(QDialog):
         # --- Engine & Model ---
         eng_box = QGroupBox("Local CLI Engine && Model", self)
         eng_form = QFormLayout(eng_box)
+        eng_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         eng_form.setSpacing(8)
 
         self.engine_combo = QComboBox(eng_box)
@@ -141,15 +142,17 @@ class AgentSettingsDialog(QDialog):
         eng_form.addRow("", self.auto_compact_check)
 
         self.model_status_label = QLabel(
-            "Click 'Load Models' to query available models from the selected CLI.", eng_box
+            "Click 'Refresh Models' to query available models from the selected CLI.", eng_box
         )
         self.model_status_label.setWordWrap(True)
+        self.model_status_label.setMinimumHeight(20)
         eng_form.addRow("", self.model_status_label)
         root.addWidget(eng_box)
 
         # --- Access & Safety Policies ---
         pol_box = QGroupBox("MCP Inheritance && Tool Policies", self)
         pol_form = QFormLayout(pol_box)
+        pol_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         pol_form.setSpacing(8)
 
         self.mcp_scope_combo = QComboBox(pol_box)
@@ -166,16 +169,17 @@ class AgentSettingsDialog(QDialog):
 
         self.tool_policy_combo = QComboBox(pol_box)
         tool_labels = {
-            "read_only": "Read-only local CLI tools + auto-approve MCP (Recommended)",
+            "allow_all": "Allow all (auto-approve all MCP servers & local CLI tools)",
+            "read_only": "Read-only local CLI + auto-approve dashboard MCP, ask others",
+            "ask": "Ask confirmation for external MCP & local CLI tools",
             "mcp_only": "MCP tools only (block all local CLI shell/FS tools)",
-            "full": "Full local CLI tools + auto-approve MCP",
         }
         for key in CLI_TOOL_POLICIES:
             self.tool_policy_combo.addItem(tool_labels.get(key, key), key)
         self.tool_policy_combo.setCurrentIndex(
             max(0, self.tool_policy_combo.findData(current.cli_tool_policy))
         )
-        pol_form.addRow("CLI Local Tools:", self.tool_policy_combo)
+        pol_form.addRow("Tool Permissions:", self.tool_policy_combo)
 
         self.rom_policy_combo = QComboBox(pol_box)
         rom_labels = {
@@ -193,9 +197,11 @@ class AgentSettingsDialog(QDialog):
         # --- Local MCP Server & Repo Proxies ---
         mcp_box = QGroupBox("Local MCP Server && Read-Only Repo Proxies", self)
         mcp_form = QFormLayout(mcp_box)
+        mcp_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         mcp_form.setSpacing(8)
 
         port_row = QHBoxLayout()
+        port_row.setSpacing(10)
         self.mcp_auto_start_check = QCheckBox("Auto-start MCP server on launch", mcp_box)
         self.mcp_auto_start_check.setChecked(bool(current.mcp_auto_start))
         port_row.addWidget(self.mcp_auto_start_check, 1)
@@ -208,6 +214,7 @@ class AgentSettingsDialog(QDialog):
         mcp_form.addRow("", port_row)
 
         repo_row = QHBoxLayout()
+        repo_row.setSpacing(8)
         self.repo_root_edit = QLineEdit(mcp_box)
         self.repo_root_edit.setPlaceholderText("Auto-detect repository checkout (optional)")
         self.repo_root_edit.setText(current.repo_root)
@@ -218,6 +225,7 @@ class AgentSettingsDialog(QDialog):
         mcp_form.addRow("Repo Root:", repo_row)
 
         proxy_row = QHBoxLayout()
+        proxy_row.setSpacing(14)
         self.expose_kb_check = QCheckBox("Expose read-only vq_kb", mcp_box)
         self.expose_kb_check.setChecked(bool(current.expose_vq_kb))
         proxy_row.addWidget(self.expose_kb_check)
@@ -241,6 +249,7 @@ class AgentSettingsDialog(QDialog):
         root.addLayout(btns)
 
         self.load_models_btn.setEnabled(bool(current.engine))
+        self.adjustSize()
         if current.engine and self._on_load_models is not None:
             QTimer.singleShot(0, self.trigger_load_models)
 

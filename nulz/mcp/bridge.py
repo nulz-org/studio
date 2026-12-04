@@ -310,6 +310,9 @@ class WorkbenchBridge(Protocol):
     ) -> None:
         ...
 
+    def notify_rom_exported(self, path: Path, *, summary: str = "") -> None:
+        ...
+
     def open_rom_table_widget(
         self,
         table_id: str,
@@ -559,6 +562,14 @@ class HeadlessWorkbenchBridge:
                 if cells
                 else self._ui_focus.selected_rom_cells,
             )
+
+    def notify_rom_exported(self, path: Path, *, summary: str = "") -> None:
+        self.rom_edit_notifications.append(
+            {
+                "summary": summary or f"Exported ROM · {path.name}",
+                "exported_path": str(path),
+            }
+        )
 
     def open_rom_table_widget(
         self,

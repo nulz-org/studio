@@ -28,8 +28,10 @@ from tools.can_dashboard.agent.engine import (
     EngineTurnRequest,
     EngineTurnResult,
     McpServerEndpoint,
+    ToolPermissionRequest,
     is_tool_allowed_by_policy,
     looks_like_missing_thread,
+    parse_tool_permission_request,
 )
 from tools.can_dashboard.agent.opencode_context import OpenCodeHttpHelper
 from tools.can_dashboard.agent.rpc import StdioJsonRpcClient
@@ -445,18 +447,59 @@ class AcpEngine:
                     )
                     for cand in (candidates or [""])
                 )
+                if not allowed and request.on_permission_request is not None and not request.read_only:
+                    def _pick(*keys: str) -> str:
+                        for src in (tool_call, meta, params):
+                            for k in keys:
+                                val = src.get(k)
+                                if isinstance(val, str) and val.strip():
+                                    return val.strip()
+                        return ""
+
+                    raw_input = (
+                        tool_call.get("rawInput")
+                        if tool_call.get("rawInput") is not None
+                        else (
+                            tool_call.get("arguments")
+                            if tool_call.get("arguments") is not None
+                            else tool_call.get("input")
+                        )
+                    )
+                    perm_req = parse_tool_permission_request(
+                        tool_name=_pick("toolName", "tool_name", "name", "tool"),
+                        server_name=_pick("serverName", "mcpServer", "server"),
+                        kind=_pick("kind"),
+                        title=_pick("title"),
+                        raw_input=raw_input,
+                        known_mcp_tools=request.known_mcp_tools,
+                        mcp_server_names=mcp_servers_names,
+                    )
+                    can_prompt = (
+                        config.cli_tool_policy != "mcp_only"
+                        or (perm_req.is_mcp and config.mcp_scope == "inherit_harness")
+                    )
+                    if can_prompt:
+                        decision = request.on_permission_request(perm_req)
+                        allowed = bool(decision.allowed)
+
                 options = params.get("options") if isinstance(params.get("options"), list) else []
                 chosen_id = None
-                for opt in options:
-                    if not isinstance(opt, dict):
-                        continue
-                    okind = str(opt.get("kind") or "").lower()
-                    if allowed and "allow" in okind:
-                        chosen_id = opt.get("optionId")
-                        break
-                    if not allowed and ("reject" in okind or "deny" in okind):
-                        chosen_id = opt.get("optionId")
-                        break
+                if allowed:
+                    for opt in options:
+                        if isinstance(opt, dict) and str(opt.get("kind") or "").lower() == "allow_once":
+                            chosen_id = opt.get("optionId")
+                            break
+                if chosen_id is None:
+                    for opt in options:
+                        if not isinstance(opt, dict):
+                            continue
+                        okind = str(opt.get("kind") or "").lower()
+                        if allowed and "allow" in okind:
+                            chosen_id = opt.get("optionId")
+                            break
+                        if not allowed and ("reject" in okind or "deny" in okind):
+                            chosen_id = opt.get("optionId")
+                            break
                 if chosen_id is not None:
                     return {
                         "outcome": {

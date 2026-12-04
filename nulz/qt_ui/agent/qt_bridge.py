@@ -313,6 +313,10 @@ class QtWorkbenchBridge(QObject):
             else:
                 self.window.toasts.push(summary)
 
+    def notify_rom_exported(self, path: Path, *, summary: str = "") -> None:
+        self.window.remember_dialog_dir("export_rom", str(path))
+        self.window.toasts.push(summary or f"Exported verified ROM · {path.name}")
+
     def open_rom_table_widget(
         self,
         table_id: str,
