@@ -97,6 +97,7 @@ class AgreementsDialog(QDialog):
 
         right_lay.addWidget(QLabel("Detail:", right))
         self.detail_edit = QPlainTextEdit(right)
+        self.detail_edit.setTabChangesFocus(True)
         self.detail_edit.setPlaceholderText("Exact constraint, scope, or calibration rule...")
         self.detail_edit.textChanged.connect(self._sync_buttons)
         right_lay.addWidget(self.detail_edit, 1)

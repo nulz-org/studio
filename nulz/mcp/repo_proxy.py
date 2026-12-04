@@ -50,6 +50,11 @@ MAX_PROXY_OUTPUT_CHARS = 64_000
 def _default_runner(
     cmd: Sequence[str], cwd: Path, timeout_s: float
 ) -> tuple[int, str, str]:
+    extra: dict[str, object] = {}
+    if sys.platform == "win32":
+        from tools.can_dashboard.agent.cli_discovery import win32_no_window_kwargs
+
+        extra.update(win32_no_window_kwargs())
     proc = subprocess.run(
         list(cmd),
         cwd=str(cwd),
@@ -57,6 +62,7 @@ def _default_runner(
         text=True,
         timeout=timeout_s,
         check=False,
+        **extra,  # type: ignore[arg-type]
     )
     return proc.returncode, proc.stdout, proc.stderr
 

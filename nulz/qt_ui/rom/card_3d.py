@@ -1052,14 +1052,32 @@ class Rom3DWidgetCard(WidgetCardBase):
         return super().eventFilter(obj, event)
 
     def _show_table_help(self) -> None:
-        tip = self._title_help_btn.toolTip()
+        tip = getattr(self, "_table_help_text", "")
         if tip:
-            QToolTip.showText(self._title_help_btn.mapToGlobal(QPoint(0, 16)), tip, self._title_help_btn)
+            QToolTip.hideText()
+            pos = self._title_help_btn.mapToGlobal(QPoint(0, self._title_help_btn.height() + 4))
+            QToolTip.showText(pos, tip, self._title_help_btn)
 
     def _show_x_axis_help(self) -> None:
-        tip = self._x_help_btn.toolTip()
+        tip = getattr(self, "_x_axis_help_text", "")
         if tip:
-            QToolTip.showText(self._x_help_btn.mapToGlobal(QPoint(0, 16)), tip, self._x_help_btn)
+            QToolTip.hideText()
+            pos = self._x_help_btn.mapToGlobal(QPoint(0, self._x_help_btn.height() + 4))
+            QToolTip.showText(pos, tip, self._x_help_btn)
+
+    def update_spec(self, spec: WidgetSpec) -> None:
+        super().update_spec(spec)
+        new_tid = str(spec.options.get("table_id", ""))
+        if new_tid != self._table_id:
+            self._table_id = new_tid
+            self.table_canvas.set_table_id(new_tid)
+            self.surface_canvas.set_table_id(new_tid)
+        self._last_meta_sig = None
+        self._last_render_sig = None
+        self._ensure_watched()
+        self._update_meta()
+        self.table_canvas.update()
+        self.surface_canvas.update()
 
     def _on_heat_toggled(self, checked: bool) -> None:
         self.table_canvas.set_gradient(checked)
@@ -1160,6 +1178,10 @@ class Rom3DWidgetCard(WidgetCardBase):
         self.unit_label.setText(unit)
         self.unit_label.setStyleSheet(f"color: {t.muted}; font-family: {MONO_CSS}; font-size: 10px;")
 
+        if not (self.spec.title or "").strip():
+            self._title_label.setText(tbl.name)
+            self._title_label.setToolTip(tbl.name)
+
         cap_l = f"{tbl.name} ({unit})" if unit else tbl.name
         x_name = tbl.x_axis.name if tbl.x_axis else ""
         if tbl.x_axis and tbl.x_axis.scaling.units:
@@ -1167,13 +1189,14 @@ class Rom3DWidgetCard(WidgetCardBase):
         self._cap_left.setText(cap_l)
         self._cap_right.setText(x_name)
 
-        # Populate table & X-axis (?) help tooltips.
+        # Populate table & X-axis (?) click tooltips (wrapped cleanly, click-only).
         tbl_parts = [f"{tbl.name} ({tbl.rows}x{tbl.cols} {tbl.storage_type})"]
         if isinstance(tbl.address, int):
             tbl_parts.append(f"ROM 0x{tbl.address:06X}" + (f" \u00b7 Unit: {unit}" if unit else ""))
         if tbl.description:
-            tbl_parts.append(textwrap.fill(tbl.description, width=68))
-        self._title_help_btn.setToolTip("\n".join(tbl_parts))
+            tbl_parts.append(textwrap.fill(tbl.description, width=64))
+        self._table_help_text = "\n".join(tbl_parts)
+        self._title_help_btn.setToolTip(self._table_help_text)
         self._title_help_btn.show()
 
         if tbl.x_axis is not None:
@@ -1181,7 +1204,7 @@ class Rom3DWidgetCard(WidgetCardBase):
             x_parts = [f"X Axis: {ax.name}" + (f" ({ax.scaling.units})" if ax.scaling.units else "")]
             ax_desc = getattr(ax, "description", "")
             if ax_desc:
-                x_parts.append(ax_desc)
+                x_parts.append(textwrap.fill(ax_desc, width=64))
             if ax.address is not None:
                 x_parts.append(f"ROM 0x{ax.address:06X} \u00b7 {ax.length} breakpoints ({ax.storage_type})")
             else:
@@ -1190,9 +1213,11 @@ class Rom3DWidgetCard(WidgetCardBase):
                 b = tracker.binding_for(tbl.id)
                 if b.x_channel:
                     x_parts.append(f"Live channel: {b.x_channel}")
-            self._x_help_btn.setToolTip("\n".join(x_parts))
+            self._x_axis_help_text = "\n".join(x_parts)
+            self._x_help_btn.setToolTip(self._x_axis_help_text)
             self._x_help_btn.show()
         else:
+            self._x_axis_help_text = ""
             self._x_help_btn.hide()
         self._sync_table_canvas_size()
 
@@ -1271,6 +1296,24 @@ class Rom3DWidgetCard(WidgetCardBase):
     def render_tick(self, ctx: WidgetRenderContext) -> None:
         self._ensure_watched()
         self._update_meta()
+        session = self.plugin.session
+        rev = session.revision if session is not None else -1
+        hist_ver = getattr(ctx.controller.history, "version", 0)
+        groups = getattr(ctx.controller, "last_ui_group", 0)
+        sig = (
+            id(session) if session is not None else 0,
+            rev,
+            self.stack.currentIndex(),
+            self._table_id,
+            ctx.theme.name,
+            hist_ver,
+            groups,
+            ctx.controller.data_epoch,
+            getattr(self.plugin, "_compare_view", ""),
+        )
+        if sig == getattr(self, "_last_render_sig", None):
+            return
+        self._last_render_sig = sig
         if self.stack.currentIndex() == 0:
             self.table_canvas.update()
         else:

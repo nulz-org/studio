@@ -22,7 +22,21 @@ from PySide6.QtWidgets import (
 )
 
 from tools.can_dashboard.cli import parse_standard_can_id
-from tools.can_dashboard.settings import DEFAULT_UI_RATE, default_logs_dir, normalize_theme
+from tools.can_dashboard.settings import (
+    DEFAULT_UI_RATE,
+    default_logs_dir,
+    normalize_theme,
+    normalize_ui_scale,
+)
+
+UI_SCALE_OPTIONS: tuple[tuple[str, float], ...] = (
+    ("100% (Default)", 1.0),
+    ("110%", 1.1),
+    ("115%", 1.15),
+    ("125%", 1.25),
+    ("140%", 1.4),
+    ("150%", 1.5),
+)
 
 
 @dataclass(frozen=True)
@@ -37,6 +51,8 @@ class SettingsDialogResult:
     autostart: bool
     record_trc: bool
     ui_rate: int = DEFAULT_UI_RATE
+    ui_scale: float = 1.0
+    sound_effects: bool = True
 
 
 class SettingsDialog(QDialog):
@@ -55,6 +71,8 @@ class SettingsDialog(QDialog):
         autostart: bool,
         record_trc: bool,
         ui_rate: int = DEFAULT_UI_RATE,
+        ui_scale: float = 1.0,
+        sound_effects: bool = True,
         on_preview_theme: Callable[[str], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -88,6 +106,32 @@ class SettingsDialog(QDialog):
         self.fps_check = QCheckBox("Show FPS && frame-time overlay")
         self.fps_check.setChecked(bool(show_fps_overlay))
         app_layout.addWidget(self.fps_check)
+
+        self.sound_check = QCheckBox("Play audio cues (connect, disconnect, stream, record, marker)")
+        self.sound_check.setChecked(bool(sound_effects))
+        app_layout.addWidget(self.sound_check)
+
+        scale_row = QHBoxLayout()
+        scale_row.setSpacing(8)
+        scale_lbl = QLabel("UI Scale:", appearance_box)
+        self.ui_scale_combo = QComboBox(appearance_box)
+        norm_scale = normalize_ui_scale(ui_scale)
+        matched_idx = 0
+        for idx, (lbl, val) in enumerate(UI_SCALE_OPTIONS):
+            self.ui_scale_combo.addItem(lbl, val)
+            if abs(val - norm_scale) < 0.01:
+                matched_idx = idx
+        if abs(float(self.ui_scale_combo.itemData(matched_idx)) - norm_scale) >= 0.01:
+            self.ui_scale_combo.addItem(f"{int(round(norm_scale * 100))}%", norm_scale)
+            matched_idx = self.ui_scale_combo.count() - 1
+        self.ui_scale_combo.setCurrentIndex(matched_idx)
+        scale_hint = QLabel("(applies on restart)", appearance_box)
+        scale_hint.setProperty("role", "muted")
+        scale_row.addWidget(scale_lbl)
+        scale_row.addWidget(self.ui_scale_combo)
+        scale_row.addWidget(scale_hint)
+        scale_row.addStretch(1)
+        app_layout.addLayout(scale_row)
         root.addWidget(appearance_box)
 
         # Recording & Logs (persisted)
@@ -189,6 +233,8 @@ class SettingsDialog(QDialog):
             autostart=self.auto_check.isChecked(),
             record_trc=self.trc_check.isChecked(),
             ui_rate=DEFAULT_UI_RATE,
+            ui_scale=normalize_ui_scale(self.ui_scale_combo.currentData()),
+            sound_effects=self.sound_check.isChecked(),
         )
         self._committed = True
         self.accept()

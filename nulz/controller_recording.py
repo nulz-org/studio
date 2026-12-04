@@ -211,6 +211,8 @@ class _ControllerRecordingMixin:
         detected = self._live_event_detector.observe(elapsed, self.model)
         if detected:
             self.live_events.extend(detected)
+            if len(self.live_events) > 2000:
+                del self.live_events[:-2000]
         if isinstance(self.recorder, AsyncMlgWriter):
             values = capture_row_values(
                 self.recorder.bindings,
@@ -381,8 +383,17 @@ class _ControllerRecordingMixin:
         if self._live_time_origin is None:
             self._live_time_origin = now
         sample_time = max(0.0, now - self._live_time_origin)
+        last_hist = self.history.latest_time
+        need_history = (
+            last_hist is None
+            or sample_time < last_hist
+            or (sample_time - last_hist) >= 0.030
+        )
+        if not need_history and not self._snapshot_listeners:
+            return
         numeric = self._current_numeric_values()
-        self.history.append(sample_time, numeric)
+        if need_history:
+            self.history.append(sample_time, numeric)
         if self._snapshot_listeners:
             self._notify_snapshot_listeners(numeric, sample_time, is_seek=False)
 

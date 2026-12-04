@@ -397,6 +397,44 @@ class FileTest(unittest.TestCase):
             ["settings.json"],
         )
 
+    def test_ui_scale_sound_effects_and_agent_profiles_round_trip(self):
+        path = self.directory / "settings.json"
+        saved = settings.Settings(
+            ui_scale=1.25,
+            sound_effects=False,
+            agent=settings.AgentSettings(
+                engine="codex",
+                model="gpt-5.4",
+                effort="high",
+                desktop_notifications=False,
+                engine_profiles={
+                    "codex": {
+                        "model": "gpt-5.4",
+                        "effort": "high",
+                        "fast": True,
+                        "model_parameters": {},
+                    },
+                    "claude": {
+                        "model": "claude-sonnet-4-6",
+                        "effort": "medium",
+                        "fast": False,
+                        "model_parameters": {},
+                    },
+                },
+            ),
+        )
+        settings.save(path, saved)
+        loaded = settings.load(path)
+        self.assertAlmostEqual(loaded.ui_scale, 1.25)
+        self.assertFalse(loaded.sound_effects)
+        self.assertFalse(loaded.agent.desktop_notifications)
+        self.assertEqual(loaded.agent.engine_profiles["claude"]["model"], "claude-sonnet-4-6")
+        self.assertEqual(loaded.agent.engine_profiles["codex"]["fast"], True)
+        # Out-of-range or invalid ui_scale falls back safely to 1.0.
+        self.assertEqual(settings.normalize_ui_scale("bad"), 1.0)
+        self.assertEqual(settings.normalize_ui_scale(0.5), 1.0)
+        self.assertEqual(settings.normalize_ui_scale(2.5), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

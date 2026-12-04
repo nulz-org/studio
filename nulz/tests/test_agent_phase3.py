@@ -85,6 +85,10 @@ for line in sys.stdin:
             },
         })
     elif method == "thread/start":
+        ap = params.get("approvalPolicy")
+        if ap != "on-request":
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"unknown variant `{ap}`"}})
+            continue
         tid = "thr-codex-1"
         threads.add(tid)
         send({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": tid}}})
@@ -1882,3 +1886,54 @@ def test_session_title_refines_when_topic_moves_past_initial_check(tmp_path: Pat
     finally:
         agent.close()
         server.stop()
+
+
+def test_cli_discovery_windows_helpers_and_unbounded_permission_wait(tmp_path):
+    from tools.can_dashboard.agent import cli_discovery
+
+    assert "opencode-cli" in cli_discovery.ENGINE_BINARIES["opencode"]
+    custom_env = {"PATH": "/custom/bin"}
+    aug = cli_discovery.augmented_path(custom_env)
+    assert "/custom/bin" in aug
+    # Non-Windows returns empty kwargs dict.
+    if sys.platform != "win32":
+        assert cli_discovery.win32_no_window_kwargs() == {}
+
+    # Unbounded permission wait (timeout_s=None) resolves cleanly when cancelled.
+    ctrl = DashboardController(settings_path=tmp_path / "settings.json")
+    bridge = HeadlessWorkbenchBridge(ctrl)
+    server = DashboardMcpServer(
+        bridge,
+        auth=AuthStore(config_dir=tmp_path / "cfg"),
+        port=0,
+        write_runtime_file=False,
+        auto_register_repo_proxies=False,
+    )
+    store = SessionStore(tmp_path / "sessions")
+    agent = ChatAgent(server, store=store)
+    agent.set_interactive_permissions(True)
+    from tools.can_dashboard.agent.engine import ToolPermissionRequest
+
+    results: list[str] = []
+
+    def _waiter() -> None:
+        dec = agent.request_tool_permission(
+            agent.active_session_id,
+            ToolPermissionRequest(
+                tool_name="run_command",
+                title="Test wait without timeout",
+                arguments_preview="echo hi",
+            ),
+            timeout_s=None,
+        )
+        results.append(dec.decision)
+
+    t = threading.Thread(target=_waiter, daemon=True)
+    t.start()
+    time.sleep(0.05)
+    assert t.is_alive()
+    agent.cancel_all_permissions()
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert results == ["deny"]
+    agent.close()

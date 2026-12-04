@@ -119,10 +119,20 @@ class RawBusMonitor:
         self._frames: deque[RawCanFrame] = deque(maxlen=self._capacity)
         self._next_seq = 1
         self._dropped_total = 0
+        self._waiters = 0
+        self._all_frames_until = 0.0
 
     @property
     def capacity(self) -> int:
         return self._capacity
+
+    @property
+    def wants_all_frames(self) -> bool:
+        """True while a consumer actively polls or watches unfiltered raw CAN."""
+        return self._waiters > 0 or time.monotonic() < self._all_frames_until
+
+    def touch_consumer(self, ttl_s: float = 60.0) -> None:
+        self._all_frames_until = max(self._all_frames_until, time.monotonic() + ttl_s)
 
     def clear(self) -> None:
         with self._cond:
@@ -147,31 +157,36 @@ class RawBusMonitor:
         id_set = frozenset(int(v) for v in can_ids) if can_ids is not None else None
         capped = max(1, int(limit))
         deadline = time.monotonic() + max(0.0, float(timeout_s))
+        self.touch_consumer()
         with self._cond:
-            while True:
-                latest = self._next_seq - 1
-                matched = [
-                    frame
-                    for frame in self._frames
-                    if _matches_filter(
-                        frame,
-                        can_ids=id_set,
-                        id_min=None,
-                        id_max=None,
-                        extended=None,
-                        direction=direction,
-                        include_errors=True,
-                        since_seq=since_seq,
-                        payload_prefix=None,
-                    )
-                ]
-                if matched:
-                    selected = matched[:capped]
-                    return selected, selected[-1].seq
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    return [], latest
-                self._cond.wait(timeout=remaining)
+            self._waiters += 1
+            try:
+                while True:
+                    latest = self._next_seq - 1
+                    matched = [
+                        frame
+                        for frame in self._frames
+                        if _matches_filter(
+                            frame,
+                            can_ids=id_set,
+                            id_min=None,
+                            id_max=None,
+                            extended=None,
+                            direction=direction,
+                            include_errors=True,
+                            since_seq=since_seq,
+                            payload_prefix=None,
+                        )
+                    ]
+                    if matched:
+                        selected = matched[:capped]
+                        return selected, selected[-1].seq
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        return [], latest
+                    self._cond.wait(timeout=remaining)
+            finally:
+                self._waiters -= 1
 
     def record_raw(
         self,
@@ -206,7 +221,8 @@ class RawBusMonitor:
             )
             self._next_seq += 1
             self._frames.append(entry)
-            self._cond.notify_all()
+            if self._waiters > 0:
+                self._cond.notify_all()
             return entry
 
     def record_frame(
@@ -240,6 +256,7 @@ class RawBusMonitor:
         payload_prefix: bytes | None = None,
         limit: int = 256,
     ) -> dict[str, Any]:
+        self.touch_consumer()
         capped_limit = max(1, min(MAX_QUERY_FRAMES, int(limit)))
         id_set = frozenset(int(v) for v in can_ids) if can_ids is not None else None
         with self._cond:

@@ -114,7 +114,11 @@ class WidgetEditorDialog(QDialog):
         self.type_combo.currentIndexChanged.connect(self._on_type_changed)
         hdr.addRow("Widget Type", self.type_combo)
 
-        self.title_edit = QLineEdit(widget.title if widget is not None else "")
+        initial_title = widget.title if widget is not None else ""
+        if widget is not None and initial_title:
+            if self._is_auto_title(widget):
+                initial_title = ""
+        self.title_edit = QLineEdit(initial_title)
         self.title_edit.setPlaceholderText("Auto from channel or ROM table")
         hdr.addRow("Title", self.title_edit)
         root.addLayout(hdr)
@@ -394,6 +398,7 @@ class WidgetEditorDialog(QDialog):
         rt_layout.setContentsMargins(0, 0, 0, 0)
         rt_layout.addWidget(QLabel("ROM Table"))
         self.rom_table_combo = QComboBox(self.rom_target_row)
+        self.rom_table_combo.currentIndexChanged.connect(self._update_auto_title_placeholder)
         rt_layout.addWidget(self.rom_table_combo, 1)
         rbox.addWidget(self.rom_target_row)
         self.rom_hint_label = QLabel("")
@@ -484,14 +489,50 @@ class WidgetEditorDialog(QDialog):
         self.bars_min_spin.setEnabled(is_fixed)
         self.bars_max_spin.setEnabled(is_fixed)
 
+    def _is_auto_title(self, widget: WidgetSpec) -> bool:
+        title = (widget.title or "").strip()
+        if not title:
+            return True
+        if widget.type == "timers" and title == "Acceleration Timers":
+            return True
+        if widget.type in ("rom3d", "rom2d"):
+            cur_tid = str(widget.options.get("table_id", ""))
+            for tid, name, _kind in self._rom_tables:
+                if tid == cur_tid and title == name:
+                    return True
+        if widget.ids and title == self._catalog.label_for(widget.ids[0]):
+            return True
+        spec = self._registry.get(widget.type)
+        if spec is not None and title == spec.label:
+            return True
+        return False
+
+    def _compute_auto_title(self) -> str:
+        wtype = self._current_type()
+        w_spec = self._registry.get(wtype)
+        if wtype == "timers":
+            return "Acceleration Timers"
+        if wtype in ("rom3d", "rom2d") and self.rom_table_combo.currentText():
+            return self.rom_table_combo.currentText()
+        if self._selected_ids:
+            return self._catalog.label_for(self._selected_ids[0])
+        return w_spec.label if w_spec is not None else wtype.title()
+
+    def _update_auto_title_placeholder(self) -> None:
+        auto = self._compute_auto_title()
+        self.title_edit.setPlaceholderText(f"Auto: {auto}" if auto else "Auto from channel or ROM table")
+
     def _populate_rom_tables(self, wtype: str) -> None:
         want = "3D" if wtype == "rom3d" else ("2D" if wtype == "rom2d" else "")
+        self.rom_table_combo.blockSignals(True)
         self.rom_table_combo.clear()
         if not want:
+            self.rom_table_combo.blockSignals(False)
             self.rom_target_row.hide()
             self.rom_hint_label.setText(
                 "Displays all scalar, switch, and bitwise calibration parameters from the open ROM."
             )
+            self._update_auto_title_placeholder()
             return
         self.rom_target_row.show()
         matching = [(tid, name) for tid, name, kind in self._rom_tables if kind == want]
@@ -502,6 +543,8 @@ class WidgetEditorDialog(QDialog):
             idx = self.rom_table_combo.findData(cur_tid)
             if idx >= 0:
                 self.rom_table_combo.setCurrentIndex(idx)
+        self.rom_table_combo.blockSignals(False)
+        self._update_auto_title_placeholder()
         if matching:
             self.rom_hint_label.setText(f"{len(matching)} {want} table(s) available in the open ROM.")
         else:
@@ -777,14 +820,7 @@ class WidgetEditorDialog(QDialog):
             return
         title = self.title_edit.text().strip()
         if not title:
-            if wtype == "timers":
-                title = "Acceleration Timers"
-            elif wtype in ("rom3d", "rom2d") and self.rom_table_combo.currentText():
-                title = self.rom_table_combo.currentText()
-            elif self._selected_ids:
-                title = self._catalog.label_for(self._selected_ids[0])
-            else:
-                title = w_spec.label if w_spec is not None else wtype.title()
+            title = "" if wtype in ("rom3d", "rom2d") else self._compute_auto_title()
 
         options: dict = {}
         if self._alerts:

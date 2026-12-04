@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import os
 import signal
 import sys
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
 from tools.can_dashboard import PRODUCT_NAME, __version__
 from tools.can_dashboard import cli as dashboard_cli
 from tools.can_dashboard import logfile as dashboard_log
+from tools.can_dashboard import settings as dashboard_settings
 from tools.can_dashboard.qt_ui.agent import install_agent_plugin
 from tools.can_dashboard.qt_ui.rom import install_rom_plugin
 from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
@@ -48,6 +50,19 @@ def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
     app = QApplication.instance()
     owns_app = app is None
     if app is None:
+        if "QT_SCALE_FACTOR" not in os.environ:
+            try:
+                loaded_scale = dashboard_settings.load(plan.settings).ui_scale
+                if abs(loaded_scale - 1.0) >= 0.01:
+                    os.environ["QT_SCALE_FACTOR"] = f"{loaded_scale:.2f}"
+            except Exception:
+                pass
+        try:
+            QApplication.setHighDpiScaleFactorRoundingPolicy(
+                Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+            )
+        except Exception:
+            pass
         app = QApplication([sys.argv[0]])
     app.setApplicationName(PRODUCT_NAME)
     app.setApplicationVersion(__version__)

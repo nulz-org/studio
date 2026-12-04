@@ -75,6 +75,24 @@ class ControllerTransportAndPageTest(unittest.TestCase):
         self.assertEqual(stream_commands, ["stop"])
         self.assertEqual(control_statuses[-1], "Control: telemetry START sent on 0x6F1")
 
+    def test_live_stream_auto_syncs_play_stop_command_on_connect_and_timeout(self):
+        ctrl, clock, _src, _ctl, stream_commands = self.make_controller()
+        emit = ctrl.allocate_source_port()
+        emit(sources.SourceStatus("connected", "PCAN_USBBUS1"))
+        self.assertEqual(ctrl.stream_command, "start")
+        gen = model.DemoGenerator(ctrl.model.can_id)
+        t0 = clock.monotonic()
+        for frame in gen.group(1, 0.0):
+            emit(model.FrameRecord(frame.arbitration_id, frame.data, t0, t0))
+        ctrl.pump()
+        self.assertEqual(ctrl.stream_command, "stop")
+        self.assertEqual(stream_commands[-1], "stop")
+        # Once stream stops flowing past timeout, stream_command resets back to start.
+        clock.advance(2.0)
+        ctrl.snapshot(clock.monotonic())
+        self.assertEqual(ctrl.stream_command, "start")
+        self.assertEqual(stream_commands[-1], "start")
+
     def test_autostart_face_tracks_enabled_and_saved_bits(self):
         ctrl, _clock, _src, _ctl, _stream = self.make_controller()
         ctrl.control_requests = queue.Queue(maxsize=8)

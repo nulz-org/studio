@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -130,6 +131,7 @@ class VirtualsDialog(QDialog):
         per_row = 5
         for idx, (caption, snippet) in enumerate(OPERATOR_CHIPS):
             chip = QPushButton(caption)
+            chip.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
             chip.setFixedHeight(22)
             chip.setStyleSheet("padding: 1px 6px; font-size: 11px;")
             chip.clicked.connect(lambda _c=False, sn=snippet: self._insert_snippet(sn))
@@ -143,6 +145,7 @@ class VirtualsDialog(QDialog):
         fn_hint.setProperty("role", "muted")
         rbox.addWidget(fn_hint)
         self.formula_edit = QTextEdit()
+        self.formula_edit.setTabChangesFocus(True)
         self.formula_edit.setMaximumHeight(90)
         self.formula_edit.setPlaceholderText("e.g. (mafb1 + mafb2) / 2")
         rbox.addWidget(self.formula_edit)

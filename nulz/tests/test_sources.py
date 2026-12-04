@@ -1490,9 +1490,37 @@ class CalibrationReadTest(unittest.TestCase):
         self.receive("22 00 00 00 00 00 00 00")
         self.assertEqual(self.events, [sources.EcuIdentity(2, ("1JK08A",))])
 
+    def test_nissan_1a_81_fallback_recovers_after_obd09_nrc(self):
+        self.identify()
+        self.assertEqual(self.bus.send.call_count, 1)
+        # JDM JK08A rejects OBD 09 04 with NRC 0x12.
+        self.receive("03 7F 09 12 00 00 00 00")
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.bus.send.call_count, 2)
+        fallback = self.bus.send.call_args.args[0]
+        self.assertEqual((fallback.arbitration_id, fallback.data), (0x7E0, sources.NISSAN_ECUID_REQUEST))
+        # Single-frame Nissan 0x1A 0x81 response carrying "1JK08A".
+        self.receive("07 5A 31 4A 4B 30 38 41")
+        self.assertEqual(self.events, [sources.EcuIdentity(2, ("1JK08A",))])
+
+    def test_nissan_1a_81_fallback_runs_after_obd09_phase_timeout(self):
+        self.identify()
+        self.now += sources.CALIBRATION_OBD_PHASE_TIMEOUT
+        self.receive(None)
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.bus.send.call_count, 2)
+        fallback = self.bus.send.call_args.args[0]
+        self.assertEqual((fallback.arbitration_id, fallback.data), (0x7E0, sources.NISSAN_ECUID_REQUEST))
+        # Multi-frame Nissan 0x1A 0x81 response with echoed LID 0x81 ("1ND0A").
+        self.receive("10 08 5A 81 31 4E 44 30")
+        self.assertEqual(self.bus.send.call_count, 3)
+        self.receive("21 41 00 00 00 00 00 00")
+        self.assertEqual(self.events, [sources.EcuIdentity(2, ("1ND0A",))])
+
     def test_timeout_negative_response_and_bad_sequence_leave_identity_unavailable(self):
         self.identify()
         self.receive("03 7F 09 11 00 00 00 00")
+        self.receive("03 7F 1A 11 00 00 00 00")
         self.identify()
         self.receive("10 13 49 04 01 31 4A 4B")
         self.receive("22 00 00 00 00 00 00 00")
@@ -1605,6 +1633,64 @@ class PcanBurstThroughputTest(unittest.TestCase):
         self.assertEqual(len(frames), 1)
         self.assertEqual(statuses[-1].state, "error")
         self.assertIn("burst recv failed", statuses[-1].detail)
+
+    def test_transient_pcan_overrun_error_does_not_disconnect(self):
+        stop = threading.Event()
+        inbox = dashboard_inbox.Inbox(frame_limit=100)
+        port = inbox.producer(dashboard_inbox.Origin("source", 1, generation=1))
+
+        class TransientOverrunBus:
+            def __init__(self, **_kwargs):
+                self.calls = 0
+
+            def recv(self, timeout):
+                self.calls += 1
+                if self.calls == 1:
+                    return model.FrameRecord(0x180, b"\x11" * 8, 1.0)
+                if self.calls == 2:
+                    raise RuntimeError("PCAN_ERROR_QOVERRUN: receive queue overrun")
+                if self.calls == 3:
+                    return model.FrameRecord(0x180, b"\x22" * 8, 1.01)
+                stop.set()
+                return None
+
+            def shutdown(self):
+                pass
+
+        fake_can = types.SimpleNamespace(
+            Bus=TransientOverrunBus,
+            BusState=types.SimpleNamespace(PASSIVE="passive", ACTIVE="active"),
+        )
+        with mock.patch.dict(sys.modules, {"can": fake_can}):
+            sources.run_pcan(sources.PcanConfiguration(), stop, port)
+
+        events = []
+        while True:
+            pulled = inbox.try_pop()
+            if pulled.kind != "item":
+                break
+            events.append(pulled.envelope.event)
+        frames = [e for e in events if isinstance(e, model.FrameRecord)]
+        statuses = [e for e in events if isinstance(e, sources.SourceStatus)]
+        self.assertEqual([f.data[0] for f in frames], [0x11, 0x22])
+        self.assertEqual(statuses[-1].state, "stopped")
+
+    def test_frame_clock_tolerates_micro_jitter_and_zero_timestamp_error_frame(self):
+        clock = model.FrameClock(10.0)
+        f1 = model.FrameRecord(0x6F0, bytes(8), timestamp=100.000, received_monotonic=10.500)
+        f_err = model.FrameRecord(
+            0x000, bytes(4), timestamp=0.0, received_monotonic=10.505, is_error_frame=True
+        )
+        f_jitter = model.FrameRecord(0x6F0, bytes(8), timestamp=99.999, received_monotonic=10.510)
+        f2 = model.FrameRecord(0x6F0, bytes(8), timestamp=100.010, received_monotonic=10.520)
+
+        t1 = clock.elapsed(f1, 10.500)
+        te = clock.elapsed(f_err, 10.505)
+        tj = clock.elapsed(f_jitter, 10.510)
+        t2 = clock.elapsed(f2, 10.520)
+        self.assertTrue(clock.source_clock)
+        self.assertEqual([t1, te, tj, t2], sorted([t1, te, tj, t2]))
+        self.assertAlmostEqual(t2 - tj, 0.010)
 
 
 if __name__ == "__main__":

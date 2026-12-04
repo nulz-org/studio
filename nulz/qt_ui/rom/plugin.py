@@ -967,13 +967,18 @@ class RomWorkbenchPlugin:
         if self.session is None:
             self.rom_toggle_btn.setText("ROM")
             self.status_pill.setText("ROM: None")
+            self.status_pill.setToolTip("No ROM image loaded (click to open ROM)")
             self.status_pill.setStyleSheet("")
             self.window._sync_menu_states(force=True)
             return
         rid = self.session.definition.rom_id.xmlid
+        fname = self.session.source_path.name if self.session.source_path is not None else ""
+        short_fname = (fname[:22] + "...") if len(fname) > 25 else fname
         mod_n = self.session.total_modified_cells()
         self.rom_toggle_btn.setText(f"ROM *{mod_n}" if mod_n > 0 else "ROM")
         parts = [f"ROM {rid}"]
+        if short_fname:
+            parts.append(short_fname)
         if mod_n > 0:
             parts.append(f"*{mod_n}")
         if self.session.compare_bytes is not None:
@@ -981,6 +986,14 @@ class RomWorkbenchPlugin:
         if self.session.warnings:
             parts.append("WARN")
         self.status_pill.setText(" · ".join(parts))
+        tip_lines = [f"ROM: {rid}"]
+        if self.session.source_path is not None:
+            tip_lines.append(f"File: {self.session.source_path}")
+        if mod_n > 0:
+            tip_lines.append(f"Modified cells: {mod_n}")
+        if self.session.compare_path is not None:
+            tip_lines.append(f"Compare: {self.session.compare_path}")
+        self.status_pill.setToolTip("\n".join(tip_lines))
         accent = t.amber if (self.session.warnings or mod_n > 0) else t.text
         border = t.amber if (self.session.warnings or mod_n > 0) else t.line
         self.status_pill.setStyleSheet(

@@ -682,7 +682,7 @@ class WorkspaceArea(QWidget):
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         title.setStyleSheet("font-size: 16px; font-weight: 600;")
         desc = QLabel(
-            "Load the built-in VQ HR Standard preset or create a blank tab to place telemetry widgets."
+            "Load the built-in VQ HR Standard session or create a blank tab to place telemetry widgets."
         )
         desc.setProperty("role", "muted")
         desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -692,7 +692,7 @@ class WorkspaceArea(QWidget):
         btn_row = QHBoxLayout()
         btn_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
         btn_row.setSpacing(8)
-        self.load_preset_btn = QPushButton("Load Preset...")
+        self.load_preset_btn = QPushButton("Load Session...")
         self.load_preset_btn.setProperty("accent", "true")
         self.load_preset_btn.clicked.connect(self.load_preset_requested.emit)
         self.empty_new_tab_btn = QPushButton("New Tab")

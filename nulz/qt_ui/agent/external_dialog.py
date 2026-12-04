@@ -112,6 +112,7 @@ class ExternalAgentDialog(QDialog):
 
         self.snippet_view = QPlainTextEdit(self)
         self.snippet_view.setReadOnly(True)
+        self.snippet_view.setTabChangesFocus(True)
         self.snippet_view.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 12px;")
         root.addWidget(self.snippet_view, 1)
 

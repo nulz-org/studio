@@ -21,7 +21,25 @@ from tools.can_dashboard.raw_log import BusRecording
 from tools.logs.can_telemetry_schema import PAGE_COMMANDS
 
 # Maximum ready frames drained per blocking recv() turn in the PCAN reader.
-PCAN_RECV_BURST = 64
+PCAN_RECV_BURST = 256
+# Transient PCAN-Basic status errors that should not tear down an active session.
+_TRANSIENT_PCAN_MARKERS = (
+    "QOVERRUN",
+    "OVERRUN",
+    "BUSLIGHT",
+    "BUSHEAVY",
+    "BUSPASSIVE",
+    "QXMTFULL",
+    "XMTFULL",
+    "QRCVEMPTY",
+    "BUSWARNING",
+)
+_MAX_CONSECUTIVE_TRANSIENT_ERRORS = 50
+
+
+def _is_transient_pcan_error(error: Exception) -> bool:
+    text = str(error).upper()
+    return any(marker in text for marker in _TRANSIENT_PCAN_MARKERS)
 
 
 # The application owns one PCAN source, including its asynchronous cleanup.
@@ -29,7 +47,9 @@ _PCAN_SESSION = threading.Lock()
 CALIBRATION_REQUEST_ID = 0x7E0
 CALIBRATION_RESPONSE_ID = 0x7E8
 CALIBRATION_REQUEST = bytes.fromhex("02 09 04 00 00 00 00 00")
+NISSAN_ECUID_REQUEST = bytes.fromhex("02 1A 81 00 00 00 00 00")
 CALIBRATION_FLOW_CONTROL = bytes.fromhex("30 00 00 00 00 00 00 00")
+CALIBRATION_OBD_PHASE_TIMEOUT = 0.5
 CALIBRATION_TIMEOUT = 1.0
 IDENTIFY_ECU = "identify-ecu"
 
@@ -83,22 +103,64 @@ class GateHolder:
         self.value = value
 
 
-class CalibrationRead:
-    """Receive the engine ECU's ISO-TP response to OBD service 09 PID 04."""
+class _FallbackToNissan1A(Exception):
+    """Signal that OBD 09 04 was rejected and 0x1A 0x81 should be tried."""
 
-    def __init__(self, run, deadline, *, request_id: int | None = None):
+
+def _decode_nissan_ecuid(raw: bytes) -> str:
+    payload = raw[1:] if raw.startswith(b"\x81") and len(raw) >= 5 else raw
+    trimmed = payload.rstrip(b"\x00 ")
+    if len(trimmed) < 4 or any(byte <= 0x20 or byte >= 0x7F for byte in trimmed):
+        raise ValueError("ECU returned invalid 0x1A 0x81 identity")
+    return trimmed.decode("ascii")
+
+
+class CalibrationRead:
+    """Receive the engine ECU's calibration ID via OBD 09 04 with Nissan 1A 81 fallback."""
+
+    def __init__(
+        self,
+        run,
+        deadline,
+        *,
+        request_id: int | None = None,
+        fallback_deadline: float | None = None,
+    ):
         self.run = run
         self.deadline = deadline
+        self.fallback_deadline = fallback_deadline
         self.request_id = request_id
+        self.mode = "obd09"
         self.length = 0
         self.payload = bytearray()
         self.sequence = 1
+        self.obd_reason: str | None = None
+
+    def switch_to_nissan1a(self, now: float, reason: str) -> bytes:
+        self.mode = "nissan1a"
+        self.obd_reason = reason
+        self.length = 0
+        self.payload.clear()
+        self.sequence = 1
+        self.fallback_deadline = None
+        self.deadline = max(self.deadline, now + CALIBRATION_OBD_PHASE_TIMEOUT)
+        return NISSAN_ECUID_REQUEST
 
     def receive(self, data):
         """Return (flow control needed, completed calibration IDs)."""
         if len(data) != 8:
             raise ValueError("invalid calibration response length")
+        if self.mode == "nissan1a":
+            return self._receive_nissan1a(data)
         if not self.length:
+            pci_len = data[0] & 0x0F
+            if (
+                data[0] >> 4 == 0
+                and 3 <= pci_len <= 7
+                and data[1] == 0x7F
+                and data[2] == 0x09
+            ):
+                raise _FallbackToNissan1A(f"OBD 09 04 NRC 0x{data[3]:02X}")
             length = (data[0] & 0x0F) << 8 | data[1]
             count = data[4]
             if (data[0] >> 4 != 1 or data[2:4] != b"\x49\x04" or not count
@@ -117,6 +179,34 @@ class CalibrationRead:
             self.payload[offset:offset + 16].rstrip(b"\0").decode("ascii")
             for offset in range(3, self.length, 16)
         )
+
+    def _receive_nissan1a(self, data):
+        if not self.length:
+            pci_type = data[0] >> 4
+            if pci_type == 0:
+                length = data[0] & 0x0F
+                if 3 <= length <= 7 and data[1] == 0x7F and data[2] == 0x1A:
+                    raise ValueError(f"ECU rejected 0x1A 0x81 (NRC 0x{data[3]:02X})")
+                if 2 <= length <= 7 and data[1] == 0x5A:
+                    ecuid = _decode_nissan_ecuid(bytes(data[2:1 + length]))
+                    return False, (ecuid,)
+                raise ValueError("ECU did not return calibration IDs")
+            if pci_type == 1:
+                length = ((data[0] & 0x0F) << 8) | data[1]
+                if data[2] != 0x5A or length < 2 or length > 64:
+                    raise ValueError("ECU did not return calibration IDs")
+                self.length = length
+                self.payload.extend(data[2:])
+                return True, None
+            raise ValueError("ECU did not return calibration IDs")
+        if data[0] != (0x20 | self.sequence):
+            raise ValueError("invalid calibration response sequence")
+        self.sequence = (self.sequence + 1) & 0x0F
+        self.payload.extend(data[1:1 + min(7, self.length - len(self.payload))])
+        if len(self.payload) < self.length:
+            return False, None
+        ecuid = _decode_nissan_ecuid(bytes(self.payload[1:self.length]))
+        return False, (ecuid,)
 
 
 @dataclass(frozen=True)
@@ -453,6 +543,7 @@ def _send_control_requests(
                     request.identity_run,
                     sent_at + CALIBRATION_TIMEOUT,
                     request_id=request.request_id,
+                    fallback_deadline=sent_at + CALIBRATION_OBD_PHASE_TIMEOUT,
                 )
                 continue
             can_fmt = f"0x{request.can_id:08X}" if request.is_extended_id else f"0x{request.can_id:03X}"
@@ -478,13 +569,35 @@ def _read_calibration(bus, can_module, frame, emit, pacing):
     read = pacing.calibration_read
     if read is None:
         return
-    if pacing.clock() >= read.deadline:
+    now = pacing.clock()
+    if now >= read.deadline:
         pacing.calibration_read = None
         emit(EcuIdentity(
             read.run,
             request_id=read.request_id,
-            reason="timeout",
+            reason=f"timeout ({read.obd_reason})" if read.obd_reason else "timeout",
         ))
+        return
+    if (
+        read.mode == "obd09"
+        and not read.length
+        and read.fallback_deadline is not None
+        and now >= read.fallback_deadline
+    ):
+        payload = read.switch_to_nissan1a(now, "OBD 09 04 timeout")
+        try:
+            bus.send(can_module.Message(
+                arbitration_id=CALIBRATION_REQUEST_ID,
+                data=payload,
+                is_extended_id=False,
+            ), timeout=0.1)
+        except Exception as error:
+            pacing.calibration_read = None
+            emit(EcuIdentity(
+                read.run,
+                request_id=read.request_id,
+                reason=f"0x1A 0x81 fallback send failed: {error}",
+            ))
         return
     if (frame is None or frame.arbitration_id != CALIBRATION_RESPONSE_ID
             or frame.is_extended_id or frame.is_error_frame or frame.is_remote_frame):
@@ -498,9 +611,21 @@ def _read_calibration(bus, can_module, frame, emit, pacing):
                 data=CALIBRATION_FLOW_CONTROL,
                 is_extended_id=False,
             ), timeout=0.1)
+    except _FallbackToNissan1A as fallback:
+        payload = read.switch_to_nissan1a(now, str(fallback))
+        try:
+            bus.send(can_module.Message(
+                arbitration_id=CALIBRATION_REQUEST_ID,
+                data=payload,
+                is_extended_id=False,
+            ), timeout=0.1)
+            return
+        except Exception as error:
+            ids = ()
+            reason = f"{fallback}; 0x1A 0x81 send failed: {error}"
     except (ValueError, can_module.CanError) as error:
         ids = ()
-        reason = str(error)
+        reason = f"{read.obd_reason}; {error}" if read.obd_reason else str(error)
     if ids is not None:
         pacing.calibration_read = None
         emit(EcuIdentity(
@@ -599,13 +724,26 @@ def _run_pcan(
 
     mode = "listen-only" if config.listen_only else "active/ACK"
     terminal_error = None
+    consecutive_transient = 0
     pacing = ControlPacing()
     capture_owner = getattr(capture, "__self__", None)
-    bus_recording = (
+    direct_bus_recording = (
         capture_owner
         if isinstance(capture_owner, BusRecording)
         and getattr(capture, "__func__", None) is BusRecording.capture
         else None
+    )
+    attached_bus_recording = getattr(capture, "bus_recording", None)
+    attached_raw_monitor = getattr(capture, "raw_bus_monitor", None)
+    capture_accepts_stamp = bool(getattr(capture, "accepts_stamp", False))
+    bus_recording = (
+        direct_bus_recording
+        if direct_bus_recording is not None
+        else (
+            attached_bus_recording
+            if isinstance(attached_bus_recording, BusRecording)
+            else None
+        )
     )
     post_frames = getattr(emit, "post_frames", None)
     tx_observer = getattr(capture, "record_tx", None)
@@ -632,7 +770,12 @@ def _run_pcan(
             )
             try:
                 message = recv_bus(timeout=pacing.wait(0.1))
+                consecutive_transient = 0
             except Exception as error:
+                if _is_transient_pcan_error(error):
+                    consecutive_transient += 1
+                    if consecutive_transient < _MAX_CONSECUTIVE_TRANSIENT_ERRORS:
+                        continue
                 terminal_error = f"PCAN receive failed: {error}"
                 break
             if message is None:
@@ -640,16 +783,23 @@ def _run_pcan(
                     _read_calibration(bus, can, None, emit, pacing)
                 continue
             burst_count = 0
+            trc_active = bus_recording is not None and bus_recording.clock is not None
+            raw_monitor_all = (
+                attached_raw_monitor is not None
+                and attached_raw_monitor.wants_all_frames
+            )
+            can_skip_unwanted = (
+                capture is None
+                or direct_bus_recording is not None
+                or attached_bus_recording is not None
+            ) and not trc_active and not raw_monitor_all
             while message is not None:
                 is_err = message.is_error_frame
                 is_ext = message.is_extended_id
                 arb_id = message.arbitration_id
                 wanted = is_err or (not is_ext and arb_id in data_ids)
                 cal_active = pacing.calibration_read is not None
-                raw_inactive = capture is None or (
-                    bus_recording is not None and bus_recording.clock is None
-                )
-                if raw_inactive and not wanted and (
+                if can_skip_unwanted and not wanted and (
                     not cal_active or arb_id != CALIBRATION_RESPONSE_ID
                 ):
                     pass
@@ -671,11 +821,14 @@ def _run_pcan(
                             post_frames(batch)
                             batch.clear()
                         _read_calibration(bus, can, frame, emit, pacing)
-                    if bus_recording is not None:
-                        if bus_recording.clock is not None:
-                            frame = bus_recording.capture(frame, stamp=wanted)
+                    if direct_bus_recording is not None:
+                        if direct_bus_recording.clock is not None:
+                            frame = direct_bus_recording.capture(frame, stamp=wanted)
                     elif capture is not None:
-                        frame = capture(frame)
+                        if capture_accepts_stamp:
+                            frame = capture(frame, stamp=wanted)
+                        else:
+                            frame = capture(frame)
                     if wanted:
                         if post_frames is not None:
                             batch.append(frame)
@@ -693,7 +846,13 @@ def _run_pcan(
                     break
                 try:
                     message = recv_bus(timeout=0.0)
+                    consecutive_transient = 0
                 except Exception as error:
+                    if _is_transient_pcan_error(error):
+                        consecutive_transient += 1
+                        if consecutive_transient < _MAX_CONSECUTIVE_TRANSIENT_ERRORS:
+                            message = None
+                            break
                     terminal_error = f"PCAN receive failed: {error}"
                     message = None
                     break

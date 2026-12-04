@@ -27,9 +27,79 @@ ENGINE_BINARIES: dict[str, tuple[str, ...]] = {
     "claude": ("claude",),
     "antigravity": ("agy",),
     "cursor": ("cursor-agent", "agent"),
-    "opencode": ("opencode",),
+    "opencode": ("opencode", "opencode-cli"),
     "kimi": ("kimi",),
 }
+
+
+def _windows_engine_candidates(
+    engine: str, env: Mapping[str, str]
+) -> tuple[Path, ...]:
+    """Known Windows desktop/standalone CLI locations when not on PATH."""
+    local_app = env.get("LOCALAPPDATA", "").strip()
+    app_data = env.get("APPDATA", "").strip()
+    user_profile = env.get("USERPROFILE", "").strip()
+    home = Path(user_profile) if user_profile else Path.home()
+    out: list[Path] = []
+    if engine == "antigravity":
+        if local_app:
+            out.append(Path(local_app) / "agy" / "bin" / "agy.exe")
+            out.append(Path(local_app) / "Programs" / "Antigravity" / "bin" / "agy.cmd")
+            out.append(Path(local_app) / "Programs" / "Antigravity" / "bin" / "agy.exe")
+    elif engine == "opencode":
+        if local_app:
+            out.append(
+                Path(local_app) / "Programs" / "ai.opencode.desktop" / "resources" / "opencode-cli.exe"
+            )
+            out.append(
+                Path(local_app) / "Programs" / "OpenCode" / "resources" / "opencode-cli.exe"
+            )
+        if app_data:
+            cli_root = Path(app_data) / "ai.opencode.desktop" / "cli"
+            if cli_root.is_dir():
+                for child in sorted(cli_root.iterdir(), reverse=True):
+                    out.append(child / "opencode-cli.exe")
+        out.append(home / ".opencode" / "bin" / "opencode.exe")
+    elif engine == "codex":
+        if local_app:
+            out.append(Path(local_app) / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe")
+            out.append(Path(local_app) / "Programs" / "Codex" / "bin" / "codex.exe")
+        if app_data:
+            out.append(Path(app_data) / "npm" / "codex.cmd")
+    elif engine == "claude":
+        out.append(home / ".local" / "bin" / "claude.exe")
+        if local_app:
+            out.append(Path(local_app) / "Programs" / "claude-code" / "claude.exe")
+        if app_data:
+            out.append(Path(app_data) / "npm" / "claude.cmd")
+    elif engine == "cursor":
+        if local_app:
+            out.append(
+                Path(local_app) / "Programs" / "cursor" / "resources" / "app" / "bin" / "cursor-agent.cmd"
+            )
+            out.append(Path(local_app) / "cursor-agent" / "cursor-agent.exe")
+    elif engine == "kimi":
+        out.append(home / ".local" / "bin" / "kimi.exe")
+        if local_app:
+            out.append(Path(local_app) / "Programs" / "kimi" / "kimi.exe")
+    return tuple(out)
+
+
+def win32_no_window_kwargs(*, new_process_group: bool = False) -> dict[str, object]:
+    """Subprocess kwargs that prevent console windows flashing on Windows."""
+    if sys.platform != "win32":
+        return {}
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if new_process_group:
+        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    kwargs: dict[str, object] = {"creationflags": flags}
+    startupinfo_cls = getattr(subprocess, "STARTUPINFO", None)
+    if startupinfo_cls is not None:
+        si = startupinfo_cls()
+        si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0)
+        si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+        kwargs["startupinfo"] = si
+    return kwargs
 
 _LOGIN_PATH_LOCK = threading.Lock()
 _LOGIN_PATH_CACHE: str | None = None
@@ -73,17 +143,29 @@ def augmented_path(base_env: Mapping[str, str] | None = None) -> str:
             seen.add(path_str)
             parts.append(path_str)
 
-    home = Path.home()
+    user_profile = env.get("USERPROFILE", "").strip()
+    home = Path(user_profile) if (sys.platform == "win32" and user_profile) else Path.home()
     if sys.platform == "win32":
-        local_app = os.environ.get("LOCALAPPDATA")
-        app_data = os.environ.get("APPDATA")
+        local_app = env.get("LOCALAPPDATA", "").strip()
+        app_data = env.get("APPDATA", "").strip()
+        prog_files = env.get("ProgramFiles", "").strip()
         if app_data:
             _add(str(Path(app_data) / "npm"))
         if local_app:
+            _add(str(Path(local_app) / "agy" / "bin"))
+            _add(str(Path(local_app) / "Programs" / "OpenAI" / "Codex" / "bin"))
+            _add(str(Path(local_app) / "Programs" / "ai.opencode.desktop" / "resources"))
+            _add(str(Path(local_app) / "Programs" / "Antigravity" / "bin"))
+            _add(str(Path(local_app) / "Programs" / "cursor" / "resources" / "app" / "bin"))
             _add(str(Path(local_app) / "Programs"))
             _add(str(Path(local_app) / "Microsoft" / "WinGet" / "Links"))
+        if prog_files:
+            _add(str(Path(prog_files) / "nodejs"))
         _add(str(home / ".local" / "bin"))
         _add(str(home / ".cargo" / "bin"))
+        _add(str(home / ".bun" / "bin"))
+        _add(str(home / ".opencode" / "bin"))
+        _add(str(home / "scoop" / "shims"))
     else:
         login_path = _read_macos_login_path()
         if login_path:
@@ -145,6 +227,10 @@ def resolve_engine_binary(
                 found_ext = shutil.which(name + ext, path=search_path)
                 if found_ext:
                     return found_ext
+    if sys.platform == "win32":
+        for candidate_path in _windows_engine_candidates(engine, source_env):
+            if candidate_path.is_file():
+                return str(candidate_path)
     return None
 
 
@@ -188,10 +274,7 @@ def spawn_cli_process(
         "env": dict(env) if env is not None else build_subprocess_env(),
     }
     if sys.platform == "win32":
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-        )
-        kwargs["creationflags"] = creationflags
+        kwargs.update(win32_no_window_kwargs(new_process_group=True))
     else:
         kwargs["start_new_session"] = True
     return subprocess.Popen(list(cmd), **kwargs)  # type: ignore[arg-type]
@@ -212,6 +295,7 @@ def terminate_process_tree(
                 capture_output=True,
                 timeout=3.0,
                 check=False,
+                **win32_no_window_kwargs(),  # type: ignore[arg-type]
             )
         except (OSError, subprocess.TimeoutExpired):
             try:

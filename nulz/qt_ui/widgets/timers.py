@@ -105,10 +105,19 @@ class AccelTimersWidgetCard(WidgetCardBase):
         ctx.controller.ensure_timer_ranges([(tr.from_kph, tr.to_kph) for tr in ranges])
 
         spd = ctx.controller.metric_value("vehicle_speed_kmh")
-        if isinstance(spd, (int, float)):
-            self._speed_label.setText(f"VEHICLE SPEED: {spd:.1f} km/h")
-        else:
-            self._speed_label.setText("VEHICLE SPEED: -- km/h")
+        spd_text = (
+            f"VEHICLE SPEED: {spd:.1f} km/h"
+            if isinstance(spd, (int, float))
+            else "VEHICLE SPEED: -- km/h"
+        )
+        if spd_text != getattr(self, "_last_speed_text", None):
+            self._last_speed_text = spd_text
+            self._speed_label.setText(spd_text)
+
+        cache = getattr(self, "_row_render_cache", None)
+        if cache is None:
+            cache = {}
+            self._row_render_cache = cache
 
         accel = ctx.controller.model.drive.acceleration
         t = ctx.theme
@@ -125,17 +134,26 @@ class AccelTimersWidgetCard(WidgetCardBase):
             state = run.state.upper()
             if state == "RUNNING":
                 elapsed = run.elapsed()
-                state_lbl.setText(f"RUNNING {elapsed:.2f}s" if elapsed is not None else "RUNNING")
+                state_txt = f"RUNNING {elapsed:.2f}s" if elapsed is not None else "RUNNING"
                 col = t.green
             elif state == "ARMED":
-                state_lbl.setText("ARMED")
+                state_txt = "ARMED"
                 col = t.cyan
             else:
-                state_lbl.setText("IDLE")
+                state_txt = "IDLE"
                 col = t.muted
-            state_lbl.setStyleSheet(
-                f"color: {col}; border: 1px solid {col}; border-radius: 3px; "
-                f"padding: 1px 5px; font-size: 10px; font-weight: 600;"
-            )
-            last_lbl.setText(f"{run.last.seconds:.2f} s" if run.last is not None else "--")
-            best_lbl.setText(f"{run.best.seconds:.2f} s" if run.best is not None else "--")
+            last_txt = f"{run.last.seconds:.2f} s" if run.last is not None else "--"
+            best_txt = f"{run.best.seconds:.2f} s" if run.best is not None else "--"
+            prev = cache.get(rname)
+            if prev is None or prev[0] != state_txt:
+                state_lbl.setText(state_txt)
+            if prev is None or prev[1] != col:
+                state_lbl.setStyleSheet(
+                    f"color: {col}; border: 1px solid {col}; border-radius: 3px; "
+                    f"padding: 1px 5px; font-size: 10px; font-weight: 600;"
+                )
+            if prev is None or prev[2] != last_txt:
+                last_lbl.setText(last_txt)
+            if prev is None or prev[3] != best_txt:
+                best_lbl.setText(best_txt)
+            cache[rname] = (state_txt, col, last_txt, best_txt)

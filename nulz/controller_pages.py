@@ -223,11 +223,13 @@ class _ControllerPageControlMixin:
         rom = identified_rom(self.configuration_frames, identity.calibration_ids)
         if rom is None:
             detail = ", ".join(identity.calibration_ids)
-            self.set_control_status(
-                f"Control error: no page configurations match ECU calibration {detail}"
-                if detail
-                else "Control error: ECU calibration identity unavailable"
-            )
+            if detail:
+                status_text = f"Control error: no page configurations match ECU calibration {detail}"
+            elif identity.reason:
+                status_text = f"Control error: ECU calibration identity unavailable ({identity.reason})"
+            else:
+                status_text = "Control error: ECU calibration identity unavailable"
+            self.set_control_status(status_text)
             return
         self.page_rom = rom
         self.page_identity_valid = threading.Event()

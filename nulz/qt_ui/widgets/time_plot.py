@@ -212,8 +212,17 @@ class _TimePlotCanvas(QWidget):
         if self._static_pixmap is not None and self._static_key == static_key:
             return self._static_pixmap
 
-        pm = QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
-        pm.setDevicePixelRatio(dpr)
+        pw = max(1, int(round(w * dpr)))
+        ph = max(1, int(round(h * dpr)))
+        pm = self._static_pixmap
+        if (
+            pm is None
+            or pm.width() != pw
+            or pm.height() != ph
+            or round(pm.devicePixelRatio(), 2) != round(dpr, 2)
+        ):
+            pm = QPixmap(pw, ph)
+            pm.setDevicePixelRatio(dpr)
         pm.fill(QColor(t.cell))
 
         painter = QPainter(pm)
@@ -834,7 +843,11 @@ class TimePlotWidgetCard(WidgetCardBase):
         ):
             return
         if hist_ver is None or win_key != self._last_win_key or self._cached_window is None:
-            self._cached_window = ctx.controller.series_window(all_keys, window_seconds=window_s)
+            canvas_w = max(160, self._canvas.width())
+            max_pts = max(160, min(1200, canvas_w * 2))
+            self._cached_window = ctx.controller.series_window(
+                all_keys, window_seconds=window_s, max_points=max_pts
+            )
             self._last_win_key = win_key
         self._last_refresh_at = now_mono
         window = self._cached_window

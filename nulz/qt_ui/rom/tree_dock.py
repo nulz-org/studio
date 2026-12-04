@@ -421,11 +421,21 @@ class RomCalibrationTreeDock(QFrame):
             return
         rid = self._session.definition.rom_id
         self.rom_id_badge.setText(rid.xmlid)
+        if self._session.source_path is not None:
+            self.rom_id_badge.setToolTip(str(self._session.source_path))
         mod_counts = self._session.modified_table_counts()
         total_mod = sum(mod_counts.values())
         self.diff_btn.setText(f"Diff ({total_mod})")
+        info_lines: list[str] = []
+        if self._session.source_path is not None:
+            info_lines.append(self._session.source_path.name)
         if self._session.compare_bytes is not None and self._session.compare_path is not None:
-            self.info_label.setText(f"Compare: {self._session.compare_path.name}")
+            info_lines.append(f"Compare: {self._session.compare_path.name}")
+        if info_lines:
+            self.info_label.setText("\n".join(info_lines))
+            self.info_label.setToolTip(
+                str(self._session.source_path) if self._session.source_path is not None else ""
+            )
             self.info_label.show()
         else:
             self.info_label.hide()

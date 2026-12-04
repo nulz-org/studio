@@ -239,7 +239,7 @@ class _AutoHeightBrowser(QTextBrowser):
                     self.document().setTextWidth(float(vw))
             extra = self._vertical_chrome()
             doc_h = math.ceil(self.document().size().height())
-            base_target = max(14, doc_h + extra + 2)
+            base_target = max(14, doc_h + extra)
             if self._max_height is not None:
                 target = min(base_target, self._max_height)
                 if self.minimumHeight() != target or self.maximumHeight() != target:
@@ -272,17 +272,17 @@ class _AutoHeightBrowser(QTextBrowser):
             return
         extra = self._vertical_chrome()
         doc_h = math.ceil(self.document().size().height())
-        base_target = max(14, doc_h + extra + 2)
+        base_target = max(14, doc_h + extra)
         expected_vp = base_target + self._overflow_pad - extra
         # Only inspect verticalScrollBar().maximum() once viewport actually applied the target height.
         if self.viewport().height() < expected_vp - 4:
             return
         vbar = self.verticalScrollBar()
         overflow = vbar.maximum()
-        if 0 < overflow <= 28 and self._overflow_pad + overflow + 2 <= 32:
+        if 0 < overflow <= 28 and self._overflow_pad + overflow <= 32:
             self._fitting = True
             try:
-                self._overflow_pad = min(32, self._overflow_pad + overflow + 2)
+                self._overflow_pad = min(32, self._overflow_pad + overflow)
                 target = base_target + self._overflow_pad
                 self.setFixedHeight(target)
                 if vbar.value() != 0:
@@ -740,7 +740,10 @@ class _MessageBubble(QWidget):
         outer.addWidget(self._bubble, 1)
 
         root = QVBoxLayout(self._bubble)
-        root.setContentsMargins(10, 7, 10, 7)
+        if role == "user":
+            root.setContentsMargins(10, 7, 10, 5)
+        else:
+            root.setContentsMargins(10, 7, 10, 7)
         root.setSpacing(4)
 
         self._att_buttons: list[_ElidedChipButton] = []
@@ -964,7 +967,11 @@ class AgentChatDock(QFrame):
         self._active_work_group: _WorkGroupWidget | None = None
         self._active_text_bubble: _MessageBubble | None = None
         self._active_question_card: QuestionCard | None = None
+        self._active_question_id: str | None = None
+        self._question_queue: list[dict[str, Any]] = []
         self._active_permission_card: ToolPermissionCard | None = None
+        self._active_permission_id: str | None = None
+        self._permission_queue: list[dict[str, Any]] = []
         self._active_can_tx_card: CanTxConfirmCard | None = None
         self._is_busy = False
         self._queued_items: list[dict[str, Any]] = []
@@ -1899,6 +1906,7 @@ class AgentChatDock(QFrame):
         self._inline_card_layout.addWidget(card)
         self._inline_card_host.show()
         self.show_latest()
+        self._notify_agent("AI Agent: CAN TX approval required", f"CAN TX confirmation requested.")
         return card
 
     def _sync_inline_card_host_visibility(self) -> None:
@@ -1917,8 +1925,22 @@ class AgentChatDock(QFrame):
             self._active_can_tx_card = None
         self._sync_inline_card_host_visibility()
 
+    def _notify_agent(self, title: str, body: str, *, cue: str = "agent_wait") -> None:
+        notify_fn = getattr(self.window, "notify_desktop", None)
+        if callable(notify_fn):
+            enabled = bool(self.window.controller.settings.agent.desktop_notifications)
+            notify_fn(title, body, enabled=enabled)
+        play_fn = getattr(self.window, "play_cue", None)
+        if callable(play_fn):
+            play_fn(cue)
+
     def _show_question_card(self, payload: dict[str, Any]) -> None:
-        self._clear_question_card()
+        rid = str(payload.get("request_id", ""))
+        if self._active_question_card is not None and self._active_question_id != rid:
+            self._question_queue.append(dict(payload))
+            self._notify_agent("AI Agent needs your input", str(payload.get("title") or "Question waiting"))
+            return
+        self._clear_question_card(advance_queue=False)
         qs = []
         for q in payload.get("questions") or ():
             opts = tuple(
@@ -1935,47 +1957,83 @@ class AgentChatDock(QFrame):
                 )
             )
         req = QuestionRequest(
-            request_id=str(payload.get("request_id", "")),
+            request_id=rid,
             title=str(payload.get("title", "")),
             questions=tuple(qs),
         )
         card = QuestionCard(req, theme=self._theme, parent=self._inline_card_host)
         card.answered.connect(
-            lambda rid, ans: self.agent.submit_question_answer(rid, ans, cancelled=False)
+            lambda q_rid, ans: self.agent.submit_question_answer(q_rid, ans, cancelled=False)
         )
         card.cancelled.connect(
-            lambda rid: self.agent.submit_question_answer(rid, {}, cancelled=True)
+            lambda q_rid: self.agent.submit_question_answer(q_rid, {}, cancelled=True)
         )
         self._active_question_card = card
+        self._active_question_id = rid
         self._inline_card_layout.addWidget(card)
         self._inline_card_host.show()
         self.show_latest()
+        self._notify_agent("AI Agent needs your input", req.title or "Question waiting")
 
-    def _clear_question_card(self) -> None:
+    def _clear_question_card(
+        self, *, request_id: str | None = None, advance_queue: bool = True
+    ) -> None:
+        if request_id:
+            self._question_queue = [
+                item for item in self._question_queue if str(item.get("request_id", "")) != request_id
+            ]
+            if self._active_question_id is not None and self._active_question_id != request_id:
+                return
         if self._active_question_card is not None:
             self._active_question_card.hide()
             self._active_question_card.setParent(None)
             self._active_question_card.deleteLater()
             self._active_question_card = None
+            self._active_question_id = None
+        if advance_queue and self._question_queue:
+            next_payload = self._question_queue.pop(0)
+            self._show_question_card(next_payload)
+            return
         self._sync_inline_card_host_visibility()
 
     def _show_permission_card(self, payload: dict[str, Any]) -> None:
-        self._clear_permission_card()
+        rid = str(payload.get("request_id", ""))
+        label = str(payload.get("display_label") or payload.get("tool_name") or "Tool")
+        if self._active_permission_card is not None and self._active_permission_id != rid:
+            self._permission_queue.append(dict(payload))
+            self._notify_agent("AI Agent: Tool approval needed", f"Approve {label}")
+            return
+        self._clear_permission_card(advance_queue=False)
         card = ToolPermissionCard(payload, theme=self._theme, parent=self._inline_card_host)
         card.decided.connect(
-            lambda rid, dec: self.agent.submit_tool_permission(rid, dec)
+            lambda p_rid, dec: self.agent.submit_tool_permission(p_rid, dec)
         )
         self._active_permission_card = card
+        self._active_permission_id = rid
         self._inline_card_layout.addWidget(card)
         self._inline_card_host.show()
         self.show_latest()
+        self._notify_agent("AI Agent: Tool approval needed", f"Approve {label}")
 
-    def _clear_permission_card(self) -> None:
+    def _clear_permission_card(
+        self, *, request_id: str | None = None, advance_queue: bool = True
+    ) -> None:
+        if request_id:
+            self._permission_queue = [
+                item for item in self._permission_queue if str(item.get("request_id", "")) != request_id
+            ]
+            if self._active_permission_id is not None and self._active_permission_id != request_id:
+                return
         if self._active_permission_card is not None:
             self._active_permission_card.hide()
             self._active_permission_card.setParent(None)
             self._active_permission_card.deleteLater()
             self._active_permission_card = None
+            self._active_permission_id = None
+        if advance_queue and self._permission_queue:
+            next_payload = self._permission_queue.pop(0)
+            self._show_permission_card(next_payload)
+            return
         self._sync_inline_card_host_visibility()
 
     def _update_context_bar(self, usage: ContextUsage) -> None:
@@ -2117,9 +2175,9 @@ class AgentChatDock(QFrame):
         elif kind == "permission_asked":
             self._show_permission_card(payload)
         elif kind == "permission_resolved":
-            self._clear_permission_card()
+            self._clear_permission_card(request_id=str(payload.get("request_id") or "") or None)
         elif kind == "question_resolved":
-            self._clear_question_card()
+            self._clear_question_card(request_id=str(payload.get("request_id") or "") or None)
             qa = payload.get("qa")
             if isinstance(qa, dict):
                 if self._active_work_group is not None:
@@ -2130,6 +2188,9 @@ class AgentChatDock(QFrame):
                 self._insert_feed_widget(qa_card)
                 self._active_turn_widgets.append(qa_card)
                 self._scroll_if_following()
+        elif kind == "turn_done":
+            if not payload.get("stopped"):
+                self._notify_agent("AI Agent finished", "Response is ready.", cue="agent_done")
         elif kind == "queue_changed":
             self._queued_items = list(payload.get("items") or ())
             self._queue_paused = bool(payload.get("paused", False))
@@ -2146,18 +2207,22 @@ class AgentChatDock(QFrame):
             self.window.toasts.push(detail)
         elif kind == "error":
             self._clear_active_turn_widgets()
+            err_text = str(payload.get("error", "Unknown agent error"))
             err_msg = ChatMessage(
                 id=new_agent_id("err"),
                 role="system",
-                text=f"**Error:** {payload.get('error', 'Unknown agent error')}",
+                text=f"**Error:** {err_text}",
                 metadata={"error": True},
             )
             self._append_message(err_msg)
             self._scroll_if_following()
+            self._notify_agent("AI Agent error", err_text[:160], cue="error")
 
     def shutdown(self) -> None:
         self.agent.set_interactive_permissions(False)
         self._unsubscribe()
-        self._clear_question_card()
-        self._clear_permission_card()
+        self._question_queue.clear()
+        self._permission_queue.clear()
+        self._clear_question_card(advance_queue=False)
+        self._clear_permission_card(advance_queue=False)
         self.clear_inline_can_tx_card()

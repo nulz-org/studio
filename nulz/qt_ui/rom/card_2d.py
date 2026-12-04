@@ -705,9 +705,25 @@ class Rom2DWidgetCard(WidgetCardBase):
         self._sync_table_canvas_geometry()
 
     def _show_table_help(self) -> None:
-        tip = self._title_help_btn.toolTip()
+        tip = getattr(self, "_table_help_text", "")
         if tip:
-            QToolTip.showText(self._title_help_btn.mapToGlobal(QPoint(0, 16)), tip, self._title_help_btn)
+            QToolTip.hideText()
+            pos = self._title_help_btn.mapToGlobal(QPoint(0, self._title_help_btn.height() + 4))
+            QToolTip.showText(pos, tip, self._title_help_btn)
+
+    def update_spec(self, spec: WidgetSpec) -> None:
+        super().update_spec(spec)
+        new_tid = str(spec.options.get("table_id", ""))
+        if new_tid != self._table_id:
+            self._table_id = new_tid
+            self.curve_canvas._table_id = new_tid
+            self.table_canvas.set_table_id(new_tid)
+        self._last_meta_sig = None
+        self._last_render_sig = None
+        self._ensure_watched()
+        self._update_meta()
+        self.curve_canvas.update()
+        self.table_canvas.update()
 
     def _on_live_toggled(self, checked: bool) -> None:
         self.curve_canvas._show_live = checked
@@ -784,21 +800,26 @@ class Rom2DWidgetCard(WidgetCardBase):
             f"color: {t.cyan}; font-family: {MONO_CSS}; font-size: 10px; font-weight: 600;"
         )
 
-        # Populate inline ? help tooltip with table & axis metadata.
+        if not (self.spec.title or "").strip():
+            self._title_label.setText(tbl.name)
+            self._title_label.setToolTip(tbl.name)
+
+        # Populate inline ? click tooltip with wrapped table & axis metadata.
         tbl_parts = [f"{tbl.name} ({tbl.cols} pts {tbl.storage_type})"]
         if isinstance(tbl.address, int):
             tbl_parts.append(f"ROM 0x{tbl.address:06X}" + (f" \u00b7 Unit: {unit}" if unit else ""))
         if tbl.description:
-            tbl_parts.append(textwrap.fill(tbl.description, width=68))
+            tbl_parts.append(textwrap.fill(tbl.description, width=64))
         if tbl.x_axis is not None:
             ax = tbl.x_axis
             x_desc = getattr(ax, "description", "")
             x_addr = f"0x{ax.address:06X}" if ax.address is not None else "static"
             tbl_parts.append(
                 f"X Axis: {ax.name} ({ax.scaling.units or 'raw'}) \u00b7 {x_addr}"
-                + (f"\n{x_desc}" if x_desc else "")
+                + (f"\n{textwrap.fill(x_desc, width=64)}" if x_desc else "")
             )
-        self._title_help_btn.setToolTip("\n".join(tbl_parts))
+        self._table_help_text = "\n".join(tbl_parts)
+        self._title_help_btn.setToolTip(self._table_help_text)
         self._title_help_btn.show()
 
     def open_math_dialog(self, initial_text: str = "") -> None:
@@ -843,6 +864,24 @@ class Rom2DWidgetCard(WidgetCardBase):
     def render_tick(self, ctx: WidgetRenderContext) -> None:
         self._ensure_watched()
         self._update_meta()
+        session = self.plugin.session
+        rev = session.revision if session is not None else -1
+        hist_ver = getattr(ctx.controller.history, "version", 0)
+        groups = getattr(ctx.controller, "last_ui_group", 0)
+        sig = (
+            id(session) if session is not None else 0,
+            rev,
+            self.stack.currentIndex(),
+            self._table_id,
+            ctx.theme.name,
+            hist_ver,
+            groups,
+            ctx.controller.data_epoch,
+            getattr(self.plugin, "_compare_view", ""),
+        )
+        if sig == getattr(self, "_last_render_sig", None):
+            return
+        self._last_render_sig = sig
         if self.stack.currentIndex() == 0:
             self.curve_canvas.update()
         else:

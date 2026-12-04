@@ -16,7 +16,7 @@ from tools.can_dashboard import stock
 
 DEFAULT_SCHEMA = can_telemetry.DEFAULT_SCHEMA
 MAX_GAP_SECONDS = 0.3
-SYNC_RECORD_INTERVAL = 100
+SYNC_RECORD_INTERVAL = 500
 LOG = logging.getLogger(__name__)
 
 

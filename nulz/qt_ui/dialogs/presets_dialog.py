@@ -41,14 +41,16 @@ class PresetsDialog(QDialog):
         is_dirty: bool = False,
         on_confirm_switch: Callable[[str], bool] | None = None,
         on_preset_saved: Callable[[SessionPreset], None] | None = None,
+        on_preset_renamed: Callable[[str, SessionPreset], None] | None = None,
+        on_preset_deleted: Callable[[SessionPreset], None] | None = None,
         on_load_preset: Callable[[SessionPreset], None] | None = None,
         get_dir: Callable[[str], str] | None = None,
         remember_dir: Callable[[str, str | Path], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Session Presets")
-        self.setMinimumSize(620, 340)
+        self.setWindowTitle("Sessions")
+        self.setMinimumSize(640, 350)
         self._current = current_workspace
         self._user_presets = list(user_presets)
         self._builtin = list(dashboard_presets.builtin_presets())
@@ -58,6 +60,8 @@ class PresetsDialog(QDialog):
         self._on_presets_changed = on_presets_changed
         self._on_confirm_switch = on_confirm_switch
         self._on_preset_saved = on_preset_saved
+        self._on_preset_renamed = on_preset_renamed
+        self._on_preset_deleted = on_preset_deleted
         self._active_preset_id = active_preset_id
         self._active_preset_name = active_preset_name
         self._is_dirty = bool(is_dirty)
@@ -89,7 +93,12 @@ class PresetsDialog(QDialog):
         self.save_btn.clicked.connect(self._save_current)
         actions.addWidget(self.save_btn)
 
+        self.rename_btn = QPushButton("Rename...")
+        self.rename_btn.clicked.connect(self._rename_selected)
+        actions.addWidget(self.rename_btn)
+
         self.delete_btn = QPushButton("Delete")
+        self.delete_btn.setProperty("danger", "true")
         self.delete_btn.clicked.connect(self._delete_selected)
         actions.addWidget(self.delete_btn)
 
@@ -140,8 +149,10 @@ class PresetsDialog(QDialog):
 
     def _sync_buttons(self) -> None:
         entry = self._selected_entry()
+        is_user = entry is not None and not entry[0]
         self.load_btn.setEnabled(entry is not None)
-        self.delete_btn.setEnabled(entry is not None and not entry[0])
+        self.rename_btn.setEnabled(is_user)
+        self.delete_btn.setEnabled(is_user)
 
     def _load_selected(self, *, confirm: bool = True) -> None:
         entry = self._selected_entry()
@@ -155,8 +166,8 @@ class PresetsDialog(QDialog):
             else:
                 ans = QMessageBox.question(
                     self,
-                    "Load Session Preset",
-                    f'Replace the current workspace with preset "{preset.name}"?',
+                    "Load Session",
+                    f'Replace the current workspace with session "{preset.name}"?',
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No,
                 )
@@ -173,12 +184,12 @@ class PresetsDialog(QDialog):
         if self._active_preset_id and any(p.id == self._active_preset_id for p in self._user_presets):
             default_name = self._active_preset_name
         name, ok = QInputDialog.getText(
-            self, "Save Session Preset", "Preset name:", text=default_name
+            self, "Save Session", "Session name:", text=default_name
         )
         cleaned = name.strip()
         if not ok or not cleaned:
             return
-        slug = "".join(ch if ch.isalnum() else "-" for ch in cleaned.lower()).strip("-") or "preset"
+        slug = "".join(ch if ch.isalnum() else "-" for ch in cleaned.lower()).strip("-") or "session"
         preset_id = f"user-{slug}"
         new_preset = SessionPreset(id=preset_id, name=cleaned, workspace=self._current)
         self._user_presets = [p for p in self._user_presets if p.id != preset_id and p.name != cleaned]
@@ -191,13 +202,73 @@ class PresetsDialog(QDialog):
             self._on_preset_saved(new_preset)
         self._rebuild()
 
-    def _delete_selected(self) -> None:
+    def _rename_selected(self) -> None:
         entry = self._selected_entry()
         if entry is None or entry[0]:
             return
         _, preset = entry
-        self._user_presets = [p for p in self._user_presets if p.id != preset.id]
+        name, ok = QInputDialog.getText(
+            self, "Rename Session", "New session name:", text=preset.name
+        )
+        cleaned = name.strip()
+        if not ok or not cleaned or cleaned == preset.name:
+            return
+        slug = "".join(ch if ch.isalnum() else "-" for ch in cleaned.lower()).strip("-") or "session"
+        new_id = f"user-{slug}"
+        # Avoid silent overwrite of a different saved session with the same name.
+        conflict = next(
+            (p for p in self._user_presets if p.id != preset.id and (p.id == new_id or p.name == cleaned)),
+            None,
+        )
+        if conflict is not None:
+            ans = QMessageBox.question(
+                self,
+                "Overwrite Session",
+                f'A session named "{conflict.name}" already exists. Overwrite it?',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        renamed = SessionPreset(id=new_id, name=cleaned, workspace=preset.workspace)
+        old_id = preset.id
+        updated: list[SessionPreset] = []
+        for p in self._user_presets:
+            if p.id == old_id:
+                updated.append(renamed)
+            elif p.id != new_id and p.name != cleaned:
+                updated.append(p)
+        self._user_presets = updated
+        if self._active_preset_id == old_id:
+            self._active_preset_id = new_id
+            self._active_preset_name = cleaned
         self._on_presets_changed(tuple(self._user_presets))
+        if self._on_preset_renamed is not None:
+            self._on_preset_renamed(old_id, renamed)
+        self._rebuild()
+
+    def _delete_selected(self, *, confirm: bool = True) -> None:
+        entry = self._selected_entry()
+        if entry is None or entry[0]:
+            return
+        _, preset = entry
+        if confirm:
+            ans = QMessageBox.question(
+                self,
+                "Delete Session",
+                f'Delete saved session "{preset.name}"? This cannot be undone.',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        self._user_presets = [p for p in self._user_presets if p.id != preset.id]
+        if self._active_preset_id == preset.id:
+            self._active_preset_id = ""
+            self._active_preset_name = ""
+        self._on_presets_changed(tuple(self._user_presets))
+        if self._on_preset_deleted is not None:
+            self._on_preset_deleted(preset)
         self._rebuild()
 
     def _import_json(self) -> None:

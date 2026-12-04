@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 import threading
-from typing import Callable
+from typing import Any, Callable
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
@@ -60,12 +60,22 @@ class AgentSettingsDialog(QDialog):
         super().__init__(parent)
         self._initial = current
         self._cli_paths = dict(current.cli_paths)
-        self._model_by_engine: dict[str, str] = (
-            {current.engine: current.model} if current.engine and current.model else {}
-        )
-        self._effort_by_engine: dict[str, str] = (
-            {current.engine: current.effort} if current.engine and current.effort else {}
-        )
+        self._model_by_engine: dict[str, str] = {}
+        self._effort_by_engine: dict[str, str] = {}
+        self._fast_by_engine: dict[str, bool] = {}
+        for p_eng, prof in (current.engine_profiles or {}).items():
+            if isinstance(prof, dict):
+                if prof.get("model"):
+                    self._model_by_engine[p_eng] = str(prof["model"])
+                if prof.get("effort"):
+                    self._effort_by_engine[p_eng] = str(prof["effort"])
+                self._fast_by_engine[p_eng] = bool(prof.get("fast", False))
+        if current.engine:
+            if current.model:
+                self._model_by_engine[current.engine] = current.model
+            if current.effort:
+                self._effort_by_engine[current.engine] = current.effort
+            self._fast_by_engine[current.engine] = bool(current.fast)
         self._on_load_models = on_load_models
         self._catalog: ModelCatalog | None = None
         self._result: AgentSettings | None = None
@@ -137,6 +147,7 @@ class AgentSettingsDialog(QDialog):
 
         self.fast_check = QCheckBox("Fast mode", eng_box)
         self.fast_check.setChecked(bool(current.fast))
+        self.fast_check.toggled.connect(self._on_fast_toggled)
         eff_row.addWidget(self.fast_check)
         eng_form.addRow("Effort / Speed:", eff_row)
 
@@ -145,6 +156,12 @@ class AgentSettingsDialog(QDialog):
         )
         self.auto_compact_check.setChecked(bool(current.auto_compact))
         eng_form.addRow("", self.auto_compact_check)
+
+        self.notifications_check = QCheckBox(
+            "Show native desktop notifications when agent finishes or awaits input", eng_box
+        )
+        self.notifications_check.setChecked(bool(current.desktop_notifications))
+        eng_form.addRow("", self.notifications_check)
 
         self.model_status_label = QLabel(
             "Click 'Refresh Models' to query available models from the selected CLI.", eng_box
@@ -310,6 +327,9 @@ class AgentSettingsDialog(QDialog):
             ("low", "medium", "high", "xhigh"),
             selected=self._effort_by_engine.get(eng, ""),
         )
+        self.fast_check.blockSignals(True)
+        self.fast_check.setChecked(bool(self._fast_by_engine.get(eng, False)))
+        self.fast_check.blockSignals(False)
         self.fast_check.setEnabled(eng == "codex")
 
         if eng and self._on_load_models is not None:
@@ -462,20 +482,50 @@ class AgentSettingsDialog(QDialog):
         self._populate_effort_options(efforts, selected=target_eff)
         self.fast_check.setEnabled(bool(opt.supports_fast) or eng == "codex")
 
+    def _on_fast_toggled(self, checked: bool) -> None:
+        eng = self.selected_engine()
+        if eng:
+            self._fast_by_engine[eng] = bool(checked)
+
     def _on_save(self) -> None:
         eng = self.selected_engine()
         if eng:
             self._on_binary_edited(self.binary_edit.text())
         model_id = str(self.model_combo.currentData() or "").strip()
         effort_val = str(self.effort_combo.currentData() or "").strip()
+        fast_val = self.fast_check.isChecked()
+        if eng:
+            if model_id:
+                self._model_by_engine[eng] = model_id
+            else:
+                self._model_by_engine.pop(eng, None)
+            if effort_val:
+                self._effort_by_engine[eng] = effort_val
+            else:
+                self._effort_by_engine.pop(eng, None)
+            self._fast_by_engine[eng] = fast_val
+        profiles: dict[str, dict[str, Any]] = {}
+        all_engines = set(self._initial.engine_profiles.keys()) | set(self._model_by_engine.keys()) | set(self._effort_by_engine.keys()) | set(self._fast_by_engine.keys())
+        for p_eng in all_engines:
+            if p_eng not in AGENT_ENGINES:
+                continue
+            prev_params = dict((self._initial.engine_profiles.get(p_eng) or {}).get("model_parameters") or {})
+            profiles[p_eng] = {
+                "model": self._model_by_engine.get(p_eng, ""),
+                "effort": self._effort_by_engine.get(p_eng, ""),
+                "fast": bool(self._fast_by_engine.get(p_eng, False)),
+                "model_parameters": prev_params,
+            }
         self._result = replace(
             self._initial,
             engine=eng,
             cli_paths=dict(self._cli_paths),
             model=model_id,
             effort=effort_val,
-            fast=self.fast_check.isChecked(),
+            fast=fast_val,
             auto_compact=self.auto_compact_check.isChecked(),
+            desktop_notifications=self.notifications_check.isChecked(),
+            engine_profiles=profiles,
             mcp_scope=str(self.mcp_scope_combo.currentData() or "inherit_harness"),
             cli_tool_policy=str(self.tool_policy_combo.currentData() or "read_only"),
             rom_edit_policy=str(self.rom_policy_combo.currentData() or "direct_in_memory"),

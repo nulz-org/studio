@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 from tools.can_dashboard import PRODUCT_NAME, __version__
 from tools.can_dashboard import presets as dashboard_presets
 from tools.can_dashboard import settings as dashboard_settings
+from tools.can_dashboard.audio import AudioCuePlayer
 from tools.can_dashboard.channels import ChannelCatalog, assign_workspace_colors
 from tools.can_dashboard.cli import LaunchDashboard
 from tools.can_dashboard.controller import (
@@ -80,6 +81,7 @@ from tools.can_dashboard.qt_ui.menubar import (
     mount_menu_contribution as _mount_window_menu_contribution,
     sync_menu_states as _sync_window_menu_states,
 )
+from tools.can_dashboard.qt_ui.notifications import DesktopNotifier
 from tools.can_dashboard.qt_ui.replay_bar import ReplayTransportBar
 from tools.can_dashboard.qt_ui.theme import (
     DARK_THEME,
@@ -192,6 +194,10 @@ class DashboardMainWindow(QMainWindow):
         self._last_map_badge_html: str = ""
         self._last_clock_text: tuple[str, str] = ("", "")
         self._last_dock_refresh_mono: float = 0.0
+        self.audio = AudioCuePlayer(enabled=bool(self.controller.settings.sound_effects))
+        self.notifier = DesktopNotifier(self)
+        self._last_audio_connected: bool | None = None
+        self._last_audio_streaming: bool | None = None
 
         self._refresh_window_title()
         self.resize(1366, 768)
@@ -202,16 +208,20 @@ class DashboardMainWindow(QMainWindow):
         self.apply_theme_name(self.controller.settings.theme)
         self._sync_workspace_ui()
 
-        # Nonblocking inbox/replay pump timer.
+        # Nonblocking inbox/replay pump timer (throttled automatically when idle).
         self._pump_timer = QTimer(self)
         self._pump_timer.setInterval(15)
         self._pump_timer.timeout.connect(self._pump_tick)
         self._pump_timer.start()
 
-        # Fixed native 60 Hz UI paint timer.
+        # Adaptive UI paint timer: full ui_rate when streaming/playing, 4 Hz when idle.
+        self._active_paint_interval_ms = max(
+            16, round(1000 / max(1, int(self.controller.settings.ui_rate)))
+        )
+        self._last_widget_paint_sig: tuple | None = None
         self._paint_timer = QTimer(self)
         self._paint_timer.timeout.connect(self._paint_tick)
-        self._paint_timer.setInterval(16)
+        self._paint_timer.setInterval(self._active_paint_interval_ms)
         self._paint_timer.start()
 
         self.controller.restart_feed()
@@ -555,6 +565,26 @@ class DashboardMainWindow(QMainWindow):
         if callback not in self._shutdown_listeners:
             self._shutdown_listeners.append(callback)
 
+    def play_cue(self, cue: str) -> None:
+        """Play a short non-blocking UI audio cue if sound effects are enabled."""
+        self.audio.play(cue)
+
+    def notify_desktop(
+        self,
+        title: str,
+        body: str,
+        *,
+        enabled: bool = True,
+        only_when_inactive: bool = True,
+    ) -> bool:
+        """Deliver a desktop notification when the window is inactive."""
+        return self.notifier.notify(
+            title,
+            body,
+            enabled=enabled,
+            only_when_inactive=only_when_inactive,
+        )
+
     def rebuild_menubar(self) -> None:
         """Rebuild the menu bar after an extension registers menu contributions."""
         self._build_menubar()
@@ -611,8 +641,9 @@ class DashboardMainWindow(QMainWindow):
             listener(self._theme)
 
     def _apply_ui_rate(self, rate_hz: int) -> None:
-        interval = max(16, round(1000 / max(1, int(rate_hz))))
-        self._paint_timer.setInterval(interval)
+        self._active_paint_interval_ms = max(16, round(1000 / max(1, int(rate_hz))))
+        if self._paint_timer.interval() < 200:
+            self._paint_timer.setInterval(self._active_paint_interval_ms)
 
     def _set_btn_prop(self, widget: QWidget, prop: str, value: str) -> None:
         if widget.property(prop) != value:
@@ -698,11 +729,40 @@ class DashboardMainWindow(QMainWindow):
         now = self.controller.clock.monotonic()
         view = self.controller.snapshot(now)
         self._sync_chrome(view, now)
-        self._paint_active_widgets()
+
+        in_replay = self.controller.player is not None
+        replay_playing = bool(in_replay and self.controller.player.playing)
+        want_fast = (view.source_active and not in_replay) or replay_playing
+        target_paint_ms = self._active_paint_interval_ms if want_fast else 250
+        target_pump_ms = 15 if want_fast else 80
+        if self._paint_timer.interval() != target_paint_ms:
+            self._paint_timer.setInterval(target_paint_ms)
+        if self._pump_timer.interval() != target_pump_ms:
+            self._pump_timer.setInterval(target_pump_ms)
+
+        rom_plugin = getattr(self, "rom_plugin", None)
+        rom_session = getattr(rom_plugin, "session", None)
+        paint_sig = (
+            view.completed_groups,
+            self.controller.data_epoch,
+            getattr(self.controller.history, "version", 0),
+            self.controller.model.page_configuration_id,
+            self.controller.player.position if in_replay else None,
+            self._workspace.active_tab_id,
+            self._theme.name,
+            id(self._workspace),
+            id(rom_session) if rom_session is not None else 0,
+            rom_session.revision if rom_session is not None else -1,
+            getattr(rom_plugin, "_compare_view", ""),
+        )
+        if want_fast or paint_sig != self._last_widget_paint_sig:
+            self._last_widget_paint_sig = paint_sig
+            self._paint_active_widgets()
         if self._active_feed_dialog is not None and self._active_feed_dialog.isVisible():
             self._active_feed_dialog.refresh()
         work_ms = (time.perf_counter() - t0) * 1000.0
-        self.fps_overlay.record_frame(work_ms, now)
+        if self.fps_overlay.isVisible():
+            self.fps_overlay.record_frame(work_ms, now)
 
     def update_ecu_identity_label(self) -> None:
         """Display the active engine/MCU identity beside ROM when known; hide when unknown."""
@@ -767,12 +827,25 @@ class DashboardMainWindow(QMainWindow):
         self.mark_btn.setEnabled(recording and not in_replay)
         self.update_ecu_identity_label()
 
+        streaming = connected and self.controller.stream_command == "start"
+        if self._last_audio_connected is not None and connected != self._last_audio_connected:
+            self.audio.play("connect" if connected else "disconnect")
+        elif (
+            self._last_audio_streaming is not None
+            and connected
+            and self._last_audio_connected
+            and streaming != self._last_audio_streaming
+        ):
+            self.audio.play("stream_start" if streaming else "stream_stop")
+        self._last_audio_connected = connected
+        self._last_audio_streaming = streaming
+
         if in_replay:
             src_label, dot_color, text_color = "REPLAY", t.amber, t.amber
         elif self._demo and connected:
             src_label, dot_color, text_color = "DEMO", t.green, t.text
         elif not connected:
-            src_label, dot_color, text_color = "DISCONNECTED", t.red, t.red
+            src_label, dot_color, text_color = "DISCONNECTED", t.red, t.text
         elif self._ack:
             src_label, dot_color, text_color = "CONNECTED", t.green, t.text
         else:
@@ -1113,7 +1186,7 @@ class DashboardMainWindow(QMainWindow):
         return False
 
     def _apply_loaded_session_preset(self, preset: SessionPreset) -> None:
-        self.commit_workspace(preset.workspace, notice=f"Loaded preset \u00b7 {preset.name}")
+        self.commit_workspace(preset.workspace, notice=f"Loaded session \u00b7 {preset.name}")
         self._set_active_session_baseline(preset.id, preset.name, preset.workspace)
 
     def commit_workspace(
@@ -1212,6 +1285,7 @@ class DashboardMainWindow(QMainWindow):
             return
         if self.controller.recorder is not None:
             self.controller.stop_recording()
+            self.audio.play("rec_stop")
             return
         logs_dir = self.resolved_logs_dir()
         try:
@@ -1222,6 +1296,7 @@ class DashboardMainWindow(QMainWindow):
         path = logs_dir / f"{default_recording_name(self.controller.clock)}.mlg"
         self._last_recording_path = path
         self.controller.start_recording(path, force=True)
+        self.audio.play("rec_start")
         self.toasts.push(f"Recording started \u00b7 {path.name}")
 
     def save_recording_as(self) -> None:
@@ -1260,6 +1335,7 @@ class DashboardMainWindow(QMainWindow):
     def mark_now(self) -> None:
         marker = self.controller.mark_now()
         if marker is not None:
+            self.audio.play("marker")
             self.toasts.push(f"{marker.label} set · {format_replay_time(marker.time)}")
             self._flash_mark_button()
 
@@ -1716,7 +1792,7 @@ class DashboardMainWindow(QMainWindow):
                 ans = QMessageBox.question(
                     self,
                     "Restore Default Session",
-                    "Replace the current workspace tabs, widgets, colors, and virtual parameters with the default VQ HR Standard preset?",
+                    "Replace the current workspace tabs, widgets, colors, and virtual parameters with the default VQ HR Standard session?",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No,
                 )
@@ -1725,7 +1801,7 @@ class DashboardMainWindow(QMainWindow):
         default_ws = self.build_default_workspace()
         self.commit_workspace(
             default_ws,
-            notice="Restored VQ HR Standard preset",
+            notice="Restored VQ HR Standard session",
         )
         builtin_first = dashboard_presets.builtin_presets()
         default_id = builtin_first[0].id if builtin_first else ""
@@ -1774,6 +1850,7 @@ class DashboardMainWindow(QMainWindow):
         )
 
     def open_settings_dialog(self) -> None:
+        prev_ui_scale = self.controller.settings.ui_scale
         dlg = SettingsDialog(
             theme=self.controller.settings.theme,
             logs_dir=self.controller.settings.logs_dir,
@@ -1784,6 +1861,9 @@ class DashboardMainWindow(QMainWindow):
             demo=self._demo,
             autostart=bool(self.controller.model.telemetry_autostart_enabled),
             record_trc=self.controller.settings.record_trc,
+            ui_rate=self.controller.settings.ui_rate,
+            ui_scale=prev_ui_scale,
+            sound_effects=self.controller.settings.sound_effects,
             on_preview_theme=self.apply_theme_name,
             parent=self,
         )
@@ -1803,7 +1883,12 @@ class DashboardMainWindow(QMainWindow):
             logs_dir=res.logs_dir,
             show_fps_overlay=res.show_fps_overlay,
             record_trc=res.record_trc,
+            ui_rate=res.ui_rate,
+            ui_scale=res.ui_scale,
+            sound_effects=res.sound_effects,
         )
+        self.audio.enabled = bool(res.sound_effects)
+        self._apply_ui_rate(res.ui_rate)
         self.apply_theme_name(res.theme)
         self.fps_overlay.setVisible(res.show_fps_overlay)
         if res.show_fps_overlay:
@@ -1823,9 +1908,14 @@ class DashboardMainWindow(QMainWindow):
             self.controller.start_pcan(self._channel, self._can_id, listen_only=not self._ack)
         if res.autostart != bool(self.controller.model.telemetry_autostart_enabled):
             self.controller.toggle_autostart()
-        self.toasts.push(
-            f"Settings updated \u00b7 {res.theme.title()} \u00b7 {res.channel} (0x{res.can_id:03X})"
-        )
+        if abs(res.ui_scale - prev_ui_scale) > 1e-4:
+            self.toasts.push(
+                f"Settings updated \u00b7 UI scale {int(round(res.ui_scale * 100))}% applies after restart"
+            )
+        else:
+            self.toasts.push(
+                f"Settings updated \u00b7 {res.theme.title()} \u00b7 {res.channel} (0x{res.can_id:03X})"
+            )
 
     def open_dynamic_page_dialog(self) -> None:
         dlg = DynamicPageDialog(self.controller, parent=self)
@@ -1873,8 +1963,28 @@ class DashboardMainWindow(QMainWindow):
 
     def open_presets_dialog(self) -> None:
         def _load_imported(ws: Workspace, name: str) -> None:
-            self.commit_workspace(ws, notice=f"Loaded preset · {name}")
+            self.commit_workspace(ws, notice=f"Loaded session · {name}")
             self._set_active_session_baseline("", Path(name).stem, ws)
+
+        def _on_renamed(old_id: str, renamed: SessionPreset) -> None:
+            if self._active_preset_id == old_id:
+                self._active_preset_id = renamed.id
+                self._active_preset_name = renamed.name
+                self.controller.store_settings(
+                    active_preset_id=renamed.id,
+                    active_preset_name=renamed.name,
+                )
+                self._refresh_window_title()
+
+        def _on_deleted(deleted: SessionPreset) -> None:
+            if self._active_preset_id == deleted.id:
+                self._active_preset_id = ""
+                self._active_preset_name = ""
+                self.controller.store_settings(
+                    active_preset_id="",
+                    active_preset_name="",
+                )
+                self._refresh_window_title()
 
         dlg = PresetsDialog(
             current_workspace=self._workspace,
@@ -1892,6 +2002,8 @@ class DashboardMainWindow(QMainWindow):
             on_preset_saved=lambda preset: self._set_active_session_baseline(
                 preset.id, preset.name, preset.workspace
             ),
+            on_preset_renamed=_on_renamed,
+            on_preset_deleted=_on_deleted,
             get_dir=self.dialog_dir,
             remember_dir=self.remember_dialog_dir,
             parent=self,
@@ -2101,6 +2213,7 @@ class DashboardMainWindow(QMainWindow):
             app.removeEventFilter(self)
         self._pump_timer.stop()
         self._paint_timer.stop()
+        self.notifier.shutdown()
         for listener in tuple(self._shutdown_listeners):
             listener()
         self.controller.request_close()

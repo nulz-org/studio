@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -108,11 +109,11 @@ class DynamicPageDialog(QDialog):
                     preview.setWordWrap(True)
                     pages_layout.addWidget(preview)
 
-        if not can_send and controller.player is None:
-            hint = QLabel("Verify ECU ROM identity over an active ACK connection to switch pages.")
-            hint.setProperty("role", "muted")
-            hint.setWordWrap(True)
-            pages_layout.addWidget(hint)
+        self._verify_hint = QLabel("Verify ECU ROM identity over an active ACK connection to switch pages.")
+        self._verify_hint.setProperty("role", "muted")
+        self._verify_hint.setWordWrap(True)
+        self._verify_hint.setVisible(not can_send and controller.player is None)
+        pages_layout.addWidget(self._verify_hint)
         root.addWidget(pages_box)
 
         self.status_label = QLabel(controller.control_status)
@@ -132,6 +133,10 @@ class DynamicPageDialog(QDialog):
         root.addLayout(footer)
 
         self.refresh()
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(200)
+        self._poll_timer.timeout.connect(self.refresh)
+        self._poll_timer.start()
 
     def _on_resend_toggled(self, checked: bool) -> None:
         self.controller.set_page_resend(checked)
@@ -151,5 +156,19 @@ class DynamicPageDialog(QDialog):
             text = "--" if val is None else str(val)
             lbl.setText(text)
             lbl.setToolTip(text)
+        frames = self.controller.matching_page_frames()
+        offered = offered_configurations(self.controller.model.configuration_labels, frames)
+        can_send = self.controller.player is None and frames is not None
+        active_id = self.controller.model.page_configuration_id
+        for cfg_id, radio in self._radios.items():
+            radio.setEnabled(can_send and (not offered or cfg_id in offered))
+            if active_id == cfg_id and not radio.isChecked():
+                was_blocked = radio.blockSignals(True)
+                radio.setChecked(True)
+                radio.blockSignals(was_blocked)
+        self._verify_hint.setVisible(not can_send and self.controller.player is None)
+        self.verify_btn.setEnabled(
+            self.controller.player is None and not self.controller.page_identity_pending
+        )
         self.status_label.setText(self.controller.control_status)
         self.status_label.setToolTip(self.controller.control_status)

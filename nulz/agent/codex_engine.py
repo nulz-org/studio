@@ -439,7 +439,7 @@ class CodexEngine:
                 start_params: dict[str, Any] = {
                     "cwd": str(config.cwd) if config.cwd else os.getcwd(),
                     "sandboxPolicy": {"type": sandbox},
-                    "approvalPolicy": "onRequest",
+                    "approvalPolicy": "on-request",
                     "defaultToolsApprovalMode": "approve",
                 }
                 if config.model:

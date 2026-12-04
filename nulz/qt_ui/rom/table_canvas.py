@@ -110,6 +110,8 @@ class _RomTableCanvas(QWidget):
         return (left + tbl.cols * min_cell_w + 2, top + tbl.rows * min_cell_h + 2)
 
     def y_axis_tooltip(self) -> str:
+        import textwrap
+
         tbl = self._table_def()
         if tbl is None or tbl.y_axis is None:
             return ""
@@ -117,7 +119,7 @@ class _RomTableCanvas(QWidget):
         parts = [f"Y Axis: {ax.name}" + (f" ({ax.scaling.units})" if ax.scaling.units else "")]
         ax_desc = getattr(ax, "description", "")
         if ax_desc:
-            parts.append(ax_desc)
+            parts.append(textwrap.fill(ax_desc, width=64))
         if ax.address is not None:
             parts.append(f"ROM 0x{ax.address:06X} \u00b7 {ax.length} breakpoints ({ax.storage_type})")
         else:
@@ -130,13 +132,6 @@ class _RomTableCanvas(QWidget):
         return "\n".join(parts)
 
     def event(self, ev: QEvent) -> bool:
-        if ev.type() == QEvent.Type.ToolTip and not self._y_help_rect.isNull():
-            pos = ev.pos()  # type: ignore[attr-defined]
-            if self._y_help_rect.contains(QPointF(pos)):
-                tip = self.y_axis_tooltip()
-                if tip:
-                    QToolTip.showText(ev.globalPos(), tip, self)  # type: ignore[attr-defined]
-                    return True
         return super().event(ev)
 
     def _invalidate_static(self) -> None:
@@ -298,7 +293,11 @@ class _RomTableCanvas(QWidget):
             if not self._y_help_rect.isNull() and self._y_help_rect.contains(event.position()):
                 tip = self.y_axis_tooltip()
                 if tip:
-                    QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+                    QToolTip.hideText()
+                    anchor = self.mapToGlobal(
+                        QPoint(int(self._y_help_rect.left()), int(self._y_help_rect.bottom()) + 4)
+                    )
+                    QToolTip.showText(anchor, tip, self)
                 event.accept()
                 return
             cell = self._cell_at(event.position().toPoint())
@@ -315,6 +314,10 @@ class _RomTableCanvas(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if not self._y_help_rect.isNull() and self._y_help_rect.contains(event.position()):
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.unsetCursor()
         if self._selecting and (event.buttons() & Qt.MouseButton.LeftButton):
             cell = self._cell_at(event.position().toPoint())
             if cell is not None:

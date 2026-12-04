@@ -25,6 +25,8 @@ from PySide6.QtWidgets import (
 from tools.can_dashboard.qt_ui.icons import render_pixmap
 from tools.can_dashboard.settings import normalize_theme
 
+_TRACE_COLOR_CACHE: dict[tuple[str, str], QColor] = {}
+
 
 class NoFocusRectStyle(QProxyStyle):
     """Suppress Qt's dotted PE_FrameFocusRect on buttons, checkboxes, combos, and item views."""
@@ -133,22 +135,30 @@ class ThemeTokens:
 
     def trace_color(self, spec: str | None) -> QColor:
         """Resolve a trace token name (e.g. ``blue``, ``neutral``) or hex string to QColor."""
-        if not spec:
-            return QColor(self.cyan)
-        token_map = {
-            "neutral": self.trace_neutral,
-            "white": self.trace_neutral,
-            "blue": self.trace_blue,
-            "yellow": self.trace_yellow,
-            "green": self.trace_green,
-            "orange": self.trace_orange,
-            "cyan": self.trace_cyan,
-            "violet": self.trace_violet,
-            "red": self.trace_red,
-        }
-        hex_value = token_map.get(spec.strip().lower(), spec.strip())
-        color = QColor(hex_value)
-        return color if color.isValid() else QColor(self.cyan)
+        key = (self.name, spec.strip().lower() if spec else "")
+        cached = _TRACE_COLOR_CACHE.get(key)
+        if cached is not None:
+            return cached
+        if not key[1]:
+            color = QColor(self.cyan)
+        else:
+            token_map = {
+                "neutral": self.trace_neutral,
+                "white": self.trace_neutral,
+                "blue": self.trace_blue,
+                "yellow": self.trace_yellow,
+                "green": self.trace_green,
+                "orange": self.trace_orange,
+                "cyan": self.trace_cyan,
+                "violet": self.trace_violet,
+                "red": self.trace_red,
+            }
+            hex_value = token_map.get(key[1], spec.strip() if spec else "")
+            color = QColor(hex_value)
+            if not color.isValid():
+                color = QColor(self.cyan)
+        _TRACE_COLOR_CACHE[key] = color
+        return color
 
     def role_color(self, role: str) -> str:
         return {
@@ -865,6 +875,27 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit, QPlainTextEdit {{
 }}
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QTextEdit:focus, QPlainTextEdit:focus {{
     border-color: {t.cyan};
+}}
+QDialog QPushButton:focus, QDialog QListWidget:focus, QDialog QTableWidget:focus {{
+    border: 1px solid {t.cyan};
+}}
+QDialog QCheckBox:focus, QDialog QRadioButton:focus {{
+    color: {t.cyan};
+}}
+QTabWidget::pane {{
+    border: 1px solid {t.line};
+    background-color: {t.surface};
+}}
+QTabBar::tab {{
+    background-color: {t.panel_head};
+    color: {t.soft};
+    border: 1px solid {t.line};
+    padding: 4px 10px;
+}}
+QTabBar::tab:selected, QTabBar::tab:focus {{
+    background-color: {t.surface};
+    color: {t.text};
+    border-bottom-color: {t.cyan};
 }}
 QComboBox::drop-down {{
     subcontrol-origin: padding;

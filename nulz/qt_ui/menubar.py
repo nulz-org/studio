@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import time
 from typing import TYPE_CHECKING, Callable
 
 from PySide6.QtGui import QAction, QKeySequence
@@ -46,13 +47,13 @@ def build_menubar(window: DashboardMainWindow) -> None:
     # File
     file_menu = mb.addMenu("&File")
     _act(file_menu, "file.open", "Open Recording...", window.open_replay_file_dialog, shortcut="Ctrl+O")
-    _act(file_menu, "file.save_recording", "Save Recording...", window.save_recording_as, shortcut="Ctrl+S")
+    _act(file_menu, "file.save_recording", "Save Recording...", window.save_recording_as, shortcut="Ctrl+Alt+S")
     _act(file_menu, "file.export_loop", "Export Loop...", window.open_export_loop_dialog)
     _act(file_menu, "file.last_recording", "Last Recording", window.open_last_recording)
     file_menu.addSeparator()
-    _act(file_menu, "file.save_session", "Save Session", window.save_current_session)
+    _act(file_menu, "file.save_session", "Save Session", window.save_current_session, shortcut="Ctrl+S")
     _act(file_menu, "file.save_session_as", "Save Session As...", window.save_session_as)
-    _act(file_menu, "file.presets", "Manage Session Presets...", window.open_presets_dialog)
+    _act(file_menu, "file.presets", "Manage Sessions...", window.open_presets_dialog)
     _act(file_menu, "file.export_session", "Export Session...", window.export_session_json)
     _act(file_menu, "file.import_session", "Import Session...", window.import_session_json)
     _act(
@@ -190,7 +191,18 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
     page_label = window.controller.model.page_configuration_label or "DEFAULT"
     feed_on = bool(window.controller.feed_settings.enabled)
     last_rec = getattr(window, "_last_recording_path", None)
-    last_rec_key = str(last_rec) if (last_rec is not None and last_rec.exists()) else ""
+    now_mono = time.monotonic()
+    cached_rec = getattr(window, "_last_rec_exists_cache", None)
+    if (
+        cached_rec is not None
+        and cached_rec[0] == last_rec
+        and (now_mono - cached_rec[2]) < 2.0
+    ):
+        last_rec_exists = cached_rec[1]
+    else:
+        last_rec_exists = bool(last_rec is not None and last_rec.exists())
+        window._last_rec_exists_cache = (last_rec, last_rec_exists, now_mono)  # type: ignore[attr-defined]
+    last_rec_key = str(last_rec) if last_rec_exists else ""
     autostart = bool(window.controller.model.telemetry_autostart_enabled)
     ch_vis = window.dock_host.is_dock_visible("channels")
     rom_plugin = getattr(window, "rom_plugin", None)

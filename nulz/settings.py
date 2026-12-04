@@ -175,6 +175,8 @@ class AgentSettings:
     repo_root: str = ""
     expose_vq_kb: bool = True
     expose_vq_consult: bool = True
+    desktop_notifications: bool = True
+    engine_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -189,6 +191,10 @@ class Settings:
     record_trc: bool = False
     # Target UI redraw rate in Hz.
     ui_rate: int = DEFAULT_UI_RATE
+    # Global UI scale factor (1.0 = 100%, applied at launch for low-DPI readability).
+    ui_scale: float = 1.0
+    # Synthesized audio cues for connect, disconnect, stream, record, and marker events.
+    sound_effects: bool = True
     # Persisted side dock widths in pixels by dock_id.
     dock_widths: dict[str, int] = field(
         default_factory=lambda: dict(DEFAULT_DOCK_WIDTHS)
@@ -214,6 +220,63 @@ class Settings:
     agent: AgentSettings = field(default_factory=AgentSettings)
 
 
+def _windows_documents_dir() -> Path | None:
+    """Resolve the active Windows Documents folder (including OneDrive redirection)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", wintypes.BYTE * 8),
+            ]
+
+        # FOLDERID_Documents = {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
+        folder_id = _GUID(
+            0xFDD39AD0,
+            0x238F,
+            0x46AF,
+            (wintypes.BYTE * 8)(0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7),
+        )
+        p_path = ctypes.c_wchar_p()
+        hr = ctypes.windll.shell32.SHGetKnownFolderPath(
+            ctypes.byref(folder_id), 0, None, ctypes.byref(p_path)
+        )
+        if hr == 0 and p_path.value:
+            resolved = Path(p_path.value)
+            ctypes.windll.ole32.CoTaskMemFree(p_path)
+            return resolved
+    except Exception:
+        pass
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+        ) as key:
+            raw_val, _ = winreg.QueryValueEx(key, "Personal")
+            if isinstance(raw_val, str) and raw_val.strip():
+                return Path(os.path.expandvars(raw_val.strip()))
+    except Exception:
+        pass
+    return None
+
+
+def normalize_ui_scale(raw: Any) -> float:
+    """Clamp UI scale factor to safe readable range [0.85, 2.0]."""
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if 0.85 <= val <= 2.0:
+            return round(val, 2)
+    return 1.0
+
+
 def default_logs_dir(
     product_name: str = PRODUCT_NAME,
     *,
@@ -222,8 +285,18 @@ def default_logs_dir(
 ) -> Path:
     """Return the default per-user directory for automatic telemetry recordings."""
     platform = sys.platform if platform is None else platform
+    explicit_env = environ is not None
     environ = os.environ if environ is None else environ
-    home = Path(environ.get("HOME") or Path.home())
+    if platform.startswith("win") and not explicit_env:
+        win_docs = _windows_documents_dir()
+        if win_docs is not None:
+            return win_docs / product_name / "Logs"
+    home_raw = (
+        environ.get("USERPROFILE") or environ.get("HOME")
+        if platform.startswith("win")
+        else environ.get("HOME")
+    )
+    home = Path(home_raw) if home_raw else Path.home()
     if platform == "darwin" or platform.startswith("win"):
         return home / "Documents" / product_name / "Logs"
     return home / f"{PRODUCT_SLUG}-logs"
@@ -396,6 +469,36 @@ def normalize_agent(document: Any) -> AgentSettings:
     rom_edit_policy = document.get("rom_edit_policy")
     if not isinstance(rom_edit_policy, str) or rom_edit_policy not in ROM_EDIT_POLICIES:
         rom_edit_policy = defaults.rom_edit_policy
+    engine_profiles: dict[str, dict[str, Any]] = {}
+    raw_profiles = document.get("engine_profiles")
+    if isinstance(raw_profiles, Mapping):
+        for p_eng, p_val in raw_profiles.items():
+            if not isinstance(p_eng, str) or p_eng not in AGENT_ENGINES or not isinstance(p_val, Mapping):
+                continue
+            p_model = p_val.get("model")
+            p_model = p_model.strip()[:200] if isinstance(p_model, str) else ""
+            p_effort = p_val.get("effort")
+            p_effort = p_effort.strip()[:80] if isinstance(p_effort, str) else ""
+            p_fast = p_val.get("fast") is True
+            p_params: dict[str, str] = {}
+            raw_p_params = p_val.get("model_parameters")
+            if isinstance(raw_p_params, Mapping):
+                for pk, pv in raw_p_params.items():
+                    if (
+                        isinstance(pk, str)
+                        and pk.strip()
+                        and len(pk) <= 80
+                        and isinstance(pv, str)
+                        and pv.strip()
+                        and len(pv) <= 120
+                    ):
+                        p_params[pk.strip()] = pv.strip()
+            engine_profiles[p_eng] = {
+                "model": p_model,
+                "effort": p_effort,
+                "fast": p_fast,
+                "model_parameters": p_params,
+            }
     return AgentSettings(
         mcp_auto_start=document.get("mcp_auto_start") is not False,
         mcp_port=port,
@@ -412,6 +515,8 @@ def normalize_agent(document: Any) -> AgentSettings:
         repo_root=normalize_path_str(document.get("repo_root")),
         expose_vq_kb=document.get("expose_vq_kb") is not False,
         expose_vq_consult=document.get("expose_vq_consult") is not False,
+        desktop_notifications=document.get("desktop_notifications") is not False,
+        engine_profiles=engine_profiles,
     )
 
 
@@ -478,6 +583,8 @@ def normalize(
         page_resend=document.get("page_resend") is not False,
         record_trc=document.get("record_trc") is True,
         ui_rate=normalize_ui_rate(document.get("ui_rate")),
+        ui_scale=normalize_ui_scale(document.get("ui_scale")),
+        sound_effects=document.get("sound_effects") is not False,
         dock_widths=normalize_dock_widths(
             document.get("dock_widths"), dock_registry=dock_registry
         ),
@@ -535,6 +642,8 @@ def to_document(settings: Settings) -> dict[str, Any]:
         "page_resend": settings.page_resend,
         "record_trc": settings.record_trc,
         "ui_rate": normalize_ui_rate(settings.ui_rate),
+        "ui_scale": normalize_ui_scale(settings.ui_scale),
+        "sound_effects": bool(settings.sound_effects),
         "dock_widths": dict(settings.dock_widths),
         "workspace": (
             settings.workspace.to_dict()
@@ -565,6 +674,17 @@ def to_document(settings: Settings) -> dict[str, Any]:
             "repo_root": normalize_path_str(settings.agent.repo_root),
             "expose_vq_kb": bool(settings.agent.expose_vq_kb),
             "expose_vq_consult": bool(settings.agent.expose_vq_consult),
+            "desktop_notifications": bool(settings.agent.desktop_notifications),
+            "engine_profiles": {
+                k: {
+                    "model": str(v.get("model", "")),
+                    "effort": str(v.get("effort", "")),
+                    "fast": bool(v.get("fast", False)),
+                    "model_parameters": dict(v.get("model_parameters") or {}),
+                }
+                for k, v in settings.agent.engine_profiles.items()
+                if k in AGENT_ENGINES and isinstance(v, Mapping)
+            },
         },
     }
 

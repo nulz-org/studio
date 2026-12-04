@@ -285,6 +285,20 @@ class FrameClock:
             if _finite(frame.timestamp) and frame.timestamp >= 0.0
             else None
         )
+        # Error/status frames on Windows PCAN-Basic can report timestamp == 0.0
+        # after hardware timestamps are established; keep source_clock intact.
+        if (
+            self._host_time is not None
+            and self.source_clock
+            and self._source_time is not None
+            and self._source_time > 0.0
+            and source_time == 0.0
+            and getattr(frame, "is_error_frame", False)
+        ):
+            host_step = max(host_time - self._host_time, 0.0)
+            self._host_time = host_time
+            self._elapsed += host_step
+            return self._elapsed
         if self._host_time is None:
             self.source_clock = source_time is not None
             self._source_time = source_time
@@ -303,6 +317,11 @@ class FrameClock:
             step = host_step
         elif 0.0 <= source_step <= host_step + FRAME_CLOCK_TOLERANCE_SECONDS:
             step = source_step
+        elif -0.005 <= source_step < 0.0:
+            # Sub-5ms hardware timestamp jitter from USB-CAN reordering: clamp without
+            # permanently abandoning microsecond hardware timestamps.
+            step = 0.0
+            source_time = self._source_time
         else:
             self.source_clock = False
             step = host_step

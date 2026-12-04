@@ -713,7 +713,7 @@ class ChatAgent:
         session_id: str,
         req: ToolPermissionRequest,
         *,
-        timeout_s: float = 300.0,
+        timeout_s: float | None = None,
     ) -> ToolPermissionDecision:
         """Evaluate session tool grants or block for interactive UI approval."""
         with self._lock:
@@ -743,7 +743,10 @@ class ChatAgent:
         self._set_status("waiting_question", f"Approve tool: {full_req.display_label}")
         self._emit("permission_asked", full_req.to_dict())
         try:
-            ev.wait(timeout=max(1.0, float(timeout_s)))
+            if timeout_s is None:
+                ev.wait()
+            else:
+                ev.wait(timeout=max(0.05, float(timeout_s)))
             dec = (
                 box[0]
                 if box

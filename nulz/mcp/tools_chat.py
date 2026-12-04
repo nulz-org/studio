@@ -101,7 +101,7 @@ class ChatToolsBroker:
         self,
         request: QuestionRequest,
         *,
-        timeout_s: float = 600.0,
+        timeout_s: float | None = None,
     ) -> QuestionResponse:
         ev = threading.Event()
         box: list[QuestionResponse] = []
@@ -116,7 +116,8 @@ class ChatToolsBroker:
             self._pending_questions[request.request_id] = (ev, box)
         try:
             cb(request)
-            if not ev.wait(timeout=timeout_s):
+            waited = ev.wait() if timeout_s is None else ev.wait(timeout=timeout_s)
+            if not waited:
                 return QuestionResponse(
                     request_id=request.request_id,
                     answers={},

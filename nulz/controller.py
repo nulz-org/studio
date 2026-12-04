@@ -288,6 +288,9 @@ class DashboardController(
         self.source_detail = "not connected"
         self.control_status = "Control: idle"
         self.stream_command = "start"
+        self._stream_cmd_sent_at: float | None = None
+        self._stream_cmd_sent_kind: str | None = None
+        self._last_raw_status_at: float = 0.0
         self.autostart_desired = False
         self.demo_source = False
         self.pcan_channel = ""
@@ -583,6 +586,8 @@ class DashboardController(
             timer_ranges=self._timer_ranges,
         )
         self.history.clear()
+        self.live_events.clear()
+        self._live_manual_markers.clear()
         self._live_time_origin = None
         self._live_event_detector.reset()
         self.data_epoch += 1
@@ -713,11 +718,12 @@ class DashboardController(
     def source_capture(self) -> Callable[[FrameRecord], FrameRecord]:
         generation = self.generation
 
-        def capture(frame: FrameRecord) -> FrameRecord:
+        def capture(frame: FrameRecord, *, stamp: bool = True) -> FrameRecord:
             if generation != self.generation:
                 return frame
-            self.raw_bus_monitor.record_frame(frame, direction="rx")
-            return self.bus_recording.capture(frame)
+            if stamp or self.raw_bus_monitor.wants_all_frames:
+                self.raw_bus_monitor.record_frame(frame, direction="rx")
+            return self.bus_recording.capture(frame, stamp=stamp)
 
         def record_tx(request, sent_at: float) -> None:
             if generation != self.generation:
@@ -732,6 +738,9 @@ class DashboardController(
             )
 
         capture.record_tx = record_tx  # type: ignore[attr-defined]
+        capture.bus_recording = self.bus_recording  # type: ignore[attr-defined]
+        capture.raw_bus_monitor = self.raw_bus_monitor  # type: ignore[attr-defined]
+        capture.accepts_stamp = True  # type: ignore[attr-defined]
         return capture
 
     def source_is_active(self, *, has_player: bool | None = None) -> bool:
@@ -790,6 +799,8 @@ class DashboardController(
         self.pcan_listen_only = True
         self.source_gate = GateHolder(SourceGate(generation=self.generation))
         self.set_stream_command("start")
+        self._stream_cmd_sent_at = None
+        self._stream_cmd_sent_kind = None
         self.autostart_desired = False
         if self._on_autostart_reset is not None:
             self._on_autostart_reset()
@@ -1021,11 +1032,29 @@ class DashboardController(
         current = self.clock.monotonic() if now is None else now
         raw_text = None
         if self.bus_recording.writer is not None:
-            raw_text = self.bus_recording.status()
-            self.raw_record_status = raw_text
+            if (
+                current - self._last_raw_status_at >= 0.25
+                or self.raw_record_status in {"TRC: idle", "TRC: off"}
+            ):
+                self.raw_record_status = self.bus_recording.status()
+                self._last_raw_status_at = current
+            raw_text = self.raw_record_status
 
         stats = self.model.stats(current)
         age = stats.last_snapshot_age
+        if (
+            self.player is None
+            and not self.demo_source
+            and self.source_state == "connected"
+            and self.stream_command == "stop"
+        ):
+            start_holdoff = (
+                self._stream_cmd_sent_kind == "start"
+                and self._stream_cmd_sent_at is not None
+                and current - self._stream_cmd_sent_at < 1.5
+            )
+            if not start_holdoff and age is not None and age > 1.2:
+                self.set_stream_command("start")
         if self.source_state == "error":
             status = StatusBadge("ERROR", "red")
         elif self.source_state not in {"connected"}:
@@ -1448,6 +1477,10 @@ class DashboardController(
                     event.detail,
                 )
                 if sent and event.command in {"start", "stop"}:
+                    self._stream_cmd_sent_at = (
+                        event.sent_at if event.sent_at is not None else current
+                    )
+                    self._stream_cmd_sent_kind = event.command
                     self.set_stream_command(
                         "stop" if event.command == "start" else "start"
                     )
@@ -1481,6 +1514,18 @@ class DashboardController(
                     self.clear_page_identity()
                 if snapshot is not None:
                     new_snapshot = True
+                    if (
+                        self.player is None
+                        and not self.demo_source
+                        and self.stream_command != "stop"
+                    ):
+                        stop_holdoff = (
+                            self._stream_cmd_sent_kind == "stop"
+                            and self._stream_cmd_sent_at is not None
+                            and frame_now - self._stream_cmd_sent_at < 0.6
+                        )
+                        if not stop_holdoff:
+                            self.set_stream_command("stop")
                     self.note_page_restart(snapshot, now=frame_now)
                     self.note_page_snapshot(
                         snapshot,

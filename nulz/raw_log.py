@@ -171,6 +171,11 @@ class BusRecording:
         with self._lock:
             if self.writer is not None:
                 self.retiring.append(self.writer)
+                if len(self.retiring) > 2:
+                    # Keep only the most recent retiring writers so old failures do not leak.
+                    self.retiring = [
+                        w for w in self.retiring if not w.done.is_set()
+                    ] + [w for w in self.retiring if w.done.is_set()][-2:]
             self.clock = FrameClock(started)
             self.writer = RawLogWriter(output, start_epoch, on_complete=on_complete)
             return self.clock

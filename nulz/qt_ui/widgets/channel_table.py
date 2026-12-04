@@ -193,7 +193,9 @@ class ChannelTableWidgetCard(WidgetCardBase):
         self.table.verticalHeader().setDefaultSectionSize(22)
         self.table.setShowGrid(False)
         self.table.setItemDelegate(self._delegate)
-        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._lazy_batch_active = False
+        self._lazy_updates_disabled = False
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._on_table_context_menu)
         self.table.cellClicked.connect(self._on_cell_clicked)
@@ -210,10 +212,25 @@ class ChannelTableWidgetCard(WidgetCardBase):
         vp_w = self.table.viewport().width()
         if vp_w <= 0:
             return
-        other_w = sum(
-            self.table.columnWidth(c) for c in range(1, self.table.columnCount())
-        )
-        sig_w = max(72, vp_w - other_w)
+        n_cols = self.table.columnCount()
+        other_w = sum(self.table.columnWidth(c) for c in range(1, n_cols))
+        avail = max(40, vp_w - 2)
+        if not self._user_resized_cols and n_cols > 1 and other_w + 56 > avail:
+            # Shrink non-signal columns proportionally so no horizontal scrollbar appears.
+            target_other = max(24 * (n_cols - 1), avail - 56)
+            scale = target_other / max(1, other_w)
+            self._programmatic_resize = True
+            try:
+                new_other = 0
+                for c in range(1, n_cols):
+                    w_c = max(24, int(self.table.columnWidth(c) * scale))
+                    self.table.setColumnWidth(c, w_c)
+                    self._col_widths[c] = w_c
+                    new_other += w_c
+                other_w = new_other
+            finally:
+                self._programmatic_resize = False
+        sig_w = max(48, avail - other_w)
         if abs(self.table.columnWidth(0) - sig_w) > 1:
             self._programmatic_resize = True
             try:
@@ -231,6 +248,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
             return
         self._user_resized_cols.add(logical_index)
         self._col_widths[logical_index] = new_size
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
 
     def set_theme(self, theme: ThemeTokens) -> None:
         super().set_theme(theme)
@@ -421,12 +439,15 @@ class ChannelTableWidgetCard(WidgetCardBase):
         font: QFont | None = None,
         align: Qt.AlignmentFlag | None = None,
         alert: bool | None = None,
-    ) -> None:
+    ) -> bool:
         font_tag = 0 if font is None else (1 if font is self._val_font else 2)
         sig = (text, fg.rgba(), font_tag, int(align) if align is not None else 0, alert)
         if self._cell_cache.get((row, col)) == sig:
-            return
+            return False
         self._cell_cache[(row, col)] = sig
+        if self._lazy_batch_active and not self._lazy_updates_disabled:
+            self.table.setUpdatesEnabled(False)
+            self._lazy_updates_disabled = True
         item = self._ensure_cell(row, col)
         item.setText(text)
         item.setForeground(fg)
@@ -449,6 +470,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
                 finally:
                     self._programmatic_resize = False
                 self._fit_signal_col_width()
+        return True
 
     def refresh(self, ctx: WidgetRenderContext) -> None:
         alert = self.evaluate_alerts(ctx)
@@ -550,7 +572,8 @@ class ChannelTableWidgetCard(WidgetCardBase):
         left_align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
 
         spark_dirty = False
-        self.table.setUpdatesEnabled(False)
+        self._lazy_batch_active = True
+        self._lazy_updates_disabled = False
         try:
             for r_idx, (label, k1, k2) in enumerate(rows_plan):
                 spec1 = ctx.catalog.get(k1) if ctx.catalog is not None else None
@@ -648,6 +671,9 @@ class ChannelTableWidgetCard(WidgetCardBase):
                     font=self._unit_font, align=left_align,
                 )
         finally:
-            self.table.setUpdatesEnabled(True)
+            self._lazy_batch_active = False
+            if self._lazy_updates_disabled:
+                self._lazy_updates_disabled = False
+                self.table.setUpdatesEnabled(True)
         if spark_dirty:
             self.table.viewport().update()

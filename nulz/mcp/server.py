@@ -338,7 +338,7 @@ class DashboardMcpServer:
             bound_port = int(httpd.server_address[1])
             thread = threading.Thread(
                 target=httpd.serve_forever,
-                kwargs={"poll_interval": 0.2},
+                kwargs={"poll_interval": 0.05},
                 daemon=True,
                 name="dashboard-mcp-http",
             )
