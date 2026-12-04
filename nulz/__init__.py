@@ -3,4 +3,4 @@
 PRODUCT_NAME = "VQ CAN Telemetry"
 PRODUCT_SHORT_NAME = "VQCT"
 PRODUCT_SLUG = "vq-can-telemetry"
-__version__ = "12.9.1"
+__version__ = "12.10.0"

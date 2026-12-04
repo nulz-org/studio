@@ -56,6 +56,7 @@ from tools.can_dashboard.qt_ui.agent.element_picker import (
 from tools.can_dashboard.qt_ui.agent.markdown_view import (
     decode_deeplink_target,
     render_markdown_html,
+    render_markdown_segments,
 )
 from tools.can_dashboard.qt_ui.agent.question_card import QuestionCard
 from tools.can_dashboard.qt_ui.agent.tool_permission_card import ToolPermissionCard
@@ -178,6 +179,7 @@ class _AutoHeightBrowser(QTextBrowser):
         self._fitting = False
         self._last_width: int = -1
         self._overflow_pad: int = 0
+        self._overflow_scheduled = False
         self.setObjectName("AgentMarkdownView")
         self.setOpenLinks(False)
         self.setOpenExternalLinks(False)
@@ -214,6 +216,15 @@ class _AutoHeightBrowser(QTextBrowser):
         self._fit_height()
         QTimer.singleShot(0, self._fit_height)
 
+    def _vertical_chrome(self) -> int:
+        margins = self.contentsMargins()
+        extra = self.frameWidth() * 2 + margins.top() + margins.bottom()
+        if self.isVisible() and self.viewport().height() > 0 and self.height() >= self.viewport().height():
+            delta = self.height() - self.viewport().height()
+            if 0 <= delta <= 32:
+                extra = max(extra, delta)
+        return extra
+
     def _fit_height(self) -> None:
         if self._fitting:
             return
@@ -226,10 +237,9 @@ class _AutoHeightBrowser(QTextBrowser):
                     self._overflow_pad = 0
                 if abs(self.document().textWidth() - float(vw)) > 0.5:
                     self.document().setTextWidth(float(vw))
-            margins = self.contentsMargins()
-            extra = self.frameWidth() * 2 + margins.top() + margins.bottom()
-            doc_h = math.ceil(self.document().size().height()) + extra
-            base_target = max(14, doc_h)
+            extra = self._vertical_chrome()
+            doc_h = math.ceil(self.document().size().height())
+            base_target = max(14, doc_h + extra + 2)
             if self._max_height is not None:
                 target = min(base_target, self._max_height)
                 if self.minimumHeight() != target or self.maximumHeight() != target:
@@ -242,25 +252,46 @@ class _AutoHeightBrowser(QTextBrowser):
             if self.minimumHeight() != target or self.maximumHeight() != target:
                 self.setFixedHeight(target)
                 changed = True
-            # Monotonically absorb any small residual QTextEdit scroll range caused by font/margin
-            # rounding once laid out at target height; never shrink back below base_target + pad
-            # for the same width/HTML so resizeEvent cannot oscillate.
-            if self.isVisible() and self.viewport().height() >= target - extra - 4:
-                for _ in range(2):
-                    overflow = self.verticalScrollBar().maximum()
-                    if overflow <= 0 or overflow > 96 or self._overflow_pad >= 160:
-                        break
-                    self._overflow_pad = min(160, self._overflow_pad + overflow + 2)
-                    target = base_target + self._overflow_pad
-                    self.setFixedHeight(target)
-                    changed = True
             vbar = self.verticalScrollBar()
             if vbar.value() != 0:
                 vbar.setValue(0)
             if changed:
                 self.updateGeometry()
+            if self.isVisible() and not self._overflow_scheduled:
+                self._overflow_scheduled = True
+                QTimer.singleShot(0, self._absorb_residual_overflow)
         finally:
             self._fitting = False
+
+    def _absorb_residual_overflow(self) -> None:
+        self._overflow_scheduled = False
+        if self._fitting or self._max_height is not None or not self.isVisible():
+            return
+        vw = self.viewport().width()
+        if vw <= 20 or (self._last_width > 0 and vw != self._last_width):
+            return
+        extra = self._vertical_chrome()
+        doc_h = math.ceil(self.document().size().height())
+        base_target = max(14, doc_h + extra + 2)
+        expected_vp = base_target + self._overflow_pad - extra
+        # Only inspect verticalScrollBar().maximum() once viewport actually applied the target height.
+        if self.viewport().height() < expected_vp - 4:
+            return
+        vbar = self.verticalScrollBar()
+        overflow = vbar.maximum()
+        if 0 < overflow <= 28 and self._overflow_pad + overflow + 2 <= 32:
+            self._fitting = True
+            try:
+                self._overflow_pad = min(32, self._overflow_pad + overflow + 2)
+                target = base_target + self._overflow_pad
+                self.setFixedHeight(target)
+                if vbar.value() != 0:
+                    vbar.setValue(0)
+                self.updateGeometry()
+            finally:
+                self._fitting = False
+        elif vbar.value() != 0:
+            vbar.setValue(0)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -270,12 +301,82 @@ class _AutoHeightBrowser(QTextBrowser):
             self._overflow_pad = 0
             self.document().setTextWidth(float(vw))
             self._fit_height()
-        elif (
-            self._max_height is None
-            and not self._fitting
-            and self.isVisible()
-            and 0 < self.verticalScrollBar().maximum() <= 96
-        ):
+
+
+class _HorizontalTableBrowser(QTextBrowser):
+    """Wide GFM table viewer with horizontal scrolling and no vertical scroll lock."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._fitting = False
+        self._last_width: int = -1
+        self.setObjectName("AgentMarkdownView")
+        self.setOpenLinks(False)
+        self.setOpenExternalLinks(False)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setLineWrapMode(QTextBrowser.LineWrapMode.NoWrap)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(40)
+        self.document().setDocumentMargin(0.0)
+        self.document().documentLayout().documentSizeChanged.connect(self._fit_height)
+
+    def wheelEvent(self, event) -> None:
+        hbar = self.horizontalScrollBar()
+        if hbar.maximum() > 0:
+            px = event.pixelDelta()
+            ang = event.angleDelta()
+            dx = px.x() if not px.isNull() else ang.x()
+            dy = px.y() if not px.isNull() else ang.y()
+            shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            if shift and dy != 0:
+                step = -dy if not px.isNull() else -int(dy / 2)
+                hbar.setValue(max(0, min(hbar.maximum(), hbar.value() + step)))
+                event.accept()
+                return
+            if abs(dx) > abs(dy) and dx != 0:
+                super().wheelEvent(event)
+                return
+        event.ignore()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        QTimer.singleShot(0, self._fit_height)
+
+    def setHtml(self, text: str) -> None:  # type: ignore[override]
+        super().setHtml(text)
+        self._fit_height()
+        QTimer.singleShot(0, self._fit_height)
+
+    def _fit_height(self) -> None:
+        if self._fitting:
+            return
+        self._fitting = True
+        try:
+            self.document().setTextWidth(-1.0)
+            ideal_w = self.document().idealWidth()
+            vw = max(40, self.viewport().width())
+            needs_hbar = ideal_w > float(vw) + 1.0
+            doc_h = math.ceil(self.document().size().height())
+            margins = self.contentsMargins()
+            extra = self.frameWidth() * 2 + margins.top() + margins.bottom()
+            hbar_h = (max(12, self.horizontalScrollBar().sizeHint().height()) + 2) if needs_hbar else 0
+            target = max(24, doc_h + extra + hbar_h + 2)
+            if self.minimumHeight() != target or self.maximumHeight() != target:
+                self.setFixedHeight(target)
+                self.updateGeometry()
+            vbar = self.verticalScrollBar()
+            if vbar.value() != 0:
+                vbar.setValue(0)
+        finally:
+            self._fitting = False
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        vw = max(40, self.viewport().width())
+        if vw != self._last_width:
+            self._last_width = vw
             self._fit_height()
 
 
@@ -660,6 +761,10 @@ class _MessageBubble(QWidget):
         self.browser.anchorClicked.connect(self.link_clicked.emit)
         root.addWidget(self.browser)
 
+        self._body_layout = root
+        self._segment_widgets: list[QWidget] = []
+        self._wide_table_widgets: list[_HorizontalTableBrowser] = []
+
         self.set_theme(theme)
         self.set_text(text)
 
@@ -694,11 +799,56 @@ class _MessageBubble(QWidget):
             )
         self._sync_html()
 
+    def _clear_extra_segments(self) -> None:
+        for w in self._segment_widgets:
+            self._body_layout.removeWidget(w)
+            w.hide()
+            w.setParent(None)
+            w.deleteLater()
+        self._segment_widgets.clear()
+        self._wide_table_widgets.clear()
+
     def _sync_html(self) -> None:
         has_text = bool(self._text and self._text.strip())
-        self.browser.setVisible(has_text)
-        if has_text:
-            self.browser.setHtml(render_markdown_html(self._text, self._theme))
+        if not has_text:
+            self._clear_extra_segments()
+            self.browser.setVisible(False)
+            return
+        segments = render_markdown_segments(self._text, self._theme)
+        if not segments:
+            self._clear_extra_segments()
+            self.browser.setVisible(False)
+            return
+        # Fast path: single wrapped HTML segment (no wide tables) reuses self.browser directly.
+        if len(segments) == 1 and segments[0][0] == "html":
+            self._clear_extra_segments()
+            self.browser.setVisible(True)
+            self.browser.setHtml(segments[0][1])
+            return
+        # Multi-segment layout: interleave wrapped markdown and horizontally scrollable wide tables.
+        self._clear_extra_segments()
+        first_html_used = False
+        for idx, (kind, chunk_html) in enumerate(segments):
+            if kind == "html" and not first_html_used and idx == 0:
+                first_html_used = True
+                self.browser.setVisible(True)
+                self.browser.setHtml(chunk_html)
+                continue
+            if kind == "wide_table":
+                tw = _HorizontalTableBrowser(self._bubble)
+                tw.anchorClicked.connect(self.link_clicked.emit)
+                tw.setHtml(chunk_html)
+                self._body_layout.addWidget(tw)
+                self._segment_widgets.append(tw)
+                self._wide_table_widgets.append(tw)
+            else:
+                bw = _AutoHeightBrowser(self._bubble)
+                bw.anchorClicked.connect(self.link_clicked.emit)
+                bw.setHtml(chunk_html)
+                self._body_layout.addWidget(bw)
+                self._segment_widgets.append(bw)
+        if not first_html_used:
+            self.browser.setVisible(False)
 
     def set_text(self, text: str) -> None:
         self._text = text

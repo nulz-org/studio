@@ -694,26 +694,34 @@ class RomWorkbenchPlugin:
         )
 
     def _init_starter_workspace(self) -> None:
+        from dataclasses import replace
+
         settings_path = getattr(self.window.controller, "settings_path", None)
-        if (
-            self.window.controller.settings.workspace is None
-            and settings_path is not None
-            and Path(settings_path).is_file()
-        ):
+        if settings_path is not None and Path(settings_path).is_file():
             reloaded = dashboard_settings.load(
                 Path(settings_path),
                 registry=self.window.widget_registry,
                 dock_registry=self.window.dock_registry,
             )
-            if reloaded.workspace is not None:
+            cur = self.window.controller.settings
+            updates: dict[str, Any] = {}
+            if reloaded.presets and reloaded.presets != cur.presets:
+                updates["presets"] = reloaded.presets
+            if cur.workspace is None and reloaded.workspace is not None:
+                updates["workspace"] = reloaded.workspace
                 self.window._workspace = reloaded.workspace
+            if updates:
+                self.window.controller.settings = replace(cur, **updates)
                 self.window._sync_workspace_ui()
-                return
+                self.window.refresh_session_baseline_from_settings()
+                if "workspace" in updates:
+                    return
         if self.window.controller.settings.workspace is None:
             ws = self._append_rom_tuning_tab(self.window.workspace)
             if ws != self.window.workspace:
                 self.window._workspace = ws
                 self.window._sync_workspace_ui()
+                self.window.reset_clean_session_baseline(ws)
 
     def _autobind_rom_placeholders(self) -> None:
         if self.session is None:
@@ -760,7 +768,7 @@ class RomWorkbenchPlugin:
                 colors=dict(ws.colors),
                 color_mode=ws.color_mode,
             )
-            self.window.commit_workspace(next_ws)
+            self.window.commit_workspace(next_ws, preserve_clean_state=True)
 
     def _revert_single_table(self, table_id: str) -> None:
         if self.session is None:

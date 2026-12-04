@@ -90,11 +90,20 @@ from tools.can_dashboard.qt_ui.theme import (
 )
 from tools.can_dashboard.qt_ui.widgets import register_telemetry_widgets
 from tools.can_dashboard.workspace import (
+    SessionPreset,
     TabSpec,
     WidgetSpec,
     Workspace,
     find_free_rect,
 )
+
+
+def _workspace_content_snapshot(workspace: Workspace) -> dict[str, object]:
+    """Return a canonical content dict of ``workspace`` ignoring active tab selection."""
+    doc = workspace.to_dict()
+    doc.pop("active", None)
+    doc.pop("active_tab_id", None)
+    return doc
 
 
 class DashboardMainWindow(QMainWindow):
@@ -156,6 +165,17 @@ class DashboardMainWindow(QMainWindow):
         self._workspace: Workspace = dashboard_settings.effective_workspace(
             self.controller.settings
         )
+        self._active_preset_id: str = self.controller.settings.active_preset_id
+        self._active_preset_name: str = self.controller.settings.active_preset_name
+        matched_preset = self._find_preset_by_id(self._active_preset_id)
+        if matched_preset is not None:
+            self._active_preset_name = matched_preset.name
+            self._saved_workspace: Workspace = matched_preset.workspace
+        else:
+            self._saved_workspace = self._workspace
+        self._saved_workspace_snapshot: dict[str, object] = _workspace_content_snapshot(
+            self._saved_workspace
+        )
         self._theme: ThemeTokens = theme_tokens(self.controller.settings.theme)
         self._menu_actions: dict[str, QAction] = {}
         self._extension_menus: list[QMenu] = []
@@ -173,7 +193,7 @@ class DashboardMainWindow(QMainWindow):
         self._last_clock_text: tuple[str, str] = ("", "")
         self._last_dock_refresh_mono: float = 0.0
 
-        self.setWindowTitle(f"{PRODUCT_NAME} v{__version__}")
+        self._refresh_window_title()
         self.resize(1366, 768)
 
         self._build_ui()
@@ -896,10 +916,221 @@ class DashboardMainWindow(QMainWindow):
                 active_page_id=self.controller.model.page_configuration_id,
             )
 
-    def commit_workspace(self, workspace: Workspace, *, notice: str | None = None) -> None:
+    def _find_preset_by_id(self, preset_id: str) -> SessionPreset | None:
+        if not preset_id:
+            return None
+        for preset in self.controller.settings.presets:
+            if preset.id == preset_id:
+                return preset
+        for preset in dashboard_presets.builtin_presets():
+            if preset.id == preset_id:
+                return preset
+        return None
+
+    def refresh_session_baseline_from_settings(self) -> None:
+        """Re-sync saved session baseline after extension plugins hydrate additional widget types."""
+        matched_preset = self._find_preset_by_id(self._active_preset_id)
+        if matched_preset is not None:
+            self._active_preset_name = matched_preset.name
+            self._saved_workspace = matched_preset.workspace
+        else:
+            self._saved_workspace = self._workspace
+        self._saved_workspace_snapshot = _workspace_content_snapshot(self._saved_workspace)
+        self._refresh_window_title()
+
+    def reset_clean_session_baseline(self, workspace: Workspace) -> None:
+        """Mark ``workspace`` as the clean starting baseline without persisting to disk."""
+        self._saved_workspace = workspace
+        self._saved_workspace_snapshot = _workspace_content_snapshot(workspace)
+        self._refresh_window_title()
+
+    def active_user_preset(self) -> SessionPreset | None:
+        """Return the active user-saved SessionPreset if one is currently loaded."""
+        if not self._active_preset_id:
+            return None
+        for preset in self.controller.settings.presets:
+            if preset.id == self._active_preset_id:
+                return preset
+        return None
+
+    def is_workspace_dirty(self) -> bool:
+        """Return True when tabs, widgets, virtuals, or colors differ from the saved session baseline."""
+        return _workspace_content_snapshot(self._workspace) != self._saved_workspace_snapshot
+
+    def _refresh_window_title(self) -> None:
+        base = f"{PRODUCT_NAME} v{__version__}"
+        if self._active_preset_name:
+            base = f"{base} \u00b7 {self._active_preset_name}"
+        if self.is_workspace_dirty():
+            base = f"{base} *"
+        self.setWindowTitle(base)
+
+    def _set_active_session_baseline(
+        self,
+        preset_id: str,
+        preset_name: str,
+        workspace: Workspace,
+        *,
+        persist: bool = True,
+    ) -> None:
+        self._active_preset_id = preset_id
+        self._active_preset_name = preset_name
+        self._saved_workspace = workspace
+        self._saved_workspace_snapshot = _workspace_content_snapshot(workspace)
+        if persist:
+            self.controller.store_settings(
+                active_preset_id=preset_id,
+                active_preset_name=preset_name,
+            )
+        self._refresh_window_title()
+
+    def _persist_user_preset(
+        self,
+        name: str,
+        workspace: Workspace,
+        *,
+        preset_id: str | None = None,
+    ) -> SessionPreset:
+        cleaned = name.strip()
+        slug = "".join(ch if ch.isalnum() else "-" for ch in cleaned.lower()).strip("-") or "preset"
+        pid = preset_id or f"user-{slug}"
+        new_preset = SessionPreset(id=pid, name=cleaned, workspace=workspace)
+        updated = [
+            p for p in self.controller.settings.presets if p.id != pid and p.name != cleaned
+        ]
+        updated.append(new_preset)
+        self.controller.store_settings(
+            presets=tuple(updated),
+            workspace=workspace,
+            active_preset_id=pid,
+            active_preset_name=cleaned,
+        )
+        self._set_active_session_baseline(pid, cleaned, workspace, persist=False)
+        return new_preset
+
+    def save_current_session(self) -> bool:
+        """Save current workspace into the active user session, or prompt for a new name."""
+        cur = self.active_user_preset()
+        if cur is not None:
+            self._persist_user_preset(cur.name, self._workspace, preset_id=cur.id)
+            self.toasts.push(f"Saved session \u00b7 {cur.name}")
+            return True
+        return self.save_session_as()
+
+    def save_session_as(self, *, suggested_name: str = "") -> bool:
+        """Prompt for a name and save the current workspace as a user session preset."""
+        default_name = (
+            suggested_name.strip()
+            or (f"{self._active_preset_name} (copy)" if self._active_preset_name else "My Session")
+        )
+        name, ok = QInputDialog.getText(
+            self,
+            "Save Session As",
+            "Session name:",
+            text=default_name,
+        )
+        cleaned = name.strip()
+        if not ok or not cleaned:
+            return False
+        preset = self._persist_user_preset(cleaned, self._workspace)
+        self.toasts.push(f"Saved session \u00b7 {preset.name}")
+        return True
+
+    def confirm_unsaved_workspace_changes(
+        self,
+        action_label: str = "leave this session",
+        *,
+        discard_reverts_workspace: bool = False,
+        choice_override: str | None = None,
+        new_name_override: str | None = None,
+    ) -> bool:
+        """Prompt to save to current session, save as new, discard, or cancel when workspace is dirty."""
+        if not self.is_workspace_dirty():
+            return True
+
+        cur = self.active_user_preset()
+        choice = choice_override
+        if choice is None:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("Unsaved Session Changes")
+            save_btn = None
+            if cur is not None:
+                box.setText(
+                    f'Session "{cur.name}" has unsaved changes to tabs, widgets, or virtual channels.'
+                )
+                box.setInformativeText(f"Save your changes before you {action_label}?")
+                save_btn = box.addButton(
+                    f'Save to "{cur.name}"', QMessageBox.ButtonRole.AcceptRole
+                )
+                save_as_btn = box.addButton("Save as New...", QMessageBox.ButtonRole.ActionRole)
+                discard_btn = box.addButton(
+                    "Discard Changes", QMessageBox.ButtonRole.DestructiveRole
+                )
+                cancel_btn = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+                box.setDefaultButton(save_btn)
+            else:
+                label = self._active_preset_name or "Current workspace"
+                box.setText(
+                    f'"{label}" has unsaved changes to tabs, widgets, or virtual channels.'
+                )
+                box.setInformativeText(f"Save as a new session before you {action_label}?")
+                save_as_btn = box.addButton("Save as New...", QMessageBox.ButtonRole.AcceptRole)
+                discard_btn = box.addButton(
+                    "Discard Changes", QMessageBox.ButtonRole.DestructiveRole
+                )
+                cancel_btn = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+                box.setDefaultButton(save_as_btn)
+            box.exec()
+            clicked = box.clickedButton()
+            if save_btn is not None and clicked is save_btn:
+                choice = "save"
+            elif clicked is save_as_btn:
+                choice = "save_as"
+            elif clicked is discard_btn:
+                choice = "discard"
+            else:
+                choice = "cancel"
+
+        if choice == "save":
+            return self.save_current_session()
+        if choice == "save_as":
+            if new_name_override is not None:
+                cleaned = new_name_override.strip()
+                if not cleaned:
+                    return False
+                preset = self._persist_user_preset(cleaned, self._workspace)
+                self.toasts.push(f"Saved session \u00b7 {preset.name}")
+                return True
+            return self.save_session_as()
+        if choice == "discard":
+            if discard_reverts_workspace and self._saved_workspace is not None:
+                self._workspace = self._saved_workspace
+                self.controller.store_settings(workspace=self._saved_workspace)
+                self.controller.flush_settings(timeout=1.5)
+                self._refresh_window_title()
+            return True
+        return False
+
+    def _apply_loaded_session_preset(self, preset: SessionPreset) -> None:
+        self.commit_workspace(preset.workspace, notice=f"Loaded preset \u00b7 {preset.name}")
+        self._set_active_session_baseline(preset.id, preset.name, preset.workspace)
+
+    def commit_workspace(
+        self,
+        workspace: Workspace,
+        *,
+        notice: str | None = None,
+        preserve_clean_state: bool = False,
+    ) -> None:
+        was_clean = preserve_clean_state and not self.is_workspace_dirty()
         self._workspace = workspace
         self.controller.store_settings(workspace=workspace)
+        if was_clean:
+            self._saved_workspace = workspace
+            self._saved_workspace_snapshot = _workspace_content_snapshot(workspace)
         self._sync_workspace_ui()
+        self._refresh_window_title()
         if notice:
             self.toasts.push(notice)
 
@@ -1106,16 +1337,21 @@ class DashboardMainWindow(QMainWindow):
             QMessageBox.warning(self, "Import Session Failed", str(exc))
             return
         if confirm and self._workspace.tabs:
-            ans = QMessageBox.question(
-                self,
-                "Import Session",
-                f'Replace the current workspace with "{Path(chosen).name}"?',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if ans != QMessageBox.StandardButton.Yes:
-                return
+            if self.is_workspace_dirty():
+                if not self.confirm_unsaved_workspace_changes(f'import "{Path(chosen).name}"'):
+                    return
+            else:
+                ans = QMessageBox.question(
+                    self,
+                    "Import Session",
+                    f'Replace the current workspace with "{Path(chosen).name}"?',
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if ans != QMessageBox.StandardButton.Yes:
+                    return
         self.commit_workspace(ws, notice=f"Imported session \u00b7 {Path(chosen).name}")
+        self._set_active_session_baseline("", Path(chosen).stem, ws)
 
     def _on_replay_speed_changed(self, speed: float) -> None:
         if self.controller.player is not None:
@@ -1473,19 +1709,28 @@ class DashboardMainWindow(QMainWindow):
 
     def restore_default_workspace(self, *, confirm: bool = False) -> None:
         if confirm:
-            ans = QMessageBox.question(
-                self,
-                "Restore Default Session",
-                "Replace the current workspace tabs, widgets, colors, and virtual parameters with the default VQ HR Standard preset?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if ans != QMessageBox.StandardButton.Yes:
-                return
+            if self.is_workspace_dirty():
+                if not self.confirm_unsaved_workspace_changes("restore the default session"):
+                    return
+            else:
+                ans = QMessageBox.question(
+                    self,
+                    "Restore Default Session",
+                    "Replace the current workspace tabs, widgets, colors, and virtual parameters with the default VQ HR Standard preset?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if ans != QMessageBox.StandardButton.Yes:
+                    return
+        default_ws = self.build_default_workspace()
         self.commit_workspace(
-            self.build_default_workspace(),
+            default_ws,
             notice="Restored VQ HR Standard preset",
         )
+        builtin_first = dashboard_presets.builtin_presets()
+        default_id = builtin_first[0].id if builtin_first else ""
+        default_name = builtin_first[0].name if builtin_first else "VQ HR Standard"
+        self._set_active_session_baseline(default_id, default_name, default_ws)
 
     # --- Docks, theme & dialogs ---
 
@@ -1627,12 +1872,26 @@ class DashboardMainWindow(QMainWindow):
             self.toasts.push(f"Exporting loop \u00b7 {dlg.exported_path.name}")
 
     def open_presets_dialog(self) -> None:
+        def _load_imported(ws: Workspace, name: str) -> None:
+            self.commit_workspace(ws, notice=f"Loaded preset · {name}")
+            self._set_active_session_baseline("", Path(name).stem, ws)
+
         dlg = PresetsDialog(
             current_workspace=self._workspace,
             user_presets=self.controller.settings.presets,
             widget_registry=self.widget_registry,
-            on_load_workspace=lambda ws, name: self.commit_workspace(ws, notice=f"Loaded preset · {name}"),
+            on_load_workspace=_load_imported,
+            on_load_preset=self._apply_loaded_session_preset,
             on_presets_changed=lambda presets: self.controller.store_settings(presets=presets),
+            active_preset_id=self._active_preset_id,
+            active_preset_name=self._active_preset_name,
+            is_dirty=self.is_workspace_dirty(),
+            on_confirm_switch=lambda target: self.confirm_unsaved_workspace_changes(
+                f'switch to "{target}"'
+            ),
+            on_preset_saved=lambda preset: self._set_active_session_baseline(
+                preset.id, preset.name, preset.workspace
+            ),
             get_dir=self.dialog_dir,
             remember_dir=self.remember_dialog_dir,
             parent=self,
@@ -1848,5 +2107,12 @@ class DashboardMainWindow(QMainWindow):
         self.controller.drain_until_idle(timeout=2.0)
 
     def closeEvent(self, event) -> None:
+        if not self.closed and self.is_workspace_dirty():
+            if not self.confirm_unsaved_workspace_changes(
+                "close the application",
+                discard_reverts_workspace=True,
+            ):
+                event.ignore()
+                return
         self.shutdown()
         super().closeEvent(event)

@@ -969,12 +969,111 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
         finally:
             sdlg.close()
 
+        # 5. Short user bubble must stay compact (no +160px inflation), and wide GFM tables scroll horizontally.
+        short_user_msg = ChatMessage(
+            id="msg-u-compact",
+            role="user",
+            text="Проверь все еще раз, чтобы всем этим было удобно и информативно пользоваться на выезде",
+        )
+        dock_p._handle_agent_event(
+            AgentEvent(kind="message_added", session_id="s1", payload=short_user_msg.to_dict())
+        )
+        wide_tbl_md = (
+            "Таблица [Map 1](rom://0x09A1A):\n\n"
+            "| RPM \\ BFS% | 6.25 | 12.5 | 18.75 | 25 | 31.25 | 37.5 | 43.75 | 50 | 56.25 | 62.5 | 68.75 | 75 | 81.25 |\n"
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n"
+            "| 400 | 1 | -2 | 1 | -1 | 0 | 1 | 0 | -1 | -5 | -9 | -15 | -14 | -13 |\n"
+            "| 600 | 0 | -3 | -2 | -5 | -3 | -2 | -3 | -3 | -6 | -10 | -11 | -10 | -9 |\n"
+            "| 800 | -1 | -3 | -2 | -4 | -4 | -4 | -4 | -2 | -3 | -3 | -2 | -1 | 0 |\n\n"
+            "Комментарий после таблицы."
+        )
+        dock_p._handle_agent_event(
+            AgentEvent(
+                kind="message_added",
+                session_id="s1",
+                payload=ChatMessage(id="msg-a-wide-tbl", role="assistant", text=wide_tbl_md).to_dict(),
+            )
+        )
+        for _ in range(8):
+            qt_app.processEvents()
+        feed_bubbles = [
+            dock_p._feed_layout.itemAt(i).widget()
+            for i in range(dock_p._feed_layout.count())
+            if isinstance(dock_p._feed_layout.itemAt(i).widget(), _MessageBubble)
+        ]
+        short_bubble = next(b for b in feed_bubbles if b.role == "user" and "выезде" in b._text)
+        assert short_bubble.browser.height() < 90, f"short bubble inflated: {short_bubble.browser.height()}px"
+        wide_bubble = next(b for b in feed_bubbles if b.role == "assistant" and "81.25" in b._text)
+        assert len(wide_bubble._wide_table_widgets) == 1
+        tw = wide_bubble._wide_table_widgets[0]
+        assert tw.horizontalScrollBar().maximum() > 0, "wide table must scroll horizontally"
+        assert tw.verticalScrollBar().maximum() == 0, "wide table must not trap vertical scroll"
+        assert tw.height() < 260, f"wide table cells were squeezed vertically: {tw.height()}px"
+
+        # 6. Workspace session unsaved-change tracking: Save / Save as New / Discard / Cancel.
+        from tools.can_dashboard.workspace import TabSpec, Workspace
+
+        # Earlier open_table_widget + fit toggle modified the workspace -> dirty and '*' in title.
+        assert window.is_workspace_dirty() is True
+        assert window.windowTitle().endswith(" *")
+        assert window.confirm_unsaved_workspace_changes("close", choice_override="cancel") is False
+        assert window.is_workspace_dirty() is True
+        assert (
+            window.confirm_unsaved_workspace_changes(
+                "close", choice_override="save_as", new_name_override="Road Session"
+            )
+            is True
+        )
+        assert window.is_workspace_dirty() is False
+        assert window._active_preset_name == "Road Session"
+        assert any(p.name == "Road Session" for p in window.controller.settings.presets)
+        # Pure tab switching does not mark the saved session dirty.
+        if len(window._workspace.tabs) >= 2:
+            window.select_tab(window._workspace.tabs[1].id)
+            assert window.is_workspace_dirty() is False
+        # Adding a tab marks session dirty -> Save updates active user preset in place.
+        tab_extra2 = TabSpec(id="tab-road-2", name="Road Check 2", widgets=())
+        ws_dirty2 = Workspace(
+            version=window._workspace.version,
+            tabs=(*window._workspace.tabs, tab_extra2),
+            active_tab_id=tab_extra2.id,
+            virtuals=window._workspace.virtuals,
+            colors=dict(window._workspace.colors),
+            color_mode=window._workspace.color_mode,
+        )
+        window.commit_workspace(ws_dirty2)
+        assert window.is_workspace_dirty() is True
+        assert window.confirm_unsaved_workspace_changes("switch", choice_override="save") is True
+        assert window.is_workspace_dirty() is False
+        saved_p = next(p for p in window.controller.settings.presets if p.name == "Road Session")
+        assert any(t.id == "tab-road-2" for t in saved_p.workspace.tabs)
+        # Another edit -> Discard with discard_reverts_workspace=True restores saved preset baseline.
+        tab_extra3 = TabSpec(id="tab-discard", name="To Discard", widgets=())
+        ws_dirty3 = Workspace(
+            version=window._workspace.version,
+            tabs=(*window._workspace.tabs, tab_extra3),
+            active_tab_id=tab_extra3.id,
+            virtuals=window._workspace.virtuals,
+            colors=dict(window._workspace.colors),
+            color_mode=window._workspace.color_mode,
+        )
+        window.commit_workspace(ws_dirty3)
+        assert window.is_workspace_dirty() is True
+        assert (
+            window.confirm_unsaved_workspace_changes(
+                "close", discard_reverts_workspace=True, choice_override="discard"
+            )
+            is True
+        )
+        assert window.is_workspace_dirty() is False
+        assert not any(t.id == "tab-discard" for t in window._workspace.tabs)
+
         window.shutdown()
     finally:
         if not window.closed:
             window.shutdown()
 
-    # 3. Relaunch with same settings.json: MCP/agent settings AND last ROM must be restored automatically.
+    # 3. Relaunch with same settings.json: MCP/agent settings, last ROM, and active session baseline must restore cleanly.
     window2 = DashboardMainWindow(plan)
     try:
         rom_plugin2 = install_rom_plugin(window2)
@@ -992,6 +1091,8 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
         assert rom_plugin2.session is not None
         assert rom_plugin2.session.definition.rom_id.xmlid == "JK08A"
         assert agent_plugin2.server.preferred_port == 47911
+        assert window2._active_preset_name == "Road Session"
+        assert window2.is_workspace_dirty() is False
     finally:
         if not window2.closed:
             window2.shutdown()

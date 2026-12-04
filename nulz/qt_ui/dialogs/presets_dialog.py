@@ -36,6 +36,12 @@ class PresetsDialog(QDialog):
         widget_registry: WidgetRegistry,
         on_load_workspace: Callable[[Workspace, str], None],
         on_presets_changed: Callable[[tuple[SessionPreset, ...]], None],
+        active_preset_id: str = "",
+        active_preset_name: str = "",
+        is_dirty: bool = False,
+        on_confirm_switch: Callable[[str], bool] | None = None,
+        on_preset_saved: Callable[[SessionPreset], None] | None = None,
+        on_load_preset: Callable[[SessionPreset], None] | None = None,
         get_dir: Callable[[str], str] | None = None,
         remember_dir: Callable[[str, str | Path], None] | None = None,
         parent: QWidget | None = None,
@@ -48,7 +54,13 @@ class PresetsDialog(QDialog):
         self._builtin = list(dashboard_presets.builtin_presets())
         self._registry = widget_registry
         self._on_load = on_load_workspace
+        self._on_load_preset = on_load_preset
         self._on_presets_changed = on_presets_changed
+        self._on_confirm_switch = on_confirm_switch
+        self._on_preset_saved = on_preset_saved
+        self._active_preset_id = active_preset_id
+        self._active_preset_name = active_preset_name
+        self._is_dirty = bool(is_dirty)
         self._get_dir = get_dir
         self._remember_dir = remember_dir
 
@@ -103,14 +115,20 @@ class PresetsDialog(QDialog):
 
     def _rebuild(self) -> None:
         self.list_widget.clear()
-        for is_builtin, preset in self._all_entries():
+        active_row = 0
+        for row_idx, (is_builtin, preset) in enumerate(self._all_entries()):
+            is_active = bool(self._active_preset_id and preset.id == self._active_preset_id)
+            prefix = "● " if is_active else ""
+            dirty_mark = " *" if (is_active and self._is_dirty) else ""
             tag = " [Built-in]" if is_builtin else ""
             item = QListWidgetItem(
-                f"{preset.name}{tag}  ({len(preset.workspace.tabs)} tabs)"
+                f"{prefix}{preset.name}{dirty_mark}{tag}  ({len(preset.workspace.tabs)} tabs)"
             )
             self.list_widget.addItem(item)
+            if is_active:
+                active_row = row_idx
         if self.list_widget.count() > 0:
-            self.list_widget.setCurrentRow(0)
+            self.list_widget.setCurrentRow(active_row)
         self._sync_buttons()
 
     def _selected_entry(self) -> tuple[bool, SessionPreset] | None:
@@ -131,30 +149,46 @@ class PresetsDialog(QDialog):
             return
         _builtin, preset = entry
         if confirm and self._current.tabs:
-            ans = QMessageBox.question(
-                self,
-                "Load Session Preset",
-                f'Replace the current workspace with preset "{preset.name}"?',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if ans != QMessageBox.StandardButton.Yes:
-                return
-        self._on_load(preset.workspace, preset.name)
+            if self._is_dirty and self._on_confirm_switch is not None:
+                if not self._on_confirm_switch(preset.name):
+                    return
+            else:
+                ans = QMessageBox.question(
+                    self,
+                    "Load Session Preset",
+                    f'Replace the current workspace with preset "{preset.name}"?',
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if ans != QMessageBox.StandardButton.Yes:
+                    return
+        if self._on_load_preset is not None:
+            self._on_load_preset(preset)
+        else:
+            self._on_load(preset.workspace, preset.name)
         self.accept()
 
     def _save_current(self) -> None:
-        name, ok = QInputDialog.getText(self, "Save Session Preset", "Preset name:")
+        default_name = ""
+        if self._active_preset_id and any(p.id == self._active_preset_id for p in self._user_presets):
+            default_name = self._active_preset_name
+        name, ok = QInputDialog.getText(
+            self, "Save Session Preset", "Preset name:", text=default_name
+        )
         cleaned = name.strip()
         if not ok or not cleaned:
             return
         slug = "".join(ch if ch.isalnum() else "-" for ch in cleaned.lower()).strip("-") or "preset"
         preset_id = f"user-{slug}"
+        new_preset = SessionPreset(id=preset_id, name=cleaned, workspace=self._current)
         self._user_presets = [p for p in self._user_presets if p.id != preset_id and p.name != cleaned]
-        self._user_presets.append(
-            SessionPreset(id=preset_id, name=cleaned, workspace=self._current)
-        )
+        self._user_presets.append(new_preset)
+        self._active_preset_id = preset_id
+        self._active_preset_name = cleaned
+        self._is_dirty = False
         self._on_presets_changed(tuple(self._user_presets))
+        if self._on_preset_saved is not None:
+            self._on_preset_saved(new_preset)
         self._rebuild()
 
     def _delete_selected(self) -> None:
@@ -184,6 +218,9 @@ class PresetsDialog(QDialog):
             return
         self.error_label.setText("")
         self.error_label.hide()
+        if self._is_dirty and self._on_confirm_switch is not None:
+            if not self._on_confirm_switch(Path(chosen).name):
+                return
         self._on_load(workspace, Path(chosen).name)
         self.accept()
 

@@ -244,18 +244,11 @@ def _indent_level(leading_ws: str) -> int:
     return max(1, min(4, 1 + (spaces // 2)))
 
 
-def render_markdown_html(
-    markdown: str,
-    theme: ThemeTokens = DARK_THEME,
-    *,
-    allow_images: bool = False,
-    image_widths: Mapping[str, int] | None = None,
-    interactive_tasks: bool = False,
-) -> str:
-    """Convert GFM Markdown text into compact Qt rich-text HTML preserving rom:// and replay:// links."""
+def _parse_markdown_blocks(markdown: str) -> list[tuple[str, Any]]:
+    """Parse GFM Markdown into an ordered list of typed block tuples."""
     cleaned = markdown.strip() if markdown else ""
     if not cleaned:
-        return ""
+        return []
 
     lines = cleaned.splitlines()
     blocks: list[tuple[str, Any]] = []
@@ -407,6 +400,39 @@ def render_markdown_html(
         i += 1
 
     _flush_all()
+    return blocks
+
+
+def _is_wide_table(headers: list[str], rows: list[list[str]]) -> bool:
+    """Return True if a GFM table is wide enough to need horizontal scrolling instead of squeezing cells."""
+    col_count = len(headers)
+    if col_count >= 5:
+        return True
+    if col_count >= 3:
+        max_col_chars = 0
+        for ci in range(col_count):
+            col_max = len(headers[ci].strip())
+            for row in rows[:24]:
+                if ci < len(row):
+                    col_max = max(col_max, min(28, len(row[ci].strip())))
+            max_col_chars += max(4, col_max)
+        if max_col_chars >= 48:
+            return True
+    return False
+
+
+def _render_blocks_html(
+    blocks: list[tuple[str, Any]],
+    theme: ThemeTokens = DARK_THEME,
+    *,
+    allow_images: bool = False,
+    image_widths: Mapping[str, int] | None = None,
+    interactive_tasks: bool = False,
+    task_offset: int = 0,
+    scrollable_table: bool = False,
+) -> tuple[str, int]:
+    if not blocks:
+        return "", task_offset
 
     pre_bg = "#101318" if theme.is_dark else "#eef1f5"
     tbl_border = "#2d333d" if theme.is_dark else "#cfd5de"
@@ -421,7 +447,7 @@ def render_markdown_html(
 
     out: list[str] = []
     last_idx = len(blocks) - 1
-    task_counter = 0
+    task_counter = task_offset
     for idx, (kind, payload) in enumerate(blocks):
         is_first = idx == 0
         is_last = idx == last_idx
@@ -445,11 +471,15 @@ def render_markdown_html(
             )
         elif kind == "table":
             headers, aligns, rows = payload
-            mt = "0px" if is_first else "4px"
+            mt = "0px" if (is_first or scrollable_table) else "4px"
+            tbl_mb = "0px" if scrollable_table else mb
+            use_mono = scrollable_table and len(headers) >= 6
+            font_css = f"font-family:{MONO_CSS};" if use_mono else ""
             th_cells = "".join(
                 f'<th align="{aligns[ci]}" style="background:{th_bg};color:{theme.text};'
-                f'font-weight:700;padding:4px 6px;border:1px solid {tbl_border};'
-                f'text-align:{aligns[ci]};">{_inl(h)}</th>'
+                f'font-weight:700;padding:4px 7px;border:1px solid {tbl_border};'
+                f'text-align:{aligns[ci]};'
+                f'{"white-space:nowrap;" if scrollable_table else ""}">{_inl(h)}</th>'
                 for ci, h in enumerate(headers)
             )
             tr_rows: list[str] = [f"<tr>{th_cells}</tr>"]
@@ -457,15 +487,18 @@ def render_markdown_html(
                 bg_css = f"background:{td_alt};" if (ri % 2 == 1) else ""
                 td_cells = "".join(
                     f'<td align="{aligns[ci]}" style="{bg_css}color:{theme.text};'
-                    f'padding:3px 6px;border:1px solid {tbl_border};'
-                    f'text-align:{aligns[ci]};">{_inl(cell)}</td>'
+                    f'padding:3px 7px;border:1px solid {tbl_border};'
+                    f'text-align:{aligns[ci]};'
+                    f'{"white-space:nowrap;" if (scrollable_table and len(cell.strip()) <= 44) else ""}">'
+                    f'{_inl(cell)}</td>'
                     for ci, cell in enumerate(row)
                 )
                 tr_rows.append(f"<tr>{td_cells}</tr>")
+            width_attr = "" if scrollable_table else ' width="100%"'
             out.append(
-                f'<table width="100%" cellspacing="0" cellpadding="0" '
+                f'<table{width_attr} cellspacing="0" cellpadding="0" '
                 f'style="border-collapse:collapse;border:1px solid {tbl_border};'
-                f'font-size:11px;margin-top:{mt};margin-bottom:{mb};">'
+                f'{font_css}font-size:11px;margin-top:{mt};margin-bottom:{tbl_mb};">'
                 f'{"".join(tr_rows)}</table>'
             )
         elif kind == "hr":
@@ -559,7 +592,88 @@ def render_markdown_html(
             )
 
     body = "".join(out)
-    return (
-        f'<div style="color:{theme.text};font-size:12px;'
-        f'word-wrap:break-word;overflow-wrap:anywhere;">{body}</div>'
+    wrap_css = (
+        "white-space:nowrap;"
+        if scrollable_table
+        else "word-wrap:break-word;overflow-wrap:anywhere;"
     )
+    return (
+        f'<div style="color:{theme.text};font-size:12px;{wrap_css}">{body}</div>',
+        task_counter,
+    )
+
+
+def render_markdown_html(
+    markdown: str,
+    theme: ThemeTokens = DARK_THEME,
+    *,
+    allow_images: bool = False,
+    image_widths: Mapping[str, int] | None = None,
+    interactive_tasks: bool = False,
+) -> str:
+    """Convert GFM Markdown text into compact Qt rich-text HTML preserving rom:// and replay:// links."""
+    blocks = _parse_markdown_blocks(markdown)
+    if not blocks:
+        return ""
+    html_text, _ = _render_blocks_html(
+        blocks,
+        theme,
+        allow_images=allow_images,
+        image_widths=image_widths,
+        interactive_tasks=interactive_tasks,
+    )
+    return html_text
+
+
+def render_markdown_segments(
+    markdown: str,
+    theme: ThemeTokens = DARK_THEME,
+    *,
+    allow_images: bool = False,
+    image_widths: Mapping[str, int] | None = None,
+    interactive_tasks: bool = False,
+) -> list[tuple[str, str]]:
+    """Split GFM Markdown into normal wrapped HTML chunks and horizontally scrollable wide-table chunks."""
+    blocks = _parse_markdown_blocks(markdown)
+    if not blocks:
+        return []
+    segments: list[tuple[str, str]] = []
+    pending: list[tuple[str, Any]] = []
+    task_counter = 0
+
+    def _flush_pending() -> None:
+        nonlocal task_counter
+        if not pending:
+            return
+        chunk, task_counter = _render_blocks_html(
+            pending,
+            theme,
+            allow_images=allow_images,
+            image_widths=image_widths,
+            interactive_tasks=interactive_tasks,
+            task_offset=task_counter,
+            scrollable_table=False,
+        )
+        if chunk:
+            segments.append(("html", chunk))
+        pending.clear()
+
+    for block in blocks:
+        kind, payload = block
+        if kind == "table" and _is_wide_table(payload[0], payload[2]):
+            _flush_pending()
+            tbl_html, task_counter = _render_blocks_html(
+                [block],
+                theme,
+                allow_images=allow_images,
+                image_widths=image_widths,
+                interactive_tasks=interactive_tasks,
+                task_offset=task_counter,
+                scrollable_table=True,
+            )
+            if tbl_html:
+                segments.append(("wide_table", tbl_html))
+        else:
+            pending.append(block)
+    _flush_pending()
+    return segments

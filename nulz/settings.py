@@ -197,6 +197,9 @@ class Settings:
     workspace: Workspace | None = None
     # User-saved session presets.
     presets: tuple[SessionPreset, ...] = ()
+    # Active session preset identity for unsaved-change tracking.
+    active_preset_id: str = ""
+    active_preset_name: str = ""
     # Default directory where .mlg / .trc recordings are written automatically.
     logs_dir: str = ""
     # Last loaded ROM definition pack path (.json / .zip).
@@ -480,6 +483,8 @@ def normalize(
         ),
         workspace=normalize_workspace(document.get("workspace"), registry=reg),
         presets=normalize_presets(document.get("presets"), registry=reg),
+        active_preset_id=normalize_path_str(document.get("active_preset_id"))[:120],
+        active_preset_name=normalize_path_str(document.get("active_preset_name"))[:120],
         logs_dir=normalize_path_str(document.get("logs_dir")),
         last_defs_path=normalize_path_str(document.get("last_defs_path")),
         last_rom_path=normalize_path_str(document.get("last_rom_path")),
@@ -537,6 +542,8 @@ def to_document(settings: Settings) -> dict[str, Any]:
             else None
         ),
         "presets": [preset.to_dict() for preset in settings.presets],
+        "active_preset_id": normalize_path_str(settings.active_preset_id)[:120],
+        "active_preset_name": normalize_path_str(settings.active_preset_name)[:120],
         "logs_dir": normalize_path_str(settings.logs_dir),
         "last_defs_path": normalize_path_str(settings.last_defs_path),
         "last_rom_path": normalize_path_str(settings.last_rom_path),

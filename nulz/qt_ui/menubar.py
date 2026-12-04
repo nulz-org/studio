@@ -50,6 +50,8 @@ def build_menubar(window: DashboardMainWindow) -> None:
     _act(file_menu, "file.export_loop", "Export Loop...", window.open_export_loop_dialog)
     _act(file_menu, "file.last_recording", "Last Recording", window.open_last_recording)
     file_menu.addSeparator()
+    _act(file_menu, "file.save_session", "Save Session", window.save_current_session)
+    _act(file_menu, "file.save_session_as", "Save Session As...", window.save_session_as)
     _act(file_menu, "file.presets", "Manage Session Presets...", window.open_presets_dialog)
     _act(file_menu, "file.export_session", "Export Session...", window.export_session_json)
     _act(file_menu, "file.import_session", "Import Session...", window.import_session_json)
