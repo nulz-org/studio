@@ -1756,3 +1756,129 @@ while True:
     finally:
         agent.close()
         server.stop()
+
+
+def test_session_title_refines_when_topic_moves_past_initial_check(tmp_path: Path) -> None:
+    """Regression: auto-title set on Turn 1 ('Доступные MCP-серверы') refines when later turns establish the real task."""
+    from urllib.request import Request, urlopen
+
+    from tools.can_dashboard.agent.engine import (
+        EngineTurnCallbacks,
+        EngineTurnRequest,
+        EngineTurnResult,
+    )
+    from tools.can_dashboard.settings import AgentSettings
+
+    ctrl = DashboardController(settings_path=tmp_path / "settings_refine.json")
+    ctrl.store_settings(agent=AgentSettings(engine="codex"))
+    bridge = HeadlessWorkbenchBridge(ctrl)
+    server = DashboardMcpServer(
+        bridge,
+        auth=AuthStore(config_dir=tmp_path / "cfg_refine"),
+        port=0,
+        write_runtime_file=False,
+        auto_register_repo_proxies=False,
+    )
+    server.start()
+    store = SessionStore(tmp_path / "sessions_refine")
+
+    seen_prompts: list[str] = []
+    refine_replies: list[str] = ["Настройка зажигания Map 1", "Принудительное обновление"]
+
+    class _RefineEngine:
+        engine_name = "codex"
+
+        def list_models(self, config):
+            raise NotImplementedError
+
+        def run_turn(self, config, request: EngineTurnRequest, callbacks: EngineTurnCallbacks | None = None):
+            seen_prompts.append(request.prompt)
+            # Isolated one-shot auto-title worker (no MCP servers)
+            if not request.mcp_servers:
+                reply = refine_replies.pop(0) if refine_replies else "KEEP"
+                return EngineTurnResult(text=reply)
+            # Main chat turn: call set_session_title on initial check, and also on review in session 1
+            ep = request.mcp_servers[0]
+            if '"session_title_needed":true' in request.prompt:
+                _call_set_title(ep, "Доступные MCP-серверы")
+            elif '"session_title_review":true' in request.prompt and "детонацию" in request.prompt:
+                _call_set_title(ep, "Детонация на высоких оборотах")
+            return EngineTurnResult(text="Готово", thread_id="thr-refine")
+
+        def compact(self, *args, **kwargs):
+            raise NotImplementedError
+
+        def cancel(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    def _call_set_title(ep, title: str) -> None:
+        req = Request(
+            ep.url,
+            data=json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "set_session_title", "arguments": {"title": title}},
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {ep.bearer_token}"},
+        )
+        with urlopen(req, timeout=5.0) as r:
+            body = json.loads(r.read().decode("utf-8"))
+            assert body["result"]["isError"] is False
+
+    agent = ChatAgent(server, store=store, engine_factory=lambda _n: _RefineEngine())
+    try:
+        # Session 1: model refines title directly via set_session_title on Turn 2 review
+        agent.send_message("Какие mcp доступны?", blocking=True)
+        m1 = agent.active_metadata()
+        assert m1.title == "Доступные MCP-серверы"
+        assert m1.title_source == "auto_model"
+        assert m1.title_turns == 1
+
+        agent.send_message("Посмотри в engine-calibration-kb про детонацию на высоких оборотах", blocking=True)
+        assert '"session_title":"Доступные MCP-серверы"' in seen_prompts[-1]
+        assert '"session_title_review":true' in seen_prompts[-1]
+        m2 = agent.active_metadata()
+        assert m2.title == "Детонация на высоких оборотах"
+        assert m2.title_turns == 2
+
+        # Turn 3 immediately after update does not re-trigger review
+        agent.send_message("А на каких оборотах чаще всего возникает детонация?", blocking=True)
+        assert '"session_title_review":true' not in seen_prompts[-1]
+
+        # Session 2: model does NOT call set_session_title on Turn 2 -> background refine worker updates it
+        s2 = agent.create_session()
+        agent.send_message("Какие mcp доступны?", blocking=True)
+        assert agent.active_metadata().title == "Доступные MCP-серверы"
+        assert agent.active_metadata().title_turns == 1
+
+        # Trigger async turn so allow_auto_title=True runs the background refine worker
+        agent.send_message("Давай оценим текущую таблицу зажигания Map 1", blocking=False)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            cur = store.load_metadata(s2.id)
+            if cur.title == "Настройка зажигания Map 1":
+                break
+            time.sleep(0.02)
+        cur2 = store.load_metadata(s2.id)
+        assert cur2.title == "Настройка зажигания Map 1"
+        assert cur2.title_turns == 2
+
+        # Manual request_auto_title refreshes on demand
+        assert agent.request_auto_title(s2.id) is True
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            cur = store.load_metadata(s2.id)
+            if cur.title == "Принудительное обновление":
+                break
+            time.sleep(0.02)
+        cur3 = store.load_metadata(s2.id)
+        assert cur3.title == "Принудительное обновление"
+    finally:
+        agent.close()
+        server.stop()

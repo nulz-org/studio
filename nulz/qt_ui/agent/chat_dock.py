@@ -156,7 +156,8 @@ class _FitWidthScrollArea(QScrollArea):
         w = self.widget()
         if w is not None:
             vw = max(120, self.viewport().width())
-            w.setFixedWidth(vw)
+            if w.minimumWidth() != vw or w.maximumWidth() != vw:
+                w.setFixedWidth(vw)
 
     def setWidget(self, widget: QWidget) -> None:
         super().setWidget(widget)
@@ -175,6 +176,8 @@ class _AutoHeightBrowser(QTextBrowser):
         super().__init__(parent)
         self._max_height = max_height
         self._fitting = False
+        self._last_width: int = -1
+        self._overflow_pad: int = 0
         self.setObjectName("AgentMarkdownView")
         self.setOpenLinks(False)
         self.setOpenExternalLinks(False)
@@ -206,6 +209,7 @@ class _AutoHeightBrowser(QTextBrowser):
         QTimer.singleShot(0, self._fit_height)
 
     def setHtml(self, text: str) -> None:  # type: ignore[override]
+        self._overflow_pad = 0
         super().setHtml(text)
         self._fit_height()
         QTimer.singleShot(0, self._fit_height)
@@ -217,38 +221,62 @@ class _AutoHeightBrowser(QTextBrowser):
         try:
             vw = self.viewport().width()
             if vw > 20:
-                self.document().setTextWidth(float(vw))
+                if vw != self._last_width:
+                    self._last_width = vw
+                    self._overflow_pad = 0
+                if abs(self.document().textWidth() - float(vw)) > 0.5:
+                    self.document().setTextWidth(float(vw))
             margins = self.contentsMargins()
             extra = self.frameWidth() * 2 + margins.top() + margins.bottom()
             doc_h = math.ceil(self.document().size().height()) + extra
-            target = max(14, doc_h)
+            base_target = max(14, doc_h)
             if self._max_height is not None:
-                target = min(target, self._max_height)
-                if self.height() != target or self.minimumHeight() != target:
+                target = min(base_target, self._max_height)
+                if self.minimumHeight() != target or self.maximumHeight() != target:
                     self.setFixedHeight(target)
+                    self.updateGeometry()
                 return
 
-            if self.height() != target or self.minimumHeight() != target:
+            target = base_target + self._overflow_pad
+            changed = False
+            if self.minimumHeight() != target or self.maximumHeight() != target:
                 self.setFixedHeight(target)
-            # Eliminate any small residual QTextEdit scroll range caused by font/margin rounding
-            # once the widget has been laid out at target height.
+                changed = True
+            # Monotonically absorb any small residual QTextEdit scroll range caused by font/margin
+            # rounding once laid out at target height; never shrink back below base_target + pad
+            # for the same width/HTML so resizeEvent cannot oscillate.
             if self.isVisible() and self.viewport().height() >= target - extra - 4:
                 for _ in range(2):
                     overflow = self.verticalScrollBar().maximum()
-                    if overflow <= 0 or overflow > 96:
+                    if overflow <= 0 or overflow > 96 or self._overflow_pad >= 160:
                         break
-                    target += overflow + 2
+                    self._overflow_pad = min(160, self._overflow_pad + overflow + 2)
+                    target = base_target + self._overflow_pad
                     self.setFixedHeight(target)
-            self.verticalScrollBar().setValue(0)
-            self.updateGeometry()
+                    changed = True
+            vbar = self.verticalScrollBar()
+            if vbar.value() != 0:
+                vbar.setValue(0)
+            if changed:
+                self.updateGeometry()
         finally:
             self._fitting = False
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         vw = max(40, self.viewport().width())
-        self.document().setTextWidth(float(vw))
-        self._fit_height()
+        if vw != self._last_width:
+            self._last_width = vw
+            self._overflow_pad = 0
+            self.document().setTextWidth(float(vw))
+            self._fit_height()
+        elif (
+            self._max_height is None
+            and not self._fitting
+            and self.isVisible()
+            and 0 < self.verticalScrollBar().maximum() <= 96
+        ):
+            self._fit_height()
 
 
 class _ElidedToolButton(QToolButton):
@@ -1238,6 +1266,7 @@ class AgentChatDock(QFrame):
         menu = QMenu(self)
         menu.addAction("Session Agreements...", self._open_agreements_dialog)
         menu.addAction("Rename Session...", self._rename_session)
+        menu.addAction("Auto-Title Session", self._auto_title_session)
         menu.addSeparator()
         menu.addAction("Export Session (.tar.gz)...", self._export_session)
         menu.addAction("Import Session (.tar.gz)...", self._import_session)
@@ -1261,6 +1290,12 @@ class AgentChatDock(QFrame):
         if ok and text.strip():
             self.agent.rename_session(meta.id, text.strip(), source="user")
             self.refresh_sessions_combo()
+
+    def _auto_title_session(self) -> None:
+        if self.agent.request_auto_title():
+            self.window.toasts.push("Refreshing session title...")
+        else:
+            self.window.toasts.push("Select a CLI engine to auto-title sessions.")
 
     def _export_session(self) -> None:
         chosen, _ = QFileDialog.getSaveFileName(

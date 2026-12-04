@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 import threading
 from typing import Callable
 
-from PySide6.QtCore import QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -82,7 +84,7 @@ class AgentSettingsDialog(QDialog):
         # --- Engine & Model ---
         eng_box = QGroupBox("Local CLI Engine && Model", self)
         eng_form = QFormLayout(eng_box)
-        eng_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        eng_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         eng_form.setSpacing(8)
 
         self.engine_combo = QComboBox(eng_box)
@@ -95,6 +97,7 @@ class AgentSettingsDialog(QDialog):
         eng_form.addRow("CLI Engine:", self.engine_combo)
 
         bin_row = QHBoxLayout()
+        bin_row.setSpacing(8)
         self.binary_edit = QLineEdit(eng_box)
         self.binary_edit.setPlaceholderText("Auto-locate on PATH (or specify explicit binary path)")
         self.binary_edit.setText(self._cli_paths.get(current.engine, ""))
@@ -106,6 +109,7 @@ class AgentSettingsDialog(QDialog):
         eng_form.addRow("Binary Path:", bin_row)
 
         model_row = QHBoxLayout()
+        model_row.setSpacing(8)
         self.model_combo = QComboBox(eng_box)
         self.model_combo.setEditable(False)
         if current.model:
@@ -121,6 +125,7 @@ class AgentSettingsDialog(QDialog):
         eng_form.addRow("Model:", model_row)
 
         eff_row = QHBoxLayout()
+        eff_row.setSpacing(10)
         self.effort_combo = QComboBox(eng_box)
         self.effort_combo.setEditable(False)
         self._populate_effort_options(
@@ -145,7 +150,12 @@ class AgentSettingsDialog(QDialog):
             "Click 'Refresh Models' to query available models from the selected CLI.", eng_box
         )
         self.model_status_label.setWordWrap(True)
-        self.model_status_label.setMinimumHeight(20)
+        self.model_status_label.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+        )
+        self.model_status_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
+        )
         eng_form.addRow("", self.model_status_label)
         root.addWidget(eng_box)
 
@@ -306,7 +316,31 @@ class AgentSettingsDialog(QDialog):
             self.trigger_load_models()
         elif not eng:
             self._load_seq += 1
-            self.model_status_label.setText("Select a CLI engine to load its available models.")
+            self._set_model_status("Select a CLI engine to load its available models.")
+
+    def _set_model_status(self, text: str, *, tooltip: str = "") -> None:
+        self.model_status_label.setText(text)
+        self.model_status_label.setToolTip(tooltip or text)
+        self.model_status_label.updateGeometry()
+        lay = self.layout()
+        if lay is not None:
+            lay.activate()
+        needed_h = self.sizeHint().height()
+        if needed_h > self.height():
+            self.resize(max(self.width(), self.minimumWidth()), needed_h)
+
+    @staticmethod
+    def _compact_path(raw: str) -> str:
+        text = (raw or "").strip()
+        if not text:
+            return ""
+        try:
+            home = str(Path.home())
+            if home and text.startswith(home + "/"):
+                return "~" + text[len(home) :]
+        except Exception:
+            pass
+        return text
 
     def _on_effort_changed(self) -> None:
         eng = self.selected_engine()
@@ -344,16 +378,16 @@ class AgentSettingsDialog(QDialog):
     def trigger_load_models(self) -> None:
         eng = self.selected_engine()
         if not eng:
-            self.model_status_label.setText("Select a CLI engine first.")
+            self._set_model_status("Select a CLI engine first.")
             return
         if self._on_load_models is None:
-            self.model_status_label.setText("Model loader callback is unavailable.")
+            self._set_model_status("Model loader callback is unavailable.")
             return
         bin_path = self.binary_edit.text().strip()
         self._load_seq += 1
         req_seq = self._load_seq
         self.load_models_btn.setEnabled(False)
-        self.model_status_label.setText(f"Loading models from {eng}...")
+        self._set_model_status(f"Loading models from {eng}...")
 
         def _worker() -> None:
             try:
@@ -371,7 +405,7 @@ class AgentSettingsDialog(QDialog):
             return
         self.load_models_btn.setEnabled(bool(self.selected_engine()))
         if error or catalog is None:
-            self.model_status_label.setText(f"Model discovery failed: {error or 'unknown error'}")
+            self._set_model_status(f"Model discovery failed: {error or 'unknown error'}")
             return
         if catalog.engine and catalog.engine != self.selected_engine():
             return
@@ -400,8 +434,11 @@ class AgentSettingsDialog(QDialog):
                 self.model_combo.setCurrentIndex(idx)
         self.model_combo.blockSignals(False)
         self._on_model_changed()
-        self.model_status_label.setText(
-            f"Loaded {len(catalog.models)} model(s) from {catalog.binary_path or catalog.engine}."
+        full_src = catalog.binary_path or catalog.engine
+        shown_src = self._compact_path(full_src) or full_src
+        self._set_model_status(
+            f"Loaded {len(catalog.models)} model(s) from {shown_src}.",
+            tooltip=f"Loaded {len(catalog.models)} model(s) from {full_src}.",
         )
 
     def _on_model_changed(self) -> None:

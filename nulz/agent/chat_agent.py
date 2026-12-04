@@ -507,8 +507,16 @@ class ChatAgent:
             self._emit("session_updated", {"session_id": session_id, "title": cleaned})
         return meta
 
-    def _schedule_auto_title(self, session_id: str, cfg: EngineConfig) -> None:
-        """Ask the configured engine in an isolated one-shot worker to summarize the session title."""
+    def _schedule_auto_title(
+        self,
+        session_id: str,
+        cfg: EngineConfig,
+        *,
+        allow_refine: bool = False,
+        force: bool = False,
+        target_turns: int = 0,
+    ) -> None:
+        """Ask the configured engine in an isolated one-shot worker to name or refine the session title."""
         with self._lock:
             if session_id in self._auto_title_inflight:
                 return
@@ -520,37 +528,73 @@ class ChatAgent:
             first_substantive = ""
             try:
                 meta = self.store.load_metadata(session_id)
-                if meta.title_source in {"auto_model", "user"}:
-                    return
+                if not force:
+                    if meta.title_source == "user":
+                        return
+                    if not allow_refine and meta.title_source == "auto_model":
+                        return
                 msgs = self.store.load_messages(session_id)
+                dialog_msgs = [m for m in msgs if m.role in {"user", "assistant"}]
+                substantive_count = sum(
+                    1 for m in dialog_msgs if m.role == "user" and _is_substantive_prompt(m.text)
+                )
+                effective_turns = max(int(target_turns), substantive_count)
+                for m in dialog_msgs:
+                    if m.role == "user" and _is_substantive_prompt(m.text):
+                        first_substantive = " ".join((m.text or "").split())[:240]
+                        break
+                selected_msgs = (
+                    dialog_msgs
+                    if len(dialog_msgs) <= 10
+                    else [*dialog_msgs[:2], *dialog_msgs[-8:]]
+                )
                 excerpt_lines: list[str] = []
-                for msg in msgs[:8]:
-                    if msg.role not in {"user", "assistant"}:
-                        continue
+                for msg in selected_msgs:
                     snippet = " ".join((msg.text or "").split())[:240]
-                    if msg.role == "user" and not first_substantive and _is_substantive_prompt(snippet):
-                        first_substantive = snippet
                     if snippet:
                         excerpt_lines.append(f"{msg.role}: {snippet}")
                 if not excerpt_lines:
                     return
-                title_prompt = (
-                    "Generate a concise 2-5 word noun-phrase topic title summarizing the goal "
-                    "of this conversation in the user's language. Use a crisp topic name like "
-                    "'Настройка карты 1', 'Виртуальный канал STFT', or 'Проверка UDS-запроса' "
-                    "(do NOT copy the user's imperative prompt phrasing like 'Настрой мне...' "
-                    "or 'Создай...'). Return ONLY the plain title text with no quotes, "
-                    "no markdown, and no trailing period.\n\n"
-                    + "\n".join(excerpt_lines)
+                is_refine = (
+                    allow_refine
+                    and not force
+                    and bool(meta.title)
+                    and meta.title != "New Session"
                 )
+                if is_refine:
+                    title_prompt = (
+                        f"Current session title: {meta.title}\n\n"
+                        "Review the conversation below. If the current title already accurately "
+                        "summarizes the main engineering task of this conversation, return ONLY "
+                        "the single word KEEP. Otherwise (especially if the current title only "
+                        "reflects an introductory check such as available MCP servers, ping, or "
+                        "connection check, or an earlier subtopic and the user moved on to a "
+                        "concrete main task), return ONLY a concise 2-5 word noun-phrase topic "
+                        "title in the user's language (like 'Настройка карты 1', 'Детонация на "
+                        "высоких оборотах', or 'Виртуальный канал STFT'). Do NOT copy imperative "
+                        "prompt phrasing, quotes, markdown, or a trailing period.\n\n"
+                        + "\n".join(excerpt_lines)
+                    )
+                else:
+                    title_prompt = (
+                        "Generate a concise 2-5 word noun-phrase topic title summarizing the MAIN "
+                        "engineering goal of this conversation in the user's language. Ignore "
+                        "initial warm-up/capability checks (like 'ping' or 'Какие mcp доступны?') "
+                        "if later messages establish a concrete task. Use a crisp topic name like "
+                        "'Настройка карты 1', 'Виртуальный канал STFT', or 'Проверка UDS-запроса' "
+                        "(do NOT copy the user's imperative prompt phrasing like 'Настрой мне...' "
+                        "or 'Создай...'). Return ONLY the plain title text with no quotes, "
+                        "no markdown, and no trailing period.\n\n"
+                        + "\n".join(excerpt_lines)
+                    )
                 temp_engine = self._engine_factory(cfg.engine)
                 res = temp_engine.run_turn(
                     cfg,
                     EngineTurnRequest(
                         prompt=title_prompt,
                         system_prompt=(
-                            "You produce short 2-5 word noun-phrase topic titles only. "
-                            "Do not call tools."
+                            "You produce short 2-5 word noun-phrase topic titles only (or KEEP "
+                            "when asked to review an already accurate title). Do not call tools."
                         ),
                         thread_id=None,
                         mcp_servers=(),
@@ -559,17 +603,26 @@ class ChatAgent:
                     ),
                 )
                 candidate = _clean_session_title(res.text, max_len=56)
-                if candidate:
+                if is_refine and candidate.lower() == "keep":
                     latest = self.store.load_metadata(session_id)
-                    if latest.title_source not in {"auto_model", "user"}:
+                    if latest.title_source != "user":
+                        latest.title_turns = max(int(latest.title_turns), effective_turns)
+                        self.store.save_metadata(latest)
+                elif candidate and candidate.lower() != "keep":
+                    latest = self.store.load_metadata(session_id)
+                    if force or (
+                        latest.title_source != "user"
+                        and (allow_refine or latest.title_source != "auto_model")
+                    ):
                         latest.title = candidate
                         latest.title_source = "auto_model"
+                        latest.title_turns = max(int(latest.title_turns), effective_turns)
                         self.store.save_metadata(latest)
                         self._emit("session_updated", {"session_id": session_id, "title": candidate})
             except Exception:
                 pass
             finally:
-                if not candidate and first_substantive:
+                if not candidate and first_substantive and not allow_refine and not force:
                     try:
                         latest = self.store.load_metadata(session_id)
                         if latest.title_source == "default":
@@ -593,6 +646,16 @@ class ChatAgent:
                     self._auto_title_inflight.discard(session_id)
 
         threading.Thread(target=_worker, daemon=True, name="dashboard-auto-title").start()
+
+    def request_auto_title(self, session_id: str | None = None) -> bool:
+        """Manually trigger a model-backed auto-title refresh for a session."""
+        sid = session_id or self.active_session_id
+        try:
+            cfg = self._build_engine_config()
+        except Exception:
+            return False
+        self._schedule_auto_title(sid, cfg, allow_refine=True, force=True)
+        return True
 
     def submit_question_answer(
         self, request_id: str, answers: dict[str, Any], *, cancelled: bool = False
@@ -1079,12 +1142,21 @@ class ChatAgent:
         self.store.append_message(sid, user_msg)
         all_user_msgs = [m for m in self.store.load_messages(sid) if m.role == "user"]
         user_turns = len(all_user_msgs)
-        has_substantive_prompt = _is_substantive_prompt(text) or any(
-            _is_substantive_prompt(m.text) for m in all_user_msgs
-        )
+        substantive_turns = sum(1 for m in all_user_msgs if _is_substantive_prompt(m.text))
+        has_substantive_prompt = substantive_turns > 0
         title_needed = (
             has_substantive_prompt
             and meta.title_source not in {"auto_model", "user"}
+        )
+        title_review_needed = (
+            meta.title_source == "auto_model"
+            and substantive_turns >= 2
+            and (meta.title_turns <= 1 or (substantive_turns - meta.title_turns) >= 3)
+        )
+        ctx_session_title = (
+            meta.title
+            if meta.title_source != "user" and meta.title and meta.title != "New Session"
+            else ""
         )
         self._emit("message_added", user_msg.to_dict())
         self._set_status("running", "Starting agent turn")
@@ -1161,6 +1233,8 @@ class ChatAgent:
                 extra_servers=extra_names,
                 read_only_turn=read_only,
                 session_title_needed=title_needed,
+                session_title=ctx_session_title,
+                session_title_review=title_review_needed,
             )
             prompt_payload = f"{ctx_block}\n\n{text}"
             images = self._resolve_images(sid, attachments)
@@ -1280,10 +1354,20 @@ class ChatAgent:
                 allow_auto_title
                 and not result.stopped
                 and has_substantive_prompt
-                and user_turns <= 3
-                and meta.title_source not in {"auto_model", "user"}
+                and meta.title_source != "user"
             ):
-                self._schedule_auto_title(sid, cfg)
+                if user_turns <= 3 and meta.title_source not in {"auto_model", "user"}:
+                    self._schedule_auto_title(
+                        sid, cfg, allow_refine=False, target_turns=substantive_turns
+                    )
+                elif (
+                    meta.title_source == "auto_model"
+                    and substantive_turns >= 2
+                    and (meta.title_turns <= 1 or (substantive_turns - meta.title_turns) >= 3)
+                ):
+                    self._schedule_auto_title(
+                        sid, cfg, allow_refine=True, target_turns=substantive_turns
+                    )
             return not result.stopped
         except Exception as error:
             err_text = str(error) or type(error).__name__

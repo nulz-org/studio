@@ -340,6 +340,13 @@ def register_chat_tools(
             }
         meta.title = cleaned
         meta.title_source = "auto_model"
+        msgs = broker.store.load_messages(session_id)
+        substantive_count = sum(
+            1
+            for m in msgs
+            if m.role == "user" and len(" ".join((m.text or "").split()).strip(" !?.:;,")) >= 8
+        )
+        meta.title_turns = max(int(meta.title_turns), substantive_count)
         broker.store.save_metadata(meta)
         broker.notify_title(session_id, cleaned)
         return {
@@ -436,8 +443,10 @@ def register_chat_tools(
         ToolSpec(
             name="set_session_title",
             description=(
-                "Set a concise 2-5 word noun-phrase topic title for the current chat session "
-                "in the user's language (e.g. 'Настройка карты 1', not an imperative prompt copy)."
+                "Set or update a concise 2-5 word noun-phrase topic title for the current chat session "
+                "in the user's language (e.g. 'Настройка карты 1', not an imperative prompt copy). "
+                "Also call this to refine an auto-generated title when the chat moves past an initial "
+                "check (like available MCP servers) to a concrete main task."
             ),
             input_schema={
                 "type": "object",

@@ -890,6 +890,33 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
         ][-1]
         assert last_asst.browser.verticalScrollBar().maximum() == 0
 
+        # 2b. Resizing chat dock via splitter across widths must not oscillate scroll range or leak internal scroll.
+        range_events: list[tuple[int, int]] = []
+        dock_p.scroll.verticalScrollBar().rangeChanged.connect(
+            lambda lo, hi: range_events.append((lo, hi))
+        )
+        splitter_idx = next(
+            i for i in range(window.dock_host.count()) if window.dock_host.widget(i).isAncestorOf(dock_p) or window.dock_host.widget(i) is dock_p
+        )
+        for test_w in (300, 331, 365, 416, 480):
+            sizes = list(window.dock_host.sizes())
+            total = sum(sizes)
+            sizes[splitter_idx] = test_w
+            others = [i for i in range(len(sizes)) if i != splitter_idx and sizes[i] > 0]
+            if others:
+                sizes[others[0]] = max(200, total - test_w - sum(sizes[i] for i in others[1:]))
+            window.dock_host.setSizes(sizes)
+            for _ in range(5):
+                qt_app.processEvents()
+            range_events.clear()
+            vbar = dock_p.scroll.verticalScrollBar()
+            if vbar.maximum() > 0:
+                vbar.setValue(vbar.maximum() // 2)
+            for _ in range(6):
+                qt_app.processEvents()
+            assert len(range_events) == 0, f"scroll range oscillated at width={test_w}: {range_events}"
+            assert last_asst.browser.verticalScrollBar().maximum() == 0
+
         # 3. Inline ToolPermissionCard appears on permission_asked and clears on permission_resolved.
         dock_p._handle_agent_event(
             AgentEvent(
@@ -915,11 +942,30 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
         qt_app.processEvents()
         assert dock_p._active_permission_card is None
 
-        # 4. AgentSettingsDialog exposes Allow all & Ask tool permission policies.
+        # 4. AgentSettingsDialog exposes Allow all & Ask policies and expands model_status_label without clipping.
         sdlg = AgentSettingsDialog(window.controller.settings.agent, parent=window)
         try:
             assert sdlg.tool_policy_combo.findData("allow_all") >= 0
             assert sdlg.tool_policy_combo.findData("ask") >= 0
+            sdlg.show()
+            qt_app.processEvents()
+            sdlg._apply_loaded_catalog(
+                sdlg._load_seq,
+                ModelCatalog(
+                    engine=sdlg.selected_engine() or "codex",
+                    binary_path="/Users/operator/.local/bin/agy",
+                    models=(ModelOption(id="gpt-5-codex", name="GPT-5 Codex", context_window=200000),),
+                    default_model="gpt-5-codex",
+                ),
+                "",
+            )
+            for _ in range(4):
+                qt_app.processEvents()
+            lbl = sdlg.model_status_label
+            assert lbl.width() >= 300, f"model_status_label squeezed to width={lbl.width()}"
+            assert lbl.height() >= lbl.heightForWidth(lbl.width()), (
+                f"model_status_label clipped: height={lbl.height()} < needed={lbl.heightForWidth(lbl.width())}"
+            )
         finally:
             sdlg.close()
 

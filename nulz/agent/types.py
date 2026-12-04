@@ -444,6 +444,7 @@ class SessionMetadata:
     id: str
     title: str = "New Session"
     title_source: str = "default"
+    title_turns: int = 0
     engine: str = ""
     model: str = ""
     effort: str = ""
@@ -460,6 +461,7 @@ class SessionMetadata:
             "id": self.id,
             "title": self.title,
             "title_source": self.title_source,
+            "title_turns": int(self.title_turns),
             "engine": self.engine,
             "model": self.model,
             "effort": self.effort,
@@ -482,6 +484,7 @@ class SessionMetadata:
             id=str(data.get("id") or new_agent_id("sess")),
             title=title,
             title_source=raw_src,
+            title_turns=int(data.get("title_turns", 0) or 0),
             engine=str(data.get("engine") or ""),
             model=str(data.get("model") or ""),
             effort=str(data.get("effort") or ""),
