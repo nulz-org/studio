@@ -1490,36 +1490,68 @@ class CalibrationReadTest(unittest.TestCase):
         self.receive("22 00 00 00 00 00 00 00")
         self.assertEqual(self.events, [sources.EcuIdentity(2, ("1JK08A",))])
 
-    def test_nissan_1a_81_fallback_recovers_after_obd09_nrc(self):
+    def test_nissan_21_10_fallback_recovers_after_obd09_nrc(self):
         self.identify()
         self.assertEqual(self.bus.send.call_count, 1)
-        # JDM JK08A rejects OBD 09 04 with NRC 0x12.
+        # JDM JK08A rejects OBD 09 04 with NRC 0x11 and serves 0x21 0x10 via handler 0x000C7B98.
+        self.receive("03 7F 09 11 00 00 00 00")
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.bus.send.call_count, 2)
+        fallback = self.bus.send.call_args.args[0]
+        self.assertEqual((fallback.arbitration_id, fallback.data), (0x7E0, sources.NISSAN_CAN_ECUID_REQUEST))
+        # Exact JK08A multi-frame 0x61 0x10 response carrying "1JK08A00000" (13 bytes).
+        self.receive("10 0D 61 10 31 4A 4B 30")
+        self.assertEqual(self.bus.send.call_count, 3)
+        flow = self.bus.send.call_args.args[0]
+        self.assertEqual((flow.arbitration_id, flow.data), (0x7E0, sources.CALIBRATION_FLOW_CONTROL))
+        self.receive("21 38 41 30 30 30 30 30")
+        self.assertEqual(self.events, [sources.EcuIdentity(2, ("1JK08A", "1JK08A00000"))])
+
+    def test_nissan_1a_81_fallback_recovers_after_obd09_and_21_10_nrc(self):
+        self.identify()
+        self.assertEqual(self.bus.send.call_count, 1)
         self.receive("03 7F 09 12 00 00 00 00")
         self.assertEqual(self.events, [])
         self.assertEqual(self.bus.send.call_count, 2)
+        self.assertEqual(
+            (self.bus.send.call_args.args[0].arbitration_id, self.bus.send.call_args.args[0].data),
+            (0x7E0, sources.NISSAN_CAN_ECUID_REQUEST),
+        )
+        self.receive("03 7F 21 11 00 00 00 00")
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.bus.send.call_count, 3)
         fallback = self.bus.send.call_args.args[0]
         self.assertEqual((fallback.arbitration_id, fallback.data), (0x7E0, sources.NISSAN_ECUID_REQUEST))
         # Single-frame Nissan 0x1A 0x81 response carrying "1JK08A".
         self.receive("07 5A 31 4A 4B 30 38 41")
         self.assertEqual(self.events, [sources.EcuIdentity(2, ("1JK08A",))])
 
-    def test_nissan_1a_81_fallback_runs_after_obd09_phase_timeout(self):
+    def test_nissan_fallback_chain_runs_after_phase_timeouts(self):
         self.identify()
         self.now += sources.CALIBRATION_OBD_PHASE_TIMEOUT
         self.receive(None)
         self.assertEqual(self.events, [])
         self.assertEqual(self.bus.send.call_count, 2)
+        self.assertEqual(
+            (self.bus.send.call_args.args[0].arbitration_id, self.bus.send.call_args.args[0].data),
+            (0x7E0, sources.NISSAN_CAN_ECUID_REQUEST),
+        )
+        self.now += sources.CALIBRATION_OBD_PHASE_TIMEOUT
+        self.receive(None)
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.bus.send.call_count, 3)
         fallback = self.bus.send.call_args.args[0]
         self.assertEqual((fallback.arbitration_id, fallback.data), (0x7E0, sources.NISSAN_ECUID_REQUEST))
         # Multi-frame Nissan 0x1A 0x81 response with echoed LID 0x81 ("1ND0A").
         self.receive("10 08 5A 81 31 4E 44 30")
-        self.assertEqual(self.bus.send.call_count, 3)
+        self.assertEqual(self.bus.send.call_count, 4)
         self.receive("21 41 00 00 00 00 00 00")
         self.assertEqual(self.events, [sources.EcuIdentity(2, ("1ND0A",))])
 
     def test_timeout_negative_response_and_bad_sequence_leave_identity_unavailable(self):
         self.identify()
         self.receive("03 7F 09 11 00 00 00 00")
+        self.receive("03 7F 21 11 00 00 00 00")
         self.receive("03 7F 1A 11 00 00 00 00")
         self.identify()
         self.receive("10 13 49 04 01 31 4A 4B")
