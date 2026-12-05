@@ -30,7 +30,7 @@ from tools.can_dashboard.qt_ui.rom.widgets import (
     RomParamsWidgetCard,
 )
 from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
-from tools.can_dashboard.qt_ui.theme import ThemeTokens
+from tools.can_dashboard.qt_ui.theme import ThemeTokens, scaled_px
 from tools.can_dashboard.rom.defs import (
     RomDefinitionPack,
     default_definition_pack_path,
@@ -959,7 +959,11 @@ class RomWorkbenchPlugin:
             self.tree_dock.refresh_modified_state()
         t = self.window.theme
         rom_open = self.window.dock_host.is_dock_visible(ROM_DOCK_ID)
-        self.rom_toggle_btn.setIcon(render_icon("chip", t.cyan if rom_open else t.soft, 14))
+        ico_s = scaled_px(14)
+        self.status_pill.setFixedHeight(scaled_px(20))
+        self.rom_toggle_btn.setFixedHeight(scaled_px(24))
+        self.rom_toggle_btn.setIconSize(QSize(ico_s, ico_s))
+        self.rom_toggle_btn.setIcon(render_icon("chip", t.cyan if rom_open else t.soft, ico_s))
         self.rom_toggle_btn.setProperty("active", "true" if rom_open else "false")
         self.rom_toggle_btn.style().unpolish(self.rom_toggle_btn)
         self.rom_toggle_btn.style().polish(self.rom_toggle_btn)

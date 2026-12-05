@@ -24,8 +24,9 @@ from PySide6.QtWidgets import (
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from tools.can_dashboard.qt_ui.rom.dialogs import AxisSetupDialog, PclinkMathDialog
 from tools.can_dashboard.qt_ui.rom.heatmap import heatmap_color, rom_mono_font, set_tb_active
+from tools.can_dashboard.qt_ui.rom.help_popover import show_help_popover
 from tools.can_dashboard.qt_ui.rom.table_canvas import _RomTableCanvas
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
 from tools.can_dashboard.rom.defs import ScalingDef
 from tools.can_dashboard.rom.engine import RomSession
 from tools.can_dashboard.rom.ops import TableViewMode
@@ -1054,16 +1055,12 @@ class Rom3DWidgetCard(WidgetCardBase):
     def _show_table_help(self) -> None:
         tip = getattr(self, "_table_help_text", "")
         if tip:
-            QToolTip.hideText()
-            pos = self._title_help_btn.mapToGlobal(QPoint(0, self._title_help_btn.height() + 4))
-            QToolTip.showText(pos, tip, self._title_help_btn)
+            show_help_popover(self._title_help_btn, tip, theme=self._theme)
 
     def _show_x_axis_help(self) -> None:
         tip = getattr(self, "_x_axis_help_text", "")
         if tip:
-            QToolTip.hideText()
-            pos = self._x_help_btn.mapToGlobal(QPoint(0, self._x_help_btn.height() + 4))
-            QToolTip.showText(pos, tip, self._x_help_btn)
+            show_help_popover(self._x_help_btn, tip, theme=self._theme)
 
     def update_spec(self, spec: WidgetSpec) -> None:
         super().update_spec(spec)
@@ -1196,7 +1193,8 @@ class Rom3DWidgetCard(WidgetCardBase):
         if tbl.description:
             tbl_parts.append(textwrap.fill(tbl.description, width=64))
         self._table_help_text = "\n".join(tbl_parts)
-        self._title_help_btn.setToolTip(self._table_help_text)
+        self._title_help_btn.setToolTip("")
+        self._title_help_btn.setAccessibleDescription(self._table_help_text)
         self._title_help_btn.show()
 
         if tbl.x_axis is not None:
@@ -1214,7 +1212,8 @@ class Rom3DWidgetCard(WidgetCardBase):
                 if b.x_channel:
                     x_parts.append(f"Live channel: {b.x_channel}")
             self._x_axis_help_text = "\n".join(x_parts)
-            self._x_help_btn.setToolTip(self._x_axis_help_text)
+            self._x_help_btn.setToolTip("")
+            self._x_help_btn.setAccessibleDescription(self._x_axis_help_text)
             self._x_help_btn.show()
         else:
             self._x_axis_help_text = ""
@@ -1278,9 +1277,12 @@ class Rom3DWidgetCard(WidgetCardBase):
         self._caption_wrap.setStyleSheet(
             f"QWidget#RomCaptionWrap {{ background-color: {theme.bg}; border-bottom: 1px solid {theme.thin}; }}"
         )
-        cap_style = f"color: {theme.soft}; font-family: {MONO_CSS}; font-size: 10px; border: none; background: transparent;"
+        cap_style = f"color: {theme.soft}; font-family: {MONO_CSS}; font-size: {scaled_px(10)}px; border: none; background: transparent;"
         self._cap_left.setStyleSheet(cap_style)
         self._cap_right.setStyleSheet(cap_style)
+        btn_s = scaled_px(16)
+        self._title_help_btn.setFixedSize(btn_s, btn_s)
+        self._x_help_btn.setFixedSize(btn_s, btn_s)
         self._title_help_btn.setStyleSheet("")
         self._x_help_btn.setStyleSheet("")
         self._style_cam_overlay()
@@ -1296,7 +1298,7 @@ class Rom3DWidgetCard(WidgetCardBase):
     def render_tick(self, ctx: WidgetRenderContext) -> None:
         self._ensure_watched()
         self._update_meta()
-        session = self.plugin.session
+        session = self._get_session()
         rev = session.revision if session is not None else -1
         hist_ver = getattr(ctx.controller.history, "version", 0)
         groups = getattr(ctx.controller, "last_ui_group", 0)
@@ -1309,7 +1311,7 @@ class Rom3DWidgetCard(WidgetCardBase):
             hist_ver,
             groups,
             ctx.controller.data_epoch,
-            getattr(self.plugin, "_compare_view", ""),
+            self.table_canvas._view_mode,
         )
         if sig == getattr(self, "_last_render_sig", None):
             return

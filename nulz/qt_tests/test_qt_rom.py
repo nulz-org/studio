@@ -326,8 +326,19 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
         if diag_item is not None:
             assert diag_item.isExpanded()
 
-        # 2D card parity: inline ? help button and table-mode Fit toggle.
-        assert card2d._title_help_btn.toolTip()
+        # 2D & 3D card parity: click-anchored (?) help popovers (no competing hover tooltip) and table-mode Fit toggle.
+        from tools.can_dashboard.qt_ui.rom.help_popover import hide_help_popover
+
+        assert card2d._table_help_text
+        assert card2d._title_help_btn.toolTip() == ""
+        card2d._show_table_help()
+        qt_app.processEvents()
+        hide_help_popover()
+        assert card3d.table_canvas._y_help_btn.objectName() == "HelpBadgeBtn"
+        assert card3d.table_canvas.y_axis_tooltip()
+        card3d.table_canvas._show_y_axis_help()
+        qt_app.processEvents()
+        hide_help_popover()
         assert not card2d.fit_btn.isChecked()
         assert card2d.fit_btn.isHidden()
         card2d.view_toggle_btn.setChecked(True)

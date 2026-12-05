@@ -27,7 +27,7 @@ from tools.can_dashboard.qt_ui.agent.external_dialog import ExternalAgentDialog
 from tools.can_dashboard.qt_ui.agent.qt_bridge import QtWorkbenchBridge
 from tools.can_dashboard.qt_ui.agent.settings_dialog import AgentSettingsDialog
 from tools.can_dashboard.qt_ui.icons import render_icon
-from tools.can_dashboard.qt_ui.theme import ThemeTokens
+from tools.can_dashboard.qt_ui.theme import ThemeTokens, scaled_px
 
 if TYPE_CHECKING:
     from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
@@ -399,6 +399,7 @@ class AgentWorkbenchPlugin:
         else:
             self.status_pill.setText("MCP: off")
             self.status_pill.setProperty("active", "false")
+        self.status_pill.setFixedHeight(scaled_px(20))
         self.status_pill.setStyleSheet("")
         self.status_pill.style().unpolish(self.status_pill)
         self.status_pill.style().polish(self.status_pill)
@@ -416,7 +417,10 @@ class AgentWorkbenchPlugin:
         else:
             self.chat_toggle_btn.setText("AI")
             self.chat_toggle_btn.setStyleSheet("")
-        self.chat_toggle_btn.setIcon(render_icon("sparkle", icon_color, 14))
+        ico_s = scaled_px(14)
+        self.chat_toggle_btn.setFixedHeight(scaled_px(24))
+        self.chat_toggle_btn.setIconSize(QSize(ico_s, ico_s))
+        self.chat_toggle_btn.setIcon(render_icon("sparkle", icon_color, ico_s))
         self.chat_toggle_btn.setProperty("active", "true" if chat_open else "false")
         self.chat_toggle_btn.style().unpolish(self.chat_toggle_btn)
         self.chat_toggle_btn.style().polish(self.chat_toggle_btn)

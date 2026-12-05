@@ -21,7 +21,13 @@ from PySide6.QtWidgets import (
 
 from tools.can_dashboard.controller import ViewSnapshot
 from tools.can_dashboard.qt_ui.icons import render_icon, render_pixmap
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, MONO_FONT_FAMILIES, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import (
+    DARK_THEME,
+    MONO_CSS,
+    MONO_FONT_FAMILIES,
+    ThemeTokens,
+    scaled_px,
+)
 
 
 class _ElidedLabel(QLabel):
@@ -157,13 +163,20 @@ class ProtocolFooter(QFrame):
         self._theme = theme
         self._last_badge_html = ""
         self._last_meta_html = ""
+        fs = scaled_px(10)
         self._sep.setStyleSheet(f"background-color: {theme.line}; border: none;")
-        self._health_icon.setPixmap(render_pixmap("health", theme.cyan, 12))
+        self._sep.setFixedSize(1, scaled_px(13))
+        ico_s = scaled_px(12)
+        self._health_icon.setFixedSize(ico_s, ico_s)
+        self._health_icon.setPixmap(render_pixmap("health", theme.cyan, ico_s))
+        btn_s = scaled_px(20)
+        self.health_btn.setFixedSize(btn_s, btn_s)
         self.health_btn.setIcon(
-            render_icon("down", theme.cyan if self._expanded else theme.soft, 11)
+            render_icon("down", theme.cyan if self._expanded else theme.soft, scaled_px(11))
         )
+        self.meta_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: {fs}px;")
         self.health_row.setStyleSheet(
-            f"color: {theme.muted}; font-family: {MONO_CSS}; font-size: 10px; "
+            f"color: {theme.muted}; font-family: {MONO_CSS}; font-size: {fs}px; "
             f"border-top: 1px solid {theme.thin}; padding-top: 3px;"
         )
 
@@ -209,7 +222,7 @@ class ProtocolFooter(QFrame):
             short, tone = "CAN", view.status.role
         color = t.role_color(tone)
         badge_html = (
-            f'<span style="color:{color};font-family:{MONO_CSS};font-size:10px;font-weight:700;">'
+            f'<span style="color:{color};font-family:{MONO_CSS};font-size:{scaled_px(10)}px;font-weight:700;">'
             f'\u25cf {short}</span>'
         )
         if badge_html != self._last_badge_html:
@@ -369,36 +382,55 @@ class ToastStack(QWidget):
 
 
 class FpsOverlay(QWidget):
-    """Optional mouse-transparent HUD showing live UI FPS and a frametime sparkline."""
+    """Optional mouse-transparent HUD showing live UI FPS (or IDLE state) and frametime sparkline."""
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._theme: ThemeTokens = DARK_THEME
         self._frame_times_ms: deque[float] = deque(maxlen=60)
-        self._tick_stamps: deque[float] = deque(maxlen=64)
+        self._tick_stamps: deque[float] = deque(maxlen=128)
         self._fps: float = 0.0
         self._avg_ms: float = 0.0
+        self._idle: bool = True
         self._last_repaint: float = 0.0
-        self.setFixedSize(142, 46)
+        self.setFixedSize(scaled_px(148), scaled_px(48))
         self.hide()
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
+        self.setFixedSize(scaled_px(148), scaled_px(48))
+        self.reposition()
         if self.isVisible():
             self.update()
 
-    def record_frame(self, work_ms: float, now_mono: float | None = None) -> None:
+    def record_frame(
+        self,
+        work_ms: float,
+        now_mono: float | None = None,
+        *,
+        idle: bool = False,
+    ) -> None:
         now = time.monotonic() if now_mono is None else now_mono
+        idle_flag = bool(idle)
+        mode_changed = idle_flag != self._idle
+        if mode_changed:
+            self._idle = idle_flag
+            self._tick_stamps.clear()
+            self._fps = 0.0
         self._frame_times_ms.append(max(0.0, float(work_ms)))
         self._tick_stamps.append(now)
+        # Keep a 1-second sliding window so FPS responds immediately to mode/rate changes.
+        cutoff = now - 1.0
+        while len(self._tick_stamps) > 2 and self._tick_stamps[0] < cutoff:
+            self._tick_stamps.popleft()
         if len(self._tick_stamps) >= 2:
             span = self._tick_stamps[-1] - self._tick_stamps[0]
             if span > 0.001:
                 self._fps = (len(self._tick_stamps) - 1) / span
         if self._frame_times_ms:
             self._avg_ms = sum(self._frame_times_ms) / len(self._frame_times_ms)
-        if self.isVisible() and (now - self._last_repaint >= 0.08):
+        if self.isVisible() and (mode_changed or (now - self._last_repaint >= 0.08)):
             self._last_repaint = now
             self.update()
 
@@ -424,28 +456,37 @@ class FpsOverlay(QWidget):
 
         font = QFont(MONO_FONT_FAMILIES[0])
         font.setStyleHint(QFont.StyleHint.Monospace)
-        font.setPixelSize(10)
+        font.setPixelSize(scaled_px(10))
         font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(font)
 
-        fps_col = QColor(
-            t.green if self._fps >= 50.0 else (t.amber if self._fps >= 28.0 else t.red)
-        )
+        pad_x = float(scaled_px(7))
+        header_h = float(scaled_px(15))
+        top_y = float(scaled_px(3))
+        if self._idle:
+            fps_col = QColor(t.soft)
+            fps_text = "IDLE"
+        else:
+            fps_col = QColor(
+                t.green if self._fps >= 50.0 else (t.amber if self._fps >= 28.0 else t.red)
+            )
+            fps_text = f"{self._fps:4.1f} FPS" if self._fps > 0.0 else "-- FPS"
         painter.setPen(fps_col)
         painter.drawText(
-            QRectF(7.0, 3.0, 62.0, 14.0),
+            QRectF(pad_x, top_y, self.width() * 0.52, header_h),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            f"{self._fps:4.1f} FPS",
+            fps_text,
         )
         painter.setPen(QColor(t.soft))
         painter.drawText(
-            QRectF(68.0, 3.0, self.width() - 75.0, 14.0),
+            QRectF(self.width() * 0.48, top_y, self.width() * 0.52 - pad_x, header_h),
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
             f"{self._avg_ms:4.1f} ms",
         )
 
         # Frametime sparkline (0..25 ms ceiling, 16.7ms 60Hz reference dashed rule).
-        plot = QRectF(7.0, 19.0, self.width() - 14.0, self.height() - 24.0)
+        plot_top = top_y + header_h + 2.0
+        plot = QRectF(pad_x, plot_top, self.width() - 2.0 * pad_x, max(8.0, self.height() - plot_top - 4.0))
         ceiling = max(20.0, max(self._frame_times_ms, default=16.7) * 1.15)
         ref_y = plot.bottom() - (16.7 / ceiling) * plot.height()
         ref_pen = QPen(QColor(t.muted), 1.0, Qt.PenStyle.DotLine)

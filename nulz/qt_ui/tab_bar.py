@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from tools.can_dashboard.qt_ui.icons import render_icon
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
 from tools.can_dashboard.workspace import TabSpec
 
 
@@ -75,7 +75,7 @@ class WorkspaceTabBar(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("WorkspaceTabBar")
-        self.setFixedHeight(30)
+        self.setFixedHeight(scaled_px(30))
         self._theme: ThemeTokens = DARK_THEME
         self._tabs: tuple[TabSpec, ...] = ()
         self._active_id: str | None = None
@@ -114,8 +114,17 @@ class WorkspaceTabBar(QFrame):
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
+        bar_h = scaled_px(30)
+        self.setFixedHeight(bar_h)
+        btn_s = scaled_px(24)
+        ico_s = scaled_px(13)
+        self.new_tab_btn.setFixedSize(btn_s, btn_s)
+        self.new_tab_btn.setIconSize(QSize(ico_s, ico_s))
         self._drop_overlay.set_color(QColor(theme.cyan))
-        self.new_tab_btn.setIcon(render_icon("plus", theme.soft, 13))
+        self.new_tab_btn.setIcon(render_icon("plus", theme.soft, ico_s))
+        tab_h = max(22, bar_h - 1)
+        for btn in self._buttons.values():
+            btn.setFixedHeight(tab_h)
 
     def add_tool_button(self, widget: QWidget, *, prepend: bool = False) -> None:
         """Mount a right-aligned workspace tool button (e.g. ROM, Channels)."""
@@ -141,7 +150,7 @@ class WorkspaceTabBar(QFrame):
             # Escape '&' so Qt does not render it as an Alt mnemonic underline.
             btn = QPushButton(tab.name.replace("&", "&&"), self)
             btn.setObjectName("TabBtn")
-            btn.setFixedHeight(29)
+            btn.setFixedHeight(max(22, scaled_px(30) - 1))
             btn.setProperty("active", "true" if tab.id == active_tab_id else "false")
             btn.setProperty("dragging", "false")
             btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)

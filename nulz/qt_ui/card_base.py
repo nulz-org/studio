@@ -31,7 +31,7 @@ from tools.can_dashboard.channels import ChannelCatalog, eval_alert_rule
 from tools.can_dashboard.extensions import WidgetRegistry, default_widget_registry
 from tools.can_dashboard.qt_ui.docks import CHANNEL_MIME_TYPE
 from tools.can_dashboard.qt_ui.icons import render_icon
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
 from tools.can_dashboard.workspace import GRID_COLS, WidgetSpec
 
 GRID_MIN_COLS = GRID_COLS
@@ -240,6 +240,7 @@ class WidgetCardBase(QFrame):
         return raw.upper() if self._is_compact else raw
 
     def _apply_title_style(self) -> None:
+        self._header.setFixedHeight(scaled_px(20 if self._is_compact else 26))
         if self._is_compact:
             color = (
                 self._theme.red
@@ -248,18 +249,18 @@ class WidgetCardBase(QFrame):
             )
             self._title_label.setStyleSheet(
                 f"color: {color}; font-family: {MONO_CSS}; "
-                "font-size: 10px; font-weight: 600; letter-spacing: 0.4px;"
+                f"font-size: {scaled_px(10)}px; font-weight: 600; letter-spacing: 0.4px;"
             )
             self._title_label.set_text_color(color)
         else:
             color = self._theme.red if self._alert_active else self._theme.text
             self._title_label.setStyleSheet(
-                f"color: {color}; font-size: 13px; font-weight: 700; padding: 0; margin: 0;"
+                f"color: {color}; font-size: {scaled_px(13)}px; font-weight: 700; padding: 0; margin: 0;"
             )
             self._title_label.set_text_color(color)
-        self._menu_btn.setIcon(render_icon("ellipsis", self._theme.muted, 14))
+        self._menu_btn.setIcon(render_icon("ellipsis", self._theme.muted, scaled_px(14)))
         if self._close_btn is not None:
-            self._close_btn.setIcon(render_icon("close", self._theme.muted, 11))
+            self._close_btn.setIcon(render_icon("close", self._theme.muted, scaled_px(11)))
 
     def set_title_color(self, color_hex: str | None) -> None:
         if color_hex != self._title_accent:

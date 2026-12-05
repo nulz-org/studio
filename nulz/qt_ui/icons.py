@@ -3,10 +3,44 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
+import struct
+import sys
 
-from PySide6.QtCore import QByteArray, QRectF, Qt
-from PySide6.QtGui import QIcon, QPainter, QPixmap
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, Qt
+from PySide6.QtGui import QIcon, QImage, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
+
+APP_ICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">'
+    "<defs>"
+    '<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">'
+    '<stop offset="0%" stop-color="#18202a"/>'
+    '<stop offset="100%" stop-color="#0b0e13"/>'
+    "</linearGradient>"
+    '<linearGradient id="arc" x1="0" y1="1" x2="1" y2="0">'
+    '<stop offset="0%" stop-color="#2c7be5"/>'
+    '<stop offset="70%" stop-color="#69c0ff"/>'
+    '<stop offset="100%" stop-color="#52d6a0"/>'
+    "</linearGradient>"
+    "</defs>"
+    '<rect x="14" y="14" width="228" height="228" rx="52" fill="url(#bg)" stroke="#2c394a" stroke-width="6"/>'
+    # Main tachometer arc (left -> top -> upper-right)
+    '<path d="M 58 164 A 78 78 0 1 1 186 76" fill="none" stroke="url(#arc)" stroke-width="18" stroke-linecap="round"/>'
+    # Redline segment (upper-right -> right-bottom)
+    '<path d="M 196 92 A 78 78 0 0 1 198 164" fill="none" stroke="#ff5752" stroke-width="18" stroke-linecap="round"/>'
+    # Subtle inner scale ticks
+    '<path d="M 76 146 L 86 142 M 76 102 L 86 108 M 128 66 L 128 78 M 176 98 L 166 105" '
+    'fill="none" stroke="#8fa6c2" stroke-width="5" stroke-linecap="round" opacity="0.7"/>'
+    # Gauge needle pointing toward upper-right high RPM
+    '<path d="M 128 134 L 175 87" fill="none" stroke="#f0f6fc" stroke-width="10" stroke-linecap="round"/>'
+    '<circle cx="128" cy="134" r="14" fill="#69c0ff"/>'
+    '<circle cx="128" cy="134" r="6" fill="#0b0e13"/>'
+    # CAN telemetry pulse line along lower deck
+    '<path d="M 52 192 L 90 192 L 106 172 L 124 206 L 144 176 L 160 192 L 204 192" '
+    'fill="none" stroke="#69c0ff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>'
+    "</svg>"
+)
 
 
 SVG_SHAPES: dict[str, str] = {
@@ -100,3 +134,108 @@ def render_icon(name: str, color: str, size: int = 16) -> QIcon:
     icon.addPixmap(render_pixmap(name, color, size=size, dpr=1.0))
     icon.addPixmap(render_pixmap(name, color, size=size, dpr=2.0))
     return icon
+
+
+def app_icon_svg_bytes() -> bytes:
+    """Return the unified VQ CAN Telemetry application icon SVG payload."""
+    return APP_ICON_SVG.encode("utf-8")
+
+
+@lru_cache(maxsize=16)
+def render_app_icon_pixmap(size: int = 256) -> QPixmap:
+    """Render the unified application icon into a square transparent QPixmap."""
+    px = max(16, int(size))
+    pixmap = QPixmap(px, px)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    renderer = QSvgRenderer(QByteArray(app_icon_svg_bytes()))
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    renderer.render(painter, QRectF(0.0, 0.0, float(px), float(px)))
+    painter.end()
+    return pixmap
+
+
+@lru_cache(maxsize=1)
+def render_app_icon() -> QIcon:
+    """Return the cached multi-resolution unified QIcon for windows, tray, and notifications."""
+    icon = QIcon()
+    for sz in (16, 32, 48, 64, 128, 256, 512):
+        icon.addPixmap(render_app_icon_pixmap(sz))
+    return icon
+
+
+def render_app_icon_png(size: int) -> bytes:
+    """Render the unified app icon at ``size``x``size`` into PNG bytes (headless-safe QImage)."""
+    px = max(16, int(size))
+    image = QImage(px, px, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(0)
+    renderer = QSvgRenderer(QByteArray(app_icon_svg_bytes()))
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    renderer.render(painter, QRectF(0.0, 0.0, float(px), float(px)))
+    painter.end()
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    image.save(buf, "PNG")
+    buf.close()
+    return bytes(buf.data())
+
+
+def build_icns_bytes(png_by_size: dict[int, bytes]) -> bytes:
+    """Pack PNG images into a standard macOS ICNS container (stdlib-only)."""
+    chunk_types = {
+        16: b"icp4",
+        32: b"icp5",
+        64: b"icp6",
+        128: b"ic07",
+        256: b"ic08",
+        512: b"ic09",
+        1024: b"ic10",
+    }
+    chunks = bytearray()
+    for sz, tag in chunk_types.items():
+        data = png_by_size.get(sz)
+        if not data:
+            continue
+        chunks.extend(tag)
+        chunks.extend(struct.pack(">I", 8 + len(data)))
+        chunks.extend(data)
+    return b"icns" + struct.pack(">I", 8 + len(chunks)) + bytes(chunks)
+
+
+def build_ico_bytes(png_by_size: dict[int, bytes]) -> bytes:
+    """Pack PNG images into a multi-size Windows ICO container (stdlib-only)."""
+    ordered = [(sz, png_by_size[sz]) for sz in sorted(png_by_size) if sz <= 256 and png_by_size[sz]]
+    count = len(ordered)
+    header = struct.pack("<HHH", 0, 1, count)
+    offset = 6 + 16 * count
+    entries = bytearray()
+    payload = bytearray()
+    for sz, data in ordered:
+        dim = 0 if sz >= 256 else sz
+        entries.extend(struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(data), offset))
+        payload.extend(data)
+        offset += len(data)
+    return header + bytes(entries) + bytes(payload)
+
+
+def export_app_icon_files(dest_dir: Path, *, basename: str = "vq-can-telemetry") -> tuple[Path, Path]:
+    """Render and write ``<basename>.icns`` and ``<basename>.ico`` into ``dest_dir``."""
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    pngs = {sz: render_app_icon_png(sz) for sz in (16, 32, 48, 64, 128, 256, 512)}
+    icns_path = dest_dir / f"{basename}.icns"
+    ico_path = dest_dir / f"{basename}.ico"
+    icns_path.write_bytes(build_icns_bytes(pngs))
+    ico_path.write_bytes(build_ico_bytes(pngs))
+    return icns_path, ico_path
+
+
+if __name__ == "__main__":
+    from PySide6.QtGui import QGuiApplication
+
+    out_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
+    _app = QGuiApplication.instance() or QGuiApplication([sys.argv[0]])
+    icns, ico = export_app_icon_files(out_dir)
+    print(icns)
+    print(ico)

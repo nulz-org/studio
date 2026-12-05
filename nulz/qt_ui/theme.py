@@ -5,11 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from pathlib import Path
+import re
 import sys
 import tempfile
 
 from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -23,9 +24,79 @@ from PySide6.QtWidgets import (
 )
 
 from tools.can_dashboard.qt_ui.icons import render_pixmap
-from tools.can_dashboard.settings import normalize_theme
+from tools.can_dashboard.settings import normalize_theme, normalize_ui_scale
 
 _TRACE_COLOR_CACHE: dict[tuple[str, str], QColor] = {}
+_UI_SCALE: float = 1.0
+_BASE_APP_FONT_PT: float | None = None
+
+_SCALABLE_QSS_PROPS = frozenset({
+    "font-size",
+    "min-height",
+    "max-height",
+    "min-width",
+    "max-width",
+    "width",
+    "height",
+    "padding",
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+    "margin",
+    "margin-top",
+    "margin-right",
+    "margin-bottom",
+    "margin-left",
+    "spacing",
+    "left",
+    "border-radius",
+    "border-top-right-radius",
+    "border-bottom-right-radius",
+})
+_QSS_DECL_RE = re.compile(r"([a-z-]+)\s*:\s*([^;{}\n]+);")
+_QSS_PX_RE = re.compile(r"(?<![A-Za-z0-9_.-])(-?\d+(?:\.\d+)?)px\b")
+
+
+def current_ui_scale() -> float:
+    """Return the active live UI scale factor (1.0 = 100%)."""
+    return _UI_SCALE
+
+
+def scaled_px(px: int | float, scale: float | None = None, *, minimum: int = 1) -> int:
+    """Scale a logical pixel metric by the active live UI scale factor."""
+    s = _UI_SCALE if scale is None else normalize_ui_scale(scale)
+    if px == 0:
+        return 0
+    val = int(round(float(px) * s))
+    return max(minimum, val) if px > 0 else min(-minimum, val)
+
+
+def _scale_stylesheet(qss: str, scale: float) -> str:
+    """Scale typography and widget-size px values in QSS while keeping crisp 1px borders."""
+    s = normalize_ui_scale(scale)
+    if abs(s - 1.0) < 1e-4:
+        return qss
+
+    def _replace_decl(match: re.Match[str]) -> str:
+        prop = match.group(1).lower()
+        val = match.group(2)
+        if prop not in _SCALABLE_QSS_PROPS or "px" not in val:
+            return match.group(0)
+        extra = 2 if (prop == "max-height" and s > 1.0) else 0
+
+        def _replace_px(px_match: re.Match[str]) -> str:
+            raw = float(px_match.group(1))
+            if raw == 0.0:
+                return "0px"
+            scaled = int(round(raw * s)) + (extra if raw > 0 else 0)
+            if raw > 0 and scaled < 1:
+                scaled = 1
+            return f"{scaled}px"
+
+        return f"{match.group(1)}: {_QSS_PX_RE.sub(_replace_px, val)};"
+
+    return _QSS_DECL_RE.sub(_replace_decl, qss)
 
 
 class NoFocusRectStyle(QProxyStyle):
@@ -317,16 +388,17 @@ def _combo_arrow_png_path(theme_name: str, color: str) -> str:
     return target.as_posix()
 
 
-def build_stylesheet(tokens: ThemeTokens) -> str:
-    """Generate the application-wide QSS for ``tokens``."""
+def build_stylesheet(tokens: ThemeTokens, *, ui_scale: float | None = None) -> str:
+    """Generate the application-wide QSS for ``tokens`` scaled live by ``ui_scale``."""
     t = tokens
+    scale = _UI_SCALE if ui_scale is None else normalize_ui_scale(ui_scale)
     arrow_path = _combo_arrow_png_path(t.name, t.soft)
     arrow_rule = (
         f"image: url({arrow_path});\n    width: 11px;\n    height: 11px;"
         if arrow_path
         else "width: 10px;\n    height: 10px;"
     )
-    return f"""
+    raw_qss = f"""
 QMainWindow {{
     background-color: {t.bg};
     color: {t.text};
@@ -1064,16 +1136,28 @@ QFrame#ToastItem {{
     border-radius: 3px;
 }}
 """
+    return _scale_stylesheet(raw_qss, scale)
 
 
-def apply_theme(app_or_widget, name: str) -> ThemeTokens:
-    """Apply ``dark`` or ``day`` theme live to a QApplication or QWidget."""
+def apply_theme(app_or_widget, name: str, *, ui_scale: float | None = None) -> ThemeTokens:
+    """Apply ``dark`` or ``day`` theme and live ``ui_scale`` to a QApplication or QWidget."""
+    global _UI_SCALE, _BASE_APP_FONT_PT
+    if ui_scale is not None:
+        _UI_SCALE = normalize_ui_scale(ui_scale)
+    scale = _UI_SCALE
     tokens = theme_tokens(name)
     palette = build_qpalette(tokens)
-    qss = build_stylesheet(tokens)
+    qss = build_stylesheet(tokens, ui_scale=scale)
     app = QApplication.instance()
     if app is not None:
         install_app_polish(app)
+        base_font = app.font()
+        if _BASE_APP_FONT_PT is None:
+            pt = base_font.pointSizeF()
+            _BASE_APP_FONT_PT = pt if pt > 0 else 12.0
+        scaled_font = QFont(base_font)
+        scaled_font.setPointSizeF(round(_BASE_APP_FONT_PT * scale, 1))
+        app.setFont(scaled_font)
     if hasattr(app_or_widget, "setPalette"):
         app_or_widget.setPalette(palette)
     if hasattr(app_or_widget, "setStyleSheet"):

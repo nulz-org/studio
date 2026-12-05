@@ -16,14 +16,15 @@ from PySide6.QtGui import (
     QPixmap,
     QPolygonF,
 )
-from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QToolTip, QWidget
+from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QPushButton, QWidget
 
 from tools.can_dashboard.qt_ui.rom.heatmap import (
     delta_color,
     heatmap_color,
     rom_mono_font,
 )
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens
+from tools.can_dashboard.qt_ui.rom.help_popover import show_help_popover
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
 from tools.can_dashboard.rom.defs import ScalingDef, TableDef
 from tools.can_dashboard.rom.engine import RomSession
 from tools.can_dashboard.rom.ops import (
@@ -83,14 +84,22 @@ class _RomTableCanvas(QWidget):
         self._cursor: tuple[int, int] = (0, 0)
         self._selected: set[tuple[int, int]] = {(0, 0)}
         self._selecting = False
-        self._rail_w = 18.0
-        self._header_w = 46.0
-        self._header_h = 20.0
+        self._rail_w = float(max(20, scaled_px(20)))
+        self._header_w = float(max(46, scaled_px(46)))
+        self._header_h = float(max(20, scaled_px(20)))
 
         self._static_pixmap: QPixmap | None = None
         self._static_key: tuple | None = None
         self._heat_flags: list[list[bool]] = []
-        self._y_help_rect: QRectF = QRectF()
+
+        self._y_help_btn = QPushButton("?", self)
+        self._y_help_btn.setObjectName("HelpBadgeBtn")
+        btn_s = scaled_px(16)
+        self._y_help_btn.setFixedSize(btn_s, btn_s)
+        self._y_help_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._y_help_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._y_help_btn.clicked.connect(self._show_y_axis_help)
+        self._y_help_btn.hide()
 
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
@@ -137,16 +146,45 @@ class _RomTableCanvas(QWidget):
     def _invalidate_static(self) -> None:
         self._static_key = None
 
+    def _show_y_axis_help(self) -> None:
+        tip = self.y_axis_tooltip()
+        if tip:
+            show_help_popover(self._y_help_btn, tip, theme=self._theme)
+
+    def _sync_y_help_btn(self) -> None:
+        tbl = self._table_def()
+        if tbl is None or not tbl.is_3d or tbl.y_axis is None:
+            self._y_help_btn.hide()
+            return
+        btn_s = scaled_px(16)
+        self._y_help_btn.setFixedSize(btn_s, btn_s)
+        x = max(1, int(round((self._rail_w - btn_s) * 0.5)))
+        y = max(1, int(round((self._header_h - btn_s) * 0.5)))
+        self._y_help_btn.move(x, y)
+        self._y_help_btn.setAccessibleDescription(self.y_axis_tooltip())
+        self._y_help_btn.show()
+        self._y_help_btn.raise_()
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self._sync_y_help_btn()
+
     def set_table_id(self, table_id: str) -> None:
         self._table_id = table_id
         self._anchor = (0, 0)
         self._cursor = (0, 0)
         self._selected = {(0, 0)}
         self._invalidate_static()
+        self._sync_y_help_btn()
         self.update()
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
+        self._rail_w = float(max(20, scaled_px(20)))
+        self._header_w = float(max(46, scaled_px(46)))
+        self._header_h = float(max(20, scaled_px(20)))
+        self._y_help_btn.setStyleSheet("")
+        self._sync_y_help_btn()
         self._invalidate_static()
         self.update()
 
@@ -290,16 +328,6 @@ class _RomTableCanvas(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            if not self._y_help_rect.isNull() and self._y_help_rect.contains(event.position()):
-                tip = self.y_axis_tooltip()
-                if tip:
-                    QToolTip.hideText()
-                    anchor = self.mapToGlobal(
-                        QPoint(int(self._y_help_rect.left()), int(self._y_help_rect.bottom()) + 4)
-                    )
-                    QToolTip.showText(anchor, tip, self)
-                event.accept()
-                return
             cell = self._cell_at(event.position().toPoint())
             if cell is not None:
                 self.setFocus()
@@ -314,10 +342,6 @@ class _RomTableCanvas(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        if not self._y_help_rect.isNull() and self._y_help_rect.contains(event.position()):
-            self.setCursor(Qt.CursorShape.PointingHandCursor)
-        else:
-            self.unsetCursor()
         if self._selecting and (event.buttons() & Qt.MouseButton.LeftButton):
             cell = self._cell_at(event.position().toPoint())
             if cell is not None:
@@ -727,13 +751,6 @@ class _RomTableCanvas(QWidget):
             p.fillRect(QRectF(0, 0, rail_w, h), QColor(t.bg))
             p.setPen(QPen(QColor(t.thin), 1.0))
             p.drawLine(QPointF(rail_w, 0), QPointF(rail_w, h))
-            # Y-axis help (?) circle badge at top of vertical rail (matching prototype).
-            self._y_help_rect = QRectF(2.0, 3.0, rail_w - 4.0, 14.0)
-            p.setPen(QPen(QColor(t.muted), 1.0))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(QPointF(rail_w * 0.5, 10.0), 6.0, 6.0)
-            p.setFont(rom_mono_font(8, bold=True))
-            p.drawText(self._y_help_rect, Qt.AlignmentFlag.AlignCenter, "?")
 
             y_title = tbl.y_axis.name if (tbl.y_axis is not None and tbl.y_axis.name) else "Y"
             if tbl.y_axis is not None and tbl.y_axis.scaling.units:
@@ -741,7 +758,7 @@ class _RomTableCanvas(QWidget):
             p.save()
             p.translate(rail_w * 0.5, top + (h - top) * 0.5)
             p.rotate(-90.0)
-            p.setFont(rom_mono_font(9, bold=False))
+            p.setFont(rom_mono_font(scaled_px(9), bold=False))
             p.setPen(QColor(t.muted))
             p.drawText(
                 QRectF(-(h - top) * 0.5, -rail_w * 0.5, h - top, rail_w),
@@ -749,20 +766,18 @@ class _RomTableCanvas(QWidget):
                 y_title,
             )
             p.restore()
-        else:
-            self._y_help_rect = QRectF()
-
             corner = QRectF(rail_w, 0, left - rail_w, top)
             p.fillRect(corner, axis_bg)
             p.setPen(QPen(grid_line, 0.8))
             p.drawRect(corner)
-            p.setFont(rom_mono_font(9, bold=False))
+            p.setFont(rom_mono_font(scaled_px(9), bold=False))
             p.setPen(QColor(t.muted))
             p.drawText(
                 corner,
                 Qt.AlignmentFlag.AlignCenter,
                 "\u2191" if self._reverse_y else "\u2193",
             )
+        self._sync_y_help_btn()
 
         hdr_px = max(8, min(11, int(min(cell_h, cell_w * 0.34, 15) * 0.72)))
         p.setFont(rom_mono_font(hdr_px, bold=True))

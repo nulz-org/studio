@@ -193,8 +193,12 @@ class Settings:
     ui_rate: int = DEFAULT_UI_RATE
     # Global UI scale factor (1.0 = 100%, applied at launch for low-DPI readability).
     ui_scale: float = 1.0
-    # Synthesized audio cues for connect, disconnect, stream, record, and marker events.
+    # Audio cues for connect, disconnect, stream, record, marker, and agent events.
     sound_effects: bool = True
+    # Sound pack: "system" (built-in OS sounds) or "synth" (synthesized tones).
+    sound_scheme: str = "system"
+    # Optional per-cue sound overrides (cue_key -> "off" | "synth" | OS sound name).
+    sound_overrides: dict[str, str] = field(default_factory=dict)
     # Persisted side dock widths in pixels by dock_id.
     dock_widths: dict[str, int] = field(
         default_factory=lambda: dict(DEFAULT_DOCK_WIDTHS)
@@ -275,6 +279,35 @@ def normalize_ui_scale(raw: Any) -> float:
         if 0.85 <= val <= 2.0:
             return round(val, 2)
     return 1.0
+
+
+def normalize_sound_scheme(raw: Any) -> str:
+    """Normalize sound pack scheme to 'system' or 'synth'."""
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in {"system", "synth"}:
+            return cleaned
+    return "system"
+
+
+def normalize_sound_overrides(raw: Any) -> dict[str, str]:
+    """Normalize per-cue sound override map."""
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        if (
+            isinstance(k, str)
+            and k.strip()
+            and len(k) <= 40
+            and isinstance(v, str)
+            and v.strip()
+            and len(v) <= 80
+        ):
+            cleaned_v = v.strip()
+            if cleaned_v.lower() != "default":
+                out[k.strip()] = cleaned_v
+    return out
 
 
 def default_logs_dir(
@@ -585,6 +618,8 @@ def normalize(
         ui_rate=normalize_ui_rate(document.get("ui_rate")),
         ui_scale=normalize_ui_scale(document.get("ui_scale")),
         sound_effects=document.get("sound_effects") is not False,
+        sound_scheme=normalize_sound_scheme(document.get("sound_scheme")),
+        sound_overrides=normalize_sound_overrides(document.get("sound_overrides")),
         dock_widths=normalize_dock_widths(
             document.get("dock_widths"), dock_registry=dock_registry
         ),
@@ -644,6 +679,8 @@ def to_document(settings: Settings) -> dict[str, Any]:
         "ui_rate": normalize_ui_rate(settings.ui_rate),
         "ui_scale": normalize_ui_scale(settings.ui_scale),
         "sound_effects": bool(settings.sound_effects),
+        "sound_scheme": normalize_sound_scheme(settings.sound_scheme),
+        "sound_overrides": normalize_sound_overrides(settings.sound_overrides),
         "dock_widths": dict(settings.dock_widths),
         "workspace": (
             settings.workspace.to_dict()

@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 from tools.can_dashboard.channels import ChannelCatalog, ChannelSpec
 from tools.can_dashboard.extensions import DockRegistry, default_dock_registry
 from tools.can_dashboard.qt_ui.icons import render_icon
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
 
 CHANNEL_MIME_TYPE = "application/x-vq-channel-key"
 PAGE_HEADER_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -123,24 +123,24 @@ class ChannelCatalogDock(QFrame):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        head_bar = QWidget(self)
-        head_bar.setObjectName("WidgetHead")
-        head_bar.setFixedHeight(23)
-        header = QHBoxLayout(head_bar)
+        self._head_bar = QWidget(self)
+        self._head_bar.setObjectName("WidgetHead")
+        self._head_bar.setFixedHeight(scaled_px(24))
+        header = QHBoxLayout(self._head_bar)
         header.setContentsMargins(9, 0, 4, 0)
         header.setSpacing(6)
-        title = QLabel("Channels")
-        title.setStyleSheet("font-weight: 600; font-size: 12px;")
-        header.addWidget(title)
+        self._title_lbl = QLabel("Channels")
+        self._title_lbl.setStyleSheet(f"font-weight: 600; font-size: {scaled_px(12)}px;")
+        header.addWidget(self._title_lbl)
         header.addStretch(1)
 
         self.close_btn = QPushButton()
         self.close_btn.setObjectName("DockCloseBtn")
-        self.close_btn.setFixedSize(20, 18)
+        self.close_btn.setFixedSize(scaled_px(20), scaled_px(18))
         self.close_btn.setToolTip("Hide Channel Catalog (Ctrl+K)")
         self.close_btn.clicked.connect(self.close_requested.emit)
         header.addWidget(self.close_btn)
-        layout.addWidget(head_bar)
+        layout.addWidget(self._head_bar)
 
         inner = QVBoxLayout()
         inner.setContentsMargins(6, 6, 6, 6)
@@ -199,8 +199,12 @@ class ChannelCatalogDock(QFrame):
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
-        self.close_btn.setIcon(render_icon("close", theme.soft, 13))
-        self.dyn_page_btn.setIcon(render_icon("dynPage", theme.soft, 14))
+        self._head_bar.setFixedHeight(scaled_px(24))
+        self._title_lbl.setStyleSheet(f"font-weight: 600; font-size: {scaled_px(12)}px;")
+        self.close_btn.setFixedSize(scaled_px(20), scaled_px(18))
+        self.tree.setColumnWidth(1, scaled_px(70))
+        self.close_btn.setIcon(render_icon("close", theme.soft, scaled_px(13)))
+        self.dyn_page_btn.setIcon(render_icon("dynPage", theme.soft, scaled_px(14)))
         self._rebuild_tree()
 
     def set_catalog(
@@ -396,6 +400,7 @@ class DockHost(QSplitter):
         self._widths: dict[str, int] = dict(initial_widths or {})
         self._dock_widgets: dict[str, QWidget] = {}
         self._center = center
+        self._center.setMinimumWidth(240)
         self.addWidget(center)
         self.splitterMoved.connect(self._on_splitter_moved)
 
@@ -498,9 +503,10 @@ class DockHost(QSplitter):
         return dict(self._widths)
 
     def _apply_sizes(self) -> None:
-        total = max(self.width(), 960)
+        total = self.width() if self.width() > 0 else 960
         sizes: list[int] = []
         used = 0
+        min_center = 260
         for idx in range(self.count()):
             widget = self.widget(idx)
             if widget is self._center:
@@ -513,9 +519,11 @@ class DockHost(QSplitter):
                 w = self.registry.clamp_width(
                     dock_id, self._widths.get(dock_id, 280)
                 )
+                max_avail = max(widget.minimumWidth(), total - used - min_center)
+                w = min(w, max_avail)
                 sizes.append(w)
                 used += w
-        center_w = max(320, total - used)
+        center_w = max(min_center, total - used)
         self.setSizes([center_w if s < 0 else s for s in sizes])
 
     def _id_for_widget(self, widget: QWidget) -> str | None:

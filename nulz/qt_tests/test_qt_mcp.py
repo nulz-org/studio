@@ -1068,6 +1068,61 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
         assert window.is_workspace_dirty() is False
         assert not any(t.id == "tab-discard" for t in window._workspace.tabs)
 
+        # 7. v12.12.0 regressions: live UI scaling without restart or window resize,
+        #    FPS HUD IDLE mode, unified app icon, notification focus/chat visibility & preview.
+        from tools.can_dashboard.qt_ui.icons import (
+            build_icns_bytes,
+            build_ico_bytes,
+            render_app_icon,
+            render_app_icon_png,
+        )
+        from tools.can_dashboard.qt_ui.theme import current_ui_scale
+
+        assert not render_app_icon().isNull()
+        png16 = render_app_icon_png(16)
+        assert png16.startswith(b"\x89PNG\r\n\x1a\n")
+        assert build_icns_bytes({16: png16}).startswith(b"icns")
+        assert build_ico_bytes({16: png16})[:4] == b"\x00\x00\x01\x00"
+
+        # Live UI scale adjusts chrome heights immediately without resizing window on dock toggle.
+        w_before = window.width()
+        window.apply_theme_name("dark", ui_scale=1.25)
+        qt_app.processEvents()
+        assert abs(current_ui_scale() - 1.25) < 1e-4
+        assert window.top_bar.height() >= 36
+        window.dock_host.set_dock_visible("agent_chat", False)
+        qt_app.processEvents()
+        window.dock_host.set_dock_visible("agent_chat", True)
+        qt_app.processEvents()
+        assert abs(window.width() - w_before) <= 2
+        window.apply_theme_name("dark", ui_scale=1.0)
+        qt_app.processEvents()
+        assert abs(current_ui_scale() - 1.0) < 1e-4
+
+        # FPS overlay distinguishes idle throttling from active 60 Hz frame rate.
+        window.fps_overlay.record_frame(0.4, 10.0, idle=True)
+        window.fps_overlay.record_frame(0.5, 10.25, idle=True)
+        assert window.fps_overlay._idle is True
+        window.fps_overlay.record_frame(1.2, 11.000, idle=False)
+        window.fps_overlay.record_frame(1.1, 11.016, idle=False)
+        assert window.fps_overlay._idle is False
+        assert window.fps_overlay._fps >= 50.0
+
+        # Notifications suppress only when window is focused AND chat dock is visible; preview strips markdown.
+        preview = dock_p._plain_notification_preview(
+            "### Итог\nПроверил [Map 1](rom://0x09A1A): **всё чисто** и `knock = 0`."
+        )
+        assert "Map 1" in preview and "rom://" not in preview and "**" not in preview
+        orig_active = window.isActiveWindow
+        try:
+            window.isActiveWindow = lambda: True  # type: ignore[method-assign]
+            assert window.notifier.should_notify(only_when_inactive=True, is_surface_visible=True) is False
+            assert window.notifier.should_notify(only_when_inactive=True, is_surface_visible=False) is True
+            window.isActiveWindow = lambda: False  # type: ignore[method-assign]
+            assert window.notifier.should_notify(only_when_inactive=True, is_surface_visible=True) is True
+        finally:
+            window.isActiveWindow = orig_active  # type: ignore[method-assign]
+
         window.shutdown()
     finally:
         if not window.closed:

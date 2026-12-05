@@ -75,7 +75,7 @@ from tools.can_dashboard.qt_ui.grid import (
     WorkspaceArea,
     WorkspaceTabBar,
 )
-from tools.can_dashboard.qt_ui.icons import render_icon, render_pixmap
+from tools.can_dashboard.qt_ui.icons import render_app_icon, render_icon, render_pixmap
 from tools.can_dashboard.qt_ui.menubar import (
     build_menubar as _build_window_menubar,
     mount_menu_contribution as _mount_window_menu_contribution,
@@ -88,6 +88,7 @@ from tools.can_dashboard.qt_ui.theme import (
     MONO_CSS,
     ThemeTokens,
     apply_theme,
+    scaled_px,
     theme_tokens,
 )
 from tools.can_dashboard.qt_ui.widgets import register_telemetry_widgets
@@ -194,18 +195,29 @@ class DashboardMainWindow(QMainWindow):
         self._last_map_badge_html: str = ""
         self._last_clock_text: tuple[str, str] = ("", "")
         self._last_dock_refresh_mono: float = 0.0
-        self.audio = AudioCuePlayer(enabled=bool(self.controller.settings.sound_effects))
+        self.audio = AudioCuePlayer(
+            enabled=bool(self.controller.settings.sound_effects),
+            scheme=self.controller.settings.sound_scheme,
+            overrides=self.controller.settings.sound_overrides,
+        )
         self.notifier = DesktopNotifier(self)
         self._last_audio_connected: bool | None = None
         self._last_audio_streaming: bool | None = None
 
         self._refresh_window_title()
+        try:
+            self.setWindowIcon(render_app_icon())
+        except Exception:
+            pass
         self.resize(1366, 768)
 
         self._build_ui()
         self._build_menubar()
         self._install_shortcuts()
-        self.apply_theme_name(self.controller.settings.theme)
+        self.apply_theme_name(
+            self.controller.settings.theme,
+            ui_scale=self.controller.settings.ui_scale,
+        )
         self._sync_workspace_ui()
 
         # Nonblocking inbox/replay pump timer (throttled automatically when idle).
@@ -576,13 +588,17 @@ class DashboardMainWindow(QMainWindow):
         *,
         enabled: bool = True,
         only_when_inactive: bool = True,
+        is_surface_visible: bool = True,
+        on_click: Callable[[], None] | None = None,
     ) -> bool:
-        """Deliver a desktop notification when the window is inactive."""
+        """Deliver a desktop notification when the window is unfocused or the chat dock is hidden."""
         return self.notifier.notify(
             title,
             body,
             enabled=enabled,
             only_when_inactive=only_when_inactive,
+            is_surface_visible=is_surface_visible,
+            on_click=on_click,
         )
 
     def rebuild_menubar(self) -> None:
@@ -627,18 +643,43 @@ class DashboardMainWindow(QMainWindow):
                 return True
         return False
 
-    def apply_theme_name(self, name: str) -> None:
+    def apply_theme_name(self, name: str, *, ui_scale: float | None = None) -> None:
         app = QApplication.instance()
         target = app if app is not None else self
-        self._theme = apply_theme(target, name)
+        self._theme = apply_theme(target, name, ui_scale=ui_scale)
+        self._apply_chrome_scale()
         self.channel_dock.set_theme(self._theme)
         self.workspace_area.set_theme(self._theme)
         self.replay_bar.set_theme(self._theme)
         self.footer.set_theme(self._theme)
         self.fps_overlay.set_theme(self._theme)
+        self._last_src_badge_html = ""
+        self._last_map_badge_html = ""
         self._refresh_top_icons(force=True)
         for listener in tuple(self._theme_listeners):
             listener(self._theme)
+
+    def _apply_chrome_scale(self) -> None:
+        """Resize fixed top-bar chrome controls cleanly to match the live UI scale."""
+        self.top_bar.setFixedHeight(scaled_px(30))
+        btn_s = scaled_px(24)
+        ico_s = scaled_px(14)
+        for btn in (
+            self.connect_btn,
+            self.stream_btn,
+            self.rec_btn,
+            self.mark_btn,
+            self.replay_btn,
+            self.settings_btn,
+        ):
+            btn.setFixedSize(btn_s, btn_s)
+            btn.setIconSize(QSize(ico_s, ico_s))
+        self.channels_btn.setFixedHeight(scaled_px(24))
+        self.channels_btn.setIconSize(QSize(ico_s, ico_s))
+        clk_s = scaled_px(13)
+        self.clock_icon_label.setFixedSize(clk_s, clk_s)
+        for div in self._dividers:
+            div.setFixedSize(1, scaled_px(15))
 
     def _apply_ui_rate(self, rate_hz: int) -> None:
         self._active_paint_interval_ms = max(16, round(1000 / max(1, int(rate_hz))))
@@ -664,41 +705,43 @@ class DashboardMainWindow(QMainWindow):
             return
         self._last_icon_sig = sig
 
+        fs = scaled_px(11)
+        ico_s = scaled_px(14)
         self.connect_btn.setIcon(
-            render_icon("plug" if connected else "plugOff", t.green if conn_active else t.soft, 14)
+            render_icon("plug" if connected else "plugOff", t.green if conn_active else t.soft, ico_s)
         )
         self._set_btn_prop(self.connect_btn, "state", "conn" if conn_active else "")
 
         self.stream_btn.setIcon(
-            render_icon("streamStop" if streaming else "streamPlay", t.cyan if streaming else t.soft, 14)
+            render_icon("streamStop" if streaming else "streamPlay", t.cyan if streaming else t.soft, ico_s)
         )
         self._set_btn_prop(self.stream_btn, "state", "stream" if streaming else "")
 
-        self.rec_btn.setIcon(render_icon("rec", t.red if recording else t.soft, 14))
+        self.rec_btn.setIcon(render_icon("rec", t.red if recording else t.soft, ico_s))
         self._set_btn_prop(self.rec_btn, "state", "rec" if recording else "")
 
-        self.mark_btn.setIcon(render_icon("mark", t.amber if recording else t.muted, 14))
+        self.mark_btn.setIcon(render_icon("mark", t.amber if recording else t.muted, ico_s))
 
-        self.replay_btn.setIcon(render_icon("replay", t.amber if in_replay else t.soft, 14))
+        self.replay_btn.setIcon(render_icon("replay", t.amber if in_replay else t.soft, ico_s))
         self._set_btn_prop(self.replay_btn, "state", "replay" if in_replay else "")
 
-        self.settings_btn.setIcon(render_icon("gear", t.soft, 14))
+        self.settings_btn.setIcon(render_icon("gear", t.soft, ico_s))
 
-        self.channels_btn.setIcon(render_icon("channels", t.cyan if ch_open else t.soft, 14))
+        self.channels_btn.setIcon(render_icon("channels", t.cyan if ch_open else t.soft, ico_s))
         self._set_btn_prop(self.channels_btn, "active", "true" if ch_open else "false")
 
-        self.clock_icon_label.setPixmap(render_pixmap("clock", t.soft, 13))
+        self.clock_icon_label.setPixmap(render_pixmap("clock", t.soft, scaled_px(13)))
         self.brand_label.setStyleSheet(
-            f"color: {t.muted}; font-family: {MONO_CSS}; font-size: 11px;"
+            f"color: {t.muted}; font-family: {MONO_CSS}; font-size: {fs}px;"
         )
         self.trc_badge.setStyleSheet(
-            f"color: {t.amber}; font-family: {MONO_CSS}; font-size: 11px; font-weight: 700;"
+            f"color: {t.amber}; font-family: {MONO_CSS}; font-size: {fs}px; font-weight: 700;"
         )
         self.clock_title_label.setStyleSheet(
-            f"color: {t.soft}; font-family: {MONO_CSS}; font-size: 11px;"
+            f"color: {t.soft}; font-family: {MONO_CSS}; font-size: {fs}px;"
         )
         self.clock_label.setStyleSheet(
-            f"color: {t.text}; font-family: {MONO_CSS}; font-size: 11px; font-weight: 700;"
+            f"color: {t.text}; font-family: {MONO_CSS}; font-size: {fs}px; font-weight: 700;"
         )
         for div in self._dividers:
             div.setStyleSheet(f"background-color: {t.line}; border: none;")
@@ -762,7 +805,7 @@ class DashboardMainWindow(QMainWindow):
             self._active_feed_dialog.refresh()
         work_ms = (time.perf_counter() - t0) * 1000.0
         if self.fps_overlay.isVisible():
-            self.fps_overlay.record_frame(work_ms, now)
+            self.fps_overlay.record_frame(work_ms, now, idle=not want_fast)
 
     def update_ecu_identity_label(self) -> None:
         """Display the active engine/MCU identity beside ROM when known; hide when unknown."""
@@ -827,7 +870,7 @@ class DashboardMainWindow(QMainWindow):
         self.mark_btn.setEnabled(recording and not in_replay)
         self.update_ecu_identity_label()
 
-        streaming = connected and self.controller.stream_command == "start"
+        streaming = connected and self.controller.stream_command == "stop"
         if self._last_audio_connected is not None and connected != self._last_audio_connected:
             self.audio.play("connect" if connected else "disconnect")
         elif (
@@ -851,9 +894,10 @@ class DashboardMainWindow(QMainWindow):
         else:
             src_label, dot_color, text_color = "LISTEN-ONLY", t.amber, t.text
 
+        badge_fs = scaled_px(11)
         src_html = (
-            f'<span style="color:{dot_color};font-size:11px;">\u25cf</span> '
-            f'<span style="color:{text_color};font-family:{MONO_CSS};font-size:11px;font-weight:600;">'
+            f'<span style="color:{dot_color};font-size:{badge_fs}px;">\u25cf</span> '
+            f'<span style="color:{text_color};font-family:{MONO_CSS};font-size:{badge_fs}px;font-weight:600;">'
             f'{src_label}</span>'
         )
         if src_html != self._last_src_badge_html:
@@ -863,8 +907,8 @@ class DashboardMainWindow(QMainWindow):
         sel_map = self.controller.model.selected_map
         map_val = str(sel_map) if sel_map is not None else "--"
         map_html = (
-            f'<span style="color:{t.muted};font-family:{MONO_CSS};font-size:11px;">MAP</span> '
-            f'<b style="color:{t.text};font-family:{MONO_CSS};font-size:11px;">{map_val}</b>'
+            f'<span style="color:{t.muted};font-family:{MONO_CSS};font-size:{badge_fs}px;">MAP</span> '
+            f'<b style="color:{t.text};font-family:{MONO_CSS};font-size:{badge_fs}px;">{map_val}</b>'
         )
         if map_html != self._last_map_badge_html:
             self._last_map_badge_html = map_html
@@ -1864,7 +1908,10 @@ class DashboardMainWindow(QMainWindow):
             ui_rate=self.controller.settings.ui_rate,
             ui_scale=prev_ui_scale,
             sound_effects=self.controller.settings.sound_effects,
-            on_preview_theme=self.apply_theme_name,
+            sound_scheme=self.controller.settings.sound_scheme,
+            sound_overrides=dict(self.controller.settings.sound_overrides),
+            audio_player=self.audio,
+            on_preview_appearance=lambda th, sc: self.apply_theme_name(th, ui_scale=sc),
             parent=self,
         )
         if dlg.exec() != dlg.DialogCode.Accepted or dlg.result_value is None:
@@ -1886,10 +1933,16 @@ class DashboardMainWindow(QMainWindow):
             ui_rate=res.ui_rate,
             ui_scale=res.ui_scale,
             sound_effects=res.sound_effects,
+            sound_scheme=res.sound_scheme,
+            sound_overrides=dict(res.sound_overrides),
         )
-        self.audio.enabled = bool(res.sound_effects)
+        self.audio.configure(
+            enabled=bool(res.sound_effects),
+            scheme=res.sound_scheme,
+            overrides=res.sound_overrides,
+        )
         self._apply_ui_rate(res.ui_rate)
-        self.apply_theme_name(res.theme)
+        self.apply_theme_name(res.theme, ui_scale=res.ui_scale)
         self.fps_overlay.setVisible(res.show_fps_overlay)
         if res.show_fps_overlay:
             self.fps_overlay.reposition()
@@ -1908,14 +1961,9 @@ class DashboardMainWindow(QMainWindow):
             self.controller.start_pcan(self._channel, self._can_id, listen_only=not self._ack)
         if res.autostart != bool(self.controller.model.telemetry_autostart_enabled):
             self.controller.toggle_autostart()
-        if abs(res.ui_scale - prev_ui_scale) > 1e-4:
-            self.toasts.push(
-                f"Settings updated \u00b7 UI scale {int(round(res.ui_scale * 100))}% applies after restart"
-            )
-        else:
-            self.toasts.push(
-                f"Settings updated \u00b7 {res.theme.title()} \u00b7 {res.channel} (0x{res.can_id:03X})"
-            )
+        self.toasts.push(
+            f"Settings updated \u00b7 {res.theme.title()} {int(round(res.ui_scale * 100))}% \u00b7 {res.channel} (0x{res.can_id:03X})"
+        )
 
     def open_dynamic_page_dialog(self) -> None:
         dlg = DynamicPageDialog(self.controller, parent=self)

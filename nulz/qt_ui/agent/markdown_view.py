@@ -7,7 +7,7 @@ import re
 from typing import Any, Mapping
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
 
 _FENCE_OPEN_RE = re.compile(r"^(\s*)(`{3,}|~{3,})([A-Za-z0-9_+-]*)\s*$")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)(?:\s+#+\s*)?$")
@@ -598,7 +598,7 @@ def _render_blocks_html(
         else "word-wrap:break-word;overflow-wrap:anywhere;"
     )
     return (
-        f'<div style="color:{theme.text};font-size:12px;{wrap_css}">{body}</div>',
+        f'<div style="color:{theme.text};font-size:{scaled_px(12)}px;{wrap_css}">{body}</div>',
         task_counter,
     )
 

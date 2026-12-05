@@ -1,16 +1,20 @@
-"""Native desktop notification helper using PySide6-Essentials QSystemTrayIcon and OS fallbacks."""
+"""Native desktop notification helper using PySide6-Essentials QSystemTrayIcon.
+
+Avoids macOS ``osascript`` (which attributes notifications to Script Editor and
+launches Script Editor on click) and uses the unified VQ CAN Telemetry app icon
+for both the tray icon and notification banners across macOS, Windows, and Linux.
+"""
 
 from __future__ import annotations
 
 import os
-import shutil
-import subprocess
-import sys
+from typing import Callable
 
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QStyle, QSystemTrayIcon, QWidget
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
 from tools.can_dashboard import PRODUCT_NAME
+from tools.can_dashboard.qt_ui.icons import render_app_icon
 
 
 def _is_headless() -> bool:
@@ -19,11 +23,26 @@ def _is_headless() -> bool:
 
 
 class DesktopNotifier:
-    """Delivers unobtrusive OS notifications when the agent finishes or awaits input."""
+    """Delivers unobtrusive OS notifications when the window is unfocused or the chat dock is hidden."""
 
     def __init__(self, window: QWidget) -> None:
         self._window = window
         self._tray: QSystemTrayIcon | None = None
+        self._tray_menu: QMenu | None = None
+        self._pending_on_click: Callable[[], None] | None = None
+
+    def _app_icon(self) -> QIcon:
+        icon = self._window.windowIcon()
+        if icon.isNull():
+            app = QApplication.instance()
+            if app is not None:
+                icon = app.windowIcon()
+        if icon.isNull():
+            try:
+                icon = render_app_icon()
+            except Exception:
+                icon = QIcon()
+        return icon
 
     def _ensure_tray(self) -> QSystemTrayIcon | None:
         if _is_headless():
@@ -34,27 +53,64 @@ class DesktopNotifier:
             return None
         if not QSystemTrayIcon.supportsMessages():
             return None
-        icon = self._window.windowIcon()
-        if icon.isNull():
-            app = QApplication.instance()
-            if app is not None:
-                icon = app.windowIcon()
-        if icon.isNull():
-            icon = self._window.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+        icon = self._app_icon()
         tray = QSystemTrayIcon(QIcon(icon), self._window)
         tray.setToolTip(PRODUCT_NAME)
-        tray.messageClicked.connect(self._activate_window)
+        menu = QMenu(self._window)
+        menu.addAction(f"Show {PRODUCT_NAME}", self._activate_window)
+        menu.addSeparator()
+        menu.addAction("Quit", self._window.close)
+        tray.setContextMenu(menu)
+        tray.messageClicked.connect(self._on_message_clicked)
+        tray.activated.connect(self._on_tray_activated)
         tray.show()
         self._tray = tray
+        self._tray_menu = menu
         return tray
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self._activate_window()
+
+    def _on_message_clicked(self) -> None:
+        self._activate_window()
+        cb = self._pending_on_click
+        self._pending_on_click = None
+        if callable(cb):
+            try:
+                cb()
+            except Exception:
+                pass
 
     def _activate_window(self) -> None:
         try:
-            self._window.showNormal()
+            if self._window.isMinimized():
+                self._window.showNormal()
+            else:
+                self._window.show()
             self._window.raise_()
             self._window.activateWindow()
         except Exception:
             pass
+
+    def should_notify(
+        self,
+        *,
+        only_when_inactive: bool = True,
+        is_surface_visible: bool = True,
+    ) -> bool:
+        """Return True when a desktop notification should be shown.
+
+        Suppresses notifications only when the dashboard window is active
+        (focused) AND the target surface (e.g. AI Chat dock) is already visible.
+        """
+        if not only_when_inactive:
+            return True
+        window_active = bool(self._window.isActiveWindow())
+        return (not window_active) or (not is_surface_visible)
 
     def notify(
         self,
@@ -63,11 +119,16 @@ class DesktopNotifier:
         *,
         enabled: bool = True,
         only_when_inactive: bool = True,
+        is_surface_visible: bool = True,
+        on_click: Callable[[], None] | None = None,
     ) -> bool:
-        """Show a desktop notification. Returns True if dispatched."""
+        """Show a desktop notification with the unified app icon. Returns True if dispatched."""
         if not enabled or _is_headless():
             return False
-        if only_when_inactive and self._window.isActiveWindow():
+        if not self.should_notify(
+            only_when_inactive=only_when_inactive,
+            is_surface_visible=is_surface_visible,
+        ):
             return False
 
         clean_title = (title or PRODUCT_NAME).strip()[:100]
@@ -75,44 +136,34 @@ class DesktopNotifier:
         if not clean_body:
             clean_body = clean_title
 
-        try:
-            QApplication.alert(self._window, 0)
-        except Exception:
-            pass
+        self._pending_on_click = on_click
 
-        if sys.platform == "darwin":
-            osascript = shutil.which("osascript")
-            if osascript:
-                esc_title = clean_title.replace("\\", "\\\\").replace('"', '\\"')
-                esc_body = clean_body.replace("\\", "\\\\").replace('"', '\\"')
-                script = f'display notification "{esc_body}" with title "{esc_title}"'
-                try:
-                    subprocess.Popen(
-                        [osascript, "-e", script],
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        close_fds=True,
-                    )
-                    return True
-                except OSError:
-                    pass
+        if not self._window.isActiveWindow():
+            try:
+                QApplication.alert(self._window, 0)
+            except Exception:
+                pass
 
         tray = self._ensure_tray()
         if tray is not None:
+            icon = self._app_icon()
             try:
-                tray.showMessage(
-                    clean_title,
-                    clean_body,
-                    QSystemTrayIcon.MessageIcon.Information,
-                    5000,
-                )
+                if not icon.isNull():
+                    tray.showMessage(clean_title, clean_body, icon, 5000)
+                else:
+                    tray.showMessage(
+                        clean_title,
+                        clean_body,
+                        QSystemTrayIcon.MessageIcon.Information,
+                        5000,
+                    )
                 return True
             except Exception:
                 return False
         return False
 
     def shutdown(self) -> None:
+        self._pending_on_click = None
         if self._tray is not None:
             try:
                 self._tray.hide()
@@ -120,3 +171,9 @@ class DesktopNotifier:
             except Exception:
                 pass
             self._tray = None
+        if self._tray_menu is not None:
+            try:
+                self._tray_menu.deleteLater()
+            except Exception:
+                pass
+            self._tray_menu = None

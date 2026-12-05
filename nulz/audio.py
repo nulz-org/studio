@@ -1,13 +1,13 @@
-"""Lightweight cross-platform synthesized audio cues (stdlib-only, non-blocking).
+"""Cross-platform OS system sounds and synthesized fallback audio cues (stdlib-only, non-blocking).
 
-Generates soft enveloped PCM WAV tones in memory so the dashboard can play
-short audible cues for connection, recording, streaming, marker, and agent
-events without depending on QtMultimedia or external audio packages.
+Uses built-in OS sound effects by default (macOS ``/System/Library/Sounds/*.aiff``,
+Windows ``%WINDIR%\\Media\\*.wav`` / ``winsound`` aliases, Linux freedesktop sounds)
+with optional per-event customization and a soft synthesized PCM WAV fallback.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import io
 import math
 import os
@@ -25,8 +25,23 @@ from tools.can_dashboard import PRODUCT_SLUG
 
 SAMPLE_RATE = 22050
 DEFAULT_VOLUME = 0.32
+DEFAULT_SOUND_SCHEME = "system"
+SOUND_SCHEMES: tuple[str, ...] = ("system", "synth")
 
-# Each cue is a sequence of (frequency_hz, duration_ms, pause_after_ms).
+CUE_LABELS: tuple[tuple[str, str], ...] = (
+    ("connect", "CAN Connected"),
+    ("disconnect", "CAN Disconnected"),
+    ("stream_start", "Stream Started"),
+    ("stream_stop", "Stream Stopped"),
+    ("rec_start", "Recording Started"),
+    ("rec_stop", "Recording Stopped"),
+    ("marker", "Manual Marker"),
+    ("agent_done", "AI Agent Finished"),
+    ("agent_wait", "AI Agent Needs Input"),
+    ("error", "Error / Alert"),
+)
+
+# Each synthesized cue is a sequence of (frequency_hz, duration_ms, pause_after_ms).
 CUE_SPECS: dict[str, tuple[tuple[float, int, int], ...]] = {
     "connect": ((523.25, 55, 18), (659.25, 80, 0)),
     "disconnect": ((523.25, 65, 20), (349.23, 105, 0)),
@@ -39,6 +54,152 @@ CUE_SPECS: dict[str, tuple[tuple[float, int, int], ...]] = {
     "agent_wait": ((659.25, 55, 22), (783.99, 75, 0)),
     "error": ((293.66, 65, 28), (246.94, 95, 0)),
 }
+
+MACOS_SOUNDS_DIR = Path("/System/Library/Sounds")
+MACOS_KNOWN_SOUNDS: tuple[str, ...] = (
+    "Basso",
+    "Blow",
+    "Bottle",
+    "Frog",
+    "Funk",
+    "Glass",
+    "Hero",
+    "Morse",
+    "Ping",
+    "Pop",
+    "Purr",
+    "Sosumi",
+    "Submarine",
+    "Tink",
+)
+MACOS_DEFAULT_SOUNDS: dict[str, str] = {
+    "connect": "Glass",
+    "disconnect": "Blow",
+    "stream_start": "Pop",
+    "stream_stop": "Tink",
+    "rec_start": "Ping",
+    "rec_stop": "Bottle",
+    "marker": "Morse",
+    "agent_done": "Hero",
+    "agent_wait": "Purr",
+    "error": "Basso",
+}
+
+# (Display Name, %WINDIR%\Media filename, winsound alias fallback)
+WINDOWS_SYSTEM_SOUNDS: tuple[tuple[str, str, str], ...] = (
+    ("Hardware Insert", "Windows Hardware Insert.wav", "SystemAsterisk"),
+    ("Hardware Remove", "Windows Hardware Remove.wav", "SystemExclamation"),
+    ("Notify Generic", "Windows Notify System Generic.wav", "SystemNotification"),
+    ("Notify Calendar", "Windows Notify Calendar.wav", "SystemAsterisk"),
+    ("Notify Messaging", "Windows Notify Messaging.wav", "SystemNotification"),
+    ("Notify Email", "Windows Notify Email.wav", "SystemExclamation"),
+    ("Ding", "Windows Ding.wav", "SystemDefault"),
+    ("Chimes", "chimes.wav", "SystemAsterisk"),
+    ("Chord", "chord.wav", "SystemDefault"),
+    ("Tada", "tada.wav", "SystemNotification"),
+    ("Exclamation", "Windows Exclamation.wav", "SystemExclamation"),
+    ("Critical Stop", "Windows Critical Stop.wav", "SystemHand"),
+)
+WINDOWS_SOUND_BY_NAME: dict[str, tuple[str, str]] = {
+    name: (filename, alias) for name, filename, alias in WINDOWS_SYSTEM_SOUNDS
+}
+WINDOWS_DEFAULT_SOUNDS: dict[str, str] = {
+    "connect": "Hardware Insert",
+    "disconnect": "Hardware Remove",
+    "stream_start": "Notify Generic",
+    "stream_stop": "Ding",
+    "rec_start": "Chimes",
+    "rec_stop": "Chord",
+    "marker": "Ding",
+    "agent_done": "Tada",
+    "agent_wait": "Notify Email",
+    "error": "Critical Stop",
+}
+
+LINUX_SOUNDS_DIR = Path("/usr/share/sounds/freedesktop/stereo")
+LINUX_KNOWN_SOUNDS: tuple[str, ...] = (
+    "bell",
+    "complete",
+    "device-added",
+    "device-removed",
+    "dialog-error",
+    "dialog-information",
+    "dialog-warning",
+    "message",
+    "message-new-instant",
+)
+LINUX_DEFAULT_SOUNDS: dict[str, str] = {
+    "connect": "device-added",
+    "disconnect": "device-removed",
+    "stream_start": "dialog-information",
+    "stream_stop": "bell",
+    "rec_start": "message",
+    "rec_stop": "complete",
+    "marker": "bell",
+    "agent_done": "complete",
+    "agent_wait": "message-new-instant",
+    "error": "dialog-error",
+}
+
+
+def available_system_sounds(platform: str | None = None) -> tuple[str, ...]:
+    """Return available built-in OS system sound names for ``platform``."""
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin":
+        if MACOS_SOUNDS_DIR.is_dir():
+            found = sorted(
+                p.stem for p in MACOS_SOUNDS_DIR.iterdir()
+                if p.is_file() and p.suffix.lower() in {".aiff", ".aif", ".caf", ".wav"}
+            )
+            if found:
+                return tuple(found)
+        return MACOS_KNOWN_SOUNDS
+    if plat.startswith("win"):
+        return tuple(name for name, _fn, _alias in WINDOWS_SYSTEM_SOUNDS)
+    if LINUX_SOUNDS_DIR.is_dir():
+        found = sorted(
+            p.stem for p in LINUX_SOUNDS_DIR.iterdir()
+            if p.is_file() and p.suffix.lower() in {".oga", ".ogg", ".wav"}
+        )
+        if found:
+            return tuple(found)
+    return LINUX_KNOWN_SOUNDS
+
+
+def default_system_sound(cue: str, platform: str | None = None) -> str:
+    """Return the default built-in OS sound name for ``cue`` on ``platform``."""
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin":
+        return MACOS_DEFAULT_SOUNDS.get(cue, "Glass")
+    if plat.startswith("win"):
+        return WINDOWS_DEFAULT_SOUNDS.get(cue, "Ding")
+    return LINUX_DEFAULT_SOUNDS.get(cue, "bell")
+
+
+def resolve_system_sound_path(sound_name: str, platform: str | None = None) -> Path | None:
+    """Resolve an OS sound name to an on-disk audio file when present."""
+    plat = sys.platform if platform is None else platform
+    clean = (sound_name or "").strip()
+    if not clean:
+        return None
+    if plat == "darwin":
+        for ext in (".aiff", ".aif", ".caf", ".wav"):
+            cand = MACOS_SOUNDS_DIR / f"{clean}{ext}"
+            if cand.is_file():
+                return cand
+        return None
+    if plat.startswith("win"):
+        entry = WINDOWS_SOUND_BY_NAME.get(clean)
+        if entry is None:
+            return None
+        windir = Path(os.environ.get("WINDIR", r"C:\Windows"))
+        cand = windir / "Media" / entry[0]
+        return cand if cand.is_file() else None
+    for ext in (".oga", ".ogg", ".wav"):
+        cand = LINUX_SOUNDS_DIR / f"{clean}{ext}"
+        if cand.is_file():
+            return cand
+    return None
 
 
 def synthesize_wav(
@@ -63,7 +224,6 @@ def synthesize_wav(
             else:
                 env = 1.0
             t = i / sample_rate
-            # Fundamental + subtle second harmonic for pleasant chime clarity.
             sig = 0.85 * math.sin(two_pi * freq_hz * t) + 0.15 * math.sin(two_pi * 2.0 * freq_hz * t)
             val = int(round(amp * env * sig))
             samples.append(max(-32768, min(32767, val)))
@@ -85,15 +245,43 @@ def _is_headless() -> bool:
 
 
 class AudioCuePlayer:
-    """Non-blocking, lazy-cached player for dashboard audio feedback cues."""
+    """Non-blocking player supporting OS system sounds, per-cue overrides, and synthesized cues."""
 
-    def __init__(self, *, enabled: bool = True, volume: float = DEFAULT_VOLUME) -> None:
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        scheme: str = DEFAULT_SOUND_SCHEME,
+        overrides: Mapping[str, str] | None = None,
+        volume: float = DEFAULT_VOLUME,
+    ) -> None:
         self.enabled = bool(enabled)
+        self.scheme = scheme if scheme in SOUND_SCHEMES else DEFAULT_SOUND_SCHEME
+        self.overrides: dict[str, str] = {
+            k: str(v).strip()
+            for k, v in (overrides or {}).items()
+            if k in CUE_SPECS and isinstance(v, str) and v.strip()
+        }
         self.volume = float(volume)
         self._lock = threading.Lock()
         self._wav_cache: dict[str, bytes] = {}
         self._file_cache: dict[str, Path] = {}
         self._unix_player: str | None = self._detect_unix_player()
+
+    def configure(
+        self,
+        *,
+        enabled: bool,
+        scheme: str = DEFAULT_SOUND_SCHEME,
+        overrides: Mapping[str, str] | None = None,
+    ) -> None:
+        self.enabled = bool(enabled)
+        self.scheme = scheme if scheme in SOUND_SCHEMES else DEFAULT_SOUND_SCHEME
+        self.overrides = {
+            k: str(v).strip()
+            for k, v in (overrides or {}).items()
+            if k in CUE_SPECS and isinstance(v, str) and v.strip()
+        }
 
     @staticmethod
     def _detect_unix_player() -> str | None:
@@ -133,17 +321,81 @@ class AudioCuePlayer:
             self._file_cache[cue] = path
             return path
 
-    def play(self, cue: str) -> bool:
+    def resolve_choice(self, cue: str, *, override_choice: str | None = None) -> tuple[str, str]:
+        """Resolve effective ``(mode, value)`` for ``cue``: ``('off','') | ('synth',cue) | ('system',name)``."""
+        choice = (
+            override_choice.strip()
+            if isinstance(override_choice, str) and override_choice.strip()
+            else self.overrides.get(cue, "")
+        )
+        low = choice.lower()
+        if low == "off":
+            return ("off", "")
+        if low == "synth":
+            return ("synth", cue)
+        if not choice or low == "default":
+            if self.scheme == "synth":
+                return ("synth", cue)
+            return ("system", default_system_sound(cue))
+        return ("system", choice)
+
+    def play(
+        self,
+        cue: str,
+        *,
+        override_choice: str | None = None,
+        ignore_enabled: bool = False,
+    ) -> bool:
         """Play a named cue asynchronously. Returns True if playback was dispatched."""
-        if not self.enabled or _is_headless():
+        if (not self.enabled and not ignore_enabled) or _is_headless():
             return False
         if cue not in CUE_SPECS:
             return False
+        mode, value = self.resolve_choice(cue, override_choice=override_choice)
+        if mode == "off":
+            return False
+        if mode == "system":
+            if self._play_system_sound(value):
+                return True
         if sys.platform == "win32":
-            return self._play_windows(cue)
-        return self._play_unix(cue)
+            return self._play_windows_synth(cue)
+        return self._play_unix_file(self._wav_file(cue))
 
-    def _play_windows(self, cue: str) -> bool:
+    def _play_system_sound(self, sound_name: str) -> bool:
+        if sys.platform == "win32":
+            return self._play_windows_system(sound_name)
+        path = resolve_system_sound_path(sound_name)
+        if path is None:
+            return False
+        return self._play_unix_file(path, volume=0.75)
+
+    def _play_windows_system(self, sound_name: str) -> bool:
+        try:
+            import winsound
+        except Exception:
+            return False
+        path = resolve_system_sound_path(sound_name)
+        if path is not None:
+            try:
+                winsound.PlaySound(
+                    str(path),
+                    winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+                )
+                return True
+            except Exception:
+                pass
+        entry = WINDOWS_SOUND_BY_NAME.get(sound_name)
+        alias = entry[1] if entry is not None else "SystemDefault"
+        try:
+            winsound.PlaySound(
+                alias,
+                winsound.SND_ALIAS | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+            )
+            return True
+        except Exception:
+            return False
+
+    def _play_windows_synth(self, cue: str) -> bool:
         raw = self.wav_bytes(cue)
         if raw is None:
             return False
@@ -158,16 +410,17 @@ class AudioCuePlayer:
         except Exception:
             return False
 
-    def _play_unix(self, cue: str) -> bool:
+    def _play_unix_file(self, path: Path | None, *, volume: float | None = None) -> bool:
         player = self._unix_player
-        if not player:
+        if not player or path is None or not path.is_file():
             return False
-        path = self._wav_file(cue)
-        if path is None:
-            return False
+        cmd = [player]
+        if sys.platform == "darwin" and volume is not None and Path(player).name == "afplay":
+            cmd.extend(["-v", f"{max(0.05, min(1.0, float(volume))):.2f}"])
+        cmd.append(str(path))
         try:
             subprocess.Popen(
-                [player, str(path)],
+                cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

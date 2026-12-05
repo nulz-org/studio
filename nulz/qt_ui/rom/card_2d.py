@@ -24,12 +24,14 @@ from PySide6.QtWidgets import (
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from tools.can_dashboard.qt_ui.rom.dialogs import AxisSetupDialog, PclinkMathDialog
 from tools.can_dashboard.qt_ui.rom.heatmap import rom_mono_font, set_tb_active
+from tools.can_dashboard.qt_ui.rom.help_popover import show_help_popover
 from tools.can_dashboard.qt_ui.rom.table_canvas import _RomTableCanvas
 from tools.can_dashboard.qt_ui.theme import (
     DARK_THEME,
     MONO_CSS,
     ThemeTokens,
     format_axis_value,
+    scaled_px,
 )
 from tools.can_dashboard.rom.defs import ScalingDef
 from tools.can_dashboard.rom.engine import RomSession
@@ -707,9 +709,7 @@ class Rom2DWidgetCard(WidgetCardBase):
     def _show_table_help(self) -> None:
         tip = getattr(self, "_table_help_text", "")
         if tip:
-            QToolTip.hideText()
-            pos = self._title_help_btn.mapToGlobal(QPoint(0, self._title_help_btn.height() + 4))
-            QToolTip.showText(pos, tip, self._title_help_btn)
+            show_help_popover(self._title_help_btn, tip, theme=self._theme)
 
     def update_spec(self, spec: WidgetSpec) -> None:
         super().update_spec(spec)
@@ -819,7 +819,8 @@ class Rom2DWidgetCard(WidgetCardBase):
                 + (f"\n{textwrap.fill(x_desc, width=64)}" if x_desc else "")
             )
         self._table_help_text = "\n".join(tbl_parts)
-        self._title_help_btn.setToolTip(self._table_help_text)
+        self._title_help_btn.setToolTip("")
+        self._title_help_btn.setAccessibleDescription(self._table_help_text)
         self._title_help_btn.show()
 
     def open_math_dialog(self, initial_text: str = "") -> None:
@@ -851,6 +852,8 @@ class Rom2DWidgetCard(WidgetCardBase):
         self._toolbar_wrap.setStyleSheet(
             f"QWidget#RomToolbarWrap {{ background-color: {theme.panel_head}; border-bottom: 1px solid {theme.thin}; }}"
         )
+        btn_s = scaled_px(16)
+        self._title_help_btn.setFixedSize(btn_s, btn_s)
         self._title_help_btn.setStyleSheet("")
         self.curve_canvas.set_theme(theme)
         self.table_canvas.set_theme(theme)
@@ -864,7 +867,7 @@ class Rom2DWidgetCard(WidgetCardBase):
     def render_tick(self, ctx: WidgetRenderContext) -> None:
         self._ensure_watched()
         self._update_meta()
-        session = self.plugin.session
+        session = self._get_session()
         rev = session.revision if session is not None else -1
         hist_ver = getattr(ctx.controller.history, "version", 0)
         groups = getattr(ctx.controller, "last_ui_group", 0)
@@ -877,7 +880,7 @@ class Rom2DWidgetCard(WidgetCardBase):
             hist_ver,
             groups,
             ctx.controller.data_epoch,
-            getattr(self.plugin, "_compare_view", ""),
+            self.table_canvas._view_mode,
         )
         if sig == getattr(self, "_last_render_sig", None):
             return

@@ -1,8 +1,8 @@
-"""Settings dialog: Appearance, Recording & Logs, and memory-only Connection & Protocol."""
+"""Settings dialog: Appearance (live theme & UI scale), Sounds, Recording & Logs, and Connection."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 from PySide6.QtWidgets import (
@@ -21,10 +21,18 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tools.can_dashboard.audio import (
+    CUE_LABELS,
+    AudioCuePlayer,
+    available_system_sounds,
+    default_system_sound,
+)
 from tools.can_dashboard.cli import parse_standard_can_id
 from tools.can_dashboard.settings import (
     DEFAULT_UI_RATE,
     default_logs_dir,
+    normalize_sound_overrides,
+    normalize_sound_scheme,
     normalize_theme,
     normalize_ui_scale,
 )
@@ -36,6 +44,11 @@ UI_SCALE_OPTIONS: tuple[tuple[str, float], ...] = (
     ("125%", 1.25),
     ("140%", 1.4),
     ("150%", 1.5),
+)
+
+SOUND_SCHEME_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("System sounds (OS)", "system"),
+    ("Synthesized tones", "synth"),
 )
 
 
@@ -53,6 +66,113 @@ class SettingsDialogResult:
     ui_rate: int = DEFAULT_UI_RATE
     ui_scale: float = 1.0
     sound_effects: bool = True
+    sound_scheme: str = "system"
+    sound_overrides: dict[str, str] = field(default_factory=dict)
+
+
+class SoundOverridesDialog(QDialog):
+    """Per-event sound selector with instant audio preview."""
+
+    def __init__(
+        self,
+        *,
+        scheme: str,
+        overrides: dict[str, str],
+        player: AudioCuePlayer | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Configure Sound Effects")
+        self.setMinimumWidth(440)
+        self._scheme = normalize_sound_scheme(scheme)
+        self._player = player or AudioCuePlayer(enabled=True, scheme=self._scheme)
+        self._combos: dict[str, QComboBox] = {}
+        self.result_overrides: dict[str, str] = dict(overrides)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(10)
+
+        hint = QLabel(
+            "Choose a system sound, synthesized tone, or mute individual dashboard events.",
+            self,
+        )
+        hint.setProperty("role", "muted")
+        hint.setWordWrap(True)
+        root.addWidget(hint)
+
+        form = QFormLayout()
+        form.setSpacing(6)
+        sys_sounds = available_system_sounds()
+        for cue_key, cue_label in CUE_LABELS:
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            combo = QComboBox(self)
+            default_label = (
+                f"Default ({default_system_sound(cue_key)})"
+                if self._scheme == "system"
+                else "Default (Synthesized)"
+            )
+            combo.addItem(default_label, "")
+            combo.addItem("Off (Muted)", "off")
+            combo.addItem("Synthesized tone", "synth")
+            for sname in sys_sounds:
+                combo.addItem(sname, sname)
+
+            cur = overrides.get(cue_key, "")
+            matched = 0
+            for idx in range(combo.count()):
+                if str(combo.itemData(idx) or "") == cur:
+                    matched = idx
+                    break
+            combo.setCurrentIndex(matched)
+            self._combos[cue_key] = combo
+
+            play_btn = QPushButton("Play", self)
+            play_btn.setFixedWidth(54)
+            play_btn.clicked.connect(
+                lambda _c=False, k=cue_key, cb=combo: self._preview_cue(k, str(cb.currentData() or ""))
+            )
+            row.addWidget(combo, 1)
+            row.addWidget(play_btn)
+            form.addRow(cue_label, row)
+        root.addLayout(form)
+
+        buttons = QHBoxLayout()
+        reset_btn = QPushButton("Reset to Defaults", self)
+        reset_btn.clicked.connect(self._reset_defaults)
+        buttons.addWidget(reset_btn)
+        buttons.addStretch(1)
+        cancel_btn = QPushButton("Cancel", self)
+        cancel_btn.clicked.connect(self.reject)
+        ok_btn = QPushButton("OK", self)
+        ok_btn.setProperty("accent", "true")
+        ok_btn.setDefault(True)
+        ok_btn.clicked.connect(self._on_ok)
+        buttons.addWidget(cancel_btn)
+        buttons.addWidget(ok_btn)
+        root.addLayout(buttons)
+
+    def _preview_cue(self, cue_key: str, choice: str) -> None:
+        prev_scheme = self._player.scheme
+        self._player.scheme = self._scheme
+        try:
+            self._player.play(cue_key, override_choice=choice or "default", ignore_enabled=True)
+        finally:
+            self._player.scheme = prev_scheme
+
+    def _reset_defaults(self) -> None:
+        for combo in self._combos.values():
+            combo.setCurrentIndex(0)
+
+    def _on_ok(self) -> None:
+        out: dict[str, str] = {}
+        for cue_key, combo in self._combos.items():
+            val = str(combo.currentData() or "").strip()
+            if val:
+                out[cue_key] = val
+        self.result_overrides = out
+        self.accept()
 
 
 class SettingsDialog(QDialog):
@@ -73,14 +193,22 @@ class SettingsDialog(QDialog):
         ui_rate: int = DEFAULT_UI_RATE,
         ui_scale: float = 1.0,
         sound_effects: bool = True,
+        sound_scheme: str = "system",
+        sound_overrides: dict[str, str] | None = None,
+        audio_player: AudioCuePlayer | None = None,
         on_preview_theme: Callable[[str], None] | None = None,
+        on_preview_appearance: Callable[[str, float], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(480)
         self._initial_theme = normalize_theme(theme)
+        self._initial_scale = normalize_ui_scale(ui_scale)
         self._on_preview_theme = on_preview_theme
+        self._on_preview_appearance = on_preview_appearance
+        self._audio_player = audio_player
+        self._sound_overrides: dict[str, str] = normalize_sound_overrides(sound_overrides or {})
         self._committed = False
         self.result_value: SettingsDialogResult | None = None
 
@@ -89,7 +217,7 @@ class SettingsDialog(QDialog):
         root.setSpacing(10)
 
         # Appearance
-        appearance_box = QGroupBox("Appearance", self)
+        appearance_box = QGroupBox("Appearance && Audio", self)
         app_layout = QVBoxLayout(appearance_box)
         app_layout.setSpacing(6)
         self.dark_radio = QRadioButton("Dark Instrument - High-contrast black console for cabin / night")
@@ -98,8 +226,8 @@ class SettingsDialog(QDialog):
             self.day_radio.setChecked(True)
         else:
             self.dark_radio.setChecked(True)
-        self.dark_radio.toggled.connect(self._preview_theme)
-        self.day_radio.toggled.connect(self._preview_theme)
+        self.dark_radio.toggled.connect(self._preview_appearance)
+        self.day_radio.toggled.connect(self._preview_appearance)
         app_layout.addWidget(self.dark_radio)
         app_layout.addWidget(self.day_radio)
 
@@ -107,15 +235,11 @@ class SettingsDialog(QDialog):
         self.fps_check.setChecked(bool(show_fps_overlay))
         app_layout.addWidget(self.fps_check)
 
-        self.sound_check = QCheckBox("Play audio cues (connect, disconnect, stream, record, marker)")
-        self.sound_check.setChecked(bool(sound_effects))
-        app_layout.addWidget(self.sound_check)
-
         scale_row = QHBoxLayout()
         scale_row.setSpacing(8)
         scale_lbl = QLabel("UI Scale:", appearance_box)
         self.ui_scale_combo = QComboBox(appearance_box)
-        norm_scale = normalize_ui_scale(ui_scale)
+        norm_scale = self._initial_scale
         matched_idx = 0
         for idx, (lbl, val) in enumerate(UI_SCALE_OPTIONS):
             self.ui_scale_combo.addItem(lbl, val)
@@ -125,13 +249,36 @@ class SettingsDialog(QDialog):
             self.ui_scale_combo.addItem(f"{int(round(norm_scale * 100))}%", norm_scale)
             matched_idx = self.ui_scale_combo.count() - 1
         self.ui_scale_combo.setCurrentIndex(matched_idx)
-        scale_hint = QLabel("(applies on restart)", appearance_box)
-        scale_hint.setProperty("role", "muted")
+        self.ui_scale_combo.currentIndexChanged.connect(self._preview_appearance)
         scale_row.addWidget(scale_lbl)
         scale_row.addWidget(self.ui_scale_combo)
-        scale_row.addWidget(scale_hint)
         scale_row.addStretch(1)
         app_layout.addLayout(scale_row)
+
+        self.sound_check = QCheckBox("Enable sound effects (connect, stream, record, marker, AI agent)")
+        self.sound_check.setChecked(bool(sound_effects))
+        self.sound_check.toggled.connect(self._sync_sound_controls)
+        app_layout.addWidget(self.sound_check)
+
+        sound_row = QHBoxLayout()
+        sound_row.setSpacing(8)
+        sound_lbl = QLabel("Sound pack:", appearance_box)
+        self.sound_scheme_combo = QComboBox(appearance_box)
+        norm_scheme = normalize_sound_scheme(sound_scheme)
+        scheme_idx = 0
+        for idx, (lbl, val) in enumerate(SOUND_SCHEME_OPTIONS):
+            self.sound_scheme_combo.addItem(lbl, val)
+            if val == norm_scheme:
+                scheme_idx = idx
+        self.sound_scheme_combo.setCurrentIndex(scheme_idx)
+        self.configure_sounds_btn = QPushButton("Configure Sounds...", appearance_box)
+        self.configure_sounds_btn.clicked.connect(self._open_sound_overrides)
+        sound_row.addWidget(sound_lbl)
+        sound_row.addWidget(self.sound_scheme_combo)
+        sound_row.addWidget(self.configure_sounds_btn)
+        sound_row.addStretch(1)
+        app_layout.addLayout(sound_row)
+        self._sync_sound_controls()
         root.addWidget(appearance_box)
 
         # Recording & Logs (persisted)
@@ -198,6 +345,22 @@ class SettingsDialog(QDialog):
         buttons.addWidget(self.apply_btn)
         root.addLayout(buttons)
 
+    def _sync_sound_controls(self) -> None:
+        enabled = self.sound_check.isChecked()
+        self.sound_scheme_combo.setEnabled(enabled)
+        self.configure_sounds_btn.setEnabled(enabled)
+
+    def _open_sound_overrides(self) -> None:
+        scheme = normalize_sound_scheme(self.sound_scheme_combo.currentData())
+        dlg = SoundOverridesDialog(
+            scheme=scheme,
+            overrides=self._sound_overrides,
+            player=self._audio_player,
+            parent=self,
+        )
+        if dlg.exec() == dlg.DialogCode.Accepted:
+            self._sound_overrides = dict(dlg.result_overrides)
+
     def _browse_logs_dir(self) -> None:
         start = self.logs_dir_edit.text().strip() or str(default_logs_dir())
         chosen = QFileDialog.getExistingDirectory(self, "Select Recordings Folder", start)
@@ -207,9 +370,16 @@ class SettingsDialog(QDialog):
     def _selected_theme(self) -> str:
         return "day" if self.day_radio.isChecked() else "dark"
 
-    def _preview_theme(self) -> None:
-        if self._on_preview_theme is not None:
-            self._on_preview_theme(self._selected_theme())
+    def _selected_scale(self) -> float:
+        return normalize_ui_scale(self.ui_scale_combo.currentData())
+
+    def _preview_appearance(self) -> None:
+        theme = self._selected_theme()
+        scale = self._selected_scale()
+        if self._on_preview_appearance is not None:
+            self._on_preview_appearance(theme, scale)
+        elif self._on_preview_theme is not None:
+            self._on_preview_theme(theme)
 
     def _on_apply(self) -> None:
         raw_id = self.can_id_edit.text().strip()
@@ -233,13 +403,18 @@ class SettingsDialog(QDialog):
             autostart=self.auto_check.isChecked(),
             record_trc=self.trc_check.isChecked(),
             ui_rate=DEFAULT_UI_RATE,
-            ui_scale=normalize_ui_scale(self.ui_scale_combo.currentData()),
+            ui_scale=self._selected_scale(),
             sound_effects=self.sound_check.isChecked(),
+            sound_scheme=normalize_sound_scheme(self.sound_scheme_combo.currentData()),
+            sound_overrides=dict(self._sound_overrides),
         )
         self._committed = True
         self.accept()
 
     def reject(self) -> None:
-        if not self._committed and self._on_preview_theme is not None:
-            self._on_preview_theme(self._initial_theme)
+        if not self._committed:
+            if self._on_preview_appearance is not None:
+                self._on_preview_appearance(self._initial_theme, self._initial_scale)
+            elif self._on_preview_theme is not None:
+                self._on_preview_theme(self._initial_theme)
         super().reject()

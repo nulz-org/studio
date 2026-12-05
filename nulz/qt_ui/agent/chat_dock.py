@@ -6,6 +6,7 @@ from dataclasses import replace
 import html as _html
 import math
 from pathlib import Path
+import re
 from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import unquote
 
@@ -740,10 +741,7 @@ class _MessageBubble(QWidget):
         outer.addWidget(self._bubble, 1)
 
         root = QVBoxLayout(self._bubble)
-        if role == "user":
-            root.setContentsMargins(10, 7, 10, 5)
-        else:
-            root.setContentsMargins(10, 7, 10, 7)
+        root.setContentsMargins(10, 6, 10, 7)
         root.setSpacing(4)
 
         self._att_buttons: list[_ElidedChipButton] = []
@@ -1925,11 +1923,69 @@ class AgentChatDock(QFrame):
             self._active_can_tx_card = None
         self._sync_inline_card_host_visibility()
 
+    def _reveal_chat_from_notification(self) -> None:
+        try:
+            if not self.window.dock_host.is_dock_visible("agent_chat"):
+                self.window.dock_host.set_dock_visible("agent_chat", True)
+                plugin = getattr(self.window, "agent_plugin", None)
+                if plugin is not None and hasattr(plugin, "_refresh_chrome"):
+                    plugin._refresh_chrome()
+            self.show_latest()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _plain_notification_preview(text: str, max_len: int = 160) -> str:
+        raw = (text or "").strip()
+        if not raw:
+            return ""
+        # Collapse fenced code blocks, strip links/markdown syntax to clean plain text.
+        cleaned = re.sub(r"```[\s\S]*?```", " [code] ", raw)
+        cleaned = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", cleaned)
+        cleaned = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", cleaned)
+        cleaned = re.sub(r"^\s{0,3}#{1,6}\s+", "", cleaned, flags=re.MULTILINE)
+        cleaned = re.sub(r"^\s*[-*+]\s+", "", cleaned, flags=re.MULTILINE)
+        cleaned = re.sub(r"[`*_~]+", "", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if len(cleaned) <= max_len:
+            return cleaned
+        clipped = cleaned[: max_len - 1].rsplit(" ", 1)[0].rstrip(" ,;:-")
+        if len(clipped) < max_len // 2:
+            clipped = cleaned[: max_len - 1].rstrip()
+        return f"{clipped}\u2026"
+
+    def _latest_assistant_preview(self) -> str:
+        try:
+            msgs = self.agent.active_messages()
+        except Exception:
+            msgs = ()
+        for msg in reversed(msgs):
+            if msg.role == "assistant":
+                preview = self._plain_notification_preview(msg.text)
+                if preview:
+                    return preview
+                for part in reversed(msg.normalized_parts()):
+                    if part.get("type") == "text":
+                        preview = self._plain_notification_preview(str(part.get("text") or ""))
+                        if preview:
+                            return preview
+                break
+        if self._active_text_bubble is not None:
+            return self._plain_notification_preview(self._active_text_bubble._text)
+        return ""
+
     def _notify_agent(self, title: str, body: str, *, cue: str = "agent_wait") -> None:
         notify_fn = getattr(self.window, "notify_desktop", None)
         if callable(notify_fn):
             enabled = bool(self.window.controller.settings.agent.desktop_notifications)
-            notify_fn(title, body, enabled=enabled)
+            chat_visible = bool(self.window.dock_host.is_dock_visible("agent_chat"))
+            notify_fn(
+                title,
+                body,
+                enabled=enabled,
+                is_surface_visible=chat_visible,
+                on_click=self._reveal_chat_from_notification,
+            )
         play_fn = getattr(self.window, "play_cue", None)
         if callable(play_fn):
             play_fn(cue)
@@ -1973,7 +2029,8 @@ class AgentChatDock(QFrame):
         self._inline_card_layout.addWidget(card)
         self._inline_card_host.show()
         self.show_latest()
-        self._notify_agent("AI Agent needs your input", req.title or "Question waiting")
+        q_preview = req.title or (req.questions[0].question if req.questions else "") or "Question waiting"
+        self._notify_agent("AI Agent needs your input", self._plain_notification_preview(q_preview, 150))
 
     def _clear_question_card(
         self, *, request_id: str | None = None, advance_queue: bool = True
@@ -2190,7 +2247,8 @@ class AgentChatDock(QFrame):
                 self._scroll_if_following()
         elif kind == "turn_done":
             if not payload.get("stopped"):
-                self._notify_agent("AI Agent finished", "Response is ready.", cue="agent_done")
+                preview = self._latest_assistant_preview() or "Response is ready."
+                self._notify_agent("AI Agent", preview, cue="agent_done")
         elif kind == "queue_changed":
             self._queued_items = list(payload.get("items") or ())
             self._queue_paused = bool(payload.get("paused", False))
