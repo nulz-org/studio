@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 import uuid
 
 from PySide6.QtCore import QSize
@@ -29,7 +30,8 @@ from tools.can_dashboard.qt_ui.rom.widgets import (
     Rom3DWidgetCard,
     RomParamsWidgetCard,
 )
-from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
+if TYPE_CHECKING:
+    from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
 from tools.can_dashboard.qt_ui.theme import ThemeTokens, scaled_px
 from tools.can_dashboard.rom.defs import (
     RomDefinitionPack,
@@ -961,6 +963,7 @@ class RomWorkbenchPlugin:
         rom_open = self.window.dock_host.is_dock_visible(ROM_DOCK_ID)
         ico_s = scaled_px(14)
         self.status_pill.setFixedHeight(scaled_px(20))
+        self.status_pill.setMaximumWidth(scaled_px(240))
         self.rom_toggle_btn.setFixedHeight(scaled_px(24))
         self.rom_toggle_btn.setIconSize(QSize(ico_s, ico_s))
         self.rom_toggle_btn.setIcon(render_icon("chip", t.cyan if rom_open else t.soft, ico_s))
@@ -1001,7 +1004,8 @@ class RomWorkbenchPlugin:
         accent = t.amber if (self.session.warnings or mod_n > 0) else t.text
         border = t.amber if (self.session.warnings or mod_n > 0) else t.line
         self.status_pill.setStyleSheet(
-            f"color: {accent}; border: 1px solid {border}; border-radius: 2px; padding: 0 7px;"
+            f"color: {accent}; border: 1px solid {border}; border-radius: 2px; "
+            f"padding: 0 7px; font-size: {scaled_px(10)}px;"
         )
         self.window._sync_menu_states(force=True)
 

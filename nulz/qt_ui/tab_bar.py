@@ -1,14 +1,16 @@
-"""Flat underlined workspace tab bar with visual drag-reorder, double-click rename, and dock toggles."""
+"""Flat underlined workspace tab bar with horizontal overflow scroll, drag-reorder, rename, and dock toggles."""
 
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QPoint, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QColor, QPainter, QPen, QWheelEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QMenu,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QToolButton,
     QWidget,
 )
@@ -61,8 +63,56 @@ class _TabDropOverlay(QWidget):
         painter.end()
 
 
+class _TabScrollArea(QScrollArea):
+    """Frameless horizontal scroll strip for tabs so many tabs never force window resize or clip text."""
+
+    scroll_state_changed = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(48)
+        self.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.viewport().setStyleSheet("background: transparent;")
+        self.horizontalScrollBar().rangeChanged.connect(lambda _a, _b: self.scroll_state_changed.emit())
+        self.horizontalScrollBar().valueChanged.connect(lambda _v: self.scroll_state_changed.emit())
+
+    def sizeHint(self) -> QSize:
+        return QSize(160, scaled_px(30))
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(48, scaled_px(24))
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        hbar = self.horizontalScrollBar()
+        if hbar.maximum() <= 0:
+            event.ignore()
+            return
+        px = event.pixelDelta()
+        ang = event.angleDelta()
+        if not px.isNull():
+            delta = px.x() if abs(px.x()) >= abs(px.y()) else px.y()
+            step = -delta
+        else:
+            delta = ang.x() if abs(ang.x()) >= abs(ang.y()) else ang.y()
+            step = -int(delta / 2)
+        if step != 0:
+            hbar.setValue(max(0, min(hbar.maximum(), hbar.value() + step)))
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.scroll_state_changed.emit()
+
+
 class WorkspaceTabBar(QFrame):
-    """Flat underlined tab strip (signal-nav) with right-hand dock toggle buttons."""
+    """Flat underlined tab strip (signal-nav) with horizontal overflow scroll and right-hand dock tools."""
 
     tab_selected = Signal(str)
     tab_reordered = Signal(str, int)
@@ -76,6 +126,7 @@ class WorkspaceTabBar(QFrame):
         super().__init__(parent)
         self.setObjectName("WorkspaceTabBar")
         self.setFixedHeight(scaled_px(30))
+        self.setMinimumWidth(240)
         self._theme: ThemeTokens = DARK_THEME
         self._tabs: tuple[TabSpec, ...] = ()
         self._active_id: str | None = None
@@ -87,44 +138,100 @@ class WorkspaceTabBar(QFrame):
 
         self._layout = QHBoxLayout(self)
         self._layout.setContentsMargins(10, 0, 10, 0)
-        self._layout.setSpacing(6)
+        self._layout.setSpacing(4)
 
-        self._tabs_box = QHBoxLayout()
+        self.scroll_left_btn = QToolButton(self)
+        self.scroll_left_btn.setObjectName("NewTabBtn")
+        self.scroll_left_btn.setFixedSize(scaled_px(20), scaled_px(22))
+        self.scroll_left_btn.setText("<")
+        self.scroll_left_btn.setToolTip("Scroll tabs left")
+        self.scroll_left_btn.clicked.connect(lambda: self._scroll_tabs(-160))
+        self.scroll_left_btn.hide()
+        self._layout.addWidget(self.scroll_left_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._tab_scroll = _TabScrollArea(self)
+        self._tab_scroll.setFixedHeight(scaled_px(30))
+        self._tab_scroll.scroll_state_changed.connect(self._update_scroll_buttons)
+        self._tabs_container = QWidget(self._tab_scroll)
+        self._tabs_container.setStyleSheet("background: transparent;")
+        self._tabs_box = QHBoxLayout(self._tabs_container)
         self._tabs_box.setContentsMargins(0, 0, 0, 0)
         self._tabs_box.setSpacing(2)
-        self._layout.addLayout(self._tabs_box)
+        self._tabs_box.addStretch(1)
+        self._tab_scroll.setWidget(self._tabs_container)
+        self._layout.addWidget(self._tab_scroll, 1)
+
+        self.scroll_right_btn = QToolButton(self)
+        self.scroll_right_btn.setObjectName("NewTabBtn")
+        self.scroll_right_btn.setFixedSize(scaled_px(20), scaled_px(22))
+        self.scroll_right_btn.setText(">")
+        self.scroll_right_btn.setToolTip("Scroll tabs right")
+        self.scroll_right_btn.clicked.connect(lambda: self._scroll_tabs(160))
+        self.scroll_right_btn.hide()
+        self._layout.addWidget(self.scroll_right_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.new_tab_btn = QToolButton(self)
         self.new_tab_btn.setObjectName("NewTabBtn")
-        self.new_tab_btn.setFixedSize(24, 24)
-        self.new_tab_btn.setIconSize(QSize(13, 13))
-        self.new_tab_btn.setIcon(render_icon("plus", DARK_THEME.soft, 13))
+        self.new_tab_btn.setFixedSize(scaled_px(24), scaled_px(24))
+        self.new_tab_btn.setIconSize(QSize(scaled_px(13), scaled_px(13)))
+        self.new_tab_btn.setIcon(render_icon("plus", DARK_THEME.soft, scaled_px(13)))
         self.new_tab_btn.setToolTip("New tab (Alt+T)")
         self.new_tab_btn.clicked.connect(self.new_tab_requested.emit)
         self._layout.addWidget(self.new_tab_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._layout.addStretch(1)
-
         self._tools_box = QHBoxLayout()
-        self._tools_box.setContentsMargins(0, 0, 0, 0)
+        self._tools_box.setContentsMargins(4, 0, 0, 0)
         self._tools_box.setSpacing(6)
         self._layout.addLayout(self._tools_box)
 
         self._drop_overlay = _TabDropOverlay(self)
 
+    def minimumSizeHint(self) -> QSize:
+        return QSize(240, self.height())
+
+    def _scroll_tabs(self, delta_px: int) -> None:
+        hbar = self._tab_scroll.horizontalScrollBar()
+        hbar.setValue(max(0, min(hbar.maximum(), hbar.value() + int(delta_px))))
+
+    def _update_scroll_buttons(self) -> None:
+        hbar = self._tab_scroll.horizontalScrollBar()
+        overflow = hbar.maximum() > 1
+        self.scroll_left_btn.setVisible(overflow)
+        self.scroll_right_btn.setVisible(overflow)
+        if overflow:
+            self.scroll_left_btn.setEnabled(hbar.value() > 0)
+            self.scroll_right_btn.setEnabled(hbar.value() < hbar.maximum())
+
+    def _ensure_active_visible(self) -> None:
+        if self._active_id is None:
+            return
+        btn = self._buttons.get(self._active_id)
+        if btn is not None:
+            self._tab_scroll.ensureWidgetVisible(btn, 24, 0)
+
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
         bar_h = scaled_px(30)
         self.setFixedHeight(bar_h)
+        self._tab_scroll.setFixedHeight(bar_h)
         btn_s = scaled_px(24)
         ico_s = scaled_px(13)
         self.new_tab_btn.setFixedSize(btn_s, btn_s)
         self.new_tab_btn.setIconSize(QSize(ico_s, ico_s))
+        self.scroll_left_btn.setFixedSize(scaled_px(20), scaled_px(22))
+        self.scroll_right_btn.setFixedSize(scaled_px(20), scaled_px(22))
         self._drop_overlay.set_color(QColor(theme.cyan))
         self.new_tab_btn.setIcon(render_icon("plus", theme.soft, ico_s))
         tab_h = max(22, bar_h - 1)
         for btn in self._buttons.values():
             btn.setFixedHeight(tab_h)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+            btn.updateGeometry()
+            btn.adjustSize()
+        self._tabs_container.adjustSize()
+        self._update_scroll_buttons()
+        self._ensure_active_visible()
 
     def add_tool_button(self, widget: QWidget, *, prepend: bool = False) -> None:
         """Mount a right-aligned workspace tool button (e.g. ROM, Channels)."""
@@ -146,15 +253,17 @@ class WorkspaceTabBar(QFrame):
                 w.deleteLater()
         self._buttons.clear()
 
+        tab_h = max(22, scaled_px(30) - 1)
         for tab in tabs:
             # Escape '&' so Qt does not render it as an Alt mnemonic underline.
-            btn = QPushButton(tab.name.replace("&", "&&"), self)
+            btn = QPushButton(tab.name.replace("&", "&&"), self._tabs_container)
             btn.setObjectName("TabBtn")
-            btn.setFixedHeight(max(22, scaled_px(30) - 1))
+            btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            btn.setFixedHeight(tab_h)
             btn.setProperty("active", "true" if tab.id == active_tab_id else "false")
             btn.setProperty("dragging", "false")
             btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            btn.setToolTip("Click to switch, double-click to rename, drag to reorder")
+            btn.setToolTip(f"{tab.name} - Click to switch, double-click to rename, drag to reorder")
             btn.clicked.connect(lambda _checked=False, tid=tab.id: self._on_tab_clicked(tid))
             btn.customContextMenuRequested.connect(
                 lambda pos, tid=tab.id, b=btn: self._show_tab_menu(tid, b.mapToGlobal(pos))
@@ -163,6 +272,10 @@ class WorkspaceTabBar(QFrame):
             btn.setProperty("tab_id", tab.id)
             self._tabs_box.addWidget(btn)
             self._buttons[tab.id] = btn
+        self._tabs_box.addStretch(1)
+        self._tabs_container.adjustSize()
+        self._update_scroll_buttons()
+        self._ensure_active_visible()
 
     def _on_tab_clicked(self, tab_id: str) -> None:
         if self._dragging:
@@ -187,19 +300,26 @@ class WorkspaceTabBar(QFrame):
         self._insert_index = None
         self._drop_overlay.set_insert_x(None)
 
-    def _compute_insert_slot(self, local_x: int) -> tuple[int, int]:
-        """Return ``(insert_index, indicator_x)`` in ``0..len(self._tabs)``."""
+    def _compute_insert_slot(self, global_pos: QPoint) -> tuple[int, int]:
+        """Return ``(insert_index, indicator_x_in_bar)`` in ``0..len(self._tabs)``."""
         if not self._tabs:
             return 0, 10
         ordered = [self._buttons[t.id] for t in self._tabs if t.id in self._buttons]
         if not ordered:
             return 0, 10
+        container_x = self._tabs_container.mapFromGlobal(global_pos).x()
         for idx, btn in enumerate(ordered):
             mid = btn.x() + btn.width() // 2
-            if local_x < mid:
-                return idx, btn.x() - 1
+            if container_x < mid:
+                bar_x = self.mapFromGlobal(
+                    self._tabs_container.mapToGlobal(QPoint(btn.x() - 1, 0))
+                ).x()
+                return idx, bar_x
         last = ordered[-1]
-        return len(ordered), last.x() + last.width() + 1
+        bar_x = self.mapFromGlobal(
+            self._tabs_container.mapToGlobal(QPoint(last.x() + last.width() + 1, 0))
+        ).x()
+        return len(ordered), bar_x
 
     def eventFilter(self, obj, event) -> bool:
         tab_id = obj.property("tab_id") if isinstance(obj, QPushButton) else None
@@ -215,13 +335,13 @@ class WorkspaceTabBar(QFrame):
                 self._dragging = False
                 self._insert_index = None
             elif etype == QEvent.Type.MouseMove and self._drag_tab_id == tab_id and self._drag_start is not None:
-                delta = event.globalPosition().toPoint() - self._drag_start
+                gpos = event.globalPosition().toPoint()
+                delta = gpos - self._drag_start
                 if not self._dragging and abs(delta.x()) >= 6:
                     self._dragging = True
                     self._set_btn_dragging(tab_id, True)
                 if self._dragging:
-                    local_x = self.mapFromGlobal(event.globalPosition().toPoint()).x()
-                    ins_idx, ins_x = self._compute_insert_slot(local_x)
+                    ins_idx, ins_x = self._compute_insert_slot(gpos)
                     self._insert_index = ins_idx
                     self._drop_overlay.set_insert_x(ins_x)
                     return True

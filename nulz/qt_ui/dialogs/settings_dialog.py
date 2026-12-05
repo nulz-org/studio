@@ -205,6 +205,7 @@ class SettingsDialog(QDialog):
         self.setMinimumWidth(480)
         self._initial_theme = normalize_theme(theme)
         self._initial_scale = normalize_ui_scale(ui_scale)
+        self._last_previewed: tuple[str, float] = (self._initial_theme, self._initial_scale)
         self._on_preview_theme = on_preview_theme
         self._on_preview_appearance = on_preview_appearance
         self._audio_player = audio_player
@@ -226,8 +227,8 @@ class SettingsDialog(QDialog):
             self.day_radio.setChecked(True)
         else:
             self.dark_radio.setChecked(True)
-        self.dark_radio.toggled.connect(self._preview_appearance)
-        self.day_radio.toggled.connect(self._preview_appearance)
+        self.dark_radio.toggled.connect(lambda checked: self._preview_appearance() if checked else None)
+        self.day_radio.toggled.connect(lambda checked: self._preview_appearance() if checked else None)
         app_layout.addWidget(self.dark_radio)
         app_layout.addWidget(self.day_radio)
 
@@ -376,6 +377,9 @@ class SettingsDialog(QDialog):
     def _preview_appearance(self) -> None:
         theme = self._selected_theme()
         scale = self._selected_scale()
+        if (theme, scale) == self._last_previewed:
+            return
+        self._last_previewed = (theme, scale)
         if self._on_preview_appearance is not None:
             self._on_preview_appearance(theme, scale)
         elif self._on_preview_theme is not None:
@@ -412,7 +416,8 @@ class SettingsDialog(QDialog):
         self.accept()
 
     def reject(self) -> None:
-        if not self._committed:
+        if not self._committed and self._last_previewed != (self._initial_theme, self._initial_scale):
+            self._last_previewed = (self._initial_theme, self._initial_scale)
             if self._on_preview_appearance is not None:
                 self._on_preview_appearance(self._initial_theme, self._initial_scale)
             elif self._on_preview_theme is not None:

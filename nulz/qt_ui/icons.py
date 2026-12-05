@@ -14,33 +14,93 @@ from PySide6.QtSvg import QSvgRenderer
 from tools.can_dashboard import PRODUCT_SLUG
 
 APP_ICON_SVG = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">'
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">'
     "<defs>"
-    '<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">'
-    '<stop offset="0%" stop-color="#18202a"/>'
-    '<stop offset="100%" stop-color="#0b0e13"/>'
+    '<linearGradient id="shellBg" x1="0" y1="0" x2="0" y2="1">'
+    '<stop offset="0%" stop-color="#222a36"/>'
+    '<stop offset="48%" stop-color="#121720"/>'
+    '<stop offset="100%" stop-color="#090c11"/>'
     "</linearGradient>"
-    '<linearGradient id="arc" x1="0" y1="1" x2="1" y2="0">'
-    '<stop offset="0%" stop-color="#2c7be5"/>'
-    '<stop offset="70%" stop-color="#69c0ff"/>'
-    '<stop offset="100%" stop-color="#52d6a0"/>'
+    '<linearGradient id="bezelGrad" x1="0" y1="0" x2="0" y2="1">'
+    '<stop offset="0%" stop-color="#52627a" stop-opacity="0.85"/>'
+    '<stop offset="50%" stop-color="#273244" stop-opacity="0.65"/>'
+    '<stop offset="100%" stop-color="#111722" stop-opacity="0.9"/>'
+    "</linearGradient>"
+    '<radialGradient id="dialFace" cx="50%" cy="42%" r="58%">'
+    '<stop offset="0%" stop-color="#17202d"/>'
+    '<stop offset="72%" stop-color="#0d121a"/>'
+    '<stop offset="100%" stop-color="#070a0f"/>'
+    "</radialGradient>"
+    '<linearGradient id="tachArc" x1="0" y1="1" x2="1" y2="0">'
+    '<stop offset="0%" stop-color="#0284c7"/>'
+    '<stop offset="55%" stop-color="#38bdf8"/>'
+    '<stop offset="100%" stop-color="#7dd3fc"/>'
+    "</linearGradient>"
+    '<linearGradient id="redArc" x1="0" y1="0" x2="0" y2="1">'
+    '<stop offset="0%" stop-color="#fb923c"/>'
+    '<stop offset="100%" stop-color="#ef4444"/>'
+    "</linearGradient>"
+    '<linearGradient id="hubCap" x1="0" y1="0" x2="0" y2="1">'
+    '<stop offset="0%" stop-color="#f1f5f9"/>'
+    '<stop offset="100%" stop-color="#94a3b8"/>'
+    "</linearGradient>"
+    '<linearGradient id="needleGrad" x1="0" y1="1" x2="1" y2="0">'
+    '<stop offset="0%" stop-color="#cbd5e1"/>'
+    '<stop offset="100%" stop-color="#ffffff"/>'
     "</linearGradient>"
     "</defs>"
-    '<rect x="14" y="14" width="228" height="228" rx="52" fill="url(#bg)" stroke="#2c394a" stroke-width="6"/>'
-    # Main tachometer arc (left -> top -> upper-right)
-    '<path d="M 58 164 A 78 78 0 1 1 186 76" fill="none" stroke="url(#arc)" stroke-width="18" stroke-linecap="round"/>'
-    # Redline segment (upper-right -> right-bottom)
-    '<path d="M 196 92 A 78 78 0 0 1 198 164" fill="none" stroke="#ff5752" stroke-width="18" stroke-linecap="round"/>'
-    # Subtle inner scale ticks
-    '<path d="M 76 146 L 86 142 M 76 102 L 86 108 M 128 66 L 128 78 M 176 98 L 166 105" '
-    'fill="none" stroke="#8fa6c2" stroke-width="5" stroke-linecap="round" opacity="0.7"/>'
-    # Gauge needle pointing toward upper-right high RPM
-    '<path d="M 128 134 L 175 87" fill="none" stroke="#f0f6fc" stroke-width="10" stroke-linecap="round"/>'
-    '<circle cx="128" cy="134" r="14" fill="#69c0ff"/>'
-    '<circle cx="128" cy="134" r="6" fill="#0b0e13"/>'
-    # CAN telemetry pulse line along lower deck
-    '<path d="M 52 192 L 90 192 L 106 172 L 124 206 L 144 176 L 160 192 L 204 192" '
-    'fill="none" stroke="#69c0ff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>'
+    # Apple HIG macOS squircle shell (824x824 inset inside 1024x1024)
+    '<rect x="100" y="100" width="824" height="824" rx="186" fill="url(#shellBg)" '
+    'stroke="url(#bezelGrad)" stroke-width="14"/>'
+    # Recessed precision instrument dial
+    '<circle cx="512" cy="516" r="322" fill="url(#dialFace)" stroke="#233044" stroke-width="10"/>'
+    '<circle cx="512" cy="516" r="306" fill="none" stroke="#0c1018" stroke-width="8"/>'
+    # Full 270-degree dark recessed tachometer track
+    '<path d="M 336.6 691.4 A 248 248 0 1 1 687.4 691.4" fill="none" '
+    'stroke="#1b2534" stroke-width="46" stroke-linecap="round"/>'
+    # Luminous cyan-to-sky active sweep (135 deg -> 344 deg)
+    '<path d="M 336.6 691.4 A 248 248 0 1 1 750.4 447.6" fill="none" '
+    'stroke="url(#tachArc)" stroke-width="44" stroke-linecap="round"/>'
+    # Redline zone (364 deg -> 405 deg) with crisp break
+    '<path d="M 759.4 533.3 A 248 248 0 0 1 687.4 691.4" fill="none" '
+    'stroke="url(#redArc)" stroke-width="44" stroke-linecap="round"/>'
+    # Precision radial tick marks inside dial
+    '<g stroke="#64748b" stroke-width="10" stroke-linecap="round">'
+    '<line x1="376.2" y1="651.8" x2="393.2" y2="634.8"/>'
+    '<line x1="323.7" y1="553.5" x2="347.2" y2="548.8"/>'
+    '<line x1="334.6" y1="442.5" x2="356.8" y2="451.7"/>'
+    '<line x1="405.3" y1="356.4" x2="418.7" y2="376.3"/>'
+    '<line x1="512.0" y1="324.0" x2="512.0" y2="348.0"/>'
+    '<line x1="618.7" y1="356.4" x2="605.3" y2="376.3"/>'
+    '<line x1="689.4" y1="442.5" x2="667.2" y2="451.7"/>'
+    "</g>"
+    '<g stroke="#f87171" stroke-width="10" stroke-linecap="round">'
+    '<line x1="700.3" y1="553.5" x2="676.8" y2="548.8"/>'
+    '<line x1="647.8" y1="651.8" x2="630.8" y2="634.8"/>'
+    "</g>"
+    # Tapered motorsport needle pointing toward high RPM (324 deg)
+    '<polygon points="706,375 524,533 458,555 500,499" fill="url(#needleGrad)"/>'
+    # Precision machined center hub + cyan jewel
+    '<circle cx="512" cy="516" r="44" fill="#1e293b" stroke="#475569" stroke-width="8"/>'
+    '<circle cx="512" cy="516" r="28" fill="url(#hubCap)"/>'
+    '<circle cx="512" cy="516" r="12" fill="#38bdf8"/>'
+    # Geometric VQ monogram in lower open mouth (font-independent vector paths)
+    '<path d="M 432 678 L 464 748 L 496 678" fill="none" stroke="#94a3b8" '
+    'stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>'
+    '<circle cx="554" cy="713" r="34" fill="none" stroke="#94a3b8" stroke-width="18"/>'
+    '<path d="M 566 728 L 594 754" fill="none" stroke="#38bdf8" '
+    'stroke-width="18" stroke-linecap="round"/>'
+    "</svg>"
+)
+
+TRAY_ICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
+    'fill="none" stroke="#000000" stroke-width="2.1" '
+    'stroke-linecap="round" stroke-linejoin="round">'
+    '<path d="M 4.6 17.4 A 9.2 9.2 0 1 1 19.4 17.4"/>'
+    '<path d="M 12 13 L 17.2 8.2"/>'
+    '<circle cx="12" cy="13" r="1.8" fill="#000000" stroke="none"/>'
+    '<path d="M 7.5 19.5 L 16.5 19.5" stroke-width="1.8"/>'
     "</svg>"
 )
 
@@ -159,10 +219,32 @@ def render_app_icon_pixmap(size: int = 256) -> QPixmap:
 
 @lru_cache(maxsize=1)
 def render_app_icon() -> QIcon:
-    """Return the cached multi-resolution unified QIcon for windows, tray, and notifications."""
+    """Return the cached multi-resolution unified QIcon for windows, Dock, and notifications."""
     icon = QIcon()
     for sz in (16, 32, 48, 64, 128, 256, 512):
         icon.addPixmap(render_app_icon_pixmap(sz))
+    return icon
+
+
+@lru_cache(maxsize=1)
+def render_tray_icon() -> QIcon:
+    """Return a crisp monochrome template tray icon on macOS, or the full-color app icon elsewhere."""
+    if sys.platform != "darwin":
+        return render_app_icon()
+    icon = QIcon()
+    svg_data = QByteArray(TRAY_ICON_SVG.encode("utf-8"))
+    renderer = QSvgRenderer(svg_data)
+    for pt_size, dpr in ((18, 1), (18, 2)):
+        px = pt_size * dpr
+        pm = QPixmap(px, px)
+        pm.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pm)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        renderer.render(painter, QRectF(0.0, 0.0, float(px), float(px)))
+        painter.end()
+        pm.setDevicePixelRatio(float(dpr))
+        icon.addPixmap(pm)
+    icon.setIsMask(True)
     return icon
 
 
@@ -184,18 +266,24 @@ def render_app_icon_png(size: int) -> bytes:
 
 
 def build_icns_bytes(png_by_size: dict[int, bytes]) -> bytes:
-    """Pack PNG images into a standard macOS ICNS container (stdlib-only)."""
-    chunk_types = {
-        16: b"icp4",
-        32: b"icp5",
-        64: b"icp6",
-        128: b"ic07",
-        256: b"ic08",
-        512: b"ic09",
-        1024: b"ic10",
-    }
+    """Pack PNG images into a valid macOS ICNS container using PNG-native OSTypes only (stdlib-only).
+
+    Avoids legacy ``icp4``/``icp5``/``icp6`` chunks that macOS IconServices can misinterpret as raw
+    ARGB pixels at 16pt/32pt in Activity Monitor and Finder list views.
+    """
+    # (tag, pixel_size) in standard macOS iconutil order
+    slots: tuple[tuple[bytes, int], ...] = (
+        (b"ic11", 32),    # 16pt @2x
+        (b"ic12", 64),    # 32pt @2x
+        (b"ic07", 128),   # 128pt @1x
+        (b"ic13", 256),   # 128pt @2x
+        (b"ic08", 256),   # 256pt @1x
+        (b"ic14", 512),   # 256pt @2x
+        (b"ic09", 512),   # 512pt @1x
+        (b"ic10", 1024),  # 512pt @2x
+    )
     chunks = bytearray()
-    for sz, tag in chunk_types.items():
+    for tag, sz in slots:
         data = png_by_size.get(sz)
         if not data:
             continue
@@ -225,7 +313,7 @@ def export_app_icon_files(dest_dir: Path, *, basename: str = PRODUCT_SLUG) -> tu
     """Render and write ``<basename>.icns`` and ``<basename>.ico`` into ``dest_dir``."""
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    pngs = {sz: render_app_icon_png(sz) for sz in (16, 32, 48, 64, 128, 256, 512)}
+    pngs = {sz: render_app_icon_png(sz) for sz in (16, 32, 48, 64, 128, 256, 512, 1024)}
     icns_path = dest_dir / f"{basename}.icns"
     ico_path = dest_dir / f"{basename}.ico"
     icns_path.write_bytes(build_icns_bytes(pngs))

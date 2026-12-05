@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 from tools.can_dashboard.controller import format_replay_time
 from tools.can_dashboard.events import EventRecord
 from tools.can_dashboard.qt_ui.icons import render_icon
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
 from tools.can_dashboard.replay import SPEEDS
 
 
@@ -390,33 +390,36 @@ class ReplayTransportBar(QFrame):
         self._last_sync_sig = None
         self._last_btn_state_sig = None
         self.scrubber.set_theme(theme)
+        fs10 = scaled_px(10)
+        fs11 = scaled_px(11)
         for div in self._dividers:
             div.setStyleSheet(f"background-color: {theme.line}; border: none;")
         in_out_css = (
-            f"font-family: {MONO_CSS}; font-size: 10px; font-weight: 700; "
+            f"font-family: {MONO_CSS}; font-size: {fs10}px; font-weight: 700; "
             f"padding: 0 7px; min-height: 0px;"
         )
         self.in_btn.setStyleSheet(in_out_css)
         self.out_btn.setStyleSheet(in_out_css)
         self.speed_combo.setStyleSheet(
-            f"font-family: {MONO_CSS}; font-size: 11px; padding: 0 4px 0 7px; min-height: 0px;"
+            f"font-family: {MONO_CSS}; font-size: {fs11}px; padding: 0 4px 0 7px; min-height: 0px;"
         )
-        self.file_label.setStyleSheet(f"color: {theme.soft}; font-family: {MONO_CSS}; font-size: 11px;")
+        self.file_label.setStyleSheet(f"color: {theme.soft}; font-family: {MONO_CSS}; font-size: {fs11}px;")
         self.time_label.setStyleSheet(
-            f"color: {theme.text}; font-family: {MONO_CSS}; font-size: 11px; font-weight: 700;"
+            f"color: {theme.text}; font-family: {MONO_CSS}; font-size: {fs11}px; font-weight: 700;"
         )
         self._refresh_icons()
 
     def _refresh_icons(self) -> None:
         t = self._theme
         fg = t.soft
+        ico_s = scaled_px(14)
         self.play_btn.setIcon(
-            render_icon("pause" if self._playing else "play", t.cyan if self._playing else t.text, 14)
+            render_icon("pause" if self._playing else "play", t.cyan if self._playing else t.text, ico_s)
         )
-        self.loop_btn.setIcon(render_icon("loop", t.cyan if self.loop_btn.isChecked() else fg, 14))
-        self.events_btn.setIcon(render_icon("events", fg, 14))
-        self.export_btn.setIcon(render_icon("exportUp", fg, 14))
-        self.open_btn.setIcon(render_icon("folderOpen", fg, 14))
+        self.loop_btn.setIcon(render_icon("loop", t.cyan if self.loop_btn.isChecked() else fg, ico_s))
+        self.events_btn.setIcon(render_icon("events", fg, ico_s))
+        self.export_btn.setIcon(render_icon("exportUp", fg, ico_s))
+        self.open_btn.setIcon(render_icon("folderOpen", fg, ico_s))
 
     def sync(
         self,

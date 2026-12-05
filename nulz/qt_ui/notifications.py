@@ -14,7 +14,7 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
 from tools.can_dashboard import PRODUCT_NAME
-from tools.can_dashboard.qt_ui.icons import render_app_icon
+from tools.can_dashboard.qt_ui.icons import render_app_icon, render_tray_icon
 
 
 def _is_headless() -> bool:
@@ -53,7 +53,9 @@ class DesktopNotifier:
             return None
         if not QSystemTrayIcon.supportsMessages():
             return None
-        icon = self._app_icon()
+        icon = render_tray_icon()
+        if icon.isNull():
+            icon = self._app_icon()
         tray = QSystemTrayIcon(QIcon(icon), self._window)
         tray.setToolTip(PRODUCT_NAME)
         menu = QMenu(self._window)

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import math
 import re
+import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
@@ -17,7 +18,9 @@ from tools.can_dashboard.qt_ui.theme import (
     DARK_THEME,
     MONO_FONT_FAMILIES,
     ThemeTokens,
+    current_ui_scale,
     format_axis_value,
+    scaled_px,
 )
 from tools.can_dashboard.workspace import WidgetSpec
 
@@ -56,6 +59,7 @@ class _BarItem:
 class _BarsCanvas(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self._theme: ThemeTokens = DARK_THEME
         self._items: tuple[_BarItem, ...] = ()
         self._orientation: str = "vertical"
@@ -91,7 +95,17 @@ class _BarsCanvas(QWidget):
             if item.value is not None and math.isfinite(item.value):
                 lo, hi = self._seen.get(item.key, (item.value, item.value))
                 self._seen[item.key] = (min(lo, item.value), max(hi, item.value))
-        sig = (items, norm_orient, norm_mode, fixed_min, fixed_max, threshold_badge, any_alerted)
+        sig = (
+            items,
+            norm_orient,
+            norm_mode,
+            fixed_min,
+            fixed_max,
+            threshold_badge,
+            any_alerted,
+            self._theme.name,
+            round(current_ui_scale(), 2),
+        )
         if sig == self._last_sig:
             return
         self._last_sig = sig
@@ -171,7 +185,7 @@ class _BarsCanvas(QWidget):
                 f"{format_axis_value(shared[1], sspan)}{u_suffix}"
             )
 
-        painter.setFont(_mono_font(10, bold=False))
+        painter.setFont(_mono_font(scaled_px(10), bold=False))
         painter.setPen(QColor(t.muted))
         painter.drawText(
             QRectF(6.0, 2.0, w * 0.55, meta_h - 2.0),
@@ -180,7 +194,7 @@ class _BarsCanvas(QWidget):
         )
 
         if self._threshold_badge:
-            painter.setFont(_mono_font(10, bold=True))
+            painter.setFont(_mono_font(scaled_px(10), bold=True))
             fm = painter.fontMetrics()
             bw = fm.horizontalAdvance(self._threshold_badge) + 12.0
             pill = QRectF(max(6.0, w - bw - 6.0), 2.0, bw, meta_h - 3.0)
@@ -468,6 +482,30 @@ class CombinedBarsWidgetCard(WidgetCardBase):
     def refresh(self, ctx: WidgetRenderContext) -> None:
         alert = self.evaluate_alerts(ctx)
         self.set_alert_active(alert)
+        player = getattr(ctx.controller, "player", None)
+        replay_playing = bool(ctx.replay_active and player is not None and player.playing)
+        streaming = (not ctx.replay_active) or replay_playing
+        data_epoch = getattr(ctx.controller, "data_epoch", 0)
+        cfg_sig = (
+            self.spec.ids,
+            ctx.active_page_id,
+            ctx.theme.name,
+            round(current_ui_scale(), 2),
+            alert,
+            data_epoch,
+            ctx.replay_active,
+            player.position if (ctx.replay_active and player is not None and not replay_playing) else None,
+        )
+        now_mono = time.monotonic()
+        bucket = int(now_mono * 7.5)
+        if (
+            streaming
+            and cfg_sig == getattr(self, "_last_cfg_sig", None)
+            and bucket == getattr(self, "_last_refresh_bucket", -1)
+        ):
+            return
+        self._last_cfg_sig = cfg_sig
+        self._last_refresh_bucket = bucket
         alerts = self.spec.alerts
         items: list[_BarItem] = []
         any_alerted = False

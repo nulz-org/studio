@@ -41,7 +41,7 @@ from tools.can_dashboard.qt_ui.agent.markdown_view import (
 )
 from tools.can_dashboard.qt_ui.card_base import WidgetCardBase, WidgetRenderContext
 from tools.can_dashboard.qt_ui.icons import render_icon
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
 from tools.can_dashboard.workspace import WidgetSpec
 
 MAX_NOTE_IMAGE_EDGE = 1600
@@ -318,14 +318,22 @@ class NoteWidgetCard(WidgetCardBase):
     def toggle_edit_mode(self) -> None:
         self.set_edit_mode(not self._editing)
 
+    def set_theme(self, theme: ThemeTokens) -> None:
+        super().set_theme(theme)
+        self._sync_theme_styles()
+        self._sync_header_icons()
+        if not self._editing:
+            self._render_preview(force=True)
+
     def _sync_header_icons(self) -> None:
         t = self._theme
-        self._img_btn.setIcon(render_icon("image", t.muted, 13))
+        ico_s = scaled_px(13)
+        self._img_btn.setIcon(render_icon("image", t.muted, ico_s))
         if self._editing:
-            self._edit_btn.setIcon(render_icon("check", t.cyan, 13))
+            self._edit_btn.setIcon(render_icon("check", t.cyan, ico_s))
             self._edit_btn.setToolTip("Finish editing (Cmd/Ctrl+Enter)")
         else:
-            self._edit_btn.setIcon(render_icon("pencil", t.muted, 13))
+            self._edit_btn.setIcon(render_icon("pencil", t.muted, ico_s))
             self._edit_btn.setToolTip("Edit Markdown (double-click body)")
 
     def _sync_theme_styles(self) -> None:
@@ -337,7 +345,7 @@ class NoteWidgetCard(WidgetCardBase):
         self.editor.setStyleSheet(
             f"QPlainTextEdit#NoteMarkdownEditor {{ background: {t.bg}; color: {t.text}; "
             f"border: 1px solid {t.thin}; border-radius: 3px; padding: 4px 6px; "
-            f"font-family: {MONO_CSS}; font-size: 11px; }}"
+            f"font-family: {MONO_CSS}; font-size: {scaled_px(11)}px; }}"
         )
 
     def _current_images(self) -> list[dict[str, str]]:

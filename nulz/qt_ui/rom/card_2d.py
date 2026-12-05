@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 import math
 import textwrap
+import time
 from typing import Callable
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
@@ -30,6 +31,7 @@ from tools.can_dashboard.qt_ui.theme import (
     DARK_THEME,
     MONO_CSS,
     ThemeTokens,
+    current_ui_scale,
     format_axis_value,
     scaled_px,
 )
@@ -777,8 +779,37 @@ class Rom2DWidgetCard(WidgetCardBase):
             tbl = session.table(self._table_id)
         except KeyError:
             return
-        live_txt = ""
         tracker = self._get_tracker()
+        sig = (id(session), session.revision, t.name, round(current_ui_scale(), 2))
+        if sig != self._last_meta_sig:
+            self._last_meta_sig = sig
+            unit = tbl.scaling.units if tbl.scaling else ""
+            self.unit_label.setText(unit)
+
+            if not (self.spec.title or "").strip():
+                self._title_label.setText(tbl.name)
+                self._title_label.setToolTip(tbl.name)
+
+            # Populate inline ? click tooltip with wrapped table & axis metadata.
+            tbl_parts = [f"{tbl.name} ({tbl.cols} pts {tbl.storage_type})"]
+            if isinstance(tbl.address, int):
+                tbl_parts.append(f"ROM 0x{tbl.address:06X}" + (f" \u00b7 Unit: {unit}" if unit else ""))
+            if tbl.description:
+                tbl_parts.append(textwrap.fill(tbl.description, width=64))
+            if tbl.x_axis is not None:
+                ax = tbl.x_axis
+                x_desc = getattr(ax, "description", "")
+                x_addr = f"0x{ax.address:06X}" if ax.address is not None else "static"
+                tbl_parts.append(
+                    f"X Axis: {ax.name} ({ax.scaling.units or 'raw'}) \u00b7 {x_addr}"
+                    + (f"\n{textwrap.fill(x_desc, width=64)}" if x_desc else "")
+                )
+            self._table_help_text = "\n".join(tbl_parts)
+            self._title_help_btn.setToolTip("")
+            self._title_help_btn.setAccessibleDescription(self._table_help_text)
+            self._title_help_btn.show()
+
+        live_txt = ""
         if tracker.session is session:
             try:
                 st = tracker.state_for(tbl.id)
@@ -787,41 +818,9 @@ class Rom2DWidgetCard(WidgetCardBase):
                     live_txt = f"{st.x_val:.0f}{' ' + xu if xu else ''} -> {st.interpolated_output:.1f}"
             except KeyError:
                 pass
-        sig = (id(session), session.revision, t.name, live_txt)
-        if sig == self._last_meta_sig:
-            return
-        self._last_meta_sig = sig
-
-        unit = tbl.scaling.units if tbl.scaling else ""
-        self.unit_label.setText(unit)
-        self.unit_label.setStyleSheet(f"color: {t.muted}; font-family: {MONO_CSS}; font-size: 10px;")
-        self.live_readout.setText(live_txt)
-        self.live_readout.setStyleSheet(
-            f"color: {t.cyan}; font-family: {MONO_CSS}; font-size: 10px; font-weight: 600;"
-        )
-
-        if not (self.spec.title or "").strip():
-            self._title_label.setText(tbl.name)
-            self._title_label.setToolTip(tbl.name)
-
-        # Populate inline ? click tooltip with wrapped table & axis metadata.
-        tbl_parts = [f"{tbl.name} ({tbl.cols} pts {tbl.storage_type})"]
-        if isinstance(tbl.address, int):
-            tbl_parts.append(f"ROM 0x{tbl.address:06X}" + (f" \u00b7 Unit: {unit}" if unit else ""))
-        if tbl.description:
-            tbl_parts.append(textwrap.fill(tbl.description, width=64))
-        if tbl.x_axis is not None:
-            ax = tbl.x_axis
-            x_desc = getattr(ax, "description", "")
-            x_addr = f"0x{ax.address:06X}" if ax.address is not None else "static"
-            tbl_parts.append(
-                f"X Axis: {ax.name} ({ax.scaling.units or 'raw'}) \u00b7 {x_addr}"
-                + (f"\n{textwrap.fill(x_desc, width=64)}" if x_desc else "")
-            )
-        self._table_help_text = "\n".join(tbl_parts)
-        self._title_help_btn.setToolTip("")
-        self._title_help_btn.setAccessibleDescription(self._table_help_text)
-        self._title_help_btn.show()
+        if live_txt != getattr(self, "_last_live_txt", None):
+            self._last_live_txt = live_txt
+            self.live_readout.setText(live_txt)
 
     def open_math_dialog(self, initial_text: str = "") -> None:
         session = self._get_session()
@@ -852,12 +851,18 @@ class Rom2DWidgetCard(WidgetCardBase):
         self._toolbar_wrap.setStyleSheet(
             f"QWidget#RomToolbarWrap {{ background-color: {theme.panel_head}; border-bottom: 1px solid {theme.thin}; }}"
         )
+        fs10 = scaled_px(10)
+        self.unit_label.setStyleSheet(f"color: {theme.muted}; font-family: {MONO_CSS}; font-size: {fs10}px;")
+        self.live_readout.setStyleSheet(
+            f"color: {theme.cyan}; font-family: {MONO_CSS}; font-size: {fs10}px; font-weight: 600;"
+        )
         btn_s = scaled_px(16)
         self._title_help_btn.setFixedSize(btn_s, btn_s)
         self._title_help_btn.setStyleSheet("")
         self.curve_canvas.set_theme(theme)
         self.table_canvas.set_theme(theme)
         self._last_meta_sig = None
+        self._last_render_sig = None
         self._update_meta()
 
     def refresh(self, ctx: WidgetRenderContext) -> None:
@@ -866,22 +871,40 @@ class Rom2DWidgetCard(WidgetCardBase):
 
     def render_tick(self, ctx: WidgetRenderContext) -> None:
         self._ensure_watched()
-        self._update_meta()
         session = self._get_session()
         rev = session.revision if session is not None else -1
-        hist_ver = getattr(ctx.controller.history, "version", 0)
-        groups = getattr(ctx.controller, "last_ui_group", 0)
-        sig = (
+        static_sig = (
             id(session) if session is not None else 0,
             rev,
             self.stack.currentIndex(),
             self._table_id,
             ctx.theme.name,
-            hist_ver,
-            groups,
+            round(current_ui_scale(), 2),
             ctx.controller.data_epoch,
             self.table_canvas._view_mode,
         )
+        player = getattr(ctx.controller, "player", None)
+        replay_playing = bool(ctx.replay_active and player is not None and player.playing)
+        streaming = (not ctx.replay_active) or replay_playing
+        bucket = int(time.monotonic() * 10.0)
+        static_changed = static_sig != getattr(self, "_last_static_sig", None)
+        if not static_changed and streaming and bucket == getattr(self, "_last_render_bucket", -1):
+            return
+        self._last_static_sig = static_sig
+        self._last_render_bucket = bucket
+        self._update_meta()
+
+        live_sig = None
+        if session is not None and self._table_id:
+            tracker = self._get_tracker()
+            if tracker.session is session:
+                try:
+                    st = tracker.state_for(self._table_id)
+                    if st.x_val is not None:
+                        live_sig = round(st.x_val, 2)
+                except KeyError:
+                    pass
+        sig = (static_sig, live_sig)
         if sig == getattr(self, "_last_render_sig", None):
             return
         self._last_render_sig = sig

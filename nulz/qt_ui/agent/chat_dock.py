@@ -64,7 +64,13 @@ from tools.can_dashboard.qt_ui.agent.tool_permission_card import ToolPermissionC
 from tools.can_dashboard.qt_ui.docks import CHANNEL_MIME_TYPE
 from tools.can_dashboard.qt_ui.icons import render_icon
 from tools.can_dashboard.qt_ui.rom.tree_dock import ROM_TABLE_MIME_TYPE
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import (
+    DARK_THEME,
+    MONO_CSS,
+    ThemeTokens,
+    current_ui_scale,
+    scaled_px,
+)
 
 if TYPE_CHECKING:
     from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
@@ -741,7 +747,7 @@ class _MessageBubble(QWidget):
         outer.addWidget(self._bubble, 1)
 
         root = QVBoxLayout(self._bubble)
-        root.setContentsMargins(10, 6, 10, 7)
+        root.setContentsMargins(scaled_px(10), scaled_px(7), scaled_px(10), scaled_px(6))
         root.setSpacing(4)
 
         self._att_buttons: list[_ElidedChipButton] = []
@@ -771,10 +777,13 @@ class _MessageBubble(QWidget):
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
+        self._body_layout.setContentsMargins(
+            scaled_px(10), scaled_px(7), scaled_px(10), scaled_px(6)
+        )
         if self.role == "user":
             bg = "#162638" if theme.is_dark else "#e6f0fb"
             border = "#284669" if theme.is_dark else "#b6d0ec"
-            radius = "12px"
+            radius = f"{scaled_px(12)}px"
         elif self.role == "system":
             if self._is_error:
                 bg = "#1e1515" if theme.is_dark else "#fdeeee"
@@ -782,11 +791,11 @@ class _MessageBubble(QWidget):
             else:
                 bg = "#111317" if theme.is_dark else "#f1f2f5"
                 border = theme.line
-            radius = "10px"
+            radius = f"{scaled_px(10)}px"
         else:
             bg = "#14161a" if theme.is_dark else "#f4f5f8"
             border = "#2a2e36" if theme.is_dark else "#d6dae2"
-            radius = "12px"
+            radius = f"{scaled_px(12)}px"
         self._bubble.setStyleSheet(
             f"QFrame#{self._bubble.objectName()} {{ background: {bg}; "
             f"border: 1px solid {border}; border-radius: {radius}; }}"
@@ -1256,6 +1265,10 @@ class AgentChatDock(QFrame):
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
+        scale_sig = (theme.name, round(current_ui_scale(), 2))
+        if scale_sig == getattr(self, "_last_theme_sig", None):
+            return
+        self._last_theme_sig = scale_sig
         self.setStyleSheet(
             f"#AgentChatDock {{ background: {theme.surface}; border-right: 1px solid {theme.line}; }}"
             f"#AgentSubBar {{ background: {theme.panel_head}; border-bottom: 1px solid {theme.line}; }}"
@@ -1265,20 +1278,23 @@ class AgentChatDock(QFrame):
             f"border-radius: 6px; margin: 6px; }}"
         )
         self.activity_banner.setStyleSheet(
-            f"font-family: {MONO_CSS}; font-size: 10px; color: {theme.cyan}; "
+            f"font-family: {MONO_CSS}; font-size: {scaled_px(10)}px; color: {theme.cyan}; "
             f"background: {theme.raised}; border-top: 1px solid {theme.thin};"
         )
-        self.new_session_btn.setIcon(render_icon("plus", theme.soft, 12))
-        self.session_menu_btn.setIcon(render_icon("ellipsis", theme.soft, 12))
-        self.close_btn.setIcon(render_icon("close", theme.muted, 11))
-        self.mcp_btn.setIcon(render_icon("plug", theme.cyan, 11))
-        self.pick_btn.setIcon(render_icon("crosshair", theme.soft, 11))
-        self.add_replay_btn.setIcon(render_icon("replay", theme.soft, 11))
-        self.add_rom_btn.setIcon(render_icon("chip", theme.soft, 11))
-        self.add_shot_btn.setIcon(render_icon("camera", theme.soft, 11))
-        self.add_file_btn.setIcon(render_icon("paperclip", theme.soft, 11))
-        self.scroll_latest_btn.setIcon(render_icon("arrowDown", theme.text, 14))
-        self.queue_send_btn.setIcon(render_icon("send", theme.soft, 12))
+        i11 = scaled_px(11)
+        i12 = scaled_px(12)
+        i14 = scaled_px(14)
+        self.new_session_btn.setIcon(render_icon("plus", theme.soft, i12))
+        self.session_menu_btn.setIcon(render_icon("ellipsis", theme.soft, i12))
+        self.close_btn.setIcon(render_icon("close", theme.muted, i11))
+        self.mcp_btn.setIcon(render_icon("plug", theme.cyan, i11))
+        self.pick_btn.setIcon(render_icon("crosshair", theme.soft, i11))
+        self.add_replay_btn.setIcon(render_icon("replay", theme.soft, i11))
+        self.add_rom_btn.setIcon(render_icon("chip", theme.soft, i11))
+        self.add_shot_btn.setIcon(render_icon("camera", theme.soft, i11))
+        self.add_file_btn.setIcon(render_icon("paperclip", theme.soft, i11))
+        self.scroll_latest_btn.setIcon(render_icon("arrowDown", theme.text, i14))
+        self.queue_send_btn.setIcon(render_icon("send", theme.soft, i12))
         self._sync_composer_buttons()
         for idx in range(self._feed_layout.count()):
             w = self._feed_layout.itemAt(idx).widget()

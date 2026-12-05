@@ -8,7 +8,7 @@ import re
 import time
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QFrame,
     QHeaderView,
@@ -23,14 +23,20 @@ from PySide6.QtWidgets import (
 from tools.can_dashboard.channels import bank_part, eval_alert_rule
 from tools.can_dashboard.events import ChannelStats
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_FONT_FAMILIES, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import (
+    DARK_THEME,
+    MONO_FONT_FAMILIES,
+    ThemeTokens,
+    current_ui_scale,
+    scaled_px,
+)
 from tools.can_dashboard.workspace import WidgetSpec
 
 SPARKLINE_ROLE = Qt.ItemDataRole.UserRole + 10
 COLOR_ROLE = Qt.ItemDataRole.UserRole + 11
 ALERT_ROLE = Qt.ItemDataRole.UserRole + 12
 STATS_CACHE_SECONDS = 0.25
-SPARK_CACHE_SECONDS = 0.16
+SPARK_CACHE_SECONDS = 0.20
 
 _BANK_SUFFIX_RE = re.compile(r"\s*(?:bank\s*[12]|b[12])$", re.IGNORECASE)
 
@@ -161,9 +167,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
         self._last_spark_at: float = -1.0
         self._last_spark_sig: tuple | None = None
         self._spark_cache: dict[str, tuple[float | None, ...]] = {}
-        # Spread periodic stats/sparkline recomputations across adjacent frames so
-        # multiple tables on one tab do not all spike on the exact same 60 Hz tick.
-        self._phase_offset: float = (id(self) % 7) * 0.021
+        self._last_refresh_bucket: int = -1
         self._last_refresh_at: float = -1.0
         self._last_refresh_sig: tuple | None = None
         self._stats_cache: dict[str, ChannelStats] = {}
@@ -177,10 +181,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
         self._rows_plan_key: tuple | None = None
         self._rows_plan: list[tuple[str, str, str | None]] = []
         self._cell_cache: dict[tuple[int, int], tuple] = {}
-        self._val_font = _mono_font(12, bold=True)
-        self._unit_font = _mono_font(10, bold=False)
-        self._val_fm_w = 7.4
-        self._unit_fm_w = 6.2
+        self._sync_scaled_fonts()
 
         layout = QVBoxLayout(self.body)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -201,9 +202,10 @@ class ChannelTableWidgetCard(WidgetCardBase):
         self.table.cellClicked.connect(self._on_cell_clicked)
         self.table.horizontalHeader().sectionResized.connect(self._on_section_resized)
         self.table.setStyleSheet(
-            "QTableWidget { border: none; background: transparent; } "
+            f"QTableWidget {{ border: none; background-color: {DARK_THEME.surface}; }} "
             "QTableWidget::item { padding: 0 3px; border: none; }"
         )
+        self.table.viewport().setAutoFillBackground(True)
         layout.addWidget(self.table)
 
     def _fit_signal_col_width(self) -> None:
@@ -250,11 +252,26 @@ class ChannelTableWidgetCard(WidgetCardBase):
         self._col_widths[logical_index] = new_size
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
 
+    def _sync_scaled_fonts(self) -> None:
+        self._val_font = _mono_font(scaled_px(12), bold=True)
+        self._unit_font = _mono_font(scaled_px(10), bold=False)
+        self._val_fm_w = max(7.6 * current_ui_scale(), QFontMetricsF(self._val_font).horizontalAdvance("0") * 1.06)
+        self._unit_fm_w = max(6.4 * current_ui_scale(), QFontMetricsF(self._unit_font).horizontalAdvance("m") * 1.06)
+
     def set_theme(self, theme: ThemeTokens) -> None:
         super().set_theme(theme)
+        self._sync_scaled_fonts()
         self._delegate.set_theme(theme)
+        self.table.setStyleSheet(
+            f"QTableWidget {{ border: none; background-color: {theme.surface}; }} "
+            "QTableWidget::item { padding: 0 3px; border: none; }"
+        )
         self._cell_cache.clear()
+        self._col_widths.clear()
+        self._last_headers = ()
+        self._last_row_h = -1
         self._last_refresh_sig = None
+        self._last_refresh_bucket = -1
         self.table.viewport().update()
 
     def _flag_enabled(self, primary: str, *aliases: str) -> bool:
@@ -445,22 +462,21 @@ class ChannelTableWidgetCard(WidgetCardBase):
         if self._cell_cache.get((row, col)) == sig:
             return False
         self._cell_cache[(row, col)] = sig
-        if self._lazy_batch_active and not self._lazy_updates_disabled:
-            self.table.setUpdatesEnabled(False)
-            self._lazy_updates_disabled = True
         item = self._ensure_cell(row, col)
-        item.setText(text)
-        item.setForeground(fg)
-        if font is not None:
+        if item.text() != text:
+            item.setText(text)
+        if item.foreground().color() != fg:
+            item.setForeground(fg)
+        if font is not None and item.font() != font:
             item.setFont(font)
-        if align is not None:
+        if align is not None and item.textAlignment() != int(align):
             item.setTextAlignment(align)
         if alert is not None and col == 0:
             self._delegate.set_row_alert(row, alert)
         # Grow auto-sized non-label columns lazily unless the user manually resized them.
         if col > 0 and text and col not in self._user_resized_cols:
             char_w = self._val_fm_w if font is self._val_font else self._unit_fm_w
-            needed = min(132, int(math.ceil(len(text) * char_w)) + 10)
+            needed = min(scaled_px(140), int(math.ceil(len(text) * char_w)) + scaled_px(16))
             cur_w = self._col_widths.get(col, 0)
             if needed > cur_w:
                 self._col_widths[col] = needed
@@ -482,6 +498,9 @@ class ChannelTableWidgetCard(WidgetCardBase):
 
         now = time.monotonic()
         data_epoch = getattr(ctx.controller, "data_epoch", 0)
+        player = getattr(ctx.controller, "player", None)
+        replay_playing = bool(ctx.replay_active and player is not None and player.playing)
+        streaming = (not ctx.replay_active) or replay_playing
         cfg_sig = (
             self.spec.ids,
             paired,
@@ -490,13 +509,17 @@ class ChannelTableWidgetCard(WidgetCardBase):
             show_spark,
             ctx.active_page_id,
             ctx.theme.name,
+            round(current_ui_scale(), 2),
             data_epoch,
             self.body.height(),
+            player.position if (ctx.replay_active and player is not None and not replay_playing) else None,
         )
         cfg_changed = cfg_sig != self._last_refresh_sig
-        if not cfg_changed and (now - self._last_refresh_at) < 0.05:
+        bucket = int(now * 5.0)
+        if not cfg_changed and streaming and bucket == self._last_refresh_bucket:
             return
         self._last_refresh_sig = cfg_sig
+        self._last_refresh_bucket = bucket
         self._last_refresh_at = now
 
         headers_list = ["Signal"]
@@ -523,7 +546,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
             or (now - self._last_stats_at) >= STATS_CACHE_SECONDS
         ):
             self._stats_cache = ctx.controller.range_stats(self.spec.ids, window_seconds=30.0)
-            self._last_stats_at = now - self._phase_offset if self._last_stats_at < 0 else now
+            self._last_stats_at = now
 
         spark_series_map: dict[str, tuple[float | None, ...]] = {}
         if show_spark and self.spec.ids:
@@ -544,7 +567,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
                     self.spec.ids, window_seconds=30.0, max_points=48
                 )
                 self._last_spark_sig = sp_sig_key
-                self._last_spark_at = now - self._phase_offset if self._last_spark_at < 0 else now
+                self._last_spark_at = now
             spark_series_map = self._spark_cache
         else:
             self._spark_cache = {}
@@ -556,9 +579,11 @@ class ChannelTableWidgetCard(WidgetCardBase):
             self._cell_cache.clear()
             self._delegate.clear_row_state()
 
-        avail_h = max(60, self.body.height() - (20 if show_header else 0) - 2)
+        avail_h = max(60, self.body.height() - (scaled_px(20) if show_header else 0) - 2)
         if rows_plan:
-            row_h = max(18, min(25, avail_h // len(rows_plan)))
+            min_rh = scaled_px(18)
+            max_rh = scaled_px(26)
+            row_h = max(min_rh, min(max_rh, avail_h // len(rows_plan)))
             if row_h != self._last_row_h:
                 self._last_row_h = row_h
                 self.table.verticalHeader().setDefaultSectionSize(row_h)

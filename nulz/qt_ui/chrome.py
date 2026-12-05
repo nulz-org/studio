@@ -108,6 +108,8 @@ class ProtocolFooter(QFrame):
         self._expanded = False
         self._last_badge_html: str = ""
         self._last_meta_html: str = ""
+        self._last_meta_update_mono: float = 0.0
+        self._last_meta_static_sig: tuple | None = None
         self._last_health_text: str = ""
         self._last_health_update_mono: float = 0.0
 
@@ -163,6 +165,7 @@ class ProtocolFooter(QFrame):
         self._theme = theme
         self._last_badge_html = ""
         self._last_meta_html = ""
+        self._last_meta_static_sig = None
         fs = scaled_px(10)
         self._sep.setStyleSheet(f"background-color: {theme.line}; border: none;")
         self._sep.setFixedSize(1, scaled_px(13))
@@ -228,6 +231,30 @@ class ProtocolFooter(QFrame):
         if badge_html != self._last_badge_html:
             self._last_badge_html = badge_html
             self.status_badge.setText(badge_html)
+
+        now_mono = time.monotonic()
+        static_sig = (
+            t.name,
+            short,
+            source_short,
+            can_id,
+            ui_rate,
+            page_label,
+            profile_id,
+            profile_crc,
+            in_replay,
+            demo,
+            view.source_active,
+            view.status.label,
+        )
+        if (
+            static_sig == self._last_meta_static_sig
+            and self._last_meta_html
+            and (now_mono - self._last_meta_update_mono) < 0.25
+        ):
+            return
+        self._last_meta_static_sig = static_sig
+        self._last_meta_update_mono = now_mono
 
         sep = f'<span style="color:{t.muted};"> \u00b7 </span>'
         prof_part = (
@@ -430,7 +457,7 @@ class FpsOverlay(QWidget):
                 self._fps = (len(self._tick_stamps) - 1) / span
         if self._frame_times_ms:
             self._avg_ms = sum(self._frame_times_ms) / len(self._frame_times_ms)
-        if self.isVisible() and (mode_changed or (now - self._last_repaint >= 0.08)):
+        if self.isVisible() and (mode_changed or (now - self._last_repaint >= 0.125)):
             self._last_repaint = now
             self.update()
 

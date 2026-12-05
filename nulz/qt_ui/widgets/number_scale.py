@@ -7,11 +7,16 @@ import math
 import time
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_FONT_FAMILIES, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import (
+    DARK_THEME,
+    MONO_FONT_FAMILIES,
+    ThemeTokens,
+    current_ui_scale,
+)
 from tools.can_dashboard.workspace import WidgetSpec
 
 
@@ -44,6 +49,7 @@ class _NumberScaleCanvas(QWidget):
 
     def __init__(self, *, mode: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self._mode = mode  # "number" | "scale"
         self._theme: ThemeTokens = DARK_THEME
         self._value_text: str = "--"
@@ -60,10 +66,13 @@ class _NumberScaleCanvas(QWidget):
         self._seen_max: float | None = None
         self._font_px: int = 22
         self._last_render_sig: tuple | None = None
+        self._spark_pixmap: QPixmap | None = None
+        self._spark_key: tuple | None = None
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
         self._last_render_sig = None
+        self._spark_key = None
         self.update()
 
     def set_data(
@@ -117,6 +126,7 @@ class _NumberScaleCanvas(QWidget):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._last_render_sig = None
+        self._spark_key = None
 
     def _fit_font_px(self, w: int, h: int, has_footer: bool) -> int:
         top_h = h * (0.56 if has_footer else 0.88)
@@ -133,6 +143,7 @@ class _NumberScaleCanvas(QWidget):
         painter = QPainter(self)
         t = self._theme
         w, h = self.width(), self.height()
+        painter.fillRect(self.rect(), QColor(t.cell))
         if w <= 4 or h <= 4:
             painter.end()
             return
@@ -213,45 +224,75 @@ class _NumberScaleCanvas(QWidget):
     def _paint_sparkline(self, painter: QPainter, area: QRectF) -> None:
         t = self._theme
         series = self._series
-        lo = math.inf
-        hi = -math.inf
-        cnt = 0
-        for v in series:
-            if v is not None and v == v:
-                if v < lo:
-                    lo = v
-                if v > hi:
-                    hi = v
-                cnt += 1
-        if cnt < 2:
-            painter.setPen(QPen(QColor(t.thin), 0.8))
-            painter.drawLine(
-                QPointF(area.left(), area.bottom() - 2.0),
-                QPointF(area.right(), area.bottom() - 2.0),
-            )
-            return
-        span = (hi - lo) if hi > lo else 1.0
-        stroke = 1.7 if self.height() >= 100 else 1.4
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(QPen(QColor(t.red) if self._alert_active else self._color, stroke))
-
-        n = len(series)
-        inv_n = area.width() / max(1, n - 1)
-        inv_span = (area.height() - 3.0) / span
-        left = area.left()
-        bottom = area.bottom() - 1.5
-        pts: list[QPointF] = []
-        append_pt = pts.append
-        for idx, val in enumerate(series):
-            if val is None or val != val:
+        aw = max(1, int(math.ceil(area.width())))
+        ah = max(1, int(math.ceil(area.height())))
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        s_key = (
+            aw,
+            ah,
+            round(dpr, 2),
+            t.name,
+            self._alert_active,
+            self._color.rgba(),
+            id(series),
+            len(series),
+            series[0] if series else None,
+            series[-1] if series else None,
+        )
+        if self._spark_pixmap is None or self._spark_key != s_key:
+            pw = max(1, int(round(aw * dpr)))
+            ph = max(1, int(round(ah * dpr)))
+            pm = self._spark_pixmap
+            if (
+                pm is None
+                or pm.width() != pw
+                or pm.height() != ph
+                or round(pm.devicePixelRatio(), 2) != round(dpr, 2)
+            ):
+                pm = QPixmap(pw, ph)
+                pm.setDevicePixelRatio(dpr)
+            pm.fill(Qt.GlobalColor.transparent)
+            sp = QPainter(pm)
+            lo = math.inf
+            hi = -math.inf
+            cnt = 0
+            for v in series:
+                if v is not None and v == v:
+                    if v < lo:
+                        lo = v
+                    if v > hi:
+                        hi = v
+                    cnt += 1
+            if cnt < 2:
+                sp.setPen(QPen(QColor(t.thin), 0.8))
+                sp.drawLine(QPointF(0.0, ah - 2.0), QPointF(float(aw), ah - 2.0))
+            else:
+                span = (hi - lo) if hi > lo else 1.0
+                stroke = 1.6 if self.height() >= 100 else 1.35
+                sp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                pen = QPen(QColor(t.red) if self._alert_active else self._color, stroke)
+                pen.setJoinStyle(Qt.PenJoinStyle.BevelJoin)
+                pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+                sp.setPen(pen)
+                n = len(series)
+                inv_n = aw / max(1, n - 1)
+                inv_span = max(1.0, ah - 3.0) / span
+                bottom = ah - 1.5
+                pts: list[QPointF] = []
+                append_pt = pts.append
+                for idx, val in enumerate(series):
+                    if val is None or val != val:
+                        if len(pts) >= 2:
+                            sp.drawPolyline(QPolygonF(pts))
+                        pts.clear()
+                        continue
+                    append_pt(QPointF(idx * inv_n, bottom - (val - lo) * inv_span))
                 if len(pts) >= 2:
-                    painter.drawPolyline(QPolygonF(pts))
-                pts.clear()
-                continue
-            append_pt(QPointF(left + idx * inv_n, bottom - (val - lo) * inv_span))
-        if len(pts) >= 2:
-            painter.drawPolyline(QPolygonF(pts))
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+                    sp.drawPolyline(QPolygonF(pts))
+            sp.end()
+            self._spark_pixmap = pm
+            self._spark_key = s_key
+        painter.drawPixmap(QPointF(area.left(), area.top()), self._spark_pixmap)
 
     def _paint_scale(self, painter: QPainter, area: QRectF) -> None:
         t = self._theme
@@ -287,6 +328,8 @@ class NumberWidgetCard(WidgetCardBase):
         super().__init__(spec, parent)
         self._last_spark_key: tuple | None = None
         self._last_spark_at: float = -1.0
+        self._last_refresh_bucket: int = -1
+        self._last_cfg_sig: tuple | None = None
         self._cached_series: tuple[float | None, ...] = ()
         layout = QVBoxLayout(self.body)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -295,6 +338,7 @@ class NumberWidgetCard(WidgetCardBase):
 
     def set_theme(self, theme: ThemeTokens) -> None:
         super().set_theme(theme)
+        self._last_cfg_sig = None
         self._canvas.set_theme(theme)
 
     def extra_menu_actions(self, menu: QMenu) -> None:
@@ -318,6 +362,27 @@ class NumberWidgetCard(WidgetCardBase):
         alert = self.evaluate_alerts(ctx)
         self.set_alert_active(alert)
         key = self.spec.ids[0] if self.spec.ids else ""
+        player = getattr(ctx.controller, "player", None)
+        replay_playing = bool(ctx.replay_active and player is not None and player.playing)
+        streaming = (not ctx.replay_active) or replay_playing
+        data_epoch = getattr(ctx.controller, "data_epoch", 0)
+        cfg_sig = (
+            key,
+            ctx.active_page_id,
+            ctx.theme.name,
+            round(current_ui_scale(), 2),
+            alert,
+            data_epoch,
+            ctx.replay_active,
+            player.position if (ctx.replay_active and player is not None and not replay_playing) else None,
+        )
+        now_mono = time.monotonic()
+        bucket = int(now_mono * 7.5)
+        if streaming and cfg_sig == self._last_cfg_sig and bucket == self._last_refresh_bucket:
+            return
+        self._last_cfg_sig = cfg_sig
+        self._last_refresh_bucket = bucket
+
         spec = ctx.catalog.get(key) if ctx.catalog is not None else None
         inactive = (
             ctx.catalog.inactive_dynamic_page(key, ctx.active_page_id)
@@ -339,19 +404,16 @@ class NumberWidgetCard(WidgetCardBase):
         series: tuple[float | None, ...] = ()
         if show_spark and key and inactive is None:
             hist_ver = getattr(ctx.controller.history, "version", None)
-            player = getattr(ctx.controller, "player", None)
             replay_pos = player.position if (ctx.replay_active and player is not None) else None
-            replay_playing = bool(ctx.replay_active and player is not None and player.playing)
             spark_key = (key, hist_ver, replay_pos, ctx.replay_active)
-            now_mono = time.monotonic()
             due = (
                 (ctx.replay_active and not replay_playing)
                 or self._last_spark_key is None
                 or self._last_spark_key[0] != key
-                or (now_mono - self._last_spark_at) >= 0.08
+                or (now_mono - self._last_spark_at) >= 0.10
             )
             if (hist_ver is None or spark_key != self._last_spark_key) and due:
-                win = ctx.controller.series_window((key,), window_seconds=30.0, max_points=80)
+                win = ctx.controller.series_window((key,), window_seconds=30.0, max_points=64)
                 self._cached_series = win.series.get(key, ())
                 self._last_spark_key = spark_key
                 self._last_spark_at = now_mono
@@ -375,6 +437,8 @@ class ScaleWidgetCard(WidgetCardBase):
 
     def __init__(self, spec: WidgetSpec, parent: QWidget | None = None) -> None:
         super().__init__(spec, parent)
+        self._last_refresh_bucket: int = -1
+        self._last_cfg_sig: tuple | None = None
         layout = QVBoxLayout(self.body)
         layout.setContentsMargins(0, 0, 0, 0)
         self._canvas = _NumberScaleCanvas(mode="scale", parent=self.body)
@@ -382,6 +446,7 @@ class ScaleWidgetCard(WidgetCardBase):
 
     def set_theme(self, theme: ThemeTokens) -> None:
         super().set_theme(theme)
+        self._last_cfg_sig = None
         self._canvas.set_theme(theme)
 
     def extra_menu_actions(self, menu: QMenu) -> None:
@@ -405,6 +470,26 @@ class ScaleWidgetCard(WidgetCardBase):
         alert = self.evaluate_alerts(ctx)
         self.set_alert_active(alert)
         key = self.spec.ids[0] if self.spec.ids else ""
+        player = getattr(ctx.controller, "player", None)
+        replay_playing = bool(ctx.replay_active and player is not None and player.playing)
+        streaming = (not ctx.replay_active) or replay_playing
+        data_epoch = getattr(ctx.controller, "data_epoch", 0)
+        cfg_sig = (
+            key,
+            ctx.active_page_id,
+            ctx.theme.name,
+            round(current_ui_scale(), 2),
+            alert,
+            data_epoch,
+            ctx.replay_active,
+            player.position if (ctx.replay_active and player is not None and not replay_playing) else None,
+        )
+        now_mono = time.monotonic()
+        bucket = int(now_mono * 7.5)
+        if streaming and cfg_sig == self._last_cfg_sig and bucket == self._last_refresh_bucket:
+            return
+        self._last_cfg_sig = cfg_sig
+        self._last_refresh_bucket = bucket
         spec = ctx.catalog.get(key) if ctx.catalog is not None else None
         inactive = (
             ctx.catalog.inactive_dynamic_page(key, ctx.active_page_id)

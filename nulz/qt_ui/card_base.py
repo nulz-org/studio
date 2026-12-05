@@ -10,6 +10,7 @@ from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
     QDropEvent,
+    QFont,
     QMouseEvent,
     QPainter,
     QPen,
@@ -31,7 +32,13 @@ from tools.can_dashboard.channels import ChannelCatalog, eval_alert_rule
 from tools.can_dashboard.extensions import WidgetRegistry, default_widget_registry
 from tools.can_dashboard.qt_ui.docks import CHANNEL_MIME_TYPE
 from tools.can_dashboard.qt_ui.icons import render_icon
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
+from tools.can_dashboard.qt_ui.theme import (
+    DARK_THEME,
+    MONO_FONT_FAMILIES,
+    ThemeTokens,
+    current_ui_scale,
+    scaled_px,
+)
 from tools.can_dashboard.workspace import GRID_COLS, WidgetSpec
 
 GRID_MIN_COLS = GRID_COLS
@@ -67,6 +74,9 @@ class _EdgeResizeHandle(QWidget):
         self._active = False
         self.setCursor(self._CURSORS[edge])
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+
+    def paintEvent(self, _event) -> None:
+        return
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -230,6 +240,8 @@ class WidgetCardBase(QFrame):
             edge: _EdgeResizeHandle(self, edge)
             for edge in ("l", "r", "t", "b", "tl", "tr", "bl", "br")
         }
+        for _h in self._resize_handles.values():
+            _h.hide()
         self._grip = self._resize_handles["br"]
         self._grip.setToolTip("Drag any edge or corner to resize widget")
 
@@ -247,25 +259,45 @@ class WidgetCardBase(QFrame):
                 if self._alert_active
                 else (self._title_accent or self._theme.cyan)
             )
-            self._title_label.setStyleSheet(
-                f"color: {color}; font-family: {MONO_CSS}; "
-                f"font-size: {scaled_px(10)}px; font-weight: 600; letter-spacing: 0.4px;"
-            )
+            font = QFont(MONO_FONT_FAMILIES[0])
+            font.setStyleHint(QFont.StyleHint.Monospace)
+            font.setPixelSize(scaled_px(10))
+            font.setWeight(QFont.Weight.DemiBold)
+            font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.4)
+            self._title_label.setFont(font)
             self._title_label.set_text_color(color)
         else:
             color = self._theme.red if self._alert_active else self._theme.text
-            self._title_label.setStyleSheet(
-                f"color: {color}; font-size: {scaled_px(13)}px; font-weight: 700; padding: 0; margin: 0;"
-            )
+            font = QFont(self.font())
+            font.setPixelSize(scaled_px(13))
+            font.setWeight(QFont.Weight.Bold)
+            self._title_label.setFont(font)
             self._title_label.set_text_color(color)
-        self._menu_btn.setIcon(render_icon("ellipsis", self._theme.muted, scaled_px(14)))
+        ico_menu = scaled_px(14)
+        self._menu_btn.setFixedSize(scaled_px(20), scaled_px(18))
+        self._menu_btn.setIconSize(QSize(ico_menu, ico_menu))
+        self._menu_btn.setIcon(render_icon("ellipsis", self._theme.muted, ico_menu))
         if self._close_btn is not None:
-            self._close_btn.setIcon(render_icon("close", self._theme.muted, scaled_px(11)))
+            ico_close = scaled_px(11)
+            self._close_btn.setFixedSize(scaled_px(18), scaled_px(18))
+            self._close_btn.setIconSize(QSize(ico_close, ico_close))
+            self._close_btn.setIcon(render_icon("close", self._theme.muted, ico_close))
+
+    def _update_title_color_only(self) -> None:
+        if self._is_compact:
+            color = (
+                self._theme.red
+                if self._alert_active
+                else (self._title_accent or self._theme.cyan)
+            )
+        else:
+            color = self._theme.red if self._alert_active else self._theme.text
+        self._title_label.set_text_color(color)
 
     def set_title_color(self, color_hex: str | None) -> None:
         if color_hex != self._title_accent:
             self._title_accent = color_hex
-            self._apply_title_style()
+            self._update_title_color_only()
 
     def update_spec(self, spec: WidgetSpec) -> None:
         self.spec = spec
@@ -291,7 +323,7 @@ class WidgetCardBase(QFrame):
         self.setProperty("alert", "true" if active else "false")
         self.style().unpolish(self)
         self.style().polish(self)
-        self._apply_title_style()
+        self._update_title_color_only()
 
     def evaluate_alerts(self, ctx: WidgetRenderContext) -> bool:
         alerts = self.spec.alerts
@@ -355,6 +387,24 @@ class WidgetCardBase(QFrame):
         self._resize_handles["br"].setGeometry(max(0, w - c), max(0, h - c), c, c)
         for handle in self._resize_handles.values():
             handle.raise_()
+
+    def _set_resize_handles_visible(self, visible: bool) -> None:
+        for handle in self._resize_handles.values():
+            if visible:
+                if not handle.isVisible():
+                    handle.show()
+                    handle.raise_()
+            elif not handle._active and handle.isVisible():
+                handle.hide()
+
+    def enterEvent(self, event) -> None:
+        super().enterEvent(event)
+        self._set_resize_handles_visible(True)
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        if not any(h._active for h in self._resize_handles.values()):
+            self._set_resize_handles_visible(False)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         """Keep wheel scroll isolated inside cards that own scrollable content."""

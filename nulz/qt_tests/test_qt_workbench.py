@@ -396,6 +396,67 @@ class QtWorkbenchShellTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr + result.stdout)
 
+    def test_tab_overflow_scale_invariance_settings_noop_and_icns_chunks(self) -> None:
+        from tools.can_dashboard.qt_ui.icons import build_icns_bytes, render_app_icon_png
+        from tools.can_dashboard.workspace import TabSpec, Workspace
+
+        # ICNS container must use PNG-native OSTypes (no legacy icp4/icp5/icp6).
+        pngs = {sz: render_app_icon_png(sz) for sz in (32, 64, 128, 256, 512, 1024)}
+        icns_raw = build_icns_bytes(pngs)
+        self.assertTrue(icns_raw.startswith(b"icns"))
+        for expected_tag in (b"ic11", b"ic12", b"ic07", b"ic13", b"ic08", b"ic14", b"ic09", b"ic10"):
+            self.assertIn(expected_tag, icns_raw)
+        for legacy_tag in (b"icp4", b"icp5", b"icp6"):
+            self.assertNotIn(legacy_tag, icns_raw)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            win = DashboardMainWindow(_make_plan(settings_path))
+            try:
+                many_tabs = tuple(
+                    TabSpec(id=f"tab-{i}", name=f"Long Tuning Tab Number {i}", widgets=())
+                    for i in range(12)
+                )
+                ws = Workspace(
+                    version=win.workspace.version,
+                    tabs=many_tabs,
+                    active_tab_id=many_tabs[0].id,
+                    virtuals=(),
+                    colors={},
+                    color_mode=win.workspace.color_mode,
+                )
+                win.commit_workspace(ws)
+                win.resize(1100, 720)
+                win.show()
+                self.app.processEvents()
+                w0, h0 = win.width(), win.height()
+
+                for th, sc in (("dark", 1.25), ("day", 1.4), ("day", 1.0), ("dark", 1.0)):
+                    win.apply_theme_name(th, ui_scale=sc)
+                    self.app.processEvents()
+                    self.assertEqual((win.width(), win.height()), (w0, h0))
+
+                # Unchanged SettingsDialog cancel must not trigger redundant preview callbacks.
+                preview_calls: list[tuple[str, float]] = []
+                dlg = SettingsDialog(
+                    theme="dark",
+                    ui_scale=1.0,
+                    channel="PCAN_USBBUS1",
+                    can_id=0x6F0,
+                    ack=True,
+                    demo=False,
+                    autostart=False,
+                    record_trc=False,
+                    on_preview_appearance=lambda th, sc: preview_calls.append((th, sc)),
+                    parent=win,
+                )
+                dlg.reject()
+                self.assertEqual(preview_calls, [])
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import textwrap
+import time
 from typing import Callable
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, Signal
@@ -26,7 +27,13 @@ from tools.can_dashboard.qt_ui.rom.dialogs import AxisSetupDialog, PclinkMathDia
 from tools.can_dashboard.qt_ui.rom.heatmap import heatmap_color, rom_mono_font, set_tb_active
 from tools.can_dashboard.qt_ui.rom.help_popover import show_help_popover
 from tools.can_dashboard.qt_ui.rom.table_canvas import _RomTableCanvas
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
+from tools.can_dashboard.qt_ui.theme import (
+    DARK_THEME,
+    MONO_CSS,
+    ThemeTokens,
+    current_ui_scale,
+    scaled_px,
+)
 from tools.can_dashboard.rom.defs import ScalingDef
 from tools.can_dashboard.rom.engine import RomSession
 from tools.can_dashboard.rom.ops import TableViewMode
@@ -1155,6 +1162,72 @@ class Rom3DWidgetCard(WidgetCardBase):
         except KeyError:
             return
         tracker = self._get_tracker()
+        vm = self.table_canvas._view_mode
+        mod_n = len(session._modified_cells_cached(tbl.id))
+        sig = (id(session), session.revision, t.name, round(current_ui_scale(), 2), vm, mod_n)
+        if sig != self._last_meta_sig:
+            self._last_meta_sig = sig
+            unit = tbl.scaling.units if tbl.scaling else ""
+            self.unit_label.setText(unit)
+
+            if not (self.spec.title or "").strip():
+                self._title_label.setText(tbl.name)
+                self._title_label.setToolTip(tbl.name)
+
+            cap_l = f"{tbl.name} ({unit})" if unit else tbl.name
+            x_name = tbl.x_axis.name if tbl.x_axis else ""
+            if tbl.x_axis and tbl.x_axis.scaling.units:
+                x_name = f"{x_name} ({tbl.x_axis.scaling.units})"
+            self._cap_left.setText(cap_l)
+            self._cap_right.setText(x_name)
+
+            # Populate table & X-axis (?) click tooltips (wrapped cleanly, click-only).
+            tbl_parts = [f"{tbl.name} ({tbl.rows}x{tbl.cols} {tbl.storage_type})"]
+            if isinstance(tbl.address, int):
+                tbl_parts.append(f"ROM 0x{tbl.address:06X}" + (f" \u00b7 Unit: {unit}" if unit else ""))
+            if tbl.description:
+                tbl_parts.append(textwrap.fill(tbl.description, width=64))
+            self._table_help_text = "\n".join(tbl_parts)
+            self._title_help_btn.setToolTip("")
+            self._title_help_btn.setAccessibleDescription(self._table_help_text)
+            self._title_help_btn.show()
+
+            if tbl.x_axis is not None:
+                ax = tbl.x_axis
+                x_parts = [f"X Axis: {ax.name}" + (f" ({ax.scaling.units})" if ax.scaling.units else "")]
+                ax_desc = getattr(ax, "description", "")
+                if ax_desc:
+                    x_parts.append(textwrap.fill(ax_desc, width=64))
+                if ax.address is not None:
+                    x_parts.append(f"ROM 0x{ax.address:06X} \u00b7 {ax.length} breakpoints ({ax.storage_type})")
+                else:
+                    x_parts.append(f"Static axis \u00b7 {ax.length} breakpoints")
+                if tracker.session is session:
+                    b = tracker.binding_for(tbl.id)
+                    if b.x_channel:
+                        x_parts.append(f"Live channel: {b.x_channel}")
+                self._x_axis_help_text = "\n".join(x_parts)
+                self._x_help_btn.setToolTip("")
+                self._x_help_btn.setAccessibleDescription(self._x_axis_help_text)
+                self._x_help_btn.show()
+            else:
+                self._x_axis_help_text = ""
+                self._x_help_btn.hide()
+            self._sync_table_canvas_size()
+
+            if vm != "current":
+                pill_txt = {"compare": "CMP", "delta": "DELTA", "pct_diff": "%DIFF"}.get(vm, vm)
+                self.cmp_pill.setText(pill_txt)
+                self.cmp_pill.show()
+            else:
+                self.cmp_pill.hide()
+
+            if mod_n > 0:
+                self.dirty_label.setText(f"*{mod_n}")
+                self.dirty_label.show()
+            else:
+                self.dirty_label.hide()
+
         live_txt = ""
         if tracker.session is session:
             try:
@@ -1164,86 +1237,9 @@ class Rom3DWidgetCard(WidgetCardBase):
                     live_txt = f"{st.x_val:.0f}{yv} -> {st.interpolated_output:.1f}"
             except KeyError:
                 pass
-        vm = self.table_canvas._view_mode
-        mod_n = len(session._modified_cells_cached(tbl.id))
-        sig = (id(session), session.revision, t.name, vm, mod_n, live_txt)
-        if sig == self._last_meta_sig:
-            return
-        self._last_meta_sig = sig
-
-        unit = tbl.scaling.units if tbl.scaling else ""
-        self.unit_label.setText(unit)
-        self.unit_label.setStyleSheet(f"color: {t.muted}; font-family: {MONO_CSS}; font-size: 10px;")
-
-        if not (self.spec.title or "").strip():
-            self._title_label.setText(tbl.name)
-            self._title_label.setToolTip(tbl.name)
-
-        cap_l = f"{tbl.name} ({unit})" if unit else tbl.name
-        x_name = tbl.x_axis.name if tbl.x_axis else ""
-        if tbl.x_axis and tbl.x_axis.scaling.units:
-            x_name = f"{x_name} ({tbl.x_axis.scaling.units})"
-        self._cap_left.setText(cap_l)
-        self._cap_right.setText(x_name)
-
-        # Populate table & X-axis (?) click tooltips (wrapped cleanly, click-only).
-        tbl_parts = [f"{tbl.name} ({tbl.rows}x{tbl.cols} {tbl.storage_type})"]
-        if isinstance(tbl.address, int):
-            tbl_parts.append(f"ROM 0x{tbl.address:06X}" + (f" \u00b7 Unit: {unit}" if unit else ""))
-        if tbl.description:
-            tbl_parts.append(textwrap.fill(tbl.description, width=64))
-        self._table_help_text = "\n".join(tbl_parts)
-        self._title_help_btn.setToolTip("")
-        self._title_help_btn.setAccessibleDescription(self._table_help_text)
-        self._title_help_btn.show()
-
-        if tbl.x_axis is not None:
-            ax = tbl.x_axis
-            x_parts = [f"X Axis: {ax.name}" + (f" ({ax.scaling.units})" if ax.scaling.units else "")]
-            ax_desc = getattr(ax, "description", "")
-            if ax_desc:
-                x_parts.append(textwrap.fill(ax_desc, width=64))
-            if ax.address is not None:
-                x_parts.append(f"ROM 0x{ax.address:06X} \u00b7 {ax.length} breakpoints ({ax.storage_type})")
-            else:
-                x_parts.append(f"Static axis \u00b7 {ax.length} breakpoints")
-            if tracker.session is session:
-                b = tracker.binding_for(tbl.id)
-                if b.x_channel:
-                    x_parts.append(f"Live channel: {b.x_channel}")
-            self._x_axis_help_text = "\n".join(x_parts)
-            self._x_help_btn.setToolTip("")
-            self._x_help_btn.setAccessibleDescription(self._x_axis_help_text)
-            self._x_help_btn.show()
-        else:
-            self._x_axis_help_text = ""
-            self._x_help_btn.hide()
-        self._sync_table_canvas_size()
-
-        if vm != "current":
-            pill_txt = {"compare": "CMP", "delta": "DELTA", "pct_diff": "%DIFF"}.get(vm, vm)
-            self.cmp_pill.setText(pill_txt)
-            self.cmp_pill.setStyleSheet(
-                f"color: {t.amber}; border: 1px solid {t.amber}; border-radius: 2px; "
-                f"padding: 0 4px; font-family: {MONO_CSS}; font-size: 9px; font-weight: 700;"
-            )
-            self.cmp_pill.show()
-        else:
-            self.cmp_pill.hide()
-
-        if mod_n > 0:
-            self.dirty_label.setText(f"*{mod_n}")
-            self.dirty_label.setStyleSheet(
-                f"color: {t.amber}; font-family: {MONO_CSS}; font-size: 10px; font-weight: 700;"
-            )
-            self.dirty_label.show()
-        else:
-            self.dirty_label.hide()
-
-        self.live_readout.setText(live_txt)
-        self.live_readout.setStyleSheet(
-            f"color: {t.cyan}; font-family: {MONO_CSS}; font-size: 10px; font-weight: 600;"
-        )
+        if live_txt != getattr(self, "_last_live_txt", None):
+            self._last_live_txt = live_txt
+            self.live_readout.setText(live_txt)
 
     def open_math_dialog(self, initial_text: str = "") -> None:
         session = self._get_session()
@@ -1280,6 +1276,19 @@ class Rom3DWidgetCard(WidgetCardBase):
         cap_style = f"color: {theme.soft}; font-family: {MONO_CSS}; font-size: {scaled_px(10)}px; border: none; background: transparent;"
         self._cap_left.setStyleSheet(cap_style)
         self._cap_right.setStyleSheet(cap_style)
+        fs10 = scaled_px(10)
+        fs9 = scaled_px(9)
+        self.unit_label.setStyleSheet(f"color: {theme.muted}; font-family: {MONO_CSS}; font-size: {fs10}px;")
+        self.cmp_pill.setStyleSheet(
+            f"color: {theme.amber}; border: 1px solid {theme.amber}; border-radius: 2px; "
+            f"padding: 0 4px; font-family: {MONO_CSS}; font-size: {fs9}px; font-weight: 700;"
+        )
+        self.dirty_label.setStyleSheet(
+            f"color: {theme.amber}; font-family: {MONO_CSS}; font-size: {fs10}px; font-weight: 700;"
+        )
+        self.live_readout.setStyleSheet(
+            f"color: {theme.cyan}; font-family: {MONO_CSS}; font-size: {fs10}px; font-weight: 600;"
+        )
         btn_s = scaled_px(16)
         self._title_help_btn.setFixedSize(btn_s, btn_s)
         self._x_help_btn.setFixedSize(btn_s, btn_s)
@@ -1289,6 +1298,7 @@ class Rom3DWidgetCard(WidgetCardBase):
         self.table_canvas.set_theme(theme)
         self.surface_canvas.set_theme(theme)
         self._last_meta_sig = None
+        self._last_render_sig = None
         self._update_meta()
 
     def refresh(self, ctx: WidgetRenderContext) -> None:
@@ -1297,22 +1307,44 @@ class Rom3DWidgetCard(WidgetCardBase):
 
     def render_tick(self, ctx: WidgetRenderContext) -> None:
         self._ensure_watched()
-        self._update_meta()
         session = self._get_session()
         rev = session.revision if session is not None else -1
-        hist_ver = getattr(ctx.controller.history, "version", 0)
-        groups = getattr(ctx.controller, "last_ui_group", 0)
-        sig = (
+        static_sig = (
             id(session) if session is not None else 0,
             rev,
             self.stack.currentIndex(),
             self._table_id,
             ctx.theme.name,
-            hist_ver,
-            groups,
+            round(current_ui_scale(), 2),
             ctx.controller.data_epoch,
             self.table_canvas._view_mode,
         )
+        player = getattr(ctx.controller, "player", None)
+        replay_playing = bool(ctx.replay_active and player is not None and player.playing)
+        streaming = (not ctx.replay_active) or replay_playing
+        bucket = int(time.monotonic() * 10.0)
+        static_changed = static_sig != getattr(self, "_last_static_sig", None)
+        if not static_changed and streaming and bucket == getattr(self, "_last_render_bucket", -1):
+            return
+        self._last_static_sig = static_sig
+        self._last_render_bucket = bucket
+        self._update_meta()
+
+        live_sig = None
+        if session is not None and self._table_id:
+            tracker = self._get_tracker()
+            if tracker.session is session:
+                try:
+                    st = tracker.state_for(self._table_id)
+                    if st.x_val is not None or st.y_val is not None:
+                        live_sig = (
+                            round(st.x_val, 2) if st.x_val is not None else None,
+                            round(st.y_val, 2) if st.y_val is not None else None,
+                            len(st.trail),
+                        )
+                except KeyError:
+                    pass
+        sig = (static_sig, live_sig)
         if sig == getattr(self, "_last_render_sig", None):
             return
         self._last_render_sig = sig

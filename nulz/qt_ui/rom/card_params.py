@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from tools.can_dashboard.qt_ui.icons import render_icon
 from tools.can_dashboard.qt_ui.rom.dialogs import RomDiffSummaryDialog
-from tools.can_dashboard.qt_ui.theme import MONO_CSS, ThemeTokens, format_axis_value
+from tools.can_dashboard.qt_ui.theme import MONO_CSS, ThemeTokens, format_axis_value, scaled_px
 from tools.can_dashboard.rom.defs import ScalingDef, TableDef
 from tools.can_dashboard.rom.engine import RomSession
 from tools.can_dashboard.rom.ops import apply_pclink_math
@@ -253,15 +253,16 @@ class RomParamsWidgetCard(WidgetCardBase):
 
     def _on_mod_toggled(self, checked: bool) -> None:
         t = self._theme
+        fs = scaled_px(10)
         if checked:
             self.mod_only_btn.setStyleSheet(
                 f"color: {t.amber}; border: 1px solid {t.amber}; padding: 0 8px; "
-                f"font-family: {MONO_CSS}; font-size: 10px; font-weight: 600;"
+                f"font-family: {MONO_CSS}; font-size: {fs}px; font-weight: 600;"
             )
         else:
             self.mod_only_btn.setStyleSheet(
                 f"color: {t.muted}; padding: 0 8px; "
-                f"font-family: {MONO_CSS}; font-size: 10px; font-weight: 600;"
+                f"font-family: {MONO_CSS}; font-size: {fs}px; font-weight: 600;"
             )
         self.rebuild_list()
 
@@ -273,7 +274,7 @@ class RomParamsWidgetCard(WidgetCardBase):
         self.inspector_label.setStyleSheet(
             f"color: {theme.muted}; background-color: {theme.panel_head}; "
             f"border-top: 1px solid {theme.thin}; padding: 4px 8px; "
-            f"font-family: {MONO_CSS}; font-size: 10px;"
+            f"font-family: {MONO_CSS}; font-size: {scaled_px(10)}px;"
         )
         self._on_mod_toggled(self.mod_only_btn.isChecked())
 

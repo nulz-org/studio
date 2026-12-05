@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from tools.can_dashboard.qt_ui.icons import render_icon
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
 from tools.can_dashboard.rom.engine import RomSession
 
 ROM_TABLE_MIME_TYPE = "application/x-vq-rom-table-id"
@@ -284,31 +284,43 @@ class RomCalibrationTreeDock(QFrame):
 
     def _on_mod_toggled(self, checked: bool) -> None:
         t = self._theme
+        h = scaled_px(24)
+        fs = scaled_px(11)
         if checked:
             self.modified_only_btn.setStyleSheet(
                 f"color: {t.amber}; border: 1px solid {t.amber}; padding: 0px 8px; "
-                f"min-height: 24px; max-height: 24px; "
-                f"font-family: {MONO_CSS}; font-size: 11px; font-weight: 600;"
+                f"min-height: {h}px; max-height: {h}px; "
+                f"font-family: {MONO_CSS}; font-size: {fs}px; font-weight: 600;"
             )
         else:
             self.modified_only_btn.setStyleSheet(
                 f"color: {t.muted}; padding: 0px 8px; "
-                f"min-height: 24px; max-height: 24px; "
-                f"font-family: {MONO_CSS}; font-size: 11px; font-weight: 600;"
+                f"min-height: {h}px; max-height: {h}px; "
+                f"font-family: {MONO_CSS}; font-size: {fs}px; font-weight: 600;"
             )
         self.rebuild_tree()
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
-        self.close_btn.setIcon(render_icon("close", theme.soft, 11))
-        self.open_btn.setIcon(render_icon("folderOpen", theme.soft, 13))
-        self.compare_btn.setIcon(render_icon("compare", theme.soft, 13))
-        self.export_btn.setIcon(render_icon("exportUp", theme.soft, 13))
-        self.diff_btn.setIcon(render_icon("diff", theme.soft, 13))
-        self.defs_btn.setIcon(render_icon("defs", theme.soft, 13))
-        self.info_btn.setIcon(render_icon("info", theme.soft, 13))
+        ico11 = scaled_px(11)
+        ico13 = scaled_px(13)
+        btn_h = scaled_px(26)
+        self.close_btn.setIconSize(QSize(ico11, ico11))
+        self.close_btn.setIcon(render_icon("close", theme.soft, ico11))
+        for btn, icon_name in (
+            (self.open_btn, "folderOpen"),
+            (self.compare_btn, "compare"),
+            (self.export_btn, "exportUp"),
+            (self.diff_btn, "diff"),
+            (self.defs_btn, "defs"),
+            (self.info_btn, "info"),
+        ):
+            btn.setFixedHeight(btn_h)
+            btn.setIconSize(QSize(ico13, ico13))
+            btn.setIcon(render_icon(icon_name, theme.soft, ico13))
         self._update_id_badge_style()
         self._on_mod_toggled(self.modified_only_btn.isChecked())
+        self.tree.viewport().update()
 
     def _update_id_badge_style(self) -> None:
         t = self._theme
@@ -317,7 +329,7 @@ class RomCalibrationTreeDock(QFrame):
         border = t.cyan if has_rom else t.line
         self.rom_id_badge.setStyleSheet(
             f"color: {col}; border: 1px solid {border}; border-radius: 3px; "
-            f"padding: 0px 6px; font-family: {MONO_CSS}; font-size: 10px; font-weight: 700;"
+            f"padding: 0px 6px; font-family: {MONO_CSS}; font-size: {scaled_px(10)}px; font-weight: 700;"
         )
 
     def set_pack_summary(self, summary: str) -> None:

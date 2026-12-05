@@ -67,6 +67,7 @@ class _RomTableCanvas(QWidget):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self._get_session = get_session
         self._get_tracker = get_tracker
         self._table_id = table_id

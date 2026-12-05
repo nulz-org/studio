@@ -88,6 +88,7 @@ from tools.can_dashboard.qt_ui.theme import (
     MONO_CSS,
     ThemeTokens,
     apply_theme,
+    current_ui_scale,
     scaled_px,
     theme_tokens,
 )
@@ -180,6 +181,7 @@ class DashboardMainWindow(QMainWindow):
             self._saved_workspace
         )
         self._theme: ThemeTokens = theme_tokens(self.controller.settings.theme)
+        self._applied_appearance: tuple[str, float] | None = None
         self._menu_actions: dict[str, QAction] = {}
         self._extension_menus: list[QMenu] = []
         self._theme_listeners: list[Callable[[ThemeTokens], None]] = []
@@ -266,6 +268,7 @@ class DashboardMainWindow(QMainWindow):
         self.top_bar = QFrame(self)
         self.top_bar.setObjectName("TopBar")
         self.top_bar.setFixedHeight(30)
+        self.top_bar.setMinimumWidth(240)
         top = QHBoxLayout(self.top_bar)
         top.setContentsMargins(10, 2, 10, 2)
         top.setSpacing(4)
@@ -310,6 +313,7 @@ class DashboardMainWindow(QMainWindow):
         self._topbar_ext_anchor_index = top.count()
 
         self.brand_label = QLabel("")
+        self.brand_label.setMaximumWidth(scaled_px(180))
         self.brand_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
         self.brand_label.hide()
         top.addWidget(self.brand_label)
@@ -643,10 +647,31 @@ class DashboardMainWindow(QMainWindow):
                 return True
         return False
 
-    def apply_theme_name(self, name: str, *, ui_scale: float | None = None) -> None:
+    def apply_theme_name(
+        self,
+        name: str,
+        *,
+        ui_scale: float | None = None,
+        force: bool = False,
+    ) -> None:
+        norm_name = dashboard_settings.normalize_theme(name)
+        norm_scale = (
+            dashboard_settings.normalize_ui_scale(ui_scale)
+            if ui_scale is not None
+            else current_ui_scale()
+        )
+        if not force and self._applied_appearance == (norm_name, norm_scale):
+            return
+        self._applied_appearance = (norm_name, norm_scale)
+
+        preserve_geom = (
+            self.isVisible() and not self.isMaximized() and not self.isFullScreen()
+        )
+        prev_geom = self.geometry() if preserve_geom else None
+
         app = QApplication.instance()
         target = app if app is not None else self
-        self._theme = apply_theme(target, name, ui_scale=ui_scale)
+        self._theme = apply_theme(target, norm_name, ui_scale=norm_scale)
         self._apply_chrome_scale()
         self.channel_dock.set_theme(self._theme)
         self.workspace_area.set_theme(self._theme)
@@ -655,13 +680,45 @@ class DashboardMainWindow(QMainWindow):
         self.fps_overlay.set_theme(self._theme)
         self._last_src_badge_html = ""
         self._last_map_badge_html = ""
+        self._last_widget_paint_sig = None
         self._refresh_top_icons(force=True)
         for listener in tuple(self._theme_listeners):
             listener(self._theme)
+        for bar in (self.top_bar, self.tab_bar, self.footer, self.replay_bar):
+            bar.style().unpolish(bar)
+            bar.style().polish(bar)
+            bar.updateGeometry()
+            bar.update()
+        # Immediately refresh active chrome & widgets so idle/paused screens never keep stale styling.
+        if hasattr(self, "_paint_timer"):
+            now = self.controller.clock.monotonic()
+            self._sync_chrome(self.controller.snapshot(now), now)
+            self._paint_active_widgets()
+        if prev_geom is not None:
+            if self.geometry() != prev_geom:
+                self.setGeometry(prev_geom)
+            QTimer.singleShot(
+                0,
+                lambda g=prev_geom: (
+                    self.setGeometry(g)
+                    if (
+                        not self.closed
+                        and self.isVisible()
+                        and not self.isMaximized()
+                        and not self.isFullScreen()
+                        and self.geometry() != g
+                    )
+                    else None
+                ),
+            )
+        cw = self.centralWidget()
+        if cw is not None:
+            cw.update()
 
     def _apply_chrome_scale(self) -> None:
         """Resize fixed top-bar chrome controls cleanly to match the live UI scale."""
         self.top_bar.setFixedHeight(scaled_px(30))
+        self.brand_label.setMaximumWidth(scaled_px(180))
         btn_s = scaled_px(24)
         ico_s = scaled_px(14)
         for btn in (
@@ -776,12 +833,26 @@ class DashboardMainWindow(QMainWindow):
         in_replay = self.controller.player is not None
         replay_playing = bool(in_replay and self.controller.player.playing)
         want_fast = (view.source_active and not in_replay) or replay_playing
-        target_paint_ms = self._active_paint_interval_ms if want_fast else 250
+        app = QApplication.instance()
+        bg_window = (
+            app is not None
+            and app.platformName() != "offscreen"
+            and app.applicationState() != Qt.ApplicationState.ApplicationActive
+        )
+        if self.isMinimized() or not self.isVisible():
+            target_paint_ms = 250
+        elif want_fast:
+            target_paint_ms = max(self._active_paint_interval_ms, 100) if bg_window else self._active_paint_interval_ms
+        else:
+            target_paint_ms = 250
         target_pump_ms = 15 if want_fast else 80
         if self._paint_timer.interval() != target_paint_ms:
             self._paint_timer.setInterval(target_paint_ms)
         if self._pump_timer.interval() != target_pump_ms:
             self._pump_timer.setInterval(target_pump_ms)
+
+        if self.isMinimized():
+            return
 
         rom_plugin = getattr(self, "rom_plugin", None)
         rom_session = getattr(rom_plugin, "session", None)
@@ -793,6 +864,7 @@ class DashboardMainWindow(QMainWindow):
             self.controller.player.position if in_replay else None,
             self._workspace.active_tab_id,
             self._theme.name,
+            round(current_ui_scale(), 2),
             id(self._workspace),
             id(rom_session) if rom_session is not None else 0,
             rom_session.revision if rom_session is not None else -1,
@@ -980,7 +1052,7 @@ class DashboardMainWindow(QMainWindow):
             feed_status=self.controller.feed_status,
             source_short=source_short,
             can_id=self._can_id,
-            ui_rate=dashboard_settings.DEFAULT_UI_RATE,
+            ui_rate=self.controller.settings.ui_rate,
             page_label=page_label,
             profile_id=profile_id,
             profile_crc=profile_crc,

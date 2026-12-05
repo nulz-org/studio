@@ -18,7 +18,9 @@ from tools.can_dashboard.qt_ui.theme import (
     DARK_THEME,
     MONO_FONT_FAMILIES,
     ThemeTokens,
+    current_ui_scale,
     format_axis_value as _fmt_axis_val,
+    scaled_px,
 )
 from tools.can_dashboard.workspace import (
     WidgetSpec,
@@ -56,6 +58,7 @@ class _TimePlotCanvas(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setMouseTracking(True)
         self._theme: ThemeTokens = DARK_THEME
         self._window: SeriesWindow | None = None
@@ -202,6 +205,7 @@ class _TimePlotCanvas(QWidget):
             h,
             round(dpr, 2),
             t.name,
+            round(current_ui_scale(), 2),
             self._panes,
             self._y_mode,
             tuple((k, self._latest.get(k, "")) for p in self._panes for k in p),
@@ -231,14 +235,14 @@ class _TimePlotCanvas(QWidget):
         self._legend_hits = []
 
         pane_count = len(self._panes)
-        bottom_axis_h = 16.0
+        bottom_axis_h = float(scaled_px(16))
         pane_gap = 6.0
-        legend_h = 20.0
+        legend_h = float(scaled_px(20))
         usable_h = max(24.0, h - bottom_axis_h - pane_gap * (pane_count - 1) - 4.0)
         pane_total_h = usable_h / pane_count
-        font_axis = _mono_font(10, bold=False)
-        font_leg = _mono_font(11, bold=False)
-        font_leg_val = _mono_font(11, bold=True)
+        font_axis = _mono_font(scaled_px(10), bold=False)
+        font_leg = _mono_font(scaled_px(11), bold=False)
+        font_leg_val = _mono_font(scaled_px(11), bold=True)
 
         # Precompute per-pane bounds and dynamic left/right axis gutters so ticks never clip.
         pane_bounds_list: list[dict[str, tuple[float, float]]] = []
@@ -416,8 +420,8 @@ class _TimePlotCanvas(QWidget):
                             _fmt_axis_val(val, r_span),
                         )
 
-            # Draw traces using pixel-column min/max decimation and fast QPolygonF polylines.
-            max_pts = max(32, int(p_w))
+            # Draw traces using bounded min/max decimation and fast BevelJoin polylines.
+            max_pts = max(32, min(420, int(p_w * 0.5)))
             t0_win = win.t_start
             dt_win = win.t_end - t0_win
             inv_dt = (p_w / dt_win) if dt_win > 0.0 else 0.0
@@ -444,7 +448,10 @@ class _TimePlotCanvas(QWidget):
                     self._dec_cache[dec_key] = cached_dec
                 dec_t, dec_v = cached_dec
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                painter.setPen(QPen(self._colors.get(key, cyan_col), 1.6))
+                trace_pen = QPen(self._colors.get(key, cyan_col), 1.45)
+                trace_pen.setJoinStyle(Qt.PenJoinStyle.BevelJoin)
+                trace_pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+                painter.setPen(trace_pen)
                 seg_pts: list[QPointF] = []
                 append_pt = seg_pts.append
                 for ts, val in zip(dec_t, dec_v):
@@ -834,17 +841,19 @@ class TimePlotWidgetCard(WidgetCardBase):
         win_key = (all_keys, window_s, hist_ver, replay_pos, ctx.replay_active)
         now_mono = time.monotonic()
         streaming = (not ctx.replay_active) or replay_playing
+        bucket = int(now_mono * 15.0)
         if (
             self._cached_window is not None
             and streaming
             and self._last_win_key is not None
             and self._last_win_key[:2] == win_key[:2]
-            and (now_mono - self._last_refresh_at) < 0.032
+            and bucket == getattr(self, "_last_refresh_bucket", -1)
         ):
             return
+        self._last_refresh_bucket = bucket
         if hist_ver is None or win_key != self._last_win_key or self._cached_window is None:
             canvas_w = max(160, self._canvas.width())
-            max_pts = max(160, min(1200, canvas_w * 2))
+            max_pts = max(120, min(600, canvas_w))
             self._cached_window = ctx.controller.series_window(
                 all_keys, window_seconds=window_s, max_points=max_pts
             )

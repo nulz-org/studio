@@ -43,7 +43,7 @@ from tools.can_dashboard.qt_ui.card_base import (
 )
 from tools.can_dashboard.qt_ui.docks import CHANNEL_MIME_TYPE
 from tools.can_dashboard.qt_ui.tab_bar import WorkspaceTabBar
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
 from tools.can_dashboard.workspace import (
     GRID_MAX_COLS,
     GRID_MAX_ROWS,
@@ -154,6 +154,10 @@ class WorkspaceGridCanvas(QWidget):
         self._theme = theme
         for card in self._cards.values():
             card.set_theme(theme)
+            card.style().unpolish(card)
+            card.style().polish(card)
+            card.update()
+        self._relayout_cards()
         self.update()
 
     def set_viewport_width(self, _width: int) -> None:
@@ -711,10 +715,10 @@ class WorkspaceArea(QWidget):
             f"border: 1px dashed {t.line}; border-radius: 4px; }}"
         )
         self._empty_tab_title.setStyleSheet(
-            f"color: {t.text}; font-size: 13px; font-weight: 700; border: none; background: transparent;"
+            f"color: {t.text}; font-size: {scaled_px(13)}px; font-weight: 700; border: none; background: transparent;"
         )
         self._empty_tab_desc.setStyleSheet(
-            f"color: {t.muted}; font-size: 11px; border: none; background: transparent;"
+            f"color: {t.muted}; font-size: {scaled_px(11)}px; border: none; background: transparent;"
         )
 
     def _position_empty_tab_banner(self) -> None:
