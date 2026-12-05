@@ -11,6 +11,8 @@ from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, Qt
 from PySide6.QtGui import QIcon, QImage, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
+from tools.can_dashboard import PRODUCT_SLUG
+
 APP_ICON_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">'
     "<defs>"
@@ -137,7 +139,7 @@ def render_icon(name: str, color: str, size: int = 16) -> QIcon:
 
 
 def app_icon_svg_bytes() -> bytes:
-    """Return the unified VQ CAN Telemetry application icon SVG payload."""
+    """Return the unified dashboard application icon SVG payload."""
     return APP_ICON_SVG.encode("utf-8")
 
 
@@ -219,7 +221,7 @@ def build_ico_bytes(png_by_size: dict[int, bytes]) -> bytes:
     return header + bytes(entries) + bytes(payload)
 
 
-def export_app_icon_files(dest_dir: Path, *, basename: str = "vq-can-telemetry") -> tuple[Path, Path]:
+def export_app_icon_files(dest_dir: Path, *, basename: str = PRODUCT_SLUG) -> tuple[Path, Path]:
     """Render and write ``<basename>.icns`` and ``<basename>.ico`` into ``dest_dir``."""
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)

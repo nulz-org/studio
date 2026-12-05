@@ -1,7 +1,7 @@
 """Native desktop notification helper using PySide6-Essentials QSystemTrayIcon.
 
 Avoids macOS ``osascript`` (which attributes notifications to Script Editor and
-launches Script Editor on click) and uses the unified VQ CAN Telemetry app icon
+launches Script Editor on click) and uses the unified dashboard app icon
 for both the tray icon and notification banners across macOS, Windows, and Linux.
 """
 
