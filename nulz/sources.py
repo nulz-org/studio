@@ -47,6 +47,8 @@ _PCAN_SESSION = threading.Lock()
 CALIBRATION_REQUEST_ID = 0x7E0
 CALIBRATION_RESPONSE_ID = 0x7E8
 CALIBRATION_REQUEST = bytes.fromhex("02 09 04 00 00 00 00 00")
+NISSAN_DIAG_SESSION_REQUEST = bytes.fromhex("02 10 C0 00 00 00 00 00")
+NISSAN_DEFAULT_SESSION_REQUEST = bytes.fromhex("02 10 81 00 00 00 00 00")
 NISSAN_CAN_ECUID_REQUEST = bytes.fromhex("02 21 10 00 00 00 00 00")
 NISSAN_ECUID_REQUEST = bytes.fromhex("02 1A 81 00 00 00 00 00")
 CALIBRATION_FLOW_CONTROL = bytes.fromhex("30 00 00 00 00 00 00 00")
@@ -105,7 +107,11 @@ class GateHolder:
 
 
 class _FallbackToNextProbe(Exception):
-    """Signal that the current ECU identity probe was rejected and the next should be tried."""
+    """Signal that the current ECU identity probe should advance to another request."""
+
+    def __init__(self, reason: str, *, target_mode: str | None = None) -> None:
+        super().__init__(reason)
+        self.target_mode = target_mode
 
 
 def _decode_nissan_21_10(raw: bytes) -> tuple[str, ...]:
@@ -146,22 +152,50 @@ class CalibrationRead:
         self.length = 0
         self.payload = bytearray()
         self.sequence = 1
+        self.session_opened = False
         self.reasons: list[str] = []
 
     def failure_prefix(self) -> str:
         return "; ".join(self.reasons)
 
-    def switch_to_next(self, now: float, reason: str) -> bytes | None:
-        self.reasons.append(reason)
+    def probe_label(self, mode: str | None = None) -> str:
+        cur = self.mode if mode is None else mode
+        return {
+            "obd09": "OBD 09 04",
+            "nissan10": "0x10 0xC0",
+            "nissan21": "0x21 0x10",
+            "nissan1a": "0x1A 0x81",
+        }.get(cur, cur)
+
+    def switch_to_next(
+        self,
+        now: float,
+        reason: str,
+        *,
+        target_mode: str | None = None,
+    ) -> bytes | None:
+        if reason:
+            self.reasons.append(reason)
         self.length = 0
         self.payload.clear()
         self.sequence = 1
-        if self.mode == "obd09":
+        next_mode = target_mode
+        if next_mode is None:
+            if self.mode == "obd09":
+                next_mode = "nissan21"
+            elif self.mode in ("nissan21", "nissan10"):
+                next_mode = "nissan1a"
+        if next_mode == "nissan10":
+            self.mode = "nissan10"
+            self.fallback_deadline = now + CALIBRATION_OBD_PHASE_TIMEOUT
+            self.deadline = max(self.deadline, now + CALIBRATION_TIMEOUT)
+            return NISSAN_DIAG_SESSION_REQUEST
+        if next_mode == "nissan21":
             self.mode = "nissan21"
             self.fallback_deadline = now + CALIBRATION_OBD_PHASE_TIMEOUT
             self.deadline = max(self.deadline, now + CALIBRATION_TIMEOUT)
             return NISSAN_CAN_ECUID_REQUEST
-        if self.mode == "nissan21":
+        if next_mode == "nissan1a":
             self.mode = "nissan1a"
             self.fallback_deadline = None
             self.deadline = max(self.deadline, now + CALIBRATION_OBD_PHASE_TIMEOUT)
@@ -172,6 +206,8 @@ class CalibrationRead:
         """Return (flow control needed, completed calibration IDs)."""
         if len(data) != 8:
             raise ValueError("invalid calibration response length")
+        if self.mode == "nissan10":
+            return self._receive_nissan10(data)
         if self.mode == "nissan21":
             return self._receive_nissan21(data)
         if self.mode == "nissan1a":
@@ -204,13 +240,34 @@ class CalibrationRead:
             for offset in range(3, self.length, 16)
         )
 
+    def _receive_nissan10(self, data):
+        pci_type = data[0] >> 4
+        if pci_type != 0:
+            raise _FallbackToNextProbe("0x10 0xC0 unexpected response", target_mode="nissan1a")
+        length = data[0] & 0x0F
+        if 3 <= length <= 7 and data[1] == 0x7F and data[2] == 0x10:
+            raise _FallbackToNextProbe(f"0x10 0xC0 NRC 0x{data[3]:02X}", target_mode="nissan1a")
+        if 1 <= length <= 7 and data[1] == 0x50:
+            self.session_opened = True
+            raise _FallbackToNextProbe("", target_mode="nissan21")
+        raise _FallbackToNextProbe("0x10 0xC0 unexpected response", target_mode="nissan1a")
+
     def _receive_nissan21(self, data):
         if not self.length:
             pci_type = data[0] >> 4
             if pci_type == 0:
                 length = data[0] & 0x0F
                 if 3 <= length <= 7 and data[1] == 0x7F and data[2] == 0x21:
-                    raise _FallbackToNextProbe(f"0x21 0x10 NRC 0x{data[3]:02X}")
+                    nrc = data[3]
+                    if nrc in (0x80, 0x7F) and not self.session_opened:
+                        raise _FallbackToNextProbe(
+                            f"0x21 0x10 NRC 0x{nrc:02X}",
+                            target_mode="nissan10",
+                        )
+                    raise _FallbackToNextProbe(
+                        f"0x21 0x10 NRC 0x{nrc:02X}",
+                        target_mode="nissan1a",
+                    )
                 if 2 <= length <= 7 and data[1] == 0x61:
                     return False, _decode_nissan_21_10(bytes(data[2:1 + length]))
                 raise ValueError("ECU did not return calibration IDs")
@@ -630,14 +687,14 @@ def _read_calibration(bus, can_module, frame, emit, pacing):
         ))
         return
     if (
-        read.mode in ("obd09", "nissan21")
+        read.mode in ("obd09", "nissan21", "nissan10")
         and not read.length
         and read.fallback_deadline is not None
         and now >= read.fallback_deadline
     ):
-        timeout_label = "OBD 09 04 timeout" if read.mode == "obd09" else "0x21 0x10 timeout"
+        timeout_label = f"{read.probe_label()} timeout"
         payload = read.switch_to_next(now, timeout_label)
-        next_label = "0x21 0x10" if read.mode == "nissan21" else "0x1A 0x81"
+        next_label = read.probe_label()
         try:
             bus.send(can_module.Message(
                 arbitration_id=CALIBRATION_REQUEST_ID,
@@ -665,8 +722,10 @@ def _read_calibration(bus, can_module, frame, emit, pacing):
                 is_extended_id=False,
             ), timeout=0.1)
     except _FallbackToNextProbe as fallback:
-        payload = read.switch_to_next(now, str(fallback))
-        next_label = "0x21 0x10" if read.mode == "nissan21" else "0x1A 0x81"
+        payload = read.switch_to_next(
+            now, str(fallback), target_mode=fallback.target_mode
+        )
+        next_label = read.probe_label()
         try:
             bus.send(can_module.Message(
                 arbitration_id=CALIBRATION_REQUEST_ID,
@@ -683,6 +742,15 @@ def _read_calibration(bus, can_module, frame, emit, pacing):
         prefix = read.failure_prefix()
         reason = f"{prefix}; {error}" if prefix else str(error)
     if ids is not None:
+        if read.session_opened:
+            try:
+                bus.send(can_module.Message(
+                    arbitration_id=CALIBRATION_REQUEST_ID,
+                    data=NISSAN_DEFAULT_SESSION_REQUEST,
+                    is_extended_id=False,
+                ), timeout=0.05)
+            except Exception:
+                pass
         pacing.calibration_read = None
         emit(EcuIdentity(
             read.run,

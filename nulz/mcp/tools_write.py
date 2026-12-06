@@ -175,15 +175,53 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 ctrl.stop_source()
                 ctrl.new_model(can_id)
                 ctrl.open_replay(timeline)
-                if args.get("paused", False) and ctrl.player is not None:
-                    ctrl.player.pause()
+                player = ctrl.player
+                if player is not None:
+                    has_loop_bounds = (
+                        args.get("loop_in") is not None
+                        or args.get("loop_out") is not None
+                    )
+                    if "loop_in" in args:
+                        player.loop_in = (
+                            None
+                            if args["loop_in"] is None
+                            else max(0.0, min(player.duration, float(args["loop_in"])))
+                        )
+                    if "loop_out" in args:
+                        player.loop_out = (
+                            None
+                            if args["loop_out"] is None
+                            else max(0.0, min(player.duration, float(args["loop_out"])))
+                        )
+                    if (
+                        player.loop_in is not None
+                        and player.loop_out is not None
+                        and player.loop_in > player.loop_out
+                    ):
+                        player.loop_in, player.loop_out = player.loop_out, player.loop_in
+                    if "loop" in args:
+                        player.loop = bool(args["loop"])
+                    elif has_loop_bounds:
+                        player.loop = True
+                    if args.get("paused", False):
+                        player.pause()
+                    seek_target = args.get("seek_s")
+                    if seek_target is None and player.loop_in is not None:
+                        seek_target = player.loop_in
+                    if seek_target is not None:
+                        ctrl.replay_seek(float(seek_target), keep_recording=True)
+                    if ctrl._on_replay_controls is not None:
+                        ctrl._on_replay_controls()
                 return {
                     "action": "open",
                     "path": str(replay_path),
                     "kind": timeline.kind,
                     "duration_s": round(float(timeline.duration), 6),
-                    "position_s": round(float(ctrl.player.position), 6) if ctrl.player else 0.0,
-                    "playing": bool(ctrl.player.playing) if ctrl.player else False,
+                    "position_s": round(float(player.position), 6) if player else 0.0,
+                    "playing": bool(player.playing) if player else False,
+                    "loop": bool(player.loop) if player else False,
+                    "loop_in": player.loop_in if player else None,
+                    "loop_out": player.loop_out if player else None,
                 }
 
             return bridge.invoke(_install)
@@ -223,7 +261,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     raise ValidationError("speed must be in (0, 32].")
                 player.set_speed(speed, ctrl.clock.monotonic())
             elif action == "set_loop":
-                enabled = bool(args.get("enabled", not player.loop))
+                enabled = bool(args.get("enabled", True if ("loop_in" in args or "loop_out" in args) else (not player.loop)))
                 player.loop = enabled
                 if "loop_in" in args:
                     player.loop_in = (
@@ -239,20 +277,33 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     and player.loop_in > player.loop_out
                 ):
                     player.loop_in, player.loop_out = player.loop_out, player.loop_in
+                seek_to_start = bool(
+                    args.get("seek_to_start", player.loop_in is not None)
+                )
+                if seek_to_start and player.loop_in is not None:
+                    ctrl.replay_seek(player.loop_in, keep_recording=True)
+                if ctrl._on_replay_controls is not None:
+                    ctrl._on_replay_controls()
             elif action == "set_loop_in":
                 if "position_s" in args and args["position_s"] is not None:
                     player.loop_in = max(0.0, min(player.duration, float(args["position_s"])))
                 else:
                     player.set_loop_in()
+                if ctrl._on_replay_controls is not None:
+                    ctrl._on_replay_controls()
             elif action == "set_loop_out":
                 if "position_s" in args and args["position_s"] is not None:
                     player.loop_out = max(0.0, min(player.duration, float(args["position_s"])))
                 else:
                     player.set_loop_out()
+                if ctrl._on_replay_controls is not None:
+                    ctrl._on_replay_controls()
             elif action == "clear_loop":
                 player.loop_in = None
                 player.loop_out = None
                 player.loop = False
+                if ctrl._on_replay_controls is not None:
+                    ctrl._on_replay_controls()
 
             return {
                 "action": action,
@@ -334,17 +385,55 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
     # 3. manage_markers
     def _manage_markers(args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action", "")).strip()
-        if action not in {"add", "rename"}:
-            raise ValidationError("action must be 'add' or 'rename'.")
+        if action not in {"add", "rename", "remove", "clear"}:
+            raise ValidationError("action must be 'add', 'rename', 'remove', or 'clear'.")
 
         def _run() -> dict[str, Any]:
             ctrl = bridge.controller()
             if action == "add":
+                batch = args.get("markers")
+                if ctrl.player is not None:
+                    if isinstance(batch, list) and batch:
+                        created = []
+                        for item in batch:
+                            if not isinstance(item, dict):
+                                raise ValidationError("Each entry in markers must be an object.")
+                            t_val = item.get("time_s")
+                            lbl_val = item.get("label")
+                            rec = ctrl.add_replay_marker(
+                                None if t_val is None else float(t_val),
+                                None if lbl_val is None else str(lbl_val),
+                            )
+                            assert rec is not None
+                            created.append({
+                                "time_s": round(float(rec.time), 6),
+                                "kind": rec.kind,
+                                "label": rec.label,
+                                "source": rec.source,
+                            })
+                        return {"action": "add", "count": len(created), "markers": created}
+                    t_val = args.get("time_s")
+                    label = args.get("label")
+                    rec = ctrl.add_replay_marker(
+                        None if t_val is None else float(t_val),
+                        None if label is None else str(label),
+                    )
+                    if rec is None:
+                        raise McpToolError("Failed to add replay marker.")
+                    return {
+                        "action": "add",
+                        "marker": {
+                            "time_s": round(float(rec.time), 6),
+                            "kind": rec.kind,
+                            "label": rec.label,
+                            "source": rec.source,
+                        },
+                    }
                 label = args.get("label")
                 rec = ctrl.mark_now(str(label) if label is not None else None)
                 if rec is None:
                     raise McpToolError(
-                        "Cannot add marker: live recording must be active (not in replay)."
+                        "Cannot add marker: open a replay log or start live recording first."
                     )
                 return {
                     "action": "add",
@@ -355,6 +444,33 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                         "source": rec.source,
                     },
                 }
+            if action == "remove":
+                if ctrl.player is None:
+                    raise McpToolError("Removing markers requires an active replay.")
+                time_s = args.get("time_s")
+                label = args.get("label")
+                if time_s is None and label is None:
+                    raise ValidationError("time_s or label is required for action='remove'.")
+                removed = ctrl.remove_replay_marker(
+                    time_s=None if time_s is None else float(time_s),
+                    label=None if label is None else str(label),
+                )
+                if removed is None:
+                    raise McpToolError("Matching sidecar marker was not found.")
+                return {
+                    "action": "remove",
+                    "marker": {
+                        "time_s": round(float(removed.time), 6),
+                        "kind": removed.kind,
+                        "label": removed.label,
+                        "source": removed.source,
+                    },
+                }
+            if action == "clear":
+                if ctrl.player is None:
+                    raise McpToolError("Clearing replay markers requires an active replay.")
+                removed_count = ctrl.clear_replay_markers()
+                return {"action": "clear", "removed_count": removed_count}
             # action == "rename"
             new_label = str(args.get("new_label", "")).strip()
             if not new_label:
@@ -376,6 +492,8 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
             updated = ctrl.rename_marker(target, new_label)
             if updated is None:
                 raise McpToolError("Failed to rename manual marker.")
+            if ctrl._on_replay_controls is not None:
+                ctrl._on_replay_controls()
             return {
                 "action": "rename",
                 "marker": {
@@ -1773,6 +1891,9 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     "path": {"type": "string"},
                     "can_id": {"type": ["integer", "string"]},
                     "paused": {"type": "boolean"},
+                    "seek_s": {"type": "number"},
+                    "seek_to_start": {"type": "boolean"},
+                    "loop": {"type": "boolean"},
                     "position_s": {"type": "number"},
                     "delta_s": {"type": "number"},
                     "speed": {"type": "number"},
@@ -1807,15 +1928,29 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
     registry.register(
         ToolSpec(
             name="manage_markers",
-            description="Insert a manual recording marker or rename an existing manual marker via sidecar metadata.",
+            description=(
+                "Add, rename, remove, or clear manual timeline markers (works during both replay "
+                "via sidecar JSON and live recording; markers render on the replay scrubber and time plots)."
+            ),
             input_schema={
                 "type": "object",
                 "required": ["action"],
                 "properties": {
-                    "action": {"type": "string", "enum": ["add", "rename"]},
+                    "action": {"type": "string", "enum": ["add", "rename", "remove", "clear"]},
                     "label": {"type": "string"},
                     "time_s": {"type": "number"},
                     "new_label": {"type": "string"},
+                    "markers": {
+                        "type": "array",
+                        "description": "Optional batch of {time_s, label} markers to add in replay.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "time_s": {"type": "number"},
+                                "label": {"type": "string"},
+                            },
+                        },
+                    },
                 },
             },
             handler=_manage_markers,

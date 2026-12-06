@@ -437,6 +437,74 @@ class Timeline:
                 return item
         return None
 
+    def add_marker(
+        self,
+        time_s: float,
+        label: str | None = None,
+        *,
+        persist: bool = True,
+    ) -> EventRecord:
+        """Append a manual sidecar marker on this timeline without mutating raw logs."""
+        clamped = max(0.0, min(float(self.duration), float(time_s)))
+        cleaned = (str(label).strip() if label is not None else "")
+        if not cleaned:
+            manual_count = sum(1 for ev in self.events if ev.is_manual)
+            cleaned = f"Marker {manual_count + 1}"
+        record = EventRecord(
+            time=clamped,
+            kind="Manual",
+            label=cleaned,
+            source="sidecar",
+            original_label=cleaned,
+        )
+        self.sidecar_markers = (*self.sidecar_markers, record)
+        if persist and self.path.parent.exists():
+            save_sidecar(self.path, self.sidecar_markers, self.sidecar_renames)
+        self.rebuild_events()
+        return record
+
+    def remove_marker(
+        self,
+        *,
+        time_s: float | None = None,
+        label: str | None = None,
+        persist: bool = True,
+    ) -> EventRecord | None:
+        """Remove the first matching manual sidecar marker and persist sidecar JSON."""
+        removed: EventRecord | None = None
+        kept: list[EventRecord] = []
+        for item in self.sidecar_markers:
+            match = False
+            if removed is None:
+                if time_s is not None and abs(item.time - float(time_s)) <= 1e-3:
+                    if label is None or item.label == str(label) or item.original_label == str(label):
+                        match = True
+                elif time_s is None and label is not None and item.label == str(label):
+                    match = True
+            if match:
+                removed = item
+            else:
+                kept.append(item)
+        if removed is None:
+            return None
+        self.sidecar_markers = tuple(kept)
+        self.sidecar_renames.pop(removed.rename_key, None)
+        if persist and self.path.parent.exists():
+            save_sidecar(self.path, self.sidecar_markers, self.sidecar_renames)
+        self.rebuild_events()
+        return removed
+
+    def clear_sidecar_markers(self, *, persist: bool = True) -> int:
+        """Remove all manual sidecar markers from this timeline."""
+        count = len(self.sidecar_markers)
+        if count == 0:
+            return 0
+        self.sidecar_markers = ()
+        if persist and self.path.parent.exists():
+            save_sidecar(self.path, self.sidecar_markers, self.sidecar_renames)
+        self.rebuild_events()
+        return count
+
 
 class FrameTimeline(Timeline):
     """Standard frames that the dashboard consumes, and error records."""

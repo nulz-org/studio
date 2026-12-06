@@ -120,6 +120,7 @@ SVG_SHAPES: dict[str, str] = {
     "check": '<path d="M4 12l5 5L20 6"/>',
     "warn": '<path d="M12 3L2 20h20z M12 9v4m0 3v.2"/>',
     "down": '<path d="M6 9l6 6 6-6"/>',
+    "right": '<path d="M9 6l6 6-6 6"/>',
     "close": '<path d="M5 5l14 14M19 5L5 19"/>',
     "plus": '<path d="M12 5v14M5 12h14"/>',
     "ellipsis": '<circle cx="6" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.4" fill="currentColor" stroke="none"/>',

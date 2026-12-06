@@ -190,11 +190,12 @@ a SET frame for every slot and a COMMIT frame. The frames go out at least
 The frames come from `patches/can-telemetry-configurations.json`.
 `--configurations` selects a different catalog or a single-ROM command file.
 On an active/ACK PCAN connection, start the current telemetry profile and
-choose `Verify ECU ROM` in the `PAGE` menu. The dashboard sends the read-only
-OBD calibration-ID request (`09 04` on `0x7E0`), falling back to Nissan CAN
-`ReadDataByLocalIdentifier` (`21 10`, then `1A 81`) when OBD mode `09` is
-unsupported, and selects the document by an exact match with the engine ECU's
-response on `0x7E8`. Entry labels show the
+choose `Verify ECU ROM` in the `PAGE` menu (or the `PAGE:` quick-switcher button
+in the top bar). The dashboard sends the read-only OBD calibration-ID request
+(`09 04` on `0x7E0`), falling back to Nissan CAN `ReadDataByLocalIdentifier`
+(`21 10`, opening diagnostic session `10 C0` and restoring `10 81` if `21 10`
+returns `NRC 0x80`/`0x7F`, then `1A 81`) when OBD mode `09` is unsupported, and
+selects the document by an exact match with the engine ECU's response on `0x7E8`. Entry labels show the
 configurations available on that ROM. If the ECU has no matching identity,
 the dashboard sends no page commands, including DEFAULT. The demo uses the
 JK08A document.

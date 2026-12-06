@@ -265,6 +265,18 @@ class LiveMarkerReplayAndCsvExportTest(unittest.TestCase):
             tl = replay.load_timeline(mlg_out, 0x6F0)
             self.assertEqual([m.label for m in tl.mlg_markers], ["Peak boost"])
 
+    def test_decimate_minmax_anchored_is_phase_invariant_on_sliding_window(self):
+        times = [i * 0.01 for i in range(4000)]
+        vals = [750.0 + (20.0 if (i % 13 == 0) else 0.0) - (15.0 if (i % 17 == 0) else 0.0) for i in range(4000)]
+        # Window 1: [0.0 .. 30.0], Window 2: shifted forward by 7 samples [0.07 .. 30.07].
+        t1, v1 = events.decimate_minmax_anchored(times[:3000], vals[:3000], 300, 0.0, 30.0)
+        t2, v2 = events.decimate_minmax_anchored(times[7:3007], vals[7:3007], 300, 0.07, 30.07)
+        # All interior bins in [1.0 .. 29.0] must emit identical (time, value) pairs.
+        mid1 = [(t, v) for t, v in zip(t1, v1) if 1.0 <= t <= 29.0]
+        mid2 = [(t, v) for t, v in zip(t2, v2) if 1.0 <= t <= 29.0]
+        self.assertGreater(len(mid1), 20)
+        self.assertEqual(mid1, mid2)
+
 
 if __name__ == "__main__":
     unittest.main()

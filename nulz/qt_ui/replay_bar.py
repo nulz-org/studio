@@ -72,7 +72,8 @@ class ReplayScrubber(QWidget):
     ) -> None:
         dur = max(0.0, float(duration))
         pos = max(0.0, min(dur, float(position)))
-        sig = (round(dur, 3), round(pos, 3), loop_in, loop_out, bool(loop_enabled), len(events))
+        ev_sig = tuple((round(ev.time, 3), ev.kind, ev.label) for ev in events)
+        sig = (round(dur, 3), round(pos, 3), loop_in, loop_out, bool(loop_enabled), ev_sig)
         if sig == self._last_sig:
             return
         self._last_sig = sig

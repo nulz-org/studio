@@ -298,6 +298,43 @@ class _ControllerRecordingMixin:
             return self.player.timeline.events
         return tuple(self.live_events)
 
+    def add_replay_marker(
+        self,
+        time_s: float | None = None,
+        label: str | None = None,
+    ) -> EventRecord | None:
+        """Add a manual sidecar marker on the active replay timeline."""
+        if self.player is None:
+            return None
+        target_t = self.player.position if time_s is None else float(time_s)
+        record = self.player.timeline.add_marker(target_t, label)
+        if self._on_replay_controls is not None:
+            self._on_replay_controls()
+        return record
+
+    def remove_replay_marker(
+        self,
+        *,
+        time_s: float | None = None,
+        label: str | None = None,
+    ) -> EventRecord | None:
+        """Remove a matching manual sidecar marker on the active replay timeline."""
+        if self.player is None:
+            return None
+        removed = self.player.timeline.remove_marker(time_s=time_s, label=label)
+        if removed is not None and self._on_replay_controls is not None:
+            self._on_replay_controls()
+        return removed
+
+    def clear_replay_markers(self) -> int:
+        """Remove all manual sidecar markers on the active replay timeline."""
+        if self.player is None:
+            return 0
+        count = self.player.timeline.clear_sidecar_markers()
+        if count and self._on_replay_controls is not None:
+            self._on_replay_controls()
+        return count
+
     def rename_marker(self, event: EventRecord, new_label: str) -> EventRecord | None:
         """Rename a manual marker and persist via sidecar JSON without mutating raw logs."""
         cleaned = str(new_label).strip()

@@ -117,6 +117,99 @@ def decimate_minmax_values(
     return tuple(out_v)
 
 
+def _snap_bin_dt(raw_dt: float) -> float:
+    """Round a target time-bin width up to a stable 1/2/2.5/5 * 10^k step."""
+    if not math.isfinite(raw_dt) or raw_dt <= 0.0:
+        return 0.01
+    exp = math.floor(math.log10(raw_dt))
+    base = 10.0 ** exp
+    scaled = raw_dt / base
+    for mult in (1.0, 2.0, 2.5, 5.0, 10.0):
+        if scaled <= mult + 1e-12:
+            return mult * base
+    return 10.0 * base
+
+
+def decimate_minmax_anchored(
+    times: Sequence[float],
+    values: Sequence[float | None],
+    max_points: int,
+    t_start: float,
+    t_end: float,
+) -> tuple[tuple[float, ...], tuple[float | None, ...]]:
+    """World-time-anchored min/max decimation that never phase-shifts as a window scrolls.
+
+    Buckets are aligned to ``floor(t / bin_dt)`` where ``bin_dt`` is a stable
+    1/2/2.5/5 * 10^k step derived from ``(t_end - t_start) / (max_points // 2)``.
+    Each historical sample stays in the exact same bucket as the window advances,
+    eliminating waveform boiling and peak aliasing.
+    """
+    n = len(times)
+    if max_points <= 0 or n <= max_points:
+        return tuple(times), tuple(values)
+    dt_win = float(t_end) - float(t_start)
+    if not math.isfinite(dt_win) or dt_win <= 0.0:
+        return decimate_minmax(times, values, max_points)
+    buckets = max(1, max_points // 2)
+    bin_dt = _snap_bin_dt(dt_win / buckets)
+    inv_bin = 1.0 / bin_dt
+
+    out_t: list[float] = []
+    out_v: list[float | None] = []
+    out_t_append = out_t.append
+    out_v_append = out_v.append
+    inf = math.inf
+    neg_inf = -math.inf
+
+    cur_bin = math.floor(times[0] * inv_bin)
+    bin_first_idx = 0
+    min_idx = -1
+    max_idx = -1
+    min_val = inf
+    max_val = neg_inf
+
+    def _flush() -> None:
+        if min_idx < 0:
+            out_t_append(times[bin_first_idx])
+            out_v_append(None)
+        elif min_idx == max_idx:
+            out_t_append(times[min_idx])
+            out_v_append(min_val)
+        elif min_idx < max_idx:
+            out_t_append(times[min_idx])
+            out_v_append(min_val)
+            out_t_append(times[max_idx])
+            out_v_append(max_val)
+        else:
+            out_t_append(times[max_idx])
+            out_v_append(max_val)
+            out_t_append(times[min_idx])
+            out_v_append(min_val)
+
+    for idx in range(n):
+        t_val = times[idx]
+        b = math.floor(t_val * inv_bin)
+        if b != cur_bin:
+            _flush()
+            cur_bin = b
+            bin_first_idx = idx
+            min_idx = -1
+            max_idx = -1
+            min_val = inf
+            max_val = neg_inf
+        val = values[idx]
+        if val is None or val != val:
+            continue
+        if val < min_val and val != neg_inf:
+            min_val = val
+            min_idx = idx
+        if val > max_val and val != inf:
+            max_val = val
+            max_idx = idx
+    _flush()
+    return tuple(out_t), tuple(out_v)
+
+
 def decimate_minmax(
     times: Sequence[float],
     values: Sequence[float | None],

@@ -548,3 +548,91 @@ def test_connect_snippets_cover_all_six_clients():
                     assert MCP_URL_ENV in snippet and MCP_TOKEN_ENV in snippet
                 else:
                     assert f"{base}/mcp" in snippet
+
+
+def test_mcp_list_recordings_open_loop_and_replay_markers(tmp_path):
+    from tools.can_dashboard import model, sources
+    from tools.can_dashboard.mcp.tools_read import register_read_tools
+    from tools.can_dashboard.mcp.tools_write import register_write_tools
+    from tools.can_dashboard.mcp.protocol import ToolRegistry
+
+    # Record a small real MLG file in tmp_path/logs.
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    mlg_path = logs_dir / "pull_20261206.mlg"
+    ctrl = _make_controller(tmp_path)
+    try:
+        ctrl.store_settings(last_dirs={"logs": str(logs_dir)})
+        ctrl.start_demo(0x6F0)
+        ctrl.start_recording(mlg_path, force=True)
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 0.8:
+            ctrl.pump()
+            time.sleep(0.01)
+        ctrl.stop_recording()
+        ctrl.stop_source()
+        ctrl.drain_until_idle(timeout=5.0)
+        assert mlg_path.is_file()
+
+        bridge = HeadlessWorkbenchBridge(ctrl, artifacts_dir=tmp_path / "art")
+        reg = ToolRegistry()
+        read_cache = ReadResults()
+        register_read_tools(reg, bridge, read_cache)
+        register_write_tools(reg, bridge)
+
+        def _call(name: str, arguments: dict) -> dict:
+            spec = reg.get(name)
+            assert spec is not None, f"missing tool {name}"
+            return spec.handler(arguments)
+
+        # 1. Discover recording via list_recordings.
+        listed = _call("list_recordings", {"search": "pull"})
+        assert listed["count"] >= 1
+        assert listed["recordings"][0]["path"] == str(mlg_path.resolve())
+
+        # 2. Open with atomic loop bounds and verify loop + seek.
+        opened = _call(
+            "control_replay",
+            {
+                "action": "open",
+                "path": str(mlg_path),
+                "loop_in": 0.1,
+                "loop_out": 0.4,
+                "paused": True,
+            },
+        )
+        assert opened["loop"] is True
+        assert opened["loop_in"] == pytest.approx(0.1)
+        assert opened["loop_out"] <= opened["duration_s"]
+        assert opened["position_s"] == pytest.approx(0.1, abs=0.05)
+
+        # 3. Place batch markers in replay, rename, remove, and clear.
+        added = _call(
+            "manage_markers",
+            {
+                "action": "add",
+                "markers": [
+                    {"time_s": 0.15, "label": "WOT start"},
+                    {"time_s": 0.3, "label": "Knock dip"},
+                ],
+            },
+        )
+        assert added["count"] == 2
+        ev_list = _call("list_events", {"kinds": ["Manual"]})
+        assert [e["label"] for e in ev_list["events"]] == ["WOT start", "Knock dip"]
+
+        renamed = _call(
+            "manage_markers",
+            {"action": "rename", "time_s": 0.3, "label": "Knock dip", "new_label": "Knock event"},
+        )
+        assert renamed["marker"]["label"] == "Knock event"
+
+        removed = _call("manage_markers", {"action": "remove", "time_s": 0.15})
+        assert removed["marker"]["label"] == "WOT start"
+        assert len(_call("list_events", {"kinds": ["Manual"]})["events"]) == 1
+
+        cleared = _call("manage_markers", {"action": "clear"})
+        assert cleared["removed_count"] == 1
+        assert _call("list_events", {"kinds": ["Manual"]})["events"] == []
+    finally:
+        ctrl.close()

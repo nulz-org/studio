@@ -520,7 +520,18 @@ def _render_blocks_html(
                 f'</tr></table>'
             )
         elif kind in ("h1", "h2", "h3", "h4", "h5", "h6"):
-            mt = "0px" if is_first else "6px"
+            mt = (
+                "0px"
+                if is_first
+                else {
+                    "h1": "14px",
+                    "h2": "13px",
+                    "h3": "12px",
+                    "h4": "10px",
+                    "h5": "10px",
+                    "h6": "9px",
+                }[kind]
+            )
             fs = {
                 "h1": "15px",
                 "h2": "14px",
@@ -529,16 +540,17 @@ def _render_blocks_html(
                 "h5": "12px",
                 "h6": "11px",
             }[kind]
+            h_mb = "0px" if is_last else "4px"
             out.append(
-                f'<div style="font-size:{fs};font-weight:700;color:{theme.text};'
-                f'margin-top:{mt};margin-bottom:{"0px" if is_last else "3px"};">'
-                f'{_inl(payload)}</div>'
+                f'<p style="font-size:{fs};font-weight:700;color:{theme.text};'
+                f'margin-top:{mt};margin-bottom:{h_mb};">'
+                f'{_inl(payload)}</p>'
             )
         elif kind == "task":
-            mt = "0px" if is_first else "2px"
             rows_html: list[str] = []
             for item_i, (lvl, item_text, checked) in enumerate(payload):
-                item_mb = "0px" if item_i == len(payload) - 1 else "2px"
+                row_mt = ("0px" if is_first else "2px") if item_i == 0 else "0px"
+                row_mb = mb if item_i == len(payload) - 1 else "2px"
                 pad_l = max(0, (lvl - 1) * 14)
                 box = "&#9745;" if checked else "&#9744;"
                 box_col = theme.green if checked else theme.muted
@@ -553,12 +565,11 @@ def _render_blocks_html(
                     box_html = f'<span style="color:{box_col};font-weight:700;">{box}</span>'
                 task_counter += 1
                 rows_html.append(
-                    f'<div style="margin-left:{pad_l}px;margin-bottom:{item_mb};color:{txt_col};">'
-                    f'{box_html} {_inl(item_text)}</div>'
+                    f'<p style="margin-left:{pad_l}px;margin-top:{row_mt};'
+                    f'margin-bottom:{row_mb};color:{txt_col};">'
+                    f'{box_html} {_inl(item_text)}</p>'
                 )
-            out.append(
-                f'<div style="margin-top:{mt};margin-bottom:{mb};">{"".join(rows_html)}</div>'
-            )
+            out.append("".join(rows_html))
         elif kind in ("ul", "ol"):
             mt = "0px" if is_first else "2px"
             # Group consecutive items by nesting level so Qt renders nested indents cleanly.

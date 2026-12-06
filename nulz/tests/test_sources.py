@@ -1490,6 +1490,47 @@ class CalibrationReadTest(unittest.TestCase):
         self.receive("22 00 00 00 00 00 00 00")
         self.assertEqual(self.events, [sources.EcuIdentity(2, ("1JK08A",))])
 
+    def test_nissan_21_10_opens_10_c0_session_after_nrc_80_and_restores_default_session(self):
+        self.identify()
+        self.assertEqual(self.bus.send.call_count, 1)
+        # Real JDM JK08A: OBD 09 04 -> NRC 0x11, 21 10 in default session -> NRC 0x80.
+        self.receive("03 7F 09 11 00 00 00 00")
+        self.assertEqual(self.bus.send.call_count, 2)
+        self.assertEqual(
+            (self.bus.send.call_args.args[0].arbitration_id, self.bus.send.call_args.args[0].data),
+            (0x7E0, sources.NISSAN_CAN_ECUID_REQUEST),
+        )
+        self.receive("03 7F 21 80 00 00 00 00")
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.bus.send.call_count, 3)
+        self.assertEqual(
+            (self.bus.send.call_args.args[0].arbitration_id, self.bus.send.call_args.args[0].data),
+            (0x7E0, sources.NISSAN_DIAG_SESSION_REQUEST),
+        )
+        # JK08A 0x000C76BE replies 02 50 C0.
+        self.receive("02 50 C0 00 00 00 00 00")
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.bus.send.call_count, 4)
+        self.assertEqual(
+            (self.bus.send.call_args.args[0].arbitration_id, self.bus.send.call_args.args[0].data),
+            (0x7E0, sources.NISSAN_CAN_ECUID_REQUEST),
+        )
+        # Exact JK08A 0x000C7B98 multi-frame 0x61 0x10 response carrying "1JK08A00000".
+        self.receive("10 0D 61 10 31 4A 4B 30")
+        self.assertEqual(self.bus.send.call_count, 5)
+        self.assertEqual(
+            (self.bus.send.call_args.args[0].arbitration_id, self.bus.send.call_args.args[0].data),
+            (0x7E0, sources.CALIBRATION_FLOW_CONTROL),
+        )
+        self.receive("21 38 41 30 30 30 30 30")
+        self.assertEqual(self.events, [sources.EcuIdentity(2, ("1JK08A", "1JK08A00000"))])
+        # Restores default session 0x10 0x81 cleanly after reading identity.
+        self.assertEqual(self.bus.send.call_count, 6)
+        self.assertEqual(
+            (self.bus.send.call_args.args[0].arbitration_id, self.bus.send.call_args.args[0].data),
+            (0x7E0, sources.NISSAN_DEFAULT_SESSION_REQUEST),
+        )
+
     def test_nissan_21_10_fallback_recovers_after_obd09_nrc(self):
         self.identify()
         self.assertEqual(self.bus.send.call_count, 1)

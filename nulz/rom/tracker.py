@@ -107,6 +107,22 @@ class MapAxisBinding:
     x_channel: str | None = None
     y_channel: str | None = None
     overlay_channel: str | None = None
+    x_scale: float = 1.0
+    y_scale: float = 1.0
+
+
+def _infer_axis_binding(axis) -> tuple[str | None, float]:
+    """Resolve an axis's telemetry channel and scale factor into breakpoint units."""
+    if axis is None:
+        return None, 1.0
+    if axis.channel_key:
+        return axis.channel_key, 1.0
+    units = (axis.scaling.units if getattr(axis, "scaling", None) is not None else "").lower()
+    if "qh0 flow quantity" in units:
+        return ("alpha_n_flow", 100.0 / 256.0) if "%" in units else ("alpha_n_flow", 1.0)
+    if "qh0 flow potential" in units:
+        return ("request_flow", 100.0 / 65536.0) if "%" in units else ("request_flow", 1.0)
+    return None, 1.0
 
 
 @dataclass
@@ -222,12 +238,14 @@ class RomLiveTracker:
         for tbl in session.definition.tables:
             if not (tbl.is_3d or tbl.is_2d):
                 continue
-            x_ch = tbl.x_axis.channel_key if tbl.x_axis is not None else None
-            y_ch = tbl.y_axis.channel_key if (tbl.is_3d and tbl.y_axis is not None) else None
+            x_ch, x_scale = _infer_axis_binding(tbl.x_axis)
+            y_ch, y_scale = _infer_axis_binding(tbl.y_axis) if tbl.is_3d else (None, 1.0)
             self._bindings[tbl.id] = MapAxisBinding(
                 x_channel=x_ch,
                 y_channel=y_ch,
                 overlay_channel=self._default_overlay_channel,
+                x_scale=x_scale,
+                y_scale=y_scale,
             )
 
     def watch_table(self, table_id: str) -> MapTrackingState:
@@ -265,6 +283,8 @@ class RomLiveTracker:
                 overlay_channel=(
                     cur.overlay_channel if overlay_channel is None else overlay_channel
                 ),
+                x_scale=cur.x_scale if x_channel is None else 1.0,
+                y_scale=cur.y_scale if y_channel is None else 1.0,
             )
         else:
             updated = MapAxisBinding(
@@ -370,7 +390,7 @@ class RomLiveTracker:
             x_ch = binding.x_channel
             if not x_ch or x_ch not in values:
                 continue
-            x_val = float(values[x_ch])
+            x_val = float(values[x_ch]) * binding.x_scale
             if not math.isfinite(x_val):
                 continue
             x_bp = self._numeric_breakpoints(table_id, "x")
@@ -382,7 +402,7 @@ class RomLiveTracker:
                 y_ch = binding.y_channel
                 if not y_ch or y_ch not in values:
                     continue
-                y_val = float(values[y_ch])
+                y_val = float(values[y_ch]) * binding.y_scale
                 if not math.isfinite(y_val):
                     continue
                 y_bp = self._numeric_breakpoints(table_id, "y")

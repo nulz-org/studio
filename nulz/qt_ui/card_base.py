@@ -167,6 +167,7 @@ class WidgetCardBase(QFrame):
     options_updated = Signal(str, dict)
     type_change_requested = Signal(str, str)
     color_pick_requested = Signal(str)
+    collapse_toggled = Signal(str)
 
     def __init__(self, spec: WidgetSpec, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -177,6 +178,7 @@ class WidgetCardBase(QFrame):
         self._dragging = False
         self._resizing = False
         self._is_compact = spec.type in COMPACT_WIDGET_TYPES
+        self._card_collapsed = bool(spec.options.get("collapsed", False))
         self._title_accent: str | None = None
 
         self.setObjectName("WidgetCard")
@@ -207,6 +209,17 @@ class WidgetCardBase(QFrame):
         self._title_label = _ElidedTitleLabel(self._format_title(spec), self._header)
         hbox.addWidget(self._title_label, 0, Qt.AlignmentFlag.AlignVCenter)
         hbox.addStretch(1)
+
+        self._collapse_btn = QToolButton(self._header)
+        self._collapse_btn.setObjectName("WidgetMenuBtn")
+        self._collapse_btn.setFixedSize(18, 18)
+        self._collapse_btn.setIconSize(QSize(11, 11))
+        self._collapse_btn.setCursor(Qt.CursorShape.ArrowCursor)
+        self._collapse_btn.setToolTip("Collapse widget")
+        self._collapse_btn.clicked.connect(
+            lambda _c=False: self.collapse_toggled.emit(self.spec.id)
+        )
+        hbox.addWidget(self._collapse_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._menu_btn = QToolButton(self._header)
         self._menu_btn.setObjectName("WidgetMenuBtn")
@@ -246,6 +259,38 @@ class WidgetCardBase(QFrame):
         self._grip.setToolTip("Drag any edge or corner to resize widget")
 
         self._apply_title_style()
+        self._apply_collapsed_state()
+
+    @property
+    def is_collapsed(self) -> bool:
+        return self._card_collapsed
+
+    def _apply_collapsed_state(self) -> None:
+        self.body.setVisible(not self._card_collapsed)
+        prop_val = "true" if self._card_collapsed else "false"
+        self.setProperty("collapsed", prop_val)
+        self._header.setProperty("collapsed", prop_val)
+        self._header.style().unpolish(self._header)
+        self._header.style().polish(self._header)
+        ico_col = scaled_px(11)
+        self._collapse_btn.setFixedSize(scaled_px(18), scaled_px(18))
+        self._collapse_btn.setIconSize(QSize(ico_col, ico_col))
+        self._collapse_btn.setIcon(
+            render_icon(
+                "right" if self._card_collapsed else "down",
+                self._theme.muted,
+                ico_col,
+            )
+        )
+        self._collapse_btn.setToolTip(
+            "Expand widget" if self._card_collapsed else "Collapse widget"
+        )
+        if self._card_collapsed:
+            for edge in ("t", "b", "tl", "tr", "bl", "br"):
+                h = self._resize_handles.get(edge)
+                if h is not None and not h._active:
+                    h.hide()
+        self.update()
 
     def _format_title(self, spec: WidgetSpec) -> str:
         raw = spec.title or spec.type.title()
@@ -277,6 +322,16 @@ class WidgetCardBase(QFrame):
         self._menu_btn.setFixedSize(scaled_px(20), scaled_px(18))
         self._menu_btn.setIconSize(QSize(ico_menu, ico_menu))
         self._menu_btn.setIcon(render_icon("ellipsis", self._theme.muted, ico_menu))
+        ico_col = scaled_px(11)
+        self._collapse_btn.setFixedSize(scaled_px(18), scaled_px(18))
+        self._collapse_btn.setIconSize(QSize(ico_col, ico_col))
+        self._collapse_btn.setIcon(
+            render_icon(
+                "right" if self._card_collapsed else "down",
+                self._theme.muted,
+                ico_col,
+            )
+        )
         if self._close_btn is not None:
             ico_close = scaled_px(11)
             self._close_btn.setFixedSize(scaled_px(18), scaled_px(18))
@@ -302,10 +357,46 @@ class WidgetCardBase(QFrame):
     def update_spec(self, spec: WidgetSpec) -> None:
         self.spec = spec
         self._title_label.setText(self._format_title(spec))
+        new_collapsed = bool(spec.options.get("collapsed", False))
+        if new_collapsed != self._card_collapsed:
+            self._card_collapsed = new_collapsed
+            self._apply_collapsed_state()
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
         self._apply_title_style()
+        self._apply_collapsed_state()
+
+    @property
+    def is_collapsed(self) -> bool:
+        return self._card_collapsed
+
+    def _apply_collapsed_state(self) -> None:
+        self.body.setVisible(not self._card_collapsed)
+        prop_val = "true" if self._card_collapsed else "false"
+        self.setProperty("collapsed", prop_val)
+        self._header.setProperty("collapsed", prop_val)
+        self._header.style().unpolish(self._header)
+        self._header.style().polish(self._header)
+        ico_col = scaled_px(11)
+        self._collapse_btn.setFixedSize(scaled_px(18), scaled_px(18))
+        self._collapse_btn.setIconSize(QSize(ico_col, ico_col))
+        self._collapse_btn.setIcon(
+            render_icon(
+                "right" if self._card_collapsed else "down",
+                self._theme.muted,
+                ico_col,
+            )
+        )
+        self._collapse_btn.setToolTip(
+            "Expand widget" if self._card_collapsed else "Collapse widget"
+        )
+        if self._card_collapsed:
+            for edge in ("t", "b", "tl", "tr", "bl", "br"):
+                h = self._resize_handles.get(edge)
+                if h is not None and not h._active:
+                    h.hide()
+        self.update()
         self.update()
 
     def set_selected(self, selected: bool) -> None:
@@ -352,6 +443,8 @@ class WidgetCardBase(QFrame):
         menu = QMenu(self)
         edit_act = menu.addAction("Widget Settings...")
         edit_act.triggered.connect(lambda: self.edit_requested.emit(self.spec.id))
+        col_act = menu.addAction("Expand widget" if self._card_collapsed else "Collapse widget")
+        col_act.triggered.connect(lambda: self.collapse_toggled.emit(self.spec.id))
         before_count = len(menu.actions())
         self.extra_menu_actions(menu)
         if len(menu.actions()) > before_count:
@@ -389,7 +482,11 @@ class WidgetCardBase(QFrame):
             handle.raise_()
 
     def _set_resize_handles_visible(self, visible: bool) -> None:
-        for handle in self._resize_handles.values():
+        for edge, handle in self._resize_handles.items():
+            if visible and self._card_collapsed and edge not in ("l", "r"):
+                if not handle._active and handle.isVisible():
+                    handle.hide()
+                continue
             if visible:
                 if not handle.isVisible():
                     handle.show()
@@ -424,6 +521,8 @@ class WidgetCardBase(QFrame):
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
+        if self._card_collapsed:
+            return
         painter = QPainter(self)
         grip_color = QColor(self._theme.muted)
         grip_color.setAlpha(130)
@@ -433,11 +532,21 @@ class WidgetCardBase(QFrame):
         painter.drawLine(w - 3, h - 8, w - 3, h - 3)
         painter.end()
 
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and event.position().y() <= self._header.height() + 4
+        ):
+            self.collapse_toggled.emit(self.spec.id)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self.selected_changed.emit(self.spec.id)
             pos = event.position().toPoint()
-            if pos.x() >= self.width() - 14 and pos.y() >= self.height() - 14:
+            if not self._card_collapsed and pos.x() >= self.width() - 14 and pos.y() >= self.height() - 14:
                 self._resizing = True
                 self.resize_started.emit(self.spec.id, event.globalPosition().toPoint(), "br")
                 event.accept()

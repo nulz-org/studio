@@ -851,6 +851,9 @@ QWidget#WidgetHead[compact="true"] {{
     background-color: transparent;
     border-bottom: none;
 }}
+QWidget#WidgetHead[collapsed="true"] {{
+    border-bottom: none;
+}}
 QToolButton#WidgetMenuBtn {{
     background: transparent;
     border: none;

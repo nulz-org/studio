@@ -195,6 +195,7 @@ class DashboardMainWindow(QMainWindow):
         self._last_icon_sig: tuple | None = None
         self._last_src_badge_html: str = ""
         self._last_map_badge_html: str = ""
+        self._last_page_btn_sig: tuple | None = None
         self._last_clock_text: tuple[str, str] = ("", "")
         self._last_dock_refresh_mono: float = 0.0
         self.audio = AudioCuePlayer(
@@ -304,6 +305,16 @@ class DashboardMainWindow(QMainWindow):
         self.map_badge.setTextFormat(Qt.TextFormat.RichText)
         top.addWidget(self.map_badge)
 
+        self.page_switch_btn = QToolButton(self)
+        self.page_switch_btn.setObjectName("PageSwitchBtn")
+        self.page_switch_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.page_switch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.page_switch_btn.setFixedHeight(22)
+        self.page_switch_btn.setToolTip("Switch ECU dynamic telemetry page (1-click)")
+        self.page_switch_btn.setText("PAGE: DEFAULT \u25be")
+        self.page_switch_btn.clicked.connect(self._open_page_quick_menu)
+        top.addWidget(self.page_switch_btn)
+
         self.schema_warn_badge = QLabel("SCHEMA MISMATCH")
         self.schema_warn_badge.setTextFormat(Qt.TextFormat.RichText)
         self.schema_warn_badge.hide()
@@ -387,6 +398,7 @@ class DashboardMainWindow(QMainWindow):
         canvas.quick_close_widget_requested.connect(
             lambda wid: self.remove_widget(wid, confirm=False)
         )
+        canvas.collapse_widget_requested.connect(self.toggle_widget_collapsed)
         canvas.channel_dropped_on_canvas.connect(self._on_channel_dropped_on_canvas)
         canvas.channel_dropped_on_widget.connect(self._on_channel_dropped_on_widget)
         canvas.widget_options_updated.connect(self._on_widget_options_updated)
@@ -680,6 +692,7 @@ class DashboardMainWindow(QMainWindow):
         self.fps_overlay.set_theme(self._theme)
         self._last_src_badge_html = ""
         self._last_map_badge_html = ""
+        self._last_page_btn_sig = None
         self._last_widget_paint_sig = None
         self._refresh_top_icons(force=True)
         for listener in tuple(self._theme_listeners):
@@ -733,6 +746,8 @@ class DashboardMainWindow(QMainWindow):
             btn.setIconSize(QSize(ico_s, ico_s))
         self.channels_btn.setFixedHeight(scaled_px(24))
         self.channels_btn.setIconSize(QSize(ico_s, ico_s))
+        self.page_switch_btn.setFixedHeight(scaled_px(22))
+        self._last_page_btn_sig = None
         clk_s = scaled_px(13)
         self.clock_icon_label.setFixedSize(clk_s, clk_s)
         for div in self._dividers:
@@ -985,6 +1000,45 @@ class DashboardMainWindow(QMainWindow):
         if map_html != self._last_map_badge_html:
             self._last_map_badge_html = map_html
             self.map_badge.setText(map_html)
+
+        page_id = self.controller.model.page_configuration_id
+        page_labels = self.controller.model.configuration_labels
+        if page_id is not None and page_id in page_labels:
+            page_name = page_labels[page_id]
+        else:
+            page_name = "DEFAULT"
+        page_short = page_name if len(page_name) <= 18 else (page_name[:17] + "\u2026")
+        page_verified = (
+            self.controller.matching_page_frames() is not None
+            if not in_replay
+            else False
+        )
+        page_sig = (
+            t.name,
+            badge_fs,
+            page_id,
+            page_short,
+            in_replay,
+            page_verified,
+            bool(self.controller.page_identity_pending),
+        )
+        if page_sig != self._last_page_btn_sig:
+            self._last_page_btn_sig = page_sig
+            self.page_switch_btn.setVisible(not in_replay)
+            accent_col = (
+                t.cyan
+                if (page_id is not None and page_id != 0)
+                else (t.text if page_verified else t.soft)
+            )
+            border_col = t.cyan if (page_id is not None and page_id != 0) else t.line
+            self.page_switch_btn.setText(f"PAGE: {page_short} \u25be")
+            self.page_switch_btn.setStyleSheet(
+                f"QToolButton#PageSwitchBtn {{ color: {accent_col}; background: {t.cell}; "
+                f"border: 1px solid {border_col}; border-radius: 4px; "
+                f"padding: 0px {scaled_px(7)}px; font-family: {MONO_CSS}; "
+                f"font-size: {scaled_px(10)}px; font-weight: 600; }}"
+                f"QToolButton#PageSwitchBtn:hover {{ border-color: {t.cyan}; color: {t.text}; }}"
+            )
 
         mismatch = view.status.label == "SCHEMA MISMATCH"
         self.schema_warn_badge.setVisible(mismatch)
@@ -1704,6 +1758,66 @@ class DashboardMainWindow(QMainWindow):
     def _on_grid_layout_committed(self, widgets: tuple) -> None:
         self._replace_active_tab_widgets(tuple(widgets))
 
+    def toggle_widget_collapsed(self, widget_id: str) -> None:
+        """Toggle a widget between collapsed header-only (h=1) and its restored height."""
+        from tools.can_dashboard.workspace import compute_resize_layout
+
+        active = self._workspace.active_tab
+        if active is None:
+            return
+        target = next((w for w in active.widgets if w.id == widget_id), None)
+        if target is None:
+            return
+        currently_collapsed = bool(target.options.get("collapsed", False))
+        opts = copy.deepcopy(target.options)
+        if not currently_collapsed:
+            opts["expanded_h"] = max(2, int(target.h))
+            opts["collapsed"] = True
+            target_h = 1
+        else:
+            target_h = max(2, int(opts.get("expanded_h", 6)))
+            opts["collapsed"] = False
+
+        probe = WidgetSpec(
+            id=target.id,
+            type=target.type,
+            title=target.title,
+            ids=target.ids,
+            x=target.x,
+            y=target.y,
+            w=target.w,
+            h=target.h,
+            options=opts,
+        )
+        initial_rects = {w.id: w.rect for w in active.widgets}
+        widgets_with_probe = tuple(
+            probe if w.id == widget_id else w for w in active.widgets
+        )
+        new_rects = compute_resize_layout(
+            probe,
+            target.w,
+            target_h,
+            initial_rects,
+            widgets_with_probe,
+        )
+        if new_rects is None:
+            return
+        updated = tuple(
+            WidgetSpec(
+                id=w.id,
+                type=w.type,
+                title=w.title,
+                ids=w.ids,
+                x=new_rects[w.id].x,
+                y=new_rects[w.id].y,
+                w=new_rects[w.id].w,
+                h=new_rects[w.id].h,
+                options=copy.deepcopy(opts if w.id == widget_id else w.options),
+            )
+            for w in active.widgets
+        )
+        self._replace_active_tab_widgets(updated)
+
     def _on_widget_options_updated(self, widget_id: str, options: dict) -> None:
         active = self._workspace.active_tab
         if active is None:
@@ -2036,6 +2150,61 @@ class DashboardMainWindow(QMainWindow):
         self.toasts.push(
             f"Settings updated \u00b7 {res.theme.title()} {int(round(res.ui_scale * 100))}% \u00b7 {res.channel} (0x{res.can_id:03X})"
         )
+
+    def _open_page_quick_menu(self) -> None:
+        from tools.can_dashboard.controller import offered_configurations
+
+        menu = QMenu(self)
+        ctrl = self.controller
+        frames = ctrl.matching_page_frames()
+        labels = ctrl.model.configuration_labels
+        offered = offered_configurations(labels, frames)
+        active_id = ctrl.model.page_configuration_id
+        can_send = ctrl.player is None and frames is not None
+
+        if not can_send and ctrl.player is None:
+            verify_act = menu.addAction(
+                "Verify ECU ROM"
+                if not ctrl.page_identity_pending
+                else "Verifying ECU ROM..."
+            )
+            verify_act.setEnabled(not ctrl.page_identity_pending)
+            verify_act.triggered.connect(self._quick_verify_ecu_rom)
+            menu.addSeparator()
+
+        for cfg_id, cfg_label in sorted(labels.items()):
+            act = menu.addAction(f"{cfg_id}: {cfg_label}")
+            act.setCheckable(True)
+            act.setChecked(active_id == cfg_id)
+            act.setEnabled(can_send and (not offered or cfg_id in offered))
+            act.triggered.connect(
+                lambda _checked=False, cid=cfg_id, lbl=cfg_label: self._quick_select_page(cid, lbl)
+            )
+
+        menu.addSeparator()
+        if can_send:
+            reverify_act = menu.addAction(
+                f"Re-verify ECU ROM ({ctrl.page_rom or 'DEMO'})"
+            )
+            reverify_act.setEnabled(not ctrl.page_identity_pending)
+            reverify_act.triggered.connect(self._quick_verify_ecu_rom)
+        details_act = menu.addAction("Dynamic Page Settings...")
+        details_act.triggered.connect(self.open_dynamic_page_dialog)
+
+        pos = self.page_switch_btn.mapToGlobal(QPoint(0, self.page_switch_btn.height()))
+        menu.exec(pos)
+
+    def _quick_verify_ecu_rom(self) -> None:
+        self.controller.verify_page_identity()
+        self.toasts.push(self.controller.control_status)
+
+    def _quick_select_page(self, cfg_id: int, label: str) -> None:
+        ok = self.controller.send_page_configuration(cfg_id)
+        if ok:
+            self.toasts.push(f"ECU dynamic page -> {cfg_id}: {label}")
+            self.channel_dock.set_active_page(cfg_id)
+        else:
+            self.toasts.push(self.controller.control_status)
 
     def open_dynamic_page_dialog(self) -> None:
         dlg = DynamicPageDialog(self.controller, parent=self)

@@ -143,6 +143,15 @@ def sanitize_widget_options(
     if spec is not None and spec.validate_options is not None:
         return spec.validate_options(opts)
 
+    if "collapsed" in opts:
+        opts["collapsed"] = bool(opts["collapsed"])
+    if "expanded_h" in opts:
+        raw_eh = parse_numeric(opts.get("expanded_h"))
+        if raw_eh is not None and raw_eh >= MIN_LOAD_WIDGET_H:
+            opts["expanded_h"] = max(MIN_LOAD_WIDGET_H, min(GRID_MAX_ROWS, int(round(raw_eh))))
+        else:
+            opts.pop("expanded_h", None)
+
     if "alerts" in opts:
         opts["alerts"] = [rule.to_dict() for rule in sanitize_alerts(opts["alerts"])]
 
@@ -298,11 +307,16 @@ class WidgetSpec:
             raise ValueError("widget ids must be a list of non-empty strings")
         if not all(type(val) is int for val in (x, y, w, h)):
             raise ValueError("widget geometry must use integers")
+        min_h = (
+            1
+            if (isinstance(raw_options, Mapping) and bool(raw_options.get("collapsed")))
+            else MIN_LOAD_WIDGET_H
+        )
         if (
             x < 0
             or y < 0
             or w < 1
-            or h < MIN_LOAD_WIDGET_H
+            or h < min_h
             or x + w > GRID_MAX_COLS
             or y + h > GRID_MAX_ROWS
         ):
@@ -764,7 +778,11 @@ def compute_resize_layout(
     orig = initial_rects[widget.id]
     reg = registry or default_widget_registry()
     min_self_w = reg.min_width(widget.type, orig.w)
-    min_self_h = reg.min_height(widget.type, orig.h)
+    min_self_h = (
+        1
+        if bool(widget.options.get("collapsed"))
+        else reg.min_height(widget.type, orig.h)
+    )
     new_w = min(GRID_MAX_COLS - orig.x, max(min_self_w, target_w))
     new_h = min(GRID_MAX_ROWS - orig.y, max(min_self_h, target_h))
 

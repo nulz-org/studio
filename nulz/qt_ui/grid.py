@@ -86,6 +86,7 @@ class WorkspaceGridCanvas(QWidget):
     duplicate_widget_requested = Signal(str)
     remove_widget_requested = Signal(str)
     quick_close_widget_requested = Signal(str)
+    collapse_widget_requested = Signal(str)
     channel_dropped_on_widget = Signal(str, str, QPoint)
     channel_dropped_on_canvas = Signal(str, int, int)
     widget_options_updated = Signal(str, dict)
@@ -221,6 +222,7 @@ class WorkspaceGridCanvas(QWidget):
                 card.duplicate_requested.connect(self.duplicate_widget_requested.emit)
                 card.remove_requested.connect(self.remove_widget_requested.emit)
                 card.quick_close_requested.connect(self.quick_close_widget_requested.emit)
+                card.collapse_toggled.connect(self.collapse_widget_requested.emit)
                 card.selected_changed.connect(self.select_widget)
                 card.channel_dropped.connect(self.channel_dropped_on_widget.emit)
                 card.options_updated.connect(self.widget_options_updated.emit)
@@ -263,6 +265,9 @@ class WorkspaceGridCanvas(QWidget):
 
     def refresh_all(self, ctx: WidgetRenderContext) -> None:
         for card in self._cards.values():
+            if card.is_collapsed:
+                card.set_alert_active(card.evaluate_alerts(ctx))
+                continue
             card.refresh(ctx)
 
     def _rect_to_px(self, rect: GridRect) -> QRect:
@@ -304,7 +309,12 @@ class WorkspaceGridCanvas(QWidget):
             )
             card = self._cards.get(spec.id)
             if card is not None:
-                card.setGeometry(self._rect_to_px(rect))
+                px_rect = self._rect_to_px(rect)
+                if card.is_collapsed:
+                    min_hdr_h = card._header.height() + 4
+                    if px_rect.height() < min_hdr_h:
+                        px_rect.setHeight(min_hdr_h)
+                card.setGeometry(px_rect)
             max_bottom = max(max_bottom, rect.bottom)
             max_right = max(max_right, rect.right)
         vp = self._scroll_area.viewport()

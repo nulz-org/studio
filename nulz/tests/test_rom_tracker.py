@@ -188,6 +188,30 @@ class RomLiveTrackerTest(unittest.TestCase):
             tracker.detach_controller()
             controller.close()
 
+    def test_qh0_fuel_compensation_and_torque_tables_bind_live_channels(self):
+        session = RomSession.open_image(self.jk08a_stock, self.pack)
+        tracker = RomLiveTracker(session)
+        fc = session.definition.table_by_name("Map 2 - Fuel Compensation - Main")
+        assert fc is not None
+        fc_bind = tracker.binding_for(fc.id)
+        self.assertEqual(fc_bind.x_channel, "alpha_n_flow")
+        self.assertEqual(fc_bind.y_channel, "stock_rpm")
+        self.assertAlmostEqual(fc_bind.x_scale, 100.0 / 256.0)
+        tracker.watch_table(fc.id)
+        tracker.observe({"alpha_n_flow": 128.0, "stock_rpm": 3200.0}, timestamp=1.0)
+        fc_state = tracker.state_for(fc.id)
+        self.assertIsNotNone(fc_state.active_r)
+        self.assertIsNotNone(fc_state.active_c)
+        self.assertAlmostEqual(fc_state.x_val, 50.0, places=3)
+        self.assertAlmostEqual(fc_state.y_val, 3200.0, places=3)
+
+        tq = session.definition.table_by_name("Requested Torque Conversion by QH0 - Primary")
+        assert tq is not None
+        tq_bind = tracker.binding_for(tq.id)
+        self.assertEqual(tq_bind.x_channel, "request_flow")
+        self.assertEqual(tq_bind.y_channel, "stock_rpm")
+        self.assertAlmostEqual(tq_bind.x_scale, 100.0 / 65536.0)
+
 
 if __name__ == "__main__":
     unittest.main()

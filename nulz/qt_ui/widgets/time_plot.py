@@ -12,7 +12,11 @@ from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPen, QPixmap, Q
 from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
 from tools.can_dashboard.channels import parse_numeric
-from tools.can_dashboard.events import SeriesWindow, decimate_minmax
+from tools.can_dashboard.events import (
+    EventRecord,
+    SeriesWindow,
+    decimate_minmax_anchored,
+)
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from tools.can_dashboard.qt_ui.theme import (
     DARK_THEME,
@@ -50,6 +54,72 @@ def _fmt_mmss_cs(sec: float) -> str:
     return f"{mins:02d}:{rem:05.2f}"
 
 
+def _nice_step(raw_step: float) -> float:
+    """Round ``raw_step`` up to a clean 1 / 2 / 2.5 / 5 * 10^k tick step."""
+    if not math.isfinite(raw_step) or raw_step <= 0.0:
+        return 1.0
+    exp = math.floor(math.log10(raw_step))
+    base = 10.0 ** exp
+    scaled = raw_step / base
+    for mult in (1.0, 2.0, 2.5, 5.0, 10.0):
+        if scaled <= mult + 1e-12:
+            return mult * base
+    return 10.0 * base
+
+
+def _min_span_for_units(units: tuple[str, ...], center: float) -> float:
+    """Return a sensible minimum Y-axis span so idle noise does not over-zoom."""
+    joined = " ".join(u.lower() for u in units if u)
+    if "rpm" in joined:
+        return 100.0
+    if "afr" in joined:
+        return 0.5
+    if "lambda" in joined:
+        return 0.05
+    if "km/h" in joined or "kph" in joined or "mph" in joined:
+        return 10.0
+    if "kpa" in joined:
+        return 10.0
+    if "%" in joined:
+        return 5.0
+    if "deg" in joined or "°c" in joined or "°" in joined:
+        return 4.0
+    if "ms" in joined:
+        return 1.0
+    if "v" in joined.split():
+        return 0.5
+    return max(0.2, abs(center) * 0.02)
+
+
+def _nice_bounds(lo: float, hi: float, *, min_span: float) -> tuple[float, float]:
+    """Expand ``[lo, hi]`` with breathing room and snap to clean nice-number boundaries."""
+    if not math.isfinite(lo) or not math.isfinite(hi):
+        return (0.0, 1.0)
+    mid = (lo + hi) * 0.5
+    span = hi - lo
+    if span < min_span:
+        lo = mid - min_span * 0.5
+        hi = mid + min_span * 0.5
+        span = min_span
+    pad = span * 0.08
+    lo_p = lo - pad
+    hi_p = hi + pad
+    # Aim for ~4 nice intervals across the pane so top/mid/bottom ticks are clean.
+    step = _nice_step((hi_p - lo_p) / 4.0)
+    snapped_lo = math.floor(lo_p / step) * step
+    snapped_hi = math.ceil(hi_p / step) * step
+    if snapped_hi <= snapped_lo:
+        snapped_hi = snapped_lo + step
+    # Clean floating-point noise like -0.0 or 14.600000000000001.
+    snapped_lo = round(snapped_lo, 9)
+    snapped_hi = round(snapped_hi, 9)
+    if snapped_lo == 0.0:
+        snapped_lo = 0.0
+    if snapped_hi == 0.0:
+        snapped_hi = 0.0
+    return (snapped_lo, snapped_hi)
+
+
 class _TimePlotCanvas(QWidget):
     """Pure QPainter multi-pane plot surface with pixel-column min/max decimation."""
 
@@ -73,10 +143,18 @@ class _TimePlotCanvas(QWidget):
         self._y_mode: str = "auto"  # "auto" | "dual" | "normalized"
         self._replay_active: bool = False
         self._replay_pos: float | None = None
+        self._loop_in: float | None = None
+        self._loop_out: float | None = None
+        self._loop_enabled: bool = False
+        self._markers: tuple[EventRecord, ...] = ()
         self._hover_pos: QPointF | None = None
         self._pane_rects: list[QRectF] = []
         self._pane_bounds_list: list[dict[str, tuple[float, float]]] = []
-        self._left_pad: float = 46.0
+        self._left_pad: float = 58.0
+        self._sticky_left_pad: float = 0.0
+        self._sticky_right_pad: float = 0.0
+        self._pad_layout_sig: tuple | None = None
+        self._held_bounds: dict[tuple[str, ...], tuple[float, float, float | None]] = {}
         self._legend_hits: list[tuple[QRectF, str]] = []
         self._dec_cache_win_id: int = 0
         self._dec_cache: dict[tuple[str, int], tuple[tuple[float, ...], tuple[float | None, ...]]] = {}
@@ -89,6 +167,7 @@ class _TimePlotCanvas(QWidget):
         self._theme = theme
         self._static_key = None
         self._last_state_sig = None
+        self._pad_layout_sig = None
         self.update()
 
     def set_state(
@@ -106,16 +185,25 @@ class _TimePlotCanvas(QWidget):
         y_mode: str,
         replay_active: bool,
         replay_pos: float | None,
+        loop_in: float | None = None,
+        loop_out: float | None = None,
+        loop_enabled: bool = False,
+        markers: tuple[EventRecord, ...] = (),
     ) -> None:
         win_id = id(window)
         norm_y = y_mode if y_mode in ("auto", "dual", "normalized") else "auto"
         latest_dict = dict(latest or {})
+        marker_sig = tuple((round(m.time, 3), m.label) for m in markers)
         state_sig = (
             win_id,
             panes,
             norm_y,
             bool(replay_active),
             None if replay_pos is None else round(float(replay_pos), 3),
+            None if loop_in is None else round(float(loop_in), 3),
+            None if loop_out is None else round(float(loop_out), 3),
+            bool(loop_enabled),
+            marker_sig,
             tuple((k, latest_dict.get(k, "")) for p in panes for k in p),
             tuple((k, inactive.get(k, "")) for p in panes for k in p),
             tuple((k, colors[k].rgba() if k in colors else 0) for p in panes for k in p),
@@ -124,6 +212,9 @@ class _TimePlotCanvas(QWidget):
         if state_sig == self._last_state_sig:
             return
         self._last_state_sig = state_sig
+        if panes != self._panes or norm_y != self._y_mode or bool(replay_active) != self._replay_active:
+            self._held_bounds.clear()
+            self._pad_layout_sig = None
         if win_id != self._dec_cache_win_id:
             self._dec_cache_win_id = win_id
             self._dec_cache.clear()
@@ -140,6 +231,10 @@ class _TimePlotCanvas(QWidget):
         self._y_mode = norm_y
         self._replay_active = replay_active
         self._replay_pos = replay_pos
+        self._loop_in = loop_in
+        self._loop_out = loop_out
+        self._loop_enabled = bool(loop_enabled)
+        self._markers = markers
         self.update()
 
     def pane_index_at(self, local_y: float) -> int:
@@ -186,12 +281,47 @@ class _TimePlotCanvas(QWidget):
                         hi = th
         if not math.isfinite(lo) or not math.isfinite(hi):
             res = (0.0, 1.0)
-        elif hi <= lo:
-            pad = max(1.0, abs(lo) * 0.1)
-            res = (lo - pad, hi + pad)
+            self._bounds_cache[keys] = res
+            return res
+
+        units = tuple(self._units.get(k, "") for k in keys)
+        min_span = _min_span_for_units(units, (lo + hi) * 0.5)
+        target_lo, target_hi = _nice_bounds(lo, hi, min_span=min_span)
+
+        # Hysteresis prevents Y-axis pumping on noisy live signals while expanding immediately.
+        now_mono = time.monotonic()
+        held = self._held_bounds.get(keys)
+        if held is None:
+            res = (target_lo, target_hi)
+            self._held_bounds[keys] = (target_lo, target_hi, None)
         else:
-            pad = (hi - lo) * 0.06
-            res = (lo - pad, hi + pad)
+            cur_lo, cur_hi, shrink_since = held
+            if lo < cur_lo or hi > cur_hi:
+                # Data escaped current bounds -> expand immediately to fit cleanly.
+                new_lo = min(cur_lo, target_lo) if (lo < cur_lo and hi <= cur_hi) else target_lo
+                new_hi = max(cur_hi, target_hi) if (hi > cur_hi and lo >= cur_lo) else target_hi
+                res = _nice_bounds(new_lo, new_hi, min_span=min_span)
+                # Ensure the actual raw data is strictly contained after snapping.
+                if res[0] > lo or res[1] < hi:
+                    res = (target_lo, target_hi)
+                self._held_bounds[keys] = (res[0], res[1], None)
+            else:
+                cur_span = max(1e-9, cur_hi - cur_lo)
+                tgt_span = max(1e-9, target_hi - target_lo)
+                # Only shrink after data stays within <55% of the current range for >= 2.0s.
+                if tgt_span < cur_span * 0.55:
+                    if shrink_since is None:
+                        self._held_bounds[keys] = (cur_lo, cur_hi, now_mono)
+                        res = (cur_lo, cur_hi)
+                    elif (now_mono - shrink_since) >= 2.0:
+                        res = (target_lo, target_hi)
+                        self._held_bounds[keys] = (target_lo, target_hi, None)
+                    else:
+                        res = (cur_lo, cur_hi)
+                else:
+                    if shrink_since is not None:
+                        self._held_bounds[keys] = (cur_lo, cur_hi, None)
+                    res = (cur_lo, cur_hi)
         self._bounds_cache[keys] = res
         return res
 
@@ -208,6 +338,10 @@ class _TimePlotCanvas(QWidget):
             round(current_ui_scale(), 2),
             self._panes,
             self._y_mode,
+            None if self._loop_in is None else round(float(self._loop_in), 3),
+            None if self._loop_out is None else round(float(self._loop_out), 3),
+            bool(self._loop_enabled),
+            tuple((round(m.time, 3), m.label) for m in self._markers),
             tuple((k, self._latest.get(k, "")) for p in self._panes for k in p),
             tuple((k, self._inactive.get(k, "")) for p in self._panes for k in p),
             tuple((k, self._colors[k].rgba() if k in self._colors else 0) for p in self._panes for k in p),
@@ -244,10 +378,18 @@ class _TimePlotCanvas(QWidget):
         font_leg = _mono_font(scaled_px(11), bold=False)
         font_leg_val = _mono_font(scaled_px(11), bold=True)
 
-        # Precompute per-pane bounds and dynamic left/right axis gutters so ticks never clip.
+        # Precompute per-pane bounds and sticky axis gutters so plot_rect never jitters horizontally.
         pane_bounds_list: list[dict[str, tuple[float, float]]] = []
         painter.setFont(font_axis)
         axis_fm = painter.fontMetrics()
+        baseline_left = max(56.0, float(axis_fm.horizontalAdvance("-1000.0")) + 14.0)
+        baseline_right = max(48.0, float(axis_fm.horizontalAdvance("-100.0")) + 12.0)
+        pad_sig = (t.name, round(current_ui_scale(), 2), self._panes, self._y_mode)
+        if pad_sig != self._pad_layout_sig:
+            self._pad_layout_sig = pad_sig
+            self._sticky_left_pad = baseline_left
+            self._sticky_right_pad = baseline_right if self._y_mode == "dual" else 10.0
+
         max_left_w = axis_fm.horizontalAdvance("100%")
         max_right_w = 0
         for pane_keys in self._panes:
@@ -274,8 +416,17 @@ class _TimePlotCanvas(QWidget):
                 for v in (l_lo, (l_lo + l_hi) * 0.5, l_hi):
                     max_left_w = max(max_left_w, axis_fm.horizontalAdvance(_fmt_axis_val(v, l_span)))
 
-        left_pad = max(46.0, float(max_left_w) + 14.0)
-        right_pad = max(44.0, float(max_right_w) + 12.0) if self._y_mode == "dual" else 10.0
+        needed_left = max(baseline_left, float(max_left_w) + 14.0)
+        if needed_left > self._sticky_left_pad:
+            self._sticky_left_pad = needed_left
+        left_pad = self._sticky_left_pad
+        if self._y_mode == "dual":
+            needed_right = max(baseline_right, float(max_right_w) + 12.0)
+            if needed_right > self._sticky_right_pad:
+                self._sticky_right_pad = needed_right
+            right_pad = self._sticky_right_pad
+        else:
+            right_pad = 10.0
         self._left_pad = left_pad
         self._pane_bounds_list = pane_bounds_list
 
@@ -377,6 +528,67 @@ class _TimePlotCanvas(QWidget):
                 if gx1 > gx0:
                     painter.fillRect(QRectF(gx0, p_top, gx1 - gx0, p_h), gap_col)
 
+            # Replay loop [IN..OUT] highlight region.
+            if self._replay_active and (self._loop_in is not None or self._loop_out is not None):
+                l_in = win.t_start if self._loop_in is None else self._loop_in
+                l_out = win.t_end if self._loop_out is None else self._loop_out
+                if l_out > win.t_start and l_in < win.t_end:
+                    lx0 = self._time_to_x(max(l_in, win.t_start), plot_rect)
+                    lx1 = self._time_to_x(min(l_out, win.t_end), plot_rect)
+                    if lx1 > lx0:
+                        loop_fill = QColor(t.cyan if self._loop_enabled else t.muted)
+                        loop_fill.setAlpha(28 if self._loop_enabled else 14)
+                        painter.fillRect(QRectF(lx0, p_top, lx1 - lx0, p_h), loop_fill)
+                    loop_pen = QPen(QColor(t.cyan if self._loop_enabled else t.muted), 1.2)
+                    painter.setPen(loop_pen)
+                    if self._loop_in is not None and win.t_start <= self._loop_in <= win.t_end:
+                        ix = self._time_to_x(self._loop_in, plot_rect)
+                        painter.drawLine(QPointF(ix, p_top), QPointF(ix, p_bottom))
+                        if p_idx == 0:
+                            painter.setFont(font_axis)
+                            painter.drawText(
+                                QRectF(ix + 3.0, p_top + 1.0, 24.0, 12.0),
+                                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                                "IN",
+                            )
+                    if self._loop_out is not None and win.t_start <= self._loop_out <= win.t_end:
+                        ox = self._time_to_x(self._loop_out, plot_rect)
+                        painter.drawLine(QPointF(ox, p_top), QPointF(ox, p_bottom))
+                        if p_idx == 0:
+                            painter.setFont(font_axis)
+                            painter.drawText(
+                                QRectF(max(p_left, ox - 28.0), p_top + 1.0, 25.0, 12.0),
+                                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                                "OUT",
+                            )
+
+            # Manual markers vertical lines + top label chips on pane 0.
+            if self._markers:
+                mk_pen = QPen(QColor(t.green), 1.1, Qt.PenStyle.DashLine)
+                last_tag_right = -1e9
+                for mk in self._markers:
+                    if not (win.t_start <= mk.time <= win.t_end):
+                        continue
+                    mx = self._time_to_x(mk.time, plot_rect)
+                    painter.setPen(mk_pen)
+                    painter.drawLine(QPointF(mx, p_top), QPointF(mx, p_bottom))
+                    if p_idx == 0 and mk.label:
+                        painter.setFont(font_axis)
+                        short_lbl = mk.label if len(mk.label) <= 24 else (mk.label[:23] + "\u2026")
+                        tw = float(axis_fm.horizontalAdvance(short_lbl)) + 8.0
+                        tx = min(p_right - tw - 2.0, mx + 3.0)
+                        if tx >= last_tag_right + 4.0 and tx >= p_left:
+                            tag_rect = QRectF(tx, p_top + 2.0, tw, 13.0)
+                            tag_bg = QColor(t.cell)
+                            tag_bg.setAlpha(220)
+                            painter.setBrush(tag_bg)
+                            painter.setPen(QPen(QColor(t.green), 0.9))
+                            painter.drawRoundedRect(tag_rect, 2.0, 2.0)
+                            painter.setPen(QColor(t.green))
+                            painter.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, short_lbl)
+                            last_tag_right = tag_rect.right()
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+
             bounds_by_key = pane_bounds_list[p_idx]
 
             # Y axis ticks.
@@ -444,7 +656,9 @@ class _TimePlotCanvas(QWidget):
                 dec_key = (key, max_pts)
                 cached_dec = self._dec_cache.get(dec_key)
                 if cached_dec is None:
-                    cached_dec = decimate_minmax(win.times, vals, max_pts)
+                    cached_dec = decimate_minmax_anchored(
+                        win.times, vals, max_pts, win.t_start, win.t_end
+                    )
                     self._dec_cache[dec_key] = cached_dec
                 dec_t, dec_v = cached_dec
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -852,10 +1066,10 @@ class TimePlotWidgetCard(WidgetCardBase):
             return
         self._last_refresh_bucket = bucket
         if hist_ver is None or win_key != self._last_win_key or self._cached_window is None:
-            canvas_w = max(160, self._canvas.width())
-            max_pts = max(120, min(600, canvas_w))
+            # Avoid pre-decimation stride aliasing in SeriesStore; let the canvas run one
+            # world-time-anchored min/max decimation pass. Cap only huge multi-hour windows.
             self._cached_window = ctx.controller.series_window(
-                all_keys, window_seconds=window_s, max_points=max_pts
+                all_keys, window_seconds=window_s, max_points=4000
             )
             self._last_win_key = win_key
         self._last_refresh_at = now_mono
@@ -891,7 +1105,11 @@ class TimePlotWidgetCard(WidgetCardBase):
             )
 
         y_mode = str(self.spec.options.get("yMode", self.spec.options.get("y_mode", "auto")))
-        replay_pos = ctx.controller.player.position if ctx.controller.player is not None else None
+        replay_pos = player.position if player is not None else None
+        loop_in = player.loop_in if player is not None else None
+        loop_out = player.loop_out if player is not None else None
+        loop_enabled = bool(player is not None and player.loop)
+        manual_markers = tuple(ev for ev in ctx.controller.events() if ev.is_manual)
         self._canvas.set_state(
             window=window,
             panes=panes,
@@ -905,4 +1123,8 @@ class TimePlotWidgetCard(WidgetCardBase):
             y_mode=y_mode,
             replay_active=ctx.replay_active,
             replay_pos=replay_pos,
+            loop_in=loop_in,
+            loop_out=loop_out,
+            loop_enabled=loop_enabled,
+            markers=manual_markers,
         )

@@ -457,6 +457,89 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win.deleteLater()
                 self.app.processEvents()
 
+    def test_collapsible_widgets_topbar_page_switcher_and_markdown_heading_spacing(self):
+        from tools.can_dashboard.qt_ui.agent.markdown_view import render_markdown_html
+        from tools.can_dashboard.workspace import TabSpec
+
+        md_html = render_markdown_html(
+            "- [ ] Step 1 task\n\n### Step 2 heading\n\n- [ ] Next task\n"
+        )
+        self.assertIn("<p style=\"font-size:13px;font-weight:700;", md_html)
+        self.assertIn("margin-top:12px;", md_html)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            win = DashboardMainWindow(_make_plan(settings_path))
+            try:
+                w1 = WidgetSpec(
+                    id="w-plot",
+                    type="plot",
+                    title="RPM Plot",
+                    ids=("rpm",),
+                    x=0,
+                    y=0,
+                    w=14,
+                    h=8,
+                )
+                w2 = WidgetSpec(
+                    id="w-timers",
+                    type="timers",
+                    title="Accel Timers",
+                    ids=(),
+                    x=0,
+                    y=8,
+                    w=14,
+                    h=5,
+                )
+                ws = Workspace(
+                    version=win.workspace.version,
+                    tabs=(TabSpec(id="tab-col", name="Test", widgets=(w1, w2)),),
+                    active_tab_id="tab-col",
+                    virtuals=(),
+                    colors={},
+                    color_mode=win.workspace.color_mode,
+                )
+                win.commit_workspace(ws)
+                win.resize(1100, 720)
+                win.show()
+                self.app.processEvents()
+
+                # TopBar quick ECU Dynamic Page switcher button exists and is visible.
+                self.assertTrue(win.page_switch_btn.isVisible())
+                self.assertIn("PAGE:", win.page_switch_btn.text())
+
+                # Collapse w1 -> h becomes 1, expanded_h stored, body hidden, workspace round-trips.
+                win.toggle_widget_collapsed("w-plot")
+                self.app.processEvents()
+                active_w1 = next(w for w in win.workspace.active_tab.widgets if w.id == "w-plot")
+                self.assertEqual(active_w1.h, 1)
+                self.assertTrue(active_w1.options.get("collapsed"))
+                self.assertEqual(active_w1.options.get("expanded_h"), 8)
+                card1 = win.workspace_area.canvas.card("w-plot")
+                self.assertIsNotNone(card1)
+                self.assertTrue(card1.is_collapsed)
+                self.assertFalse(card1.body.isVisible())
+
+                # Workspace JSON serialization round-trips collapsed h=1 cleanly.
+                reloaded = Workspace.from_dict(win.workspace.to_dict())
+                reloaded_w1 = next(w for w in reloaded.active_tab.widgets if w.id == "w-plot")
+                self.assertEqual(reloaded_w1.h, 1)
+                self.assertTrue(reloaded_w1.options.get("collapsed"))
+
+                # Expand w1 -> restores h=8 cleanly without overlapping w2.
+                win.toggle_widget_collapsed("w-plot")
+                self.app.processEvents()
+                restored_w1 = next(w for w in win.workspace.active_tab.widgets if w.id == "w-plot")
+                restored_w2 = next(w for w in win.workspace.active_tab.widgets if w.id == "w-timers")
+                self.assertEqual(restored_w1.h, 8)
+                self.assertFalse(restored_w1.options.get("collapsed"))
+                self.assertFalse(restored_w1.rect.overlaps(restored_w2.rect))
+                self.assertTrue(win.workspace_area.canvas.card("w-plot").body.isVisible())
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

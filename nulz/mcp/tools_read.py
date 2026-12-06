@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import math
+from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from tools.can_dashboard import __version__
@@ -885,6 +887,121 @@ def register_read_tools(
                 "additionalProperties": False,
             },
             handler=_list_events,
+            read_only=True,
+            annotations=READ_ONLY_ANNOTATIONS,
+        )
+    )
+
+    # 7b. list_recordings
+    _LOG_SUFFIXES = frozenset({".mlg", ".trc", ".csv", ".log"})
+
+    def _list_recordings(args: dict[str, Any]) -> dict[str, Any]:
+        raw_dir = str(args.get("directory", "")).strip()
+        pattern = str(args.get("search", "")).strip().lower()
+        limit = max(1, min(200, int(args.get("limit", 40))))
+
+        def _dirs() -> tuple[list[Path], str | None]:
+            ctrl = bridge.controller()
+            search_dirs: list[Path] = []
+            if raw_dir:
+                search_dirs.append(Path(raw_dir).expanduser().resolve())
+            else:
+                for key in ("logs", "replay", "export"):
+                    val = str(ctrl.settings.last_dirs.get(key, "")).strip()
+                    if val:
+                        p = Path(val).expanduser().resolve()
+                        if p not in search_dirs:
+                            search_dirs.append(p)
+                art_logs = (bridge.artifacts_dir() / "logs").resolve()
+                if art_logs not in search_dirs:
+                    search_dirs.append(art_logs)
+                art_root = bridge.artifacts_dir().resolve()
+                if art_root not in search_dirs:
+                    search_dirs.append(art_root)
+            active_path = (
+                str(ctrl.player.timeline.path)
+                if ctrl.player is not None
+                else None
+            )
+            return search_dirs, active_path
+
+        search_dirs, active_path = bridge.invoke(_dirs)
+        seen: set[Path] = set()
+        entries: list[tuple[float, dict[str, Any]]] = []
+        for directory in search_dirs:
+            if not directory.is_dir():
+                continue
+            try:
+                children = list(directory.iterdir())
+            except OSError:
+                continue
+            for item in children:
+                if not item.is_file():
+                    continue
+                if item.suffix.lower() not in _LOG_SUFFIXES:
+                    continue
+                resolved = item.resolve()
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                if pattern and pattern not in item.name.lower():
+                    continue
+                try:
+                    st = resolved.stat()
+                except OSError:
+                    continue
+                sidecar = resolved.with_suffix(resolved.suffix + ".markers.json")
+                entries.append((
+                    st.st_mtime,
+                    {
+                        "path": str(resolved),
+                        "name": item.name,
+                        "format": item.suffix.lower().lstrip("."),
+                        "size_bytes": int(st.st_size),
+                        "modified_utc": datetime.fromtimestamp(
+                            st.st_mtime, tz=timezone.utc
+                        ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "has_markers_sidecar": sidecar.is_file(),
+                        "active": active_path == str(resolved),
+                    },
+                ))
+        entries.sort(key=lambda pair: pair[0], reverse=True)
+        selected = [row for _mtime, row in entries[:limit]]
+        return {
+            "count": len(selected),
+            "total_found": len(entries),
+            "searched_directories": [str(d) for d in search_dirs if d.is_dir()],
+            "recordings": selected,
+        }
+
+    registry.register(
+        ToolSpec(
+            name="list_recordings",
+            description=(
+                "List available telemetry log recordings (.mlg, .trc, .csv, .log) "
+                "sorted newest-first so they can be opened with control_replay(action='open')."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "directory": {
+                        "type": "string",
+                        "description": "Optional directory to scan instead of the default dashboard log folders.",
+                    },
+                    "search": {
+                        "type": "string",
+                        "description": "Optional case-insensitive filename substring filter.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "default": 40,
+                    },
+                },
+                "additionalProperties": False,
+            },
+            handler=_list_recordings,
             read_only=True,
             annotations=READ_ONLY_ANNOTATIONS,
         )
