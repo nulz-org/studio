@@ -191,17 +191,11 @@ class MacosPackageTest(unittest.TestCase):
             self.assertTrue((target / "keep.txt").is_file())
 
     def test_the_bundle_carries_the_wire_schemas_and_configuration_frames_only(self):
-        # The decoder loads every historical schema when it starts.
-        historical = [
-            path.relative_to(package_macos.ROOT).as_posix()
-            for path in can_telemetry.HISTORICAL_SCHEMAS
-        ]
         self.assertEqual(
             [source.relative_to(package_macos.ROOT).as_posix() for source, _ in package_macos.DATA_FILES],
             [
                 "patches/can-telemetry-schema.json",
-                *historical,
-                "patches/can-telemetry-configurations.json",
+                "patches/can-telemetry-watch-catalog.json",
             ],
         )
         # The frozen modules find each file at its repository path.

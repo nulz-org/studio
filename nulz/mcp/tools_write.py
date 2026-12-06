@@ -156,17 +156,17 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 raise McpToolError(f"Replay file not found: {replay_path}")
             can_id_val = args.get("can_id")
 
-            def _get_load_params() -> tuple[int, str, Path | None]:
+            def _get_load_params() -> tuple[int, Path | None]:
                 ctrl = bridge.controller()
                 cid = int(ctrl.model.can_id) if can_id_val is None else int(
                     int(str(can_id_val), 0) if isinstance(can_id_val, str) else can_id_val
                 )
-                return cid, ctrl.profile, ctrl.schema
+                return cid, ctrl.schema
 
-            can_id, profile, schema = bridge.invoke(_get_load_params)
+            can_id, schema = bridge.invoke(_get_load_params)
             # Load timeline off the UI thread so large logs do not block Qt.
             try:
-                timeline = load_timeline(replay_path, can_id, profile, schema)
+                timeline = load_timeline(replay_path, can_id, schema_path=schema)
             except ReplayError as error:
                 raise McpToolError(str(error)) from error
 
@@ -530,12 +530,11 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 start,
                 stop,
                 ws.virtuals,
-                ctrl.profile,
                 ctrl.schema,
                 out_dir,
             )
 
-        timeline, start, stop, virtuals, profile, schema, out_dir = bridge.invoke(
+        timeline, start, stop, virtuals, schema, out_dir = bridge.invoke(
             _snapshot_for_export
         )
         suffix_map = {
@@ -571,7 +570,6 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 force=False,
                 origin=start,
                 virtuals=virtuals,
-                profile=profile,
                 schema_path=schema,
             )
         except ExcerptError as error:

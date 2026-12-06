@@ -92,7 +92,7 @@ def build_dynamic_context_snapshot(
             "demo_mode": bool(ctrl.demo_source),
             "ack_enabled": bool(ctrl.control_active),
             "recording": ctrl.recorder is not None,
-            "dynamic_page": ctrl.model.page_configuration_label or "DEFAULT",
+            "dynamic_watch": ctrl.watch_metric("watch_status") or "OFF",
             "replay": replay_info,
             "rom": rom_info,
             "ui": {

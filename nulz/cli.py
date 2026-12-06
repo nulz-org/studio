@@ -15,7 +15,7 @@ from tools.can_dashboard import settings as dashboard_settings
 from tools.can_dashboard.live_feed import parse_endpoint
 from tools.can_dashboard.model import DEFAULT_BITRATE, DEFAULT_CAN_ID
 from tools.can_dashboard.recording import RecoverySummary, recover_recording
-from tools.logs import can_telemetry
+from tools.logs import can_telemetry, can_telemetry_schema
 
 DESCRIPTION = "Cross-platform live dashboard for VQ custom CAN telemetry."
 LOG = dashboard_log.logger()
@@ -25,9 +25,13 @@ def parse_standard_can_id(value: str) -> int:
     try:
         can_id = int(value, 0)
     except (TypeError, ValueError) as error:
-        raise ValueError("data CAN ID must be in 0x001..0x7FE") from error
-    if not 1 <= can_id <= 0x7FE:
-        raise ValueError("data CAN ID must be in 0x001..0x7FE")
+        raise ValueError(
+            f"base CAN ID must be in 0x001..0x{can_telemetry_schema.MAX_BASE_CAN_ID:03X}"
+        ) from error
+    if not 1 <= can_id <= can_telemetry_schema.MAX_BASE_CAN_ID:
+        raise ValueError(
+            f"base CAN ID must be in 0x001..0x{can_telemetry_schema.MAX_BASE_CAN_ID:03X}"
+        )
     return can_id
 
 
@@ -60,8 +64,7 @@ class LaunchDashboard:
     bitrate: int
     can_id: int
     schema: Path
-    configurations: Path
-    profile: str
+    watch_catalog: Path
     tick_divisor: int
     listen_only: bool
     reset_channel: bool
@@ -84,8 +87,7 @@ class LaunchDashboard:
             bitrate=self.bitrate,
             can_id=self.can_id,
             schema=self.schema,
-            configurations=self.configurations,
-            profile=self.profile,
+            watch_catalog=self.watch_catalog,
             tick_divisor=self.tick_divisor,
             listen_only=self.listen_only,
             reset_channel=self.reset_channel,
@@ -168,12 +170,11 @@ def build_parser(
         help="ROM-neutral telemetry wire-schema JSON",
     )
     parser.add_argument(
-        "--configurations",
+        "--watch-catalog",
         type=Path,
-        default=can_telemetry.DEFAULT_CONFIGURATION_FRAMES,
-        help="command frames of the dynamic page configurations of the ROM",
+        default=can_telemetry.DEFAULT_WATCH_CATALOG,
+        help="Dynamic Watch RAM parameter catalog JSON",
     )
-    parser.add_argument("--profile", default="tuning")
     parser.add_argument("--tick-divisor", type=int, default=1)
     parser.add_argument(
         "--listen-only",
@@ -295,8 +296,10 @@ def parse_cli(
         parser.error("recording recovery cannot be combined with live, replay or diagnostic modes")
     if args.bitrate <= 0:
         raise SystemExit("bitrate must be positive")
-    if not 1 <= args.can_id <= 0x7FE:
-        raise SystemExit("data CAN ID must be in 0x001..0x7FE")
+    if not 1 <= args.can_id <= can_telemetry_schema.MAX_BASE_CAN_ID:
+        raise SystemExit(
+            f"base CAN ID must be in 0x001..0x{can_telemetry_schema.MAX_BASE_CAN_ID:03X}"
+        )
     if not 1 <= args.tick_divisor <= 0xFF:
         raise SystemExit("tick divisor must be in 1..255")
     if not math.isfinite(args.replay_speed) or args.replay_speed <= 0:
@@ -347,8 +350,7 @@ def parse_cli(
         bitrate=args.bitrate,
         can_id=args.can_id,
         schema=args.schema,
-        configurations=args.configurations,
-        profile=args.profile,
+        watch_catalog=args.watch_catalog,
         tick_divisor=args.tick_divisor,
         listen_only=args.listen_only,
         reset_channel=args.reset_channel,

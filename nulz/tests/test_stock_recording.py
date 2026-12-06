@@ -13,7 +13,7 @@ from tools.can_dashboard.tests.test_recording import feed_group, read_f32_record
 
 class StockRecordingTest(unittest.TestCase):
     def test_sample_frames_record_gears_speeds_and_shift_audit_operands(self):
-        dashboard = DashboardModel("tuning", 0x6F0, 1)
+        dashboard = DashboardModel(0x6F0, 1)
         frames = (
             (0x174, "3AC3BC3461000000"),
             (0x176, "032007D0000000"),
@@ -27,7 +27,7 @@ class StockRecordingTest(unittest.TestCase):
         feed_group(dashboard, DemoGenerator().group(1), 0.01)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "drive.mlg"
-            recorder = TelemetryMlgRecorder(path, "tuning", 1700000000)
+            recorder = TelemetryMlgRecorder(path, 1700000000)
             recorder.append(dashboard, 0.01)
             recorder.close()
             _header, fields, records = read_f32_records(path)
@@ -49,19 +49,19 @@ class StockRecordingTest(unittest.TestCase):
             self.assertEqual(specs["Gear"].units, "gear")
             for field in stock.FIELDS:
                 self.assertEqual(specs[field.label].units, field.unit)
-            restored = DashboardModel("tuning", 0x6F0, 1)
+            restored = DashboardModel(0x6F0, 1)
             timeline = replay.load_timeline(path, 0x6F0)
             restored.process_record(timeline.item(0, 1), now=1)
             for field in stock.FIELDS:
                 self.assertAlmostEqual(getattr(restored, field.key), getattr(dashboard, field.key), places=4)
 
     def test_unavailable_and_unreceived_values_are_nan_not_zero(self):
-        dashboard = DashboardModel("tuning", 0x6F0, 1)
+        dashboard = DashboardModel(0x6F0, 1)
         demo = DemoGenerator()
         feed_group(dashboard, demo.group(1), 0)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "drive.mlg"
-            recorder = TelemetryMlgRecorder(path, "tuning", 1700000000)
+            recorder = TelemetryMlgRecorder(path, 1700000000)
             recorder.append(dashboard, 0)
             for can_id, data in (
                 (0x174, bytes.fromhex("000000AA00000000")),

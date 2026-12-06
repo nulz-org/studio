@@ -128,7 +128,7 @@ class LoadReplayTest(unittest.TestCase):
         events = []
         with mock.patch.object(replay, "load_timeline", **outcome):
             replay.load_replay(
-                Path("capture.trc"), 0x6F0, "tuning", None, events.append
+                Path("capture.trc"), 0x6F0, None, events.append
             )
         return events
 
@@ -158,13 +158,12 @@ class LoadReplayTest(unittest.TestCase):
 class RecordingReplayTest(unittest.TestCase):
     def test_mlg_records_restore_the_recorded_values(self):
         generator = model.DemoGenerator()
-        source = model.DashboardModel("tuning", 0x6F0, 1)
+        source = model.DashboardModel(0x6F0, 1)
         recorded = []
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "drive.mlg"
             recorder = recording.TelemetryMlgRecorder(
                 output,
-                "tuning",
                 1_776_000_000,
             )
             for tick in range(1, 7):
@@ -182,11 +181,11 @@ class RecordingReplayTest(unittest.TestCase):
         self.assertEqual(len(timeline), 6)
         for index, (elapsed, _rpm) in enumerate(recorded):
             self.assertAlmostEqual(timeline.times[index], elapsed, places=3)
-        target = model.DashboardModel("tuning", 0x6F0, 1)
+        target = model.DashboardModel(0x6F0, 1)
         for index in range(len(timeline)):
             snapshot = target.process_record(timeline.item(index, 10.0), 10.0)
             self.assertIsNotNone(snapshot)
-            self.assertEqual(snapshot.tick16, index + 1)
+            self.assertEqual(snapshot.seq8, index + 1)
             self.assertAlmostEqual(
                 target.value("rpm"),
                 recorded[index][1],
@@ -204,10 +203,10 @@ class RecordingReplayTest(unittest.TestCase):
         )
 
     def test_a_channel_named_with_the_candidate_marker_replays_under_its_source(self):
-        bindings = recording.build_bindings("tuning")
+        bindings = recording.build_bindings()
         specs = tuple(
             replace(binding.spec, name=binding.spec.name + "*")
-            if binding.source == "af_adjustment_b1_raw"
+            if binding.source == "stft_b1_raw"
             else binding.spec
             for binding in bindings
         )
@@ -217,12 +216,12 @@ class RecordingReplayTest(unittest.TestCase):
             with output.open("wb") as stream:
                 writer = mlvlg.StreamWriter(stream, specs, 1_776_000_000)
                 values = [1] * len(specs)
-                values[sources.index("af_adjustment_b1_raw")] = -2
+                values[sources.index("stft_b1_raw")] = 105
                 writer.write(tuple(values), 0.0)
             timeline = replay.load_timeline(output, 0x6F0)
 
         record = timeline.item(0, 10.0)
-        self.assertEqual(record.values["af_adjustment_b1_raw"], -2)
+        self.assertEqual(record.values["stft_b1_raw"], 105)
 
 
 # Elapsed times of a dashboard recording pair, one snapshot per 100 ms.
@@ -233,9 +232,9 @@ def write_pair(directory):
     """An MLG and a TRC whose offset / 1000 equals Elapsed, as the dashboard
     writes them."""
     generator = model.DemoGenerator()
-    source = model.DashboardModel("tuning", 0x6F0, 1)
+    source = model.DashboardModel(0x6F0, 1)
     mlg = Path(directory) / "drive.mlg"
-    recorder = recording.TelemetryMlgRecorder(mlg, "tuning", 1_776_000_000)
+    recorder = recording.TelemetryMlgRecorder(mlg, 1_776_000_000)
     for tick, elapsed in enumerate(PAIR_ELAPSED, start=1):
         for frame in generator.stock_context(tick, elapsed):
             source.process_frame(frame, now=elapsed)

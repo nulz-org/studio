@@ -188,7 +188,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
     streaming = window.controller.stream_command == "stop" and connected
     playing = bool(in_replay and window.controller.player.playing)
     loop_on = bool(in_replay and window.controller.player.loop)
-    page_label = window.controller.model.page_configuration_label or "DEFAULT"
+    watch_label = window.controller.watch_metric("watch_status") or "OFF"
     feed_on = bool(window.controller.feed_settings.enabled)
     last_rec = getattr(window, "_last_recording_path", None)
     now_mono = time.monotonic()
@@ -220,7 +220,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         streaming,
         playing,
         loop_on,
-        page_label,
+        watch_label,
         feed_on,
         last_rec_key,
         window._channel,
@@ -287,7 +287,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
     _set_en("rec.out", in_replay)
 
     _set_chk("ch.catalog", ch_vis)
-    _set_txt("ch.dynpage", f"ECU Dynamic Page ({page_label})...")
+    _set_txt("ch.dynpage", f"ECU Dynamic Watch ({watch_label})...")
 
     _set_chk("view.health", window.footer.expanded)
     _set_chk("view.fps_overlay", bool(window.controller.settings.show_fps_overlay))

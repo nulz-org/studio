@@ -65,23 +65,23 @@ class AsyncMlgWriter:
         *,
         recording_id: int,
         output: Path,
-        profile: str,
         start_epoch: float,
         force: bool,
         schema_path: Path,
         bindings: tuple[FieldBinding, ...],
         port: ProducerPort,
+        watch_session=None,
         backlog: int = DEFAULT_MLG_BACKLOG,
         recorder_factory=TelemetryMlgRecorder,
     ) -> None:
         self.recording_id = recording_id
         self.output = Path(output)
-        self.profile = profile
         self.start_epoch = start_epoch
         self.force = force
         self.schema_path = schema_path
         self.bindings = bindings
         self.port = port
+        self.watch_session = watch_session
         self._backlog = backlog
         self._recorder_factory = recorder_factory
 
@@ -134,10 +134,10 @@ class AsyncMlgWriter:
         try:
             recorder = self._recorder_factory(
                 self.output,
-                self.profile,
                 self.start_epoch,
                 force=self.force,
                 schema_path=self.schema_path,
+                watch_session=self.watch_session,
             )
             self.port.post(WriterReady(self.output), recording_id=self.recording_id)
         except (OSError, ValueError) as error:
@@ -423,7 +423,6 @@ def start_excerpt_worker(
     force: bool,
     port: ProducerPort,
     virtuals: tuple = (),
-    profile: str = "tuning",
     schema_path: Path | None = None,
 ) -> threading.Thread:
     """Run replay excerpt export (MLG, TRC, candump, or CSV) on a non-daemon thread."""
@@ -438,7 +437,6 @@ def start_excerpt_worker(
                 target,
                 force=force,
                 virtuals=virtuals,
-                profile=profile,
                 schema_path=schema_path,
             )
         except (replay_excerpt.ExcerptError, OSError, ValueError) as error:

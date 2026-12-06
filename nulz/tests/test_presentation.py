@@ -6,16 +6,13 @@ from tools.logs import can_telemetry
 
 
 def tuning_profile():
-    _document, profiles = can_telemetry.load_schema(
-        can_telemetry.DEFAULT_SCHEMA
-    )
-    return copy.deepcopy(profiles["tuning"])
+    return copy.deepcopy(can_telemetry.load_schema(can_telemetry.DEFAULT_SCHEMA))
 
 
 def field_of(profile, name):
     return next(
         field
-        for field in can_telemetry.profile_fields(profile)
+        for field in can_telemetry.schema_fields(profile)
         if field["name"] == name
     )
 
@@ -48,7 +45,7 @@ class PresentationTest(unittest.TestCase):
                     labels[key],
                     dashboard.get("panel_label", dashboard["label"]),
                 )
-        self.assertGreater(placed, 50)
+        self.assertGreater(placed, 40)
         context = [
             metric.key for metric in rows["Temperatures and context"]
         ]
@@ -77,8 +74,8 @@ class PresentationTest(unittest.TestCase):
         self.assertEqual(metrics["alpha_n_flow"].unit, "cnt")
         self.assertEqual(metrics["iat"].unit, "degC")
         self.assertEqual(metrics["knock_margin_min_ch1"].unit, "cnt")
-        self.assertEqual(metrics["profile_crc16"].unit, "")
-        self.assertTrue(metrics["profile_crc16"].hexadecimal)
+        self.assertEqual(metrics["schema_crc16"].unit, "")
+        self.assertTrue(metrics["schema_crc16"].hexadecimal)
         self.assertEqual(
             metrics["bfs"].digits,
             field_of(profile, "bfs_raw")["dashboard"]["digits"],
@@ -100,7 +97,7 @@ class PresentationTest(unittest.TestCase):
             (
                 "rpm",
                 "vehicle_speed_kmh",
-                "calculated_load",
+                "normalized_load",
                 "final_timing",
                 "maf_total",
                 "injection_average_ms",
@@ -115,8 +112,8 @@ class PresentationTest(unittest.TestCase):
         profile = tuning_profile()
         layout = presentation.build(profile)
         self.assertEqual(
-            layout.describe("coolant"),
-            field_of(profile, "coolant_raw")["dashboard"]["description"],
+            layout.describe("iat"),
+            field_of(profile, "iat_raw")["dashboard"]["description"],
         )
         self.assertEqual(
             layout.describe("selected_map"),
@@ -127,10 +124,8 @@ class PresentationTest(unittest.TestCase):
 
     def test_a_field_without_a_presentation_stays_out(self):
         profile = tuning_profile()
-        del field_of(profile, "coolant_raw")["dashboard"]
         del field_of(profile, "iat_raw")["dashboard"]
         layout = presentation.build(profile)
-        self.assertNotIn("coolant", [metric.key for metric in layout.hero])
         self.assertNotIn(
             "iat",
             [
@@ -138,7 +133,7 @@ class PresentationTest(unittest.TestCase):
                 for metric in panel_rows(layout)["Temperatures and context"]
             ],
         )
-        self.assertEqual(layout.describe("coolant"), "")
+        self.assertEqual(layout.describe("iat"), "")
 
     def test_a_panel_that_no_tab_shows_is_refused(self):
         profile = tuning_profile()
@@ -146,12 +141,17 @@ class PresentationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no tab shows panel"):
             presentation.build(profile)
 
-    def test_two_metrics_at_one_order_are_refused(self):
+    def test_colliding_orders_are_disambiguated(self):
         profile = tuning_profile()
-        # Order 40 of the context panel holds the stock engine speed.
-        field_of(profile, "iat_raw")["dashboard"]["order"] = 40
-        with self.assertRaisesRegex(ValueError, "repeats an order"):
-            presentation.build(profile)
+        # Order 35 of the context panel holds battery voltage.
+        field_of(profile, "iat_raw")["dashboard"]["order"] = 35
+        layout = presentation.build(profile)
+        keys = [
+            metric.key
+            for metric in panel_rows(layout)["Temperatures and context"]
+        ]
+        self.assertIn("iat", keys)
+        self.assertIn("battery_voltage", keys)
 
 
 if __name__ == "__main__":

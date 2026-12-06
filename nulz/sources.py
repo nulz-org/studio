@@ -18,7 +18,7 @@ from tools.can_dashboard.model import (
     FrameRecord,
 )
 from tools.can_dashboard.raw_log import BusRecording
-from tools.logs.can_telemetry_schema import PAGE_COMMANDS
+from tools.logs import can_telemetry_schema
 
 # Maximum ready frames drained per blocking recv() turn in the PCAN reader.
 PCAN_RECV_BURST = 256
@@ -821,7 +821,15 @@ def _run_pcan(
         emit(SourceStatus("error", "python-can is not installed", at=time.monotonic()))
         return
 
-    data_ids = frozenset((config.can_id, *OBSERVED_IDS))
+    data_ids = frozenset(
+        (
+            *range(
+                config.can_id,
+                config.can_id + can_telemetry_schema.WATCH_FRAME_OFFSET + 1,
+            ),
+            *OBSERVED_IDS,
+        )
+    )
     state = can.BusState.PASSIVE if config.listen_only else can.BusState.ACTIVE
     try:
         if config.reset_channel:
@@ -1017,20 +1025,19 @@ def _run_pcan(
             emit(SourceStatus("stopped", "PCAN channel closed", at=time.monotonic()))
 
 
-DEMO_CONTROL_COMMANDS = frozenset(PAGE_COMMANDS.values()) | {
+DEMO_CONTROL_COMMANDS = frozenset({
+    "start",
+    "stop",
     "autostart_on",
     "autostart_off",
-}
+    "watch_clear",
+    "watch_slot",
+    "watch_commit",
+})
 
 
 def _demo_control(generator, requests, emit, *, clock=time.monotonic):
-    """Consume at most one queued control frame, as the ECU does per tick.
-
-    A page frame or autostart command on the control ID reaches the generator
-    and reports `sent`, as a PCAN transmission does; the demo, like the ECU,
-    answers no frame. START and STOP have no demo counterpart and report an
-    error.
-    """
+    """Consume at most one queued control frame, as the ECU does per tick."""
     if requests is None:
         return
     is_mailbox = isinstance(requests, ControlMailbox)
@@ -1059,7 +1066,8 @@ def _demo_control(generator, requests, emit, *, clock=time.monotonic):
                 "cancelled after demo control error",
             )
             return
-        if request.can_id == generator.can_id + 1:
+        control_id = generator.can_id + can_telemetry_schema.CONTROL_CAN_ID_OFFSET
+        if request.can_id == control_id:
             generator.control(request.payload)
         emit(ControlStatus(
             "sent",
@@ -1078,12 +1086,11 @@ def run_demo(
     can_id,
     stop_event,
     emit,
-    profile="tuning",
     schema_path=None,
     capture=None,
     control_requests=None,
 ):
-    options = {"profile": profile}
+    options = {}
     if schema_path is not None:
         options["schema_path"] = schema_path
     generator = DemoGenerator(can_id, **options)

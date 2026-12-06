@@ -75,39 +75,36 @@ DESCRIPTIONS = {
         "row reads --."
     ),
     "gps_status": "Source of the coordinates, when one is decoded.",
-    "page_configuration": (
-        "Configuration that the configuration byte of the dynamic page "
-        "echoes. Default carries the fixed fields of page 3; any other "
-        "configuration carries the RAM slots that its SET and COMMIT frames "
-        "installed."
-    ),
-    "page_group": (
-        "Group of the configuration in the current snapshot. A two-group "
-        "configuration alternates its groups, so each group arrives every "
-        "second snapshot."
-    ),
-    "page_request": (
-        "Configuration that the PAGE button last queued on this connection."
-    ),
-    "page_echo": (
-        "Whether the dynamic page echoes the requested configuration. The "
-        "ECU rejects a frame with a wrong CRC, slot, width, or address and "
-        "keeps the active configuration, so a rejected request is not "
-        "echoed."
-    ),
-    "page_resend": (
-        "Whether an ECU restart sends the configuration again, and which. "
-        "The dashboard remembers the last configuration that the page "
-        "echoed for a PAGE request; Default clears it. The ECU installs "
-        "Default at every start, so the first verified snapshot of a new "
-        "run that echoes Default sends the remembered configuration once. "
-        "The PAGE menu turns this off."
-    ),
-    "page_undecoded": (
-        "Snapshots whose dynamic page carries a configuration ID or group "
-        "that the schema does not define, or nonzero bytes after its slots. "
-        "Their dynamic page stays undecoded."
-    ),
+    "coolant": "Engine coolant temperature from stock CAN frame 0x551 byte 0 (raw - 40 degC, 9.77 Hz).",
+    "coolant_551_c": "Engine coolant temperature from stock CAN frame 0x551 byte 0 (raw - 40 degC, 9.77 Hz).",
+    "app_180_pct": "Accelerator pedal position from stock CAN frame 0x180 (10-bit / 8 %, 100 Hz).",
+    "throttle_monitor_182": "Throttle monitor byte from stock CAN frame 0x182 byte 4 (100 Hz).",
+    "mil_on_551": "Malfunction indicator lamp state from stock CAN frame 0x551 byte 3 bit 5.",
+    "target_afr": "Commanded target AFR derived from af_state_factor (14.7 / af_state_factor).",
+    "lambda_error_b1_pct": "Bank 1 closed-loop AFR error relative to target_afr (%).",
+    "lambda_error_b2_pct": "Bank 2 closed-loop AFR error relative to target_afr (%).",
+    "total_fuel_trim_b1_pct": "Bank 1 combined short-term and long-term fuel trim offset from 100% (%).",
+    "total_fuel_trim_b2_pct": "Bank 2 combined short-term and long-term fuel trim offset from 100% (%).",
+    "idc_b1_pct": "Bank 1 estimated injector duty cycle from injection_0 and RPM (%).",
+    "idc_b2_pct": "Bank 2 estimated injector duty cycle from injection_1 and RPM (%).",
+    "wheel_speed_fl_kmh": "Front-left wheel speed from VDC frame 0x284 bytes 0..1 (u16 / 200 km/h*).",
+    "wheel_speed_fr_kmh": "Front-right wheel speed from VDC frame 0x284 bytes 2..3 (u16 / 200 km/h*).",
+    "wheel_speed_rl_kmh": "Rear-left wheel speed from VDC frame 0x285 bytes 0..1 (u16 / 200 km/h*).",
+    "wheel_speed_rr_kmh": "Rear-right wheel speed from VDC frame 0x285 bytes 2..3 (u16 / 200 km/h*).",
+    "rear_wheel_slip_pct": "Rear-to-front average wheel speed slip ratio (%).",
+    "steering_angle_deg": "Steering wheel angle from frame 0x002 bytes 0..1 (s16le * 0.1 deg, 100 Hz).",
+    "steering_rate_raw": "Steering angular rate byte from frame 0x002 byte 2.",
+    "lateral_g": "Lateral acceleration from VDC G-sensor frame 0x2A0 bytes 1..2 (g*).",
+    "longitudinal_g": "Smoothed longitudinal acceleration derived from vehicle speed rate of change (g).",
+    "yaw_rate_deg_s": "Yaw rate from VDC gyro frame 0x2A0 bytes 3..4 (deg/s*).",
+    "brake_pressure_raw": "Master cylinder brake pressure count from VDC frame 0x2B4 bytes 0..1.",
+    "brake_switch": "Brake pedal switch bit from VDC frame 0x354 byte 6 bit 4.",
+    "vdc_status_raw": "VDC status byte from frame 0x354 byte 5.",
+    "watch_status": "Active Dynamic Watch generation and group count echoed on 0x6F8.",
+    "watch_echo": "Whether the ECU watch_state echo matches the requested Dynamic Watch generation.",
+    "watch_slots": "Number of active Dynamic Watch RAM slots streaming on 0x6F9.",
+    "watch_rate": "Effective Dynamic Watch tick divider (1/2/4/8).",
+    "watch_unknown": "Count of 0x6F9 frames whose generation did not match the host Watch session.",
 }
 
 

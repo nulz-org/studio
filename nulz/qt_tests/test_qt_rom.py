@@ -83,7 +83,7 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
         assert [t.name for t in window.workspace.tabs] == [
             "Primary",
             "Extended",
-            "Dynamic",
+            "Dynamics",
             "ROM Tuning",
         ]
 
@@ -399,7 +399,7 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
         assert [t.name for t in win_legacy.workspace.tabs] == [
             "Primary",
             "Extended",
-            "Dynamic",
+            "Dynamics",
             "ROM Tuning",
         ]
     finally:

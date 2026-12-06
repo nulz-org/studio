@@ -24,7 +24,7 @@ class BuiltinPresetTest(unittest.TestCase):
     def test_builtin_preset_has_prototype_tabs_within_28_cols(self):
         self.assertEqual(
             [tab.name for tab in self.ws.tabs],
-            ["Primary", "Extended", "Dynamic"],
+            ["Primary", "Extended", "Dynamics"],
         )
         self.assertEqual(self.ws.active_tab_id, self.ws.tabs[0].id)
         for tab in self.ws.tabs:

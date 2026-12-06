@@ -32,7 +32,6 @@ class ChannelCatalogTest(unittest.TestCase):
             "maf_b2",
             "maf_total",
             "normalized_load",
-            "calculated_load",
             "bfs",
             "final_timing",
             "apc_command",
@@ -43,9 +42,12 @@ class ChannelCatalogTest(unittest.TestCase):
             "knock_timing_state",
             "knock_margin_min_ch1",
             "rolling_launch_phase",
-            "rolling_launch_torque_fraction",
-            "ignition_dwell_angle",
-            "page_configuration",
+            "lateral_g",
+            "steering_angle_deg",
+            "brake_pressure_raw",
+            "target_afr",
+            "lambda_error_b1_pct",
+            "watch_state",
         ):
             self.assertIn(expected, self.catalog, f"missing channel {expected}")
 
@@ -77,54 +79,10 @@ class ChannelCatalogTest(unittest.TestCase):
         self.assertEqual(sanitize_alias(""), "ch")
 
     def test_dynamic_page_inactivity_matches_schema_configurations(self):
-        # Fixed field is always active regardless of active config ID.
-        self.assertIsNone(self.catalog.inactive_dynamic_page("maf_b1", None))
-        self.assertIsNone(self.catalog.inactive_dynamic_page("maf_b1", 0))
-        self.assertIsNone(self.catalog.inactive_dynamic_page("maf_b1", 3))
-
-        # Page 3 default field is active only on config 0.
-        self.assertIsNone(
-            self.catalog.inactive_dynamic_page("exhaust_cvtc_actual_b1", 0)
-        )
-        self.assertEqual(
-            self.catalog.inactive_dynamic_page("exhaust_cvtc_actual_b1", 3),
-            "Default",
-        )
-
-        # rolling_launch_integrator is only in config 2.
-        self.assertIsNone(
-            self.catalog.inactive_dynamic_page("rolling_launch_integrator", 2)
-        )
-        self.assertEqual(
-            self.catalog.inactive_dynamic_page("rolling_launch_integrator", 0),
-            "Rolling Launch law and integrator",
-        )
-
-        # ignition_dwell_angle is carried by configs 1, 2, and 5.
-        for active_id in (1, 2, 5):
-            self.assertIsNone(
-                self.catalog.inactive_dynamic_page(
-                    "ignition_dwell_angle", active_id
-                )
-            )
-        self.assertIsNotNone(
-            self.catalog.inactive_dynamic_page("ignition_dwell_angle", 0)
-        )
-
-        # Virtual channel inherits dynamic-page requirement transitively.
-        with_fx = self.catalog.with_virtuals(
-            (
-                ChannelSpec(
-                    key="fx:dwell_x2",
-                    label="Dwell x2",
-                    group="Virtual (fx)",
-                    is_virtual=True,
-                    depends_on=("ignition_dwell_angle",),
-                ),
-            )
-        )
-        self.assertIsNone(with_fx.inactive_dynamic_page("fx:dwell_x2", 1))
-        self.assertIsNotNone(with_fx.inactive_dynamic_page("fx:dwell_x2", 0))
+        # In CAN Telemetry v3 all core fields are always active (no fixed dynamic pages).
+        for key in ("maf_b1", "exhaust_cvtc_actual_b1", "bfs", "lateral_g"):
+            for active_id in (None, 0, 1, 3):
+                self.assertIsNone(self.catalog.inactive_dynamic_page(key, active_id))
 
     def test_bank_part_pairs_canonical_keys_and_labels(self):
         self.assertEqual(bank_part("maf_b1"), ("maf", 1))

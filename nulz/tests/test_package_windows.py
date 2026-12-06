@@ -32,8 +32,8 @@ class WindowsPackageTest(unittest.TestCase):
         self.assertIn("upx=False", spec)
         for source, _dest in package_windows.DATA_FILES:
             self.assertIn(source.name, spec)
-        for historical in can_telemetry.HISTORICAL_SCHEMAS:
-            self.assertIn(historical.name, spec)
+        self.assertIn("can-telemetry-schema.json", spec)
+        self.assertIn("can-telemetry-watch-catalog.json", spec)
 
     def test_inno_script_declares_x64_upgrade_identity_and_shortcuts(self):
         script = package_windows.render_inno_script(

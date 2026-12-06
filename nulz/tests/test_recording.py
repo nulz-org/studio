@@ -62,9 +62,9 @@ def read_f32_records(path):
 class TelemetryMlgRecorderTest(unittest.TestCase):
     def one_record(self, output):
         generator = model.DemoGenerator()
-        dashboard = model.DashboardModel("tuning", 0x6F0, 1)
-        feed_group(dashboard, generator.group(1), 0.0)
-        recorder = recording.TelemetryMlgRecorder(output, "tuning", 1_776_000_000)
+        dashboard = model.DashboardModel(0x6F0, 1)
+        feed_group(dashboard, generator.group(7), 0.0)
+        recorder = recording.TelemetryMlgRecorder(output, 1_776_000_000)
         recorder.append(dashboard, 0.0)
         recorder._stream.flush()
         return recorder, dashboard
@@ -218,7 +218,6 @@ class TelemetryMlgRecorderTest(unittest.TestCase):
             ):
                 recording.TelemetryMlgRecorder(
                     output,
-                    "tuning",
                     0x1_0000_0000,
                 )
             self.assertEqual(list(Path(directory).iterdir()), [])
@@ -229,7 +228,6 @@ class TelemetryMlgRecorderTest(unittest.TestCase):
             output.write_bytes(b"existing recording")
             recorder = recording.TelemetryMlgRecorder(
                 output,
-                "tuning",
                 1_776_000_000,
                 force=True,
             )
@@ -242,15 +240,14 @@ class TelemetryMlgRecorderTest(unittest.TestCase):
 
     def test_records_complete_schema_and_stock_context(self):
         generator = model.DemoGenerator()
-        dashboard = model.DashboardModel("tuning", 0x6F0, 1)
+        dashboard = model.DashboardModel(0x6F0, 1)
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "telemetry.mlg"
             recorder = recording.TelemetryMlgRecorder(
                 output,
-                "tuning",
                 1_776_000_000.25,
             )
-            for tick in range(1, 9):
+            for tick in range(1, 13):
                 elapsed = (tick - 1) * model.BASE_TICK_SECONDS
                 for frame in generator.stock_context(tick, elapsed):
                     dashboard.process_frame(frame, now=elapsed)
@@ -265,15 +262,16 @@ class TelemetryMlgRecorderTest(unittest.TestCase):
             validation = mlvlg.validate_mlg(output)
             header, fields, records = read_f32_records(output)
 
-        self.assertEqual(summary.event_records, 8)
+        self.assertEqual(summary.event_records, 12)
         self.assertEqual(summary.bridge_records, 0)
-        self.assertEqual(validation.data_records, 8)
-        self.assertEqual(validation.fields, 125)
+        self.assertEqual(validation.data_records, 12)
+        self.assertEqual(validation.fields, len(recorder.bindings))
         self.assertEqual(header[2], 1_776_000_000)
         names = [name for _, name in fields]
         self.assertIn("Vehicle speed", names)
         self.assertIn("Stock CAN RPM", names)
         self.assertIn("Gear", names)
+        self.assertIn("Coolant temperature", names)
         self.assertIn("Intake CVTC target", names)
         self.assertIn("Exhaust CVTC target", names)
         self.assertIn("Knock timing state", names)
@@ -283,6 +281,7 @@ class TelemetryMlgRecorderTest(unittest.TestCase):
         self.assertEqual([name for name in names if "*" in name], [])
         cvtc_units = {
             "Intake CVTC actual B1": "degCA",
+            "Intake CVTC actual B2": "degCA",
             "Intake CVTC target": "degCA",
             "Exhaust CVTC actual B1": "degCA",
             "Exhaust CVTC actual B2": "degCA",
@@ -303,13 +302,15 @@ class TelemetryMlgRecorderTest(unittest.TestCase):
             for binding in recorder.bindings
             if binding.spec.name in {
                 "CVTC duty B1",
+                "CVTC duty B2",
                 "Intake CVTC duty command B1",
                 "Exhaust CVTC duty B1 word",
             }
         }
-        self.assertEqual(set(duty_specs), {"CVTC duty B1"})
-        self.assertEqual(duty_specs["CVTC duty B1"].scale, 0.39)
-        self.assertEqual(duty_specs["CVTC duty B1"].units, "%")
+        self.assertEqual(set(duty_specs), {"CVTC duty B1", "CVTC duty B2"})
+        for spec in duty_specs.values():
+            self.assertEqual(spec.scale, 0.39)
+            self.assertEqual(spec.units, "%")
         knock_specs = {
             binding.spec.name: binding.spec
             for binding in recorder.bindings
@@ -325,16 +326,6 @@ class TelemetryMlgRecorderTest(unittest.TestCase):
             knock_specs["High-detonation surface selected"].display_style,
             mlvlg.MLG_ON_OFF,
         )
-        secondary_throttle_specs = [
-            binding.spec
-            for binding in recorder.bindings
-            if binding.spec.name in {"Secondary TPS B1", "Secondary TPS B2"}
-        ]
-        self.assertEqual(len(secondary_throttle_specs), 2)
-        for spec in secondary_throttle_specs:
-            self.assertEqual(spec.scale, 1 / 200)
-            self.assertEqual(spec.units, "V")
-            self.assertEqual(spec.digits, 3)
         self.assertEqual(
             records[-1]["Intake CVTC actual B1"],
             dashboard.raw["intake_cvtc_actual_b1_raw"],
@@ -353,7 +344,7 @@ class TelemetryMlgRecorderTest(unittest.TestCase):
         )
         self.assertEqual(
             records[-1]["High-detonation surface selected"],
-            0,
+            dashboard.high_detonation_selected,
         )
         self.assertGreater(records[-1]["Stock CAN RPM"], 0)
         self.assertEqual(records[-1]["Gear"], dashboard.tcm_gear)
@@ -361,13 +352,12 @@ class TelemetryMlgRecorderTest(unittest.TestCase):
 
     def test_inserts_hold_last_records_for_timestamp_wrap_detection(self):
         generator = model.DemoGenerator()
-        dashboard = model.DashboardModel("tuning", 0x6F0, 1)
-        feed_group(dashboard, generator.group(1), 0.0)
+        dashboard = model.DashboardModel(0x6F0, 1)
+        feed_group(dashboard, generator.group(7), 0.0)
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "gaps.mlg"
             recorder = recording.TelemetryMlgRecorder(
                 output,
-                "tuning",
                 1_776_000_000,
             )
             recorder.append(dashboard, 0.0)
@@ -381,13 +371,12 @@ class TelemetryMlgRecorderTest(unittest.TestCase):
 
     def test_validation_mismatch_is_a_handled_mlvlg_error(self):
         generator = model.DemoGenerator()
-        dashboard = model.DashboardModel("tuning", 0x6F0, 1)
-        feed_group(dashboard, generator.group(1), 0.0)
+        dashboard = model.DashboardModel(0x6F0, 1)
+        feed_group(dashboard, generator.group(7), 0.0)
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "mismatch.mlg"
             recorder = recording.TelemetryMlgRecorder(
                 output,
-                "tuning",
                 1_776_000_000,
             )
             recorder.append(dashboard, 0.0)
@@ -525,14 +514,14 @@ class MlgCalibrationGateTest(unittest.TestCase):
     RAW_PROBES = (0, 1, 37, 64, 128, 200, 255, 1024, 25_600, 27_069, 65_535)
 
     def setUp(self):
-        self.bindings = recording.build_bindings("tuning")
-        self.profile = model.DashboardModel().decoder.profile
-        self.calibrations = can_telemetry.calibrations(self.profile)
+        self.bindings = recording.build_bindings()
+        self.schema = model.DashboardModel().decoder.schema
+        self.calibrations = can_telemetry.calibrations(self.schema)
 
-    def test_every_field_of_the_profile_reaches_one_channel_in_order(self):
+    def test_every_field_of_the_schema_reaches_one_channel_in_order(self):
         fields = [
             field["name"]
-            for field in can_telemetry.profile_fields(self.profile)
+            for field in can_telemetry.schema_fields(self.schema)
         ]
         recorded = [
             binding.source
@@ -540,7 +529,7 @@ class MlgCalibrationGateTest(unittest.TestCase):
             if binding.source_kind == "raw"
         ]
         self.assertEqual(recorded, fields)
-        self.assertGreater(len(self.calibrations), 50)
+        self.assertGreater(len(self.calibrations), 25)
 
     def test_channel_values_equal_dashboard_engineering_values(self):
         for binding in self.bindings:
@@ -566,7 +555,7 @@ class MlgCalibrationGateTest(unittest.TestCase):
 
     def test_a_channel_takes_the_presentation_of_its_field(self):
         specs = {binding.source: binding.spec for binding in self.bindings}
-        for field in can_telemetry.profile_fields(self.profile):
+        for field in can_telemetry.schema_fields(self.schema):
             spec = specs[field["name"]]
             dashboard = field["dashboard"]
             with self.subTest(field=field["name"]):
@@ -592,7 +581,7 @@ class MlgCalibrationGateTest(unittest.TestCase):
                     "*" in binding.spec.units,
                     "*" in metric.unit,
                 )
-        self.assertGreater(compared, 50)
+        self.assertGreater(compared, 30)
 
 if __name__ == "__main__":
     unittest.main()

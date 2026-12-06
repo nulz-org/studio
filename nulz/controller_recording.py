@@ -55,7 +55,10 @@ class _ControllerRecordingMixin:
         recording_id = self._next_recording_id
         start_epoch = self.clock.wall_time()
         started_mono = self.clock.monotonic()
-        bindings = self._mlg_bindings or build_bindings(self.profile, self.schema)
+        bindings = self._mlg_bindings or build_bindings(
+            self.schema,
+            watch_session=self.model.watch_session,
+        )
         self._mlg_bindings = bindings
 
         mlg_origin = Origin("mlg", recording_id, self.generation)
@@ -64,12 +67,12 @@ class _ControllerRecordingMixin:
         self.recorder = AsyncMlgWriter(
             recording_id=recording_id,
             output=target,
-            profile=self.profile,
             start_epoch=start_epoch,
             force=force,
             schema_path=self.schema,
             bindings=bindings,
             port=mlg_port,
+            watch_session=self.model.watch_session,
             recorder_factory=self.recorder_factory,
         )
         self._active_recording_id = recording_id
@@ -395,11 +398,9 @@ class _ControllerRecordingMixin:
             return {}
         numeric = self.model.numeric_values()
         if self.virtual_engine is not None and self.virtual_engine.keys:
-            active_cfg = getattr(self.model, "page_configuration_id", None)
             evaluated = self.virtual_engine.evaluate_all(
                 numeric.get,
-                active_config_id=active_cfg,
-                check_dynamic_page=active_cfg is not None,
+                check_dynamic_page=False,
             )
             for vkey, val in evaluated.items():
                 if val is not None and math.isfinite(val):

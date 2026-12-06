@@ -153,11 +153,10 @@ class DashboardMainWindow(QMainWindow):
             controller
             if controller is not None
             else DashboardController(
-                profile=plan.profile,
                 can_id=plan.can_id,
                 tick_divisor=plan.tick_divisor,
                 schema=plan.schema,
-                configurations=plan.configurations,
+                watch_catalog=plan.watch_catalog,
                 bitrate=plan.bitrate,
                 reset_channel=plan.reset_channel,
                 replay_speed=plan.replay_speed,
@@ -310,8 +309,8 @@ class DashboardMainWindow(QMainWindow):
         self.page_switch_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.page_switch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.page_switch_btn.setFixedHeight(22)
-        self.page_switch_btn.setToolTip("Switch ECU dynamic telemetry page (1-click)")
-        self.page_switch_btn.setText("PAGE: DEFAULT \u25be")
+        self.page_switch_btn.setToolTip("Configure ECU Dynamic Watch (0x6F9)")
+        self.page_switch_btn.setText("WATCH: OFF \u25be")
         self.page_switch_btn.clicked.connect(self._open_page_quick_menu)
         top.addWidget(self.page_switch_btn)
 
@@ -875,7 +874,7 @@ class DashboardMainWindow(QMainWindow):
             view.completed_groups,
             self.controller.data_epoch,
             getattr(self.controller.history, "version", 0),
-            self.controller.model.page_configuration_id,
+            self.controller.model.watch_active_generation,
             self.controller.player.position if in_replay else None,
             self._workspace.active_tab_id,
             self._theme.name,
@@ -898,9 +897,7 @@ class DashboardMainWindow(QMainWindow):
         """Display the active engine/MCU identity beside ROM when known; hide when unknown."""
         rom_plugin = getattr(self, "rom_plugin", None)
         session = getattr(rom_plugin, "session", None)
-        page_rom = getattr(self.controller, "page_rom", None)
-        pack = getattr(rom_plugin, "pack", None)
-        sig = (id(session) if session is not None else 0, page_rom, id(pack) if pack is not None else 0)
+        sig = (id(session) if session is not None else 0,)
         if sig == getattr(self, "_last_ecu_identity_sig", None):
             return
         self._last_ecu_identity_sig = sig
@@ -914,24 +911,6 @@ class DashboardMainWindow(QMainWindow):
             label = f"{engine} / {mcu}" if (engine and mcu) else (engine or mcu)
             parts = [p for p in (rid.make, rid.model, rid.submodel, rid.memmodel, rid.xmlid) if p]
             tip = " \u00b7 ".join(parts)
-        elif page_rom:
-            if pack is not None:
-                matched = next(
-                    (r for r in pack.roms if r.rom_id.xmlid.upper() == str(page_rom).upper()),
-                    None,
-                )
-                if matched is not None:
-                    rid = matched.rom_id
-                    engine = (rid.submodel or rid.model or rid.xmlid).strip()
-                    mcu = (rid.memmodel or "").strip()
-                    label = f"{engine} / {mcu}" if (engine and mcu) else (engine or mcu)
-                    tip = f"ECU ROM {rid.xmlid} \u00b7 {rid.model}"
-                else:
-                    label = str(page_rom)
-                    tip = f"ECU ROM {page_rom}"
-            else:
-                label = str(page_rom)
-                tip = f"ECU ROM {page_rom}"
         if label:
             if self.brand_label.text() != label:
                 self.brand_label.setText(label)
@@ -1001,37 +980,22 @@ class DashboardMainWindow(QMainWindow):
             self._last_map_badge_html = map_html
             self.map_badge.setText(map_html)
 
-        page_id = self.controller.model.page_configuration_id
-        page_labels = self.controller.model.configuration_labels
-        if page_id is not None and page_id in page_labels:
-            page_name = page_labels[page_id]
-        else:
-            page_name = "DEFAULT"
-        page_short = page_name if len(page_name) <= 18 else (page_name[:17] + "\u2026")
-        page_verified = (
-            self.controller.matching_page_frames() is not None
-            if not in_replay
-            else False
-        )
+        watch_gen = self.controller.model.watch_active_generation
+        watch_label = self.controller.watch_metric("watch_status") or "OFF"
+        watch_active = bool(watch_gen)
         page_sig = (
             t.name,
             badge_fs,
-            page_id,
-            page_short,
+            watch_gen,
+            watch_label,
             in_replay,
-            page_verified,
-            bool(self.controller.page_identity_pending),
         )
         if page_sig != self._last_page_btn_sig:
             self._last_page_btn_sig = page_sig
             self.page_switch_btn.setVisible(not in_replay)
-            accent_col = (
-                t.cyan
-                if (page_id is not None and page_id != 0)
-                else (t.text if page_verified else t.soft)
-            )
-            border_col = t.cyan if (page_id is not None and page_id != 0) else t.line
-            self.page_switch_btn.setText(f"PAGE: {page_short} \u25be")
+            accent_col = t.cyan if watch_active else t.soft
+            border_col = t.cyan if watch_active else t.line
+            self.page_switch_btn.setText(f"WATCH: {watch_label} \u25be")
             self.page_switch_btn.setStyleSheet(
                 f"QToolButton#PageSwitchBtn {{ color: {accent_col}; background: {t.cell}; "
                 f"border: 1px solid {border_col}; border-radius: 4px; "
@@ -1087,17 +1051,15 @@ class DashboardMainWindow(QMainWindow):
                 self._clock_group.hide()
             self._last_clock_text = ("", "")
 
-        self.channel_dock.set_active_page(self.controller.model.page_configuration_id)
+        self.channel_dock.set_active_page(None)
         if self.dock_host.is_dock_visible("channels") and (
             now - self._last_dock_refresh_mono >= 0.25
         ):
             self._last_dock_refresh_mono = now
             self.channel_dock.refresh_values(self.controller)
-        page_label = self.controller.model.page_configuration_label or "DEFAULT"
         source_short = "Trace" if in_replay else ("Demo" if self._demo else self._channel)
-        decoder = getattr(self.controller.model, "decoder", None)
-        profile_id = getattr(decoder, "profile_id", None)
-        profile_crc = getattr(decoder, "profile_crc16", None)
+        protocol_version = self.controller.model.protocol_version
+        schema_crc = self.controller.model.schema_crc16
         self.footer.update_from_snapshot(
             view,
             record_status=self.controller.record_status,
@@ -1107,9 +1069,9 @@ class DashboardMainWindow(QMainWindow):
             source_short=source_short,
             can_id=self._can_id,
             ui_rate=self.controller.settings.ui_rate,
-            page_label=page_label,
-            profile_id=profile_id,
-            profile_crc=profile_crc,
+            watch_label=watch_label,
+            protocol_version=protocol_version,
+            schema_crc=schema_crc,
             in_replay=in_replay,
             demo=self._demo,
         )
@@ -1142,7 +1104,7 @@ class DashboardMainWindow(QMainWindow):
             catalog=self.controller.catalog,
             theme=self._theme,
             colors=self._effective_colors(),
-            active_page_id=self.controller.model.page_configuration_id,
+            active_page_id=None,
             replay_active=self.controller.player is not None,
         )
         self.workspace_area.canvas.refresh_all(ctx)
@@ -1151,12 +1113,12 @@ class DashboardMainWindow(QMainWindow):
         self._cached_colors_key = None
         self.workspace_area.sync_workspace(self._workspace)
         cat = self.controller.catalog
-        cat_sig = (id(cat) if cat is not None else 0, self.controller.model.page_configuration_id)
+        cat_sig = (id(cat) if cat is not None else 0, self.controller.model.watch_session)
         if cat_sig != getattr(self, "_last_dock_catalog_sig", None):
             self._last_dock_catalog_sig = cat_sig
             self.channel_dock.set_catalog(
                 cat,
-                active_page_id=self.controller.model.page_configuration_id,
+                active_page_id=None,
             )
 
     def _find_preset_by_id(self, preset_id: str) -> SessionPreset | None:
@@ -2152,64 +2114,54 @@ class DashboardMainWindow(QMainWindow):
         )
 
     def _open_page_quick_menu(self) -> None:
-        from tools.can_dashboard.controller import offered_configurations
-
         menu = QMenu(self)
         ctrl = self.controller
-        frames = ctrl.matching_page_frames()
-        labels = ctrl.model.configuration_labels
-        offered = offered_configurations(labels, frames)
-        active_id = ctrl.model.page_configuration_id
-        can_send = ctrl.player is None and frames is not None
+        can_send = ctrl.player is None
 
-        if not can_send and ctrl.player is None:
-            verify_act = menu.addAction(
-                "Verify ECU ROM"
-                if not ctrl.page_identity_pending
-                else "Verifying ECU ROM..."
-            )
-            verify_act.setEnabled(not ctrl.page_identity_pending)
-            verify_act.triggered.connect(self._quick_verify_ecu_rom)
+        clear_act = menu.addAction("OFF (Clear Dynamic Watch)")
+        clear_act.setEnabled(can_send)
+        clear_act.triggered.connect(self._quick_clear_watch)
+
+        presets = ctrl.watch_catalog_presets()
+        if presets:
             menu.addSeparator()
-
-        for cfg_id, cfg_label in sorted(labels.items()):
-            act = menu.addAction(f"{cfg_id}: {cfg_label}")
-            act.setCheckable(True)
-            act.setChecked(active_id == cfg_id)
-            act.setEnabled(can_send and (not offered or cfg_id in offered))
-            act.triggered.connect(
-                lambda _checked=False, cid=cfg_id, lbl=cfg_label: self._quick_select_page(cid, lbl)
-            )
+            for preset in presets:
+                pid = str(preset.get("id", ""))
+                label = str(preset.get("label") or pid)
+                params = preset.get("slots", ())
+                act = menu.addAction(f"{label} ({len(params)} slots)")
+                act.setEnabled(can_send)
+                act.triggered.connect(
+                    lambda _checked=False, preset_id=pid, lbl=label: self._quick_select_watch_preset(preset_id, lbl)
+                )
 
         menu.addSeparator()
-        if can_send:
-            reverify_act = menu.addAction(
-                f"Re-verify ECU ROM ({ctrl.page_rom or 'DEMO'})"
-            )
-            reverify_act.setEnabled(not ctrl.page_identity_pending)
-            reverify_act.triggered.connect(self._quick_verify_ecu_rom)
-        details_act = menu.addAction("Dynamic Page Settings...")
+        details_act = menu.addAction("Configure Dynamic Watch...")
         details_act.triggered.connect(self.open_dynamic_page_dialog)
 
         pos = self.page_switch_btn.mapToGlobal(QPoint(0, self.page_switch_btn.height()))
         menu.exec(pos)
 
-    def _quick_verify_ecu_rom(self) -> None:
-        self.controller.verify_page_identity()
-        self.toasts.push(self.controller.control_status)
-
-    def _quick_select_page(self, cfg_id: int, label: str) -> None:
-        ok = self.controller.send_page_configuration(cfg_id)
+    def _quick_clear_watch(self) -> None:
+        ok = self.controller.clear_watch()
         if ok:
-            self.toasts.push(f"ECU dynamic page -> {cfg_id}: {label}")
-            self.channel_dock.set_active_page(cfg_id)
+            self.toasts.push("ECU Dynamic Watch -> OFF")
+            self._sync_workspace_ui()
+        else:
+            self.toasts.push(self.controller.control_status)
+
+    def _quick_select_watch_preset(self, preset_id: str, label: str) -> None:
+        ok = self.controller.send_watch_preset(preset_id)
+        if ok:
+            self.toasts.push(f"ECU Dynamic Watch -> {label}")
+            self._sync_workspace_ui()
         else:
             self.toasts.push(self.controller.control_status)
 
     def open_dynamic_page_dialog(self) -> None:
         dlg = DynamicPageDialog(self.controller, parent=self)
         dlg.exec()
-        self.channel_dock.set_active_page(self.controller.model.page_configuration_id)
+        self._sync_workspace_ui()
         if self.dock_host.is_dock_visible("channels"):
             self.channel_dock.refresh_values(self.controller)
 
@@ -2386,10 +2338,13 @@ class DashboardMainWindow(QMainWindow):
             self._virtuals_dialog_opener()
             return
         decoder = getattr(self.controller.model, "decoder", None)
-        profile_doc = getattr(decoder, "profile", None)
-        if profile_doc is None:
+        schema_doc = getattr(decoder, "schema", None)
+        if schema_doc is None:
             return
-        base_catalog = ChannelCatalog.from_profile(profile_doc)
+        base_catalog = ChannelCatalog.from_schema(
+            schema_doc,
+            watch_session=self.controller.model.watch_session,
+        )
         dlg = VirtualsDialog(
             controller=self.controller,
             base_catalog=base_catalog,

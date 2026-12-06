@@ -49,8 +49,7 @@ class ControllerTransportAndPageTest(unittest.TestCase):
         control_statuses = []
         stream_commands = []
         ctrl = dashboard_controller.DashboardController(
-            model=model.DashboardModel("tuning", 0x6F0, 1),
-            configurations=can_telemetry.DEFAULT_CONFIGURATION_FRAMES,
+            model=model.DashboardModel(0x6F0, 1),
             settings=dashboard_settings.Settings(),
             inbox=Inbox(used_clock),
             clock=used_clock,
@@ -65,7 +64,7 @@ class ControllerTransportAndPageTest(unittest.TestCase):
         ctrl, clock, source_statuses, control_statuses, stream_commands = self.make_controller()
         emit = ctrl.allocate_source_port()
         emit(sources.SourceStatus("connected", "PCAN_USBBUS1"))
-        emit(sources.ControlStatus("sent", "telemetry START sent on 0x6F1", "start"))
+        emit(sources.ControlStatus("sent", "telemetry START sent on 0x6FF", "start"))
 
         self.assertFalse(ctrl.pump())
         self.assertEqual(source_statuses, [("connected", "PCAN_USBBUS1")])
@@ -73,7 +72,7 @@ class ControllerTransportAndPageTest(unittest.TestCase):
         self.assertEqual(ctrl.model.clock.started, clock.monotonic())
         self.assertEqual(ctrl.stream_command, "stop")
         self.assertEqual(stream_commands, ["stop"])
-        self.assertEqual(control_statuses[-1], "Control: telemetry START sent on 0x6F1")
+        self.assertEqual(control_statuses[-1], "Control: telemetry START sent on 0x6FF")
 
     def test_live_stream_auto_syncs_play_stop_command_on_connect_and_timeout(self):
         ctrl, clock, _src, _ctl, stream_commands = self.make_controller()
@@ -135,7 +134,7 @@ class ControllerTransportAndPageTest(unittest.TestCase):
         clear_player.assert_called_once_with()
         self.assertEqual(source_statuses[-1], ("error", "PCAN channel is empty"))
 
-    def test_pump_processes_demo_frames_and_page_echo_with_fake_clock(self):
+    def test_pump_processes_demo_frames_and_watch_echo_with_fake_clock(self):
         ctrl, clock, _src, control_statuses, _stream = self.make_controller()
         ctrl.control_requests = queue.Queue(maxsize=dashboard_controller.CONTROL_QUEUE_SIZE)
         ctrl.worker = types.SimpleNamespace(is_alive=lambda: True)
@@ -144,13 +143,13 @@ class ControllerTransportAndPageTest(unittest.TestCase):
         generator = model.DemoGenerator()
         emit = ctrl.allocate_source_port()
 
-        self.assertTrue(ctrl.send_page_configuration(3))
-        deadline = ctrl.page_request.deadline
-        self.assertEqual(ctrl.page_echo(clock.monotonic()), "waiting")
+        self.assertTrue(ctrl.send_watch_preset("rl_regulator"))
+        deadline = ctrl.watch_request.deadline
+        self.assertEqual(ctrl.watch_echo(clock.monotonic()), "waiting")
 
         recorded = []
         published = []
-        for tick in range(1, 20):
+        for tick in range(1, 32):
             now = clock.advance(model.BASE_TICK_SECONDS)
             sources._demo_control(
                 generator, ctrl.control_requests, emit, clock=clock.monotonic
@@ -164,13 +163,13 @@ class ControllerTransportAndPageTest(unittest.TestCase):
 
         self.assertGreater(len(recorded), 0)
         self.assertGreater(len(published), 0)
-        self.assertEqual(ctrl.page_echo(deadline + 1.0), "confirmed")
-        ctrl.report_page_echo(deadline + 1.0)
+        self.assertEqual(ctrl.watch_echo(deadline + 1.0), "confirmed")
+        ctrl.report_watch_echo(deadline + 1.0)
         self.assertEqual(
             control_statuses[-1],
-            "Control: page configuration Rolling Launch regulator echoed",
+            "Control: Dynamic Watch gen 1 active",
         )
-        self.assertEqual(ctrl.page_memory, 3)
+        self.assertEqual(ctrl.model.watch_active_generation, 1)
 
     def test_pump_preserves_queue_tail_when_frame_processing_raises(self):
         ctrl, _clock, _src, _ctl, _stream = self.make_controller()
@@ -279,91 +278,128 @@ class ControllerTransportAndPageTest(unittest.TestCase):
         ctrl.demo_source = True
         port = ctrl.allocate_source_port()
         generator = model.DemoGenerator()
-        # Prime schema verification with tick 4 (health context).
-        for frame in generator.group(4, clock.monotonic()):
+        # Prime schema verification with tick 7 (health frame 0x6F8).
+        for frame in generator.group(7, clock.monotonic()):
             port.post(frame)
         ctrl.pump()
         self.assertTrue(ctrl.model.schema_verified)
 
-        self.assertTrue(ctrl.send_page_configuration(3))
-        tx = ctrl.page_request
-        # Apply config 3 to demo generator and post final commit at t=100.1
+        self.assertTrue(ctrl.send_watch_preset("rl_regulator"))
+        tx = ctrl.watch_request
+        frame_count = 0
         while not ctrl.control_requests.empty():
             req = ctrl.control_requests.pop_for_send()
             generator.control(req.payload)
             ctrl.control_requests.release_held()
+            frame_count += 1
         clock.advance(0.1)
         sent_at = clock.monotonic()
         port.post(
             sources.ControlStatus(
                 "sent",
-                "page-commit sent",
-                "page-commit",
+                "watch_commit sent",
+                "watch_commit",
                 request_id=tx.request_id,
-                frame_index=4,
+                frame_index=frame_count - 1,
                 sent_at=sent_at,
             )
         )
-        # Queue confirming group exactly at echo_by = sent_at + 1.0
-        clock._monotonic = sent_at + dashboard_controller.PAGE_ECHO_TIMEOUT
-        for frame in generator.group(5, clock.monotonic()):
+        # Queue confirming health group (tick 15) exactly at echo_by = sent_at + WATCH_ECHO_TIMEOUT.
+        clock._monotonic = sent_at + dashboard_controller.WATCH_ECHO_TIMEOUT
+        for frame in generator.group(15, clock.monotonic()):
             port.post(frame)
 
         # Simulate long UI stall: clock is now +5s past deadline before pump() runs.
         clock.advance(5.0)
         ctrl.pump()
-        self.assertEqual(ctrl.page_request.phase, "confirmed")
-        self.assertEqual(ctrl.page_echo(clock.monotonic()), "confirmed")
+        self.assertEqual(ctrl.watch_request.phase, "confirmed")
+        self.assertEqual(ctrl.watch_echo(clock.monotonic()), "confirmed")
 
-        # Now test late echo: empty watermark past deadline times out and late echo cannot unlock.
-        self.assertTrue(ctrl.send_page_configuration(4))
-        tx2 = ctrl.page_request
+        # Now test late echo: empty watermark past deadline times out and late echo cannot confirm.
+        self.assertTrue(ctrl.send_watch_preset("rl_inputs"))
+        tx2 = ctrl.watch_request
+        frame_count2 = 0
         while not ctrl.control_requests.empty():
             req = ctrl.control_requests.pop_for_send()
             generator.control(req.payload)
             ctrl.control_requests.release_held()
+            frame_count2 += 1
         sent2 = clock.advance(0.1)
         port.post(
             sources.ControlStatus(
-                "sent", "page-commit sent", "page-commit",
-                request_id=tx2.request_id, frame_index=6, sent_at=sent2,
+                "sent", "watch_commit sent", "watch_commit",
+                request_id=tx2.request_id, frame_index=frame_count2 - 1, sent_at=sent2,
             )
         )
         ctrl.pump()
-        self.assertEqual(ctrl.page_request.phase, "wait_echo")
+        self.assertEqual(ctrl.watch_request.phase, "wait_echo")
 
         # Advance past echo_by and pump empty watermark -> times out.
-        clock._monotonic = sent2 + dashboard_controller.PAGE_ECHO_TIMEOUT + 0.05
+        clock._monotonic = sent2 + dashboard_controller.WATCH_ECHO_TIMEOUT + 0.05
         ctrl.pump()
-        self.assertEqual(ctrl.page_request.phase, "not_echoed")
+        self.assertEqual(ctrl.watch_request.phase, "not_echoed")
 
-        # Late confirming snapshot arrives after timeout -> remains not_echoed.
-        for frame in generator.group(6, clock.monotonic()):
+        # Late confirming health snapshot arrives after timeout -> remains not_echoed.
+        for frame in generator.group(23, clock.monotonic()):
             port.post(frame)
         ctrl.pump()
-        self.assertEqual(ctrl.page_request.phase, "not_echoed")
+        self.assertEqual(ctrl.watch_request.phase, "not_echoed")
 
-    def test_stale_identity_request_id_in_same_run_cannot_grant_lease(self):
+    def test_rejected_watch_commit_reports_error_code_and_clear_resets(self):
         ctrl, clock, _src, _ctl, _stream = self.make_controller()
         ctrl.control_requests = sources.ControlMailbox(capacity=32)
         ctrl.worker = types.SimpleNamespace(is_alive=lambda: True)
         ctrl.control_active = True
-        ctrl.page_run = 1
-        ctrl.model.last_snapshot_monotonic = clock.monotonic()
-        ctrl.model.decoder._schema_verified = True
-        ctrl.model.decoder.reported_identity = ctrl.model.decoder.expected_identity
+        ctrl.demo_source = True
+        port = ctrl.allocate_source_port()
+        generator = model.DemoGenerator()
+        for frame in generator.group(7, clock.monotonic()):
+            port.post(frame)
+        ctrl.pump()
+        self.assertTrue(ctrl.model.schema_verified)
 
-        self.assertTrue(ctrl.verify_page_identity())
-        req_id = ctrl.page_identity_request_id
-        # A late identity reply carrying an older request_id in the same run is ignored.
-        ctrl.note_ecu_identity(sources.EcuIdentity(1, ("1JK08A",), request_id=req_id - 1))
-        self.assertTrue(ctrl.page_identity_pending)
-        self.assertIsNone(ctrl.page_rom)
+        self.assertTrue(ctrl.send_watch_preset("rl_regulator"))
+        tx = ctrl.watch_request
+        # Corrupt the last frame's CRC so the ECU rejects it with error code 1 (BAD_CRC).
+        sent_frames = 0
+        while not ctrl.control_requests.empty():
+            req = ctrl.control_requests.pop_for_send()
+            payload = bytearray(req.payload)
+            if req.command == "watch_commit":
+                payload[7] ^= 1
+            generator.control(bytes(payload))
+            ctrl.control_requests.release_held()
+            sent_frames += 1
+        sent_at = clock.advance(0.1)
+        port.post(
+            sources.ControlStatus(
+                "sent", "watch_commit sent", "watch_commit",
+                request_id=tx.request_id, frame_index=sent_frames - 1, sent_at=sent_at,
+            )
+        )
+        clock.advance(0.05)
+        for frame in generator.group(15, clock.monotonic()):
+            port.post(frame)
+        ctrl.pump()
+        self.assertEqual(ctrl.watch_request.phase, "rejected")
+        self.assertEqual(ctrl.watch_request.error_code, 1)
+        self.assertIn("rejected", ctrl.watch_echo(clock.monotonic()))
 
-        ctrl.note_ecu_identity(sources.EcuIdentity(1, ("1JK08A",), request_id=req_id))
-        self.assertFalse(ctrl.page_identity_pending)
-        self.assertEqual(ctrl.page_rom, "JK08A")
-        self.assertIsNotNone(ctrl.page_lease_id)
+        self.assertTrue(ctrl.clear_watch())
+        req = ctrl.control_requests.pop_for_send()
+        self.assertTrue(generator.control(req.payload))
+        ctrl.control_requests.release_held()
+        port.post(
+            sources.ControlStatus(
+                "sent", "watch_clear sent", "watch_clear",
+                request_id=ctrl.watch_request.request_id, frame_index=0, sent_at=clock.advance(0.05),
+            )
+        )
+        for frame in generator.group(23, clock.advance(0.05)):
+            port.post(frame)
+        ctrl.pump()
+        self.assertEqual(ctrl.watch_request.phase, "confirmed")
+        self.assertEqual(ctrl.model.watch_active_generation, 0)
 
 
 class ControllerSessionsAndSnapshotTest(unittest.TestCase):
@@ -384,7 +420,6 @@ class ControllerSessionsAndSnapshotTest(unittest.TestCase):
         ctrl = dashboard_controller.DashboardController(
             clock=clock,
             settings=dashboard_settings.Settings(hero=("rpm",)),
-            configurations=can_telemetry.DEFAULT_CONFIGURATION_FRAMES,
         )
         self.assertEqual(ctrl.snapshot().status.label, "STOPPED")
 
@@ -392,7 +427,7 @@ class ControllerSessionsAndSnapshotTest(unittest.TestCase):
         self.assertEqual(ctrl.snapshot().status.label, "WAITING FOR 0x6F0")
 
         generator = model.DemoGenerator()
-        for frame in generator.stock_context(4, 10.0) + generator.group(4, 10.0):
+        for frame in generator.stock_context(7, 10.0) + generator.group(7, 10.0):
             ctrl.model.process_frame(frame, now=10.0)
         view_live = ctrl.snapshot(10.1)
         self.assertEqual(view_live.status.label, "LIVE")
@@ -533,7 +568,7 @@ from tools.can_dashboard import cli, controller, inbox, runtime
 assert cli.parse_standard_can_id("0x6F0") == 0x6F0
 assert inbox.Inbox().try_stats().last_sequence == 0
 assert runtime.DEFAULT_MLG_BACKLOG > 0
-assert controller.DashboardController(configurations=None).source_state == "stopped"
+assert controller.DashboardController().source_state == "stopped"
 """
         result = subprocess.run(
             [sys.executable, "-c", code],
@@ -750,9 +785,9 @@ class AsyncRuntimeAndTeardownTest(unittest.TestCase):
         # Feed publishes verified snapshots through the async worker.
         gen = DemoGenerator()
         port = ctrl.inbox.producer(Origin("source", 1, generation=ctrl.generation))
-        for frame in gen.stock_context(4) + gen.group(4):
+        for frame in gen.stock_context(7) + gen.group(7):
             port.post(frame)
-        self.assertTrue(ctrl.pump(now=40.04))
+        self.assertTrue(ctrl.pump(now=40.07))
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and "1 sent" not in ctrl.feed_status:
             ctrl.pump(now=40.05)

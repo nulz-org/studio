@@ -11,7 +11,9 @@ import tempfile
 
 from tools.logs import mlvlg
 from tools.logs import can_telemetry
+from tools.can_dashboard import model as dashboard_model
 from tools.can_dashboard import stock
+import json
 
 
 DEFAULT_SCHEMA = can_telemetry.DEFAULT_SCHEMA
@@ -152,16 +154,46 @@ def _field_binding(field, calibration) -> FieldBinding:
     )
 
 
-def build_bindings(
-    profile: str, schema_path: Path = DEFAULT_SCHEMA
-) -> tuple[FieldBinding, ...]:
-    _document, profiles = can_telemetry.load_schema(schema_path)
-    try:
-        selected = profiles[profile]
-    except KeyError as error:
-        raise ValueError(f"unknown telemetry profile: {profile}") from error
+def watch_sidecar_path(mlg_path: Path) -> Path:
+    """Return the companion Dynamic Watch manifest path for an MLG recording."""
+    path = Path(mlg_path)
+    return path.with_suffix(path.suffix + ".watch.json")
 
-    calibrations = can_telemetry.calibrations(selected)
+
+def load_watch_sidecar(path: Path) -> can_telemetry.WatchSession | None:
+    """Load an optional Dynamic Watch sidecar manifest alongside an MLG or TRC."""
+    sidecar = watch_sidecar_path(path)
+    if not sidecar.exists():
+        return None
+    raw = json.loads(sidecar.read_text(encoding="utf-8"))
+    return can_telemetry.WatchSession.from_dict(raw)
+
+
+def _watch_slot_binding(slot, calibration=None) -> FieldBinding:
+    scale, transform = mlg_scaling(calibration)
+    return FieldBinding(
+        spec=mlvlg.FieldSpec(
+            name=slot.label or slot.name,
+            units=slot.unit,
+            category=slot.group or "Dynamic Watch",
+            field_type=mlvlg.MLG_F32,
+            display_style=mlvlg.MLG_FLOAT,
+            scale=scale,
+            transform=transform,
+            digits=slot.digits,
+        ),
+        source=f"watch:{slot.name}",
+        source_kind="watch",
+    )
+
+
+def build_bindings(
+    schema_path: Path = DEFAULT_SCHEMA,
+    *,
+    watch_session: can_telemetry.WatchSession | None = None,
+) -> tuple[FieldBinding, ...]:
+    schema = can_telemetry.load_schema(schema_path)
+    calibrations = can_telemetry.calibrations(schema)
 
     bindings = [
         FieldBinding(
@@ -198,7 +230,15 @@ def build_bindings(
     ]
     bindings.extend(
         _field_binding(field, calibrations.get(field["name"]))
-        for field in can_telemetry.profile_fields(selected)
+        for field in can_telemetry.schema_fields(schema)
+    )
+    bindings.extend(
+        FieldBinding(
+            mlvlg.FieldSpec(label, unit, category, mlvlg.MLG_F32, digits=digits),
+            key,
+            "attribute",
+        )
+        for key, label, unit, digits, category in dashboard_model.DERIVED_SPECS
     )
     bindings.extend(
         (
@@ -268,12 +308,20 @@ def build_bindings(
     )
     bindings.extend(
         FieldBinding(
-            mlvlg.FieldSpec(field.label, field.unit, "Vehicle bus", mlvlg.MLG_F32,
-                           digits=field.digits),
-            field.key, "attribute",
+            mlvlg.FieldSpec(
+                field.label, field.unit, field.category, mlvlg.MLG_F32, digits=field.digits
+            ),
+            field.key,
+            "attribute",
         )
         for field in stock.FIELDS
     )
+    if watch_session is not None:
+        watch_cals = can_telemetry.watch_calibrations(watch_session)
+        bindings.extend(
+            _watch_slot_binding(slot, watch_cals.get(slot.name))
+            for slot in watch_session.slots
+        )
     return tuple(bindings)
 
 
@@ -297,6 +345,10 @@ def capture_row_values(
             value = getattr(model, binding.source, None)
             if value is None:
                 value = math.nan
+        elif binding.source_kind == "watch":
+            value = model.watch_raw.get(
+                binding.source.removeprefix("watch:"), math.nan
+            )
         else:
             value = model.raw.get(binding.source, math.nan)
         values.append(value)
@@ -309,19 +361,19 @@ class TelemetryMlgRecorder:
     def __init__(
         self,
         output: Path,
-        profile: str,
         start_epoch: float,
         *,
         force: bool = False,
         schema_path: Path = DEFAULT_SCHEMA,
+        watch_session: can_telemetry.WatchSession | None = None,
     ):
         if not math.isfinite(start_epoch) or start_epoch < 0:
             raise ValueError(f"invalid recording start time: {start_epoch!r}")
         self.output = Path(output)
-        self.profile = profile
         self.start_epoch = float(start_epoch)
         self.force = force
-        self.bindings = build_bindings(profile, schema_path)
+        self.watch_session = watch_session
+        self.bindings = build_bindings(schema_path, watch_session=watch_session)
         self.fields = tuple(binding.spec for binding in self.bindings)
         self.output_existed = self.output.exists()
         if self.output_existed and not force:
@@ -485,6 +537,12 @@ class TelemetryMlgRecorder:
                 )
             _publish_recording(self.temporary, self.output, force=self.force)
             self.retained_path = self.output.absolute()
+            if self.watch_session is not None:
+                sidecar = watch_sidecar_path(self.output)
+                sidecar.write_text(
+                    json.dumps(self.watch_session.to_dict(), indent=2) + "\n",
+                    encoding="utf-8",
+                )
         except Exception:
             self.abort()
             raise

@@ -166,8 +166,8 @@ class ChannelCatalogDock(QFrame):
         self.virtuals_btn.clicked.connect(self.virtuals_requested.emit)
         actions.addWidget(self.virtuals_btn)
 
-        self.dyn_page_btn = QPushButton("ECU Dynamic Page...")
-        self.dyn_page_btn.setToolTip("Switch active SH7059 dynamic page (Alt+P)")
+        self.dyn_page_btn = QPushButton("ECU Dynamic Watch...")
+        self.dyn_page_btn.setToolTip("Configure on-the-fly ECU Dynamic Watch RAM slots (Alt+P)")
         self.dyn_page_btn.clicked.connect(self.dynamic_page_requested.emit)
         actions.addWidget(self.dyn_page_btn)
         inner.addLayout(actions)

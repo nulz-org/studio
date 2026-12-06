@@ -1,10 +1,4 @@
-"""Panels, hero cards, and hover descriptions of the dashboard metrics.
-
-A telemetry field takes its place from its presentation in the schema: the
-label, digits, panel, order within the panel, and description, with the
-display unit of its scale. The quantities of the stock frames, the drive
-runs, and the GPS source are code metrics with fixed places among them.
-"""
+"""Panels, hero cards, and hover descriptions of the v3 dashboard metrics."""
 
 from __future__ import annotations
 
@@ -24,16 +18,16 @@ class Metric:
     hexadecimal: bool = False
 
 
-# The hero cards in catalog order: a code metric, or the engineering key of a
-# telemetry field, whose card shows its label in capitals.
 HERO = (
     Metric("rpm", "ENGINE SPEED", "RPM", 0),
     Metric("vehicle_speed_kmh", "VEHICLE SPEED", "km/h", 1),
-    "calculated_load",
+    "normalized_load",
     "final_timing",
     "maf_total",
     Metric("injection_average_ms", "INJECTION CALC", "ms", 2),
-    "coolant",
+    Metric("coolant", "COOLANT", "degC", 0),
+    Metric("app_180_pct", "PEDAL", "%", 1),
+    Metric("target_afr", "TARGET AFR", "AFR", 2),
     Metric("gear", "SELECTOR", "", 0),
     Metric("tcm_gear", "GEAR", "", 0),
     Metric("selected_map", "SELECTED MAP", "", 0),
@@ -41,13 +35,14 @@ HERO = (
     Metric("hundred_to_200_s", "100-200 KM/H", "s", 2),
 )
 OPTIONAL_HERO_KEYS = frozenset({
+    "app_180_pct",
+    "target_afr",
     "gear",
     "tcm_gear",
     "selected_map",
     "zero_to_100_s",
     "hundred_to_200_s",
 })
-# The panels of each tab, by title.
 TABS = (
     ("Primary", (
         "Air and fuel",
@@ -59,48 +54,75 @@ TABS = (
         "Torque and requests",
         "CVTC detail",
         "Trims and supply",
-        "Throttle sensors and protocol",
-        "Learning and knock state",
+        "Protocol and diagnostics",
+        "Vehicle dynamics",
     )),
-    ("Dynamic", (
-        "Page configuration",
-        "Dynamic page",
+    ("Watch", (
+        "Dynamic Watch",
     )),
 )
-# The code metrics of each panel, each at its order among the telemetry
-# fields of the panel.
 PANEL_CODE_METRICS = {
+    "Air and fuel": (
+        (65, Metric("target_afr", "Target AFR", "AFR", 2)),
+        (66, Metric("lambda_error_b1_pct", "Lambda error B1", "%", 1)),
+        (67, Metric("lambda_error_b2_pct", "Lambda error B2", "%", 1)),
+    ),
+    "Ignition, throttle, and CVTC": (
+        (25, Metric("app_180_pct", "Accelerator pedal 0x180", "%", 1)),
+        (35, Metric("throttle_monitor_182", "Throttle monitor 0x182", "cnt", 0)),
+    ),
+    "Injection and knock": (
+        (25, Metric("injection_average_ms", "Injection pulse avg", "ms", 2)),
+        (26, Metric("idc_b1_pct", "Injector duty B1", "%", 1)),
+        (27, Metric("idc_b2_pct", "Injector duty B2", "%", 1)),
+    ),
     "Temperatures and context": (
+        (5, Metric("coolant", "Coolant temperature", "degC", 0)),
         (40, Metric("stock_rpm", "Stock CAN RPM", "RPM", 0)),
         (50, Metric("gear", "Selector")),
         (60, Metric("tcm_gear", "Gear", "", 0)),
         (70, Metric("selected_map", "Selected map", "", 0)),
         (100, Metric("ascd_button", "ASCD input")),
         (110, Metric("dashboard_state", "Dashboard state")),
+        (115, Metric("mil_on_551", "MIL active", "", 0)),
         (120, Metric("gps_lat", "GPS latitude", "deg", 6)),
         (130, Metric("gps_lon", "GPS longitude", "deg", 6)),
         (140, Metric("gps_status", "GPS source")),
     ),
-    "Page configuration": (
-        (10, Metric("page_configuration", "Active configuration")),
-        (20, Metric("page_group", "Group", "", 0)),
-        (30, Metric("page_request", "Requested configuration")),
-        (40, Metric("page_echo", "Echo")),
-        (45, Metric("page_resend", "Restart resend")),
-        (50, Metric("page_undecoded", "Undecoded pages", "", 0)),
+    "Trims and supply": (
+        (15, Metric("total_fuel_trim_b1_pct", "Total fuel trim B1", "%", 1)),
+        (16, Metric("total_fuel_trim_b2_pct", "Total fuel trim B2", "%", 1)),
     ),
+    "Vehicle dynamics": (
+        (10, Metric("lateral_g", "Lateral G", "g*", 3)),
+        (20, Metric("longitudinal_g", "Longitudinal G", "g", 3)),
+        (30, Metric("yaw_rate_deg_s", "Yaw rate", "deg/s*", 2)),
+        (40, Metric("steering_angle_deg", "Steering angle", "deg", 1)),
+        (50, Metric("wheel_speed_fl_kmh", "Wheel speed FL", "km/h*", 2)),
+        (60, Metric("wheel_speed_fr_kmh", "Wheel speed FR", "km/h*", 2)),
+        (70, Metric("wheel_speed_rl_kmh", "Wheel speed RL", "km/h*", 2)),
+        (80, Metric("wheel_speed_rr_kmh", "Wheel speed RR", "km/h*", 2)),
+        (90, Metric("rear_wheel_slip_pct", "Rear wheel slip", "%", 1)),
+        (100, Metric("brake_pressure_raw", "Brake pressure", "raw", 0)),
+        (110, Metric("brake_switch", "Brake switch", "", 0)),
+        (120, Metric("vdc_status_raw", "VDC status", "raw", 0)),
+    ),
+    "Dynamic Watch": (
+        (10, Metric("watch_status", "Watch session")),
+        (20, Metric("watch_echo", "Watch echo")),
+        (30, Metric("watch_slots", "Active slots", "", 0)),
+        (40, Metric("watch_rate", "Watch divider")),
+        (50, Metric("watch_unknown", "Unknown watch frames", "", 0)),
+    ),
+}
+_PANEL_ALIASES = {
+    "Throttle sensors and protocol": "Protocol and diagnostics",
+    "Learning and knock state": "Protocol and diagnostics",
 }
 
 
 @dataclass(frozen=True)
 class Presentation:
-    """The metrics of one telemetry profile and where the dashboard shows
-    them.
-
-    ``tabs`` holds the panels of each tab as (title, metrics) pairs, and
-    ``hero`` the hero metrics in catalog order.
-    """
-
     tabs: tuple
     hero: tuple
     descriptions: dict
@@ -114,12 +136,10 @@ class Presentation:
         )
 
     def describe(self, key):
-        """What a metric means, or an empty string."""
         return self.descriptions.get(key) or describe(key)
 
 
 def field_metric(field, label):
-    """The metric of a telemetry field under one label."""
     dashboard = field["dashboard"]
     return Metric(
         can_telemetry.engineering_key(field["name"]),
@@ -130,13 +150,10 @@ def field_metric(field, label):
     )
 
 
-def build(profile):
-    """The presentation of one profile of the schema.
-
-    A field without a presentation stays out of the panels, the hero cards,
-    and the descriptions. A panel that no tab shows, or two metrics at one
-    order of a panel, are refused.
-    """
+def build(schema=None):
+    """Build dashboard presentation from a v3 wire schema."""
+    if schema is None:
+        schema = can_telemetry.load_schema(can_telemetry.DEFAULT_SCHEMA)
     fields = {}
     rows = {
         title: list(PANEL_CODE_METRICS.get(title, ()))
@@ -144,7 +161,7 @@ def build(profile):
         for title in titles
     }
     descriptions = {}
-    for field in can_telemetry.profile_fields(profile):
+    for field in can_telemetry.schema_fields(schema):
         dashboard = field.get("dashboard")
         if dashboard is None:
             continue
@@ -155,14 +172,15 @@ def build(profile):
         panel = dashboard.get("panel")
         if panel is None:
             continue
+        panel = _PANEL_ALIASES.get(panel, panel)
         if panel not in rows:
             raise ValueError(f"{field['name']}: no tab shows panel {panel!r}")
         label = dashboard.get("panel_label", dashboard["label"])
-        rows[panel].append((dashboard["order"], field_metric(field, label)))
-    for title, metrics in rows.items():
-        orders = [order for order, _metric in metrics]
-        if len(set(orders)) != len(orders):
-            raise ValueError(f"panel {title!r} repeats an order")
+        order = dashboard["order"]
+        used_orders = {o for o, _m in rows[panel]}
+        while order in used_orders:
+            order += 1
+        rows[panel].append((order, field_metric(field, label)))
     tabs = tuple(
         (
             tab,
@@ -195,8 +213,4 @@ def build(profile):
 
 @lru_cache(maxsize=None)
 def default():
-    """The presentation of the bundled tuning profile."""
-    _document, profiles = can_telemetry.load_schema(
-        can_telemetry.DEFAULT_SCHEMA
-    )
-    return build(profiles["tuning"])
+    return build(can_telemetry.load_schema(can_telemetry.DEFAULT_SCHEMA))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any, Sequence
 
+from tools.can_dashboard.controller_pages import _catalog_entry_to_slot
 from tools.can_dashboard.controller_types import CONTROL_QUEUE_SIZE
 from tools.can_dashboard.mcp.bridge import (
     CanTxApprovalDecision,
@@ -23,6 +24,45 @@ MAX_TX_BATCH = 64
 MAX_EXPECT_TIMEOUT_MS = 10_000
 MAX_EXPECT_FRAMES = 256
 ISOTP_FLOW_CONTROL = bytes.fromhex("30 00 00 00 00 00 00 00")
+
+
+def _resolve_mcp_watch_args(
+    ctrl,
+    args: dict[str, Any],
+) -> tuple[tuple[can_telemetry_schema.WatchSlotSpec, ...], int]:
+    preset = args.get("preset")
+    parameters = args.get("parameters")
+    divider_raw = args.get("divider")
+    if preset:
+        try:
+            slots, default_div = ctrl.resolve_watch_preset(str(preset))
+        except ValueError as error:
+            raise McpToolError(str(error)) from error
+        divider = default_div if divider_raw is None else int(divider_raw)
+        return slots, divider
+    if not isinstance(parameters, list) or not parameters:
+        raise McpToolError(
+            "set_dynamic_watch requires either 'preset' or a non-empty 'parameters' list."
+        )
+    by_name = {
+        str(row["name"]): row
+        for row in ctrl.watch_catalog_parameters()
+        if isinstance(row, dict) and "name" in row
+    }
+    slots = []
+    missing = []
+    for name in parameters:
+        entry = by_name.get(str(name))
+        if entry is None:
+            missing.append(str(name))
+        else:
+            slots.append(_catalog_entry_to_slot(entry))
+    if missing:
+        raise McpToolError(
+            f"Unknown Dynamic Watch catalog parameters: {', '.join(missing)}"
+        )
+    divider = 1 if divider_raw is None else int(divider_raw)
+    return tuple(slots), divider
 
 
 def parse_can_id(value: Any, *, extended: bool = False) -> int:
@@ -409,8 +449,8 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
             "stream_stop",
             "autostart_on",
             "autostart_off",
-            "verify_ecu_rom",
-            "set_dynamic_page",
+            "set_dynamic_watch",
+            "clear_dynamic_watch",
         }:
             raise McpToolError(f"Unsupported CAN connection action: {action!r}")
 
@@ -503,26 +543,25 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                     cmd_map[action],
                 )
                 preview.append(CanTxFrameSpec(can_id=cid, data=bytes(payload)))
-            elif action == "verify_ecu_rom":
-                preview.append(
-                    CanTxFrameSpec(
-                        can_id=CALIBRATION_REQUEST_ID,
-                        data=bytes(CALIBRATION_REQUEST),
-                    )
+            elif action == "clear_dynamic_watch":
+                cid, payload = can_telemetry_schema.control_frame(
+                    ctrl.model.decoder.schema,
+                    ctrl.model.can_id,
+                    "watch_clear",
                 )
-            elif action == "set_dynamic_page":
-                if "configuration_id" not in args:
-                    raise McpToolError("configuration_id is required for set_dynamic_page.")
-                cfg_id = int(args["configuration_id"])
-                frames_target = ctrl.matching_page_frames()
-                if frames_target is not None:
-                    cfgs = frames_target.get("configurations") or {}
-                    entry = cfgs.get(str(cfg_id)) or cfgs.get(cfg_id)
-                    if isinstance(entry, dict):
-                        for item in entry.get("frames", ()):
-                            cid = int(item.get("can_id", ctrl.model.can_id + 1))
-                            data = parse_hex_bytes(str(item.get("data", "")))
-                            preview.append(CanTxFrameSpec(can_id=cid, data=data))
+                preview.append(CanTxFrameSpec(can_id=cid, data=bytes(payload)))
+            elif action == "set_dynamic_watch":
+                slots, divider = _resolve_mcp_watch_args(ctrl, args)
+                groups = can_telemetry_schema.pack_watch_slots(slots)
+                preview_gen = (int(ctrl.model.watch_active_generation or 0) % 63) + 1
+                cid, frames = can_telemetry_schema.watch_commands(
+                    ctrl.model.can_id,
+                    preview_gen,
+                    groups,
+                    divider=divider,
+                )
+                for _cmd, payload in frames:
+                    preview.append(CanTxFrameSpec(can_id=cid, data=bytes(payload)))
             return interface, bitrate, bool(ctrl.control_active), tuple(preview)
 
         interface, bitrate, ack_mode, preview_frames = bridge.invoke(_prepare_control)
@@ -557,11 +596,11 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                 ok = ctrl.send_stream_command("autostart_on")
             elif action == "autostart_off":
                 ok = ctrl.send_stream_command("autostart_off")
-            elif action == "verify_ecu_rom":
-                ok = ctrl.verify_page_identity()
+            elif action == "clear_dynamic_watch":
+                ok = ctrl.clear_watch()
             else:
-                cfg_id = int(args["configuration_id"])
-                ok = ctrl.send_page_configuration(cfg_id)
+                slots, divider = _resolve_mcp_watch_args(ctrl, args)
+                ok = ctrl.send_watch_slots(slots, divider=divider)
             return {
                 "action": action,
                 "approved": True,
@@ -625,7 +664,7 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
         ToolSpec(
             name="control_can_connection",
             description=(
-                "Connect/disconnect PCAN or send telemetry stream/page control commands. "
+                "Connect/disconnect PCAN or send v3 telemetry stream/Dynamic Watch control commands. "
                 "Passive listen-only connect and disconnect run directly; ACK connect and "
                 "all CAN TX commands require explicit operator confirmation."
             ),
@@ -642,14 +681,16 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                             "stream_stop",
                             "autostart_on",
                             "autostart_off",
-                            "verify_ecu_rom",
-                            "set_dynamic_page",
+                            "set_dynamic_watch",
+                            "clear_dynamic_watch",
                         ],
                     },
                     "channel": {"type": "string"},
                     "can_id": {"type": ["integer", "string"]},
                     "listen_only": {"type": "boolean"},
-                    "configuration_id": {"type": "integer"},
+                    "preset": {"type": "string"},
+                    "parameters": {"type": "array", "items": {"type": "string"}},
+                    "divider": {"type": "integer", "enum": [1, 2, 4, 8]},
                     "rationale": {"type": "string"},
                 },
             },

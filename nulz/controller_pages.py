@@ -1,36 +1,47 @@
-"""CAN control frames, ECU calibration verification, and dynamic page state machine mixin."""
+"""CAN v3 unified control frames and Dynamic Watch transaction mixin."""
 
 from __future__ import annotations
 
 from dataclasses import replace
-import threading
-from typing import Callable
+from typing import Callable, Sequence
 
 from tools.can_dashboard.controller_types import (
-    PAGE_ECHO_TIMEOUT,
-    PAGE_FINAL_COMMANDS,
-    PAGE_FRAME_SPACING,
-    PagePhase,
-    PageTx,
-    identified_rom,
+    WATCH_ECHO_TIMEOUT,
+    WATCH_FINAL_COMMANDS,
+    WATCH_FRAME_SPACING,
+    WatchPhase,
+    WatchTx,
 )
-from tools.can_dashboard.model import SnapshotRecord
-from tools.can_dashboard.sources import (
-    CALIBRATION_REQUEST,
-    CALIBRATION_REQUEST_ID,
-    IDENTIFY_ECU,
-    ControlMailbox,
-    ControlRequest,
-    EcuIdentity,
-)
-from tools.logs import can_telemetry_schema
+from tools.can_dashboard.model import BASE_TICK_SECONDS, CMD_ERROR_LABELS
+from tools.can_dashboard.sources import ControlMailbox, ControlRequest
+from tools.logs import can_telemetry, can_telemetry_schema
+from tools.logs.can_telemetry import WatchSession
+from tools.logs.can_telemetry_schema import WatchSlotSpec
+
+
+def _catalog_entry_to_slot(entry: dict) -> WatchSlotSpec:
+    address = entry["address"]
+    if isinstance(address, str):
+        address = int(address, 0)
+    return WatchSlotSpec(
+        name=str(entry["name"]),
+        address=int(address),
+        width=int(entry["width"]),
+        signed=bool(entry.get("signed", False)),
+        scale=str(entry.get("scale", "raw count")),
+        label=str(entry.get("label") or entry["name"]),
+        unit=str(entry.get("unit", "")),
+        digits=int(entry.get("digits", 0)),
+        group=str(entry.get("group", "Watch")),
+        description=str(entry.get("description", "")),
+    )
 
 
 class _ControllerPageControlMixin:
-    """Stream control, ECU ROM verification, and dynamic page configuration methods."""
+    """Unified v3 stream control (0x6FF) and on-the-fly Dynamic Watch manager."""
 
     def control_ready(self) -> bool:
-        """Report whether an active PCAN connection or the demo source takes control frames."""
+        """Report whether an active PCAN connection or the demo source accepts control frames."""
         if (
             self.control_requests is None
             or self.worker is None
@@ -115,75 +126,186 @@ class _ControllerPageControlMixin:
         self.set_control_status(f"Control: {command.upper()} queued")
         return True
 
-    def set_page_resend(self, enabled: bool) -> OSError | None:
-        error = self.store_settings(page_resend=bool(enabled))
-        state = "on" if enabled else "off"
-        self.set_control_status(f"Control: restart resend {state}")
-        return error
+    def _allocate_watch_generation(self) -> int:
+        current = int(getattr(self, "_watch_generation_counter", 0))
+        active = self.model.watch_active_generation or 0
+        nxt = (current % can_telemetry_schema.WATCH_MAX_GENERATION) + 1
+        if nxt == active:
+            nxt = (nxt % can_telemetry_schema.WATCH_MAX_GENERATION) + 1
+        self._watch_generation_counter = nxt
+        return nxt
 
-    def current_page_profile(self, now: float | None = None) -> bool:
-        decoder = self.model.decoder
-        last = self.model.last_snapshot_monotonic
-        timeout = self._page_freshness_timeout()
+    def _apply_watch_session(self, session: WatchSession | None) -> None:
+        self.model.set_watch_session(session)
+        self.sync_workspace_runtime()
+        if self.schema is not None:
+            from tools.can_dashboard.recording import build_bindings
+
+            self._mlg_bindings = build_bindings(
+                self.schema,
+                watch_session=session,
+            )
+
+    def watch_catalog_parameters(self) -> tuple[dict, ...]:
+        doc = getattr(self, "watch_catalog", None)
+        if not isinstance(doc, dict):
+            return ()
+        return tuple(doc.get("parameters", ()))
+
+    def watch_catalog_presets(self) -> tuple[dict, ...]:
+        doc = getattr(self, "watch_catalog", None)
+        if not isinstance(doc, dict):
+            return ()
+        return tuple(doc.get("presets", ()))
+
+    def resolve_watch_preset(self, preset_id: str) -> tuple[tuple[WatchSlotSpec, ...], int]:
+        """Resolve one preset ID from ``watch_catalog`` to ``(slots, default_divider)``."""
+        doc = getattr(self, "watch_catalog", None)
+        if not isinstance(doc, dict):
+            raise ValueError("Dynamic Watch catalog is not loaded")
+        presets = doc.get("presets", ())
+        preset = next(
+            (row for row in presets if row.get("id") == preset_id or row.get("name") == preset_id),
+            None,
+        )
+        if preset is None:
+            raise ValueError(f"unknown Dynamic Watch preset {preset_id!r}")
+        params_by_name = {
+            row["name"]: row
+            for row in doc.get("parameters", ())
+            if isinstance(row, dict) and "name" in row
+        }
+        slots: list[WatchSlotSpec] = []
+        missing: list[str] = []
+        for name in preset.get("slots", ()):
+            entry = params_by_name.get(name)
+            if entry is None:
+                missing.append(str(name))
+            else:
+                slots.append(_catalog_entry_to_slot(entry))
+        if missing:
+            raise ValueError(
+                f"preset {preset_id!r} references unknown watch parameters: {', '.join(missing)}"
+            )
+        divider = int(preset.get("divider", 1))
+        return tuple(slots), divider
+
+    def send_watch_preset(
+        self,
+        preset_id: str,
+        *,
+        divider: int | None = None,
+        now: float | None = None,
+    ) -> bool:
+        try:
+            slots, default_divider = self.resolve_watch_preset(preset_id)
+        except ValueError as error:
+            self.set_control_status(f"Control error: {error}")
+            return False
+        effective_divider = default_divider if divider is None else int(divider)
+        return self.send_watch_slots(slots, divider=effective_divider, now=now)
+
+    def send_watch_slots(
+        self,
+        slots: Sequence[WatchSlotSpec],
+        *,
+        divider: int = 1,
+        now: float | None = None,
+    ) -> bool:
+        """Pack, install, and commit a Dynamic Watch layout on the fly via 0x6FF."""
+        if not self.control_ready():
+            return False
+        if self.watch_request is not None and self.watch_request.active:
+            self.set_control_status(
+                "Control error: a Dynamic Watch update is already in progress"
+            )
+            return False
+        try:
+            groups = can_telemetry_schema.pack_watch_slots(slots)
+            watch_gen = self._allocate_watch_generation()
+            can_id, frames = can_telemetry_schema.watch_commands(
+                self.model.can_id,
+                watch_gen,
+                groups,
+                divider=divider,
+            )
+        except ValueError as error:
+            self.set_control_status(f"Control error: {error}")
+            return False
+        req_id = self._allocate_request_id()
+        batch = tuple(
+            ControlRequest(
+                command,
+                can_id,
+                payload,
+                WATCH_FRAME_SPACING,
+                request_id=req_id,
+                frame_index=index,
+                final=(index == len(frames) - 1),
+            )
+            for index, (command, payload) in enumerate(frames)
+        )
+        result = self._submit_control_batch(batch)
+        if result == "full":
+            self.set_control_status("Control error: command queue is full")
+            return False
+        if result != "accepted":
+            self.set_control_status("Control error: command queue is busy")
+            return False
+        session = WatchSession(
+            generation=watch_gen,
+            divider=divider,
+            groups=groups,
+        )
+        self._apply_watch_session(session)
         current = self.clock.monotonic() if now is None else now
-        return (
-            last is not None
-            and current - last <= timeout
-            and decoder.schema_verified
-            and decoder.reported_identity == decoder.expected_identity
+        self.watch_request = WatchTx(
+            request_id=req_id,
+            generation=self.generation,
+            watch_generation=watch_gen,
+            watch_session=session,
+            admitted_at=current,
+            dispatch_by=current + len(frames) * WATCH_FRAME_SPACING + WATCH_ECHO_TIMEOUT,
+            phase="queued",
         )
-
-    def matching_page_frames(self, now: float | None = None):
-        if self.demo_source:
-            rom = "JK08A"
-        elif (
-            self.page_identity_valid is not None
-            and self.page_identity_valid.is_set()
-            and self.current_page_profile(now)
-        ):
-            rom = self.page_rom
-        else:
-            return None
-        frames = can_telemetry_schema.configuration_target(
-            self.configuration_frames, rom
+        self.watch_echo_reported = None
+        slot_count = sum(len(g) for g in groups)
+        self.set_control_status(
+            f"Control: Dynamic Watch gen {watch_gen} queued "
+            f"({slot_count} slot{'s' if slot_count != 1 else ''}, "
+            f"{len(groups)} group{'s' if len(groups) != 1 else ''})"
         )
-        if frames is not None and frames.get("profile") == self.model.decoder.profile["name"]:
-            return frames
-        return None
+        return True
 
-    def clear_page_identity(self) -> None:
-        if self.page_identity_valid is not None:
-            self.page_identity_valid.clear()
-        self.page_identity_valid = None
-        self.page_lease_id = None
-        self.page_rom = None
-        self.page_identity_pending = False
-        self.page_identity_request_id = None
-        self.page_resend_pending = False
-        self._publish_source_gate()
-
-    def verify_page_identity(self, now: float | None = None) -> bool:
-        if not self.control_ready() or self.page_identity_pending:
+    def clear_watch(self, *, now: float | None = None) -> bool:
+        """Stop the active Dynamic Watch stream on the ECU via WATCH_CLEAR (0x6FF)."""
+        if not self.control_ready():
             return False
-        if self.page_request is not None and self.page_request.active:
+        if self.watch_request is not None and self.watch_request.active:
             self.set_control_status(
-                "Control error: wait for the active page request to finish"
+                "Control error: a Dynamic Watch update is already in progress"
             )
             return False
-        if self.page_run is None or not self.current_page_profile(now):
-            self.set_control_status(
-                "Control error: start the current telemetry profile before verifying ECU ROM"
+        try:
+            can_id, payload = can_telemetry_schema.control_frame(
+                self.model.decoder.schema,
+                self.model.can_id,
+                "watch_clear",
             )
+        except ValueError as error:
+            self.set_control_status(f"Control error: {error}")
             return False
         req_id = self._allocate_request_id()
         result = self._submit_control_batch(
             (
                 ControlRequest(
-                    IDENTIFY_ECU,
-                    CALIBRATION_REQUEST_ID,
-                    CALIBRATION_REQUEST,
-                    identity_run=self.page_run,
+                    "watch_clear",
+                    can_id,
+                    payload,
+                    WATCH_FRAME_SPACING,
                     request_id=req_id,
+                    frame_index=0,
+                    final=True,
                 ),
             )
         )
@@ -193,164 +315,50 @@ class _ControllerPageControlMixin:
         if result != "accepted":
             self.set_control_status("Control error: command queue is busy")
             return False
-        self.clear_page_identity()
-        self.page_identity_pending = True
-        self.page_identity_request_id = req_id
-        self.set_control_status("Control: reading ECU calibration identity")
-        return True
-
-    def note_ecu_identity(
-        self,
-        identity: EcuIdentity,
-        now: float | None = None,
-    ) -> None:
-        if not self.page_identity_pending or identity.run != self.page_run:
-            return
-        if (
-            identity.request_id is not None
-            and self.page_identity_request_id is not None
-            and identity.request_id != self.page_identity_request_id
-        ):
-            return
-        self.page_identity_pending = False
-        self.page_identity_request_id = None
-        resend, self.page_resend_pending = self.page_resend_pending, False
-        if not self.current_page_profile(now):
-            self.set_control_status(
-                "Control error: current telemetry identity was lost"
-            )
-            return
-        rom = identified_rom(self.configuration_frames, identity.calibration_ids)
-        if rom is None:
-            detail = ", ".join(identity.calibration_ids)
-            if detail:
-                status_text = f"Control error: no page configurations match ECU calibration {detail}"
-            elif identity.reason:
-                status_text = f"Control error: ECU calibration identity unavailable ({identity.reason})"
-            else:
-                status_text = "Control error: ECU calibration identity unavailable"
-            self.set_control_status(status_text)
-            return
-        self.page_rom = rom
-        self.page_identity_valid = threading.Event()
-        self.page_identity_valid.set()
-        self._next_lease_id += 1
-        self.page_lease_id = self._next_lease_id
-        self._publish_source_gate()
-        self.set_control_status(f"Control: ECU ROM {rom} verified")
-        if resend and self.page_memory_rom == rom and self.settings.page_resend:
-            self.send_page_configuration(self.page_memory, resent=True, now=now)
-
-    def send_page_configuration(
-        self,
-        configuration_id: int,
-        *,
-        resent: bool = False,
-        now: float | None = None,
-    ) -> bool:
-        """Queue the frames that install one configuration of the dynamic page."""
-        if not self.control_ready():
-            return False
-        if self.page_request is not None and self.page_request.active:
-            self.set_control_status(
-                "Control error: a page configuration request is already in progress"
-            )
-            return False
-        try:
-            if self.configuration_frames is None:
-                raise ValueError("the configuration frames are not loaded")
-            document = self.matching_page_frames(now)
-            if document is None:
-                raise ValueError("no page configurations match a verified ECU ROM")
-            can_id, frames = can_telemetry_schema.configuration_commands(
-                document,
-                self.model.decoder.profile,
-                self.model.can_id,
-                configuration_id,
-            )
-        except ValueError as error:
-            self.set_control_status(f"Control error: {error}")
-            return False
-        req_id = self._allocate_request_id()
-        lease_id = None if self.demo_source else self.page_lease_id
-        batch = tuple(
-            ControlRequest(
-                command,
-                can_id,
-                payload,
-                PAGE_FRAME_SPACING,
-                identity_run=self.page_run,
-                identity_valid=self.page_identity_valid,
-                request_id=req_id,
-                frame_index=index,
-                lease_id=lease_id,
-                final=(index == len(frames) - 1),
-            )
-            for index, (command, payload) in enumerate(frames)
-        )
-        result = self._submit_control_batch(
-            batch,
-            before_publish=lambda: self._publish_source_gate(page_tx_id=req_id),
-        )
-        if result == "full":
-            self.set_control_status("Control error: command queue is full")
-            return False
-        if result != "accepted":
-            self.set_control_status("Control error: command queue is busy")
-            return False
-        if configuration_id == 0:
-            self.page_memory = None
-            self.page_memory_rom = None
+        self._apply_watch_session(None)
         current = self.clock.monotonic() if now is None else now
-        self.page_request = PageTx(
+        self.watch_request = WatchTx(
             request_id=req_id,
             generation=self.generation,
-            producer_run=self.page_run,
-            lease_id=lease_id,
-            configuration_id=configuration_id,
-            resent=resent,
+            watch_generation=0,
+            watch_session=None,
             admitted_at=current,
-            dispatch_by=current + len(frames) * PAGE_FRAME_SPACING + PAGE_ECHO_TIMEOUT,
+            dispatch_by=current + WATCH_FRAME_SPACING + WATCH_ECHO_TIMEOUT,
             phase="queued",
         )
-        self.page_echo_reported = None
-        label = self.model.configuration_labels[configuration_id]
-        if resent:
-            self.set_control_status(
-                "Control: an ECU restart reset the page to Default;"
-                f" page configuration {label} resent"
-            )
-        else:
-            self.set_control_status(f"Control: page configuration {label} queued")
+        self.watch_echo_reported = None
+        self.set_control_status("Control: WATCH_CLEAR queued")
         return True
 
-    def evaluate_page_timeouts(self, watermark: float) -> None:
-        request = self.page_request
+    def evaluate_watch_timeouts(self, watermark: float) -> None:
+        request = self.watch_request
         if request is None or not request.active:
             return
         if request.phase == "queued" and watermark > request.dispatch_by:
-            self.page_request = replace(request, phase="not_echoed")
-            self._publish_source_gate()
+            self.watch_request = replace(request, phase="not_echoed")
         elif (
             request.phase == "wait_echo"
             and request.echo_by is not None
             and watermark > request.echo_by
         ):
-            self.page_request = replace(request, phase="not_echoed")
-            self._publish_source_gate()
+            self.watch_request = replace(request, phase="not_echoed")
 
-    def page_echo(self, now: float) -> str | None:
-        request = self.page_request
+    def watch_echo(self, now: float) -> str | None:
+        request = self.watch_request
         if request is None:
             return None
         if request.phase == "confirmed":
             return "confirmed"
+        if request.phase == "rejected":
+            code = request.error_code
+            label = CMD_ERROR_LABELS.get(code, f"err {code}") if code is not None else "rejected"
+            return f"rejected ({label})"
         if request.phase in {"not_echoed", "failed", "cancelled"}:
             return "not echoed"
         reference = now if self._last_watermark is None else self._last_watermark
         return "not echoed" if reference > request.deadline else "waiting"
 
-    def note_page_frame(
+    def note_watch_frame(
         self,
         command: str,
         sent: bool,
@@ -361,40 +369,39 @@ class _ControllerPageControlMixin:
         accepted_at: float | None = None,
         state: str | None = None,
     ) -> None:
-        request = self.page_request
+        request = self.watch_request
         if request is None or not request.active:
             return
         if request_id is not None and request_id != request.request_id:
             return
-        if request_id is None and command not in PAGE_FINAL_COMMANDS and not command.startswith("page-"):
+        if request_id is None and command not in WATCH_FINAL_COMMANDS and not command.startswith("watch_"):
             return
         if not sent:
-            next_phase: PagePhase = "cancelled" if state == "cancelled" else "failed"
-            self.page_request = replace(request, phase=next_phase)
-            self._publish_source_gate()
+            next_phase: WatchPhase = "cancelled" if state == "cancelled" else "failed"
+            self.watch_request = replace(request, phase=next_phase)
             return
-        if command not in PAGE_FINAL_COMMANDS:
+        if command not in WATCH_FINAL_COMMANDS:
             return
         anchor = (
             sent_at
             if sent_at is not None
             else (accepted_at if accepted_at is not None else self.clock.monotonic())
         )
-        self.page_request = replace(
+        self.watch_request = replace(
             request,
             phase="wait_echo",
             committed_sequence=sequence,
-            echo_by=anchor + PAGE_ECHO_TIMEOUT,
+            echo_by=anchor + WATCH_ECHO_TIMEOUT,
         )
 
-    def note_page_snapshot(
+    def note_watch_snapshot(
         self,
         snapshot=None,
         *,
         sequence: int | None = None,
         accepted_at: float | None = None,
     ) -> None:
-        request = self.page_request
+        request = self.watch_request
         if request is None or request.phase != "wait_echo":
             return
         if (
@@ -409,101 +416,56 @@ class _ControllerPageControlMixin:
             and accepted_at > request.echo_by
         ):
             return
-        if snapshot is not None:
-            if not getattr(snapshot, "schema_verified", False):
-                return
-            if request.producer_run is not None and snapshot.run != request.producer_run:
-                return
-            selector = snapshot.fields.get(self.model.configuration_field)
-            if selector is None or (selector & 0x7F) != request.configuration_id:
-                return
-        elif self.model.page_configuration_id != request.configuration_id:
+        if not self.model.schema_verified:
             return
-        self.page_request = replace(request, phase="confirmed")
-        if request.configuration_id:
-            self.page_memory = request.configuration_id
-            self.page_memory_rom = self.page_rom
-        self._publish_source_gate()
+        active_gen = self.model.watch_active_generation
+        if active_gen is None:
+            return
+        if active_gen == request.watch_generation:
+            self.watch_request = replace(request, phase="confirmed")
+            return
+        err = self.model.cmd_last_error
+        if err is not None and err != 0:
+            self.watch_request = replace(request, phase="rejected", error_code=err)
 
-    def note_page_restart(
-        self,
-        snapshot: SnapshotRecord,
-        now: float | None = None,
-    ) -> None:
-        run, self.page_run = self.page_run, snapshot.run
-        if run is not None and snapshot.run != run:
-            self.page_request = None
-            self.clear_page_identity()
-            self.page_restart = True
-        else:
-            self._publish_source_gate()
-        echoed = self.model.page_configuration_id
-        if echoed is None:
+    def report_watch_echo(self, now: float) -> None:
+        state = self.watch_echo(now)
+        if state in (None, "waiting") or state == self.watch_echo_reported:
             return
-        restarted, self.page_restart = self.page_restart, False
-        previous, self.page_echoed = self.page_echoed, echoed
-        if echoed != 0 or self.page_memory is None:
+        self.watch_echo_reported = state
+        req = self.watch_request
+        if req is None:
             return
-        label = self.model.configuration_labels[self.page_memory]
-        if not restarted:
-            if previous:
-                self.set_control_status(
-                    "Control error: the ECU reset the page to Default"
-                    f" without a restart; {label} is not resent"
-                )
-            return
-        if not self.settings.page_resend:
-            self.set_control_status(
-                "Control: an ECU restart reset the page to Default;"
-                " restart resend is off"
-            )
-            return
-        if self.demo_source:
-            self.send_page_configuration(self.page_memory, resent=True, now=now)
-        elif self.page_memory_rom is not None:
-            self.page_resend_pending = self.verify_page_identity(now=now)
-
-    def report_page_echo(self, now: float) -> None:
-        state = self.page_echo(now)
-        if state in (None, "waiting") or state == self.page_echo_reported:
-            return
-        self.page_echo_reported = state
-        label = self.model.configuration_labels[
-            self.page_request.configuration_id
-        ]
-        if self.page_request.resent:
-            label = f"{label} (resent)"
+        label = (
+            "OFF"
+            if req.watch_generation == 0
+            else f"gen {req.watch_generation}"
+        )
         if state == "confirmed":
-            self.set_control_status(f"Control: page configuration {label} echoed")
+            self.set_control_status(f"Control: Dynamic Watch {label} active")
         else:
-            self.set_control_status(
-                f"Control error: page configuration {label} not echoed"
-            )
+            self.set_control_status(f"Control error: Dynamic Watch {label} {state}")
 
-    def page_metric(self, key: str, now: float | None = None):
+    def watch_metric(self, key: str, now: float | None = None):
         model = self.model
-        if key == "page_configuration":
-            return model.page_configuration_label
-        if key == "page_group":
-            if model.page_configuration_id is None:
+        session = model.watch_session
+        if key == "watch_status":
+            gen = model.watch_active_generation
+            if gen is None:
                 return None
-            return model.page_configuration >> 7
-        if key == "page_request":
-            if self.page_request is None:
-                return None
-            label = model.configuration_labels[
-                self.page_request.configuration_id
-            ]
-            if self.page_request.resent:
-                return f"{label}, resent after restart"
-            return label
-        if key == "page_resend":
-            if not self.settings.page_resend:
-                return "off"
-            if self.page_memory is None:
-                return "on"
-            return f"on: {model.configuration_labels[self.page_memory]}"
-        if key == "page_echo":
+            if gen == 0:
+                return "OFF"
+            return f"gen {gen} ({model.watch_active_groups} grp)"
+        if key == "watch_echo":
             current = self.clock.monotonic() if now is None else now
-            return self.page_echo(current)
-        return model.decoder.unknown_configurations
+            return self.watch_echo(current)
+        if key == "watch_slots":
+            if session is None:
+                return 0
+            return sum(len(group) for group in session.groups)
+        if key == "watch_rate":
+            if session is None or not session.groups:
+                return 0.0
+            base_hz = 1.0 / (BASE_TICK_SECONDS * max(1, session.divider))
+            return base_hz / len(session.groups)
+        return model.decoder.unknown_watch_frames

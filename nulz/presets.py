@@ -1,10 +1,4 @@
-"""Built-in starter workspace preset for VQ HR telemetry.
-
-Provides the prototype-aligned three-tab preset (Primary, Extended, Dynamic)
-referencing only verified canonical channel keys and built-in virtual (fx)
-parameters. None of these tabs are locked or protected by the workspace engine:
-deleting every tab yields a valid empty workspace.
-"""
+"""Built-in starter workspace preset for VQ HR Telemetry v3."""
 
 from __future__ import annotations
 
@@ -21,12 +15,15 @@ from tools.can_dashboard.workspace import (
 BUILTIN_PRESET_ID = "vq-hr-standard"
 BUILTIN_PRESET_NAME = "VQ HR Standard"
 BUILTIN_PRESET_DESCRIPTION = (
-    "Three-tab starter layout for VQ25HR / VQ35HR / VQ37VHR telemetry: "
-    "Primary, Extended, and Dynamic."
+    "Three-tab starter layout for VQ25HR / VQ35HR / VQ37VHR Telemetry v3: "
+    "Primary, Extended, and Vehicle Dynamics."
 )
 
-KNOCK_MARGIN_KEYS: tuple[str, ...] = tuple(
-    f"knock_margin_min_ch{channel}" for channel in range(1, 7)
+KNOCK_MARGIN_KEYS: tuple[str, ...] = (
+    "knock_margin_min_ch1",
+    "knock_margin_min_ch2",
+    "knock_margin_min_ch4",
+    "knock_margin_min_ch6",
 )
 
 
@@ -106,11 +103,11 @@ def _w(
 
 
 def _starter_hero(prefix: str) -> tuple[WidgetSpec, ...]:
-    """Top 7-instrument strip spanning 28 columns x 3 rows (matches prototype)."""
+    """Top 7-instrument strip spanning 28 columns x 3 rows."""
     return (
         _w(f"{prefix}-rpm", "scale", "ENGINE SPEED", ("rpm",), 0, 0, 4, 3, {"face": "scale"}),
         _w(f"{prefix}-vss", "instrument", "VEHICLE SPEED", ("vehicle_speed_kmh",), 4, 0, 4, 3, {"face": "history"}),
-        _w(f"{prefix}-load", "instrument", "CALCULATED LOAD", ("calculated_load",), 8, 0, 4, 3, {"face": "history"}),
+        _w(f"{prefix}-load", "instrument", "NORMALIZED LOAD", ("normalized_load",), 8, 0, 4, 3, {"face": "history"}),
         _w(f"{prefix}-ign", "instrument", "TIMING COMMAND", ("final_timing",), 12, 0, 4, 3, {"face": "history"}),
         _w(f"{prefix}-maf", "instrument", "TOTAL AIRFLOW", ("maf_total",), 16, 0, 4, 3, {"face": "history"}),
         _w(f"{prefix}-inj", "instrument", "INJECTION CALC", ("injection_average_ms",), 20, 0, 4, 3, {"face": "history"}),
@@ -177,11 +174,11 @@ def _primary_tab() -> TabSpec:
                 "alpha_n_flow",
                 "measured_afr_b1",
                 "measured_afr_b2",
-                "af_state_factor",
-                "stft_b1",
-                "stft_b2",
-                "ltft_b1",
-                "ltft_b2",
+                "target_afr",
+                "lambda_error_b1_pct",
+                "lambda_error_b2_pct",
+                "total_fuel_trim_b1_pct",
+                "total_fuel_trim_b2_pct",
             ),
             0,
             11,
@@ -195,10 +192,8 @@ def _primary_tab() -> TabSpec:
             "Ignition, throttle, and CVTC",
             (
                 "apc_command",
-                "app1",
-                "app2",
-                "tps_b1",
-                "tps_b2",
+                "app_180_pct",
+                "throttle_target_channel_0",
                 "absolute_throttle",
                 "intake_cvtc_actual_b1",
                 "intake_cvtc_actual_b2",
@@ -220,6 +215,8 @@ def _primary_tab() -> TabSpec:
             (
                 "injection_0",
                 "injection_1",
+                "idc_b1_pct",
+                "idc_b2_pct",
                 "fuel_inhibit_mask",
                 "knock_timing_state",
                 "knock_surface_state",
@@ -233,7 +230,7 @@ def _primary_tab() -> TabSpec:
             {
                 "alerts": [
                     {"channel": "knock_timing_state", "op": "<", "value": "0"},
-                    {"channel": "knock_surface_state", "op": "==", "value": "High Detonation"},
+                    {"channel": "knock_surface_state", "op": "==", "value": "HIGH DETONATION"},
                 ]
             },
         ),
@@ -259,9 +256,10 @@ def _primary_tab() -> TabSpec:
             "table",
             "Temperatures and context",
             (
+                "coolant",
                 "iat",
-                "fuel_temperature_did_source",
                 "oil_temperature_did_source",
+                "battery_voltage",
                 "stock_rpm",
                 "gear",
                 "tcm_gear",
@@ -270,9 +268,6 @@ def _primary_tab() -> TabSpec:
                 "rolling_launch_abort_reason",
                 "ascd_button",
                 "dashboard_state",
-                "gps_lat",
-                "gps_lon",
-                "gps_status",
             ),
             21,
             11,
@@ -288,19 +283,20 @@ def _extended_tab() -> TabSpec:
     widgets = (
         *_starter_hero("ext"),
         _w(
-            "ext-torque",
+            "ext-tcm",
             "table",
-            "Torque and requests",
+            "Transmission and torque",
             (
-                "engine_torque_state",
-                "throttle_request_bounded",
                 "request_flow",
-                "throttle_target_shared",
-                "throttle_target_channel_0",
-                "throttle_target_channel_1",
-                "injection_end_angle",
-                "transmission_reduction_state",
-                "torque_transition_state",
+                "tcm_gear",
+                "tcm_target_gear",
+                "tcm_output_speed",
+                "tcm_turbine_speed",
+                "tcm_speed_ratio",
+                "can_actual_torque",
+                "can_request",
+                "can_limited_request",
+                "can_parallel_torque",
             ),
             0,
             3,
@@ -313,12 +309,13 @@ def _extended_tab() -> TabSpec:
             "table",
             "Trims and supply",
             (
-                "ltft_learned_b1",
-                "ltft_learned_b2",
-                "ltft_adjustment_b1",
-                "ltft_adjustment_b2",
-                "af_adjustment_b1",
-                "af_adjustment_b2",
+                "stft_b1",
+                "stft_b2",
+                "ltft_b1",
+                "ltft_b2",
+                "total_fuel_trim_b1_pct",
+                "total_fuel_trim_b2_pct",
+                "af_state_factor",
                 "battery_voltage",
             ),
             10,
@@ -345,89 +342,63 @@ def _extended_tab() -> TabSpec:
             {},
         ),
         _w(
-            "ext-tps-proto",
+            "ext-proto",
             "table",
-            "Throttle sensors and protocol",
+            "Protocol and diagnostics",
             (
-                "secondary_tps_b1",
-                "secondary_tps_b2",
                 "protocol_version",
-                "profile_crc16",
+                "schema_crc16",
+                "telemetry_status",
+                "snapshot_overrun_count",
+                "tx_abort_count",
+                "watch_state",
+                "cmd_status",
+                "mil_on_551",
             ),
             19,
             3,
             9,
-            8,
-            {},
-        ),
-        _w(
-            "ext-learning",
-            "table",
-            "Learning and knock state",
-            (
-                "fuel_learning_permit_b",
-                "fuel_learning_permit_a",
-                "ltft_publication_neutral_control",
-                "knock_state_snapshot",
-                "knock_branch_state",
-            ),
-            19,
-            11,
-            9,
-            11,
+            14,
             {},
         ),
     )
     return TabSpec(id="tab-extended", name="Extended", widgets=widgets)
 
 
-def _dynamic_tab() -> TabSpec:
+def _dynamics_tab() -> TabSpec:
     widgets = (
         *_starter_hero("dyn"),
         _w(
-            "dyn-launch-plot",
+            "dyn-g-plot",
             "plot",
-            "Rolling Launch dynamics",
-            (
-                "rolling_launch_torque_fraction",
-                "rolling_launch_law_output",
-                "rolling_launch_integrator",
-                "rolling_launch_effective_command",
-                "rolling_launch_stock_command",
-            ),
+            "Vehicle dynamics",
+            ("lateral_g", "longitudinal_g", "yaw_rate_deg_s", "steering_angle_deg"),
             0,
             3,
             18,
             9,
             {
                 "panes": [
-                    [
-                        "rolling_launch_torque_fraction",
-                        "rolling_launch_law_output",
-                        "rolling_launch_integrator",
-                    ],
-                    [
-                        "rolling_launch_effective_command",
-                        "rolling_launch_stock_command",
-                    ],
+                    ["lateral_g", "longitudinal_g"],
+                    ["yaw_rate_deg_s", "steering_angle_deg"],
                 ]
             },
         ),
         _w(
-            "dyn-launch-bars",
+            "dyn-wheels-bars",
             "bars",
-            "Launch fractions",
+            "Wheel speeds",
             (
-                "rolling_launch_torque_fraction",
-                "rolling_launch_law_output",
-                "rolling_launch_integrator",
-                "rolling_launch_cut_fraction",
+                "wheel_speed_fl_kmh",
+                "wheel_speed_fr_kmh",
+                "wheel_speed_rl_kmh",
+                "wheel_speed_rr_kmh",
             ),
             18,
             3,
             10,
             5,
-            {"orientation": "horizontal", "scaleMode": "fixed", "min": 0.0, "max": 100.0},
+            {"orientation": "horizontal", "scaleMode": "auto"},
         ),
         _w(
             "dyn-timers",
@@ -441,19 +412,18 @@ def _dynamic_tab() -> TabSpec:
             {"ranges": [{"from": 0.0, "to": 100.0}, {"from": 100.0, "to": 200.0}]},
         ),
         _w(
-            "dyn-state-table",
+            "dyn-chassis-table",
             "table",
-            "Launch control state",
+            "Chassis and brakes",
             (
-                "rolling_launch_status",
-                "rolling_launch_mode_trim",
-                "rolling_launch_speed_error",
-                "rolling_launch_control_error",
-                "rolling_launch_selected_target",
-                "rolling_launch_cut_counter",
-                "rolling_launch_consumed_q_sum",
-                "rolling_launch_efficiency",
-                "rolling_launch_accepted_button",
+                "lateral_g",
+                "longitudinal_g",
+                "yaw_rate_deg_s",
+                "steering_angle_deg",
+                "rear_wheel_slip_pct",
+                "brake_pressure_raw",
+                "brake_switch",
+                "vdc_status_raw",
             ),
             0,
             12,
@@ -462,26 +432,24 @@ def _dynamic_tab() -> TabSpec:
             {},
         ),
         _w(
-            "dyn-samples-table",
+            "dyn-watch-table",
             "table",
-            "Timing and speed samples",
+            "Dynamic Watch",
             (
-                "rolling_launch_rpm_sample",
-                "rolling_launch_speed_sample",
-                "rolling_launch_stock_command",
-                "rolling_launch_effective_command",
-                "ignition_dwell_angle",
-                "speed_frame_receive_age",
-                "rolling_launch_speed_age",
+                "watch_status",
+                "watch_echo",
+                "watch_slots",
+                "watch_rate",
+                "watch_unknown",
             ),
             14,
             12,
             14,
             10,
-            {"history": True},
+            {},
         ),
     )
-    return TabSpec(id="tab-dynamic", name="Dynamic", widgets=widgets)
+    return TabSpec(id="tab-dynamics", name="Dynamics", widgets=widgets)
 
 
 def default_workspace() -> Workspace:
@@ -489,7 +457,7 @@ def default_workspace() -> Workspace:
     tabs = (
         _primary_tab(),
         _extended_tab(),
-        _dynamic_tab(),
+        _dynamics_tab(),
     )
     return Workspace(
         version=WORKSPACE_VERSION,

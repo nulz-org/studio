@@ -30,18 +30,17 @@ GENERATE_COMMAND = "uv run python tools/can_dashboard/feed_table.py"
 
 
 def render(schema=can_telemetry.DEFAULT_SCHEMA):
-    """Render the feed channel table of the tuning profile of a schema."""
-    _document, profiles = can_telemetry.load_schema(schema)
-    profile = profiles["tuning"]
+    """Render the feed channel table of the v3 schema."""
+    loaded = can_telemetry.load_schema(schema)
     fields = {
-        field["name"]: field for field in can_telemetry.profile_fields(profile)
+        field["name"]: field for field in can_telemetry.schema_fields(loaded)
     }
     lines = [
         "",
         "| Key | RomRaider Logger ID | Units | Source |",
         "| --- | --- | --- | --- |",
     ]
-    for channel in live_feed.feed_channels(profile):
+    for channel in live_feed.feed_channels(loaded):
         if channel.field is None:
             description = descriptions.describe(channel.source)
             if not description:

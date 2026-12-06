@@ -83,9 +83,9 @@ class ProtocolInfoDialog(QDialog):
         stats = model.stats(ctrl.clock.monotonic())
         expected = model.decoder.expected_identity
         received = model.decoder.reported_identity
-        exp_text = f"v{expected[0]} / profile {expected[1]} / 0x{expected[2]:04X}"
+        exp_text = f"v{expected[0]} / 0x{expected[1]:04X}"
         rec_text = (
-            f"v{received[0]} / profile {received[1]} / 0x{received[2]:04X}"
+            f"v{received[0]} / 0x{received[1]:04X}"
             if received is not None
             else "waiting"
         )
@@ -98,17 +98,20 @@ class ProtocolInfoDialog(QDialog):
             if self._ack
             else "Listen-only"
         )
+        watch_status = ctrl.watch_metric("watch_status") or "OFF"
+        watch_echo = ctrl.watch_metric("watch_echo") or "--"
+        cmd_status = model.value("cmd_status") or "--"
         rows = [
             ("Protocol / Decoder", exp_text),
             ("Reported ECU identity", rec_text),
             ("Schema verification", f"{schema_status(model)} (mismatch {stats.schema_mismatches})"),
             (
-                "Active ECU Dynamic Page",
-                f"{model.page_configuration_label or 'Default'} (echo: {ctrl.page_metric('page_echo') or '--'})",
+                "ECU Dynamic Watch",
+                f"{watch_status} (echo: {watch_echo}, cmd: {cmd_status})",
             ),
             (
-                "CAN channel & frame ID",
-                f"{self._channel} · {ctrl.bitrate // 1000} kbit/s · 0x{model.can_id:03X}",
+                "CAN channel & base ID",
+                f"{self._channel} · {ctrl.bitrate // 1000} kbit/s · 0x{model.can_id:03X}..0x{model.can_id + 9:03X} (ctrl 0x{model.can_id + 0x0F:03X})",
             ),
             ("Transport mode", f"{mode} ({ctrl.source_state}: {ctrl.source_detail})"),
             (

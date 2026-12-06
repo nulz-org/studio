@@ -374,7 +374,6 @@ def _write_csv(
     origin=None,
     *,
     virtuals=(),
-    profile="tuning",
     schema_path=None,
 ):
     effective_schema = (
@@ -387,19 +386,17 @@ def _write_csv(
         loaded = dashboard_replay.load_timeline(
             timeline.path,
             getattr(timeline, "can_id", 0x6F0),
-            profile=profile,
             schema_path=effective_schema,
         )
         series = loaded.series
     if series is None or not len(series):
         return 0, 0.0, 0.0
 
-    _doc, profiles = can_telemetry.load_schema(effective_schema)
-    profile_doc = profiles.get(profile)
-    base_catalog = (
-        dashboard_channels.ChannelCatalog.from_profile(profile_doc)
-        if profile_doc is not None
-        else None
+    schema = can_telemetry.load_schema(effective_schema)
+    watch_session = getattr(timeline, "watch_session", None)
+    base_catalog = dashboard_channels.ChannelCatalog.from_schema(
+        schema,
+        watch_session=watch_session,
     )
     engine = (
         dashboard_virtuals.VirtualEngine(base_catalog, virtuals)
@@ -492,7 +489,6 @@ def save_excerpt(
     origin=None,
     *,
     virtuals=(),
-    profile="tuning",
     schema_path=None,
 ):
     """Write the records of the replay time region start..stop to output.
@@ -544,7 +540,6 @@ def save_excerpt(
                     stream,
                     origin,
                     virtuals=virtuals,
-                    profile=profile,
                     schema_path=schema_path,
                 )
             elif timeline.kind == "MLG":

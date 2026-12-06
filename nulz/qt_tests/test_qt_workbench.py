@@ -278,8 +278,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
 
             # Create a small MLG with a manual marker for Replay + Events + ExportLoop.
             gen = model.DemoGenerator()
-            src_model = model.DashboardModel("tuning", 0x6F0, 1)
-            rec = recording.TelemetryMlgRecorder(mlg_path, "tuning", 1_776_000_000)
+            src_model = model.DashboardModel(0x6F0, 1)
+            rec = recording.TelemetryMlgRecorder(mlg_path, 1_776_000_000)
             for tick in range(1, 12):
                 elapsed = (tick - 1) * 0.1
                 for frame in gen.stock_context(tick, elapsed):
@@ -316,7 +316,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     logs_dir=str(root / "logs"),
                     show_fps_overlay=False,
                     channel="PCAN_USBBUS2",
-                    can_id=0x6F2,
+                    can_id=0x6E0,
                     ack=False,
                     demo=True,
                     autostart=False,
@@ -329,7 +329,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertEqual(dlg2.result_value.ui_rate, 60)
                 self.assertEqual(dlg2.result_value.logs_dir, str(root / "logs"))
                 self.assertTrue(dlg2.result_value.show_fps_overlay)
-                self.assertEqual(dlg2.result_value.can_id, 0x6F2)
+                self.assertEqual(dlg2.result_value.can_id, 0x6E0)
 
                 # Load replay and verify ReplayTransportBar + EventsDialog + ExportLoopDialog.
                 win.controller.start_replay(mlg_path, 0x6F0)
@@ -504,9 +504,9 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win.show()
                 self.app.processEvents()
 
-                # TopBar quick ECU Dynamic Page switcher button exists and is visible.
+                # TopBar quick ECU Dynamic Watch button exists and is visible.
                 self.assertTrue(win.page_switch_btn.isVisible())
-                self.assertIn("PAGE:", win.page_switch_btn.text())
+                self.assertIn("WATCH:", win.page_switch_btn.text())
 
                 # Collapse w1 -> h becomes 1, expanded_h stored, body hidden, workspace round-trips.
                 win.toggle_widget_collapsed("w-plot")

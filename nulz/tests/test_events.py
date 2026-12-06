@@ -132,8 +132,8 @@ class CustomAccelerationRangesTest(unittest.TestCase):
 class LiveMarkerReplayAndCsvExportTest(unittest.TestCase):
     def _write_demo_mlg_with_markers_and_events(self, path: Path) -> None:
         generator = model.DemoGenerator()
-        source = model.DashboardModel("tuning", 0x6F0, 1)
-        rec = recording.TelemetryMlgRecorder(path, "tuning", 1_776_000_000)
+        source = model.DashboardModel(0x6F0, 1)
+        rec = recording.TelemetryMlgRecorder(path, 1_776_000_000)
         # Span 8 seconds (wave goes > 0.97 around t ~= 1.74s and 8.7s) to trigger
         # both Knock and Rolling Launch auto-events in DemoGenerator.
         for step in range(1, 51):

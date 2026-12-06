@@ -133,7 +133,12 @@ def _connection_section(ctrl) -> dict[str, Any]:
         "can_id": ctrl.model.can_id,
         "can_id_hex": f"0x{ctrl.model.can_id:03X}",
         "bitrate": ctrl.bitrate,
-        "profile": ctrl.profile,
+        "protocol_version": getattr(ctrl.model, "protocol_version", None),
+        "schema_crc16": (
+            f"0x{ctrl.model.schema_crc16:04X}"
+            if getattr(ctrl.model, "schema_crc16", None) is not None
+            else None
+        ),
         "tick_divisor": ctrl.tick_divisor,
     }
 
@@ -164,9 +169,10 @@ def _health_section(ctrl) -> dict[str, Any]:
         "source_drops": ctrl.source_drops,
         "stale_discards": ctrl.stale_discards,
         "error_frames": int(getattr(model, "error_frames", 0)),
-        "page_configuration_id": getattr(model, "page_configuration_id", None),
-        "page_configuration_label": getattr(model, "page_configuration_label", None),
-        "ecu_identity": getattr(ctrl, "page_ecu_rom", None),
+        "watch_state": ctrl.watch_metric("watch_status"),
+        "watch_generation": getattr(model, "watch_active_generation", None),
+        "watch_groups": getattr(model, "watch_active_groups", 0),
+        "cmd_status": model.value("cmd_status"),
     }
 
 
@@ -344,7 +350,6 @@ def register_read_tools(
                 base["settings"] = {
                     "theme": ctrl.settings.theme,
                     "ui_rate": ctrl.settings.ui_rate,
-                    "page_resend": ctrl.settings.page_resend,
                     "record_trc": ctrl.settings.record_trc,
                     "show_fps_overlay": ctrl.settings.show_fps_overlay,
                     "logs_dir": ctrl.settings.logs_dir,
@@ -398,14 +403,13 @@ def register_read_tools(
                 catalog = ctrl.catalog
                 if catalog is None:
                     return {"count": 0, "groups": [], "channels": []}
-                active_page = getattr(ctrl.model, "page_configuration_id", None)
                 groups = sorted({spec.group for spec in catalog if spec.group})
                 rows: list[dict[str, Any]] = []
                 for spec in catalog:
                     if not include_virtual and spec.is_virtual:
                         continue
-                    is_dyn = bool(spec.dynamic_config_ids and spec.dynamic_config_ids != (0,))
-                    if not include_dynamic and is_dyn:
+                    is_watch = spec.key.startswith("watch:")
+                    if not include_dynamic and is_watch:
                         continue
                     if group_filter and spec.group.lower() != str(group_filter).lower():
                         continue
@@ -428,12 +432,7 @@ def register_read_tools(
                             "unit": spec.unit,
                             "digits": spec.digits,
                             "is_virtual": spec.is_virtual,
-                            "dynamic_config_ids": list(spec.dynamic_config_ids),
-                            "dynamic_active": (
-                                active_page in spec.dynamic_config_ids
-                                if is_dyn and active_page is not None
-                                else not is_dyn
-                            ),
+                            "is_watch": is_watch,
                             "value": val,
                         }
                         if spec.description:
@@ -448,19 +447,14 @@ def register_read_tools(
                             row["unit"] = spec.unit
                         if spec.is_virtual:
                             row["is_virtual"] = True
-                        if is_dyn:
-                            row["dynamic_config_ids"] = list(spec.dynamic_config_ids)
-                            row["dynamic_active"] = (
-                                active_page in spec.dynamic_config_ids
-                                if active_page is not None
-                                else False
-                            )
+                        if is_watch:
+                            row["is_watch"] = True
                         if val is not None:
                             row["value"] = val
                     rows.append(row)
                 return {
                     "count": len(rows),
-                    "active_page_id": active_page,
+                    "watch_state": ctrl.watch_metric("watch_status"),
                     "groups": groups,
                     "channels": rows,
                 }
@@ -504,35 +498,54 @@ def register_read_tools(
         def _collect() -> dict[str, Any]:
             ctrl = bridge.controller()
             model = ctrl.model
-            decoder = getattr(model, "decoder", None)
-            profile = getattr(decoder, "profile", None)
-            configs = []
-            if profile is not None:
-                dyn = getattr(profile, "dynamic_page", None)
-                if dyn is not None:
-                    for cfg in getattr(dyn, "configurations", ()):
-                        configs.append({
-                            "id": cfg.id,
-                            "name": cfg.name,
-                            "groups": len(getattr(cfg, "groups", ())),
-                        })
             expected_id, received_id = _decoder_identities(model)
+            presets = [
+                {
+                    "id": p.get("id"),
+                    "label": p.get("label"),
+                    "slots": list(p.get("slots", ())),
+                    "divider": p.get("divider", 1),
+                }
+                for p in ctrl.watch_catalog_presets()
+            ]
+            session = model.watch_session
+            active_slots = (
+                [
+                    {
+                        "name": slot.name,
+                        "address": f"0x{slot.address:08X}",
+                        "width": slot.width,
+                        "signed": slot.signed,
+                    }
+                    for group in session.groups
+                    for slot in group
+                ]
+                if session is not None
+                else []
+            )
             return {
                 "schema_path": str(ctrl.schema) if ctrl.schema is not None else None,
-                "profile": ctrl.profile,
+                "protocol_version": expected_id[0] if isinstance(expected_id, list) and len(expected_id) >= 1 else None,
+                "schema_crc16": (
+                    f"0x{expected_id[1]:04X}"
+                    if isinstance(expected_id, list) and len(expected_id) >= 2
+                    else None
+                ),
                 "can_id": model.can_id,
                 "can_id_hex": f"0x{model.can_id:03X}",
-                "control_can_id": model.can_id + 1,
-                "control_can_id_hex": f"0x{model.can_id + 1:03X}",
+                "control_can_id": model.can_id + 0x0F,
+                "control_can_id_hex": f"0x{model.can_id + 0x0F:03X}",
                 "bitrate": ctrl.bitrate,
                 "tick_divisor": ctrl.tick_divisor,
                 "schema_verified": bool(getattr(model, "schema_verified", False)),
                 "expected_identity": expected_id,
                 "received_identity": received_id,
-                "active_page_id": getattr(model, "page_configuration_id", None),
-                "active_page_label": getattr(model, "page_configuration_label", None),
-                "ecu_identity": getattr(ctrl, "page_ecu_rom", None),
-                "dynamic_configurations": configs,
+                "watch_state": ctrl.watch_metric("watch_status"),
+                "watch_generation": getattr(model, "watch_active_generation", None),
+                "watch_groups": getattr(model, "watch_active_groups", 0),
+                "watch_active_slots": active_slots,
+                "watch_presets": presets,
+                "cmd_status": model.value("cmd_status"),
             }
 
         return bridge.invoke(_collect)
@@ -540,7 +553,7 @@ def register_read_tools(
     registry.register(
         ToolSpec(
             name="get_protocol_info",
-            description="Return active wire schema, profile, health identity, ECU ROM identity, and dynamic page configurations.",
+            description="Return active v3 wire schema, health identity, Dynamic Watch session state, and watch presets.",
             input_schema={"type": "object", "properties": {}, "additionalProperties": False},
             handler=_get_protocol_info,
             read_only=True,
@@ -1533,7 +1546,6 @@ def register_read_tools(
                     "theme": ctrl.settings.theme,
                     "ui_rate": ctrl.settings.ui_rate,
                     "dock_widths": dict(ctrl.settings.dock_widths),
-                    "page_resend": ctrl.settings.page_resend,
                     "record_trc": ctrl.settings.record_trc,
                     "show_fps_overlay": ctrl.settings.show_fps_overlay,
                     "feed": {

@@ -145,17 +145,13 @@ class NormalizeTest(unittest.TestCase):
                 )
                 self.assertIs(result.timer, shown)
 
-    def test_the_restart_resend_is_on_unless_stored_as_off(self):
-        self.assertTrue(settings.Settings().page_resend)
-        for stored, enabled in ((True, True), (False, False), ("no", True),
-                                (0, True), (None, True)):
-            with self.subTest(stored=stored):
-                result = settings.normalize(
-                    {"page_resend": stored},
-                    catalog=CATALOG,
-                    default_hero=DEFAULT_HERO,
-                )
-                self.assertIs(result.page_resend, enabled)
+    def test_legacy_page_resend_key_is_ignored(self):
+        result = settings.normalize(
+            {"page_resend": False},
+            catalog=CATALOG,
+            default_hero=DEFAULT_HERO,
+        )
+        self.assertFalse(hasattr(result, "page_resend"))
 
     def test_raw_trc_recording_is_off_unless_stored_as_on(self):
         self.assertFalse(settings.Settings().record_trc)
@@ -321,7 +317,6 @@ class FileTest(unittest.TestCase):
             hero=("gear", "rpm"),
             feed=settings.FeedSettings(True, "127.0.0.1", 5000),
             timer=True,
-            page_resend=False,
             record_trc=True,
             ui_rate=60,
             dock_widths={"channels": 310},

@@ -59,7 +59,6 @@ class _ControllerReplayMixin:
             args=(
                 replay_path,
                 can_id,
-                self.profile,
                 self.schema,
                 port,
             ),
@@ -194,12 +193,13 @@ class _ControllerReplayMixin:
         self._next_seek_serial += 1
         token = SeekToken(generation=self.generation, serial=self._next_seek_serial)
         candidate = DashboardModel(
-            self.profile,
             timeline.can_id,
             self.tick_divisor,
             self.schema,
             timer_ranges=timeline._timer_ranges,
         )
+        if getattr(timeline, "watch_session", None) is not None:
+            candidate.set_watch_session(timeline.watch_session)
         obs_index, candidate.drive = timeline.checkpoint_before(warmup_first)
         phase: Literal["observe", "warmup"] = (
             "observe" if obs_index < warmup_first else "warmup"
@@ -285,6 +285,7 @@ class _ControllerReplayMixin:
             ):
                 return consumed, False, False
             self.model = pending.candidate_model
+            self.sync_workspace_runtime()
             self.data_epoch += 1
             self.last_ui_group = 0
             self.source_drops = 0
@@ -521,7 +522,6 @@ class _ControllerReplayMixin:
             force=force,
             port=port,
             virtuals=active_virtuals,
-            profile=self.profile,
             schema_path=self.schema,
         )
         return True

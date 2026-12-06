@@ -109,7 +109,7 @@ class MapTrackerTest(unittest.TestCase):
     def test_a_tick_reset_inside_the_stream_is_a_controller_start(self):
         tracker = MapTracker()
         tracker.activity(5.0)
-        tracker.tick(5.0, 0x4000)
+        tracker.tick(5.0, 100)
         tracker.activity(5.2)
         tracker.tick(5.2, 2)
         self.assertEqual(tracker.number, 1)
@@ -147,7 +147,7 @@ class MapTrackerTest(unittest.TestCase):
         end = feedback(tracker, released, 3)
         self.assertEqual(tracker.number, 3)
         tracker.activity(end + 1.5)
-        tracker.tick(end + 1.5, 0x20)
+        tracker.tick(end + 1.5, 5)
         self.assertEqual(tracker.number, 1)
 
     def test_a_confirmed_gesture_selects_the_counted_map(self):

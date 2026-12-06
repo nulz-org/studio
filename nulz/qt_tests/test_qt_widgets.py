@@ -98,14 +98,14 @@ class TelemetryWidgetsOffscreenTest(unittest.TestCase):
                             id="w-plot",
                             type="plot",
                             title="Multi-pane Plot",
-                            ids=("rpm", "maf_b1", "maf_b2", "rolling_launch_cut_fraction"),
+                            ids=("rpm", "maf_b1", "maf_b2", "watch:rl_cut"),
                             x=0,
                             y=5,
                             w=14,
                             h=9,
                             options={
                                 "yMode": "dual",
-                                "panes": [["rpm", "maf_b1"], ["maf_b2", "rolling_launch_cut_fraction"]],
+                                "panes": [["rpm", "maf_b1"], ["maf_b2", "watch:rl_cut"]],
                                 "alerts": [{"channel": "rpm", "op": ">", "value": "2000"}],
                             },
                         ),
@@ -113,7 +113,7 @@ class TelemetryWidgetsOffscreenTest(unittest.TestCase):
                             id="w-table",
                             type="table",
                             title="Bank Table",
-                            ids=("maf_b1", "maf_b2", "stft_b1", "stft_b2", "rolling_launch_cut_fraction"),
+                            ids=("maf_b1", "maf_b2", "stft_b1", "stft_b2", "watch:rl_cut"),
                             x=14,
                             y=0,
                             w=12,
@@ -180,7 +180,7 @@ class TelemetryWidgetsOffscreenTest(unittest.TestCase):
                         win._paint_tick()
                         # Alert on RPM > 500 must trigger on w-num.
                         self.assertTrue(canvas.card("w-num")._alert_active)
-                        # Table paired B1/B2 should show N/A for inactive dynamic page channel.
+                        # Table paired B1/B2 renders live values and placeholder for inactive watch channel.
                         tbl = canvas.card("w-table").table
                         cells = [
                             tbl.item(r, c).text()
@@ -188,7 +188,7 @@ class TelemetryWidgetsOffscreenTest(unittest.TestCase):
                             for c in range(tbl.columnCount())
                             if tbl.item(r, c) is not None
                         ]
-                        self.assertTrue(any("N/A" in txt for txt in cells))
+                        self.assertTrue(any("--" in txt for txt in cells))
                         # Render every widget onto an offscreen QImage to exercise full QPainter paths.
                         for wid in ("w-num", "w-scale", "w-plot", "w-table", "w-bars", "w-timers"):
                             img = _render_to_image(canvas.card(wid))
@@ -213,7 +213,7 @@ class TelemetryWidgetsOffscreenTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             win = DashboardMainWindow(_make_plan(Path(td) / "settings.json", demo=False))
             try:
-                base_catalog = channels.ChannelCatalog.from_profile(win.controller.model.decoder.profile)
+                base_catalog = channels.ChannelCatalog.from_schema(win.controller.model.decoder.schema)
 
                 # VirtualsDialog: add, validate formula, preview, save.
                 vdlg = VirtualsDialog(

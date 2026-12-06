@@ -380,7 +380,7 @@ def test_http_mcp_server_auth_grants_and_all_phase1_tools(tmp_path):
             assert state["ui"]["active_rom_table_id"] == first_3d.id
             assert state["ui"]["selected_rom_cells"] == [[1, 2], [1, 3]]
 
-            assert _call("get_protocol_info")["profile"] == ctrl.profile
+            assert _call("get_protocol_info")["protocol_version"] == 3
             assert _call("list_channels", {"search": "rpm"})["count"] >= 1
             assert "values" in _call("get_live_snapshot", {"channels": ["rpm"]})
             series = _call("query_series", {"channels": ["rpm", "tps"], "t_start": 0.0, "t_end": 5.0})

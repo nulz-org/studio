@@ -1,27 +1,34 @@
-"""ECU Dynamic Page selection and status dialog."""
+"""On-the-fly Dynamic Watch configurator and diagnostics dialog (v3)."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
-    QButtonGroup,
     QCheckBox,
+    QComboBox,
     QDialog,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
-    QRadioButton,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
 
-from tools.can_dashboard.controller import DashboardController, offered_configurations
+from tools.can_dashboard.controller import DashboardController
+from tools.can_dashboard.controller_pages import _catalog_entry_to_slot
+from tools.can_dashboard.model import BASE_TICK_SECONDS
+from tools.logs import can_telemetry_schema
+from tools.logs.can_telemetry_schema import WatchSlotSpec
 
 
 class DynamicPageDialog(QDialog):
-    """Select SH7059 dynamic page configuration and inspect echo / restart-resend status."""
+    """Configure on-the-fly ECU Dynamic Watch RAM slots (up to 4 x 7 bytes on 0x6F9)."""
 
     def __init__(
         self,
@@ -30,22 +37,29 @@ class DynamicPageDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.controller = controller
-        self.setWindowTitle("ECU Dynamic Page")
-        self.setMinimumWidth(520)
+        self.setWindowTitle("ECU Dynamic Watch")
+        self.setMinimumSize(780, 560)
+
+        self._selected: list[WatchSlotSpec] = []
+        session = controller.model.watch_session
+        if session is not None:
+            for group in session.groups:
+                self._selected.extend(group)
 
         root = QVBoxLayout(self)
-        root.setSpacing(10)
+        root.setSpacing(8)
 
-        diag_box = QGroupBox("Dynamic Page Diagnostics", self)
+        # Live status strip
+        diag_box = QGroupBox("Dynamic Watch Diagnostics (0x6F9)", self)
         grid = QGridLayout(diag_box)
         self._diag_labels: dict[str, QLabel] = {}
         fields = (
-            ("page_configuration", "Active page"),
-            ("page_group", "Group"),
-            ("page_request", "Requested"),
-            ("page_echo", "Echo"),
-            ("page_resend", "Restart resend"),
-            ("page_undecoded", "Undecoded"),
+            ("watch_status", "ECU Watch"),
+            ("watch_echo", "Command Echo"),
+            ("watch_slots", "Active Slots"),
+            ("watch_rate", "Per-Group Hz"),
+            ("cmd_status", "ECU Cmd Status"),
+            ("watch_unknown", "Unknown Frames"),
         )
         for col, (key, title) in enumerate(fields):
             hdr = QLabel(title)
@@ -54,121 +68,298 @@ class DynamicPageDialog(QDialog):
             val.setStyleSheet("font-weight: 600;")
             grid.addWidget(hdr, 0, col)
             grid.addWidget(val, 1, col)
-            grid.setColumnStretch(col, 2 if key in ("page_configuration", "page_request") else 1)
             self._diag_labels[key] = val
         root.addWidget(diag_box)
 
-        note = QLabel(
-            "SH7059 transmits one dynamic page at a time over CAN. Widgets bound to channels "
-            "from an inactive page show N/A with their required page badge."
+        # Presets + rate divider bar
+        top_bar = QHBoxLayout()
+        top_bar.addWidget(QLabel("Preset:"))
+        self.preset_combo = QComboBox(self)
+        self.preset_combo.addItem("-- Select preset --", "")
+        for preset in controller.watch_catalog_presets():
+            pid = str(preset.get("id", ""))
+            label = str(preset.get("label") or pid)
+            params = preset.get("slots", ())
+            self.preset_combo.addItem(f"{label} ({len(params)} slots)", pid)
+        top_bar.addWidget(self.preset_combo, 1)
+
+        load_preset_btn = QPushButton("Load Preset")
+        load_preset_btn.clicked.connect(self._on_load_preset)
+        top_bar.addWidget(load_preset_btn)
+
+        top_bar.addSpacing(12)
+        top_bar.addWidget(QLabel("Rate Divider:"))
+        self.divider_combo = QComboBox(self)
+        for div in can_telemetry_schema.WATCH_ALLOWED_DIVIDERS:
+            hz = 1.0 / (BASE_TICK_SECONDS * div)
+            self.divider_combo.addItem(f"/{div} ({hz:.1f} Hz frame)", div)
+        current_div = session.divider if session is not None else 1
+        div_idx = self.divider_combo.findData(current_div)
+        if div_idx >= 0:
+            self.divider_combo.setCurrentIndex(div_idx)
+        self.divider_combo.currentIndexChanged.connect(self._update_packing_summary)
+        top_bar.addWidget(self.divider_combo)
+        root.addLayout(top_bar)
+
+        # Main split: Catalog browser (left) | Selected slots + Ad-hoc RAM (right)
+        splitter = QSplitter(Qt.Orientation.Horizontal, self)
+
+        left = QWidget(self)
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        filter_row = QHBoxLayout()
+        self.search_edit = QLineEdit(self)
+        self.search_edit.setPlaceholderText("Search 500+ RAM parameters or 0xFFFFxxxx...")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(self._rebuild_catalog_list)
+        filter_row.addWidget(self.search_edit, 2)
+
+        self.group_combo = QComboBox(self)
+        self.group_combo.addItem("All groups", "")
+        groups = sorted(
+            {str(p.get("group", "Watch")) for p in controller.watch_catalog_parameters()}
         )
-        note.setWordWrap(True)
-        note.setProperty("role", "muted")
-        root.addWidget(note)
+        for grp in groups:
+            self.group_combo.addItem(grp, grp)
+        self.group_combo.currentIndexChanged.connect(self._rebuild_catalog_list)
+        filter_row.addWidget(self.group_combo, 1)
+        left_layout.addLayout(filter_row)
 
-        self.resend_check = QCheckBox("Resend confirmed dynamic page automatically after ECU restart")
-        self.resend_check.setChecked(bool(controller.settings.page_resend))
-        self.resend_check.toggled.connect(self._on_resend_toggled)
-        root.addWidget(self.resend_check)
+        self.catalog_list = QListWidget(self)
+        self.catalog_list.itemDoubleClicked.connect(self._on_add_catalog_item)
+        left_layout.addWidget(self.catalog_list, 1)
 
-        pages_box = QGroupBox("Available Configurations", self)
-        pages_layout = QVBoxLayout(pages_box)
-        self._group = QButtonGroup(self)
-        self._radios: dict[int, QRadioButton] = {}
+        add_btn = QPushButton("Add Selected Parameter ->")
+        add_btn.clicked.connect(self._on_add_current_catalog)
+        left_layout.addWidget(add_btn)
+        splitter.addWidget(left)
 
-        frames = controller.matching_page_frames()
-        offered = offered_configurations(controller.model.configuration_labels, frames)
-        if not offered:
-            offered = dict(controller.model.configuration_labels)
-        active_id = controller.model.page_configuration_id
-        can_send = controller.player is None and frames is not None
+        right = QWidget(self)
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
 
-        for cfg_id, label in sorted(offered.items()):
-            radio = QRadioButton(f"{label} (ID {cfg_id})")
-            radio.setChecked(active_id == cfg_id)
-            radio.setEnabled(can_send)
-            radio.toggled.connect(
-                lambda checked, cid=cfg_id: self._on_select_config(cid) if checked else None
-            )
-            self._group.addButton(radio, cfg_id)
-            self._radios[cfg_id] = radio
-            pages_layout.addWidget(radio)
+        right_layout.addWidget(QLabel("Selected Watch Slots (max 4 groups x 7 bytes = 28 B):"))
+        self.selected_list = QListWidget(self)
+        self.selected_list.itemDoubleClicked.connect(self._on_remove_selected_item)
+        right_layout.addWidget(self.selected_list, 1)
 
-            # Preview channels bound to this dynamic page from the catalog.
-            if controller.catalog is not None:
-                bound = [
-                    spec.label
-                    for spec in controller.catalog
-                    if getattr(spec, "configuration_id", None) == cfg_id
-                ]
-                if bound:
-                    shown = ", ".join(bound[:6])
-                    extra = f" (+{len(bound) - 6} more)" if len(bound) > 6 else ""
-                    preview = QLabel(f"    {shown}{extra}")
-                    preview.setProperty("role", "muted")
-                    preview.setWordWrap(True)
-                    pages_layout.addWidget(preview)
+        sel_btns = QHBoxLayout()
+        remove_btn = QPushButton("Remove Selected")
+        remove_btn.clicked.connect(self._on_remove_current_selected)
+        sel_btns.addWidget(remove_btn)
+        clear_sel_btn = QPushButton("Clear List")
+        clear_sel_btn.clicked.connect(self._on_clear_selected_list)
+        sel_btns.addWidget(clear_sel_btn)
+        right_layout.addLayout(sel_btns)
 
-        self._verify_hint = QLabel("Verify ECU ROM identity over an active ACK connection to switch pages.")
-        self._verify_hint.setProperty("role", "muted")
-        self._verify_hint.setWordWrap(True)
-        self._verify_hint.setVisible(not can_send and controller.player is None)
-        pages_layout.addWidget(self._verify_hint)
-        root.addWidget(pages_box)
+        # Ad-hoc raw RAM adder
+        raw_box = QGroupBox("Ad-hoc Raw RAM Address", self)
+        raw_grid = QGridLayout(raw_box)
+        self.raw_name_edit = QLineEdit(self)
+        self.raw_name_edit.setPlaceholderText("e.g. ram_probe_1")
+        self.raw_addr_edit = QLineEdit(self)
+        self.raw_addr_edit.setPlaceholderText("0xFFFF1234")
+        self.raw_width_combo = QComboBox(self)
+        for width in can_telemetry_schema.WATCH_ALLOWED_WIDTHS:
+            self.raw_width_combo.addItem(f"{width} B", width)
+        self.raw_width_combo.setCurrentIndex(1)
+        self.raw_signed_check = QCheckBox("Signed", self)
+        raw_add_btn = QPushButton("Add RAM")
+        raw_add_btn.clicked.connect(self._on_add_raw_slot)
+        raw_grid.addWidget(QLabel("Name"), 0, 0)
+        raw_grid.addWidget(self.raw_name_edit, 0, 1)
+        raw_grid.addWidget(QLabel("Addr"), 0, 2)
+        raw_grid.addWidget(self.raw_addr_edit, 0, 3)
+        raw_grid.addWidget(self.raw_width_combo, 1, 0)
+        raw_grid.addWidget(self.raw_signed_check, 1, 1)
+        raw_grid.addWidget(raw_add_btn, 1, 2, 1, 2)
+        right_layout.addWidget(raw_box)
+
+        self.packing_label = QLabel("")
+        self.packing_label.setWordWrap(True)
+        self.packing_label.setProperty("role", "muted")
+        right_layout.addWidget(self.packing_label)
+
+        splitter.addWidget(right)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        root.addWidget(splitter, 1)
 
         self.status_label = QLabel(controller.control_status)
         self.status_label.setProperty("role", "muted")
         root.addWidget(self.status_label)
 
         footer = QHBoxLayout()
-        self.verify_btn = QPushButton("Verify ECU ROM")
-        self.verify_btn.setEnabled(controller.player is None)
-        self.verify_btn.clicked.connect(self._on_verify_rom)
-        footer.addWidget(self.verify_btn)
+        self.clear_ecu_btn = QPushButton("Clear ECU Watch (OFF)")
+        self.clear_ecu_btn.clicked.connect(self._on_clear_ecu_watch)
+        footer.addWidget(self.clear_ecu_btn)
         footer.addStretch(1)
-        close_btn = QPushButton("Done")
-        close_btn.setProperty("accent", "true")
+        self.apply_btn = QPushButton("Apply Watch to ECU")
+        self.apply_btn.setProperty("accent", "true")
+        self.apply_btn.clicked.connect(self._on_apply_watch)
+        footer.addWidget(self.apply_btn)
+        close_btn = QPushButton("Close")
         close_btn.clicked.connect(self.accept)
         footer.addWidget(close_btn)
         root.addLayout(footer)
 
+        self._rebuild_catalog_list()
+        self._rebuild_selected_list()
         self.refresh()
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(200)
         self._poll_timer.timeout.connect(self.refresh)
         self._poll_timer.start()
 
-    def _on_resend_toggled(self, checked: bool) -> None:
-        self.controller.set_page_resend(checked)
+    def _rebuild_catalog_list(self) -> None:
+        query = self.search_edit.text().strip().lower()
+        group_filter = self.group_combo.currentData() or ""
+        self.catalog_list.clear()
+        for entry in self.controller.watch_catalog_parameters():
+            grp = str(entry.get("group", "Watch"))
+            if group_filter and grp != group_filter:
+                continue
+            name = str(entry.get("name", ""))
+            label = str(entry.get("label") or name)
+            addr_text = str(entry.get("address", ""))
+            haystack = f"{name} {label} {addr_text} {grp}".lower()
+            if query and query not in haystack:
+                continue
+            width = int(entry.get("width", 1))
+            signed = "s" if entry.get("signed") else "u"
+            item = QListWidgetItem(
+                f"{label}  [{addr_text} · {signed}{width * 8}]  ({grp})"
+            )
+            item.setData(Qt.ItemDataRole.UserRole, entry)
+            item.setToolTip(f"{name}\n{entry.get('scale', '')}\n{entry.get('description', '')}")
+            self.catalog_list.addItem(item)
+
+    def _rebuild_selected_list(self) -> None:
+        self.selected_list.clear()
+        for slot in self._selected:
+            signed = "s" if slot.signed else "u"
+            item = QListWidgetItem(
+                f"{slot.label or slot.name}  [0x{slot.address:08X} · {signed}{slot.width * 8}]"
+            )
+            item.setData(Qt.ItemDataRole.UserRole, slot.name)
+            self.selected_list.addItem(item)
+        self._update_packing_summary()
+
+    def _update_packing_summary(self) -> None:
+        if not self._selected:
+            self.packing_label.setText("No slots selected. Apply is disabled; use Clear ECU Watch to turn OFF.")
+            self.apply_btn.setEnabled(False)
+            return
+        divider = int(self.divider_combo.currentData() or 1)
+        try:
+            groups = can_telemetry_schema.pack_watch_slots(self._selected)
+        except ValueError as error:
+            self.packing_label.setText(f"Packing error: {error}")
+            self.apply_btn.setEnabled(False)
+            return
+        total_bytes = sum(slot.width for grp in groups for slot in grp)
+        per_group_hz = 1.0 / (BASE_TICK_SECONDS * divider * len(groups))
+        self.packing_label.setText(
+            f"Packed: {len(self._selected)} slot(s), {total_bytes}/28 B across "
+            f"{len(groups)}/4 group(s) -> {per_group_hz:.1f} Hz per slot."
+        )
+        self.apply_btn.setEnabled(self.controller.player is None)
+
+    def _add_slot(self, slot: WatchSlotSpec) -> None:
+        if any(existing.name == slot.name for existing in self._selected):
+            return
+        self._selected.append(slot)
+        self._rebuild_selected_list()
+
+    def _on_add_catalog_item(self, item: QListWidgetItem) -> None:
+        entry = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(entry, dict):
+            self._add_slot(_catalog_entry_to_slot(entry))
+
+    def _on_add_current_catalog(self) -> None:
+        item = self.catalog_list.currentItem()
+        if item is not None:
+            self._on_add_catalog_item(item)
+
+    def _on_remove_selected_item(self, item: QListWidgetItem) -> None:
+        name = item.data(Qt.ItemDataRole.UserRole)
+        self._selected = [slot for slot in self._selected if slot.name != name]
+        self._rebuild_selected_list()
+
+    def _on_remove_current_selected(self) -> None:
+        item = self.selected_list.currentItem()
+        if item is not None:
+            self._on_remove_selected_item(item)
+
+    def _on_clear_selected_list(self) -> None:
+        self._selected.clear()
+        self._rebuild_selected_list()
+
+    def _on_load_preset(self) -> None:
+        preset_id = self.preset_combo.currentData()
+        if not preset_id:
+            return
+        try:
+            slots, divider = self.controller.resolve_watch_preset(str(preset_id))
+        except ValueError as error:
+            self.status_label.setText(f"Preset error: {error}")
+            return
+        self._selected = list(slots)
+        div_idx = self.divider_combo.findData(divider)
+        if div_idx >= 0:
+            self.divider_combo.setCurrentIndex(div_idx)
+        self._rebuild_selected_list()
+
+    def _on_add_raw_slot(self) -> None:
+        raw_name = self.raw_name_edit.text().strip()
+        raw_addr = self.raw_addr_edit.text().strip()
+        width = int(self.raw_width_combo.currentData() or 2)
+        signed = self.raw_signed_check.isChecked()
+        try:
+            address = int(raw_addr, 0)
+        except ValueError:
+            self.status_label.setText(f"Invalid hex RAM address: {raw_addr!r}")
+            return
+        name = raw_name or f"ram_{address & 0xFFFF:04x}"
+        slot = WatchSlotSpec(
+            name=name,
+            address=address,
+            width=width,
+            signed=signed,
+            scale="raw count",
+            label=name,
+            group="Ad-hoc RAM",
+        )
+        self._add_slot(slot)
+
+    def _on_apply_watch(self) -> None:
+        divider = int(self.divider_combo.currentData() or 1)
+        self.controller.send_watch_slots(self._selected, divider=divider)
         self.refresh()
 
-    def _on_verify_rom(self) -> None:
-        self.controller.verify_page_identity()
-        self.refresh()
-
-    def _on_select_config(self, cfg_id: int) -> None:
-        self.controller.send_page_configuration(cfg_id)
+    def _on_clear_ecu_watch(self) -> None:
+        self.controller.clear_watch()
+        self._selected.clear()
+        self._rebuild_selected_list()
         self.refresh()
 
     def refresh(self) -> None:
         for key, lbl in self._diag_labels.items():
-            val = self.controller.page_metric(key)
-            text = "--" if val is None else str(val)
+            if key == "cmd_status":
+                val = self.controller.model.value("cmd_status")
+            else:
+                val = self.controller.watch_metric(key)
+            if isinstance(val, float):
+                text = f"{val:.1f} Hz" if key == "watch_rate" else f"{val:.1f}"
+            else:
+                text = "--" if val is None else str(val)
             lbl.setText(text)
             lbl.setToolTip(text)
-        frames = self.controller.matching_page_frames()
-        offered = offered_configurations(self.controller.model.configuration_labels, frames)
-        can_send = self.controller.player is None and frames is not None
-        active_id = self.controller.model.page_configuration_id
-        for cfg_id, radio in self._radios.items():
-            radio.setEnabled(can_send and (not offered or cfg_id in offered))
-            if active_id == cfg_id and not radio.isChecked():
-                was_blocked = radio.blockSignals(True)
-                radio.setChecked(True)
-                radio.blockSignals(was_blocked)
-        self._verify_hint.setVisible(not can_send and self.controller.player is None)
-        self.verify_btn.setEnabled(
-            self.controller.player is None and not self.controller.page_identity_pending
-        )
+        can_send = self.controller.player is None
+        self.clear_ecu_btn.setEnabled(can_send)
+        self._update_packing_summary()
         self.status_label.setText(self.controller.control_status)
         self.status_label.setToolTip(self.controller.control_status)
+
+
+DynamicWatchDialog = DynamicPageDialog

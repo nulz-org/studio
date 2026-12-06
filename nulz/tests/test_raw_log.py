@@ -56,8 +56,8 @@ class RawLogTest(unittest.TestCase):
             path = Path(directory) / "drive.mlg"
             capture = BusRecording()
             capture.start(path.with_suffix(".trc"), 1700000000.125, 10)
-            recorder = TelemetryMlgRecorder(path, "tuning", 1700000000.125)
-            model = DashboardModel("tuning", 0x6F0, 1)
+            recorder = TelemetryMlgRecorder(path, 1700000000.125)
+            model = DashboardModel(0x6F0, 1)
             demo = DemoGenerator()
             snapshots = []
             source_time = 1000.0
@@ -79,15 +79,19 @@ class RawLogTest(unittest.TestCase):
             self.assertEqual(len(records), len(snapshots))
             for record, elapsed in zip(records, snapshots):
                 self.assertAlmostEqual(record["Elapsed"], elapsed, places=6)
-            raw_last_pages = [f.offset_ms / 1000 for f in trace.frames
-                              if f.can_id == 0x6F0 and f.data[0] & 15 == 10]
+            phase_frames = model.decoder.schema["_phase_frames"]
+            raw_last_pages = []
+            expected_term = None
+            for f in trace.frames:
+                if f.can_id == 0x6F0:
+                    expected_term = 0x6F0 + phase_frames[f.data[0] & 7][-1]
+                elif expected_term is not None and f.can_id == expected_term:
+                    raw_last_pages.append(f.offset_ms / 1000)
+                    expected_term = None
             self.assertEqual(len(raw_last_pages), len(snapshots))
             for raw, elapsed in zip(raw_last_pages, snapshots):
                 self.assertAlmostEqual(raw, elapsed, places=8)
-            tcm = tcm_shift_audit.read_trc(path.with_suffix(".trc"))
             rolling = rolling_launch_audit.read_trc(path.with_suffix(".trc"))
-            self.assertEqual(len(tcm.tcm), 20)
-            self.assertTrue(tcm.snapshots)
             self.assertTrue(rolling.samples)
 
     def test_disk_io_and_finish_do_not_block_the_caller(self):

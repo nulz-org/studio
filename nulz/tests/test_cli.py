@@ -39,13 +39,13 @@ class StandardCanIdParserTest(unittest.TestCase):
     def test_accepts_valid_decimal_and_hex_ids(self):
         self.assertEqual(cli.parse_standard_can_id("0x6f0"), 0x6F0)
         self.assertEqual(cli.parse_standard_can_id("1"), 1)
-        self.assertEqual(cli.parse_standard_can_id("0x7fe"), 0x7FE)
+        self.assertEqual(cli.parse_standard_can_id("0x6b0"), 0x6B0)
 
     def test_rejects_invalid_and_out_of_range_ids(self):
-        for value in ("", "invalid", "0", "0x7ff", "0x800", "-1"):
+        for value in ("", "invalid", "0", "0x6f1", "0x7ff", "0x800", "-1"):
             with self.subTest(value=value), self.assertRaisesRegex(
                 ValueError,
-                "0x001..0x7FE",
+                "0x001..0x6F0",
             ):
                 cli.parse_standard_can_id(value)
 
@@ -68,7 +68,7 @@ class CliParseAndDispatchTest(unittest.TestCase):
     def test_semantic_validation_rejects_invalid_values(self):
         cases = (
             (["--bitrate", "0"], "bitrate must be positive"),
-            (["--can-id", "0x7ff"], "0x001..0x7FE"),
+            (["--can-id", "0x7ff"], "0x001..0x6F0"),
             (["--tick-divisor", "0"], "tick divisor must be in 1..255"),
             (["--tick-divisor", "256"], "tick divisor must be in 1..255"),
             (["--replay-speed", "0"], "replay speed must be positive"),

@@ -208,9 +208,9 @@ class ProtocolFooter(QFrame):
         source_short: str = "CAN",
         can_id: int = 0x6F0,
         ui_rate: int = 20,
-        page_label: str = "DEFAULT",
-        profile_id: int | None = None,
-        profile_crc: int | None = None,
+        watch_label: str = "OFF",
+        protocol_version: int | None = None,
+        schema_crc: int | None = None,
         in_replay: bool = False,
         demo: bool = False,
     ) -> None:
@@ -239,9 +239,9 @@ class ProtocolFooter(QFrame):
             source_short,
             can_id,
             ui_rate,
-            page_label,
-            profile_id,
-            profile_crc,
+            watch_label,
+            protocol_version,
+            schema_crc,
             in_replay,
             demo,
             view.source_active,
@@ -258,8 +258,8 @@ class ProtocolFooter(QFrame):
 
         sep = f'<span style="color:{t.muted};"> \u00b7 </span>'
         prof_part = (
-            f"v2/P{profile_id} <b style='color:{t.soft}'>0x{profile_crc:04X}</b>"
-            if profile_id is not None and profile_crc is not None
+            f"v{protocol_version} <b style='color:{t.soft}'>0x{schema_crc:04X}</b>"
+            if protocol_version is not None and schema_crc is not None
             else view.schema_text
         )
         rate_short = (
@@ -274,7 +274,7 @@ class ProtocolFooter(QFrame):
             f'<span style="color:{t.cyan};">{source_short}</span>'
             f'{sep}<span style="color:{t.muted};">500k</span>'
             f'{sep}<span style="color:{t.muted};">{prof_part}</span>'
-            f'{sep}<span style="color:{t.muted};">Pg <b style="color:{t.soft};">{page_label}</b></span>'
+            f'{sep}<span style="color:{t.muted};">Watch <b style="color:{t.soft};">{watch_label}</b></span>'
             f'{sep}<span style="color:{t.muted};"><b style="color:{t.soft};">{rate_short}</b></span>'
             f'{sep}<span style="color:{t.muted};">UI <b style="color:{t.soft};">{ui_text}</b></span>'
             f'{sep}<span style="color:{t.muted};">Err <b style="color:{t.soft};">{err_cnt}</b></span>'
@@ -288,7 +288,7 @@ class ProtocolFooter(QFrame):
                 f"Status:       {view.status.label}\n"
                 f"Interface:    {source_short} · 500 kbit/s · ID 0x{can_id:03X}\n"
                 f"Protocol:     {view.schema_text}\n"
-                f"Dynamic Page: {page_label}\n"
+                f"Dynamic Watch: {watch_label}\n"
                 f"CAN Rate:     {view.rate_text}\n"
                 f"UI Refresh:   {ui_text}\n"
                 f"Counters:     {view.loss_text} ({health_summary})\n"

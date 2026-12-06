@@ -79,6 +79,7 @@ FORBIDDEN_PERSISTED_KEYS: frozenset[str] = frozenset({
     "profile",
     "tick_divisor",
     "schema",
+    "watch_catalog",
     "configurations",
 })
 
@@ -185,8 +186,6 @@ class Settings:
     hero: tuple[str, ...] = ()
     feed: FeedSettings = FeedSettings()
     timer: bool = False
-    # An ECU restart sends the remembered page configuration again.
-    page_resend: bool = True
     # Parallel raw bus .trc capture alongside .mlg recording.
     record_trc: bool = False
     # Target UI redraw rate in Hz.
@@ -613,7 +612,6 @@ def normalize(
         hero=normalize_hero(hero, catalog, limit=limit),
         feed=normalize_feed(document.get("feed")),
         timer=document.get("timer") is True,
-        page_resend=document.get("page_resend") is not False,
         record_trc=document.get("record_trc") is True,
         ui_rate=normalize_ui_rate(document.get("ui_rate")),
         ui_scale=normalize_ui_scale(document.get("ui_scale")),
@@ -674,7 +672,6 @@ def to_document(settings: Settings) -> dict[str, Any]:
             "port": settings.feed.port,
         },
         "timer": settings.timer,
-        "page_resend": settings.page_resend,
         "record_trc": settings.record_trc,
         "ui_rate": normalize_ui_rate(settings.ui_rate),
         "ui_scale": normalize_ui_scale(settings.ui_scale),

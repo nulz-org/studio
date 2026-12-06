@@ -30,7 +30,6 @@ class RecordingFailureControllerTest(unittest.TestCase):
         states = []
         ctrl = DashboardController(
             model=object(),
-            configurations=None,
             on_record_status=statuses.append,
             on_record_state=states.append,
         )
@@ -82,7 +81,6 @@ class ReceiveClockControllerTest(unittest.TestCase):
                 capture.capture(FrameRecord(0x123, b"", 1000.02, 10.1))
                 ctrl = DashboardController(
                     model=object(),
-                    configurations=None,
                 )
                 ctrl.recorder = types.SimpleNamespace(append=mock.Mock())
                 ctrl.recording_clock = clock

@@ -167,7 +167,6 @@ class RomLiveTrackerTest(unittest.TestCase):
         tracker.watch_table(tbl.id)
 
         controller = DashboardController(
-            profile="tuning",
             can_id=0x6F0,
             tick_divisor=1,
             settings_path=None,

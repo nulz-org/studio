@@ -30,17 +30,14 @@ from tools.can_dashboard.controller_types import (
     DEFAULT_PUMP_BUDGET_NS,
     DEFAULT_REPLAY_BUDGET,
     HERO_HISTORY_LIMIT,
-    PAGE_ECHO_TIMEOUT,
-    PAGE_FINAL_COMMANDS,
-    PAGE_FRAME_SPACING,
-    PAGE_METRICS,
     RUN_METRICS,
     TELEMETRY_MAP_SOURCE,
+    WATCH_ECHO_TIMEOUT,
+    WATCH_FINAL_COMMANDS,
+    WATCH_FRAME_SPACING,
+    WATCH_METRICS,
     Clock,
     HealthCounters,
-    PagePhase,
-    PageRequest,
-    PageTx,
     PumpBudget,
     PumpResult,
     RecordingPreflight,
@@ -50,14 +47,14 @@ from tools.can_dashboard.controller_types import (
     StatusRole,
     SystemClock,
     ViewSnapshot,
+    WatchPhase,
+    WatchTx,
     _PendingSeek,
     default_recording_name,
     format_metric,
     format_replay_time,
     hero_catalog,
-    identified_rom,
-    load_configuration_frames,
-    offered_configurations,
+    load_watch_catalog,
     schema_status,
 )
 from tools.can_dashboard.events import (
@@ -137,17 +134,16 @@ class DashboardController(
     _ControllerRecordingMixin,
     _ControllerPageControlMixin,
 ):
-    """Headless owner of dashboard transport, control/PAGE, sessions, and view state."""
+    """Headless owner of dashboard transport, v3 control/Dynamic Watch, sessions, and view state."""
 
     def __init__(
         self,
         *,
-        profile: str = "tuning",
         can_id: int = DEFAULT_CAN_ID,
         tick_divisor: int = 1,
         schema: Path | None = can_telemetry.DEFAULT_SCHEMA,
-        configurations: Path | None = can_telemetry.DEFAULT_CONFIGURATION_FRAMES,
-        configuration_frames=None,
+        watch_catalog: Path | None = can_telemetry.DEFAULT_WATCH_CATALOG,
+        watch_catalog_doc: dict | None = None,
         bitrate: int = DEFAULT_BITRATE,
         reset_channel: bool = False,
         replay_speed: float = 1.0,
@@ -176,9 +172,9 @@ class DashboardController(
         on_replay_note: Callable[[str], None] | None = None,
         on_settings_error: Callable[[Path | None, str], None] | None = None,
     ) -> None:
-        self.profile = profile
         self.tick_divisor = tick_divisor
         self.schema = schema
+        self.watch_catalog_path = watch_catalog
         self.bitrate = bitrate
         self.reset_channel = reset_channel
         self.replay_speed = replay_speed
@@ -218,19 +214,19 @@ class DashboardController(
         self._pending_resources: set[Origin] = set()
         self.closing = False
         self.model = (
-            DashboardModel(profile, can_id, tick_divisor, schema)
+            DashboardModel(can_id, tick_divisor, schema)
             if model is None
             else model
         )
         decoder = getattr(self.model, "decoder", None)
-        decoder_profile = getattr(decoder, "profile", None)
-        if decoder_profile is not None:
-            self.presentation = dashboard_presentation.build(decoder_profile)
+        decoder_schema = getattr(decoder, "schema", None)
+        if decoder_schema is not None:
+            self.presentation = dashboard_presentation.build(decoder_schema)
             self.hero_catalog, self.hero_choices = hero_catalog(self.presentation)
-            self.feed_channels = feed_channels(decoder_profile)
+            self.feed_channels = feed_channels(decoder_schema)
             default_hero = self.presentation.default_hero
             self._mlg_bindings: tuple[FieldBinding, ...] = (
-                build_bindings(profile, schema)
+                build_bindings(schema, watch_session=self.model.watch_session)
                 if schema is not None
                 else ()
             )
@@ -242,12 +238,12 @@ class DashboardController(
             default_hero = ()
             self._mlg_bindings = ()
 
-        if configuration_frames is not None:
-            self.configuration_frames = configuration_frames
-        elif configurations is not None:
-            self.configuration_frames = load_configuration_frames(configurations)
+        if watch_catalog_doc is not None:
+            self.watch_catalog = watch_catalog_doc
+        elif watch_catalog is not None:
+            self.watch_catalog = load_watch_catalog(watch_catalog)
         else:
-            self.configuration_frames = None
+            self.watch_catalog = None
 
         self.settings_path = settings_path
         if settings is not None:
@@ -334,19 +330,9 @@ class DashboardController(
             key: deque(maxlen=HERO_HISTORY_LIMIT) for key in self.settings.hero
         }
 
-        self.page_request: PageTx | None = None
-        self.page_echo_reported: str | None = None
-        self.page_memory: int | None = None
-        self.page_memory_rom: str | None = None
-        self.page_run: int | None = None
-        self.page_echoed: int | None = None
-        self.page_restart = False
-        self.page_rom: str | None = None
-        self.page_identity_pending = False
-        self.page_identity_request_id: int | None = None
-        self.page_identity_valid: threading.Event | None = None
-        self.page_lease_id: int | None = None
-        self.page_resend_pending = False
+        self.watch_request: WatchTx | None = None
+        self.watch_echo_reported: str | None = None
+        self._watch_generation_counter = 0
 
     def _launch_feed_settings(self) -> dashboard_settings.FeedSettings:
         """Stored feed settings with the command-line overrides of this run."""
@@ -388,14 +374,22 @@ class DashboardController(
     def sync_workspace_runtime(self) -> None:
         """Rebuild channel catalog, virtual engine, and custom timer ranges from settings."""
         decoder = getattr(self.model, "decoder", None)
-        decoder_profile = getattr(decoder, "profile", None)
+        decoder_schema = getattr(decoder, "schema", None)
+        watch_session = getattr(self.model, "watch_session", None)
         workspace = dashboard_settings.effective_workspace(self.settings)
         virtuals = workspace.virtuals if workspace is not None else ()
-        catalog_sig = (id(decoder_profile) if decoder_profile is not None else 0, virtuals)
+        catalog_sig = (
+            id(decoder_schema) if decoder_schema is not None else 0,
+            watch_session,
+            virtuals,
+        )
         if catalog_sig != getattr(self, "_workspace_catalog_sig", None):
             self._workspace_catalog_sig = catalog_sig
-            if decoder_profile is not None:
-                base_catalog = dashboard_channels.ChannelCatalog.from_profile(decoder_profile)
+            if decoder_schema is not None:
+                base_catalog = dashboard_channels.ChannelCatalog.from_schema(
+                    decoder_schema,
+                    watch_session=watch_session,
+                )
                 self.virtual_engine = dashboard_virtuals.VirtualEngine(
                     base_catalog,
                     virtuals,
@@ -579,7 +573,6 @@ class DashboardController(
 
     def new_model(self, can_id: int) -> None:
         self.model = DashboardModel(
-            self.profile,
             can_id,
             self.tick_divisor,
             self.schema,
@@ -593,51 +586,26 @@ class DashboardController(
         self.data_epoch += 1
         self.last_ui_group = 0
         self.source_drops = 0
-        self.page_request = None
-        self.page_echo_reported = None
-        self.page_memory = None
-        self.page_memory_rom = None
-        self.page_run = None
-        self.page_echoed = None
-        self.page_restart = False
+        self.watch_request = None
+        self.watch_echo_reported = None
+        self.sync_workspace_runtime()
+        if self.schema is not None:
+            self._mlg_bindings = build_bindings(self.schema, watch_session=None)
         self._publish_source_gate()
 
     def _allocate_request_id(self) -> int:
         self._next_request_id += 1
         return self._next_request_id
 
-    def _page_freshness_timeout(self) -> float:
-        return max(1.0, 3 * self.model.tick_divisor * BASE_TICK_SECONDS)
-
     def _publish_source_gate(
         self,
         *,
         stop_requested: bool = False,
-        page_tx_id: int | None = None,
     ) -> None:
-        last = getattr(self.model, "last_snapshot_monotonic", None)
-        expires = (
-            None
-            if self.page_lease_id is None or last is None
-            else last + self._page_freshness_timeout()
-        )
-        active_tx = (
-            page_tx_id
-            if page_tx_id is not None
-            else (
-                self.page_request.request_id
-                if self.page_request is not None and self.page_request.active
-                else None
-            )
-        )
         self.source_gate.update(
             SourceGate(
                 generation=self.generation,
                 stop_requested=stop_requested,
-                producer_run=self.page_run,
-                lease_id=self.page_lease_id,
-                lease_expires_at=expires,
-                page_tx_id=active_tx,
             )
         )
 
@@ -750,10 +718,11 @@ class DashboardController(
         )
 
     def _parse_can_id(self, value: str | int) -> int | None:
+        max_id = can_telemetry_schema.MAX_BASE_CAN_ID
         if isinstance(value, int) and not isinstance(value, bool):
-            if 1 <= value <= 0x7FE:
+            if 1 <= value <= max_id:
                 return value
-            self.set_source_status("error", "data CAN ID must be in 0x001..0x7FE")
+            self.set_source_status("error", f"base CAN ID must be in 0x001..0x{max_id:03X}")
             return None
         try:
             return dashboard_cli.parse_standard_can_id(str(value))
@@ -786,8 +755,8 @@ class DashboardController(
         if self.active_source_port is not None:
             self.active_source_port.seal_frames()
             self.active_source_port = None
-        self.clear_page_identity()
-        self.page_request = None
+        self.watch_request = None
+        self.watch_echo_reported = None
         self._publish_source_gate(stop_requested=True)
         self.demo_source = False
         if self.stop_event is not None:
@@ -959,7 +928,6 @@ class DashboardController(
                 can_id,
                 self.stop_event,
                 port,
-                self.profile,
                 self.schema,
                 self.source_capture() if capture is None else capture,
                 self.control_requests,
@@ -973,22 +941,20 @@ class DashboardController(
     def metric_value(self, key: str, now: float | None = None):
         if key.startswith("fx:") and self.virtual_engine is not None:
             numeric = self.model.numeric_values()
-            active_cfg = getattr(self.model, "page_configuration_id", None)
             return self.virtual_engine.evaluate(
                 key,
                 numeric.get,
-                active_config_id=active_cfg,
-                check_dynamic_page=active_cfg is not None,
+                check_dynamic_page=False,
             )
         if key == "selected_map":
             return self.model.selected_map
-        if key in PAGE_METRICS:
-            return self.page_metric(key, now=now)
+        if key in WATCH_METRICS:
+            return self.watch_metric(key, now=now)
         if key in RUN_METRICS:
             run = self.model.drive.acceleration.run(RUN_METRICS[key])
             return None if run.last is None else run.last.seconds
         if key == "rpm":
-            return self.model.value("rpm", self.model.stock_rpm)
+            return self.model.stock_rpm
         if key == "stock_rpm":
             return self.model.stock_rpm
         if key == "vehicle_speed_kmh":
@@ -1003,17 +969,6 @@ class DashboardController(
             return self.model.dashboard_state
         if key in {"gps_lat", "gps_lon", "gps_status"}:
             return getattr(self.model, key)
-        if key == "injection_average_ms":
-            values = [
-                self.model.value(f"injection_{index}")
-                for index in range(6)
-            ]
-            values = [
-                value
-                for value in values
-                if isinstance(value, (int, float)) and math.isfinite(value)
-            ]
-            return sum(values) / len(values) if values else None
         return self.model.value(key)
 
     def describe_metric(self, key: str) -> str:
@@ -1065,7 +1020,7 @@ class DashboardController(
             not self.model.schema_verified
             and self.model.decoder.reported_identity is not None
             and self.model.decoder.reported_identity
-            not in self.model.decoder.accepted_identities
+            != self.model.decoder.expected_identity
         ):
             status = StatusBadge("SCHEMA MISMATCH", "red")
         elif age is None:
@@ -1073,7 +1028,7 @@ class DashboardController(
         elif age > 0.5:
             status = StatusBadge(f"STALE {age:.1f}s", "red")
         elif not self.model.schema_verified:
-            status = StatusBadge("WAITING FOR HEALTH CONTEXT", "amber")
+            status = StatusBadge("WAITING FOR HEALTH FRAME", "amber")
         else:
             status = StatusBadge("LIVE", "green")
 
@@ -1091,7 +1046,7 @@ class DashboardController(
                     history.append(float(value))
             hero_series.append((key, tuple(history)))
 
-        self.report_page_echo(current)
+        self.report_watch_echo(current)
 
         flags = self.model.telemetry_status_flags
         active_flags = ",".join(
@@ -1433,14 +1388,14 @@ class DashboardController(
             if pulled.kind == "empty":
                 self._last_watermark = pulled.observed_at
                 if pulled.observed_at is not None:
-                    self.evaluate_page_timeouts(pulled.observed_at)
+                    self.evaluate_watch_timeouts(pulled.observed_at)
                 break
             envelope = pulled.envelope
             processed += 1
             if envelope.origin.resource != "source":
                 self._handle_worker_event(envelope)
                 self._last_watermark = envelope.accepted_at
-                self.evaluate_page_timeouts(envelope.accepted_at)
+                self.evaluate_watch_timeouts(envelope.accepted_at)
                 continue
             if envelope.origin.generation != self.generation:
                 if isinstance(envelope.event, WorkerExited):
@@ -1463,10 +1418,10 @@ class DashboardController(
                     open_at = event.at if event.at is not None else current
                     self.model.clock = FrameClock(open_at)
                 if event.state in {"stopped", "error"}:
-                    self.clear_page_identity()
+                    self.watch_request = None
                     stop_recording_fn()
             elif isinstance(event, EcuIdentity):
-                self.note_ecu_identity(event, now=current)
+                pass
             elif isinstance(event, ControlStatus):
                 sent = event.state == "sent"
                 prefix = "Control" if sent else "Control error"
@@ -1484,7 +1439,7 @@ class DashboardController(
                     self.set_stream_command(
                         "stop" if event.command == "start" else "start"
                     )
-                self.note_page_frame(
+                self.note_watch_frame(
                     event.command or "",
                     sent,
                     request_id=event.request_id,
@@ -1507,11 +1462,6 @@ class DashboardController(
                     self._last_schema_verified = verified_now
                     self._verification_epoch += 1
                     self._publish_feed_gate()
-                if (
-                    self.page_identity_valid is not None
-                    and not self.current_page_profile(now=frame_now)
-                ):
-                    self.clear_page_identity()
                 if snapshot is not None:
                     new_snapshot = True
                     if (
@@ -1526,8 +1476,7 @@ class DashboardController(
                         )
                         if not stop_holdoff:
                             self.set_stream_command("stop")
-                    self.note_page_restart(snapshot, now=frame_now)
-                    self.note_page_snapshot(
+                    self.note_watch_snapshot(
                         snapshot,
                         sequence=envelope.sequence,
                         accepted_at=envelope.accepted_at,
@@ -1535,7 +1484,7 @@ class DashboardController(
                     self._record_live_sample(frame_now)
                     record_snapshot_fn(event, frame_now)
             self._last_watermark = envelope.accepted_at
-            self.evaluate_page_timeouts(envelope.accepted_at)
+            self.evaluate_watch_timeouts(envelope.accepted_at)
             if self._deferred_mlg_row is not None:
                 inbox_more = True
                 break

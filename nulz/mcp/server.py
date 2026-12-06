@@ -405,7 +405,8 @@ class DashboardMcpServer:
         try:
             state = self.bridge.invoke(
                 lambda: {
-                    "profile": self.bridge.controller().profile,
+                    "protocol_version": self.bridge.controller().model.decoder.expected_identity[0],
+                    "schema_crc16": f"0x{self.bridge.controller().model.decoder.expected_identity[1]:04X}",
                     "source_state": self.bridge.controller().source_state,
                     "rom": (
                         self.bridge.rom_session().definition.rom_id.xmlid

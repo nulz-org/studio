@@ -12,8 +12,8 @@ from tools.logs import can_telemetry
 
 def verified_model():
     generator = model.DemoGenerator()
-    dashboard = model.DashboardModel("tuning", 0x6F0, 1)
-    for tick in range(1, 9):
+    dashboard = model.DashboardModel(0x6F0, 1)
+    for tick in range(1, 13):
         timestamp = tick * model.BASE_TICK_SECONDS
         frames = generator.group(tick, timestamp) + generator.stock_context(
             tick, timestamp
@@ -25,10 +25,7 @@ def verified_model():
 
 
 def tuning_profile():
-    _document, profiles = can_telemetry.load_schema(
-        can_telemetry.DEFAULT_SCHEMA
-    )
-    return profiles["tuning"]
+    return can_telemetry.load_schema(can_telemetry.DEFAULT_SCHEMA)
 
 
 def schema_calibrations():
@@ -210,11 +207,11 @@ class FeedValuesTest(unittest.TestCase):
     def test_missing_and_non_finite_values_are_left_out(self):
         dashboard = verified_model()
         dashboard.stock_rpm = math.nan
-        del dashboard.engineering["coolant"]
+        del dashboard.engineering["iat"]
         values = live_feed.feed_values(dashboard)
-        for key in ("rpm", "coolant_c"):
+        for key in ("rpm", "iat_c"):
             self.assertNotIn(key, values)
-        self.assertIn("iat_c", values)
+        self.assertIn("coolant_c", values)
 
 
 class EncodingTest(unittest.TestCase):

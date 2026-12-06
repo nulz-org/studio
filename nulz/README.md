@@ -1,25 +1,26 @@
 # VQ CAN telemetry dashboard
 
 This PySide6 workbench displays, plots, analyzes, and records VQ custom CAN
-telemetry from a PEAK PCAN-USB adapter on Windows or macOS. Display and
-recording use the selected ROM-neutral wire-schema JSON. Dynamic page control
-uses a separate command catalog indexed by ROM. The bundled schema provides
-the incompatible schema-2 `tuning` profile with these defaults:
+Telemetry v3 from a PEAK PCAN-USB adapter on Windows or macOS. Display and
+recording use the ROM-neutral v3 wire-schema JSON
+(`patches/can-telemetry-schema.json`) and on-the-fly Dynamic Watch parameter
+catalog (`patches/can-telemetry-watch-catalog.json`) with these defaults:
 
 - PCAN channel `PCAN_USBBUS1`;
 - classical CAN at `500000 bit/s`;
-- standard ID `0x6F0`;
-- `tuning`, divisor 1;
+- base standard ID `0x6F0` (core `0x6F0..0x6F8`, Dynamic Watch `0x6F9`, unified control `0x6FF`);
+- divisor 1 (`97.66 Hz` / `48.83 Hz` / `12.21 Hz` staggered core);
 - active/ACK PCAN state.
 
-The workbench widgets target the semantic field names in the `tuning` profile
-plus user-defined `fx` virtual channels. Any ROM-specific producer may
-implement that wire contract; producer hooks, RAM addresses, and mailbox
-ownership stay outside the host schema. `--schema` selects another compatible
-schema file. In active/ACK mode the adapter acknowledges bus frames. The
-dashboard sends the schema-declared START, STOP, AUTOSTART_ON, and
-AUTOSTART_OFF commands, the dynamic page commands of the `Page` dialog, and the
-read-only OBD calibration query used to verify the target for page control.
+The workbench widgets target the 51 semantic fields of the v3 core, free stock
+CAN bus channels (`0x002`, `0x180`, `0x182`, `0x284`, `0x285`, `0x2A0`,
+`0x2B4`, `0x354`, `0x551`), derived math channels, active `watch:*` Dynamic
+Watch slots, and user-defined `fx:*` virtual channels. `--schema` selects
+another compatible v3 schema file, and `--watch-catalog` selects a custom
+Dynamic Watch RAM catalog. In active/ACK mode the adapter acknowledges bus
+frames and sends unified CRC-16 control commands on `base + 0x0F` (`0x6FF`):
+`START`, `STOP`, `AUTOSTART_ON`, `AUTOSTART_OFF`, `WATCH_CLEAR`, `WATCH_SLOT`,
+and `WATCH_COMMIT`.
 The firmware keeps startup streaming disabled by default in EEPROM, so `Start`
 begins a session on demand and `Autostart` persists stream-on-start in ECU
 EEPROM (`telemetry_status` bits 4 and 5 confirm enabled and saved state).
@@ -148,99 +149,44 @@ coordinate `0xFFFF11F4` at 12.5 RPM per count that the ECU tables read.
 The profile does not stream the coordinate, because the frame carries the word
 it is a shift of.
 
-## Stream control
+## Stream control (`base + 0x0F`, default `0x6FF`)
 
-The bundled schema reserves `data_can_id + 1` for control, so the selectable
-data ID range is `0x001..0x7FE`. With the default data ID `0x6F0`, the control
-ID is `0x6F1`. The exact frames are:
+The v3 wire contract reserves the 16-ID block `base..base + 0x0F` below
+`0x700`, so the selectable base ID range is `0x001..0x6F0`. With the default
+base ID `0x6F0`, core frames use `0x6F0..0x6F8`, Dynamic Watch uses `0x6F9`,
+and unified control uses `0x6FF`. All `0x6FF` frames are standard 11-bit DLC-8
+frames with big-endian CRC-16/CCITT-FALSE over bytes `0..5` in bytes `6..7`:
 
 | Command | Payload |
 | --- | --- |
-| START | `54 45 4C 32 02 01 B6 32` |
-| STOP | `54 45 4C 32 02 00 A6 13` |
+| `START` | `01 00 00 00 00 00 32 F4` |
+| `STOP` | `02 00 00 00 00 00 57 96` |
+| `AUTOSTART_OFF` | `03 00 00 00 00 00 66 A7` |
+| `AUTOSTART_ON` | `03 01 00 00 00 00 47 86` |
+| `WATCH_CLEAR` | `10 00 00 00 00 00 D2 06` |
 
-Both frames are standard 11-bit classical CAN with DLC 8. The last two bytes
-are CRC-16/CCITT-FALSE over the first six. START forces streaming on until ECU
-reset even when the firmware definition flag disables startup streaming. STOP
-forces it off until reset. A running 11-frame group is allowed to finish before
-STOP becomes silent.
+`START` forces streaming on until ECU reset even when EEPROM autostart is off;
+`STOP` forces it off until reset after the active tick finishes. The `STREAM`
+button toggles START/STOP, and `AUTO` toggles persistent EEPROM autostart
+(`telemetry_status` bits 4 and 5 confirm enabled and saved state). Both
+require an active/ACK PCAN connection (or the interactive demo source).
 
-A single `STREAM` button sends them. It offers START, lights up and switches to
-STOP once the driver confirms the START transmission, and returns to START
-when the source is stopped or replaced.
+## Dynamic Watch (`base + 9`, default `0x6F9`)
 
-The button requires an active/ACK PCAN connection. The dashboard rejects the
-command in listen-only and replay modes, and the demo source reports it as an
-error. `sent` means the PCAN driver
-accepted the transmit request; the protocol has no response frame, so reception
-of new telemetry after START is the end-to-end confirmation.
+Dynamic Watch lets you select arbitrary verified ECU RAM parameters on the fly
+without reflashing. Up to 4 sub-groups x 7 bytes (28 bytes total) rotate on
+`0x6F9` at a selectable divider (`1`, `2`, `4`, or `8` base ticks).
 
-## Dynamic page configuration
-
-Page 3 is the dynamic page of the `tuning` profile: bytes 1..6 carry the
-default fields or the RAM slots of a host-defined configuration, and byte 7
-echoes the configuration ID and the group of the snapshot
-([`../../patches/can-telemetry.md`](../../patches/can-telemetry.md#dynamic-page)).
-The `PAGE` button of the `DYNAMIC` tab lists the configurations of the schema
-that the command frames install, so a historical configuration that decodes
-in a recording is not offered, and sends the selected one on the control ID:
-DEFAULT for configuration 0, or
-a SET frame for every slot and a COMMIT frame. The frames go out at least
-20 ms apart because the ECU consumes one control frame per 10.24 ms tick.
-The frames come from `patches/can-telemetry-configurations.json`.
-`--configurations` selects a different catalog or a single-ROM command file.
-On an active/ACK PCAN connection, start the current telemetry profile and
-choose `Verify ECU ROM` in the `PAGE` menu (or the `PAGE:` quick-switcher button
-in the top bar). The dashboard sends the read-only OBD calibration-ID request
-(`09 04` on `0x7E0`), falling back to Nissan CAN `ReadDataByLocalIdentifier`
-(`21 10`, opening diagnostic session `10 C0` and restoring `10 81` if `21 10`
-returns `NRC 0x80`/`0x7F`, then `1A 81`) when OBD mode `09` is unsupported, and
-selects the document by an exact match with the engine ECU's response on `0x7E8`. Entry labels show the
-configurations available on that ROM. If the ECU has no matching identity,
-the dashboard sends no page commands, including DEFAULT. The demo uses the
-JK08A document.
-
-The protocol has no response frame. The `Dynamic` tab places `Page configuration`
-in a compact top strip and gives the full main area to the multi-column
-`Dynamic page` table. The `Page configuration` strip shows the
-configuration that the page echoes, the group of the snapshot, the requested
-configuration, and the echo: `waiting` until a snapshot after the sent final
-frame of the request carries the requested ID, `confirmed` once one does, and
-`not echoed` when none does within one second after the last frame is due.
-The ECU keeps the active configuration
-when it rejects a frame, so a rejected request stays `not echoed`. A
-configuration change drops the values that only the previous configuration
-carried, and the `Dynamic page` panel shows the slots of every
-configuration. `Undecoded pages` counts snapshots whose page carries a
-configuration or group that the schema does not define.
-
-The ECU installs Default at every start. The dashboard remembers the last
-configuration other than Default that the page echoed for a request on the
-current source. A Default request clears it, and a request that the page does
-not echo keeps it. A new producer run of the stream marks an ECU restart: when
-the first verified snapshot after it echoes Default, the dashboard checks the
-live ROM identity again. It resends the remembered configuration once if the
-same ROM is verified, and reports its echo. The control status
-names the reset, `Requested configuration` marks the configuration
-`resent after restart`, and `Restart resend` shows `off`, `on`, or the
-configuration that a restart sends. Default within a run, which a failing slot
-causes, is reported and not sent again. The `Resend after ECU restart` item of
-the PAGE menu turns the resend off, and the settings file keeps the choice.
-
-The demo source applies the page commands as the ECU does. It consumes one
-control frame per tick, DEFAULT installs configuration 0, and a COMMIT that
-matches the staged slot widths and the groups of the schema installs its
-configuration from the group of the same tick. The page echoes the
-configuration and alternates the groups of a two-group configuration. Near the
-top of its load wave the demo holds Rolling Launch ACTIVE with an RPM
-regulator at 3900 RPM, so a demo recording made with configuration 3, 4, 5,
-or 6 carries hold fields in every ACTIVE snapshot, and
-`tools/logs/rolling_launch_audit.py` audits its runs without a coverage gap.
-The values of one snapshot agree with each other but follow neither the
-regulator law nor the calibration of an image. The audit of a demo recording
-therefore reports law failures and exits with code 1; this is expected. A
-rehearsal of the post-session analysis exercises the audit path and its report
-on a demo recording, and a vehicle recording checks the law.
+The `WATCH:` top-bar switcher and the Dynamic Watch configurator dialog read
+`patches/can-telemetry-watch-catalog.json` (auto-generated from the KB RAM
+registry with starter presets `rl_regulator`, `rl_inputs`, `knock_deep`,
+`throttle_detail`, `cvtc_detail`, and `fuel_trim_audit`), pack selected slots
+into sub-groups, send spaced `WATCH_SLOT` (`0x11`) + `WATCH_COMMIT` (`0x12`)
+frames `>= 20 ms` apart on `0x6FF`, and confirm installation against
+`watch_state` and `cmd_status` echoed in health frame `0x6F8`. `WATCH_CLEAR`
+(`0x10`) disables Dynamic Watch. Recordings made with an active watch session
+write a companion `.watch.json` sidecar beside the `.mlg` / `.trc` file so
+replay and offline conversion decode `0x6F9` frames automatically.
 
 ## Native macOS application
 
@@ -390,23 +336,24 @@ description of its metric:
 | Key | RomRaider Logger ID | Units | Source |
 | --- | --- | --- | --- |
 | `rpm` | `X_VQ_Engine_Speed` | RPM | stock metric `stock_rpm`: Engine speed in the stock frame 0x180 at 3.125 RPM per count, taken when the frame is serialized. Engine speed shows the same frame, so the row is not an independent sensor. |
-| `request_flow_count` | `X_VQ_QH0_Flow_Potential` | cnt | `request_flow_raw` at `raw count` |
+| `coolant_c` | `X_VQ_Coolant_Temperature` | degC | stock metric `coolant_551_c`: Engine coolant temperature from stock CAN frame 0x551 byte 0 (raw - 40 degC, 9.77 Hz). |
+| `app_pct` | `X_VQ_Accelerator_Pedal` | % | stock metric `app_180_pct`: Accelerator pedal position from stock CAN frame 0x180 (10-bit / 8 %, 100 Hz). |
+| `bfs_ms` | `X_VQ_Base_Fuel_Schedule` | ms | `bfs_raw` at `raw / 2048 ms` |
+| `load` | `X_VQ_Engine_Load` | % | `normalized_load_raw` at `raw * 100 / 128 percent` |
 | `timing_deg` | `X_VQ_Timing_Command` | degBTDC | `final_timing_raw` at `raw degBTDC` |
 | `maf_g_s` | `X_VQ_Total_Airflow` | g/s | `maf_total_raw` at `raw / 100 g/s` |
-| `load` | `X_VQ_Engine_Load` | % | `normalized_load_raw` at `raw * 100 / 128 percent` |
-| `bfs_ms` | `X_VQ_Base_Fuel_Schedule` | ms | `bfs_raw` at `raw / 2048 ms` |
+| `throttle_target_pct` | `X_VQ_Throttle_Target` | % | `throttle_target_channel_0_raw` at `raw * 34285 / 1114112 percent` |
 | `throttle_pct` | `X_VQ_Absolute_Throttle` | % | `absolute_throttle_raw` at `raw * 100 / 255 percent` |
+| `request_flow_count` | `X_VQ_QH0_Flow_Potential` | cnt | `request_flow_raw` at `raw count` |
+| `alpha_n_flow_count` | `X_VQ_QH0_Flow_Quantity` | cnt | `alpha_n_flow_raw` at `raw count` |
 | `intake_cam_b1_deg` | `X_VQ_Intake_Cam_B1` | degCA | `intake_cvtc_actual_b1_raw` at `raw * 0.5 - 64 degCA` |
 | `intake_cam_b2_deg` | `X_VQ_Intake_Cam_B2` | degCA | `intake_cvtc_actual_b2_raw` at `raw * 0.5 - 64 degCA` |
-| `throttle_target_pct` | `X_VQ_Throttle_Target` | % | `throttle_target_channel_0_raw` at `raw * 34285 / 1114112 percent` |
-| `coolant_c` | `X_VQ_Coolant_Temperature` | degC | `coolant_raw` at `raw - 50 degC` |
 | `stft_b1_pct` | `X_VQ_STFT_B1` | % | `stft_b1_raw` at `raw / 256 - 100 percent` |
 | `stft_b2_pct` | `X_VQ_STFT_B2` | % | `stft_b2_raw` at `raw / 256 - 100 percent` |
+| `iat_c` | `X_VQ_Intake_Air_Temperature` | degC | `iat_raw` at `raw - 50 degC` |
+| `battery_v` | `X_VQ_Battery_Voltage` | V | `battery_voltage_raw` at `raw * 0.08 V` |
 | `ltft_b1_pct` | `X_VQ_LTFT_B1` | % | `ltft_b1_raw` at `raw / 256 - 100 percent` |
 | `ltft_b2_pct` | `X_VQ_LTFT_B2` | % | `ltft_b2_raw` at `raw / 256 - 100 percent` |
-| `alpha_n_flow_count` | `X_VQ_QH0_Flow_Quantity` | cnt | `alpha_n_flow_raw` at `raw count` |
-| `battery_v` | `X_VQ_Battery_Voltage` | V | `battery_voltage_raw` at `raw * 0.08 V` |
-| `iat_c` | `X_VQ_Intake_Air_Temperature` | degC | `iat_raw` at `raw - 50 degC` |
 <!-- feed-channels:end -->
 
 `throttle_target_pct` carries the channel 0 throttle target, which is the
@@ -485,15 +432,12 @@ distinct snapshots share one timestamp. An interface clock that steps
 backwards, or ahead of the host clock by more than one second, is abandoned
 without breaking elapsed time.
 
-The `tuning` MLG schema holds time, schema state, every fixed and rotating
-custom-telemetry field, the slot field of every dynamic page configuration, a
-decoded high-detonation-surface selector, stock CAN RPM, vehicle speed,
-selector code, transmission gear, ASCD input, and dashboard state.
-Decoded telemetry and context values use F32, so a rotating context that has
-not arrived yet can be represented as `NaN` rather than a fabricated zero, and
-so can a field that the active configuration of the dynamic page does not
-carry. A group of a two-group configuration holds the last values of the
-other group.
+The v3 MLG schema holds time, schema state, all 51 core telemetry fields,
+derived engineering channels, free stock CAN bus signals, high-detonation
+surface state, stock context channels, and any active Dynamic Watch slots
+(with a companion `.watch.json` sidecar). Decoded values use F32 so staggered
+frames or watch sub-groups that have not arrived yet record `NaN` rather than
+a fabricated zero.
 
 A telemetry channel takes the label, category, and digits of the
 presentation of its field in the schema and the display unit of its scale.
@@ -1049,30 +993,21 @@ excludes the gap from the loss count.
 Convert an existing PEAK trace without replay timing:
 
 ```bash
-python3 tools/logs/trc_to_mlg.py schema2-capture.trc
+python3 tools/logs/trc_to_mlg.py telemetry-v3-capture.trc
 ```
 
-The converter and live recorder use the same selected wire schema, MLVLG
-schema, and validator. The converter accepts the same `--schema` option.
+The converter and live recorder use the same v3 wire schema, `.watch.json`
+sidecar loader, MLVLG schema, and validator.
 
 ## Hardware evidence boundary
 
-The 2026-08-17 schema-1 `wide54`, divisor-1 capture contains 35,811 complete snapshots
-at 97.599 Hz. After synchronization to the first page 0, it has zero malformed
-or incomplete groups, tick gaps, schema mismatches, nonzero telemetry status,
-snapshot overruns, TX aborts, PCAN warnings, and PCAN errors. Whole-bus average
-load is 57.185% to 69.437%, and the maximum rolling 100 ms estimate is 59.006%
-to 71.650% at `500 kbit/s`.
-
-Observed selector codes are `08=P`, `10=R`, `18=N`, `20=D`, `28=DS`,
-`80=M1`, `88=M2`, `90=M3`, `98=M4`, and `A0=M5`. Codes `98` and `A0` are
-operator-confirmed observations outside the saved trace. ASCD byte 3 code
-`10` is RESUME/ACCEL and has the same evidence boundary.
-
-That capture establishes the dashboard source path, stock context bindings,
-mailbox-26 operation, and the earlier bus-load level. The dashboard does not
-decode schema 1. The eleven-frame schema-2 stream requires its own bounded
-target-vehicle capture before normal logging use.
+Historical schema-1 and schema-2 JK08A road captures in
+`patches/hardware-results.toml` confirm the dashboard source path, stock CAN
+context bindings, physical mailbox 26/31 operation, and EEPROM v2 autostart
+persistence on `23710-JK08A`. The dashboard decodes v3 exclusively; the
+Multi-ID v3 stream (`0x6F0..0x6F8`), Dynamic Watch (`0x6F9`), and unified
+`0x6FF` control require their own bounded target-vehicle capture before normal
+road logging use.
 
 ## Local MCP server and embedded chat agent
 

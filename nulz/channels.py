@@ -84,9 +84,10 @@ _CODE_STRING_FIELDS: frozenset[str] = frozenset({
     "fuel_inhibit_mask",
     "knock_channel_mask_latched",
     "knock_surface_state",
+    "watch_state",
+    "cmd_status",
 })
 
-# Short, ergonomic formula aliases keyed by canonical channel key.
 EXPLICIT_ALIASES: dict[str, str] = {
     "rpm": "rpm",
     "stock_rpm": "can_rpm",
@@ -95,7 +96,6 @@ EXPLICIT_ALIASES: dict[str, str] = {
     "maf_b1": "mafb1",
     "maf_b2": "mafb2",
     "maf_total": "maf_total",
-    "calculated_load": "load",
     "normalized_load": "eng_load",
     "final_timing": "ign",
     "apc_command": "apc",
@@ -103,31 +103,27 @@ EXPLICIT_ALIASES: dict[str, str] = {
     "injection_0": "inj0",
     "injection_1": "inj1",
     "coolant": "ect",
+    "coolant_551_c": "ect551",
+    "app_180_pct": "app",
     "iat": "iat",
-    "fuel_temperature_did_source": "fuel_t",
     "oil_temperature_did_source": "oil_t",
     "battery_voltage": "vbat",
     "bfs": "bfs",
     "measured_afr_b1": "afr1",
     "measured_afr_b2": "afr2",
     "af_state_factor": "af_state",
-    "af_adjustment_b1": "afadj1",
-    "af_adjustment_b2": "afadj2",
+    "target_afr": "tgt_afr",
+    "lambda_error_b1_pct": "lam_err1",
+    "lambda_error_b2_pct": "lam_err2",
+    "total_fuel_trim_b1_pct": "trim1",
+    "total_fuel_trim_b2_pct": "trim2",
+    "idc_b1_pct": "idc1",
+    "idc_b2_pct": "idc2",
     "stft_b1": "stft1",
     "stft_b2": "stft2",
     "ltft_b1": "ltft1",
     "ltft_b2": "ltft2",
-    "ltft_learned_b1": "ltft_l1",
-    "ltft_learned_b2": "ltft_l2",
-    "ltft_adjustment_b1": "ltft_a1",
-    "ltft_adjustment_b2": "ltft_a2",
-    "tps_b1": "tps1",
-    "tps_b2": "tps2",
-    "secondary_tps_b1": "tps2_b1",
-    "secondary_tps_b2": "tps2_b2",
     "absolute_throttle": "tps",
-    "app1": "app1",
-    "app2": "app2",
     "intake_cvtc_actual_b1": "cvtc_in1",
     "intake_cvtc_actual_b2": "cvtc_in2",
     "intake_cvtc_target": "cvtc_in_tgt",
@@ -141,11 +137,16 @@ EXPLICIT_ALIASES: dict[str, str] = {
     "tcm_gear": "gear",
     "gear": "selector",
     "selected_map": "map",
-    "engine_torque_state": "trq_gross",
-    "throttle_request_bounded": "trq_req",
     "throttle_target_channel_0": "thr_tgt1",
-    "throttle_target_channel_1": "thr_tgt2",
-    "ignition_dwell_angle": "dwell",
+    "lateral_g": "lat_g",
+    "longitudinal_g": "lon_g",
+    "yaw_rate_deg_s": "yaw",
+    "steering_angle_deg": "steer",
+    "rear_wheel_slip_pct": "slip",
+    "wheel_speed_fl_kmh": "ws_fl",
+    "wheel_speed_fr_kmh": "ws_fr",
+    "wheel_speed_rl_kmh": "ws_rl",
+    "wheel_speed_rr_kmh": "ws_rr",
 }
 
 _BANK_KEY_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
@@ -368,11 +369,13 @@ def _is_field_numeric(field: Mapping[str, Any]) -> bool:
 
 
 def _code_channels() -> tuple[ChannelSpec, ...]:
-    """Canonical code, stock, drive-observer, and dynamic-page status channels."""
+    """Canonical code, derived, stock, drive-observer, and Dynamic Watch status channels."""
+    from tools.can_dashboard import model as dashboard_model
+
     core: tuple[tuple[str, str, str, str, int, bool, str], ...] = (
         ("rpm", "Engine speed", "Engine", "RPM", 0, True, "stock"),
         ("vehicle_speed_kmh", "Vehicle speed", "Vehicle", "km/h", 1, True, "stock"),
-        ("injection_average_ms", "Injection average", "Injection", "ms", 2, True, "derived"),
+        ("coolant", "Coolant temperature", "Temperatures", "degC", 0, True, "stock"),
         ("stock_rpm", "Stock CAN RPM", "Stock CAN", "RPM", 0, True, "stock"),
         ("gear", "Selector", "Transmission", "", 0, False, "stock"),
         ("tcm_gear", "Gear", "Transmission", "", 0, True, "stock"),
@@ -384,12 +387,11 @@ def _code_channels() -> tuple[ChannelSpec, ...]:
         ("gps_lat", "GPS latitude", "Context", "deg", 6, True, "gps"),
         ("gps_lon", "GPS longitude", "Context", "deg", 6, True, "gps"),
         ("gps_status", "GPS source", "Context", "", 0, False, "gps"),
-        ("page_configuration", "Active configuration", "Dynamic page", "", 0, False, "page"),
-        ("page_group", "Page group", "Dynamic page", "", 0, True, "page"),
-        ("page_request", "Requested configuration", "Dynamic page", "", 0, False, "page"),
-        ("page_echo", "Page echo", "Dynamic page", "", 0, False, "page"),
-        ("page_resend", "Restart resend", "Dynamic page", "", 0, False, "page"),
-        ("page_undecoded", "Undecoded pages", "Dynamic page", "", 0, True, "page"),
+        ("watch_status", "Watch session", "Dynamic Watch", "", 0, False, "watch"),
+        ("watch_echo", "Watch echo", "Dynamic Watch", "", 0, False, "watch"),
+        ("watch_slots", "Active slots", "Dynamic Watch", "", 0, True, "watch"),
+        ("watch_rate", "Watch divider", "Dynamic Watch", "", 0, False, "watch"),
+        ("watch_unknown", "Unknown watch frames", "Dynamic Watch", "", 0, True, "watch"),
     )
     items: list[ChannelSpec] = [
         ChannelSpec(
@@ -404,12 +406,25 @@ def _code_channels() -> tuple[ChannelSpec, ...]:
         )
         for key, label, group, unit, digits, numeric, source in core
     ]
+    for key, label, unit, digits, category in dashboard_model.DERIVED_SPECS:
+        items.append(
+            ChannelSpec(
+                key=key,
+                label=label,
+                group=category,
+                unit=unit,
+                digits=digits,
+                numeric=True,
+                description=descriptions.describe(key),
+                source="derived",
+            )
+        )
     for field in stock.FIELDS:
         items.append(
             ChannelSpec(
                 key=field.key,
                 label=field.label,
-                group="Stock CAN",
+                group=field.category,
                 unit=field.unit,
                 digits=field.digits,
                 numeric=True,
@@ -508,15 +523,18 @@ class ChannelCatalog:
         self._by_label: dict[str, str] = by_label
 
     @classmethod
-    def from_profile(cls, profile: Mapping[str, Any] | None = None) -> ChannelCatalog:
-        """Build the catalog from a parsed wire-schema profile (default: tuning)."""
-        if profile is None:
-            _doc, profiles = can_telemetry.load_schema(can_telemetry.DEFAULT_SCHEMA)
-            profile = profiles["tuning"]
-        dyn_membership, cfg_labels = _dynamic_membership(profile)
+    def from_schema(
+        cls,
+        schema: Mapping[str, Any] | None = None,
+        *,
+        watch_session: can_telemetry.WatchSession | None = None,
+    ) -> ChannelCatalog:
+        """Build the catalog from a parsed v3 wire schema and optional Watch session."""
+        if schema is None:
+            schema = can_telemetry.load_schema(can_telemetry.DEFAULT_SCHEMA)
         specs: list[ChannelSpec] = list(_code_channels())
         seen_keys = {spec.key for spec in specs}
-        for field in can_telemetry.profile_fields(profile):
+        for field in can_telemetry.schema_fields(schema):
             raw_name = field["name"]
             key = can_telemetry.engineering_key(raw_name)
             if key in seen_keys:
@@ -529,12 +547,6 @@ class ChannelCatalog:
             digits = dashboard.get("digits", 0)
             hexadecimal = bool(dashboard.get("hexadecimal", False))
             description = dashboard.get("description") or descriptions.describe(key)
-            cfg_ids = dyn_membership.get(raw_name, ())
-            cfg_names = tuple(
-                cfg_labels.get(cfg_id, f"Config {cfg_id}") for cfg_id in cfg_ids
-            )
-            if cfg_ids and cfg_ids != (0,):
-                group = "Dynamic page"
             specs.append(
                 ChannelSpec(
                     key=key,
@@ -545,13 +557,63 @@ class ChannelCatalog:
                     numeric=_is_field_numeric(field),
                     hexadecimal=hexadecimal,
                     description=description,
-                    source="dynamic" if cfg_ids else "telemetry",
+                    source="telemetry",
                     raw_name=raw_name,
-                    dynamic_config_ids=cfg_ids,
-                    dynamic_page_labels=cfg_names,
                 )
             )
-        return cls(specs, config_labels=cfg_labels)
+        if watch_session is not None:
+            for slot in watch_session.slots:
+                wkey = f"watch:{slot.name}"
+                if wkey in seen_keys:
+                    continue
+                seen_keys.add(wkey)
+                specs.append(
+                    ChannelSpec(
+                        key=wkey,
+                        label=slot.label or slot.name,
+                        group="Dynamic Watch",
+                        unit=slot.unit,
+                        digits=slot.digits,
+                        numeric=True,
+                        description=slot.description or f"Dynamic Watch RAM 0x{slot.address:08X}",
+                        source="watch",
+                        raw_name=slot.name,
+                    )
+                )
+        return cls(specs)
+
+    @classmethod
+    def from_profile(cls, profile: Mapping[str, Any] | None = None) -> ChannelCatalog:
+        """Build the catalog from a v3 wire schema."""
+        return cls.from_schema(profile)
+
+    def with_watch_session(
+        self, watch_session: can_telemetry.WatchSession | None
+    ) -> ChannelCatalog:
+        """Return a new catalog replacing any dynamic watch slot channels."""
+        base = [
+            spec
+            for spec in self._ordered
+            if not spec.is_virtual and not spec.key.startswith("watch:")
+        ]
+        virtuals = [spec for spec in self._ordered if spec.is_virtual]
+        watch_specs: list[ChannelSpec] = []
+        if watch_session is not None:
+            for slot in watch_session.slots:
+                watch_specs.append(
+                    ChannelSpec(
+                        key=f"watch:{slot.name}",
+                        label=slot.label or slot.name,
+                        group="Dynamic Watch",
+                        unit=slot.unit,
+                        digits=slot.digits,
+                        numeric=True,
+                        description=slot.description or f"Dynamic Watch RAM 0x{slot.address:08X}",
+                        source="watch",
+                        raw_name=slot.name,
+                    )
+                )
+        return ChannelCatalog((*base, *watch_specs, *virtuals))
 
     def with_virtuals(self, virtual_specs: Iterable[ChannelSpec]) -> ChannelCatalog:
         """Return a new catalog replacing any existing virtual channels."""
@@ -643,36 +705,7 @@ class ChannelCatalog:
         *,
         _seen: set[str] | None = None,
     ) -> str | None:
-        """Return the required dynamic-page label if key is inactive, else None.
-
-        Non-dynamic channels always return None. Dynamic channels return None
-        when active_config_id is in their dynamic_config_ids; otherwise they
-        return the human-readable configuration label required to stream them.
-        Virtual channels propagate inactivity transitively through depends_on.
-        """
-        spec = self._by_key.get(key)
-        if spec is None:
-            return None
-        if spec.dynamic_config_ids:
-            if active_config_id in spec.dynamic_config_ids:
-                return None
-            if spec.dynamic_page_labels:
-                return spec.dynamic_page_labels[0]
-            return self._config_labels.get(
-                spec.dynamic_config_ids[0],
-                f"Config {spec.dynamic_config_ids[0]}",
-            )
-        if spec.is_virtual and spec.depends_on:
-            visited = _seen if _seen is not None else set()
-            if key in visited:
-                return None
-            visited.add(key)
-            for dep in spec.depends_on:
-                req = self.inactive_dynamic_page(
-                    dep, active_config_id, _seen=visited
-                )
-                if req is not None:
-                    return req
+        """All v3 core and active Dynamic Watch channels are live; no inactive fixed pages."""
         return None
 
     def dynamic_groups(self) -> dict[int, tuple[str, ...]]:

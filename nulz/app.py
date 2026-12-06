@@ -20,22 +20,20 @@ from tools.can_dashboard import cli as dashboard_cli
 from tools.can_dashboard import logfile as dashboard_log
 from tools.can_dashboard.controller import (
     CONTROL_QUEUE_SIZE,
-    PAGE_ECHO_TIMEOUT,
-    PAGE_FINAL_COMMANDS,
-    PAGE_FRAME_SPACING,
-    PAGE_METRICS,
     RUN_METRICS,
     TELEMETRY_MAP_SOURCE,
+    WATCH_ECHO_TIMEOUT,
+    WATCH_FINAL_COMMANDS,
+    WATCH_FRAME_SPACING,
+    WATCH_METRICS,
     DashboardController,
-    PageRequest,
     ViewSnapshot,
+    WatchTx,
     default_recording_name,
     format_metric,
     format_replay_time,
     hero_catalog,
-    identified_rom,
-    load_configuration_frames,
-    offered_configurations,
+    load_watch_catalog,
     schema_status,
 )
 

@@ -80,13 +80,12 @@ def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
 
     sys.excepthook = _excepthook
     LOG.info(
-        "start %s %s (Qt/%s), python %s on %s, profile %s, CAN ID 0x%03X",
+        "start %s %s (Qt/%s), python %s on %s, v3 CAN ID 0x%03X",
         PRODUCT_NAME,
         __version__,
         platform_name,
         sys.version.split()[0],
         sys.platform,
-        plan.profile,
         plan.can_id,
     )
 

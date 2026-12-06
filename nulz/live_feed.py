@@ -63,22 +63,28 @@ class FeedChannel:
         return "X_" + self.name.replace(" ", "_")
 
 
-# Channels of the stock bus, which follow the bus whatever the telemetry
-# profile publishes. Engine speed is frame 0x180 at RPM * 8 every 10.24 ms;
-# defs/analysis/can/JK08A.can.md states that frame.
+# Channels of the stock bus, which follow the bus independent of ECU telemetry.
+# 0x180 carries engine speed (RPM * 8) and accelerator pedal (10-bit / 8 %);
+# 0x551 byte 0 carries coolant temperature (raw - 40 degC).
 STOCK_CHANNELS = (
     FeedChannel(
         "rpm", "VQ Engine Speed", "RPM", "0", 0, 8000, 1000, "stock_rpm"
     ),
+    FeedChannel(
+        "coolant_c", "VQ Coolant Temperature", "degC", "0", -40, 140, 20, "coolant_551_c"
+    ),
+    FeedChannel(
+        "app_pct", "VQ Accelerator Pedal", "%", "0.0", 0, 100, 20, "app_180_pct"
+    ),
 )
 
 
-def feed_channels(profile):
-    """The feed channels of one profile of the schema: the stock channels,
-    then the fields whose presentation declares a feed channel, in profile
-    order, with the display units of their scales."""
+def feed_channels(schema=None):
+    """The feed channels of the v3 wire schema: stock channels, then telemetry fields."""
+    if schema is None:
+        schema = can_telemetry.load_schema(can_telemetry.DEFAULT_SCHEMA)
     fed = []
-    for field in can_telemetry.profile_fields(profile):
+    for field in can_telemetry.schema_fields(schema):
         feed = field.get("dashboard", {}).get("feed")
         if feed is None:
             continue
@@ -100,20 +106,16 @@ def feed_channels(profile):
 
 @lru_cache(maxsize=None)
 def default_channels():
-    """The feed channels of the bundled tuning profile."""
-    _document, profiles = can_telemetry.load_schema(
-        can_telemetry.DEFAULT_SCHEMA
-    )
-    return feed_channels(profiles["tuning"])
+    """The feed channels of the bundled v3 schema."""
+    return feed_channels(can_telemetry.load_schema(can_telemetry.DEFAULT_SCHEMA))
 
 
 def feed_values(model, channels=None):
-    """Return the finite channel values of a schema-verified model; the
-    channels default to those of the profile the model decodes."""
+    """Return the finite channel values of a schema-verified model."""
     if not model.schema_verified:
         return {}
     if channels is None:
-        channels = feed_channels(model.decoder.profile)
+        channels = feed_channels(model.decoder.schema)
     values = {}
     for channel in channels:
         if channel.field is None:
@@ -227,7 +229,7 @@ class LiveFeed:
     def publish(self, model):
         """Send one datagram; return whether the model had values to send."""
         if self.channels is None:
-            self.channels = feed_channels(model.decoder.profile)
+            self.channels = feed_channels(model.decoder.schema)
         values = feed_values(model, self.channels)
         if not values:
             return False

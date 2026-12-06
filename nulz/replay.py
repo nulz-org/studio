@@ -43,7 +43,7 @@ from tools.can_dashboard.model import (
     FrameRecord,
     SnapshotRecord,
 )
-from tools.logs import can_telemetry, mlvlg, peak_trc_audit
+from tools.logs import can_telemetry, can_telemetry_schema, mlvlg, peak_trc_audit
 
 
 SPEEDS = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0)
@@ -52,7 +52,7 @@ CHECKPOINT_SECONDS = 1.0
 MAX_ITEMS_PER_STEP = 8000
 FLAG_ERROR = 0x01
 DRIVE_SOURCES = (
-    "tick16",
+    "seq8",
     "vehicle_speed_kmh",
     "ascd_button_raw",
     "dashboard_state_raw",
@@ -90,12 +90,10 @@ class ReplaySeries:
         times: array,
         columns: dict[str, array],
         gaps: tuple[tuple[float, float], ...],
-        page_configs: array | None = None,
     ) -> None:
         self.times = times
         self.columns = columns
         self.gaps = gaps
-        self.page_configs = page_configs
 
     def __len__(self) -> int:
         return len(self.times)
@@ -173,11 +171,6 @@ class ReplaySeries:
             if key in virtual_keys and virtual_engine is not None:
                 evaluated: list[float | None] = []
                 for pos in range(out_n):
-                    page_cfg = None
-                    if self.page_configs is not None:
-                        src_idx = sample_idxs[pos] if sample_idxs is not None else (lo + pos)
-                        raw_cfg = self.page_configs[src_idx]
-                        page_cfg = None if raw_cfg < 0 else int(raw_cfg)
                     row_map = {
                         dep: raw_slices[dep][pos]
                         for dep in base_needed
@@ -187,8 +180,7 @@ class ReplaySeries:
                         virtual_engine.evaluate(
                             key,
                             row_map.get,
-                            active_config_id=page_cfg,
-                            check_dynamic_page=page_cfg is not None,
+                            check_dynamic_page=False,
                         )
                     )
                 series[key] = tuple(evaluated)
@@ -316,6 +308,7 @@ class Timeline:
         self.auto_events: tuple[EventRecord, ...] = ()
         self.events: tuple[EventRecord, ...] = ()
         self.series: ReplaySeries | None = None
+        self.watch_session = None
 
     def __len__(self):
         return len(self.times)
@@ -583,8 +576,12 @@ class _FrameColumns:
         )
 
 
+def _telemetry_ids(can_id: int) -> set[int]:
+    return set(range(can_id, can_id + can_telemetry_schema.WATCH_FRAME_OFFSET + 1))
+
+
 def _load_trc(path, can_id):
-    kept = {can_id, *OBSERVED_IDS}
+    kept = _telemetry_ids(can_id) | set(OBSERVED_IDS)
     columns = _FrameColumns()
     records = peak_trc_audit.iter_records(path)
     for record in records:
@@ -602,7 +599,7 @@ def _load_trc(path, can_id):
 
 
 def _load_candump(path, can_id):
-    kept = {can_id, *OBSERVED_IDS}
+    kept = _telemetry_ids(can_id) | set(OBSERVED_IDS)
     columns = _FrameColumns()
     first = None
     last = 0.0
@@ -625,21 +622,22 @@ def _channel_key(name):
     return recording.current_channel_name(name).lower()
 
 
-def _load_mlg(path, can_id, profile, schema_path):
+def _load_mlg(path, can_id, schema_path):
     mlvlg.validate_mlg(path)
     fields = mlvlg.read_fields(path)
+    watch_session = recording.load_watch_sidecar(path)
     sources_by_name = {
         _channel_key(binding.spec.name): binding.source
-        for binding in recording.build_bindings(profile, schema_path)
+        for binding in recording.build_bindings(schema_path, watch_session=watch_session)
     }
     sources = [sources_by_name.get(_channel_key(field.name)) for field in fields]
-    if "elapsed" not in sources or "tick16" not in sources:
+    if "elapsed" not in sources or "seq8" not in sources:
         raise ReplayError(
-            f"{path.name} is not a dashboard MLG recording: it has no "
-            "Elapsed or Telemetry tick channel"
+            f"{path.name} is not a v3 dashboard MLG recording: it has no "
+            "Elapsed or Telemetry seq channel"
         )
     elapsed_position = sources.index("elapsed")
-    tick_position = sources.index("tick16")
+    seq_position = sources.index("seq8")
     columns = {}
     kept = []
     for position, source in enumerate(sources):
@@ -714,17 +712,18 @@ def _load_mlg(path, can_id, profile, schema_path):
             )
         last_data_elapsed = time
         last_data_ticks = data_ticks
-        tick = values[tick_position]
-        if tick == last_tick:
+        seq = values[seq_position]
+        if seq == last_tick:
             # A bridge record repeats the last snapshot across a gap.
             continue
-        last_tick = tick
+        last_tick = seq
         if times and time < times[-1]:
             time = times[-1]
         times.append(time)
         for position, column in kept:
             column.append(values[position])
     timeline = RecordTimeline(path, times, columns, can_id)
+    timeline.watch_session = watch_session
     timeline.mlg_markers = tuple(mlg_markers)
     return timeline
 
@@ -732,21 +731,20 @@ def _load_mlg(path, can_id, profile, schema_path):
 def build_analysis(
     timeline: Timeline,
     *,
-    profile: str = "tuning",
     schema_path: Path = can_telemetry.DEFAULT_SCHEMA,
 ) -> tuple[tuple[EventRecord, ...], ReplaySeries]:
     """Single linear pass producing deterministic auto-events and ReplaySeries."""
     replay_model = DashboardModel(
-        profile,
         timeline.can_id,
         1,
         schema_path,
         timer_ranges=timeline._timer_ranges,
     )
+    if timeline.watch_session is not None:
+        replay_model.set_watch_session(timeline.watch_session)
     detector = EventDetector()
     auto_events: list[EventRecord] = []
     series_times = array("d")
-    page_configs = array("h")
     columns: dict[str, array] = {}
     col_items: list[tuple[str, array]] = []
     nan = math.nan
@@ -755,8 +753,6 @@ def build_analysis(
         numeric = replay_model.numeric_values()
         sample_index = len(series_times)
         series_times.append(sample_time)
-        cfg = replay_model.page_configuration_id
-        page_configs.append(-1 if cfg is None else int(cfg))
         num_get = numeric.get
         matched = 0
         for key, col in col_items:
@@ -781,9 +777,8 @@ def build_analysis(
     total = len(times)
     if is_record:
         tl_cols = timeline.columns
-        tick_col = tl_cols.get("tick16")
+        seq_col = tl_cols.get("seq8")
         verified_col = tl_cols.get("schema_verified")
-        profile_col = tl_cols.get("profile_id")
         speed_col = tl_cols.get("vehicle_speed_kmh")
         rpm_col = tl_cols.get("stock_rpm")
         gear_col = tl_cols.get("gear_raw")
@@ -800,6 +795,19 @@ def build_analysis(
             for name in replay_model._field_names
             if name in tl_cols
         )
+        watch_cols = ()
+        if timeline.watch_session is not None:
+            watch_cols = tuple(
+                (
+                    slot.name,
+                    tl_cols[f"watch:{slot.name}"]
+                    if f"watch:{slot.name}" in tl_cols
+                    else tl_cols[slot.name],
+                )
+                for group in timeline.watch_session.groups
+                for slot in group
+                if f"watch:{slot.name}" in tl_cols or slot.name in tl_cols
+            )
         proc_cols = replay_model.process_record_columns
         det_obs = detector.observe
         for index in range(total):
@@ -807,9 +815,8 @@ def build_analysis(
             snap = proc_cols(
                 t,
                 index,
-                tick_col=tick_col,
+                seq_col=seq_col,
                 verified_col=verified_col,
-                profile_col=profile_col,
                 speed_col=speed_col,
                 rpm_col=rpm_col,
                 gear_col=gear_col,
@@ -818,6 +825,7 @@ def build_analysis(
                 dash_col=dash_col,
                 stock_cols=stock_cols,
                 field_cols=field_cols,
+                watch_cols=watch_cols,
                 now=t,
             )
             if snap is not None:
@@ -856,13 +864,12 @@ def build_analysis(
                     _record_row(t)
 
     gaps = detect_gaps(series_times)
-    return tuple(auto_events), ReplaySeries(series_times, columns, gaps, page_configs)
+    return tuple(auto_events), ReplaySeries(series_times, columns, gaps)
 
 
 def load_timeline(
     path,
     can_id,
-    profile="tuning",
     schema_path=can_telemetry.DEFAULT_SCHEMA,
 ):
     """Load one replay file; the suffix selects TRC, MLG, or candump."""
@@ -872,7 +879,7 @@ def load_timeline(
         if suffix == ".trc":
             timeline = _load_trc(path, can_id)
         elif suffix == ".mlg":
-            timeline = _load_mlg(path, can_id, profile, schema_path)
+            timeline = _load_mlg(path, can_id, schema_path)
         else:
             timeline = _load_candump(path, can_id)
     except (
@@ -889,7 +896,6 @@ def load_timeline(
     if schema_path is not None and Path(schema_path).is_file():
         timeline.auto_events, timeline.series = build_analysis(
             timeline,
-            profile=profile,
             schema_path=schema_path,
         )
     sidecar_markers, sidecar_renames = load_sidecar(path)
@@ -899,14 +905,14 @@ def load_timeline(
     return timeline
 
 
-def load_replay(path, can_id, profile, schema_path, emit):
+def load_replay(path, can_id, schema_path, emit):
     """Load one replay file on a worker thread and emit its outcome.
 
     An exception would end the worker without a status and leave the source
     loading, so every failure becomes a terminal error status.
     """
     try:
-        timeline = load_timeline(path, can_id, profile, schema_path)
+        timeline = load_timeline(path, can_id, schema_path)
     except ReplayError as error:
         emit(SourceStatus("error", f"replay failed: {error}"))
         return

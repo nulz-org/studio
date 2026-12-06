@@ -133,37 +133,30 @@ class VirtualEngineTest(unittest.TestCase):
             self.assertIsNone(cyc_engine.evaluate(key, values.get))
 
     def test_dynamic_page_inactivity_propagates_to_none(self):
+        # In v3 all core channels are always active, so virtuals over core channels
+        # always evaluate without fixed dynamic-page gating.
         params = (
             VirtualParam(
-                "vp-dwell-pct",
-                "Dwell Pct",
-                "dwell / 114 * 100",
-                alias="dwell_pct",
+                "vp-trim-sum",
+                "Trim Sum",
+                "stft1 + ltft1",
+                alias="trim_sum",
             ),
             VirtualParam(
-                "vp-dwell-margin",
-                "Dwell Margin",
-                "100 - dwell_pct",
-                alias="dwell_margin",
+                "vp-trim-margin",
+                "Trim Margin",
+                "100 - trim_sum",
+                alias="trim_margin",
             ),
         )
         engine = VirtualEngine(self.catalog, params)
-        self.assertIsNotNone(engine.inactive_dynamic_page("fx:dwell_margin", 0))
-        self.assertIsNone(engine.inactive_dynamic_page("fx:dwell_margin", 1))
-
-        row = {"ignition_dwell_angle": 57.0}
-        # On config 0 (Default), dwell is inactive -> virtuals evaluate to None.
-        self.assertIsNone(
-            engine.evaluate(
-                "fx:dwell_margin", row.get, active_config_id=0, check_dynamic_page=True
-            )
-        )
-        # On config 1 (Rolling Launch law), dwell is active -> exact value.
+        self.assertIsNone(engine.inactive_dynamic_page("fx:trim_margin", 0))
+        row = {"stft_b1": 5.0, "ltft_b1": 10.0}
         self.assertAlmostEqual(
             engine.evaluate(
-                "fx:dwell_margin", row.get, active_config_id=1, check_dynamic_page=True
+                "fx:trim_margin", row.get, active_config_id=0, check_dynamic_page=True
             ),
-            50.0,
+            85.0,
             places=6,
         )
 

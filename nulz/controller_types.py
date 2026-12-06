@@ -13,37 +13,33 @@ from tools.can_dashboard import PRODUCT_SLUG, __version__
 from tools.can_dashboard.inbox import DEFAULT_DRAIN_LIMIT, Notice
 from tools.can_dashboard.model import DashboardModel
 from tools.can_dashboard.settings import HeroChoice
-from tools.logs import can_telemetry_schema
+from tools.logs.can_telemetry import WatchSession
 
-# The spacing of the frames of one dynamic page configuration: the ECU
-# consumes at most one control frame per 10.24 ms tick.
-PAGE_FRAME_SPACING = 0.02
-# How long after its last frame is due a configuration may take to appear in
-# the configuration byte of the dynamic page.
-PAGE_ECHO_TIMEOUT = 1.0
-CONTROL_QUEUE_SIZE = 32
-# The commands of the frame that completes a page configuration.
-PAGE_FINAL_COMMANDS = frozenset({"page-commit", "page-default"})
+# Spacing between consecutive control frames: the ECU polls at most one control
+# frame per 10.24 ms main-loop tick from a non-overwriting HCAN1 mailbox.
+WATCH_FRAME_SPACING = 0.02
+# How long after the commit/clear frame is sent before reporting echo timeout.
+WATCH_ECHO_TIMEOUT = 1.0
+CONTROL_QUEUE_SIZE = 64
+WATCH_FINAL_COMMANDS = frozenset({"watch_commit", "watch_clear"})
 HERO_HISTORY_LIMIT = 180
 DEFAULT_REPLAY_BUDGET = 256
 DEFAULT_PUMP_BUDGET_NS = 3_000_000
 
 RUN_METRICS = {"zero_to_100_s": "0-100", "hundred_to_200_s": "100-200"}
-# The code metrics of the configuration of the dynamic page.
-PAGE_METRICS = frozenset({
-    "page_configuration",
-    "page_group",
-    "page_request",
-    "page_echo",
-    "page_resend",
-    "page_undecoded",
+WATCH_METRICS = frozenset({
+    "watch_status",
+    "watch_echo",
+    "watch_slots",
+    "watch_rate",
+    "watch_unknown",
 })
 TELEMETRY_MAP_SOURCE = "the map index of the telemetry stream"
 
 StatusRole = Literal["green", "amber", "red", "muted"]
 RecordingPreflight = Literal["ready", "confirm_overwrite", "error"]
-PagePhase = Literal[
-    "queued", "wait_echo", "confirmed", "not_echoed", "failed", "cancelled"
+WatchPhase = Literal[
+    "queued", "wait_echo", "confirmed", "not_echoed", "rejected", "failed", "cancelled"
 ]
 
 
@@ -108,20 +104,19 @@ class _PendingSeek:
 
 
 @dataclass(frozen=True)
-class PageTx:
-    """Single active dynamic-page transaction tracked through send and echo."""
+class WatchTx:
+    """Single active Dynamic Watch transaction tracked through send and echo."""
 
     request_id: int
     generation: int
-    producer_run: int | None
-    lease_id: int | None
-    configuration_id: int
-    resent: bool
+    watch_generation: int
+    watch_session: WatchSession | None
     admitted_at: float
     dispatch_by: float
-    phase: PagePhase = "queued"
+    phase: WatchPhase = "queued"
     committed_sequence: int | None = None
     echo_by: float | None = None
+    error_code: int | None = None
 
     @property
     def active(self) -> bool:
@@ -129,7 +124,7 @@ class PageTx:
 
     @property
     def committed(self) -> bool:
-        return self.phase in {"wait_echo", "confirmed", "not_echoed"}
+        return self.phase in {"wait_echo", "confirmed", "not_echoed", "rejected"}
 
     @property
     def echoed(self) -> bool:
@@ -138,9 +133,6 @@ class PageTx:
     @property
     def deadline(self) -> float:
         return self.dispatch_by if self.echo_by is None else self.echo_by
-
-
-PageRequest = PageTx
 
 
 @dataclass(frozen=True)
@@ -237,23 +229,25 @@ def hero_catalog(layout):
 
 
 def schema_status(model) -> str:
-    """Show the verified profile or both sides of a wire identity mismatch."""
+    """Show the verified v3 schema identity or both sides of a mismatch."""
     if not model.schema_verified:
         received = model.decoder.reported_identity
         expected = model.decoder.expected_identity
-        if received is not None and received not in model.decoder.accepted_identities:
+        if received is not None and received != expected:
             def describe(identity):
-                version, profile, crc = identity
-                return f"v{version}/profile {profile}/CRC {crc:04X}"
+                version, crc = identity
+                return f"v{version} / 0x{crc:04X}"
 
             return (
                 f"Schema: MISMATCH, received {describe(received)}; "
                 f"expected {describe(expected)}"
             )
         return "Schema: waiting"
-    if model.profile_id is None:
-        return "Schema: VERIFIED"
-    return f"Schema: VERIFIED, profile {model.profile_id}"
+    version = model.protocol_version
+    crc = model.schema_crc16
+    if version is not None and crc is not None:
+        return f"Schema: VERIFIED, v{version} / 0x{crc:04X}"
+    return "Schema: VERIFIED"
 
 
 def format_replay_time(seconds: float) -> str:
@@ -283,51 +277,12 @@ def default_recording_name(clock: Clock | None = None) -> str:
     return f"{timestamp}_{PRODUCT_SLUG}-v{__version__}"
 
 
-def load_configuration_frames(path):
-    """The command frames of the dynamic page configurations, or None when
-    the file cannot be read."""
+def load_watch_catalog(path) -> dict | None:
+    """Load the Dynamic Watch RAM parameter catalog JSON, or return None if unreadable."""
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        document = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError):
         return None
-
-
-def offered_configurations(labels, frames):
-    """The labels of the configurations that the page menu offers: the
-    default and every configuration that the command frames install. A
-    historical configuration of the schema has no frames."""
-    if frames is None:
-        return {}
-    installed = {
-        row["id"]
-        for row in frames.get("configurations", ())
-        if isinstance(row, dict) and type(row.get("id")) is int
-    }
-    return {
-        configuration_id: label
-        for configuration_id, label in labels.items()
-        if configuration_id == 0 or configuration_id in installed
-    }
-
-
-def identified_rom(document, calibration_ids):
-    """Match full ECU-reported calibration IDs to one exact frame document."""
-    if not isinstance(document, dict):
+    if not isinstance(document, dict) or not isinstance(document.get("parameters"), list):
         return None
-    version = document.get("schema_version")
-    if version == 2:
-        targets = document.get("targets")
-        if not isinstance(targets, dict):
-            return None
-        roms = targets.keys()
-    else:
-        roms = (document.get("rom"),)
-    matches = []
-    for rom in roms:
-        target = can_telemetry_schema.configuration_target(document, rom)
-        if target is None:
-            continue
-        known = target.get("calibration_ids", [rom] if version == 1 else [])
-        if isinstance(known, list) and any(value in known for value in calibration_ids):
-            matches.append(rom)
-    return matches[0] if len(matches) == 1 else None
+    return document
