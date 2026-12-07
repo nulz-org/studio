@@ -143,7 +143,7 @@ class ControllerTransportAndPageTest(unittest.TestCase):
         generator = model.DemoGenerator()
         emit = ctrl.allocate_source_port()
 
-        self.assertTrue(ctrl.send_watch_preset("rl_regulator"))
+        self.assertTrue(ctrl.send_watch_preset("lc_regulator"))
         deadline = ctrl.watch_request.deadline
         self.assertEqual(ctrl.watch_echo(clock.monotonic()), "waiting")
 
@@ -284,7 +284,7 @@ class ControllerTransportAndPageTest(unittest.TestCase):
         ctrl.pump()
         self.assertTrue(ctrl.model.schema_verified)
 
-        self.assertTrue(ctrl.send_watch_preset("rl_regulator"))
+        self.assertTrue(ctrl.send_watch_preset("lc_regulator"))
         tx = ctrl.watch_request
         frame_count = 0
         while not ctrl.control_requests.empty():
@@ -316,7 +316,7 @@ class ControllerTransportAndPageTest(unittest.TestCase):
         self.assertEqual(ctrl.watch_echo(clock.monotonic()), "confirmed")
 
         # Now test late echo: empty watermark past deadline times out and late echo cannot confirm.
-        self.assertTrue(ctrl.send_watch_preset("rl_inputs"))
+        self.assertTrue(ctrl.send_watch_preset("lc_inputs"))
         tx2 = ctrl.watch_request
         frame_count2 = 0
         while not ctrl.control_requests.empty():
@@ -358,7 +358,7 @@ class ControllerTransportAndPageTest(unittest.TestCase):
         ctrl.pump()
         self.assertTrue(ctrl.model.schema_verified)
 
-        self.assertTrue(ctrl.send_watch_preset("rl_regulator"))
+        self.assertTrue(ctrl.send_watch_preset("lc_regulator"))
         tx = ctrl.watch_request
         # Corrupt the last frame's CRC so the ECU rejects it with error code 1 (BAD_CRC).
         sent_frames = 0

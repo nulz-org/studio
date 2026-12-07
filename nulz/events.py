@@ -2,7 +2,7 @@
 
 Events capture both user-triggered manual markers (``Manual``) and
 deterministic transitions detected from decoded telemetry streams (``Knock``,
-``MAP``, ``Rolling Launch``). Manual markers written during live capture are
+``MAP``, ``Launch Control``). Manual markers written during live capture are
 stored natively inside ``.mlg`` files as MLVLG v2 type-1 marker blocks, and
 mirrored to a ``<stem>.events.json`` sidecar for ``.trc`` recordings and
 post-hoc marker renames without mutating raw trace files.
@@ -22,7 +22,7 @@ from typing import Mapping, Sequence
 
 
 SIDECAR_VERSION = 1
-EVENT_KINDS: tuple[str, ...] = ("Manual", "Knock", "MAP", "Rolling Launch")
+EVENT_KINDS: tuple[str, ...] = ("Manual", "Knock", "MAP", "Launch Control")
 KNOCK_RETARD_THRESHOLD_DEG = 1e-4
 DEFAULT_HISTORY_WINDOW_SECONDS = 35.0
 DEFAULT_HISTORY_MAX_SAMPLES = 4096
@@ -747,7 +747,7 @@ def merge_events(
 
 
 class EventDetector:
-    """Deterministic detector for Knock, MAP, and Rolling Launch transitions."""
+    """Deterministic detector for Knock, MAP, and Launch Control transitions."""
 
     def __init__(self) -> None:
         self._knock_active: bool | None = None
@@ -813,7 +813,7 @@ class EventDetector:
                     )
                 )
 
-        # 3. Rolling Launch phase change (IDLE / ACTIVE / COOLDOWN).
+        # 3. Launch Control phase change (IDLE / ACTIVE / COOLDOWN).
         phase = model.value("rolling_launch_phase")
         if isinstance(phase, str) and phase:
             normalized = phase.strip().upper()
@@ -824,8 +824,8 @@ class EventDetector:
                 produced.append(
                     EventRecord(
                         time=time_s,
-                        kind="Rolling Launch",
-                        label=f"Rolling Launch {normalized.lower()}",
+                        kind="Launch Control",
+                        label=f"Launch Control {normalized.lower()}",
                         source="auto",
                     )
                 )

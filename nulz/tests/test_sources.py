@@ -540,7 +540,7 @@ class DemoWatchTest(unittest.TestCase):
     def rl_slots():
         catalog = app.load_watch_catalog(can_telemetry.DEFAULT_WATCH_CATALOG)
         params = {row["name"]: row for row in catalog["parameters"]}
-        preset = next(p for p in catalog["presets"] if p["id"] == "rl_regulator")
+        preset = next(p for p in catalog["presets"] if p["id"] == "lc_regulator")
         return tuple(
             can_telemetry_schema.WatchSlotSpec(
                 name=params[name]["name"],
@@ -749,7 +749,7 @@ class DashboardPresentationTest(unittest.TestCase):
 
     def test_watch_preset_queues_spaced_frames_and_confirms_echo(self):
         controller, values = self.watch_controller()
-        self.assertTrue(controller.send_watch_preset("rl_regulator"))
+        self.assertTrue(controller.send_watch_preset("lc_regulator"))
         requests = []
         while not controller.control_requests.empty():
             requests.append(controller.control_requests.get_nowait())
@@ -761,7 +761,7 @@ class DashboardPresentationTest(unittest.TestCase):
         )
         tx = controller.watch_request
         self.assertIsNotNone(tx)
-        self.assertFalse(controller.send_watch_preset("rl_inputs"))
+        self.assertFalse(controller.send_watch_preset("lc_inputs"))
         self.assertIn("already in progress", values[-1])
 
         controller.model.schema_verified = True
@@ -782,7 +782,7 @@ class DashboardPresentationTest(unittest.TestCase):
 
     def test_watch_rejects_full_queue_and_unknown_preset(self):
         controller, values = self.watch_controller(queued=app.CONTROL_QUEUE_SIZE - 1)
-        self.assertFalse(controller.send_watch_preset("rl_regulator"))
+        self.assertFalse(controller.send_watch_preset("lc_regulator"))
         self.assertIn("queue is full", values[-1])
 
         controller, values = self.watch_controller()
@@ -1093,14 +1093,14 @@ class WatchControlGuardTest(unittest.TestCase):
     def test_watch_requires_active_connection_and_valid_slots(self):
         controller = self.controller
         controller.control_active = False
-        self.assertFalse(controller.send_watch_preset("rl_regulator"))
+        self.assertFalse(controller.send_watch_preset("lc_regulator"))
         self.assertTrue(controller.control_requests.empty())
 
         controller.control_active = True
         self.assertFalse(controller.send_watch_slots(()))
         self.assertTrue(controller.control_requests.empty())
 
-        self.assertTrue(controller.send_watch_preset("rl_regulator"))
+        self.assertTrue(controller.send_watch_preset("lc_regulator"))
         self.assertGreater(controller.control_requests.qsize(), 1)
 
 

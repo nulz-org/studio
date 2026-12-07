@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from patches import rolling_launch
+from patches import launch_control
 from tools.can_dashboard import model
 from tools.logs import can_telemetry
 from tools.logs import can_telemetry_schema
@@ -686,8 +686,8 @@ class DashboardModelTest(unittest.TestCase):
             for field in can_telemetry.schema_fields(schema)
         }
         for name, enumeration in (
-            ("rolling_launch_phase", rolling_launch.Phase),
-            ("rolling_launch_abort_reason", rolling_launch.AbortReason),
+            ("rolling_launch_phase", launch_control.Phase),
+            ("rolling_launch_abort_reason", launch_control.AbortReason),
         ):
             with self.subTest(enumeration=enumeration.__name__):
                 self.assertEqual(
@@ -699,7 +699,7 @@ class DashboardModelTest(unittest.TestCase):
                 )
         dashboard = model.DashboardModel(0x6F0, 1)
         for tick, (phase, reason, phase_name, reason_name) in enumerate(
-            ((2, 14, "COOLDOWN", "TIMEOUT"), (3, 26, "0x03", "0x1A")),
+            ((2, 14, "COOLDOWN", "TIMEOUT"), (2, 18, "COOLDOWN", "BRAKE RELEASED"), (0, 26, "IDLE", "MENU OPEN"), (3, 27, "0x03", "0x1B")),
             start=1,
         ):
             with self.subTest(phase=phase, reason=reason):

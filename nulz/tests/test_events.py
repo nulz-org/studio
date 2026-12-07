@@ -165,7 +165,7 @@ class LiveMarkerReplayAndCsvExportTest(unittest.TestCase):
             kinds = {ev.kind for ev in timeline.events}
             self.assertIn("Manual", kinds)
             self.assertIn("Knock", kinds)
-            self.assertIn("Rolling Launch", kinds)
+            self.assertIn("Launch Control", kinds)
 
             # Rename a marker via sidecar without mutating the .mlg file.
             before_bytes = mlg_path.read_bytes()

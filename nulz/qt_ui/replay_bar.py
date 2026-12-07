@@ -28,7 +28,7 @@ def event_color(kind: str, theme: ThemeTokens) -> QColor:
         return QColor(theme.red)
     if kind == "MAP":
         return QColor(theme.cyan)
-    if kind == "Rolling Launch":
+    if kind == "Launch Control":
         return QColor(theme.amber)
     return QColor(theme.green)
 

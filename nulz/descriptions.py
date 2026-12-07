@@ -64,7 +64,7 @@ DESCRIPTIONS = {
     "dashboard_state": (
         "ASCD lamp state that the ECU sends to the combination meter in "
         "frame 0x551 byte 5. The runtime pulses state 4 to confirm a map "
-        "selection and holds it while Rolling Launch is active."
+        "selection and holds it while Launch Control is active."
     ),
     "gps_lat": (
         "No latitude signal is decoded on the primary CAN network, so the "

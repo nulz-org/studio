@@ -179,7 +179,7 @@ without reflashing. Up to 4 sub-groups x 7 bytes (28 bytes total) rotate on
 
 The `WATCH:` top-bar switcher and the Dynamic Watch configurator dialog read
 `patches/can-telemetry-watch-catalog.json` (auto-generated from the KB RAM
-registry with starter presets `rl_regulator`, `rl_inputs`, `knock_deep`,
+registry with starter presets `lc_regulator`, `lc_inputs`, `knock_deep`,
 `throttle_detail`, `cvtc_detail`, and `fuel_trim_audit`), pack selected slots
 into sub-groups, send spaced `WATCH_SLOT` (`0x11`) + `WATCH_COMMIT` (`0x12`)
 frames `>= 20 ms` apart on `0x6FF`, and confirm installation against
@@ -238,9 +238,9 @@ for byte 5 values `0x42`, `0x52`, `0x62`, and `0x72`, and `STOCK` for `0x02`;
 every other value is shown in hexadecimal. The field is the stock ASCD display
 state: 4 is CRUISE with steady SET, 5 is CRUISE alone, and 6 is CRUISE with a
 blinking SET lamp. The current runtime emits state 4 for map-selection feedback
-and Rolling Launch ACTIVE, and state 5 for a failed held Rolling Launch
+and Launch Control ACTIVE, and state 5 for a failed held Launch Control
 attempt; firmware through `1.11` emits state 6 for map feedback and the failed
-attempt, and state 7 for Rolling Launch ACTIVE.
+attempt, and state 7 for Launch Control ACTIVE.
 `../../defs/analysis/can/JK08A.can.md` records the encoding.
 
 Schema 2 names `0xFFFF2326` as `intake_cvtc_target_raw` and `0xFFFF2327` as
@@ -662,7 +662,7 @@ Live and replay markers (`Mark`, shortcut `M`) write MLVLG v2 marker blocks
 (`block_type == 1`, 54 bytes, NUL-terminated ASCII, no CRC) during active MLG
 recording and persist manual markers for TRC/candump files in a
 `<stem>.events.json` sidecar beside the log. Auto-detected events (`Knock`,
-`MAP`, `Rolling Launch`) combine with manual markers in the `Events` jump-list
+`MAP`, `Launch Control`) combine with manual markers in the `Events` jump-list
 and render as vertical ticks on the replay timeline.
 
 The excerpt is written to a temporary file in the output directory, checked
@@ -702,9 +702,9 @@ loop jump ends a running recording.
 
 ## Drive context
 
-The `Gear`, `Selected map`, `Rolling Launch`, and `Rolling Launch reason` rows
+The `Gear`, `Selected map`, `Launch Control`, and `Launch Control reason` rows
 of the `Temperatures and context` panel show the transmission gear, the
-selected map, and the Rolling Launch state, and the optional timer bar shows
+selected map, and the Launch Control state, and the optional timer bar shows
 the 0-100 and 100-200 km/h times. `GEAR`, `SELECTED MAP`, `0-100 KM/H`,
 and `100-200 KM/H` are also available as hero cards.
 
@@ -745,17 +745,18 @@ observation behind the value to the description of the map. The inference
 does not follow a selection the bus does not show, such as a commit whose
 frames were lost.
 
-### Rolling Launch
+### Launch Control
 
-`Rolling Launch` shows the phase `0xFFFF5D40` of the Rolling Launch runtime,
-`IDLE`, `ACTIVE`, or `COOLDOWN`, and `Rolling Launch reason` shows the abort
+`Launch Control` shows the phase `0xFFFF5D40` of the Launch Control runtime,
+`IDLE`, `ACTIVE`, or `COOLDOWN`, and `Launch Control reason` shows the abort
 reason `0xFFFF5D41` by the names of the runtime enumeration, such as
-`BUTTON INVALID` or `TIMEOUT`. In `IDLE` the reason names the first gate that
-fails, in `ACTIVE` it reads `NONE`, and in `COOLDOWN` it keeps the reason that
-ended the run. A code outside the enumeration shows as hex, such as `0x16`.
-The phase refreshes with every snapshot and the reason with context tag 0.
-[`../../patches/rolling-launch.md`](../../patches/rolling-launch.md) specifies
-the gates and the abort reasons.
+`BUTTON INVALID`, `BRAKE RELEASED`, or `TIMEOUT`. In `IDLE` the reason names
+the first gate that fails, in `ACTIVE` it reads `NONE`, and in `COOLDOWN` it
+keeps the reason that ended the run. A code outside the enumeration shows as
+hex, such as `0x1C`. The phase refreshes with every snapshot and the reason
+with context tag 0.
+[`../../patches/launch-control.md`](../../patches/launch-control.md) specifies
+the Stationary and Rolling branches, live target adjustment, and abort reasons.
 
 ### Acceleration timer
 
@@ -950,7 +951,7 @@ hypotheses remain in the source notes. The current conversions are:
 | APC command | `0xFFFF2022` byte | `110 - raw degBTDC` | `FUN_0004DF82` normally writes `110 - final timing`, and J1979 PID 0x0E reports `110 - raw` as the timing advance in every mode, so the field is the delivered command also where Rolling Launch or a stock mode moves it away from the timing coordinate; `tools/logs/mlg_relation_audit.py` checks `final timing = 110 - raw` on recordings; a software command, not a measured spark angle |
 | fuel inhibit | `0xFFFF22E0` byte | `none`, `all`, or the list of cut cylinders | code-proven bit `k` = injector output `k`: a set bit replaces channel word `k` with the opening time and withholds the channel from the fire mask; output `k` drives cylinder `k + 1` by the diagnostic Power Balance order, which is not measured electrically |
 | selected map | `0xFFFF5D00` byte | `raw + 1`, `1` outside 0..4 | active index of the map-switching runtime, which resolves an invalid index to Map 1 |
-| Rolling Launch phase and reason | `0xFFFF5D40`, `0xFFFF5D41` bytes | names of the enumerations of the schema, hex outside them; a test binds them to the `Phase` and `AbortReason` codes of `patches/rolling_launch.py` | runtime state of the Rolling Launch patch |
+| Launch Control phase and reason | `0xFFFF5D40`, `0xFFFF5D41` bytes | names of the enumerations of the schema, hex outside them; a test binds them to the `Phase` and `AbortReason` codes of `patches/launch_control.py` | runtime state of the Launch Control patch |
 | knock timing state | `0xFFFF121A` signed word | `raw / 256 deg` | exact Q8 state; in the direct branch the coordinator shifts the difference of the High Octane and High Detonation surface cells, one degree per count, left by 8 |
 | knock channels | telemetry latch `0xFFFF5E0D` | `none` or the list of channels | code-proven: the evaluator sets bit `c - 1` on an exceedance of channel `c` |
 | knock margin ch 1..6 | telemetry latches `0xFFFF5E10..0xFFFF5E1B` | signed evaluator counts, `cnt` | the wrapper behind the only literal of the knock slice evaluator repeats the stock `threshold + 0x80000000 < metric` comparison on the values the evaluator leaves in RAM; the unit of the metric is the summed and gain-scaled sensor difference and has no physical conversion |

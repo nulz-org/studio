@@ -885,14 +885,14 @@ def register_read_tools(
     registry.register(
         ToolSpec(
             name="list_events",
-            description="List detected telemetry events (Knock, MAP, Rolling Launch) and manual markers.",
+            description="List detected telemetry events (Knock, MAP, Launch Control) and manual markers.",
             input_schema={
                 "type": "object",
                 "properties": {
                     "kinds": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Optional filter (Manual, Knock, MAP, Rolling Launch).",
+                        "description": "Optional filter (Manual, Knock, MAP, Launch Control).",
                     },
                     "t_start": {"type": "number"},
                     "t_end": {"type": "number"},
