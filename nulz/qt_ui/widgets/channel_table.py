@@ -6,9 +6,10 @@ from functools import lru_cache
 import math
 import re
 import time
+import zlib
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen, QPolygonF
+from PySide6.QtCore import QLineF, QPoint, QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHeaderView,
@@ -21,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from tools.can_dashboard.channels import bank_part, eval_alert_rule
-from tools.can_dashboard.events import ChannelStats
+from tools.can_dashboard.events import ChannelStats, SparklineData
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from tools.can_dashboard.qt_ui.theme import (
     DARK_THEME,
@@ -80,7 +81,7 @@ class _SignalRowDelegate(QStyledItemDelegate):
         self._cyan_color = QColor(DARK_THEME.cyan)
         self._spark_col: int = -1
         self._alerts: dict[int, bool] = {}
-        self._sparklines: dict[int, tuple[QColor, tuple[float | None, ...], float, float]] = {}
+        self._sparklines: dict[int, tuple[QColor, SparklineData | tuple[float | None, ...], float, float]] = {}
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
@@ -94,14 +95,15 @@ class _SignalRowDelegate(QStyledItemDelegate):
     def set_row_alert(self, row: int, alerted: bool) -> None:
         self._alerts[row] = bool(alerted)
 
-    def set_row_sparkline(self, row: int, color: QColor, series: tuple[float | None, ...]) -> None:
-        if not series or len(series) < 2:
+    def set_row_sparkline(self, row: int, color: QColor, series: SparklineData | tuple[float | None, ...]) -> None:
+        vals = series.values if isinstance(series, SparklineData) else series
+        if not vals or len(vals) < 2:
             self._sparklines.pop(row, None)
             return
         lo = math.inf
         hi = -math.inf
         cnt = 0
-        for v in series:
+        for v in vals:
             if v is not None and v == v:
                 if v < lo:
                     lo = v
@@ -111,6 +113,15 @@ class _SignalRowDelegate(QStyledItemDelegate):
         if cnt < 2:
             self._sparklines.pop(row, None)
             return
+        raw_span = hi - lo
+        if raw_span <= 1e-9:
+            pad = max(0.5, abs(lo) * 0.05)
+            lo -= pad
+            hi += pad
+        else:
+            pad = raw_span * 0.08
+            lo -= pad
+            hi += pad
         span = (hi - lo) if hi > lo else 1.0
         self._sparklines[row] = (color, series, lo, span)
 
@@ -138,23 +149,49 @@ class _SignalRowDelegate(QStyledItemDelegate):
                 if srect.width() > 4 and srect.height() > 4:
                     painter.save()
                     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                    painter.setPen(QPen(qcol, 1.3))
-                    pts: list[QPointF] = []
-                    append_pt = pts.append
-                    n = len(series)
-                    inv_n = srect.width() / max(1, n - 1)
+                    pen = QPen(qcol, 1.3)
+                    pen.setCapStyle(Qt.PenCapStyle.SquareCap)
+                    painter.setPen(pen)
                     inv_span = srect.height() / span
                     left = srect.left()
+                    sw = srect.width()
                     bottom = srect.bottom()
-                    for idx, val in enumerate(series):
-                        if val is None or val != val:
-                            if len(pts) >= 2:
-                                painter.drawPolyline(QPolygonF(pts))
-                            pts.clear()
-                            continue
-                        append_pt(QPointF(left + idx * inv_n, bottom - (val - lo) * inv_span))
-                    if len(pts) >= 2:
-                        painter.drawPolyline(QPolygonF(pts))
+                    lines: list[QLineF] = []
+                    append_line = lines.append
+                    prev_x = 0.0
+                    prev_y = 0.0
+                    has_prev = False
+                    if isinstance(series, SparklineData) and series.t_end > series.t_start:
+                        t0 = series.t_start
+                        inv_dt = sw / (series.t_end - t0)
+                        for ts, val in zip(series.times, series.values):
+                            if val is None or val != val:
+                                has_prev = False
+                                continue
+                            dx = (ts - t0) * inv_dt
+                            px = left + (0.0 if dx < 0.0 else (sw if dx > sw else dx))
+                            py = bottom - (val - lo) * inv_span
+                            if has_prev:
+                                append_line(QLineF(prev_x, prev_y, px, py))
+                            prev_x = px
+                            prev_y = py
+                            has_prev = True
+                    else:
+                        vals = series.values if isinstance(series, SparklineData) else series
+                        inv_n = sw / max(1, len(vals) - 1)
+                        for idx, val in enumerate(vals):
+                            if val is None or val != val:
+                                has_prev = False
+                                continue
+                            px = left + idx * inv_n
+                            py = bottom - (val - lo) * inv_span
+                            if has_prev:
+                                append_line(QLineF(prev_x, prev_y, px, py))
+                            prev_x = px
+                            prev_y = py
+                            has_prev = True
+                    if lines:
+                        painter.drawLines(lines)
                     painter.restore()
 
 
@@ -166,8 +203,9 @@ class ChannelTableWidgetCard(WidgetCardBase):
         self._last_stats_at: float = -1.0
         self._last_spark_at: float = -1.0
         self._last_spark_sig: tuple | None = None
-        self._spark_cache: dict[str, tuple[float | None, ...]] = {}
+        self._spark_cache: dict[str, SparklineData | tuple[float | None, ...]] = {}
         self._last_refresh_bucket: int = -1
+        self._phase_offset: float = (zlib.crc32(spec.id.encode("utf-8")) % 5) * 0.033
         self._last_refresh_at: float = -1.0
         self._last_refresh_sig: tuple | None = None
         self._stats_cache: dict[str, ChannelStats] = {}
@@ -515,7 +553,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
             player.position if (ctx.replay_active and player is not None and not replay_playing) else None,
         )
         cfg_changed = cfg_sig != self._last_refresh_sig
-        bucket = int(now * 5.0)
+        bucket = int((now + self._phase_offset) * 5.0)
         if not cfg_changed and streaming and bucket == self._last_refresh_bucket:
             return
         self._last_refresh_sig = cfg_sig
@@ -548,7 +586,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
             self._stats_cache = ctx.controller.range_stats(self.spec.ids, window_seconds=30.0)
             self._last_stats_at = now
 
-        spark_series_map: dict[str, tuple[float | None, ...]] = {}
+        spark_series_map: dict[str, SparklineData | tuple[float | None, ...]] = {}
         if show_spark and self.spec.ids:
             hist_ver = getattr(ctx.controller.history, "version", None)
             player = getattr(ctx.controller, "player", None)
@@ -563,7 +601,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
                 or (now - self._last_spark_at) >= SPARK_CACHE_SECONDS
             )
             if spark_due and (hist_ver is None or sp_sig_key != self._last_spark_sig):
-                self._spark_cache = ctx.controller.sparkline_series(
+                self._spark_cache = ctx.controller.sparkline_windows(
                     self.spec.ids, window_seconds=30.0, max_points=48
                 )
                 self._last_spark_sig = sp_sig_key
@@ -681,7 +719,10 @@ class ChannelTableWidgetCard(WidgetCardBase):
 
                 if show_spark:
                     series = spark_series_map.get(k1, ()) if inact1 is None else ()
-                    sp_sig = ("spark", id(series), len(series), c1.rgba())
+                    if isinstance(series, SparklineData):
+                        sp_sig = ("spark", round(series.t_start, 3), round(series.t_end, 3), len(series.values), c1.rgba())
+                    else:
+                        sp_sig = ("spark", id(series), len(series), c1.rgba())
                     if self._cell_cache.get((r_idx, col)) != sp_sig:
                         self._cell_cache[(r_idx, col)] = sp_sig
                         sp_item = self._ensure_cell(r_idx, col)

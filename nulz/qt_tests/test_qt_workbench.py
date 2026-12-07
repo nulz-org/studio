@@ -702,6 +702,63 @@ class QtWorkbenchShellTest(unittest.TestCase):
         canvas.deleteLater()
         self.app.processEvents()
 
+    def test_number_card_sparkline_timed_bounds_hysteresis(self) -> None:
+        from PySide6.QtGui import QColor
+        from tools.can_dashboard.events import SparklineData
+        from tools.can_dashboard.qt_ui.widgets.number_scale import _NumberScaleCanvas
+
+        canvas = _NumberScaleCanvas(mode="number")
+        canvas.resize(260, 110)
+        canvas.show()
+        self.app.processEvents()
+
+        sp_peak = SparklineData(
+            times=(0.0, 10.0, 20.0, 30.0),
+            values=(0.0, 0.0, -5.0, 0.0),
+            t_start=0.0,
+            t_end=30.0,
+        )
+        canvas.set_data(
+            value_text="0.000",
+            numeric=0.0,
+            unit="deg",
+            color=QColor("#c084fc"),
+            series=sp_peak,
+            show_sparkline=True,
+            inactive_page=None,
+            alert_active=False,
+        )
+        canvas.grab()
+        self.assertIsNotNone(canvas._held_spark_bounds)
+        held_lo, held_hi, _ = canvas._held_spark_bounds
+        self.assertLessEqual(held_lo, -5.0)
+        self.assertGreaterEqual(held_hi, 0.0)
+
+        # When the dip exits the window, hysteresis holds the prior Y range briefly.
+        sp_flat = SparklineData(
+            times=(10.0, 20.0, 30.0, 40.0),
+            values=(0.0, 0.0, 0.0, 0.0),
+            t_start=10.0,
+            t_end=40.0,
+        )
+        canvas.set_data(
+            value_text="0.000",
+            numeric=0.0,
+            unit="deg",
+            color=QColor("#c084fc"),
+            series=sp_flat,
+            show_sparkline=True,
+            inactive_page=None,
+            alert_active=False,
+        )
+        canvas.grab()
+        lo2, hi2, shrink_since = canvas._held_spark_bounds
+        self.assertEqual((lo2, hi2), (held_lo, held_hi))
+        self.assertIsNotNone(shrink_since)
+        canvas.close()
+        canvas.deleteLater()
+        self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

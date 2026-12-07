@@ -566,6 +566,39 @@ class ReplayProgressAndCachingTest(unittest.TestCase):
             with self.assertRaisesRegex(ReplayError, "CRC mismatch"):
                 replay.load_timeline(output, 0x6F0)
 
+    def test_sparkline_windows_preserve_world_time_and_anchor_stability(self):
+        from array import array
+        from tools.can_dashboard.events import SparklineData, TimeSeriesBuffer
+
+        # Mostly flat signal with one brief dip at t=20s (like knock retard).
+        n = 3000
+        times = array("d", (i * 0.01 for i in range(n)))
+        vals = array("f", (-3.0 if 1995 <= i <= 2005 else 0.0 for i in range(n)))
+        rs = replay.ReplaySeries(times=times, columns={"knock": vals}, gaps=())
+
+        w1 = rs.sparkline_windows(("knock",), 0.0, 30.0, max_points=64)["knock"]
+        self.assertIsInstance(w1, SparklineData)
+        self.assertEqual(w1.t_start, 0.0)
+        self.assertEqual(w1.t_end, 30.0)
+        self.assertEqual(len(w1.times), len(w1.values))
+        # The dip stays anchored near t=20s rather than drifting to an index midpoint.
+        min_idx = min(range(len(w1.values)), key=lambda i: w1.values[i] if w1.values[i] is not None else 0.0)
+        self.assertAlmostEqual(w1.values[min_idx], -3.0, places=3)
+        self.assertGreater(w1.times[min_idx], 19.0)
+        self.assertLess(w1.times[min_idx], 21.0)
+
+        # TimeSeriesBuffer.sparkline_windows matches the same contract.
+        store = TimeSeriesBuffer()
+        for i in range(0, 300, 1):
+            t = i * 0.1
+            store.append(t, {"knock": -3.0 if 19.8 <= t <= 20.2 else 0.0})
+        sw = store.sparkline_windows(("knock",), 0.0, 30.0, max_points=64)["knock"]
+        self.assertIsInstance(sw, SparklineData)
+        s_min_idx = min(range(len(sw.values)), key=lambda i: sw.values[i] if sw.values[i] is not None else 0.0)
+        self.assertAlmostEqual(sw.values[s_min_idx], -3.0, places=3)
+        self.assertGreater(sw.times[s_min_idx], 19.0)
+        self.assertLess(sw.times[s_min_idx], 21.0)
+
 
 if __name__ == "__main__":
     unittest.main()

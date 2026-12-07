@@ -5,11 +5,13 @@ from __future__ import annotations
 from functools import lru_cache
 import math
 import time
+import zlib
 
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtCore import QLineF, QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
+from tools.can_dashboard.events import SparklineData
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from tools.can_dashboard.qt_ui.theme import (
     DARK_THEME,
@@ -17,6 +19,7 @@ from tools.can_dashboard.qt_ui.theme import (
     ThemeTokens,
     current_ui_scale,
 )
+from tools.can_dashboard.qt_ui.widgets.time_plot import _min_span_for_units
 from tools.can_dashboard.workspace import WidgetSpec
 
 
@@ -56,7 +59,7 @@ class _NumberScaleCanvas(QWidget):
         self._numeric: float | None = None
         self._unit: str = ""
         self._color: QColor = QColor(DARK_THEME.cyan)
-        self._series: tuple[float | None, ...] = ()
+        self._series: SparklineData | tuple[float | None, ...] = ()
         self._show_sparkline: bool = True
         self._inactive_page: str | None = None
         self._alert_active: bool = False
@@ -64,6 +67,8 @@ class _NumberScaleCanvas(QWidget):
         self._max_val: float | None = None
         self._seen_min: float | None = None
         self._seen_max: float | None = None
+        self._held_spark_bounds: tuple[float, float, float | None] | None = None
+        self._last_spark_unit: str = ""
         self._font_px: int = 22
         self._last_render_sig: tuple | None = None
         self._spark_pixmap: QPixmap | None = None
@@ -82,7 +87,7 @@ class _NumberScaleCanvas(QWidget):
         numeric: float | None,
         unit: str,
         color: QColor,
-        series: tuple[float | None, ...],
+        series: SparklineData | tuple[float | None, ...],
         show_sparkline: bool,
         inactive_page: str | None,
         alert_active: bool,
@@ -94,6 +99,23 @@ class _NumberScaleCanvas(QWidget):
                 self._seen_min = numeric
             if self._seen_max is None or numeric > self._seen_max:
                 self._seen_max = numeric
+        if unit != self._last_spark_unit:
+            self._last_spark_unit = unit
+            self._held_spark_bounds = None
+        if isinstance(series, SparklineData):
+            series_sig = (
+                len(series.values),
+                round(series.t_start, 3),
+                round(series.t_end, 3),
+                series.values[0] if series.values else None,
+                series.values[-1] if series.values else None,
+            )
+        else:
+            series_sig = (
+                len(series),
+                series[0] if series else None,
+                series[-1] if series else None,
+            )
         sig = (
             value_text,
             numeric,
@@ -104,9 +126,7 @@ class _NumberScaleCanvas(QWidget):
             alert_active,
             min_val,
             max_val,
-            len(series),
-            series[0] if series else None,
-            series[-1] if series else None,
+            series_sig,
         )
         if sig == self._last_render_sig:
             return
@@ -221,12 +241,61 @@ class _NumberScaleCanvas(QWidget):
             self._paint_sparkline(painter, QRectF(3.0, spark_top, max(12.0, w - 6.0), spark_h))
         painter.end()
 
+    def _resolve_spark_bounds(self, lo: float, hi: float) -> tuple[float, float]:
+        """Apply unit-aware minimum span and shrink hysteresis so sparklines never jump vertically."""
+        mid = (lo + hi) * 0.5
+        min_span = _min_span_for_units((self._unit,), mid) * 0.5
+        raw_span = hi - lo
+        if raw_span < min_span:
+            t_lo = mid - min_span * 0.5
+            t_hi = mid + min_span * 0.5
+        else:
+            pad = raw_span * 0.08
+            t_lo = lo - pad
+            t_hi = hi + pad
+        now_mono = time.monotonic()
+        held = self._held_spark_bounds
+        if held is None:
+            self._held_spark_bounds = (t_lo, t_hi, None)
+            return (t_lo, t_hi)
+        cur_lo, cur_hi, shrink_since = held
+        if lo < cur_lo or hi > cur_hi:
+            new_lo = min(cur_lo, t_lo)
+            new_hi = max(cur_hi, t_hi)
+            self._held_spark_bounds = (new_lo, new_hi, None)
+            return (new_lo, new_hi)
+        cur_span = max(1e-9, cur_hi - cur_lo)
+        target_span = max(1e-9, t_hi - t_lo)
+        if target_span < cur_span * 0.65:
+            if shrink_since is None:
+                self._held_spark_bounds = (cur_lo, cur_hi, now_mono)
+                return (cur_lo, cur_hi)
+            if now_mono - shrink_since >= 2.5:
+                self._held_spark_bounds = (t_lo, t_hi, None)
+                return (t_lo, t_hi)
+            return (cur_lo, cur_hi)
+        if shrink_since is not None:
+            self._held_spark_bounds = (cur_lo, cur_hi, None)
+        return (cur_lo, cur_hi)
+
     def _paint_sparkline(self, painter: QPainter, area: QRectF) -> None:
         t = self._theme
         series = self._series
         aw = max(1, int(math.ceil(area.width())))
         ah = max(1, int(math.ceil(area.height())))
         dpr = max(1.0, float(self.devicePixelRatioF()))
+        is_timed = isinstance(series, SparklineData)
+        vals = series.values if is_timed else series
+        if is_timed:
+            s_sig = (
+                len(vals),
+                round(series.t_start, 3),
+                round(series.t_end, 3),
+                vals[0] if vals else None,
+                vals[-1] if vals else None,
+            )
+        else:
+            s_sig = (id(series), len(vals), vals[0] if vals else None, vals[-1] if vals else None)
         s_key = (
             aw,
             ah,
@@ -234,10 +303,7 @@ class _NumberScaleCanvas(QWidget):
             t.name,
             self._alert_active,
             self._color.rgba(),
-            id(series),
-            len(series),
-            series[0] if series else None,
-            series[-1] if series else None,
+            s_sig,
         )
         if self._spark_pixmap is None or self._spark_key != s_key:
             pw = max(1, int(round(aw * dpr)))
@@ -256,7 +322,7 @@ class _NumberScaleCanvas(QWidget):
             lo = math.inf
             hi = -math.inf
             cnt = 0
-            for v in series:
+            for v in vals:
                 if v is not None and v == v:
                     if v < lo:
                         lo = v
@@ -267,28 +333,53 @@ class _NumberScaleCanvas(QWidget):
                 sp.setPen(QPen(QColor(t.thin), 0.8))
                 sp.drawLine(QPointF(0.0, ah - 2.0), QPointF(float(aw), ah - 2.0))
             else:
-                span = (hi - lo) if hi > lo else 1.0
-                stroke = 1.6 if self.height() >= 100 else 1.35
+                b_lo, b_hi = self._resolve_spark_bounds(lo, hi)
+                span = (b_hi - b_lo) if b_hi > b_lo else 1.0
+                stroke = 1.5 if self.height() >= 100 else 1.3
                 sp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
                 pen = QPen(QColor(t.red) if self._alert_active else self._color, stroke)
-                pen.setJoinStyle(Qt.PenJoinStyle.BevelJoin)
-                pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+                pen.setCapStyle(Qt.PenCapStyle.SquareCap)
                 sp.setPen(pen)
-                n = len(series)
-                inv_n = aw / max(1, n - 1)
                 inv_span = max(1.0, ah - 3.0) / span
                 bottom = ah - 1.5
-                pts: list[QPointF] = []
-                append_pt = pts.append
-                for idx, val in enumerate(series):
-                    if val is None or val != val:
-                        if len(pts) >= 2:
-                            sp.drawPolyline(QPolygonF(pts))
-                        pts.clear()
-                        continue
-                    append_pt(QPointF(idx * inv_n, bottom - (val - lo) * inv_span))
-                if len(pts) >= 2:
-                    sp.drawPolyline(QPolygonF(pts))
+                lines: list[QLineF] = []
+                append_line = lines.append
+                prev_x = 0.0
+                prev_y = 0.0
+                has_prev = False
+                if is_timed and series.t_end > series.t_start:
+                    t0 = series.t_start
+                    inv_dt = aw / (series.t_end - t0)
+                    for ts, val in zip(series.times, vals):
+                        if val is None or val != val:
+                            has_prev = False
+                            continue
+                        dx = (ts - t0) * inv_dt
+                        px = 0.0 if dx < 0.0 else (aw if dx > aw else dx)
+                        dy = (val - b_lo) * inv_span
+                        py = bottom - (0.0 if dy < 0.0 else (ah - 3.0 if dy > ah - 3.0 else dy))
+                        if has_prev:
+                            append_line(QLineF(prev_x, prev_y, px, py))
+                        prev_x = px
+                        prev_y = py
+                        has_prev = True
+                else:
+                    n = len(vals)
+                    inv_n = aw / max(1, n - 1)
+                    for idx, val in enumerate(vals):
+                        if val is None or val != val:
+                            has_prev = False
+                            continue
+                        px = idx * inv_n
+                        dy = (val - b_lo) * inv_span
+                        py = bottom - (0.0 if dy < 0.0 else (ah - 3.0 if dy > ah - 3.0 else dy))
+                        if has_prev:
+                            append_line(QLineF(prev_x, prev_y, px, py))
+                        prev_x = px
+                        prev_y = py
+                        has_prev = True
+                if lines:
+                    sp.drawLines(lines)
             sp.end()
             self._spark_pixmap = pm
             self._spark_key = s_key
@@ -330,7 +421,8 @@ class NumberWidgetCard(WidgetCardBase):
         self._last_spark_at: float = -1.0
         self._last_refresh_bucket: int = -1
         self._last_cfg_sig: tuple | None = None
-        self._cached_series: tuple[float | None, ...] = ()
+        self._phase_offset: float = (zlib.crc32(spec.id.encode("utf-8")) % 4) * 0.016
+        self._cached_series: SparklineData | tuple[float | None, ...] = ()
         layout = QVBoxLayout(self.body)
         layout.setContentsMargins(0, 0, 0, 0)
         self._canvas = _NumberScaleCanvas(mode="number", parent=self.body)
@@ -377,7 +469,8 @@ class NumberWidgetCard(WidgetCardBase):
             player.position if (ctx.replay_active and player is not None and not replay_playing) else None,
         )
         now_mono = time.monotonic()
-        bucket = int(now_mono * 7.5)
+        # Stagger card refreshes across 4 phases at ~15 Hz so 12 cards never burst on the same tick.
+        bucket = int((now_mono + self._phase_offset) * 15.0)
         if streaming and cfg_sig == self._last_cfg_sig and bucket == self._last_refresh_bucket:
             return
         self._last_cfg_sig = cfg_sig
@@ -401,19 +494,13 @@ class NumberWidgetCard(WidgetCardBase):
             self.spec.options.get("face", "history") != "plain"
             and self.spec.options.get("sparkline", True)
         )
-        series: tuple[float | None, ...] = ()
+        series: SparklineData | tuple[float | None, ...] = ()
         if show_spark and key and inactive is None:
             hist_ver = getattr(ctx.controller.history, "version", None)
             replay_pos = player.position if (ctx.replay_active and player is not None) else None
             spark_key = (key, hist_ver, replay_pos, ctx.replay_active)
-            due = (
-                (ctx.replay_active and not replay_playing)
-                or self._last_spark_key is None
-                or self._last_spark_key[0] != key
-                or (now_mono - self._last_spark_at) >= 0.10
-            )
-            if (hist_ver is None or spark_key != self._last_spark_key) and due:
-                self._cached_series = ctx.controller.sparkline_series(
+            if hist_ver is None or spark_key != self._last_spark_key:
+                self._cached_series = ctx.controller.sparkline_windows(
                     (key,), window_seconds=30.0, max_points=64
                 ).get(key, ())
                 self._last_spark_key = spark_key

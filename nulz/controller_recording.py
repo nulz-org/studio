@@ -506,6 +506,38 @@ class _ControllerRecordingMixin:
         lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
         return self.history.sparklines(keys, lo, hi, max_points=max_points)
 
+    def sparkline_windows(
+        self,
+        channel_keys,
+        t_start: float | None = None,
+        t_end: float | None = None,
+        *,
+        window_seconds: float = 30.0,
+        max_points: int = 64,
+    ):
+        """Return world-time-anchored ``SparklineData`` windows for ``channel_keys``."""
+        from tools.can_dashboard.events import SparklineData
+
+        keys = tuple(channel_keys)
+        if self.player is not None:
+            series = self.player.timeline.series
+            hi = self.player.position if t_end is None else float(t_end)
+            lo = (hi - window_seconds) if t_start is None else float(t_start)
+            if series is None:
+                empty = SparklineData((), (), lo, hi)
+                return {key: empty for key in keys}
+            return series.sparkline_windows(
+                keys,
+                lo,
+                hi,
+                virtual_engine=self.virtual_engine,
+                max_points=max_points,
+            )
+        latest = self.history.latest_time
+        hi = (0.0 if latest is None else latest) if t_end is None else float(t_end)
+        lo = (hi - window_seconds) if t_start is None else float(t_start)
+        return self.history.sparkline_windows(keys, lo, hi, max_points=max_points)
+
     def range_stats(
         self,
         channel_keys,

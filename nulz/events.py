@@ -52,6 +52,16 @@ class SeriesWindow:
     decimate_provider: object = field(default=None, compare=False, repr=False)
 
 
+@dataclass(frozen=True)
+class SparklineData:
+    """World-time-anchored sparkline samples over ``[t_start, t_end]``."""
+
+    times: tuple[float, ...]
+    values: tuple[float | None, ...]
+    t_start: float
+    t_end: float
+
+
 def compute_stats(values: Sequence[float | None]) -> ChannelStats:
     """Compute min, max, and mean over finite values in ``values``."""
     n = len(values)
@@ -639,6 +649,37 @@ class TimeSeriesBuffer:
                 out[key] = ()
             else:
                 out[key] = decimate_minmax_values(col_list[lo:hi], max_points)
+        return out
+
+    def sparkline_windows(
+        self,
+        channel_keys: Sequence[str],
+        t_start: float,
+        t_end: float,
+        *,
+        max_points: int = 64,
+    ) -> dict[str, SparklineData]:
+        """Return world-time-anchored sparklines over ``[t_start, t_end]``."""
+        empty = SparklineData((), (), t_start, t_end)
+        if not self._times or t_end <= t_start:
+            return {key: empty for key in channel_keys}
+        self._ensure_times_cache()
+        times_list = self._cached_times
+        lo = bisect_left(times_list, t_start)
+        hi = bisect_right(times_list, t_end)
+        if lo >= hi:
+            return {key: empty for key in channel_keys}
+        times_slice = times_list[lo:hi]
+        out: dict[str, SparklineData] = {}
+        for key in channel_keys:
+            col_list = self._col_list(key)
+            if col_list is None:
+                out[key] = empty
+            else:
+                dt, dv = decimate_minmax_anchored(
+                    times_slice, col_list[lo:hi], max_points, t_start, t_end
+                )
+                out[key] = SparklineData(dt, dv, t_start, t_end)
         return out
 
     def stats(

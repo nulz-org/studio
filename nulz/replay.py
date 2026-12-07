@@ -28,6 +28,7 @@ from tools.can_dashboard.events import (
     EventDetector,
     EventRecord,
     SeriesWindow,
+    SparklineData,
     _snap_bin_dt,
     compute_stats,
     decimate_minmax,
@@ -348,6 +349,28 @@ class ReplaySeries:
                 out[key] = ()
             else:
                 out[key] = decimate_minmax_values(col[lo:hi], max_points)
+        return out
+
+    def sparkline_windows(
+        self,
+        channel_keys,
+        t_start: float,
+        t_end: float,
+        *,
+        virtual_engine=None,
+        max_points: int = 64,
+    ) -> dict[str, SparklineData]:
+        """Return world-time-anchored sparklines using cached bin decimation."""
+        keys = tuple(channel_keys)
+        empty = SparklineData((), (), t_start, t_end)
+        if not len(self.times) or t_end <= t_start:
+            return {key: empty for key in keys}
+        out: dict[str, SparklineData] = {}
+        for key in keys:
+            dt, dv = self.decimate_anchored(
+                key, t_start, t_end, max_points, virtual_engine=virtual_engine
+            )
+            out[key] = SparklineData(dt, dv, t_start, t_end)
         return out
 
     def stats(
