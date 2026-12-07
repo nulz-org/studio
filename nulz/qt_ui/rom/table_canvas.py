@@ -131,7 +131,10 @@ class _RomTableCanvas(QWidget):
         if ax_desc:
             parts.append(textwrap.fill(ax_desc, width=64))
         if ax.address is not None:
-            parts.append(f"ROM 0x{ax.address:06X} \u00b7 {ax.length} breakpoints ({ax.storage_type})")
+            y_addr = f"ROM 0x{ax.address:06X}"
+            if ax.mirrors:
+                y_addr += " + " + ", ".join(f"0x{m:06X}" for m in ax.mirrors)
+            parts.append(f"{y_addr} \u00b7 {ax.length} breakpoints ({ax.storage_type})")
         else:
             parts.append(f"Static axis \u00b7 {ax.length} breakpoints")
         tracker = self._get_tracker()

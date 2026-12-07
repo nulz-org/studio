@@ -34,7 +34,7 @@ from tools.can_dashboard.mcp.protocol import ToolRegistry, ToolSpec
 from tools.can_dashboard.replay import ReplayError, load_timeline
 from tools.can_dashboard.rom import ops as rom_ops
 from tools.can_dashboard.rom.checksums import verify_checksums as verify_rom_checksums
-from tools.can_dashboard.rom.engine import RomSession
+from tools.can_dashboard.rom.engine import MirrorParityError, RomSession
 from tools.can_dashboard.virtuals import MAX_VIRTUAL_PARAMS, VirtualParam
 from tools.can_dashboard.workspace import (
     GRID_COLS,
@@ -1075,7 +1075,15 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
     # 9. rom_history_action
     def _rom_history_action(args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action", "")).strip()
-        valid = {"undo", "redo", "undo_short_term", "revert_cells", "revert_table", "revert_all"}
+        valid = {
+            "undo",
+            "redo",
+            "undo_short_term",
+            "revert_cells",
+            "revert_table",
+            "revert_all",
+            "resync_mirrors",
+        }
         if action not in valid:
             raise ValidationError(f"action must be one of {sorted(valid)}")
 
@@ -1108,6 +1116,10 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 changed = session.revert_table(table_id)
             elif action == "revert_all":
                 changed = session.revert_all()
+            elif action == "resync_mirrors":
+                synced = session.resync_mirrors(table_id=table_id)
+                changed = synced > 0
+                tx_label = f"Resynced {synced} mirrored region(s)" if synced else None
 
             if changed:
                 bridge.notify_rom_edited(
@@ -1123,6 +1135,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 "undo_depth": int(session.undo_depth),
                 "redo_depth": int(session.redo_depth),
                 "total_modified_cells": int(session.total_modified_cells()),
+                "mirror_mismatches": len(session.check_mirror_parity(source="current")),
             }
 
         return bridge.invoke(_run)
@@ -1161,7 +1174,12 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     hint + "Specify a new output_path or pass overwrite=True."
                 )
 
-            written = session.export_file(dest, recalculate_checksums=recalc)
+            try:
+                written = session.export_file(dest, recalculate_checksums=recalc)
+            except MirrorParityError as error:
+                raise ValidationError(
+                    f"{error} Call rom_history_action(action='resync_mirrors') before exporting."
+                ) from error
             payload = written.read_bytes()
             sha256_hex = hashlib.sha256(payload).hexdigest()
             md5_hex = hashlib.md5(payload).hexdigest()
@@ -2092,7 +2110,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
     registry.register(
         ToolSpec(
             name="rom_history_action",
-            description="Undo, redo, undo short-term changes, or revert selected cells, a table, or all ROM edits back to stock in memory.",
+            description="Undo, redo, undo short-term changes, revert selected cells, a table, or all ROM edits back to stock, or resync diverged synchronized mirror copies in memory.",
             input_schema={
                 "type": "object",
                 "required": ["action"],
@@ -2106,6 +2124,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                             "revert_cells",
                             "revert_table",
                             "revert_all",
+                            "resync_mirrors",
                         ],
                     },
                     "table_id": {"type": "string"},

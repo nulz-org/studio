@@ -386,6 +386,22 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
         assert not card_qh0.mirror_badge.isHidden()
         assert "2x Sync" in card_qh0.mirror_badge.text()
         assert "0x175C8" in card_qh0._mirror_help_text
+        assert qh0_tbl.y_axis is not None and qh0_tbl.y_axis.description
+        assert "Y Axis:" in card_qh0._table_help_text
+        assert qh0_tbl.y_axis.description[:24] in card_qh0._table_help_text
+        y_tip = card_qh0.table_canvas.y_axis_tooltip()
+        assert qh0_tbl.y_axis.description[:24] in y_tip
+        assert f"0x{qh0_tbl.y_axis.mirrors[0]:06X}" in y_tip
+
+        # AxisSetupDialog displays synced mirror address and axis description.
+        qh0_axis_dlg = AxisSetupDialog(
+            session, plugin.tracker, qh0_tbl.id, window.controller.catalog, parent=window
+        )
+        from PySide6.QtWidgets import QGroupBox
+
+        group_titles = [gb.title() for gb in qh0_axis_dlg.findChildren(QGroupBox)]
+        assert any("synced:" in title for title in group_titles)
+        qh0_axis_dlg.close()
 
         # Corrupt one mirror byte and verify RomInfoDialog surfaces divergence and resyncs it.
         session.working[qh0_tbl.mirrors[0]] ^= 0xFF

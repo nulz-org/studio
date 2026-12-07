@@ -1202,6 +1202,20 @@ class Rom3DWidgetCard(WidgetCardBase):
                 tbl_parts.extend(tbl.mirror_summary_lines())
             if tbl.description:
                 tbl_parts.append(textwrap.fill(tbl.description, width=64))
+            if tbl.y_axis is not None:
+                yax = tbl.y_axis
+                y_desc = getattr(yax, "description", "")
+                if yax.address is not None:
+                    y_addr = f"ROM 0x{yax.address:06X}"
+                    if yax.mirrors:
+                        y_addr += " + " + ", ".join(f"0x{m:06X}" for m in yax.mirrors)
+                else:
+                    y_addr = "Static axis"
+                y_unit = f" ({yax.scaling.units})" if yax.scaling.units else ""
+                y_line = f"Y Axis: {yax.name}{y_unit} \u00b7 {y_addr}"
+                if y_desc:
+                    y_line += "\n" + textwrap.fill(y_desc, width=64)
+                tbl_parts.append(y_line)
             self._table_help_text = "\n".join(tbl_parts)
             self._title_help_btn.setToolTip("")
             self._title_help_btn.setAccessibleDescription(self._table_help_text)
@@ -1245,7 +1259,10 @@ class Rom3DWidgetCard(WidgetCardBase):
                 if ax_desc:
                     x_parts.append(textwrap.fill(ax_desc, width=64))
                 if ax.address is not None:
-                    x_parts.append(f"ROM 0x{ax.address:06X} \u00b7 {ax.length} breakpoints ({ax.storage_type})")
+                    x_addr = f"ROM 0x{ax.address:06X}"
+                    if ax.mirrors:
+                        x_addr += " + " + ", ".join(f"0x{m:06X}" for m in ax.mirrors)
+                    x_parts.append(f"{x_addr} \u00b7 {ax.length} breakpoints ({ax.storage_type})")
                 else:
                     x_parts.append(f"Static axis \u00b7 {ax.length} breakpoints")
                 if tracker.session is session:

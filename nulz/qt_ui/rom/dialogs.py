@@ -341,9 +341,20 @@ class AxisSetupDialog(QDialog):
         ax = self._tbl.x_axis if axis == "x" else self._tbl.y_axis
         if ax is None:
             return None
-        addr_sfx = f" @ 0x{ax.address:06X}" if ax.address is not None else " (static)"
+        if ax.address is not None:
+            addr_sfx = f" @ 0x{ax.address:06X}"
+            if ax.mirrors:
+                mirrors_txt = ", ".join(f"0x{m:06X}" for m in ax.mirrors)
+                addr_sfx += f" (synced: {mirrors_txt})"
+        else:
+            addr_sfx = " (static)"
         box = QGroupBox(f"{axis.upper()} Axis: {ax.name} ({ax.scaling.units}){addr_sfx}", self)
         vbox = QVBoxLayout(box)
+        if ax.description:
+            desc_lbl = QLabel(ax.description, box)
+            desc_lbl.setWordWrap(True)
+            desc_lbl.setProperty("role", "muted")
+            vbox.addWidget(desc_lbl)
 
         table = QTableWidget(ax.length, 2, box)
         table.setHorizontalHeaderLabels(["Idx", "Value"])

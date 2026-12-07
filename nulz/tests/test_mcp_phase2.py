@@ -889,3 +889,141 @@ def test_mcp_batch_note_widget_and_compact_channels(tmp_path: Path) -> None:
     )
     assert batch2["count"] == 2
     assert batch2["results"][0]["title"] == "Updated Notes"
+
+
+def test_mcp_rom_mirror_parity_resync_and_axis_descriptions(tmp_path):
+    buf = bytearray(0x200)
+    # Primary table @ 0x20 (3x3 uint8), mirror @ 0x80
+    for i in range(9):
+        buf[0x20 + i] = 10 + i
+        buf[0x80 + i] = 10 + i
+    # Primary X axis @ 0x40 (3x uint16), mirror @ 0x90
+    for i, val in enumerate((1000, 2000, 3000)):
+        buf[0x40 + i * 2 : 0x42 + i * 2] = val.to_bytes(2, "big")
+        buf[0x90 + i * 2 : 0x92 + i * 2] = val.to_bytes(2, "big")
+    # Primary Y axis @ 0x50 (3x uint8), mirror @ 0xA0
+    for i, val in enumerate((20, 50, 80)):
+        buf[0x50 + i] = val
+        buf[0xA0 + i] = val
+
+    x_axis = AxisDef(
+        kind="rom",
+        name="RPM",
+        address=0x40,
+        storage_type="uint16",
+        endian="big",
+        length=3,
+        scaling=ScalingDef(units="rpm", expression="x", to_raw="x"),
+        static_values=None,
+        channel_key="rpm",
+        mirrors=(0x90,),
+        description="Engine speed breakpoints (RPM).",
+    )
+    y_axis = AxisDef(
+        kind="rom",
+        name="Load",
+        address=0x50,
+        storage_type="uint8",
+        endian="big",
+        length=3,
+        scaling=ScalingDef(units="%", expression="x", to_raw="x"),
+        static_values=None,
+        channel_key="calculated_load",
+        mirrors=(0xA0,),
+        description="Normalized engine load breakpoints (%).",
+    )
+    tbl = TableDef(
+        id="dbw_qh0",
+        type="3D",
+        name="Requested Torque Conversion by QH0",
+        category="Electronic Throttle Control",
+        description="DBW torque-to-airflow table",
+        address=0x20,
+        storage_type="uint8",
+        endian="big",
+        size_x=3,
+        size_y=3,
+        scaling=ScalingDef(units="Nm", expression="x", to_raw="x"),
+        x_axis=x_axis,
+        y_axis=y_axis,
+        mirrors=(0x80,),
+    )
+    rom_def = RomDefinition(
+        rom_id=RomIdDef(
+            xmlid="TESTM1",
+            internal_id_address=0,
+            internal_id_string="TESTM1",
+            make="Nissan",
+            model="Skyline",
+            submodel="VQ25HR",
+            memmodel="SH7058",
+            file_size=len(buf),
+        ),
+        checksum_layout=None,
+        tables=(tbl,),
+    )
+    rom_path = tmp_path / "mirrored_stock.bin"
+    rom_path.write_bytes(bytes(buf))
+    session = RomSession(rom_def, bytes(buf), source_path=rom_path)
+
+    ctrl = DashboardController(settings_path=tmp_path / "settings_m.json")
+    bridge = HeadlessWorkbenchBridge(
+        ctrl,
+        rom_session=session,
+        rom_tracker=RomLiveTracker(session),
+        artifacts_dir=tmp_path / "artifacts_m",
+    )
+    server = DashboardMcpServer(
+        bridge,
+        auth=AuthStore(config_dir=tmp_path / "cfg_m"),
+        port=0,
+        write_runtime_file=False,
+        auto_register_repo_proxies=False,
+    )
+
+    # Read tools surface mirrors, parity status, and axis descriptions.
+    info = _tool_json(server, "get_rom_info", {})
+    assert info["mirror_parity"] == {"in_sync": True, "mismatch_count": 0, "mismatches": []}
+
+    listing = _tool_json(server, "list_rom_tables", {})
+    assert listing["tables"][0]["has_mirrors"] is True
+    assert listing["tables"][0]["copy_count"] == 2
+
+    read_res = _tool_json(server, "read_rom_table", {"table_id": "dbw_qh0"})
+    assert read_res["table"]["mirrors"] == ["0x80"]
+    assert read_res["table"]["mirror_mismatches"] == []
+    assert read_res["x_axis"]["description"] == "Engine speed breakpoints (RPM)."
+    assert read_res["x_axis"]["mirrors"] == ["0x90"]
+    assert read_res["y_axis"]["description"] == "Normalized engine load breakpoints (%)."
+    assert read_res["y_axis"]["mirrors"] == ["0xA0"]
+
+    # Diverge mirror byte: get_rom_info/read_rom_table report it and export_rom_bin returns ValidationError.
+    session.working[0x80] ^= 0xFF
+    info_bad = _tool_json(server, "get_rom_info", {})
+    assert info_bad["mirror_parity"]["in_sync"] is False
+    assert info_bad["mirror_parity"]["mismatch_count"] == 1
+
+    read_bad = _tool_json(server, "read_rom_table", {"table_id": "dbw_qh0"})
+    assert len(read_bad["table"]["mirror_mismatches"]) == 1
+
+    exp_err = _call_tool(
+        server,
+        "export_rom_bin",
+        {"output_path": str(tmp_path / "blocked.bin")},
+    )
+    assert exp_err["isError"] is True
+    assert "resync_mirrors" in exp_err["content"][0]["text"]
+    assert not (tmp_path / "blocked.bin").exists()
+
+    # resync_mirrors restores parity in one transaction, allowing clean export.
+    resync = _tool_json(server, "rom_history_action", {"action": "resync_mirrors"})
+    assert resync["changed"] is True
+    assert resync["mirror_mismatches"] == 0
+
+    exp_ok = _tool_json(
+        server,
+        "export_rom_bin",
+        {"output_path": str(tmp_path / "synced.bin")},
+    )
+    assert exp_ok["exported"] is True
+    assert (tmp_path / "synced.bin").is_file()

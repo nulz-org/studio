@@ -1101,22 +1101,32 @@ def register_read_tools(
                 return {"loaded": False}
             info = _rom_summary(session)
             cs_report = session.verify_checksums()
-            info["checksums"] = {
-                "layout_key": cs_report.layout_key,
-                "all_ok": cs_report.valid,
-                "domains": [
-                    {
-                        "key": d.key,
-                        "kind": d.kind,
-                        "ok": d.valid,
-                        "stored": f"0x{d.stored:X}",
-                        "calculated": f"0x{d.calculated:X}",
-                        "retained": d.retained,
-                    }
-                    for d in cs_report.domains
-                ],
-            }
+            info["checksums"] = (
+                {
+                    "layout_key": cs_report.layout_key,
+                    "all_ok": cs_report.valid,
+                    "domains": [
+                        {
+                            "key": d.key,
+                            "kind": d.kind,
+                            "ok": d.valid,
+                            "stored": f"0x{d.stored:X}",
+                            "calculated": f"0x{d.calculated:X}",
+                            "retained": d.retained,
+                        }
+                        for d in cs_report.domains
+                    ],
+                }
+                if cs_report is not None
+                else None
+            )
             info["modified_tables"] = session.modified_table_counts()
+            mismatches = session.check_mirror_parity(source="current")
+            info["mirror_parity"] = {
+                "in_sync": not mismatches,
+                "mismatch_count": len(mismatches),
+                "mismatches": [m.describe() for m in mismatches],
+            }
             return info
 
         return bridge.invoke(_collect)
@@ -1170,6 +1180,8 @@ def register_read_tools(
                         "cols": tbl.cols,
                         "unit": tbl.scaling.units if tbl.scaling is not None else "",
                         "modified_cells": mod_n,
+                        "has_mirrors": bool(tbl.has_mirrors),
+                        "copy_count": int(tbl.copy_count),
                     })
                 return {
                     "rom_id": session.definition.rom_id.xmlid,
@@ -1291,6 +1303,11 @@ def register_read_tools(
                         "category": tbl.category,
                         "type": tbl.type,
                         "address": f"0x{tbl.address:X}",
+                        "mirrors": [f"0x{a:X}" for a in tbl.mirrors],
+                        "mirror_mismatches": [
+                            m.describe()
+                            for m in session.check_mirror_parity(table_id=table_id)
+                        ],
                         "rows": total_rows,
                         "cols": total_cols,
                         "unit": tbl.scaling.units if tbl.scaling is not None else "",
@@ -1302,11 +1319,15 @@ def register_read_tools(
                     "x_axis": {
                         "name": tbl.x_axis.name if tbl.x_axis is not None else None,
                         "unit": tbl.x_axis.scaling.units if (tbl.x_axis and tbl.x_axis.scaling) else "",
+                        "description": tbl.x_axis.description if tbl.x_axis is not None else "",
+                        "mirrors": [f"0x{a:X}" for a in tbl.x_axis.mirrors] if tbl.x_axis is not None else [],
                         "values": x_vals[c0:c1] if x_vals else [],
                     },
                     "y_axis": {
                         "name": tbl.y_axis.name if tbl.y_axis is not None else None,
                         "unit": tbl.y_axis.scaling.units if (tbl.y_axis and tbl.y_axis.scaling) else "",
+                        "description": tbl.y_axis.description if tbl.y_axis is not None else "",
+                        "mirrors": [f"0x{a:X}" for a in tbl.y_axis.mirrors] if tbl.y_axis is not None else [],
                         "values": y_vals[r0:r1] if y_vals else [],
                     },
                     "values": sliced,
