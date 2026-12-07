@@ -759,6 +759,32 @@ class QtWorkbenchShellTest(unittest.TestCase):
         canvas.deleteLater()
         self.app.processEvents()
 
+    def test_crisp_polyline_renders_opaque_and_translucent_at_hidpi(self) -> None:
+        from PySide6.QtCore import QPointF, Qt
+        from PySide6.QtGui import QColor, QPainter, QPixmap
+        from tools.can_dashboard.qt_ui.widgets.time_plot import _draw_crisp_polyline
+
+        pts = [QPointF(4.0, 20.0), QPointF(30.0, 10.0), QPointF(56.0, 22.0)]
+        for dpr, col in ((1.0, QColor("#00c8ff")), (2.0, QColor("#22dd44")), (2.0, QColor(255, 160, 0, 128))):
+            pm = QPixmap(int(64 * dpr), int(32 * dpr))
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(pm)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            _draw_crisp_polyline(painter, pts, col, 1.45, dpr)
+            # Single-point and empty inputs must be harmless no-ops.
+            _draw_crisp_polyline(painter, pts[:1], col, 1.45, dpr)
+            _draw_crisp_polyline(painter, [], col, 1.45, dpr)
+            painter.end()
+            img = pm.toImage()
+            lit = sum(
+                1
+                for x in range(img.width())
+                for y in range(img.height())
+                if img.pixelColor(x, y).alpha() > 0
+            )
+            self.assertGreater(lit, 20)
+
 
 if __name__ == "__main__":
     unittest.main()

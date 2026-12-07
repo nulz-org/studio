@@ -7,7 +7,7 @@ import math
 import time
 import zlib
 
-from PySide6.QtCore import QLineF, QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
@@ -19,7 +19,10 @@ from tools.can_dashboard.qt_ui.theme import (
     ThemeTokens,
     current_ui_scale,
 )
-from tools.can_dashboard.qt_ui.widgets.time_plot import _min_span_for_units
+from tools.can_dashboard.qt_ui.widgets.time_plot import (
+    _draw_crisp_polyline,
+    _min_span_for_units,
+)
 from tools.can_dashboard.workspace import WidgetSpec
 
 
@@ -236,9 +239,9 @@ class _NumberScaleCanvas(QWidget):
             bar_y = h - bar_h - max(5.0, h * 0.10)
             self._paint_scale(painter, QRectF(pad_x, bar_y, max(16.0, w - 2 * pad_x), bar_h))
         elif self._show_sparkline and h >= 36:
-            spark_top = max(top_h, baseline_y + 3.0)
-            spark_h = max(10.0, h - spark_top - 3.0)
-            self._paint_sparkline(painter, QRectF(3.0, spark_top, max(12.0, w - 6.0), spark_h))
+            spark_top = float(int(math.ceil(max(top_h, baseline_y + 3.0))))
+            spark_h = max(10.0, float(int(h - spark_top - 3.0)))
+            self._paint_sparkline(painter, QRectF(3.0, spark_top, max(12.0, float(w - 6)), spark_h))
         painter.end()
 
     def _resolve_spark_bounds(self, lo: float, hi: float) -> tuple[float, float]:
@@ -337,49 +340,40 @@ class _NumberScaleCanvas(QWidget):
                 span = (b_hi - b_lo) if b_hi > b_lo else 1.0
                 stroke = 1.5 if self.height() >= 100 else 1.3
                 sp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                pen = QPen(QColor(t.red) if self._alert_active else self._color, stroke)
-                pen.setCapStyle(Qt.PenCapStyle.SquareCap)
-                sp.setPen(pen)
+                spark_col = QColor(t.red) if self._alert_active else self._color
                 inv_span = max(1.0, ah - 3.0) / span
                 bottom = ah - 1.5
-                lines: list[QLineF] = []
-                append_line = lines.append
-                prev_x = 0.0
-                prev_y = 0.0
-                has_prev = False
+                run: list[QPointF] = []
+                append_pt = run.append
                 if is_timed and series.t_end > series.t_start:
                     t0 = series.t_start
                     inv_dt = aw / (series.t_end - t0)
                     for ts, val in zip(series.times, vals):
                         if val is None or val != val:
-                            has_prev = False
+                            if len(run) >= 2:
+                                _draw_crisp_polyline(sp, run, spark_col, stroke, dpr)
+                            run.clear()
                             continue
                         dx = (ts - t0) * inv_dt
                         px = 0.0 if dx < 0.0 else (aw if dx > aw else dx)
                         dy = (val - b_lo) * inv_span
                         py = bottom - (0.0 if dy < 0.0 else (ah - 3.0 if dy > ah - 3.0 else dy))
-                        if has_prev:
-                            append_line(QLineF(prev_x, prev_y, px, py))
-                        prev_x = px
-                        prev_y = py
-                        has_prev = True
+                        append_pt(QPointF(px, py))
                 else:
                     n = len(vals)
                     inv_n = aw / max(1, n - 1)
                     for idx, val in enumerate(vals):
                         if val is None or val != val:
-                            has_prev = False
+                            if len(run) >= 2:
+                                _draw_crisp_polyline(sp, run, spark_col, stroke, dpr)
+                            run.clear()
                             continue
                         px = idx * inv_n
                         dy = (val - b_lo) * inv_span
                         py = bottom - (0.0 if dy < 0.0 else (ah - 3.0 if dy > ah - 3.0 else dy))
-                        if has_prev:
-                            append_line(QLineF(prev_x, prev_y, px, py))
-                        prev_x = px
-                        prev_y = py
-                        has_prev = True
-                if lines:
-                    sp.drawLines(lines)
+                        append_pt(QPointF(px, py))
+                if len(run) >= 2:
+                    _draw_crisp_polyline(sp, run, spark_col, stroke, dpr)
             sp.end()
             self._spark_pixmap = pm
             self._spark_key = s_key
@@ -501,7 +495,7 @@ class NumberWidgetCard(WidgetCardBase):
             spark_key = (key, hist_ver, replay_pos, ctx.replay_active)
             if hist_ver is None or spark_key != self._last_spark_key:
                 self._cached_series = ctx.controller.sparkline_windows(
-                    (key,), window_seconds=30.0, max_points=64
+                    (key,), window_seconds=30.0, max_points=128
                 ).get(key, ())
                 self._last_spark_key = spark_key
                 self._last_spark_at = now_mono

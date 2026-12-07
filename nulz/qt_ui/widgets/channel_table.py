@@ -8,7 +8,7 @@ import re
 import time
 import zlib
 
-from PySide6.QtCore import QLineF, QPoint, QPointF, QRectF, Qt
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
@@ -31,6 +31,7 @@ from tools.can_dashboard.qt_ui.theme import (
     current_ui_scale,
     scaled_px,
 )
+from tools.can_dashboard.qt_ui.widgets.time_plot import _draw_crisp_polyline
 from tools.can_dashboard.workspace import WidgetSpec
 
 SPARKLINE_ROLE = Qt.ItemDataRole.UserRole + 10
@@ -149,49 +150,40 @@ class _SignalRowDelegate(QStyledItemDelegate):
                 if srect.width() > 4 and srect.height() > 4:
                     painter.save()
                     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                    pen = QPen(qcol, 1.3)
-                    pen.setCapStyle(Qt.PenCapStyle.SquareCap)
-                    painter.setPen(pen)
+                    dpr = max(1.0, float(painter.device().devicePixelRatioF()))
                     inv_span = srect.height() / span
                     left = srect.left()
                     sw = srect.width()
                     bottom = srect.bottom()
-                    lines: list[QLineF] = []
-                    append_line = lines.append
-                    prev_x = 0.0
-                    prev_y = 0.0
-                    has_prev = False
+                    run: list[QPointF] = []
+                    append_pt = run.append
                     if isinstance(series, SparklineData) and series.t_end > series.t_start:
                         t0 = series.t_start
                         inv_dt = sw / (series.t_end - t0)
                         for ts, val in zip(series.times, series.values):
                             if val is None or val != val:
-                                has_prev = False
+                                if len(run) >= 2:
+                                    _draw_crisp_polyline(painter, run, qcol, 1.3, dpr)
+                                run.clear()
                                 continue
                             dx = (ts - t0) * inv_dt
                             px = left + (0.0 if dx < 0.0 else (sw if dx > sw else dx))
                             py = bottom - (val - lo) * inv_span
-                            if has_prev:
-                                append_line(QLineF(prev_x, prev_y, px, py))
-                            prev_x = px
-                            prev_y = py
-                            has_prev = True
+                            append_pt(QPointF(px, py))
                     else:
                         vals = series.values if isinstance(series, SparklineData) else series
                         inv_n = sw / max(1, len(vals) - 1)
                         for idx, val in enumerate(vals):
                             if val is None or val != val:
-                                has_prev = False
+                                if len(run) >= 2:
+                                    _draw_crisp_polyline(painter, run, qcol, 1.3, dpr)
+                                run.clear()
                                 continue
                             px = left + idx * inv_n
                             py = bottom - (val - lo) * inv_span
-                            if has_prev:
-                                append_line(QLineF(prev_x, prev_y, px, py))
-                            prev_x = px
-                            prev_y = py
-                            has_prev = True
-                    if lines:
-                        painter.drawLines(lines)
+                            append_pt(QPointF(px, py))
+                    if len(run) >= 2:
+                        _draw_crisp_polyline(painter, run, qcol, 1.3, dpr)
                     painter.restore()
 
 

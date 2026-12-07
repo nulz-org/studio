@@ -8,8 +8,8 @@ from functools import lru_cache
 import math
 import time
 
-from PySide6.QtCore import QLineF, QPoint, QPointF, QRect, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QMouseEvent, QPainter, QPen, QPixmap
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QMouseEvent, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
 from tools.can_dashboard.channels import parse_numeric
@@ -41,6 +41,54 @@ def _mono_font(px: int, *, bold: bool = False) -> QFont:
     font.setPixelSize(max(8, int(px)))
     font.setWeight(QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
     return font
+
+
+def _draw_crisp_polyline(
+    painter: QPainter,
+    pts: list[QPointF],
+    color: QColor,
+    width: float,
+    dpr: float,
+) -> None:
+    """Draw a smooth antialiased polyline using Qt's fast cosmetic 1px rasterizer.
+
+    Non-cosmetic thick QPolygonF strokes trigger Qt's QStroker span-buffer
+    bottleneck at DPR=2, while per-segment drawLines(SquareCap) introduces
+    protruding corner artifacts at every vertex. Four centered subpixel passes
+    of a 1px cosmetic antialiased polyline bypass QStroker completely while
+    delivering uniform Retina stroke weight with zero joint artifacts.
+    """
+    n = len(pts)
+    if n < 2:
+        return
+    poly = QPolygonF(pts)
+    if color.alpha() < 255 or width <= 1.0 / max(1.0, dpr):
+        pen = QPen(color, width)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.drawPolyline(poly)
+        return
+    pen = QPen(color, 1.0)
+    pen.setCosmetic(True)
+    painter.setPen(pen)
+    eff_dpr = max(1.0, float(dpr))
+    d_phys = min(1.0, max(0.0, width * eff_dpr - 1.0))
+    if d_phys <= 0.05:
+        painter.drawPolyline(poly)
+        return
+    d = d_phys / eff_dpr
+    h = d * 0.5
+    painter.save()
+    painter.translate(-h, -h)
+    painter.drawPolyline(poly)
+    painter.translate(d, 0.0)
+    painter.drawPolyline(poly)
+    painter.translate(0.0, d)
+    painter.drawPolyline(poly)
+    painter.translate(-d, 0.0)
+    painter.drawPolyline(poly)
+    painter.restore()
 
 
 @lru_cache(maxsize=64)
@@ -595,6 +643,7 @@ class _TimePlotCanvas(QWidget):
         t0_win: float,
         inv_dt: float,
         cyan_col: QColor,
+        dpr: float,
         *,
         dirty_t_start: float | None = None,
     ) -> None:
@@ -635,30 +684,23 @@ class _TimePlotCanvas(QWidget):
             else:
                 start_i = 0
 
-            lines: list[QLineF] = []
-            append_line = lines.append
-            prev_x = 0.0
-            prev_y = 0.0
-            has_prev = False
+            trace_col = self._colors.get(key, cyan_col)
+            run: list[QPointF] = []
+            append_pt = run.append
             for idx in range(start_i, n_pts):
                 val = dec_v[idx]
                 if val is None or val != val:
-                    has_prev = False
+                    if len(run) >= 2:
+                        _draw_crisp_polyline(painter, run, trace_col, 1.45, dpr)
+                    run.clear()
                     continue
                 dx = (dec_t[idx] - t0_win) * inv_dt
                 px = p_left + (0.0 if dx < 0.0 else (p_w if dx > p_w else dx))
                 dy = (val - lo) * inv_span
                 py = p_bottom - (0.0 if dy < 0.0 else (p_h if dy > p_h else dy))
-                if has_prev:
-                    append_line(QLineF(prev_x, prev_y, px, py))
-                prev_x = px
-                prev_y = py
-                has_prev = True
-            if lines:
-                trace_pen = QPen(self._colors.get(key, cyan_col), 1.45)
-                trace_pen.setCapStyle(Qt.PenCapStyle.SquareCap)
-                painter.setPen(trace_pen)
-                painter.drawLines(lines)
+                append_pt(QPointF(px, py))
+            if len(run) >= 2:
+                _draw_crisp_polyline(painter, run, trace_col, 1.45, dpr)
 
     def _ensure_traces_pixmap(
         self,
@@ -711,7 +753,7 @@ class _TimePlotCanvas(QWidget):
             self._traces_t_end = None
 
         cyan_col = QColor(t.cyan)
-        max_pts = max(32, min(420, int(p_w * 0.5)))
+        max_pts = max(32, min(640, int(p_w * 0.7)))
 
         # Incremental horizontal scroll-blit fast path during continuous streaming/playback.
         if (
@@ -759,6 +801,7 @@ class _TimePlotCanvas(QWidget):
                         new_t_start,
                         inv_dt,
                         cyan_col,
+                        dpr,
                         dirty_t_start=dirty_t_start,
                     )
                     painter.restore()
@@ -766,7 +809,7 @@ class _TimePlotCanvas(QWidget):
                 self._traces_t_end = new_t_end
                 return pm
 
-        # Full redraw using fast drawLines (SquareCap) without QStroker polyline overhead.
+        # Full redraw using multi-pass cosmetic antialiased polylines (crisp Retina quality without QStroker blowup).
         pm.fill(Qt.GlobalColor.transparent)
         if win is not None and window_span > 0.0:
             painter = QPainter(pm)
@@ -796,6 +839,7 @@ class _TimePlotCanvas(QWidget):
                     win.t_start,
                     inv_dt,
                     cyan_col,
+                    dpr,
                 )
                 painter.restore()
             painter.end()
@@ -836,14 +880,7 @@ class _TimePlotCanvas(QWidget):
         )
         traces_pm = self._ensure_traces_pixmap(w, h, dpr, pane_rects, pane_bounds_list)
         painter.drawPixmap(0, 0, bg_pm)
-        if pane_rects:
-            tr_top = pane_rects[0].top()
-            tr_bot = pane_rects[-1].bottom()
-            tr_rect = QRectF(left_pad, tr_top, max(1.0, pane_rects[0].width()), max(1.0, tr_bot - tr_top))
-            src_rect = QRectF(tr_rect.left() * dpr, tr_rect.top() * dpr, tr_rect.width() * dpr, tr_rect.height() * dpr)
-            painter.drawPixmap(tr_rect, traces_pm, src_rect)
-        else:
-            painter.drawPixmap(0, 0, traces_pm)
+        painter.drawPixmap(0, 0, traces_pm)
 
         # Lightweight live legend readouts (drawn on top so changing numbers never dirty traces).
         leg_px = scaled_px(11)
