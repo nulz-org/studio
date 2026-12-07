@@ -626,6 +626,82 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win.deleteLater()
                 self.app.processEvents()
 
+    def test_time_plot_incremental_scroll_and_bg_cache(self) -> None:
+        from array import array
+        from PySide6.QtGui import QColor
+        from tools.can_dashboard.events import SeriesWindow
+        from tools.can_dashboard.qt_ui.widgets.time_plot import _TimePlotCanvas
+
+        canvas = _TimePlotCanvas()
+        canvas.resize(800, 320)
+        canvas.show()
+        self.app.processEvents()
+
+        def make_win(t_end: float) -> SeriesWindow:
+            t_start = t_end - 30.0
+            n = 300
+            dt = 30.0 / n
+            times = array("d", (t_start + i * dt for i in range(n + 1)))
+            vals = array("f", (14.5 + 0.4 * ((i % 10) / 10.0) for i in range(n + 1)))
+            return SeriesWindow(
+                times=times,
+                series={"afr": vals},
+                t_start=t_start,
+                t_end=t_end,
+                gaps=(),
+            )
+
+        kwargs = dict(
+            panes=(("afr",),),
+            colors={"afr": QColor("#38bdf8")},
+            labels={"afr": "AFR"},
+            units={"afr": "AFR"},
+            digits={"afr": 2},
+            inactive={},
+            thresholds={},
+            y_mode="auto",
+            replay_active=True,
+            replay_pos=100.0,
+        )
+
+        # Initial full render populates bg and traces pixmaps.
+        canvas.set_state(window=make_win(100.0), latest={"afr": "14.50"}, **kwargs)
+        canvas.grab()
+        self.assertIsNotNone(canvas._bg_pixmap)
+        self.assertIsNotNone(canvas._traces_pixmap)
+        bg_id_before = id(canvas._bg_pixmap)
+        first_t_end = canvas._traces_t_end
+        self.assertAlmostEqual(first_t_end, 100.0, places=4)
+
+        # Small forward shift uses incremental scroll path without rebuilding background.
+        scroll_calls = [0]
+        full_calls = [0]
+        orig_draw = canvas._draw_pane_traces
+
+        def spy_draw(*args, **kw):
+            if kw.get("dirty_t_start") is not None:
+                scroll_calls[0] += 1
+            else:
+                full_calls[0] += 1
+            return orig_draw(*args, **kw)
+
+        canvas._draw_pane_traces = spy_draw
+        canvas.set_state(window=make_win(100.2), latest={"afr": "14.60"}, **kwargs)
+        canvas.grab()
+        self.assertEqual(id(canvas._bg_pixmap), bg_id_before)
+        self.assertEqual(scroll_calls[0], 1)
+        self.assertEqual(full_calls[0], 0)
+        self.assertGreater(canvas._traces_t_end, first_t_end)
+
+        # Backward seek falls back cleanly to a full redraw.
+        canvas.set_state(window=make_win(80.0), latest={"afr": "14.50"}, **kwargs)
+        canvas.grab()
+        self.assertEqual(full_calls[0], 1)
+        self.assertAlmostEqual(canvas._traces_t_end, 80.0, places=4)
+        canvas.close()
+        canvas.deleteLater()
+        self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

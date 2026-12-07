@@ -230,7 +230,7 @@ class DashboardMainWindow(QMainWindow):
 
         # Adaptive UI paint timer: full ui_rate when streaming/playing, 4 Hz when idle.
         self._active_paint_interval_ms = max(
-            16, round(1000 / max(1, int(self.controller.settings.ui_rate)))
+            16, 1000 // max(1, int(self.controller.settings.ui_rate))
         )
         self._last_widget_paint_sig: tuple | None = None
         self._paint_timer = QTimer(self)
@@ -756,7 +756,7 @@ class DashboardMainWindow(QMainWindow):
             div.setFixedSize(1, scaled_px(15))
 
     def _apply_ui_rate(self, rate_hz: int) -> None:
-        self._active_paint_interval_ms = max(16, round(1000 / max(1, int(rate_hz))))
+        self._active_paint_interval_ms = max(16, 1000 // max(1, int(rate_hz)))
         if self._paint_timer.interval() < 200:
             self._paint_timer.setInterval(self._active_paint_interval_ms)
 
@@ -866,8 +866,22 @@ class DashboardMainWindow(QMainWindow):
         else:
             target_paint_ms = 250
         target_pump_ms = 15 if want_fast else (25 if loading_replay else 80)
+        paint_timer_type = (
+            Qt.TimerType.PreciseTimer
+            if (want_fast and not bg_window and target_paint_ms <= 20)
+            else Qt.TimerType.CoarseTimer
+        )
+        pump_timer_type = (
+            Qt.TimerType.PreciseTimer
+            if (want_fast and not bg_window)
+            else Qt.TimerType.CoarseTimer
+        )
+        if self._paint_timer.timerType() != paint_timer_type:
+            self._paint_timer.setTimerType(paint_timer_type)
         if self._paint_timer.interval() != target_paint_ms:
             self._paint_timer.setInterval(target_paint_ms)
+        if self._pump_timer.timerType() != pump_timer_type:
+            self._pump_timer.setTimerType(pump_timer_type)
         if self._pump_timer.interval() != target_pump_ms:
             self._pump_timer.setInterval(target_pump_ms)
 
