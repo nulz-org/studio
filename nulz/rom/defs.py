@@ -169,6 +169,7 @@ class AxisDef:
     logparam: str | None = None
     channel_key: str | None = None
     mirrors: tuple[int, ...] = ()
+    description: str = ""
 
     @property
     def is_editable(self) -> bool:
@@ -477,6 +478,7 @@ def _parse_axis_dict(raw: dict[str, Any] | None) -> AxisDef | None:
         logparam=raw.get("logparam"),
         channel_key=raw.get("channel_key"),
         mirrors=mirrors,
+        description=str(raw.get("description") or ""),
     )
 
 
