@@ -95,6 +95,7 @@ class WorkspaceGridCanvas(QWidget):
     plot_seek_requested = Signal(float)
     add_widget_requested = Signal()
     selection_changed = Signal(object)
+    viewport_scrolled = Signal()
 
     def __init__(
         self,
@@ -130,6 +131,11 @@ class WorkspaceGridCanvas(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._open_canvas_menu)
+        self._scroll_area.verticalScrollBar().valueChanged.connect(self._on_scroll_changed)
+        self._scroll_area.horizontalScrollBar().valueChanged.connect(self._on_scroll_changed)
+
+    def _on_scroll_changed(self, _value: int) -> None:
+        self.viewport_scrolled.emit()
 
     @property
     def cols(self) -> int:
@@ -263,8 +269,27 @@ class WorkspaceGridCanvas(QWidget):
     def all_cards(self) -> tuple[WidgetCardBase, ...]:
         return (*self._cards.values(), *self._cached_cards.values())
 
-    def refresh_all(self, ctx: WidgetRenderContext) -> None:
+    def visible_viewport_rect(self, margin_y: int = 80, margin_x: int = 40) -> QRect | None:
+        """Return the currently visible canvas rectangle in canvas coordinates, or None if unshown."""
+        if not self.isVisible():
+            return None
+        vp = self._scroll_area.viewport()
+        if vp is None or vp.width() <= 0 or vp.height() <= 0:
+            return None
+        sx = self._scroll_area.horizontalScrollBar().value()
+        sy = self._scroll_area.verticalScrollBar().value()
+        return QRect(
+            sx - margin_x,
+            sy - margin_y,
+            vp.width() + 2 * margin_x,
+            vp.height() + 2 * margin_y,
+        )
+
+    def refresh_all(self, ctx: WidgetRenderContext, *, visible_only: bool = True) -> None:
+        vis_rect = self.visible_viewport_rect() if visible_only else None
         for card in self._cards.values():
+            if vis_rect is not None and not card.geometry().intersects(vis_rect):
+                continue
             if card.is_collapsed:
                 card.set_alert_active(card.evaluate_alerts(ctx))
                 continue

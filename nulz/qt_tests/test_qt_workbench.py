@@ -540,6 +540,92 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win.deleteLater()
                 self.app.processEvents()
 
+    def test_replay_loading_bar_cancel_and_viewport_culling_on_scroll(self):
+        from tools.can_dashboard.replay import ReplayProgress
+        from tools.can_dashboard.workspace import TabSpec
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            win = DashboardMainWindow(_make_plan(settings_path))
+            try:
+                w_top = WidgetSpec(
+                    id="w-top",
+                    type="instrument",
+                    title="RPM",
+                    ids=("rpm",),
+                    x=0,
+                    y=0,
+                    w=8,
+                    h=4,
+                )
+                w_far = WidgetSpec(
+                    id="w-far",
+                    type="instrument",
+                    title="Coolant",
+                    ids=("coolant",),
+                    x=0,
+                    y=120,
+                    w=8,
+                    h=4,
+                )
+                ws = Workspace(
+                    version=win.workspace.version,
+                    tabs=(TabSpec(id="tab-tall", name="Tall", widgets=(w_top, w_far)),),
+                    active_tab_id="tab-tall",
+                    virtuals=(),
+                    colors={},
+                    color_mode=win.workspace.color_mode,
+                )
+                win.commit_workspace(ws)
+                win.resize(1100, 640)
+                win.show()
+                self.app.processEvents()
+
+                # Viewport culling skips off-screen cards at y=120 while refreshing visible cards.
+                top_card = win.workspace_area.canvas.card("w-top")
+                far_card = win.workspace_area.canvas.card("w-far")
+                top_calls = [0]
+                far_calls = [0]
+                orig_top = top_card.refresh
+                orig_far = far_card.refresh
+                top_card.refresh = lambda ctx: (top_calls.__setitem__(0, top_calls[0] + 1), orig_top(ctx))[1]
+                far_card.refresh = lambda ctx: (far_calls.__setitem__(0, far_calls[0] + 1), orig_far(ctx))[1]
+
+                win._paint_active_widgets()
+                self.assertEqual(top_calls[0], 1)
+                self.assertEqual(far_calls[0], 0)
+
+                # Scrolling down brings w-far into view and triggers refresh.
+                vbar = win.workspace_area.scroll.verticalScrollBar()
+                vbar.setValue(far_card.y())
+                self.app.processEvents()
+                self.assertGreaterEqual(far_calls[0], 1)
+
+                # Non-blocking ReplayTransportBar loading progress + Cancel button.
+                win.controller.replay_loading = ReplayProgress(
+                    filename="big.trc",
+                    stage="reading",
+                    fraction=0.42,
+                    detail="Reading TRC (102.0 / 243.6 MB)...",
+                    started_at=win.controller.clock.monotonic() - 2.0,
+                )
+                win._paint_tick()
+                self.app.processEvents()
+                self.assertTrue(win.replay_bar.isVisible())
+                self.assertTrue(win.replay_bar._loading_row.isVisible())
+                self.assertIn("42%", win.replay_bar.load_eta_label.text())
+                self.assertIn("LOADING", win.source_badge.text())
+
+                win.replay_bar.cancel_load_btn.click()
+                self.app.processEvents()
+                self.assertIsNone(win.controller.replay_loading)
+                win._paint_tick()
+                self.assertFalse(win.replay_bar.isVisible())
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,9 +10,10 @@ post-hoc marker renames without mutating raw trace files.
 
 from __future__ import annotations
 
+from array import array
 from bisect import bisect_left, bisect_right
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import math
 import os
@@ -48,10 +49,18 @@ class SeriesWindow:
     gaps: tuple[tuple[float, float], ...]
     t_start: float
     t_end: float
+    decimate_provider: object = field(default=None, compare=False, repr=False)
 
 
 def compute_stats(values: Sequence[float | None]) -> ChannelStats:
     """Compute min, max, and mean over finite values in ``values``."""
+    n = len(values)
+    if n == 0:
+        return ChannelStats(None, None, None, 0)
+    if isinstance(values, array):
+        total = sum(values)
+        if math.isfinite(total):
+            return ChannelStats(min(values), max(values), total / n, n)
     inf = math.inf
     neg_inf = -math.inf
     minimum = inf
@@ -96,7 +105,7 @@ def decimate_minmax_values(
         max_val = neg_inf
         for idx in range(start, end):
             val = values[idx]
-            if val is None:
+            if val is None or val != val:
                 continue
             if val < min_val and val != neg_inf:
                 min_val = val
@@ -130,6 +139,86 @@ def _snap_bin_dt(raw_dt: float) -> float:
     return 10.0 * base
 
 
+def decimate_minmax_by_bin(
+    times: Sequence[float],
+    values: Sequence[float | None],
+    bin_dt: float,
+) -> tuple[array, tuple[float | None, ...]]:
+    """Precompute world-time-anchored min/max buckets across an entire series."""
+    n = len(times)
+    if n == 0:
+        return array("d"), ()
+    inv_bin = 1.0 / bin_dt
+    out_t = array("d")
+    out_v: list[float | None] = []
+    out_t_append = out_t.append
+    out_v_append = out_v.append
+    inf = math.inf
+    neg_inf = -math.inf
+    non_neg = times[0] >= 0.0
+    floor = math.floor
+
+    cur_bin = int(times[0] * inv_bin) if non_neg else floor(times[0] * inv_bin)
+    bin_first_idx = 0
+    min_idx = -1
+    max_idx = -1
+    min_val = inf
+    max_val = neg_inf
+
+    for idx in range(n):
+        t_val = times[idx]
+        b = int(t_val * inv_bin) if non_neg else floor(t_val * inv_bin)
+        if b != cur_bin:
+            if min_idx < 0:
+                out_t_append(times[bin_first_idx])
+                out_v_append(None)
+            elif min_idx == max_idx:
+                out_t_append(times[min_idx])
+                out_v_append(min_val)
+            elif min_idx < max_idx:
+                out_t_append(times[min_idx])
+                out_v_append(min_val)
+                out_t_append(times[max_idx])
+                out_v_append(max_val)
+            else:
+                out_t_append(times[max_idx])
+                out_v_append(max_val)
+                out_t_append(times[min_idx])
+                out_v_append(min_val)
+            cur_bin = b
+            bin_first_idx = idx
+            min_idx = -1
+            max_idx = -1
+            min_val = inf
+            max_val = neg_inf
+        val = values[idx]
+        if val is None or val != val:
+            continue
+        if val < min_val and val != neg_inf:
+            min_val = val
+            min_idx = idx
+        if val > max_val and val != inf:
+            max_val = val
+            max_idx = idx
+    if min_idx < 0:
+        out_t_append(times[bin_first_idx])
+        out_v_append(None)
+    elif min_idx == max_idx:
+        out_t_append(times[min_idx])
+        out_v_append(min_val)
+    elif min_idx < max_idx:
+        out_t_append(times[min_idx])
+        out_v_append(min_val)
+        out_t_append(times[max_idx])
+        out_v_append(max_val)
+    else:
+        out_t_append(times[max_idx])
+        out_v_append(max_val)
+        out_t_append(times[min_idx])
+        out_v_append(min_val)
+    return out_t, tuple(out_v)
+
+
 def decimate_minmax_anchored(
     times: Sequence[float],
     values: Sequence[float | None],
@@ -160,37 +249,36 @@ def decimate_minmax_anchored(
     out_v_append = out_v.append
     inf = math.inf
     neg_inf = -math.inf
+    non_neg = times[0] >= 0.0
+    floor = math.floor
 
-    cur_bin = math.floor(times[0] * inv_bin)
+    cur_bin = int(times[0] * inv_bin) if non_neg else floor(times[0] * inv_bin)
     bin_first_idx = 0
     min_idx = -1
     max_idx = -1
     min_val = inf
     max_val = neg_inf
 
-    def _flush() -> None:
-        if min_idx < 0:
-            out_t_append(times[bin_first_idx])
-            out_v_append(None)
-        elif min_idx == max_idx:
-            out_t_append(times[min_idx])
-            out_v_append(min_val)
-        elif min_idx < max_idx:
-            out_t_append(times[min_idx])
-            out_v_append(min_val)
-            out_t_append(times[max_idx])
-            out_v_append(max_val)
-        else:
-            out_t_append(times[max_idx])
-            out_v_append(max_val)
-            out_t_append(times[min_idx])
-            out_v_append(min_val)
-
     for idx in range(n):
         t_val = times[idx]
-        b = math.floor(t_val * inv_bin)
+        b = int(t_val * inv_bin) if non_neg else floor(t_val * inv_bin)
         if b != cur_bin:
-            _flush()
+            if min_idx < 0:
+                out_t_append(times[bin_first_idx])
+                out_v_append(None)
+            elif min_idx == max_idx:
+                out_t_append(times[min_idx])
+                out_v_append(min_val)
+            elif min_idx < max_idx:
+                out_t_append(times[min_idx])
+                out_v_append(min_val)
+                out_t_append(times[max_idx])
+                out_v_append(max_val)
+            else:
+                out_t_append(times[max_idx])
+                out_v_append(max_val)
+                out_t_append(times[min_idx])
+                out_v_append(min_val)
             cur_bin = b
             bin_first_idx = idx
             min_idx = -1
@@ -206,7 +294,22 @@ def decimate_minmax_anchored(
         if val > max_val and val != inf:
             max_val = val
             max_idx = idx
-    _flush()
+    if min_idx < 0:
+        out_t_append(times[bin_first_idx])
+        out_v_append(None)
+    elif min_idx == max_idx:
+        out_t_append(times[min_idx])
+        out_v_append(min_val)
+    elif min_idx < max_idx:
+        out_t_append(times[min_idx])
+        out_v_append(min_val)
+        out_t_append(times[max_idx])
+        out_v_append(max_val)
+    else:
+        out_t_append(times[max_idx])
+        out_v_append(max_val)
+        out_t_append(times[min_idx])
+        out_v_append(min_val)
     return tuple(out_t), tuple(out_v)
 
 
@@ -243,7 +346,7 @@ def decimate_minmax(
         max_val = neg_inf
         for idx in range(start, end):
             val = values[idx]
-            if val is None:
+            if val is None or val != val:
                 continue
             if val < min_val and val != neg_inf:
                 min_val = val

@@ -413,8 +413,9 @@ class NumberWidgetCard(WidgetCardBase):
                 or (now_mono - self._last_spark_at) >= 0.10
             )
             if (hist_ver is None or spark_key != self._last_spark_key) and due:
-                win = ctx.controller.series_window((key,), window_seconds=30.0, max_points=64)
-                self._cached_series = win.series.get(key, ())
+                self._cached_series = ctx.controller.sparkline_series(
+                    (key,), window_seconds=30.0, max_points=64
+                ).get(key, ())
                 self._last_spark_key = spark_key
                 self._last_spark_at = now_mono
             series = self._cached_series

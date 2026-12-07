@@ -359,6 +359,7 @@ class DashboardMainWindow(QMainWindow):
         self.replay_bar.events_clicked.connect(self.open_events_dialog)
         self.replay_bar.export_clicked.connect(self.open_export_loop_dialog)
         self.replay_bar.open_file_clicked.connect(self.open_replay_file_dialog)
+        self.replay_bar.cancel_load_clicked.connect(self.controller.cancel_replay_load)
         main_layout.addWidget(self.replay_bar)
 
         # Signal-nav tab strip spans full width above the left docks + grid (matches prototype).
@@ -405,6 +406,8 @@ class DashboardMainWindow(QMainWindow):
         canvas.color_pick_requested.connect(self.open_channel_color_picker)
         canvas.plot_seek_requested.connect(self._on_replay_seek)
         canvas.add_widget_requested.connect(lambda: self.open_widget_editor(None))
+        canvas.viewport_scrolled.connect(self._schedule_scroll_refresh)
+        self._scroll_refresh_pending = False
 
         self.dock_host = DockHost(
             self.workspace_area,
@@ -845,8 +848,9 @@ class DashboardMainWindow(QMainWindow):
         self._sync_chrome(view, now)
 
         in_replay = self.controller.player is not None
+        loading_replay = self.controller.replay_loading is not None
         replay_playing = bool(in_replay and self.controller.player.playing)
-        want_fast = (view.source_active and not in_replay) or replay_playing
+        want_fast = (view.source_active and not in_replay and not loading_replay) or replay_playing
         app = QApplication.instance()
         bg_window = (
             app is not None
@@ -857,9 +861,11 @@ class DashboardMainWindow(QMainWindow):
             target_paint_ms = 250
         elif want_fast:
             target_paint_ms = max(self._active_paint_interval_ms, 100) if bg_window else self._active_paint_interval_ms
+        elif loading_replay:
+            target_paint_ms = 50
         else:
             target_paint_ms = 250
-        target_pump_ms = 15 if want_fast else 80
+        target_pump_ms = 15 if want_fast else (25 if loading_replay else 80)
         if self._paint_timer.interval() != target_paint_ms:
             self._paint_timer.setInterval(target_paint_ms)
         if self._pump_timer.interval() != target_pump_ms:
@@ -927,8 +933,9 @@ class DashboardMainWindow(QMainWindow):
     def _sync_chrome(self, view: ViewSnapshot, now: float) -> None:
         t = self._theme
         in_replay = self.controller.player is not None
+        loading_replay = self.controller.replay_loading
         recording = self.controller.recorder is not None
-        connected = view.source_active and not in_replay
+        connected = view.source_active and not in_replay and loading_replay is None
 
         self.connect_btn.setEnabled(not in_replay)
         self.stream_btn.setEnabled(not in_replay and connected and self._ack)
@@ -949,7 +956,9 @@ class DashboardMainWindow(QMainWindow):
         self._last_audio_connected = connected
         self._last_audio_streaming = streaming
 
-        if in_replay:
+        if loading_replay is not None:
+            src_label, dot_color, text_color = "LOADING", t.amber, t.amber
+        elif in_replay:
             src_label, dot_color, text_color = "REPLAY", t.amber, t.amber
         elif self._demo and connected:
             src_label, dot_color, text_color = "DEMO", t.green, t.text
@@ -1015,7 +1024,10 @@ class DashboardMainWindow(QMainWindow):
         show_trc = recording and self.controller.settings.record_trc
         self.trc_badge.setVisible(show_trc)
 
-        if in_replay:
+        if loading_replay is not None:
+            self.replay_bar.show()
+            self.replay_bar.sync_loading(loading_replay, now)
+        elif in_replay:
             player = self.controller.player
             self.replay_bar.show()
             self.replay_bar.sync(
@@ -1097,6 +1109,19 @@ class DashboardMainWindow(QMainWindow):
             )
             self._cached_colors_key = key
         return self._cached_colors
+
+    def _schedule_scroll_refresh(self) -> None:
+        if self.closed or self._scroll_refresh_pending:
+            return
+        self._scroll_refresh_pending = True
+        QTimer.singleShot(0, self._flush_scroll_refresh)
+
+    def _flush_scroll_refresh(self) -> None:
+        self._scroll_refresh_pending = False
+        if self.closed or self.isMinimized():
+            return
+        self._last_widget_paint_sig = None
+        self._paint_active_widgets()
 
     def _paint_active_widgets(self) -> None:
         ctx = WidgetRenderContext(

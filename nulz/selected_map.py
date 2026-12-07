@@ -80,6 +80,27 @@ class MapTracker:
         self._phase_since = None
         self._first_pulse = None
 
+    def clone(self) -> "MapTracker":
+        """Return a fast shallow-equivalent copy of tracker state for replay checkpoints."""
+        copy_obj = MapTracker.__new__(MapTracker)
+        copy_obj.on_selection = self.on_selection
+        copy_obj.number = self.number
+        copy_obj.reason = self.reason
+        copy_obj.since = self.since
+        copy_obj._last_activity = self._last_activity
+        copy_obj._awaiting_tick = self._awaiting_tick
+        copy_obj._tick = self._tick
+        copy_obj._tick_time = self._tick_time
+        copy_obj._button = self._button
+        copy_obj._gesture = self._gesture
+        copy_obj._cancel_held = self._cancel_held
+        copy_obj._commit = self._commit
+        copy_obj._pulses = self._pulses
+        copy_obj._phase_on = self._phase_on
+        copy_obj._phase_since = self._phase_since
+        copy_obj._first_pulse = self._first_pulse
+        return copy_obj
+
     def _report(self, status, time):
         if self.on_selection is not None and self._commit is not None:
             count, released = self._commit

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen
+from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -19,7 +19,7 @@ from tools.can_dashboard.controller import format_replay_time
 from tools.can_dashboard.events import EventRecord
 from tools.can_dashboard.qt_ui.icons import render_icon
 from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
-from tools.can_dashboard.replay import SPEEDS
+from tools.can_dashboard.replay import SPEEDS, ReplayProgress
 
 
 def event_color(kind: str, theme: ThemeTokens) -> QColor:
@@ -54,10 +54,13 @@ class ReplayScrubber(QWidget):
         self._events: tuple[EventRecord, ...] = ()
         self._dragging = False
         self._last_sig: tuple | None = None
+        self._pins_pixmap: QPixmap | None = None
+        self._pins_key: tuple | None = None
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
         self._last_sig = None
+        self._pins_key = None
         self.update()
 
     def set_state(
@@ -72,7 +75,7 @@ class ReplayScrubber(QWidget):
     ) -> None:
         dur = max(0.0, float(duration))
         pos = max(0.0, min(dur, float(position)))
-        ev_sig = tuple((round(ev.time, 3), ev.kind, ev.label) for ev in events)
+        ev_sig = (id(events), len(events))
         sig = (round(dur, 3), round(pos, 3), loop_in, loop_out, bool(loop_enabled), ev_sig)
         if sig == self._last_sig:
             return
@@ -151,13 +154,46 @@ class ReplayScrubber(QWidget):
             painter.setBrush(prog)
             painter.drawRoundedRect(QRectF(track.left(), track.top(), fill_w, track.height()), 2.0, 2.0)
 
-        # Inline event pins directly on the track.
-        if self._duration > 0.0:
-            for ev in self._events:
-                px = self._time_to_x(ev.time)
-                col = event_color(ev.kind, t)
-                painter.setPen(QPen(col, 2.0))
-                painter.drawLine(QPointF(px, cy - 3.5), QPointF(px, cy + 3.5))
+        # Inline event pins directly on the track (cached in pixmap, deduplicated per pixel + kind).
+        if self._duration > 0.0 and self._events:
+            w, h = self.width(), self.height()
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            pins_key = (w, h, round(dpr, 2), t.name, round(self._duration, 3), id(self._events), len(self._events))
+            if self._pins_pixmap is None or self._pins_key != pins_key:
+                pw = max(1, int(round(w * dpr)))
+                ph = max(1, int(round(h * dpr)))
+                pm = self._pins_pixmap
+                if pm is None or pm.width() != pw or pm.height() != ph or round(pm.devicePixelRatio(), 2) != round(dpr, 2):
+                    pm = QPixmap(pw, ph)
+                    pm.setDevicePixelRatio(dpr)
+                pm.fill(Qt.GlobalColor.transparent)
+                pp = QPainter(pm)
+                track_left = track.left()
+                track_w = track.width()
+                inv_dur = 1.0 / self._duration
+                seen_pins: set[tuple[int, str]] = set()
+                pens_by_kind: dict[str, QPen] = {}
+                for ev in self._events:
+                    frac = ev.time * inv_dur
+                    if frac < 0.0:
+                        frac = 0.0
+                    elif frac > 1.0:
+                        frac = 1.0
+                    px = track_left + frac * track_w
+                    pin_key = (int(round(px)), ev.kind)
+                    if pin_key in seen_pins:
+                        continue
+                    seen_pins.add(pin_key)
+                    pen = pens_by_kind.get(ev.kind)
+                    if pen is None:
+                        pen = QPen(event_color(ev.kind, t), 2.0)
+                        pens_by_kind[ev.kind] = pen
+                    pp.setPen(pen)
+                    pp.drawLine(QPointF(px, cy - 3.5), QPointF(px, cy + 3.5))
+                pp.end()
+                self._pins_pixmap = pm
+                self._pins_key = pins_key
+            painter.drawPixmap(0, 0, self._pins_pixmap)
 
         # Loop IN / OUT crisp end-cap bars.
         if has_loop:
@@ -248,6 +284,61 @@ class ReplayScrubber(QWidget):
         super().mouseReleaseEvent(event)
 
 
+class _ReplayLoadProgressRail(QWidget):
+    """Single-rail QPainter progress bar matching ReplayScrubber geometry during log load."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(18)
+        self._theme: ThemeTokens = DARK_THEME
+        self._fraction: float = 0.0
+        self._pulse: float = 0.0
+
+    def set_theme(self, theme: ThemeTokens) -> None:
+        self._theme = theme
+        self.update()
+
+    def set_progress(self, fraction: float, pulse: float = 0.0) -> None:
+        clamped = max(0.0, min(1.0, float(fraction)))
+        if abs(clamped - self._fraction) < 0.002 and (clamped > 0.0 or abs(pulse - self._pulse) < 0.02):
+            return
+        self._fraction = clamped
+        self._pulse = pulse % 1.0
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        t = self._theme
+        pad = 4.0
+        track_h = 4.0
+        top = (self.height() - track_h) * 0.5
+        track = QRectF(pad, top, max(1.0, self.width() - 2 * pad), track_h)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(t.raised))
+        painter.drawRoundedRect(track, 2.0, 2.0)
+
+        fill = QColor(t.cyan)
+        fill.setAlpha(220)
+        painter.setBrush(fill)
+        if self._fraction > 0.0:
+            fill_w = max(2.0, track.width() * self._fraction)
+            painter.drawRoundedRect(QRectF(track.left(), track.top(), fill_w, track.height()), 2.0, 2.0)
+        else:
+            seg_w = max(24.0, track.width() * 0.18)
+            x0 = track.left() + (track.width() - seg_w) * self._pulse
+            painter.drawRoundedRect(QRectF(x0, track.top(), seg_w, track.height()), 2.0, 2.0)
+        painter.end()
+
+
+def _format_eta(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    if sec < 60:
+        return f"~{sec}s"
+    return f"~{sec // 60}m {sec % 60:02d}s"
+
+
 class ReplayTransportBar(QFrame):
     """Unified Replay transport strip matching the reference layout and single-rail scrubber."""
 
@@ -260,13 +351,16 @@ class ReplayTransportBar(QFrame):
     events_clicked = Signal()
     export_clicked = Signal()
     open_file_clicked = Signal()
+    cancel_load_clicked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("ReplayTransportBar")
         self._theme: ThemeTokens = DARK_THEME
         self._playing = False
+        self._loading_mode = False
         self._last_sync_sig: tuple | None = None
+        self._last_load_sig: tuple | None = None
         self._last_btn_state_sig: tuple | None = None
         self._dividers: list[QFrame] = []
 
@@ -274,7 +368,8 @@ class ReplayTransportBar(QFrame):
         outer.setContentsMargins(10, 5, 10, 4)
         outer.setSpacing(4)
 
-        top = QHBoxLayout()
+        self._transport_row = QWidget(self)
+        top = QHBoxLayout(self._transport_row)
         top.setContentsMargins(0, 0, 0, 0)
         top.setSpacing(5)
 
@@ -366,11 +461,41 @@ class ReplayTransportBar(QFrame):
         self.time_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px; font-weight: 700;")
         top.addWidget(self.time_label)
 
-        outer.addLayout(top)
+        outer.addWidget(self._transport_row)
+
+        self._loading_row = QWidget(self)
+        load_lay = QHBoxLayout(self._loading_row)
+        load_lay.setContentsMargins(0, 0, 0, 0)
+        load_lay.setSpacing(8)
+
+        self.load_badge = QLabel("LOADING", self._loading_row)
+        load_lay.addWidget(self.load_badge)
+
+        self.load_file_label = QLabel("", self._loading_row)
+        load_lay.addWidget(self.load_file_label)
+
+        self.load_detail_label = QLabel("", self._loading_row)
+        load_lay.addWidget(self.load_detail_label, 1)
+
+        self.load_eta_label = QLabel("0%", self._loading_row)
+        load_lay.addWidget(self.load_eta_label)
+
+        self.cancel_load_btn = QToolButton(self._loading_row)
+        self.cancel_load_btn.setFixedHeight(22)
+        self.cancel_load_btn.setText("Cancel")
+        self.cancel_load_btn.setToolTip("Cancel loading replay file")
+        self.cancel_load_btn.clicked.connect(self.cancel_load_clicked.emit)
+        load_lay.addWidget(self.cancel_load_btn)
+        self._loading_row.hide()
+        outer.addWidget(self._loading_row)
 
         self.scrubber = ReplayScrubber(self)
         self.scrubber.seek_requested.connect(self.seek_requested.emit)
         outer.addWidget(self.scrubber)
+
+        self.load_progress_rail = _ReplayLoadProgressRail(self)
+        self.load_progress_rail.hide()
+        outer.addWidget(self.load_progress_rail)
 
         self.set_theme(DARK_THEME)
 
@@ -389,8 +514,10 @@ class ReplayTransportBar(QFrame):
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
         self._last_sync_sig = None
+        self._last_load_sig = None
         self._last_btn_state_sig = None
         self.scrubber.set_theme(theme)
+        self.load_progress_rail.set_theme(theme)
         fs10 = scaled_px(10)
         fs11 = scaled_px(11)
         for div in self._dividers:
@@ -408,7 +535,51 @@ class ReplayTransportBar(QFrame):
         self.time_label.setStyleSheet(
             f"color: {theme.text}; font-family: {MONO_CSS}; font-size: {fs11}px; font-weight: 700;"
         )
+        self.load_badge.setStyleSheet(
+            f"color: {theme.amber}; font-family: {MONO_CSS}; font-size: {fs10}px; font-weight: 700;"
+        )
+        self.load_file_label.setStyleSheet(
+            f"color: {theme.text}; font-family: {MONO_CSS}; font-size: {fs11}px; font-weight: 600;"
+        )
+        self.load_detail_label.setStyleSheet(
+            f"color: {theme.soft}; font-family: {MONO_CSS}; font-size: {fs11}px;"
+        )
+        self.load_eta_label.setStyleSheet(
+            f"color: {theme.cyan}; font-family: {MONO_CSS}; font-size: {fs11}px; font-weight: 700;"
+        )
+        self.cancel_load_btn.setStyleSheet(
+            f"font-family: {MONO_CSS}; font-size: {fs10}px; font-weight: 700; "
+            f"padding: 0 8px; min-height: 0px;"
+        )
         self._refresh_icons()
+
+    def _set_loading_mode(self, loading: bool) -> None:
+        if loading == self._loading_mode:
+            return
+        self._loading_mode = loading
+        self._transport_row.setVisible(not loading)
+        self.scrubber.setVisible(not loading)
+        self._loading_row.setVisible(loading)
+        self.load_progress_rail.setVisible(loading)
+
+    def sync_loading(self, progress: ReplayProgress, now: float) -> None:
+        """Display non-blocking replay load progress with stage, percentage, ETA, and Cancel."""
+        self._set_loading_mode(True)
+        frac = max(0.0, min(1.0, float(progress.fraction)))
+        pct = int(round(frac * 100.0))
+        elapsed = max(0.0, float(now) - float(progress.started_at))
+        eta_text = ""
+        if frac >= 0.03 and elapsed >= 0.4 and frac < 0.995:
+            remaining = elapsed * (1.0 - frac) / frac
+            eta_text = f" \u00b7 ETA {_format_eta(remaining)}"
+        status_txt = f"{pct}%{eta_text}"
+        sig = (progress.filename, progress.stage, progress.detail, status_txt, self._theme.name)
+        if sig != self._last_load_sig:
+            self._last_load_sig = sig
+            self.load_file_label.setText(progress.filename)
+            self.load_detail_label.setText(progress.detail)
+            self.load_eta_label.setText(status_txt)
+        self.load_progress_rail.set_progress(frac, pulse=(elapsed * 0.75) % 1.0)
 
     def _refresh_icons(self) -> None:
         t = self._theme
@@ -436,6 +607,7 @@ class ReplayTransportBar(QFrame):
         events: tuple[EventRecord, ...],
         note: str = "",
     ) -> None:
+        self._set_loading_mode(False)
         sig = (
             filename,
             round(position, 2),

@@ -315,6 +315,14 @@ class DriveObserver:
         self.map = MapTracker()
         self.acceleration = AccelerationTimer(timer_ranges)
 
+    def clone(self) -> "DriveObserver":
+        """Return a fast copy of map tracker and acceleration timers for replay checkpoints."""
+        copy_obj = DriveObserver.__new__(DriveObserver)
+        copy_obj.can_id = self.can_id
+        copy_obj.map = self.map.clone()
+        copy_obj.acceleration = self.acceleration.clone()
+        return copy_obj
+
     def frame(self, time, can_id, data):
         self.map.activity(time)
         if can_id == self.can_id and len(data) == 8:
@@ -401,6 +409,7 @@ class DashboardModel:
         self.watch_engineering: dict[str, object] = {}
         self.watch_updated_at: dict[str, float] = {}
         self._watch_calibrations: dict[str, can_telemetry.Calibration] = {}
+        self._numeric_cache: dict[str, float] | None = None
         self.schema_verified = False
         self.protocol_version: int | None = None
         self.schema_crc16: int | None = None
@@ -468,6 +477,7 @@ class DashboardModel:
         self._watch_calibrations.clear()
         if session is not None:
             self._watch_calibrations = can_telemetry.watch_calibrations(session)
+        self._numeric_cache = None
 
     def is_telemetry_id(self, can_id: int) -> bool:
         return self.can_id <= can_id <= self.can_id + self.decoder.watch_offset
@@ -507,19 +517,51 @@ class DashboardModel:
         if frame.is_extended_id or frame.is_remote_frame:
             return None
 
+        self._numeric_cache = None
+        can_id = frame.arbitration_id
+        data = frame.data if type(frame.data) is bytes else bytes(frame.data)
         event_time = self._event_time(frame, now)
         if event_time is not None:
-            self.drive.frame(event_time, frame.arbitration_id, bytes(frame.data))
-        self._decode_stock_context(frame, event_time=event_time)
-        if not self.is_telemetry_id(frame.arbitration_id):
+            self.drive.frame(event_time, can_id, data)
+        is_telem = self.can_id <= can_id <= self.can_id + self.decoder.watch_offset
+        if not is_telem:
+            self._decode_stock_context_raw(can_id, data, event_time=event_time)
             return None
         self._telemetry_frame_times.append(now)
         _trim_window(self._telemetry_frame_times, now)
         snapshot = self.decoder.feed(
-            frame.arbitration_id,
-            frame.data,
+            can_id,
+            data,
             frame.timestamp,
         )
+        if snapshot is None:
+            if self.schema_verified and not self.decoder.schema_verified:
+                self._clear_telemetry()
+            self.schema_verified = self.decoder.schema_verified
+            return None
+        self._accept_snapshot(snapshot, now)
+        return snapshot
+
+    def process_frame_raw(
+        self,
+        can_id: int,
+        data: bytes,
+        timestamp: float,
+        is_error: bool,
+        now: float,
+    ):
+        """Fast allocation-free frame ingestion for bulk TRC replay analysis."""
+        if is_error:
+            self.error_frames += 1
+            return None
+        self._numeric_cache = None
+        self.drive.frame(timestamp, can_id, data)
+        if not (self.can_id <= can_id <= self.can_id + self.decoder.watch_offset):
+            self._decode_stock_context_raw(can_id, data, event_time=timestamp)
+            return None
+        self._telemetry_frame_times.append(now)
+        _trim_window(self._telemetry_frame_times, now)
+        snapshot = self.decoder.feed(can_id, data, timestamp)
         if snapshot is None:
             if self.schema_verified and not self.decoder.schema_verified:
                 self._clear_telemetry()
@@ -539,6 +581,7 @@ class DashboardModel:
                 else time.monotonic()
             )
         values = record.values
+        self._numeric_cache = None
         self.drive.record(record.timestamp, values)
         self._record_stock_context(values, event_time=record.timestamp)
         seq = values.get("seq8")
@@ -610,6 +653,7 @@ class DashboardModel:
         now: float,
     ):
         """Fast columnar variant of ``process_record`` for bulk MLG analysis."""
+        self._numeric_cache = None
         isfinite = math.isfinite
         drive = self.drive
         drive_map = drive.map
@@ -781,6 +825,7 @@ class DashboardModel:
         self.schema_crc16 = None
         self.watch_state = None
         self.cmd_status = None
+        self._numeric_cache = None
 
     @property
     def watch_active_generation(self) -> int | None:
@@ -824,22 +869,28 @@ class DashboardModel:
         self.dashboard_state = DASHBOARD_STATE_CODES.get(code, f"0x{code:02X}")
 
     def _decode_stock_context(self, frame, *, event_time=None):
-        data = bytes(frame.data)
-        for key, value in stock.decode(frame.arbitration_id, data).items():
-            setattr(self, key, value)
-        if frame.arbitration_id == STOCK_RPM_ID and len(data) >= 2:
-            self.stock_rpm = int.from_bytes(data[0:2], "big") / 8.0
-        elif frame.arbitration_id == TCM_GEAR_ID and len(data) >= 4:
+        data = frame.data if type(frame.data) is bytes else bytes(frame.data)
+        self._decode_stock_context_raw(frame.arbitration_id, data, event_time=event_time)
+
+    def _decode_stock_context_raw(self, can_id: int, data: bytes, *, event_time=None):
+        decoded = stock.decode(can_id, data)
+        if decoded:
+            inst = self.__dict__
+            for key, value in decoded.items():
+                inst[key] = value
+        if can_id == STOCK_RPM_ID and len(data) >= 2:
+            self.stock_rpm = ((data[0] << 8) | data[1]) / 8.0
+        elif can_id == TCM_GEAR_ID and len(data) >= 4:
             self._set_tcm_gear(data[3])
-        elif frame.arbitration_id == VEHICLE_SPEED_ID and len(data) >= 6:
-            self.vehicle_speed_raw = int.from_bytes(data[4:6], "big")
+        elif can_id == VEHICLE_SPEED_ID and len(data) >= 6:
+            self.vehicle_speed_raw = (data[4] << 8) | data[5]
             self.vehicle_speed_kmh = self.vehicle_speed_raw / 100.0
             self._update_longitudinal_g(event_time, self.vehicle_speed_kmh)
-        elif frame.arbitration_id == ASCD_BUTTON_ID and len(data) >= 4:
+        elif can_id == ASCD_BUTTON_ID and len(data) >= 4:
             self._set_ascd_button(data[3])
-        elif frame.arbitration_id == PRND_ID and data:
+        elif can_id == PRND_ID and data:
             self._set_gear(data[0])
-        elif frame.arbitration_id == DASHBOARD_STATE_ID and len(data) >= 6:
+        elif can_id == DASHBOARD_STATE_ID and len(data) >= 6:
             self._set_dashboard_state(data[5])
 
     def _record_stock_context(self, values, *, event_time=None):
@@ -996,10 +1047,66 @@ class DashboardModel:
 
     def derived_values(self) -> dict[str, float]:
         out: dict[str, float] = {}
-        for key in DERIVED_KEYS:
-            val = getattr(self, key, None)
-            if _finite(val):
-                out[key] = float(val)
+        isfinite = math.isfinite
+        if self.schema_verified:
+            eng = self.engineering
+            inj0 = eng.get("injection_0")
+            inj1 = eng.get("injection_1")
+            inj0_ok = type(inj0) in (int, float) and isfinite(inj0)
+            inj1_ok = type(inj1) in (int, float) and isfinite(inj1)
+            if inj0_ok and inj1_ok:
+                out["injection_average_ms"] = (float(inj0) + float(inj1)) * 0.5
+            elif inj0_ok:
+                out["injection_average_ms"] = float(inj0)
+            elif inj1_ok:
+                out["injection_average_ms"] = float(inj1)
+
+            factor = eng.get("af_state_factor")
+            if type(factor) in (int, float) and isfinite(factor) and factor > 0.0:
+                tgt = STOICH_AFR / float(factor)
+                out["target_afr"] = tgt
+                inv_tgt = 1.0 / tgt
+                meas1 = eng.get("measured_afr_b1")
+                if type(meas1) in (int, float) and isfinite(meas1):
+                    out["lambda_error_b1_pct"] = (float(meas1) * inv_tgt - 1.0) * 100.0
+                meas2 = eng.get("measured_afr_b2")
+                if type(meas2) in (int, float) and isfinite(meas2):
+                    out["lambda_error_b2_pct"] = (float(meas2) * inv_tgt - 1.0) * 100.0
+
+            stft1 = eng.get("stft_b1")
+            ltft1 = eng.get("ltft_b1")
+            if (
+                type(stft1) in (int, float)
+                and isfinite(stft1)
+                and type(ltft1) in (int, float)
+                and isfinite(ltft1)
+            ):
+                out["total_fuel_trim_b1_pct"] = (float(stft1) - 100.0) + (float(ltft1) - 100.0)
+
+            stft2 = eng.get("stft_b2")
+            ltft2 = eng.get("ltft_b2")
+            if (
+                type(stft2) in (int, float)
+                and isfinite(stft2)
+                and type(ltft2) in (int, float)
+                and isfinite(ltft2)
+            ):
+                out["total_fuel_trim_b2_pct"] = (float(stft2) - 100.0) + (float(ltft2) - 100.0)
+
+            srpm = self.stock_rpm
+            if type(srpm) in (int, float) and isfinite(srpm):
+                srpm_div = float(srpm) / 1200.0
+                if inj0_ok:
+                    out["idc_b1_pct"] = float(inj0) * srpm_div
+                if inj1_ok:
+                    out["idc_b2_pct"] = float(inj1) * srpm_div
+
+        slip = self.rear_wheel_slip_pct
+        if slip is not None and isfinite(slip):
+            out["rear_wheel_slip_pct"] = float(slip)
+        lg = self.longitudinal_g
+        if lg is not None and isfinite(lg):
+            out["longitudinal_g"] = float(lg)
         return out
 
     def value(self, key, default=None):
@@ -1034,6 +1141,9 @@ class DashboardModel:
 
     def numeric_values(self) -> dict[str, float]:
         """Return a flat dict of finite numeric channel values by canonical key."""
+        cached = self._numeric_cache
+        if cached is not None:
+            return cached
         out: dict[str, float] = {}
         isfinite = math.isfinite
         if self.schema_verified:
@@ -1090,6 +1200,7 @@ class DashboardModel:
             out["longitudinal_g"] = float(self.longitudinal_g)
         if self.rear_wheel_slip_pct is not None and isfinite(self.rear_wheel_slip_pct):
             out["rear_wheel_slip_pct"] = float(self.rear_wheel_slip_pct)
+        self._numeric_cache = out
         return out
 
     @property

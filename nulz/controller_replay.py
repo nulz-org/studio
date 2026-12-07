@@ -22,9 +22,21 @@ from tools.can_dashboard.replay import (
     AdvancePlan,
     MAX_ITEMS_PER_STEP,
     ReplayPlayer,
+    ReplayProgress,
     load_replay,
     next_speed,
 )
+
+
+def _run_replay_loader(path, can_id, schema_path, emit, stop_event):
+    load_replay(
+        path,
+        can_id,
+        schema_path,
+        emit,
+        stop_event,
+        emit_progress=True,
+    )
 from tools.can_dashboard.runtime import start_excerpt_worker
 
 
@@ -54,19 +66,36 @@ class _ControllerReplayMixin:
         replay_path = Path(path)
         self.stop_event = threading.Event()
         port = self.allocate_source_port()
+        self.replay_loading = ReplayProgress(
+            filename=replay_path.name,
+            stage="reading",
+            fraction=0.0,
+            detail=f"Opening {replay_path.name}...",
+            started_at=self.clock.monotonic(),
+        )
         self.worker = self._spawn_source_worker(
-            target=load_replay,
+            target=_run_replay_loader,
             args=(
                 replay_path,
                 can_id,
                 self.schema,
                 port,
+                self.stop_event,
             ),
             port=port,
             name="replay-loader",
         )
         self.set_source_status("connecting", f"loading {replay_path.name}")
+        if self._on_replay_bar is not None:
+            self._on_replay_bar()
         self.worker.start()
+        return True
+
+    def cancel_replay_load(self) -> bool:
+        """Cancel an in-flight background replay load, if one is active."""
+        if self.replay_loading is None:
+            return False
+        self.stop_source()
         return True
 
     def _cache_loop_start(self, target: float, host_now: float) -> None:
@@ -120,6 +149,7 @@ class _ControllerReplayMixin:
         return True
 
     def open_replay(self, timeline) -> None:
+        self.replay_loading = None
         self._pending_seek = None
         self._loop_start_cache = None
         timeline.ensure_timer_ranges(self._timer_ranges)

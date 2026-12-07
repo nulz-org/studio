@@ -10,7 +10,7 @@ import time
 from typing import Callable, Literal
 
 from tools.can_dashboard.model import FrameRecord
-from tools.can_dashboard.replay import ReplayLoaded
+from tools.can_dashboard.replay import ReplayLoaded, ReplayProgress
 from tools.can_dashboard.sources import ControlStatus, EcuIdentity, SourceStatus
 
 Resource = Literal["source", "mlg", "trc", "feed", "excerpt", "settings"]
@@ -67,6 +67,7 @@ InboxEvent = (
     | SourceStatus
     | ControlStatus
     | EcuIdentity
+    | ReplayProgress
     | ReplayLoaded
     | WorkerExited
     | WriterReady

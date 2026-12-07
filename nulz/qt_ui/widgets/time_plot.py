@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from array import array
 from bisect import bisect_left
 from functools import lru_cache
 import math
 import time
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QMouseEvent, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
 from tools.can_dashboard.channels import parse_numeric
@@ -265,15 +266,35 @@ class _TimePlotCanvas(QWidget):
         lo = math.inf
         hi = -math.inf
         if win is not None:
+            inf = math.inf
+            neg_inf = -math.inf
             for key in keys:
                 if key in self._inactive:
                     continue
-                for v in win.series.get(key, ()):
-                    if v is not None and math.isfinite(v):
-                        if v < lo:
-                            lo = v
-                        if v > hi:
-                            hi = v
+                vals = win.series.get(key, ())
+                if vals:
+                    if isinstance(vals, array):
+                        c_min = min(vals)
+                        c_max = max(vals)
+                        if c_min == c_min and c_max == c_max and c_min != neg_inf and c_max != inf:
+                            if c_min < lo:
+                                lo = c_min
+                            if c_max > hi:
+                                hi = c_max
+                        else:
+                            for v in vals:
+                                if v == v and v != inf and v != neg_inf:
+                                    if v < lo:
+                                        lo = v
+                                    if v > hi:
+                                        hi = v
+                    else:
+                        for v in vals:
+                            if v is not None and v == v and v != inf and v != neg_inf:
+                                if v < lo:
+                                    lo = v
+                                if v > hi:
+                                    hi = v
                 for th in self._thresholds.get(key, ()):
                     if th < lo:
                         lo = th
@@ -377,6 +398,8 @@ class _TimePlotCanvas(QWidget):
         font_axis = _mono_font(scaled_px(10), bold=False)
         font_leg = _mono_font(scaled_px(11), bold=False)
         font_leg_val = _mono_font(scaled_px(11), bold=True)
+        leg_fm = QFontMetrics(font_leg)
+        leg_val_fm = QFontMetrics(font_leg_val)
 
         # Precompute per-pane bounds and sticky axis gutters so plot_rect never jitters horizontally.
         pane_bounds_list: list[dict[str, tuple[float, float]]] = []
@@ -471,10 +494,8 @@ class _TimePlotCanvas(QWidget):
                 is_inact = key in self._inactive
                 val_str = f"N/A ({self._inactive[key]})" if is_inact else self._latest.get(key, "")
 
-                painter.setFont(font_leg)
-                lw = painter.fontMetrics().horizontalAdvance(lbl)
-                painter.setFont(font_leg_val)
-                vw = painter.fontMetrics().horizontalAdvance(val_str) if val_str else 0
+                lw = leg_fm.horizontalAdvance(lbl)
+                vw = leg_val_fm.horizontalAdvance(val_str) if val_str else 0
                 item_w = 18.0 + lw + (5.0 + vw if val_str else 0.0)
                 hit_rect = QRectF(lx, top_y + 1.0, item_w, legend_h - 2.0)
                 if lx > left_pad and hit_rect.right() > max_lx:
@@ -656,9 +677,16 @@ class _TimePlotCanvas(QWidget):
                 dec_key = (key, max_pts)
                 cached_dec = self._dec_cache.get(dec_key)
                 if cached_dec is None:
-                    cached_dec = decimate_minmax_anchored(
-                        win.times, vals, max_pts, win.t_start, win.t_end
-                    )
+                    provider = win.decimate_provider
+                    if provider is not None:
+                        rs_src, rs_ve = provider
+                        cached_dec = rs_src.decimate_anchored(
+                            key, win.t_start, win.t_end, max_pts, virtual_engine=rs_ve
+                        )
+                    else:
+                        cached_dec = decimate_minmax_anchored(
+                            win.times, vals, max_pts, win.t_start, win.t_end
+                        )
                     self._dec_cache[dec_key] = cached_dec
                 dec_t, dec_v = cached_dec
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -836,7 +864,7 @@ class _TimePlotCanvas(QWidget):
                 val = vals[idx] if idx < len(vals) else None
                 digits = self._digits.get(key, 2)
                 unit = self._units.get(key, "")
-                vtext = "--" if val is None else (f"{val:.0f}" if digits <= 0 else f"{val:.{digits}f}")
+                vtext = "--" if (val is None or val != val) else (f"{val:.0f}" if digits <= 0 else f"{val:.{digits}f}")
                 rows.append((col, lbl, vtext, unit if vtext != "--" else ""))
 
         f_time = _mono_font(10, bold=True)
@@ -1109,7 +1137,12 @@ class TimePlotWidgetCard(WidgetCardBase):
         loop_in = player.loop_in if player is not None else None
         loop_out = player.loop_out if player is not None else None
         loop_enabled = bool(player is not None and player.loop)
-        manual_markers = tuple(ev for ev in ctx.controller.events() if ev.is_manual)
+        all_events = ctx.controller.events()
+        ev_cache_key = (id(all_events), len(all_events))
+        if ev_cache_key != getattr(self, "_manual_markers_key", None):
+            self._manual_markers_key = ev_cache_key
+            self._manual_markers_cache = tuple(ev for ev in all_events if ev.is_manual)
+        manual_markers = self._manual_markers_cache
         self._canvas.set_state(
             window=window,
             panes=panes,

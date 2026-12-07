@@ -481,5 +481,91 @@ class ReplayPlayerTest(unittest.TestCase):
         self.assertEqual(replay.next_speed(100.0), 0.25)
 
 
+class ReplayProgressAndCachingTest(unittest.TestCase):
+    def test_load_replay_emits_progress_and_supports_cancellation(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.trc"
+            path.write_text(PEAK_TRC, encoding="ascii")
+
+            emitted = []
+            replay.load_replay(
+                path, 0x6F0, None, emitted.append, emit_progress=True
+            )
+            progress_events = [e for e in emitted if isinstance(e, replay.ReplayProgress)]
+            loaded_events = [e for e in emitted if isinstance(e, replay.ReplayLoaded)]
+            self.assertGreaterEqual(len(progress_events), 2)
+            self.assertEqual(progress_events[0].stage, "reading")
+            self.assertEqual(progress_events[-1].fraction, 1.0)
+            self.assertEqual(len(loaded_events), 1)
+
+            stop = threading.Event()
+            stop.set()
+            cancelled = []
+            replay.load_replay(
+                path, 0x6F0, None, cancelled.append, stop, emit_progress=True
+            )
+            self.assertEqual(len(cancelled), 1)
+            self.assertIsInstance(cancelled[0], sources.SourceStatus)
+            self.assertEqual(cancelled[0].state, "stopped")
+            self.assertIn("cancelled", cancelled[0].detail)
+
+    def test_replay_series_caches_virtual_columns_and_invalidates_on_engine_change(self):
+        from tools.can_dashboard import channels, virtuals
+        from tools.logs import can_telemetry
+
+        schema = can_telemetry.load_schema(can_telemetry.DEFAULT_SCHEMA)
+        base_cat = channels.ChannelCatalog.from_schema(schema)
+        times = array("d", [i * 0.01 for i in range(600)])
+        a_col = array("f", [10.0 + i * 0.1 for i in range(600)])
+        b_col = array("f", [2.0] * 600)
+        rs = replay.ReplaySeries(times, {"stft_b1": a_col, "ltft_b1": b_col}, ())
+
+        ve1 = virtuals.VirtualEngine(
+            base_cat,
+            (virtuals.VirtualParam(id="vp-sum", name="Sum", alias="sum_ab", formula="stft_b1 + ltft_b1"),),
+        )
+        win1 = rs.query(["fx:sum_ab"], 0.0, 5.99, virtual_engine=ve1)
+        self.assertAlmostEqual(win1.series["fx:sum_ab"][0], 12.0, places=4)
+        self.assertIn("fx:sum_ab", rs._fx_cache)
+        st1 = rs.stats(["fx:sum_ab"], 0.0, 5.99, virtual_engine=ve1)["fx:sum_ab"]
+        self.assertEqual(st1.count, 600)
+        self.assertAlmostEqual(st1.minimum, 12.0, places=3)
+
+        # Anchored decimation cache returns consistent bounded peaks and invalidates on new engine.
+        dec_t, dec_v = rs.decimate_anchored("fx:sum_ab", 0.0, 5.99, 64, virtual_engine=ve1)
+        self.assertGreater(len(dec_t), 0)
+        self.assertEqual(len(dec_t), len(dec_v))
+
+        ve2 = virtuals.VirtualEngine(
+            base_cat,
+            (virtuals.VirtualParam(id="vp-sum", name="Sum", alias="sum_ab", formula="stft_b1 - ltft_b1"),),
+        )
+        win2 = rs.query(["fx:sum_ab"], 0.0, 5.99, virtual_engine=ve2)
+        self.assertAlmostEqual(win2.series["fx:sum_ab"][0], 8.0, places=4)
+        dec_t2, dec_v2 = rs.decimate_anchored("fx:sum_ab", 0.0, 5.99, 64, virtual_engine=ve2)
+        self.assertAlmostEqual(dec_v2[0], 8.0, places=3)
+
+    def test_single_pass_mlg_loader_rejects_corrupted_crc(self):
+        generator = model.DemoGenerator()
+        source = model.DashboardModel(0x6F0, 1)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "corrupt.mlg"
+            recorder = recording.TelemetryMlgRecorder(output, 1_776_000_000)
+            for tick in range(1, 4):
+                elapsed = (tick - 1) * 0.1
+                for frame in generator.stock_context(tick, elapsed):
+                    source.process_frame(frame, now=elapsed)
+                feed_group(source, generator.group(tick, elapsed), elapsed)
+                recorder.append(source, elapsed)
+            recorder.close()
+            raw = bytearray(output.read_bytes())
+            raw[-1] ^= 0xFF
+            output.write_bytes(bytes(raw))
+            with self.assertRaisesRegex(ReplayError, "CRC mismatch"):
+                replay.load_timeline(output, 0x6F0)
+
+
 if __name__ == "__main__":
     unittest.main()

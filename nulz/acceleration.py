@@ -95,6 +95,24 @@ class SpeedRun:
         self._peak = None
         self._peak_at = None
 
+    def clone(self) -> "SpeedRun":
+        """Return a fast copy of run state for replay checkpoints."""
+        copy_obj = SpeedRun.__new__(SpeedRun)
+        copy_obj.name = self.name
+        copy_obj.start_kmh = self.start_kmh
+        copy_obj.end_kmh = self.end_kmh
+        copy_obj.arm_below_kmh = self.arm_below_kmh
+        copy_obj.max_seconds = self.max_seconds
+        copy_obj.state = self.state
+        copy_obj.started_at = self.started_at
+        copy_obj.now = self.now
+        copy_obj.last = self.last
+        copy_obj.best = self.best
+        copy_obj._sample = self._sample
+        copy_obj._peak = self._peak
+        copy_obj._peak_at = self._peak_at
+        return copy_obj
+
     def _armed_by(self, kmh):
         if self.start_kmh == 0:
             return kmh <= 0
@@ -179,6 +197,12 @@ class AccelerationTimer:
             seen.add(item.name)
             runs.append(item)
         self.runs: tuple[SpeedRun, ...] = tuple(runs)
+
+    def clone(self) -> "AccelerationTimer":
+        """Return a fast copy of all run states for replay checkpoints."""
+        copy_obj = AccelerationTimer.__new__(AccelerationTimer)
+        copy_obj.runs = tuple(run.clone() for run in self.runs)
+        return copy_obj
 
     @property
     def ranges(self) -> tuple[tuple[float, float], ...]:

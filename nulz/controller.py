@@ -99,6 +99,7 @@ from tools.can_dashboard.replay import (
     MAX_ITEMS_PER_STEP,
     ReplayLoaded,
     ReplayPlayer,
+    ReplayProgress,
 )
 from tools.can_dashboard.runtime import (
     AsyncFeedWorker,
@@ -293,6 +294,7 @@ class DashboardController(
         self.pcan_listen_only = True
 
         self.player: ReplayPlayer | None = None
+        self.replay_loading: ReplayProgress | None = None
         self.replay_note = ""
         self._next_seek_serial = 0
         self._pending_seek: _PendingSeek | None = None
@@ -741,6 +743,7 @@ class DashboardController(
         else:
             self.stop_recording()
         self.player = None
+        self.replay_loading = None
         self.raw_bus_monitor.clear()
         self._pending_seek = None
         self._loop_start_cache = None
@@ -1418,6 +1421,7 @@ class DashboardController(
                     open_at = event.at if event.at is not None else current
                     self.model.clock = FrameClock(open_at)
                 if event.state in {"stopped", "error"}:
+                    self.replay_loading = None
                     self.watch_request = None
                     stop_recording_fn()
             elif isinstance(event, EcuIdentity):
@@ -1448,7 +1452,12 @@ class DashboardController(
                     accepted_at=envelope.accepted_at,
                     state=event.state,
                 )
+            elif isinstance(event, ReplayProgress):
+                self.replay_loading = event
+                if self._on_replay_bar is not None:
+                    self._on_replay_bar()
             elif isinstance(event, ReplayLoaded):
+                self.replay_loading = None
                 open_replay_fn(event.timeline)
             elif isinstance(event, FrameRecord):
                 frame_now = (

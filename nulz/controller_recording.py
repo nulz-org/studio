@@ -396,16 +396,23 @@ class _ControllerRecordingMixin:
     def _current_numeric_values(self) -> dict[str, float]:
         if not hasattr(self.model, "numeric_values"):
             return {}
-        numeric = self.model.numeric_values()
+        base = self.model.numeric_values()
         if self.virtual_engine is not None and self.virtual_engine.keys:
+            cache_key = (id(self.model), id(base), id(self.virtual_engine))
+            cached = getattr(self, "_eval_numeric_cache", None)
+            if cached is not None and cached[0] == cache_key:
+                return cached[1]
+            numeric = dict(base)
             evaluated = self.virtual_engine.evaluate_all(
-                numeric.get,
+                base.get,
                 check_dynamic_page=False,
             )
             for vkey, val in evaluated.items():
                 if val is not None and math.isfinite(val):
                     numeric[vkey] = val
-        return numeric
+            self._eval_numeric_cache = (cache_key, numeric)
+            return numeric
+        return base
 
     def _notify_snapshot_listeners(
         self, values: dict[str, float], timestamp: float, *, is_seek: bool = False

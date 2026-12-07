@@ -608,7 +608,9 @@ valid unfinished file does not establish that the complete drive was captured.
 compact candump log with lines such as
 `(12.500000) can0 6F0#A001020304050607`; the suffix selects the reader, and
 `--replay PATH` opens a file at start. The file is read completely in the
-background before playback. A trace keeps the telemetry frames, the stock
+background before playback; while a recording loads, the replay bar displays
+non-blocking stage progress, percentage, ETA, and a `Cancel` action without
+freezing the UI. A trace keeps the telemetry frames, the stock
 frames the dashboard reads, and the PEAK error records. A trace that ends in a
 cut row, as a power loss or an operating-system crash leaves, replays up to
 it; the source status names the excluded row, and an excerpt leaves it out.

@@ -8,11 +8,12 @@ checked against an explicit AST node and function whitelist.
 
 from __future__ import annotations
 
+from array import array
 import ast
 from dataclasses import dataclass
 import math
 import re
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from tools.can_dashboard.channels import (
     ChannelCatalog,
@@ -133,6 +134,9 @@ class CompiledFormula:
     tree: ast.Expression
     bindings: dict[str, str]
     dependencies: tuple[str, ...]
+    fast_eval: Callable[[Callable[[str], Any]], float | None] | None = None
+    col_eval: Callable[[list[float]], float | None] | None = None
+    col_deps: tuple[str, ...] = ()
 
 
 def _fn_abs(args: list[float]) -> float:
@@ -577,6 +581,196 @@ def _eval_node(
     return None
 
 
+def _build_fast_evaluator(
+    node: ast.AST,
+    bindings: Mapping[str, str],
+    *,
+    col_index: Mapping[str, int] | None = None,
+) -> Callable[[Any], float | None]:
+    """Compile a validated AST into direct Python closures without per-call AST dispatch."""
+    isfinite = math.isfinite
+
+    if isinstance(node, ast.Expression):
+        return _build_fast_evaluator(node.body, bindings, col_index=col_index)
+
+    if isinstance(node, ast.Constant):
+        cval = float(node.value)
+        return lambda _src, _c=cval: _c
+
+    if isinstance(node, ast.Name):
+        channel_key = bindings.get(node.id)
+        if channel_key is None:
+            return lambda _src: None
+        if col_index is not None:
+            idx = col_index[channel_key]
+            def _read_col(row, _i=idx):
+                v = row[_i]
+                return v if v == v and isfinite(v) else None
+            return _read_col
+        return lambda read_value, _k=channel_key: parse_numeric(read_value(_k))
+
+    if isinstance(node, ast.UnaryOp):
+        sub = _build_fast_evaluator(node.operand, bindings, col_index=col_index)
+        if isinstance(node.op, ast.UAdd):
+            return lambda src, _s=sub: _s(src)
+        if isinstance(node.op, ast.USub):
+            def _neg(src, _s=sub):
+                v = _s(src)
+                return None if v is None else -v
+            return _neg
+        if isinstance(node.op, ast.Not):
+            def _not(src, _s=sub):
+                v = _s(src)
+                return None if v is None else (0.0 if v != 0.0 else 1.0)
+            return _not
+        return lambda _src: None
+
+    if isinstance(node, ast.BinOp):
+        lf = _build_fast_evaluator(node.left, bindings, col_index=col_index)
+        rf = _build_fast_evaluator(node.right, bindings, col_index=col_index)
+        op = node.op
+        if isinstance(op, ast.Add):
+            def _add(src, _l=lf, _r=rf):
+                a = _l(src)
+                if a is None:
+                    return None
+                b = _r(src)
+                if b is None:
+                    return None
+                out = a + b
+                return out if isfinite(out) else None
+            return _add
+        if isinstance(op, ast.Sub):
+            def _sub(src, _l=lf, _r=rf):
+                a = _l(src)
+                if a is None:
+                    return None
+                b = _r(src)
+                if b is None:
+                    return None
+                out = a - b
+                return out if isfinite(out) else None
+            return _sub
+        if isinstance(op, ast.Mult):
+            def _mul(src, _l=lf, _r=rf):
+                a = _l(src)
+                if a is None:
+                    return None
+                b = _r(src)
+                if b is None:
+                    return None
+                out = a * b
+                return out if isfinite(out) else None
+            return _mul
+        if isinstance(op, ast.Div):
+            def _div(src, _l=lf, _r=rf):
+                a = _l(src)
+                if a is None:
+                    return None
+                b = _r(src)
+                if b is None or b == 0.0:
+                    return None
+                out = a / b
+                return out if isfinite(out) else None
+            return _div
+        if isinstance(op, ast.Mod):
+            def _mod(src, _l=lf, _r=rf):
+                a = _l(src)
+                if a is None:
+                    return None
+                b = _r(src)
+                if b is None or b == 0.0:
+                    return None
+                out = a % b
+                return out if isfinite(out) else None
+            return _mod
+        if isinstance(op, ast.Pow):
+            def _pow(src, _l=lf, _r=rf):
+                a = _l(src)
+                if a is None:
+                    return None
+                b = _r(src)
+                if b is None:
+                    return None
+                return _safe_pow(a, b)
+            return _pow
+        return lambda _src: None
+
+    if isinstance(node, ast.BoolOp):
+        subs = tuple(_build_fast_evaluator(it, bindings, col_index=col_index) for it in node.values)
+        is_and = isinstance(node.op, ast.And)
+        def _bool(src, _subs=subs, _and=is_and):
+            vals = []
+            for fn in _subs:
+                v = fn(src)
+                if v is None:
+                    return None
+                vals.append(v)
+            if _and:
+                return 1.0 if all(v != 0.0 for v in vals) else 0.0
+            return 1.0 if any(v != 0.0 for v in vals) else 0.0
+        return _bool
+
+    if isinstance(node, ast.Compare):
+        lf = _build_fast_evaluator(node.left, bindings, col_index=col_index)
+        comp_fns = tuple(_build_fast_evaluator(c, bindings, col_index=col_index) for c in node.comparators)
+        ops = tuple(node.ops)
+        def _cmp(src, _l=lf, _ops=ops, _comps=comp_fns):
+            cur = _l(src)
+            if cur is None:
+                return None
+            all_true = True
+            for op_i, cfn in zip(_ops, _comps):
+                nxt = cfn(src)
+                if nxt is None:
+                    return None
+                if all_true:
+                    if isinstance(op_i, ast.Lt):
+                        all_true = cur < nxt
+                    elif isinstance(op_i, ast.LtE):
+                        all_true = cur <= nxt
+                    elif isinstance(op_i, ast.Gt):
+                        all_true = cur > nxt
+                    elif isinstance(op_i, ast.GtE):
+                        all_true = cur >= nxt
+                    elif isinstance(op_i, ast.Eq):
+                        all_true = cur == nxt
+                    elif isinstance(op_i, ast.NotEq):
+                        all_true = cur != nxt
+                    else:
+                        return None
+                cur = nxt
+            return 1.0 if all_true else 0.0
+        return _cmp
+
+    if isinstance(node, ast.Call):
+        raw_fn = node.func.id
+        arg_fns = tuple(_build_fast_evaluator(a, bindings, col_index=col_index) for a in node.args)
+        if raw_fn == _IF_PLACEHOLDER:
+            c_fn, t_fn, f_fn = arg_fns
+            def _if(src, _c=c_fn, _t=t_fn, _f=f_fn):
+                cond = _c(src)
+                if cond is None:
+                    return None
+                return _t(src) if cond != 0.0 else _f(src)
+            return _if
+        _min_a, _max_a, impl = _ALLOWED_FUNCTIONS[raw_fn.lower()]
+        def _call(src, _args=arg_fns, _impl=impl):
+            vals = []
+            for fn in _args:
+                v = fn(src)
+                if v is None:
+                    return None
+                vals.append(v)
+            out = _impl(vals)
+            if out is None or not isfinite(out):
+                return None
+            return float(out)
+        return _call
+
+    return lambda _src: None
+
+
 def compile_formula(
     source: str,
     catalog: ChannelCatalog,
@@ -595,11 +789,17 @@ def compile_formula(
         return catalog.resolve_key(token, prefer_exact=bracketed)
 
     bindings, deps = _check_ast_and_bind(tree, placeholders, resolver)
+    col_index = {dep: idx for idx, dep in enumerate(deps)}
+    fast_eval = _build_fast_evaluator(tree, bindings)
+    col_eval = _build_fast_evaluator(tree, bindings, col_index=col_index)
     return CompiledFormula(
         source=source.strip(),
         tree=tree,
         bindings=bindings,
         dependencies=deps,
+        fast_eval=fast_eval,
+        col_eval=col_eval,
+        col_deps=deps,
     )
 
 
@@ -608,7 +808,10 @@ def evaluate_compiled(
     read_value: Callable[[str], Any],
 ) -> float | None:
     """Evaluate a pre-compiled formula using ``read_value(channel_key)``."""
-    result = _eval_node(compiled.tree, compiled.bindings, read_value)
+    if compiled.fast_eval is not None:
+        result = compiled.fast_eval(read_value)
+    else:
+        result = _eval_node(compiled.tree, compiled.bindings, read_value)
     if result is None or not math.isfinite(result):
         return None
     return result
@@ -899,6 +1102,107 @@ class VirtualEngine:
         if _memo is not None:
             _memo[key] = result
         return result
+
+    def evaluate_column(
+        self,
+        key: str,
+        columns: Mapping[str, Sequence[float]],
+        length: int,
+        *,
+        _memo: dict[str, array] | None = None,
+    ) -> array:
+        """Vector-evaluate a virtual parameter over aligned ``array('f')`` columns."""
+        if _memo is not None and key in _memo:
+            return _memo[key]
+        nan = math.nan
+        compiled = self._compiled.get(key)
+        if compiled is None or length <= 0:
+            res = array("f", [nan] * max(0, length))
+            if _memo is not None:
+                _memo[key] = res
+            return res
+
+        memo = _memo if _memo is not None else {}
+        dep_cols: list[Sequence[float] | None] = []
+        for dep in compiled.col_deps:
+            if dep in self._by_key:
+                dep_cols.append(self.evaluate_column(dep, columns, length, _memo=memo))
+            else:
+                dep_cols.append(columns.get(dep))
+
+        if any(col is None for col in dep_cols):
+            # Missing column still needs evaluation for constants / if(...) branches.
+            missing_col = array("f", [nan] * length)
+            resolved_cols = [missing_col if col is None else col for col in dep_cols]
+        else:
+            resolved_cols = dep_cols  # type: ignore[assignment]
+
+        col_eval = compiled.col_eval
+        out = array("f")
+        if col_eval is not None:
+            n_deps = len(resolved_cols)
+            if n_deps == 0:
+                val = col_eval(())
+                fill = nan if val is None else val
+                out = array("f", [fill] * length)
+            elif n_deps == 1:
+                c0 = resolved_cols[0]
+                row = [0.0]
+                out_list = [nan] * length
+                for i in range(length):
+                    row[0] = c0[i]
+                    v = col_eval(row)
+                    if v is not None:
+                        out_list[i] = v
+                out.fromlist(out_list)
+            elif n_deps == 2:
+                c0, c1 = resolved_cols
+                row = [0.0, 0.0]
+                out_list = [nan] * length
+                for i in range(length):
+                    row[0] = c0[i]
+                    row[1] = c1[i]
+                    v = col_eval(row)
+                    if v is not None:
+                        out_list[i] = v
+                out.fromlist(out_list)
+            elif n_deps == 4:
+                c0, c1, c2, c3 = resolved_cols
+                row = [0.0, 0.0, 0.0, 0.0]
+                out_list = [nan] * length
+                for i in range(length):
+                    row[0] = c0[i]
+                    row[1] = c1[i]
+                    row[2] = c2[i]
+                    row[3] = c3[i]
+                    v = col_eval(row)
+                    if v is not None:
+                        out_list[i] = v
+                out.fromlist(out_list)
+            else:
+                row = [0.0] * n_deps
+                out_list = [nan] * length
+                for i in range(length):
+                    for d_idx in range(n_deps):
+                        row[d_idx] = resolved_cols[d_idx][i]
+                    v = col_eval(row)
+                    if v is not None:
+                        out_list[i] = v
+                out.fromlist(out_list)
+        else:
+            out_list = [nan] * length
+            for i in range(length):
+                row_map = {
+                    dep: resolved_cols[d_idx][i]
+                    for d_idx, dep in enumerate(compiled.col_deps)
+                    if resolved_cols[d_idx][i] == resolved_cols[d_idx][i]
+                }
+                v = self.evaluate(key, row_map.get, check_dynamic_page=False)
+                if v is not None:
+                    out_list[i] = v
+            out.fromlist(out_list)
+        memo[key] = out
+        return out
 
     def evaluate_all(
         self,
