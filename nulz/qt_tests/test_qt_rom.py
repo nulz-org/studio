@@ -365,6 +365,39 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
         assert "Shared axis" in shared_dlg.shared_badge.text()
         shared_dlg.close()
 
+        # Mirrored table tree badge, card sync badge, and RomInfoDialog resync UI (#252).
+        qh0_tbl = session.definition.table_by_name("Requested Torque Conversion by QH0")
+        assert qh0_tbl is not None and qh0_tbl.has_mirrors
+        assert (
+            session.definition.table_by_name(
+                "Requested Torque Conversion by QH0 - Validation Copy"
+            )
+            is None
+        )
+        qh0_item = plugin.tree_dock._table_items[qh0_tbl.id]
+        assert "[2x]" in qh0_item.text(0)
+        assert "0x175C8" in qh0_item.toolTip(0)
+
+        spec_qh0 = plugin.open_table_widget(qh0_tbl.id)
+        assert spec_qh0 is not None
+        qt_app.processEvents()
+        card_qh0 = window.workspace_area.canvas._cards[spec_qh0.id]
+        assert isinstance(card_qh0, Rom3DWidgetCard)
+        assert not card_qh0.mirror_badge.isHidden()
+        assert "2x Sync" in card_qh0.mirror_badge.text()
+        assert "0x175C8" in card_qh0._mirror_help_text
+
+        # Corrupt one mirror byte and verify RomInfoDialog surfaces divergence and resyncs it.
+        session.working[qh0_tbl.mirrors[0]] ^= 0xFF
+        info_dlg = RomInfoDialog(session, parent=window, on_changed=plugin._on_rom_edited)
+        assert info_dlg.mirror_table is not None
+        assert info_dlg.resync_mirrors_btn is not None
+        assert info_dlg.resync_mirrors_btn.isEnabled()
+        info_dlg._resync_mirrors()
+        assert session.check_mirror_parity() == []
+        assert not info_dlg.resync_mirrors_btn.isEnabled()
+        info_dlg.close()
+
         # Axis value formatter never emits scientific notation on large ranges.
         from tools.can_dashboard.qt_ui.theme import format_axis_value
 

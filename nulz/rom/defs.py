@@ -168,6 +168,7 @@ class AxisDef:
     static_values: tuple[float | str, ...] | None
     logparam: str | None = None
     channel_key: str | None = None
+    mirrors: tuple[int, ...] = ()
 
     @property
     def is_editable(self) -> bool:
@@ -182,6 +183,16 @@ class AxisDef:
         if self.storage_type is None:
             return 0
         return STORAGE_WIDTHS[self.storage_type]
+
+    @property
+    def byte_length(self) -> int:
+        return self.element_width * self.length
+
+    @property
+    def all_addresses(self) -> tuple[int, ...]:
+        if self.address is None:
+            return ()
+        return (self.address, *self.mirrors)
 
 
 @dataclass(frozen=True)
@@ -214,6 +225,7 @@ class TableDef:
     y_axis: AxisDef | None = None
     states: tuple[SwitchStateDef, ...] | None = None
     bits: tuple[BitDef, ...] | None = None
+    mirrors: tuple[int, ...] = ()
 
     @property
     def element_width(self) -> int:
@@ -222,6 +234,40 @@ class TableDef:
     @property
     def byte_length(self) -> int:
         return self.element_width * self.size_x * self.size_y
+
+    @property
+    def all_addresses(self) -> tuple[int, ...]:
+        return (self.address, *self.mirrors)
+
+    @property
+    def copy_count(self) -> int:
+        return 1 + len(self.mirrors)
+
+    @property
+    def has_mirrors(self) -> bool:
+        return bool(
+            self.mirrors
+            or (self.x_axis is not None and self.x_axis.mirrors)
+            or (self.y_axis is not None and self.y_axis.mirrors)
+        )
+
+    def mirror_summary_lines(self) -> list[str]:
+        """Return concise human-readable lines listing every synchronized ROM address."""
+        lines: list[str] = []
+        if self.mirrors:
+            addrs = ", ".join(f"0x{a:05X}" for a in self.all_addresses)
+            lines.append(f"Table ({self.copy_count}x synced): {addrs}")
+        if self.x_axis is not None and self.x_axis.mirrors:
+            addrs = ", ".join(f"0x{a:05X}" for a in self.x_axis.all_addresses)
+            lines.append(
+                f"X Axis ({len(self.x_axis.all_addresses)}x synced): {addrs}"
+            )
+        if self.y_axis is not None and self.y_axis.mirrors:
+            addrs = ", ".join(f"0x{a:05X}" for a in self.y_axis.all_addresses)
+            lines.append(
+                f"Y Axis ({len(self.y_axis.all_addresses)}x synced): {addrs}"
+            )
+        return lines
 
     @property
     def is_3d(self) -> bool:
@@ -386,6 +432,25 @@ def _parse_scaling_dict(raw: dict[str, Any] | None) -> ScalingDef | None:
     return scaling
 
 
+def _parse_mirrors(raw: Any, primary_address: int | None) -> tuple[int, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"mirrors must be a list of integer addresses, got {type(raw).__name__}")
+    seen: list[int] = []
+    seen_set: set[int] = set()
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ValueError(f"mirror address must be an integer, got {item!r}")
+        if item < 0:
+            raise ValueError(f"mirror address must be non-negative, got {item!r}")
+        if item == primary_address or item in seen_set:
+            continue
+        seen_set.add(item)
+        seen.append(item)
+    return tuple(seen)
+
+
 def _parse_axis_dict(raw: dict[str, Any] | None) -> AxisDef | None:
     if raw is None:
         return None
@@ -398,10 +463,12 @@ def _parse_axis_dict(raw: dict[str, Any] | None) -> AxisDef | None:
     static_raw = raw.get("static_values")
     static_values = tuple(static_raw) if static_raw is not None else None
     scaling = _parse_scaling_dict(raw.get("scaling")) or ScalingDef()
+    address = int(raw["address"]) if raw.get("address") is not None else None
+    mirrors = _parse_mirrors(raw.get("mirrors"), address) if kind == "rom" else ()
     return AxisDef(
         kind=kind,
         name=str(raw.get("name", "Axis")),
-        address=int(raw["address"]) if raw.get("address") is not None else None,
+        address=address,
         storage_type=storage_type,
         endian=str(raw.get("endian", "big")),
         length=int(raw.get("length", 0)),
@@ -409,6 +476,7 @@ def _parse_axis_dict(raw: dict[str, Any] | None) -> AxisDef | None:
         static_values=static_values,
         logparam=raw.get("logparam"),
         channel_key=raw.get("channel_key"),
+        mirrors=mirrors,
     )
 
 
@@ -486,13 +554,14 @@ def _parse_table_dict(raw: dict[str, Any]) -> TableDef:
         if bits_raw is not None
         else None
     )
+    address = int(raw["address"])
     return TableDef(
         id=str(raw["id"]),
         type=table_type,
         name=str(raw["name"]),
         category=str(raw.get("category", "General")),
         description=str(raw.get("description", "")),
-        address=int(raw["address"]),
+        address=address,
         storage_type=storage_type,
         endian=str(raw.get("endian", "big")),
         size_x=int(raw.get("size_x", 1)),
@@ -503,6 +572,7 @@ def _parse_table_dict(raw: dict[str, Any]) -> TableDef:
         y_axis=_parse_axis_dict(raw.get("y_axis")),
         states=states,
         bits=bits,
+        mirrors=_parse_mirrors(raw.get("mirrors"), address),
     )
 
 

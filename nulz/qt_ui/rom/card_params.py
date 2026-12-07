@@ -405,6 +405,8 @@ class RomParamsWidgetCard(WidgetCardBase):
             meta.append(tbl.scaling.units)
         if meta:
             parts.append(" \u00b7 ".join(meta))
+        if tbl.has_mirrors:
+            parts.extend(tbl.mirror_summary_lines())
         if tbl.description:
             parts.append(textwrap.fill(tbl.description, width=68))
         return "\n".join(parts)
@@ -423,6 +425,8 @@ class RomParamsWidgetCard(WidgetCardBase):
                 stock_val = session.read_stock_cell(tbl.id, 0, 0) if hasattr(session, "read_stock_cell") else None
                 if stock_val is not None:
                     parts.append(f"Stock {scaling.format_value(stock_val)}{unit_sfx}")
+            if tbl.mirrors:
+                parts.append(f"{tbl.copy_count}x synced")
             parts.append("\u2191/\u2193 step \u00b7 math: = + - * / %")
         else:
             parts.append(tbl.name)
@@ -430,6 +434,8 @@ class RomParamsWidgetCard(WidgetCardBase):
                 parts.append(f"0x{tbl.address:06X}")
             if tbl.storage_type:
                 parts.append(tbl.storage_type)
+            if tbl.mirrors:
+                parts.append(f"{tbl.copy_count}x synced")
         txt = "  \u00b7  ".join(parts)
         self.inspector_label.setText(txt)
         self.inspector_label.setToolTip(self._param_help_text(tbl))

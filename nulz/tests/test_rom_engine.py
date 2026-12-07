@@ -11,8 +11,16 @@ import zipfile
 
 from patches import rom_checksums
 from tools.can_dashboard.rom import (
+    AxisDef,
+    BitDef,
+    MirrorParityError,
+    RomDefinition,
     RomDefinitionPack,
+    RomIdDef,
     RomSession,
+    ScalingDef,
+    SwitchStateDef,
+    TableDef,
     apply_pclink_math,
     compute_diff_summary,
     compute_view_matrix,
@@ -368,6 +376,225 @@ class RomOpsTest(unittest.TestCase):
 
         summary = compute_diff_summary(session, against="stock")
         self.assertTrue(any(item.table_id == tbl.id and item.changed_cells > 0 for item in summary))
+
+
+class SynchronizedMirrorsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.pack: RomDefinitionPack = load_definition_pack(
+            default_definition_pack_path()
+        )
+        cls.jk08a_stock = _stock_rom_path("JK08A")
+
+    def test_jk08a_and_1ek7a_load_synchronized_mirror_definitions(self):
+        jk08a = self.pack.by_id("JK08A")
+        assert jk08a is not None
+        qh0 = jk08a.table_by_name("Requested Torque Conversion by QH0")
+        assert qh0 is not None
+        self.assertEqual(qh0.address, 0x0E98E)
+        self.assertEqual(qh0.mirrors, (0x175C8,))
+        self.assertEqual(qh0.all_addresses, (0x0E98E, 0x175C8))
+        self.assertTrue(qh0.has_mirrors)
+        self.assertEqual(qh0.copy_count, 2)
+        self.assertIsNotNone(qh0.x_axis)
+        self.assertIsNotNone(qh0.y_axis)
+        assert qh0.x_axis is not None and qh0.y_axis is not None
+        self.assertEqual(qh0.x_axis.mirrors, (0x18AC6,))
+        self.assertEqual(qh0.y_axis.mirrors, (0x18716,))
+        self.assertIsNone(
+            jk08a.table_by_name("Requested Torque Conversion by QH0 - Validation Copy")
+        )
+
+        ek7a = self.pack.by_id("1EK7A")
+        assert ek7a is not None
+        vvel = ek7a.table_by_name("VVEL Command Word - Shaft Angle Conversion")
+        assert vvel is not None
+        self.assertEqual(len(vvel.mirrors), 1)
+        self.assertIsNotNone(vvel.x_axis)
+        assert vvel.x_axis is not None
+        self.assertEqual(len(vvel.x_axis.mirrors), 1)
+        self.assertIsNone(
+            ek7a.table_by_name("VVEL Command Word - Shaft Angle Conversion, Second Copy")
+        )
+
+    def test_atomic_mirrored_table_and_axis_edits_undo_redo_and_export(self):
+        session = RomSession.open_image(self.jk08a_stock, self.pack)
+        self.assertEqual(session.check_mirror_parity(), [])
+
+        qh0 = session.definition.table_by_name("Requested Torque Conversion by QH0")
+        assert qh0 is not None
+        mirror_addr = qh0.mirrors[0]
+        byte_len = qh0.byte_length
+
+        # Cell edit atomically updates primary and validation copy in ONE transaction.
+        before = session.read_cell(qh0.id, 2, 3)
+        depth_before = session.undo_depth
+        changed = apply_pclink_math(session, qh0.id, [(2, 3), (2, 4)], "+12.5")
+        self.assertEqual(changed, 2)
+        self.assertEqual(session.undo_depth, depth_before + 1)
+        self.assertEqual(
+            session.working[qh0.address : qh0.address + byte_len],
+            session.working[mirror_addr : mirror_addr + byte_len],
+        )
+        self.assertAlmostEqual(session.read_cell(qh0.id, 2, 3), before + 12.5, places=1)
+        self.assertEqual(session.check_mirror_parity(), [])
+
+        # Single undo restores BOTH primary and mirror copies.
+        session.undo()
+        self.assertEqual(
+            session.working[qh0.address : qh0.address + byte_len],
+            session.stock_bytes[qh0.address : qh0.address + byte_len],
+        )
+        self.assertEqual(
+            session.working[mirror_addr : mirror_addr + byte_len],
+            session.stock_bytes[mirror_addr : mirror_addr + byte_len],
+        )
+
+        # Redo reapplies BOTH primary and mirror copies.
+        session.redo()
+        self.assertEqual(
+            session.working[qh0.address : qh0.address + byte_len],
+            session.working[mirror_addr : mirror_addr + byte_len],
+        )
+
+        # Axis edit atomically updates primary and mirror axis breakpoints.
+        assert qh0.x_axis is not None and qh0.x_axis.address is not None
+        ax_pri = qh0.x_axis.address
+        ax_mir = qh0.x_axis.mirrors[0]
+        ax_len = qh0.x_axis.byte_length
+        orig_x = session.read_axis_values(qh0.id, "x")
+        session.write_axis_values(qh0.id, "x", {1: float(orig_x[1]) + 2.0})
+        self.assertEqual(
+            session.working[ax_pri : ax_pri + ax_len],
+            session.working[ax_mir : ax_mir + ax_len],
+        )
+        self.assertEqual(session.check_mirror_parity(), [])
+
+        # Export succeeds with valid checksums and identical mirror bytes.
+        exported = session.export_bytes(recalculate_checksums=True)
+        rom_checksums.require_valid(exported, rom_checksums.layout_for_rom("JK08A"))
+        self.assertEqual(
+            exported[qh0.address : qh0.address + byte_len],
+            exported[mirror_addr : mirror_addr + byte_len],
+        )
+        self.assertEqual(
+            exported[ax_pri : ax_pri + ax_len],
+            exported[ax_mir : ax_mir + ax_len],
+        )
+
+    def test_diverged_mirror_detection_on_load_export_refusal_and_resync(self):
+        stock = bytearray(self.jk08a_stock.read_bytes())
+        jk08a = self.pack.by_id("JK08A")
+        assert jk08a is not None
+        qh0 = jk08a.table_by_name("Requested Torque Conversion by QH0")
+        assert qh0 is not None
+        # Corrupt one byte in the validation copy before loading.
+        corrupt_offset = qh0.mirrors[0] + 4
+        stock[corrupt_offset] ^= 0xFF
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_path = Path(tmp) / "jk08a-diverged.bin"
+            bad_path.write_bytes(bytes(stock))
+            session = RomSession.open_image(bad_path, self.pack)
+
+        self.assertTrue(any("Mirrored copy mismatch" in w for w in session.warnings))
+        mismatches = session.check_mirror_parity()
+        self.assertEqual(len(mismatches), 1)
+        self.assertEqual(mismatches[0].table_id, qh0.id)
+        self.assertEqual(mismatches[0].target, "table")
+        self.assertEqual(mismatches[0].mirror_address, qh0.mirrors[0])
+        self.assertEqual(mismatches[0].differing_bytes, 1)
+
+        # Export refuses to write while mirrors are out of sync.
+        with self.assertRaises(MirrorParityError):
+            session.export_bytes(recalculate_checksums=True)
+
+        # Resync repairs parity in one undoable transaction, then export succeeds.
+        synced = session.resync_mirrors()
+        self.assertEqual(synced, 1)
+        self.assertEqual(session.check_mirror_parity(), [])
+        self.assertTrue(session.is_table_modified(qh0.id))
+        exported = session.export_bytes(recalculate_checksums=True)
+        rom_checksums.require_valid(exported, rom_checksums.layout_for_rom("JK08A"))
+
+        # Undo restores the diverged byte; redo restores parity.
+        session.undo()
+        self.assertEqual(len(session.check_mirror_parity()), 1)
+        session.redo()
+        self.assertEqual(session.check_mirror_parity(), [])
+
+    def test_synthetic_multi_copy_scalar_switch_and_bitwise_mirrors(self):
+        scalar = TableDef(
+            id="0x0010:Mirrored Scalar",
+            type="1D",
+            name="Mirrored Scalar",
+            category="General",
+            description="",
+            address=0x10,
+            storage_type="uint16",
+            endian="big",
+            size_x=1,
+            size_y=1,
+            scaling=ScalingDef("RPM", "x*10", "x/10"),
+            mirrors=(0x20, 0x30),
+        )
+        switch = TableDef(
+            id="0x0040:Mirrored Switch",
+            type="Switch",
+            name="Mirrored Switch",
+            category="General",
+            description="",
+            address=0x40,
+            storage_type="uint8",
+            endian="big",
+            size_x=2,
+            size_y=1,
+            states=(
+                SwitchStateDef("Off", b"\x00\x00"),
+                SwitchStateDef("On", b"\x01\x02"),
+            ),
+            mirrors=(0x50, 0x60),
+        )
+        bitwise = TableDef(
+            id="0x0070:Mirrored Bits",
+            type="BitwiseSwitch",
+            name="Mirrored Bits",
+            category="General",
+            description="",
+            address=0x70,
+            storage_type="uint8",
+            endian="big",
+            size_x=1,
+            size_y=1,
+            bits=(BitDef("Enable", 2),),
+            mirrors=(0x74, 0x78),
+        )
+        rom_def = RomDefinition(
+            rom_id=RomIdDef("SYNTH", 0, "SY", file_size=0x100),
+            checksum_layout=None,
+            tables=(scalar, switch, bitwise),
+        )
+        buf = bytearray(0x100)
+        buf[0:2] = b"SY"
+        session = RomSession(rom_def, bytes(buf))
+        self.assertEqual(session.check_mirror_parity(), [])
+
+        session.write_table_cells(scalar.id, {(0, 0): 1250.0})
+        for addr in (0x10, 0x20, 0x30):
+            self.assertEqual(session.working[addr : addr + 2], (125).to_bytes(2, "big"))
+
+        session.write_switch_state(switch.id, "On")
+        for addr in (0x40, 0x50, 0x60):
+            self.assertEqual(session.working[addr : addr + 2], b"\x01\x02")
+
+        session.write_bitwise_bit(bitwise.id, "Enable", True)
+        for addr in (0x70, 0x74, 0x78):
+            self.assertEqual(session.working[addr], 0x04)
+
+        self.assertEqual(session.check_mirror_parity(), [])
+        session.revert_table(scalar.id)
+        for addr in (0x10, 0x20, 0x30):
+            self.assertEqual(session.working[addr : addr + 2], b"\x00\x00")
 
 
 if __name__ == "__main__":

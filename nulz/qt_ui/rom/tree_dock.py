@@ -30,6 +30,16 @@ CAT_PATH_ROLE = Qt.ItemDataRole.UserRole + 2
 CAT_META_ROLE = Qt.ItemDataRole.UserRole + 3
 
 
+def _tree_item_label(tbl, mod_n: int) -> str:
+    sync_tag = (
+        f" [{tbl.copy_count}x]"
+        if tbl.mirrors
+        else (" [sync]" if tbl.has_mirrors else "")
+    )
+    star = f"  *{mod_n}" if mod_n else ""
+    return f"{tbl.name}{sync_tag}{star}"
+
+
 class _ElidedPushButton(QPushButton):
     """Push button that elides its label with '...' instead of hard-clipping when narrowed."""
 
@@ -400,8 +410,7 @@ class RomCalibrationTreeDock(QFrame):
             except KeyError:
                 continue
             mod_n = mod_counts.get(tbl_id, 0)
-            star = f"  *{mod_n}" if mod_n else ""
-            want_txt = f"{tbl.name}{star}"
+            want_txt = _tree_item_label(tbl, mod_n)
             if child.text(0) != want_txt:
                 child.setText(0, want_txt)
                 if tbl.is_3d:
@@ -540,8 +549,7 @@ class RomCalibrationTreeDock(QFrame):
                     cat_item.setExpanded(True)
 
             for tbl, mod_n in node["tables"]:
-                star = f"  *{mod_n}" if mod_n else ""
-                child = QTreeWidgetItem([f"{tbl.name}{star}"])
+                child = QTreeWidgetItem([_tree_item_label(tbl, mod_n)])
                 child.setData(0, Qt.ItemDataRole.UserRole, tbl.id)
                 if tbl.is_3d:
                     child.setIcon(0, ico_3d_mod if mod_n else ico_3d)
@@ -553,6 +561,8 @@ class RomCalibrationTreeDock(QFrame):
                     child.setIcon(0, ico_cfg_mod if mod_n else ico_cfg)
                     child.setForeground(0, c_mod if mod_n else c_cfg)
                 tip_parts = [f"{tbl.name} ({tbl.type})"]
+                if tbl.has_mirrors:
+                    tip_parts.extend(tbl.mirror_summary_lines())
                 if tbl.description:
                     tip_parts.append(textwrap.fill(tbl.description, width=68))
                 child.setToolTip(0, "\n".join(tip_parts))
@@ -600,6 +610,12 @@ class RomCalibrationTreeDock(QFrame):
                 f"Copy Address ({addr_hex})",
                 lambda a=addr_hex: QApplication.clipboard().setText(a),
             )
+            if tbl.has_mirrors:
+                all_text = "\n".join(tbl.mirror_summary_lines())
+                menu.addAction(
+                    f"Copy Mirrored Addresses ({tbl.copy_count}x)",
+                    lambda txt=all_text: QApplication.clipboard().setText(txt),
+                )
         agent_plugin = getattr(self.window(), "agent_plugin", None)
         if agent_plugin is not None:
             menu.addSeparator()

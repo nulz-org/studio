@@ -26,6 +26,8 @@ from tools.can_dashboard.rom.defs import (
 )
 from tools.can_dashboard.rom.engine import (
     ByteChange,
+    MirrorMismatch,
+    MirrorParityError,
     RomSession,
     Transaction,
 )
@@ -73,6 +75,8 @@ __all__ = [
     "DEFAULT_TRAIL_LENGTH",
     "MapAxisBinding",
     "MapTrackingState",
+    "MirrorMismatch",
+    "MirrorParityError",
     "PclinkExpr",
     "RomDefinition",
     "RomDefinitionPack",

@@ -204,7 +204,7 @@ class RomLiveTrackerTest(unittest.TestCase):
         self.assertAlmostEqual(fc_state.x_val, 50.0, places=3)
         self.assertAlmostEqual(fc_state.y_val, 3200.0, places=3)
 
-        tq = session.definition.table_by_name("Requested Torque Conversion by QH0 - Primary")
+        tq = session.definition.table_by_name("Requested Torque Conversion by QH0")
         assert tq is not None
         tq_bind = tracker.binding_for(tq.id)
         self.assertEqual(tq_bind.x_channel, "request_flow")

@@ -794,6 +794,14 @@ class Rom3DWidgetCard(WidgetCardBase):
 
         bar.addStretch(1)
 
+        self.mirror_badge = QPushButton("", self._toolbar_wrap)
+        self.mirror_badge.setObjectName("RomMirrorBadge")
+        self.mirror_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mirror_badge.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.mirror_badge.clicked.connect(self._show_mirror_popover)
+        self.mirror_badge.hide()
+        bar.addWidget(self.mirror_badge)
+
         self.cmp_pill = QLabel("", self._toolbar_wrap)
         self.cmp_pill.hide()
         bar.addWidget(self.cmp_pill)
@@ -1069,6 +1077,11 @@ class Rom3DWidgetCard(WidgetCardBase):
         if tip:
             show_help_popover(self._x_help_btn, tip, theme=self._theme)
 
+    def _show_mirror_popover(self) -> None:
+        tip = getattr(self, "_mirror_help_text", "")
+        if tip:
+            show_help_popover(self.mirror_badge, tip, theme=self._theme)
+
     def update_spec(self, spec: WidgetSpec) -> None:
         super().update_spec(spec)
         new_tid = str(spec.options.get("table_id", ""))
@@ -1185,12 +1198,45 @@ class Rom3DWidgetCard(WidgetCardBase):
             tbl_parts = [f"{tbl.name} ({tbl.rows}x{tbl.cols} {tbl.storage_type})"]
             if isinstance(tbl.address, int):
                 tbl_parts.append(f"ROM 0x{tbl.address:06X}" + (f" \u00b7 Unit: {unit}" if unit else ""))
+            if tbl.has_mirrors:
+                tbl_parts.extend(tbl.mirror_summary_lines())
             if tbl.description:
                 tbl_parts.append(textwrap.fill(tbl.description, width=64))
             self._table_help_text = "\n".join(tbl_parts)
             self._title_help_btn.setToolTip("")
             self._title_help_btn.setAccessibleDescription(self._table_help_text)
             self._title_help_btn.show()
+
+            if tbl.has_mirrors:
+                mismatches = session.check_mirror_parity(table_id=tbl.id)
+                label = (
+                    f"{tbl.copy_count}x Diverged"
+                    if mismatches
+                    else (f"{tbl.copy_count}x Sync" if tbl.mirrors else "Axis Sync")
+                )
+                accent = t.amber if mismatches else t.cyan
+                self.mirror_badge.setText(label)
+                self.mirror_badge.setStyleSheet(
+                    f"color: {accent}; border: 1px solid {accent}; border-radius: 3px; "
+                    f"background: transparent; padding: 0px 5px; font-family: {MONO_CSS}; "
+                    f"font-size: {scaled_px(10)}px; font-weight: 600;"
+                )
+                pop_lines = [
+                    f"Synchronized copies ({tbl.name})",
+                    *tbl.mirror_summary_lines(),
+                    (
+                        f"Status: DIVERGED ({len(mismatches)} region(s) differ). "
+                        "Use ROM Info & Checksums to resync."
+                        if mismatches
+                        else "Status: In sync (edits write all copies atomically)."
+                    ),
+                ]
+                self._mirror_help_text = "\n".join(pop_lines)
+                self.mirror_badge.setToolTip("Click to inspect synchronized ROM addresses")
+                self.mirror_badge.show()
+            else:
+                self._mirror_help_text = ""
+                self.mirror_badge.hide()
 
             if tbl.x_axis is not None:
                 ax = tbl.x_axis

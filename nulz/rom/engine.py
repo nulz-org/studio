@@ -64,6 +64,44 @@ class Transaction:
     changes: tuple[ByteChange, ...]
 
 
+@dataclass(frozen=True)
+class MirrorMismatch:
+    """One diverged synchronized mirror region detected in a ROM buffer."""
+
+    table_id: str
+    table_name: str
+    target: Literal["table", "x_axis", "y_axis"]
+    primary_address: int
+    mirror_address: int
+    differing_bytes: int
+    total_bytes: int
+
+    def describe(self) -> str:
+        scope = (
+            "table"
+            if self.target == "table"
+            else ("X axis" if self.target == "x_axis" else "Y axis")
+        )
+        return (
+            f"{self.table_name} ({scope}): primary 0x{self.primary_address:05X} != "
+            f"mirror 0x{self.mirror_address:05X} ({self.differing_bytes}/{self.total_bytes} bytes differ)"
+        )
+
+
+class MirrorParityError(ValueError):
+    """Raised when exporting a ROM image whose synchronized mirrors are diverged."""
+
+    def __init__(self, mismatches: Iterable[MirrorMismatch]) -> None:
+        self.mismatches: tuple[MirrorMismatch, ...] = tuple(mismatches)
+        lines = [
+            f"Cannot export ROM: {len(self.mismatches)} synchronized mirror region(s) are out of sync:"
+        ]
+        lines.extend(f"  - {item.describe()}" for item in self.mismatches[:8])
+        if len(self.mismatches) > 8:
+            lines.append(f"  ... and {len(self.mismatches) - 8} more")
+        super().__init__("\n".join(lines))
+
+
 def _unpack_scalar(
     buf: bytes | bytearray,
     offset: int,
@@ -164,8 +202,8 @@ class RomSession:
 
         self._undo_stack: list[Transaction] = []
         self._redo_stack: list[Transaction] = []
-        # Per-table baseline byte snapshots for "Undo Short Term Changes".
-        self._short_term: dict[str, bytes] = {}
+        # Per-table baseline byte snapshots for "Undo Short Term Changes" (primary + mirrors).
+        self._short_term: dict[str, dict[int, bytes]] = {}
         self._table_index: dict[str, TableDef] = {
             table.id: table for table in definition.tables
         }
@@ -174,6 +212,9 @@ class RomSession:
         self._axis_cache: dict[tuple[str, str, ImageSource], tuple[float | str, ...]] = {}
         self._modified_cells_cache: dict[str, frozenset[tuple[int, int]]] = {}
         self._modified_counts_cache: dict[str, int] | None = None
+
+        for mismatch in self.check_mirror_parity(source="current"):
+            self.warnings.append(f"Mirrored copy mismatch: {mismatch.describe()}")
 
     @property
     def revision(self) -> int:
@@ -282,12 +323,148 @@ class RomSession:
             return self.compare_bytes
         raise ValueError(f"unknown source: {source!r}")
 
-    def _cell_offset(self, tbl: TableDef, row: int, col: int) -> int:
+    def _cell_offset(
+        self, tbl: TableDef, row: int, col: int, *, base_address: int | None = None
+    ) -> int:
         if not (0 <= row < tbl.rows and 0 <= col < tbl.cols):
             raise IndexError(
                 f"cell ({row}, {col}) out of bounds for {tbl.name} ({tbl.rows}x{tbl.cols})"
             )
-        return tbl.address + (row * tbl.cols + col) * tbl.element_width
+        base = tbl.address if base_address is None else base_address
+        return base + (row * tbl.cols + col) * tbl.element_width
+
+    def check_mirror_parity(
+        self,
+        *,
+        source: ImageSource = "current",
+        table_id: str | None = None,
+    ) -> list[MirrorMismatch]:
+        """Return every synchronized table or axis mirror whose bytes diverge from primary."""
+        buf = self._buffer(source)
+        tables = (self.table(table_id),) if table_id is not None else self.definition.tables
+        mismatches: list[MirrorMismatch] = []
+        mv = memoryview(buf)
+
+        for tbl in tables:
+            if tbl.mirrors:
+                byte_len = tbl.byte_length
+                p_start = tbl.address
+                p_end = p_start + byte_len
+                if p_end <= len(buf):
+                    for m_addr in tbl.mirrors:
+                        m_end = m_addr + byte_len
+                        if m_end > len(buf):
+                            continue
+                        if tbl.bit_mask is not None and not (tbl.is_switch or tbl.is_bitwise):
+                            total = tbl.rows * tbl.cols
+                            p_vals = _unpack_array(
+                                buf, p_start, total, tbl.storage_type, tbl.endian, tbl.bit_mask
+                            )
+                            m_vals = _unpack_array(
+                                buf, m_addr, total, tbl.storage_type, tbl.endian, tbl.bit_mask
+                            )
+                            diff_cells = sum(1 for a, b in zip(p_vals, m_vals) if a != b)
+                            if diff_cells:
+                                mismatches.append(
+                                    MirrorMismatch(
+                                        table_id=tbl.id,
+                                        table_name=tbl.name,
+                                        target="table",
+                                        primary_address=p_start,
+                                        mirror_address=m_addr,
+                                        differing_bytes=diff_cells * tbl.element_width,
+                                        total_bytes=byte_len,
+                                    )
+                                )
+                        elif mv[p_start:p_end] != mv[m_addr:m_end]:
+                            diff = sum(
+                                1 for a, b in zip(mv[p_start:p_end], mv[m_addr:m_end]) if a != b
+                            )
+                            mismatches.append(
+                                MirrorMismatch(
+                                    table_id=tbl.id,
+                                    table_name=tbl.name,
+                                    target="table",
+                                    primary_address=p_start,
+                                    mirror_address=m_addr,
+                                    differing_bytes=diff,
+                                    total_bytes=byte_len,
+                                )
+                            )
+
+            for axis_key, ax in (("x_axis", tbl.x_axis), ("y_axis", tbl.y_axis)):
+                if (
+                    ax is None
+                    or not ax.is_editable
+                    or ax.address is None
+                    or not ax.mirrors
+                ):
+                    continue
+                ax_len = ax.byte_length
+                p_start = ax.address
+                p_end = p_start + ax_len
+                if p_end > len(buf):
+                    continue
+                for m_addr in ax.mirrors:
+                    m_end = m_addr + ax_len
+                    if m_end > len(buf):
+                        continue
+                    if mv[p_start:p_end] != mv[m_addr:m_end]:
+                        diff = sum(
+                            1 for a, b in zip(mv[p_start:p_end], mv[m_addr:m_end]) if a != b
+                        )
+                        mismatches.append(
+                            MirrorMismatch(
+                                table_id=tbl.id,
+                                table_name=tbl.name,
+                                target=axis_key,  # type: ignore[arg-type]
+                                primary_address=p_start,
+                                mirror_address=m_addr,
+                                differing_bytes=diff,
+                                total_bytes=ax_len,
+                            )
+                        )
+        return mismatches
+
+    def resync_mirrors(self, table_id: str | None = None) -> int:
+        """Copy primary bytes into every diverged mirror copy in one atomic transaction."""
+        mismatches = self.check_mirror_parity(source="current", table_id=table_id)
+        if not mismatches:
+            return 0
+        edits: dict[int, bytes] = {}
+        synced_regions = 0
+        for item in mismatches:
+            tbl = self.table(item.table_id)
+            if item.target == "table" and tbl.bit_mask is not None and not (tbl.is_switch or tbl.is_bitwise):
+                total = tbl.rows * tbl.cols
+                width = tbl.element_width
+                for idx in range(total):
+                    p_off = item.primary_address + idx * width
+                    m_off = item.mirror_address + idx * width
+                    p_masked = _unpack_scalar(
+                        self.working, p_off, tbl.storage_type, tbl.endian, tbl.bit_mask
+                    )
+                    edits[m_off] = _pack_scalar(
+                        self.working,
+                        m_off,
+                        tbl.storage_type,
+                        tbl.endian,
+                        float(p_masked),
+                        tbl.bit_mask,
+                    )
+            else:
+                primary_bytes = bytes(
+                    self.working[item.primary_address : item.primary_address + item.total_bytes]
+                )
+                edits[item.mirror_address] = primary_bytes
+            synced_regions += 1
+        label = (
+            f"Resync mirrors ({self.table(table_id).name})"
+            if table_id is not None
+            else f"Resync {synced_regions} mirrored region(s)"
+        )
+        committed = self._commit(edits, label=label, table_id=table_id)
+        return synced_regions if committed else 0
 
     def read_cell_raw(
         self, table_id: str, row: int, col: int, *, source: ImageSource = "current"
@@ -438,11 +615,12 @@ class RomSession:
         return True
 
     def capture_short_term_baseline(self, table_id: str) -> None:
-        """Snapshot current table bytes as the baseline for Undo Short Term Changes."""
+        """Snapshot current table bytes (primary + mirrors) for Undo Short Term Changes."""
         tbl = self.table(table_id)
-        self._short_term[table_id] = bytes(
-            self.working[tbl.address : tbl.address + tbl.byte_length]
-        )
+        self._short_term[table_id] = {
+            addr: bytes(self.working[addr : addr + tbl.byte_length])
+            for addr in tbl.all_addresses
+        }
 
     def write_table_cells(
         self,
@@ -455,16 +633,17 @@ class RomSession:
         scaling = tbl.scaling or ScalingDef()
         edits: dict[int, bytes] = {}
         for (row, col), eng_val in updates.items():
-            offset = self._cell_offset(tbl, row, col)
             raw_val = scaling.eng_to_raw(float(eng_val))
-            edits[offset] = _pack_scalar(
-                self.working,
-                offset,
-                tbl.storage_type,
-                tbl.endian,
-                raw_val,
-                tbl.bit_mask,
-            )
+            for base_addr in tbl.all_addresses:
+                offset = self._cell_offset(tbl, row, col, base_address=base_addr)
+                edits[offset] = _pack_scalar(
+                    self.working,
+                    offset,
+                    tbl.storage_type,
+                    tbl.endian,
+                    raw_val,
+                    tbl.bit_mask,
+                )
         return self._commit(edits, label=label, table_id=table_id)
 
     def write_axis_values(
@@ -484,11 +663,12 @@ class RomSession:
         for idx, eng_val in updates.items():
             if not (0 <= idx < ax.length):
                 raise IndexError(f"axis index {idx} out of range 0..{ax.length - 1}")
-            offset = ax.address + idx * width
             raw_val = ax.scaling.eng_to_raw(float(eng_val))
-            edits[offset] = _pack_scalar(
-                self.working, offset, ax.storage_type, ax.endian, raw_val
-            )
+            for base_addr in ax.all_addresses:
+                offset = base_addr + idx * width
+                edits[offset] = _pack_scalar(
+                    self.working, offset, ax.storage_type, ax.endian, raw_val
+                )
         return self._commit(edits, label=label, table_id=table_id)
 
     def write_switch_state(self, table_id: str, state_name: str) -> bool:
@@ -502,7 +682,7 @@ class RomSession:
                         f"switch state {state_name!r} length {len(st.data)} != {tbl.byte_length}"
                     )
                 return self._commit(
-                    {tbl.address: st.data},
+                    {addr: st.data for addr in tbl.all_addresses},
                     label=f"Set {tbl.name} = {state_name}",
                     table_id=table_id,
                 )
@@ -521,14 +701,16 @@ class RomSession:
                 break
         if target is None:
             raise KeyError(f"unknown bit {bit_name!r} for {tbl.name!r}")
-        cur = _unpack_scalar(self.working, tbl.address, tbl.storage_type, tbl.endian)
         mask = 1 << target.position
-        updated = (cur | mask) if enabled else (cur & ~mask)
-        packed = _pack_scalar(
-            self.working, tbl.address, tbl.storage_type, tbl.endian, float(updated)
-        )
+        edits: dict[int, bytes] = {}
+        for addr in tbl.all_addresses:
+            cur = _unpack_scalar(self.working, addr, tbl.storage_type, tbl.endian)
+            updated = (cur | mask) if enabled else (cur & ~mask)
+            edits[addr] = _pack_scalar(
+                self.working, addr, tbl.storage_type, tbl.endian, float(updated)
+            )
         return self._commit(
-            {tbl.address: packed},
+            edits,
             label=f"Toggle {bit_name} = {'ON' if enabled else 'OFF'}",
             table_id=table_id,
         )
@@ -570,13 +752,13 @@ class RomSession:
         return tx
 
     def undo_short_term(self, table_id: str) -> bool:
-        """Revert table bytes to the per-table short-term baseline."""
+        """Revert table bytes (primary + mirrors) to the per-table short-term baseline."""
         tbl = self.table(table_id)
         baseline = self._short_term.get(table_id)
         if baseline is None:
             return False
         return self._commit(
-            {tbl.address: baseline},
+            dict(baseline),
             label=f"Undo short-term changes ({tbl.name})",
             table_id=table_id,
         )
@@ -588,25 +770,26 @@ class RomSession:
         edits: dict[int, bytes] = {}
         width = tbl.element_width
         for row, col in cells:
-            offset = self._cell_offset(tbl, row, col)
-            if tbl.bit_mask is not None:
-                stock_masked = _unpack_scalar(
-                    self.stock_bytes,
-                    offset,
-                    tbl.storage_type,
-                    tbl.endian,
-                    tbl.bit_mask,
-                )
-                edits[offset] = _pack_scalar(
-                    self.working,
-                    offset,
-                    tbl.storage_type,
-                    tbl.endian,
-                    float(stock_masked),
-                    tbl.bit_mask,
-                )
-            else:
-                edits[offset] = self.stock_bytes[offset : offset + width]
+            for base_addr in tbl.all_addresses:
+                offset = self._cell_offset(tbl, row, col, base_address=base_addr)
+                if tbl.bit_mask is not None:
+                    stock_masked = _unpack_scalar(
+                        self.stock_bytes,
+                        offset,
+                        tbl.storage_type,
+                        tbl.endian,
+                        tbl.bit_mask,
+                    )
+                    edits[offset] = _pack_scalar(
+                        self.working,
+                        offset,
+                        tbl.storage_type,
+                        tbl.endian,
+                        float(stock_masked),
+                        tbl.bit_mask,
+                    )
+                else:
+                    edits[offset] = self.stock_bytes[offset : offset + width]
         return self._commit(edits, label="Revert selection to stock", table_id=table_id)
 
     def revert_table(self, table_id: str) -> bool:
@@ -614,9 +797,12 @@ class RomSession:
         if tbl.bit_mask is not None:
             all_cells = [(r, c) for r in range(tbl.rows) for c in range(tbl.cols)]
             return self.revert_selection(table_id, all_cells)
-        stock_slice = self.stock_bytes[tbl.address : tbl.address + tbl.byte_length]
+        edits = {
+            addr: self.stock_bytes[addr : addr + tbl.byte_length]
+            for addr in tbl.all_addresses
+        }
         return self._commit(
-            {tbl.address: stock_slice},
+            edits,
             label=f"Revert {tbl.name} to stock",
             table_id=table_id,
         )
@@ -633,10 +819,14 @@ class RomSession:
         if cached is not None:
             return cached
         tbl = self.table(table_id)
-        start = tbl.address
-        end = start + tbl.byte_length
-        # Fast zero-copy byte comparison skips unmodified tables in C speed.
-        if memoryview(self.working)[start:end] == memoryview(self.stock_bytes)[start:end]:
+        byte_len = tbl.byte_length
+        mv_work = memoryview(self.working)
+        mv_stock = memoryview(self.stock_bytes)
+        # Fast zero-copy byte comparison skips unmodified tables (primary + mirrors) in C speed.
+        if all(
+            mv_work[addr : addr + byte_len] == mv_stock[addr : addr + byte_len]
+            for addr in tbl.all_addresses
+        ):
             empty: frozenset[tuple[int, int]] = frozenset()
             self._modified_cells_cache[table_id] = empty
             return empty
@@ -646,16 +836,19 @@ class RomSession:
             return res
         changed: set[tuple[int, int]] = set()
         total = tbl.rows * tbl.cols
-        cur_vals = _unpack_array(
-            self.working, start, total, tbl.storage_type, tbl.endian, tbl.bit_mask
-        )
-        stk_vals = _unpack_array(
-            self.stock_bytes, start, total, tbl.storage_type, tbl.endian, tbl.bit_mask
-        )
         cols = tbl.cols
-        for idx in range(total):
-            if cur_vals[idx] != stk_vals[idx]:
-                changed.add((idx // cols, idx % cols))
+        for addr in tbl.all_addresses:
+            if mv_work[addr : addr + byte_len] == mv_stock[addr : addr + byte_len]:
+                continue
+            cur_vals = _unpack_array(
+                self.working, addr, total, tbl.storage_type, tbl.endian, tbl.bit_mask
+            )
+            stk_vals = _unpack_array(
+                self.stock_bytes, addr, total, tbl.storage_type, tbl.endian, tbl.bit_mask
+            )
+            for idx in range(total):
+                if cur_vals[idx] != stk_vals[idx]:
+                    changed.add((idx // cols, idx % cols))
         frozen = frozenset(changed)
         self._modified_cells_cache[table_id] = frozen
         return frozen
@@ -695,7 +888,13 @@ class RomSession:
             return None
         return verify_rom_checksums(self._buffer(source), layout)
 
-    def export_bytes(self, *, recalculate_checksums: bool = True) -> bytes:
+    def export_bytes(
+        self, *, recalculate_checksums: bool = True, verify_mirrors: bool = True
+    ) -> bytes:
+        if verify_mirrors:
+            mismatches = self.check_mirror_parity(source="current")
+            if mismatches:
+                raise MirrorParityError(mismatches)
         raw = bytes(self.working)
         layout = self.definition.checksum_layout
         if recalculate_checksums and layout is not None:
@@ -703,11 +902,18 @@ class RomSession:
         return raw
 
     def export_file(
-        self, output_path: Path | str, *, recalculate_checksums: bool = True
+        self,
+        output_path: Path | str,
+        *,
+        recalculate_checksums: bool = True,
+        verify_mirrors: bool = True,
     ) -> Path:
         dest = Path(output_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        payload = self.export_bytes(recalculate_checksums=recalculate_checksums)
+        payload = self.export_bytes(
+            recalculate_checksums=recalculate_checksums,
+            verify_mirrors=verify_mirrors,
+        )
         with tempfile.NamedTemporaryFile(
             prefix=dest.name + ".",
             suffix=".tmp",

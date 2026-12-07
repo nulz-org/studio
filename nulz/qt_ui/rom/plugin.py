@@ -452,6 +452,41 @@ class RomWorkbenchPlugin:
             f"Loaded ROM {self.session.definition.rom_id.xmlid} \u00b7 "
             f"{len(self.session.definition.tables)} tables"
         )
+        mismatches = self.session.check_mirror_parity(source="current")
+        if mismatches:
+            self.window.toasts.push(
+                f"Warning: {len(mismatches)} mirrored copy mismatch(es) in "
+                f"{self.session.definition.rom_id.xmlid}"
+            )
+            if reveal_dock:
+                summary = "\n".join(f"- {item.describe()}" for item in mismatches[:6])
+                if len(mismatches) > 6:
+                    summary += f"\n... and {len(mismatches) - 6} more"
+                box = QMessageBox(self.window)
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setWindowTitle("Mirrored Table Parity Warning")
+                box.setText(
+                    f"Loaded ROM {self.session.definition.rom_id.xmlid} has "
+                    f"{len(mismatches)} diverged mirrored copy region(s)."
+                )
+                box.setInformativeText(
+                    "Mismatched primary and validation copies can trigger ECU "
+                    "torque-monitor limp mode.\n\n" + summary
+                )
+                resync_btn = box.addButton("Resync Mirrors Now", QMessageBox.ButtonRole.AcceptRole)
+                inspect_btn = box.addButton("Inspect in ROM Info...", QMessageBox.ButtonRole.ActionRole)
+                box.addButton("Keep As Loaded", QMessageBox.ButtonRole.RejectRole)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked is resync_btn:
+                    synced = self.session.resync_mirrors()
+                    if synced:
+                        self._on_rom_edited()
+                        self.window.toasts.push(
+                            f"Resynced {synced} mirrored region(s) from primary"
+                        )
+                elif clicked is inspect_btn:
+                    self.open_info_dialog()
         return self.session
 
     def load_compare(self, path: Path | str) -> list[str]:
@@ -531,6 +566,29 @@ class RomWorkbenchPlugin:
     def prompt_export_rom(self) -> None:
         if self.session is None:
             return
+        mismatches = self.session.check_mirror_parity(source="current")
+        if mismatches:
+            summary = "\n".join(f"- {item.describe()}" for item in mismatches[:6])
+            if len(mismatches) > 6:
+                summary += f"\n... and {len(mismatches) - 6} more"
+            box = QMessageBox(self.window)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("Mirrored Table Parity Check")
+            box.setText(
+                f"Cannot export while {len(mismatches)} mirrored copy region(s) "
+                "differ from primary."
+            )
+            box.setInformativeText(summary)
+            resync_btn = box.addButton(
+                "Resync Mirrors & Export", QMessageBox.ButtonRole.AcceptRole
+            )
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            if box.clickedButton() is not resync_btn:
+                return
+            synced = self.session.resync_mirrors()
+            if synced:
+                self._on_rom_edited()
         default_name = (
             f"{self.session.definition.rom_id.xmlid}-modified.bin"
         )
@@ -938,7 +996,9 @@ class RomWorkbenchPlugin:
         if self.session is None:
             self.prompt_open_rom()
             return
-        dlg = RomInfoDialog(self.session, parent=self.window)
+        dlg = RomInfoDialog(
+            self.session, parent=self.window, on_changed=self._on_rom_edited
+        )
         dlg.exec()
 
     def _on_pill_clicked(self) -> None:

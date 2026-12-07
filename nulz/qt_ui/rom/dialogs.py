@@ -580,19 +580,22 @@ class RomDiffSummaryDialog(QDialog):
 
 
 class RomInfoDialog(QDialog):
-    """Display ROM identity metadata, mismatch warnings, and live checksum domain status."""
+    """Display ROM identity metadata, mirror parity status, warnings, and checksum domains."""
 
     def __init__(
         self,
         session: RomSession,
         parent: QWidget | None = None,
+        *,
+        on_changed: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._session = session
+        self._on_changed = on_changed
         rid = session.definition.rom_id
 
         self.setWindowTitle(f"ROM Info & Checksums — {rid.xmlid}")
-        self.resize(640, 470)
+        self.resize(660, 540)
 
         root = QVBoxLayout(self)
 
@@ -617,6 +620,36 @@ class RomInfoDialog(QDialog):
             warn_lbl.setProperty("role", "warn")
             form.addRow("Warnings:", warn_lbl)
         root.addWidget(meta_box)
+
+        mirrored_tables = [t for t in session.definition.tables if t.has_mirrors]
+        self.mirror_status: QLabel | None = None
+        self.mirror_table: QTableWidget | None = None
+        self.resync_mirrors_btn: QPushButton | None = None
+        if mirrored_tables:
+            mirror_box = QGroupBox("Synchronized Mirrored Tables", self)
+            m_layout = QVBoxLayout(mirror_box)
+            m_top = QHBoxLayout()
+            self.mirror_status = QLabel("", mirror_box)
+            m_top.addWidget(self.mirror_status, 1)
+            self.resync_mirrors_btn = QPushButton("Resync Diverged Mirrors", mirror_box)
+            self.resync_mirrors_btn.clicked.connect(self._resync_mirrors)
+            m_top.addWidget(self.resync_mirrors_btn)
+            m_layout.addLayout(m_top)
+
+            self.mirror_table = QTableWidget(0, 4, mirror_box)
+            self.mirror_table.setHorizontalHeaderLabels(
+                ["Table", "Scope", "Addresses", "Status"]
+            )
+            m_hdr = self.mirror_table.horizontalHeader()
+            m_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+            m_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            m_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            m_hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+            self.mirror_table.verticalHeader().setVisible(False)
+            self.mirror_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+            self.mirror_table.setMaximumHeight(130)
+            m_layout.addWidget(self.mirror_table)
+            root.addWidget(mirror_box)
 
         cs_box = QGroupBox("Checksum Verification", self)
         cs_layout = QVBoxLayout(cs_box)
@@ -645,6 +678,75 @@ class RomInfoDialog(QDialog):
         btns.addWidget(close_btn)
         root.addLayout(btns)
 
+        self._populate_mirrors()
+        self._populate_checksums(recalculated=False)
+
+    def _populate_mirrors(self) -> None:
+        if self.mirror_table is None or self.mirror_status is None:
+            return
+        mismatches = self._session.check_mirror_parity(source="current")
+        mismatch_by_key = {
+            (m.table_id, m.target, m.mirror_address): m for m in mismatches
+        }
+        rows: list[tuple[str, str, str, str]] = []
+        for tbl in self._session.definition.tables:
+            if not tbl.has_mirrors:
+                continue
+            if tbl.mirrors:
+                addrs = ", ".join(f"0x{a:05X}" for a in tbl.all_addresses)
+                bad = [
+                    mismatch_by_key[(tbl.id, "table", ma)]
+                    for ma in tbl.mirrors
+                    if (tbl.id, "table", ma) in mismatch_by_key
+                ]
+                status = (
+                    f"DIVERGED ({sum(m.differing_bytes for m in bad)}B)"
+                    if bad
+                    else "IN SYNC"
+                )
+                rows.append((tbl.name, f"Table ({tbl.copy_count}x)", addrs, status))
+            for axis_key, label, ax in (
+                ("x_axis", "X Axis", tbl.x_axis),
+                ("y_axis", "Y Axis", tbl.y_axis),
+            ):
+                if ax is None or not ax.mirrors:
+                    continue
+                addrs = ", ".join(f"0x{a:05X}" for a in ax.all_addresses)
+                bad = [
+                    mismatch_by_key[(tbl.id, axis_key, ma)]
+                    for ma in ax.mirrors
+                    if (tbl.id, axis_key, ma) in mismatch_by_key
+                ]
+                status = (
+                    f"DIVERGED ({sum(m.differing_bytes for m in bad)}B)"
+                    if bad
+                    else "IN SYNC"
+                )
+                rows.append((tbl.name, f"{label} ({len(ax.all_addresses)}x)", addrs, status))
+        self.mirror_table.setRowCount(len(rows))
+        for idx, (tname, scope, addrs, status) in enumerate(rows):
+            self.mirror_table.setItem(idx, 0, QTableWidgetItem(tname))
+            self.mirror_table.setItem(idx, 1, QTableWidgetItem(scope))
+            self.mirror_table.setItem(idx, 2, QTableWidgetItem(addrs))
+            self.mirror_table.setItem(idx, 3, QTableWidgetItem(status))
+        if mismatches:
+            self.mirror_status.setText(
+                f"WARNING: {len(mismatches)} mirrored region(s) differ from primary."
+            )
+            self.mirror_status.setProperty("role", "warn")
+        else:
+            self.mirror_status.setText(
+                f"All {len(rows)} synchronized mirror region(s) match primary."
+            )
+            self.mirror_status.setProperty("role", "")
+        if self.resync_mirrors_btn is not None:
+            self.resync_mirrors_btn.setEnabled(bool(mismatches))
+
+    def _resync_mirrors(self) -> None:
+        synced = self._session.resync_mirrors()
+        if synced > 0 and self._on_changed is not None:
+            self._on_changed()
+        self._populate_mirrors()
         self._populate_checksums(recalculated=False)
 
     def _populate_checksums(self, *, recalculated: bool) -> None:
@@ -656,7 +758,9 @@ class RomInfoDialog(QDialog):
         if recalculated:
             from tools.can_dashboard.rom.checksums import verify_checksums
 
-            exported = self._session.export_bytes(recalculate_checksums=True)
+            exported = self._session.export_bytes(
+                recalculate_checksums=True, verify_mirrors=False
+            )
             report = verify_checksums(exported, layout)
             mode = "Export preview (recalculated)"
         else:
