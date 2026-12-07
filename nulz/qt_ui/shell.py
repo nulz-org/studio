@@ -407,7 +407,10 @@ class DashboardMainWindow(QMainWindow):
         canvas.plot_seek_requested.connect(self._on_replay_seek)
         canvas.add_widget_requested.connect(lambda: self.open_widget_editor(None))
         canvas.viewport_scrolled.connect(self._schedule_scroll_refresh)
-        self._scroll_refresh_pending = False
+        self._scroll_refresh_timer = QTimer(self)
+        self._scroll_refresh_timer.setSingleShot(True)
+        self._scroll_refresh_timer.timeout.connect(self._flush_scroll_refresh)
+        self._last_scroll_refresh_mono: float = 0.0
 
         self.dock_host = DockHost(
             self.workspace_area,
@@ -433,11 +436,12 @@ class DashboardMainWindow(QMainWindow):
         # Toast stack overlay.
         self.toasts = ToastStack(self)
 
-        # Optional live FPS + frametime sparkline HUD overlay.
-        self.fps_overlay = FpsOverlay(self.workspace_area)
+        # Optional live FPS + frametime sparkline HUD docked in the tab bar so it
+        # never overlaps QScrollArea and never disables backing-store scroll-blit.
+        self.fps_overlay = FpsOverlay(self.tab_bar, inline=True)
+        self.tab_bar.add_hud_widget(self.fps_overlay)
         if self.controller.settings.show_fps_overlay:
             self.fps_overlay.show()
-            QTimer.singleShot(0, self.fps_overlay.reposition)
         else:
             self.fps_overlay.hide()
         self.workspace_area.installEventFilter(self)
@@ -1125,15 +1129,16 @@ class DashboardMainWindow(QMainWindow):
         return self._cached_colors
 
     def _schedule_scroll_refresh(self) -> None:
-        if self.closed or self._scroll_refresh_pending:
+        if self.closed or self._scroll_refresh_timer.isActive():
             return
-        self._scroll_refresh_pending = True
-        QTimer.singleShot(0, self._flush_scroll_refresh)
+        elapsed_ms = (time.monotonic() - self._last_scroll_refresh_mono) * 1000.0
+        delay_ms = 0 if elapsed_ms >= 16.0 else max(1, int(16.0 - elapsed_ms))
+        self._scroll_refresh_timer.start(delay_ms)
 
     def _flush_scroll_refresh(self) -> None:
-        self._scroll_refresh_pending = False
         if self.closed or self.isMinimized():
             return
+        self._last_scroll_refresh_mono = time.monotonic()
         self._last_widget_paint_sig = None
         self._paint_active_widgets()
 

@@ -233,6 +233,14 @@ class WorkspaceTabBar(QFrame):
         self._update_scroll_buttons()
         self._ensure_active_visible()
 
+    def add_hud_widget(self, widget: QWidget) -> None:
+        """Mount a compact non-overlapping HUD widget (e.g. FPS pill) before the right tool buttons."""
+        idx = self._layout.indexOf(self.new_tab_btn)
+        if idx < 0:
+            self._layout.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
+        else:
+            self._layout.insertWidget(idx, widget, 0, Qt.AlignmentFlag.AlignVCenter)
+
     def add_tool_button(self, widget: QWidget, *, prepend: bool = False) -> None:
         """Mount a right-aligned workspace tool button (e.g. ROM, Channels)."""
         if prepend:

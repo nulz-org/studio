@@ -415,7 +415,7 @@ class NumberWidgetCard(WidgetCardBase):
         self._last_spark_at: float = -1.0
         self._last_refresh_bucket: int = -1
         self._last_cfg_sig: tuple | None = None
-        self._phase_offset: float = (zlib.crc32(spec.id.encode("utf-8")) % 4) * 0.016
+        self._phase_offset: float = (zlib.crc32(spec.id.encode("utf-8")) % 2) * 0.0167
         self._cached_series: SparklineData | tuple[float | None, ...] = ()
         layout = QVBoxLayout(self.body)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -463,8 +463,8 @@ class NumberWidgetCard(WidgetCardBase):
             player.position if (ctx.replay_active and player is not None and not replay_playing) else None,
         )
         now_mono = time.monotonic()
-        # Stagger card refreshes across 4 phases at ~15 Hz so 12 cards never burst on the same tick.
-        bucket = int((now_mono + self._phase_offset) * 15.0)
+        # Stagger card refreshes across 2 phases at ~30 Hz for smooth sparklines without burst spikes.
+        bucket = int((now_mono + self._phase_offset) * 30.0)
         if streaming and cfg_sig == self._last_cfg_sig and bucket == self._last_refresh_bucket:
             return
         self._last_cfg_sig = cfg_sig

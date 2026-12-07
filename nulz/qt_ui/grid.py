@@ -127,6 +127,7 @@ class WorkspaceGridCanvas(QWidget):
         self._autoscroll_timer.setInterval(30)
         self._autoscroll_timer.timeout.connect(self._tick_autoscroll)
 
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setAcceptDrops(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -632,9 +633,9 @@ class WorkspaceGridCanvas(QWidget):
                 return
         super().dropEvent(event)
 
-    def paintEvent(self, _event) -> None:
+    def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(self._theme.bg))
+        painter.fillRect(event.rect(), QColor(self._theme.bg))
         if self._drag_preview_rects is not None and self._drag_id is not None:
             rect = self._drag_preview_rects.get(self._drag_id)
             if rect is not None:

@@ -528,7 +528,7 @@ class ReplayProgressAndCachingTest(unittest.TestCase):
         )
         win1 = rs.query(["fx:sum_ab"], 0.0, 5.99, virtual_engine=ve1)
         self.assertAlmostEqual(win1.series["fx:sum_ab"][0], 12.0, places=4)
-        self.assertIn("fx:sum_ab", rs._fx_cache)
+        self.assertIn(("fx:sum_ab", 0), rs._fx_page_cache)
         st1 = rs.stats(["fx:sum_ab"], 0.0, 5.99, virtual_engine=ve1)["fx:sum_ab"]
         self.assertEqual(st1.count, 600)
         self.assertAlmostEqual(st1.minimum, 12.0, places=3)
@@ -598,6 +598,30 @@ class ReplayProgressAndCachingTest(unittest.TestCase):
         self.assertAlmostEqual(sw.values[s_min_idx], -3.0, places=3)
         self.assertGreater(sw.times[s_min_idx], 19.0)
         self.assertLess(sw.times[s_min_idx], 21.0)
+
+    def test_paged_decimate_anchored_matches_full_file_bins_across_page_boundary(self):
+        from array import array
+        from bisect import bisect_left, bisect_right
+        import math
+        from tools.can_dashboard.events import _snap_bin_dt, decimate_minmax_by_bin
+
+        # Span multiple 512-bin pages (bin_dt=0.05 -> 25.6s/page, 80s = 4 pages).
+        n = 8000
+        times = array("d", (i * 0.01 for i in range(n)))
+        vals = array("f", (math.sin(i * 0.03) * 10.0 + (i % 7) * 0.25 for i in range(n)))
+        rs = replay.ReplaySeries(times=times, columns={"sig": vals}, gaps=())
+
+        t_start, t_end, max_pts = 20.0, 55.0, 640
+        bin_dt = _snap_bin_dt((t_end - t_start) / (max_pts // 2))
+        ref_t, ref_v = decimate_minmax_by_bin(times, vals, bin_dt)
+        r_lo = bisect_left(ref_t, t_start)
+        r_hi = bisect_right(ref_t, t_end)
+
+        got_t, got_v = rs.decimate_anchored("sig", t_start, t_end, max_pts)
+        self.assertEqual(list(got_t), list(ref_t[r_lo:r_hi]))
+        self.assertEqual(list(got_v), list(ref_v[r_lo:r_hi]))
+        # Only pages overlapping [20.0, 55.0] should be cached, not the whole file.
+        self.assertLessEqual(len(rs._dec_page_cache), 3)
 
 
 if __name__ == "__main__":

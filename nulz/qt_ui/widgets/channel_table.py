@@ -9,7 +9,7 @@ import time
 import zlib
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QHeaderView,
@@ -83,6 +83,7 @@ class _SignalRowDelegate(QStyledItemDelegate):
         self._spark_col: int = -1
         self._alerts: dict[int, bool] = {}
         self._sparklines: dict[int, tuple[QColor, SparklineData | tuple[float | None, ...], float, float]] = {}
+        self._spark_pixmaps: dict[int, tuple[tuple, QPixmap]] = {}
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
@@ -129,6 +130,7 @@ class _SignalRowDelegate(QStyledItemDelegate):
     def clear_row_state(self) -> None:
         self._alerts.clear()
         self._sparklines.clear()
+        self._spark_pixmaps.clear()
 
     def paint(self, painter: QPainter, option, index) -> None:
         super().paint(painter, option, index)
@@ -146,45 +148,71 @@ class _SignalRowDelegate(QStyledItemDelegate):
             entry = self._sparklines.get(row)
             if entry is not None:
                 qcol, series, lo, span = entry
-                srect = QRectF(rect.adjusted(4, 3, -4, -3))
-                if srect.width() > 4 and srect.height() > 4:
-                    painter.save()
-                    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                srect = rect.adjusted(4, 3, -4, -3)
+                sw_i = srect.width()
+                sh_i = srect.height()
+                if sw_i > 4 and sh_i > 4:
                     dpr = max(1.0, float(painter.device().devicePixelRatioF()))
-                    inv_span = srect.height() / span
-                    left = srect.left()
-                    sw = srect.width()
-                    bottom = srect.bottom()
-                    run: list[QPointF] = []
-                    append_pt = run.append
-                    if isinstance(series, SparklineData) and series.t_end > series.t_start:
-                        t0 = series.t_start
-                        inv_dt = sw / (series.t_end - t0)
-                        for ts, val in zip(series.times, series.values):
-                            if val is None or val != val:
-                                if len(run) >= 2:
-                                    _draw_crisp_polyline(painter, run, qcol, 1.3, dpr)
-                                run.clear()
-                                continue
-                            dx = (ts - t0) * inv_dt
-                            px = left + (0.0 if dx < 0.0 else (sw if dx > sw else dx))
-                            py = bottom - (val - lo) * inv_span
-                            append_pt(QPointF(px, py))
+                    is_timed = isinstance(series, SparklineData)
+                    vals = series.values if is_timed else series
+                    s_sig = (
+                        len(vals),
+                        round(series.t_start, 3) if is_timed else id(series),
+                        round(series.t_end, 3) if is_timed else 0,
+                        vals[0] if vals else None,
+                        vals[-1] if vals else None,
+                    )
+                    pm_key = (sw_i, sh_i, round(dpr, 2), qcol.rgba(), round(lo, 4), round(span, 4), s_sig)
+                    cached_pm = self._spark_pixmaps.get(row)
+                    if cached_pm is not None and cached_pm[0] == pm_key:
+                        pm = cached_pm[1]
                     else:
-                        vals = series.values if isinstance(series, SparklineData) else series
-                        inv_n = sw / max(1, len(vals) - 1)
-                        for idx, val in enumerate(vals):
-                            if val is None or val != val:
-                                if len(run) >= 2:
-                                    _draw_crisp_polyline(painter, run, qcol, 1.3, dpr)
-                                run.clear()
-                                continue
-                            px = left + idx * inv_n
-                            py = bottom - (val - lo) * inv_span
-                            append_pt(QPointF(px, py))
-                    if len(run) >= 2:
-                        _draw_crisp_polyline(painter, run, qcol, 1.3, dpr)
-                    painter.restore()
+                        pw = max(1, int(round(sw_i * dpr)))
+                        ph = max(1, int(round(sh_i * dpr)))
+                        pm = cached_pm[1] if (
+                            cached_pm is not None
+                            and cached_pm[1].width() == pw
+                            and cached_pm[1].height() == ph
+                            and round(cached_pm[1].devicePixelRatio(), 2) == round(dpr, 2)
+                        ) else QPixmap(pw, ph)
+                        pm.setDevicePixelRatio(dpr)
+                        pm.fill(Qt.GlobalColor.transparent)
+                        sp = QPainter(pm)
+                        sp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                        inv_span = max(1.0, sh_i - 2.0) / span
+                        sw = float(sw_i)
+                        bottom = float(sh_i) - 1.0
+                        run: list[QPointF] = []
+                        append_pt = run.append
+                        if is_timed and series.t_end > series.t_start:
+                            t0 = series.t_start
+                            inv_dt = sw / (series.t_end - t0)
+                            for ts, val in zip(series.times, vals):
+                                if val is None or val != val:
+                                    if len(run) >= 2:
+                                        _draw_crisp_polyline(sp, run, qcol, 1.3, dpr)
+                                    run.clear()
+                                    continue
+                                dx = (ts - t0) * inv_dt
+                                px = 0.0 if dx < 0.0 else (sw if dx > sw else dx)
+                                py = bottom - (val - lo) * inv_span
+                                append_pt(QPointF(px, py))
+                        else:
+                            inv_n = sw / max(1, len(vals) - 1)
+                            for idx, val in enumerate(vals):
+                                if val is None or val != val:
+                                    if len(run) >= 2:
+                                        _draw_crisp_polyline(sp, run, qcol, 1.3, dpr)
+                                    run.clear()
+                                    continue
+                                px = idx * inv_n
+                                py = bottom - (val - lo) * inv_span
+                                append_pt(QPointF(px, py))
+                        if len(run) >= 2:
+                            _draw_crisp_polyline(sp, run, qcol, 1.3, dpr)
+                        sp.end()
+                        self._spark_pixmaps[row] = (pm_key, pm)
+                    painter.drawPixmap(srect.left(), srect.top(), pm)
 
 
 class ChannelTableWidgetCard(WidgetCardBase):
@@ -226,6 +254,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
         self.table.setItemDelegate(self._delegate)
         self._lazy_batch_active = False
         self._lazy_updates_disabled = False
+        self._col_widths_dirty = False
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._on_table_context_menu)
@@ -515,7 +544,10 @@ class ChannelTableWidgetCard(WidgetCardBase):
                     self.table.setColumnWidth(col, needed)
                 finally:
                     self._programmatic_resize = False
-                self._fit_signal_col_width()
+                if self._lazy_batch_active:
+                    self._col_widths_dirty = True
+                else:
+                    self._fit_signal_col_width()
         return True
 
     def refresh(self, ctx: WidgetRenderContext) -> None:
@@ -629,6 +661,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
         spark_dirty = False
         self._lazy_batch_active = True
         self._lazy_updates_disabled = False
+        self._col_widths_dirty = False
         try:
             for r_idx, (label, k1, k2) in enumerate(rows_plan):
                 spec1 = ctx.catalog.get(k1) if ctx.catalog is not None else None
@@ -730,6 +763,9 @@ class ChannelTableWidgetCard(WidgetCardBase):
                 )
         finally:
             self._lazy_batch_active = False
+            if self._col_widths_dirty:
+                self._col_widths_dirty = False
+                self._fit_signal_col_width()
             if self._lazy_updates_disabled:
                 self._lazy_updates_disabled = False
                 self.table.setUpdatesEnabled(True)

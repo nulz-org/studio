@@ -409,11 +409,18 @@ class ToastStack(QWidget):
 
 
 class FpsOverlay(QWidget):
-    """Optional mouse-transparent HUD showing live UI FPS (or IDLE state) and frametime sparkline."""
+    """Optional HUD showing live UI FPS (or IDLE state) and frametime sparkline.
 
-    def __init__(self, parent: QWidget) -> None:
+    When ``inline=True`` (the default inside the workspace tab bar), the widget
+    renders as a compact horizontal pill that never overlaps ``QScrollArea``,
+    preserving Qt's backing-store scroll-blit fast path.
+    """
+
+    def __init__(self, parent: QWidget, *, inline: bool = False) -> None:
         super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._inline: bool = bool(inline)
+        if not self._inline:
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._theme: ThemeTokens = DARK_THEME
         self._frame_times_ms: deque[float] = deque(maxlen=60)
         self._tick_stamps: deque[float] = deque(maxlen=128)
@@ -421,12 +428,18 @@ class FpsOverlay(QWidget):
         self._avg_ms: float = 0.0
         self._idle: bool = True
         self._last_repaint: float = 0.0
-        self.setFixedSize(scaled_px(148), scaled_px(48))
+        self._apply_size()
         self.hide()
+
+    def _apply_size(self) -> None:
+        if self._inline:
+            self.setFixedSize(scaled_px(176), scaled_px(22))
+        else:
+            self.setFixedSize(scaled_px(148), scaled_px(48))
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
-        self.setFixedSize(scaled_px(148), scaled_px(48))
+        self._apply_size()
         self.reposition()
         if self.isVisible():
             self.update()
@@ -462,6 +475,8 @@ class FpsOverlay(QWidget):
             self.update()
 
     def reposition(self) -> None:
+        if self._inline:
+            return
         parent = self.parentWidget()
         if parent is None:
             return
@@ -475,8 +490,9 @@ class FpsOverlay(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         t = self._theme
         rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
-        bg = QColor(t.dialog_bg if t.is_dark else t.surface)
-        bg.setAlpha(220)
+        bg = QColor(t.cell if self._inline else (t.dialog_bg if t.is_dark else t.surface))
+        if not self._inline:
+            bg.setAlpha(220)
         painter.setBrush(bg)
         painter.setPen(QPen(QColor(t.line), 1.0))
         painter.drawRoundedRect(rect, 3.0, 3.0)
@@ -487,9 +503,6 @@ class FpsOverlay(QWidget):
         font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(font)
 
-        pad_x = float(scaled_px(7))
-        header_h = float(scaled_px(15))
-        top_y = float(scaled_px(3))
         if self._idle:
             fps_col = QColor(t.soft)
             fps_text = "IDLE"
@@ -498,22 +511,45 @@ class FpsOverlay(QWidget):
                 t.green if self._fps >= 50.0 else (t.amber if self._fps >= 28.0 else t.red)
             )
             fps_text = f"{self._fps:4.1f} FPS" if self._fps > 0.0 else "-- FPS"
-        painter.setPen(fps_col)
-        painter.drawText(
-            QRectF(pad_x, top_y, self.width() * 0.52, header_h),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            fps_text,
-        )
-        painter.setPen(QColor(t.soft))
-        painter.drawText(
-            QRectF(self.width() * 0.48, top_y, self.width() * 0.52 - pad_x, header_h),
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-            f"{self._avg_ms:4.1f} ms",
-        )
+
+        pad_x = float(scaled_px(6))
+        if self._inline:
+            h = float(self.height())
+            fps_w = float(scaled_px(56))
+            ms_w = float(scaled_px(44))
+            painter.setPen(fps_col)
+            painter.drawText(
+                QRectF(pad_x, 0.0, fps_w, h),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                fps_text,
+            )
+            painter.setPen(QColor(t.soft))
+            painter.drawText(
+                QRectF(pad_x + fps_w, 0.0, ms_w, h),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"{self._avg_ms:4.1f}ms",
+            )
+            plot_x = pad_x + fps_w + ms_w + 6.0
+            plot = QRectF(plot_x, 3.0, max(12.0, self.width() - plot_x - pad_x), max(8.0, h - 6.0))
+        else:
+            header_h = float(scaled_px(15))
+            top_y = float(scaled_px(3))
+            painter.setPen(fps_col)
+            painter.drawText(
+                QRectF(pad_x, top_y, self.width() * 0.52, header_h),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                fps_text,
+            )
+            painter.setPen(QColor(t.soft))
+            painter.drawText(
+                QRectF(self.width() * 0.48, top_y, self.width() * 0.52 - pad_x, header_h),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"{self._avg_ms:4.1f} ms",
+            )
+            plot_top = top_y + header_h + 2.0
+            plot = QRectF(pad_x, plot_top, self.width() - 2.0 * pad_x, max(8.0, self.height() - plot_top - 4.0))
 
         # Frametime sparkline (0..25 ms ceiling, 16.7ms 60Hz reference dashed rule).
-        plot_top = top_y + header_h + 2.0
-        plot = QRectF(pad_x, plot_top, self.width() - 2.0 * pad_x, max(8.0, self.height() - plot_top - 4.0))
         ceiling = max(20.0, max(self._frame_times_ms, default=16.7) * 1.15)
         ref_y = plot.bottom() - (16.7 / ceiling) * plot.height()
         ref_pen = QPen(QColor(t.muted), 1.0, Qt.PenStyle.DotLine)

@@ -848,14 +848,14 @@ class _TimePlotCanvas(QWidget):
         self._traces_t_end = win.t_end if win is not None else None
         return pm
 
-    def paintEvent(self, _event) -> None:
+    def paintEvent(self, event) -> None:
         painter = QPainter(self)
         t = self._theme
         w, h = self.width(), self.height()
         if not self._panes or w <= 24 or h <= 24:
             self._pane_rects = []
             self._legend_hits = []
-            painter.fillRect(self.rect(), QColor(t.cell))
+            painter.fillRect(event.rect(), QColor(t.cell))
             painter.setPen(QColor(t.muted))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Drop channels here to plot")
             painter.end()
@@ -879,8 +879,19 @@ class _TimePlotCanvas(QWidget):
             font_axis, axis_fm, legend_h, pane_total_h, pane_gap,
         )
         traces_pm = self._ensure_traces_pixmap(w, h, dpr, pane_rects, pane_bounds_list)
-        painter.drawPixmap(0, 0, bg_pm)
-        painter.drawPixmap(0, 0, traces_pm)
+        dirty = event.rect().intersected(self.rect())
+        if dirty == self.rect() or dirty.isEmpty():
+            painter.drawPixmap(0, 0, bg_pm)
+            painter.drawPixmap(0, 0, traces_pm)
+        else:
+            src_dirty = QRect(
+                int(round(dirty.x() * dpr)),
+                int(round(dirty.y() * dpr)),
+                int(round(dirty.width() * dpr)),
+                int(round(dirty.height() * dpr)),
+            )
+            painter.drawPixmap(dirty, bg_pm, src_dirty)
+            painter.drawPixmap(dirty, traces_pm, src_dirty)
 
         # Lightweight live legend readouts (drawn on top so changing numbers never dirty traces).
         leg_px = scaled_px(11)
@@ -1021,36 +1032,39 @@ class _TimePlotCanvas(QWidget):
                 else:
                     painter.drawText(QRectF(tx - 27, last_rect.bottom() + 2, 54, 14), Qt.AlignmentFlag.AlignCenter, _fmt_mmss(ts))
 
-        hover_time: float | None = None
-        hover_x: float | None = None
-        hover_idx: int | None = None
-        hover_pane_idx: int | None = None
-        hover_y: float | None = None
-        if self._hover_pos is not None:
-            hx = self._hover_pos.x()
-            hy = self._hover_pos.y()
-            for p_idx, plot_rect in enumerate(self._pane_rects):
-                if plot_rect.left() <= hx <= plot_rect.right():
-                    if hover_time is None:
-                        hover_x = hx
-                        hover_time = self._x_to_time(hx, plot_rect)
-                        if win.times:
-                            idx = bisect_left(win.times, hover_time)
-                            if idx >= len(win.times):
-                                idx = len(win.times) - 1
-                            elif idx > 0 and abs(win.times[idx - 1] - hover_time) < abs(win.times[idx] - hover_time):
-                                idx -= 1
-                            hover_idx = idx
-                    if plot_rect.top() <= hy <= plot_rect.bottom():
-                        hover_pane_idx = p_idx
-                        hover_y = hy
-
         if self._replay_active and self._replay_pos is not None:
             replay_pen = QPen(QColor(t.soft), 1.1, Qt.PenStyle.DashLine)
             painter.setPen(replay_pen)
             for plot_rect in self._pane_rects:
                 rx = self._time_to_x(self._replay_pos, plot_rect)
                 painter.drawLine(QPointF(rx, plot_rect.top()), QPointF(rx, plot_rect.bottom()))
+
+        if self._hover_pos is None:
+            painter.end()
+            return
+
+        hover_time: float | None = None
+        hover_x: float | None = None
+        hover_idx: int | None = None
+        hover_pane_idx: int | None = None
+        hover_y: float | None = None
+        hx = self._hover_pos.x()
+        hy = self._hover_pos.y()
+        for p_idx, plot_rect in enumerate(self._pane_rects):
+            if plot_rect.left() <= hx <= plot_rect.right():
+                if hover_time is None:
+                    hover_x = hx
+                    hover_time = self._x_to_time(hx, plot_rect)
+                    if win.times:
+                        idx = bisect_left(win.times, hover_time)
+                        if idx >= len(win.times):
+                            idx = len(win.times) - 1
+                        elif idx > 0 and abs(win.times[idx - 1] - hover_time) < abs(win.times[idx] - hover_time):
+                            idx -= 1
+                        hover_idx = idx
+                if plot_rect.top() <= hy <= plot_rect.bottom():
+                    hover_pane_idx = p_idx
+                    hover_y = hy
 
         if hover_x is not None:
             font_axis = _mono_font(10, bold=False)

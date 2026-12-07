@@ -193,6 +193,32 @@ class VirtualEngineTest(unittest.TestCase):
             places=6,
         )
 
+    def test_evaluate_column_slice_vector_and_infinity_sanitization(self):
+        from array import array
+        import math
+
+        params = (
+            VirtualParam("vp-avg", "MAF AVG", "(mafb1 + mafb2) / 2", alias="maf_avg"),
+            VirtualParam("vp-delta", "MAF Delta", "mafb1 - mafb2", alias="maf_delta"),
+        )
+        engine = VirtualEngine(self.catalog, params)
+        cols = {
+            "maf_b1": array("f", [1.0, 2.0, math.nan, math.inf, 5.0, 6.0]),
+            "maf_b2": array("f", [0.5, 1.0, 1.0, 1.0, 2.0, 3.0]),
+        }
+        sl_avg = engine.evaluate_column_slice("fx:maf_avg", cols, 1, 5)
+        self.assertEqual(len(sl_avg), 4)
+        self.assertAlmostEqual(sl_avg[0], 1.5, places=5)
+        self.assertTrue(math.isnan(sl_avg[1]))
+        self.assertTrue(math.isnan(sl_avg[2]))
+        self.assertAlmostEqual(sl_avg[3], 3.5, places=5)
+
+        sl_delta = engine.evaluate_column_slice("fx:maf_delta", cols, 1, 5)
+        self.assertAlmostEqual(sl_delta[0], 1.0, places=5)
+        self.assertTrue(math.isnan(sl_delta[1]))
+        self.assertTrue(math.isnan(sl_delta[2]))
+        self.assertAlmostEqual(sl_delta[3], 3.0, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

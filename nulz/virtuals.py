@@ -11,7 +11,9 @@ from __future__ import annotations
 from array import array
 import ast
 from dataclasses import dataclass
+from itertools import repeat
 import math
+import operator
 import re
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -581,6 +583,87 @@ def _eval_node(
     return None
 
 
+def _sanitize_vec_infinities(buf: array) -> array:
+    """Replace any +-inf entries with NaN to match scalar isfinite semantics."""
+    inf = math.inf
+    neg_inf = -math.inf
+    if inf not in buf and neg_inf not in buf:
+        return buf
+    nan = math.nan
+    isfinite = math.isfinite
+    return array("f", (v if isfinite(v) else nan for v in buf))
+
+
+def _eval_vec_ast(
+    node: ast.AST,
+    bindings: Mapping[str, str],
+    cols_by_key: Mapping[str, Sequence[float]],
+    length: int,
+) -> array | None:
+    """Fast C-loop vector evaluation for pure arithmetic ASTs over aligned slices.
+
+    Returns ``None`` if the AST contains constructs requiring per-sample
+    evaluation (conditionals, comparisons, variable division, function calls).
+    """
+    if isinstance(node, ast.Expression):
+        return _eval_vec_ast(node.body, bindings, cols_by_key, length)
+    if isinstance(node, ast.Constant):
+        cval = float(node.value)
+        if not math.isfinite(cval):
+            return None
+        return array("f", repeat(cval, length))
+    if isinstance(node, ast.Name):
+        channel_key = bindings.get(node.id)
+        if channel_key is None:
+            return array("f", repeat(math.nan, length))
+        col = cols_by_key.get(channel_key)
+        if col is None:
+            return array("f", repeat(math.nan, length))
+        if isinstance(col, array) and col.typecode == "f":
+            return _sanitize_vec_infinities(col)
+        nan = math.nan
+        isfinite = math.isfinite
+        return array("f", (float(v) if (v is not None and isfinite(v)) else nan for v in col))
+    if isinstance(node, ast.UnaryOp):
+        sub = _eval_vec_ast(node.operand, bindings, cols_by_key, length)
+        if sub is None:
+            return None
+        if isinstance(node.op, ast.UAdd):
+            return sub
+        if isinstance(node.op, ast.USub):
+            return array("f", map(operator.neg, sub))
+        return None
+    if isinstance(node, ast.BinOp):
+        op = node.op
+        if isinstance(op, ast.Div) and isinstance(node.right, ast.Constant):
+            denom = float(node.right.value)
+            if denom == 0.0 or not math.isfinite(denom):
+                return array("f", repeat(math.nan, length))
+            left = _eval_vec_ast(node.left, bindings, cols_by_key, length)
+            if left is None:
+                return None
+            return _sanitize_vec_infinities(array("f", map(operator.mul, left, repeat(1.0 / denom, length))))
+        op_fn = (
+            operator.add
+            if isinstance(op, ast.Add)
+            else (
+                operator.sub
+                if isinstance(op, ast.Sub)
+                else (operator.mul if isinstance(op, ast.Mult) else None)
+            )
+        )
+        if op_fn is None:
+            return None
+        left = _eval_vec_ast(node.left, bindings, cols_by_key, length)
+        if left is None:
+            return None
+        right = _eval_vec_ast(node.right, bindings, cols_by_key, length)
+        if right is None:
+            return None
+        return _sanitize_vec_infinities(array("f", map(op_fn, left, right)))
+    return None
+
+
 def _build_fast_evaluator(
     node: ast.AST,
     bindings: Mapping[str, str],
@@ -1112,9 +1195,24 @@ class VirtualEngine:
         _memo: dict[str, array] | None = None,
     ) -> array:
         """Vector-evaluate a virtual parameter over aligned ``array('f')`` columns."""
+        return self.evaluate_column_slice(key, columns, 0, max(0, int(length)), _memo=_memo)
+
+    def evaluate_column_slice(
+        self,
+        key: str,
+        columns: Mapping[str, Sequence[float]],
+        start: int,
+        stop: int,
+        *,
+        _memo: dict[str, array] | None = None,
+    ) -> array:
+        """Vector-evaluate a virtual parameter over ``[start:stop]`` of aligned columns."""
         if _memo is not None and key in _memo:
             return _memo[key]
         nan = math.nan
+        s0 = max(0, int(start))
+        s1 = max(s0, int(stop))
+        length = s1 - s0
         compiled = self._compiled.get(key)
         if compiled is None or length <= 0:
             res = array("f", [nan] * max(0, length))
@@ -1124,11 +1222,25 @@ class VirtualEngine:
 
         memo = _memo if _memo is not None else {}
         dep_cols: list[Sequence[float] | None] = []
+        cols_by_key: dict[str, Sequence[float]] = {}
         for dep in compiled.col_deps:
             if dep in self._by_key:
-                dep_cols.append(self.evaluate_column(dep, columns, length, _memo=memo))
+                dep_arr = self.evaluate_column_slice(dep, columns, s0, s1, _memo=memo)
+                dep_cols.append(dep_arr)
+                cols_by_key[dep] = dep_arr
             else:
-                dep_cols.append(columns.get(dep))
+                raw_col = columns.get(dep)
+                if raw_col is None:
+                    dep_cols.append(None)
+                else:
+                    sl = raw_col if (s0 == 0 and len(raw_col) == length) else raw_col[s0:s1]
+                    dep_cols.append(sl)
+                    cols_by_key[dep] = sl
+
+        vec_out = _eval_vec_ast(compiled.tree, compiled.bindings, cols_by_key, length)
+        if vec_out is not None:
+            memo[key] = vec_out
+            return vec_out
 
         if any(col is None for col in dep_cols):
             # Missing column still needs evaluation for constants / if(...) branches.

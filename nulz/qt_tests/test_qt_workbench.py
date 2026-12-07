@@ -785,6 +785,27 @@ class QtWorkbenchShellTest(unittest.TestCase):
             )
             self.assertGreater(lit, 20)
 
+    def test_fps_overlay_docks_in_tab_bar_without_overlapping_scroll_area(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            win = DashboardMainWindow(_make_plan(settings_path))
+            try:
+                win.resize(1200, 760)
+                win.show()
+                win.fps_overlay.show()
+                self.app.processEvents()
+                self.assertIs(win.fps_overlay.parentWidget(), win.tab_bar)
+                fps_global = win.fps_overlay.mapToGlobal(win.fps_overlay.rect().topLeft())
+                scroll_global = win.workspace_area.scroll.mapToGlobal(
+                    win.workspace_area.scroll.rect().topLeft()
+                )
+                # Docked HUD sits strictly above the scroll viewport, preserving Qt scroll-blit.
+                self.assertLessEqual(fps_global.y() + win.fps_overlay.height(), scroll_global.y() + 2)
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
