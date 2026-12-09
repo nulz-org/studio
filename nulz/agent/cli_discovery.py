@@ -207,11 +207,48 @@ def _search_dirs_posix(
     return None
 
 
-def _split_path_entries(path_value: str, *, platform: str) -> list[str]:
+_WIN_ENV_VAR_RE = re.compile(r"%([^%]+)%")
+
+
+def _expand_windows_vars(raw: str, env: Mapping[str, str]) -> str:
+    """Expand Windows ``%VAR%`` references against ``env`` (case-insensitive)."""
+    if "%" not in raw:
+        return raw
+    lookup = {k.lower(): v for k, v in env.items()}
+
+    def _replace(match: re.Match[str]) -> str:
+        val = lookup.get(match.group(1).lower())
+        return val if val is not None else match.group(0)
+
+    return _WIN_ENV_VAR_RE.sub(_replace, raw)
+
+
+def _safe_resolve(path: Path) -> str:
+    """Resolve ``path`` safely without failing on WindowsApps reparse points (WinError 1920)."""
+    try:
+        return str(path.resolve())
+    except OSError:
+        return str(path)
+
+
+def _split_path_entries(
+    path_value: str,
+    *,
+    platform: str,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
     if not path_value:
         return []
     sep = _pathsep_for(platform)
-    return [part.strip().strip('"') for part in path_value.split(sep) if part.strip().strip('"')]
+    out: list[str] = []
+    for part in path_value.split(sep):
+        cleaned = part.strip().strip('"')
+        if not cleaned:
+            continue
+        if platform == "win32" and env is not None:
+            cleaned = _expand_windows_vars(cleaned, env)
+        out.append(cleaned)
+    return out
 
 
 def _clean_windows_registry_path(raw: str) -> str:
@@ -319,7 +356,9 @@ def _default_windows_registry_reader(
                                     icon_val, _ = winreg.QueryValueEx(item_key, "DisplayIcon")
                                     icon_clean = _clean_windows_registry_path(str(icon_val))
                                     if icon_clean:
-                                        files.append(icon_clean)
+                                        # DisplayIcon typically points at a GUI executable (e.g.
+                                        # Claude.exe / OpenCode.exe); search its parent folder
+                                        # tree for CLI helpers rather than invoking the GUI.
                                         parent = str(Path(icon_clean).parent)
                                         if parent:
                                             dirs.append(parent)
@@ -347,7 +386,7 @@ def _resolve_windows_registry(
 
     # Direct file entries first (must match one of the engine binary stems).
     for raw_file in hint.files:
-        cleaned = _clean_windows_registry_path(raw_file)
+        cleaned = _expand_windows_vars(_clean_windows_registry_path(raw_file), env)
         if not cleaned:
             continue
         cand = Path(cleaned)
@@ -368,7 +407,7 @@ def _resolve_windows_registry(
         Path("cli"),
     )
     for raw_dir in hint.dirs:
-        cleaned_dir = raw_dir.strip().strip('"')
+        cleaned_dir = _expand_windows_vars(raw_dir.strip().strip('"'), env)
         if not cleaned_dir:
             continue
         base = Path(cleaned_dir)
@@ -416,16 +455,37 @@ def _resolve_windows_where(
     names: tuple[str, ...],
     env: Mapping[str, str],
     *,
+    raw_path_dirs: Sequence[str] = (),
     where_runner: WindowsWhereRunner | None = None,
 ) -> str | None:
     runner = _run_windows_where if where_runner is None else where_runner
     pathext = _windows_pathext(env)
+    try:
+        cwd_norm = _safe_resolve(Path.cwd()).lower()
+    except OSError:
+        cwd_norm = ""
+    cwd_in_path = False
+    for raw_dir in raw_path_dirs:
+        if raw_dir in {".", "./", ".\\"}:
+            cwd_in_path = True
+            break
+        if cwd_norm and _safe_resolve(Path(raw_dir)).lower() == cwd_norm:
+            cwd_in_path = True
+            break
+
     for name in names:
         for raw in runner(name, env):
-            cand = Path(raw.strip().strip('"'))
+            expanded = _expand_windows_vars(raw.strip().strip('"'), env)
+            if not expanded:
+                continue
+            cand = Path(expanded)
             matched = _match_windows_file(cand, pathext)
-            if matched is not None:
-                return str(matched)
+            if matched is None:
+                continue
+            if cwd_norm and not cwd_in_path:
+                if _safe_resolve(matched.parent).lower() == cwd_norm:
+                    continue
+            return str(matched)
     return None
 
 
@@ -523,7 +583,6 @@ def _windows_engine_candidates(
         out.append(home / ".local" / "bin" / "claude.exe")
         if local_app:
             out.append(Path(local_app) / "Programs" / "claude-code" / "claude.exe")
-            out.append(Path(local_app) / "AnthropicClaude" / "claude.exe")
         if app_data:
             claude_code_root = Path(app_data) / "Claude" / "claude-code"
             if claude_code_root.is_dir():
@@ -797,7 +856,7 @@ def augmented_path(
     eff_platform = sys.platform if platform is None else platform
     env = os.environ if base_env is None else base_env
     existing = env.get("PATH", "")
-    parts: list[str] = _split_path_entries(existing, platform=eff_platform)
+    parts: list[str] = _split_path_entries(existing, platform=eff_platform, env=env)
     seen: set[str] = set(parts)
 
     def _add(path_str: str) -> None:
@@ -826,29 +885,32 @@ def _resolve_explicit_candidate(
     explicit: str,
     *,
     raw_path_dirs: Sequence[str],
-    search_path: str,
     env: Mapping[str, str],
     platform: str,
 ) -> str | None:
     cleaned = explicit.strip().strip('"')
     if not cleaned:
         return None
+    if platform == "win32":
+        cleaned = _expand_windows_vars(cleaned, env)
     expanded = Path(cleaned).expanduser()
     if platform == "win32":
         pathext = _windows_pathext(env)
         matched = _match_windows_file(expanded, pathext)
         if matched is not None:
-            return str(matched.resolve())
+            return _safe_resolve(matched)
         found_raw = _search_dirs_windows(raw_path_dirs, (cleaned,), pathext)
         if found_raw:
             return found_raw
-        aug_dirs = _split_path_entries(search_path, platform="win32")
+        search_path = augmented_path(env, platform="win32")
+        aug_dirs = _split_path_entries(search_path, platform="win32", env=env)
         return _search_dirs_windows(aug_dirs, (cleaned,), pathext)
     if expanded.is_file():
-        return str(expanded.resolve())
+        return _safe_resolve(expanded)
     found = _search_dirs_posix(raw_path_dirs, (cleaned,))
     if found:
         return found
+    search_path = augmented_path(env, platform=platform)
     return shutil.which(cleaned, path=search_path)
 
 
@@ -956,30 +1018,27 @@ def _resolve_engine_binary_uncached(
     macos_login_path: str | None,
 ) -> ResolvedBinary | None:
     raw_path = source_env.get("PATH", "")
-    raw_path_dirs = _split_path_entries(raw_path, platform=platform)
+    raw_path_dirs = _split_path_entries(raw_path, platform=platform, env=source_env)
     names = ENGINE_BINARIES.get(engine, (engine,))
 
-    # 1. Manual override
+    # 1. Manual override (strict: do not silently fall back when an explicit path is invalid)
     if configured_path.strip():
-        search_path = augmented_path(source_env, platform=platform)
         found = _resolve_explicit_candidate(
             configured_path,
             raw_path_dirs=raw_path_dirs,
-            search_path=search_path,
             env=source_env,
             platform=platform,
         )
         if found:
             return ResolvedBinary(path=found, source="manual")
+        return None
 
     # 2. Environment variable override
     env_var = ENGINE_ENV_VARS.get(engine)
     if env_var and source_env.get(env_var, "").strip():
-        search_path = augmented_path(source_env, platform=platform)
         found = _resolve_explicit_candidate(
             source_env[env_var],
             raw_path_dirs=raw_path_dirs,
-            search_path=search_path,
             env=source_env,
             platform=platform,
         )
@@ -1000,7 +1059,12 @@ def _resolve_engine_binary_uncached(
     # 4. OS-native discovery
     if platform == "win32":
         pathext = _windows_pathext(source_env)
-        found_where = _resolve_windows_where(names, source_env, where_runner=where_runner)
+        found_where = _resolve_windows_where(
+            names,
+            source_env,
+            raw_path_dirs=raw_path_dirs,
+            where_runner=where_runner,
+        )
         if found_where:
             return ResolvedBinary(path=found_where, source="windows_where")
 

@@ -123,6 +123,9 @@ class AgentSettingsDialog(QDialog):
         )
         self.binary_edit.setText(self._cli_paths.get(current.engine, ""))
         self.binary_edit.textEdited.connect(self._on_binary_edited)
+        self.binary_edit.editingFinished.connect(
+            lambda: self.trigger_binary_probe(force_refresh=False)
+        )
         bin_row.addWidget(self.binary_edit, 1)
         self.detect_bin_btn = QPushButton("Detect", eng_box)
         self.detect_bin_btn.setToolTip(
@@ -156,7 +159,9 @@ class AgentSettingsDialog(QDialog):
         model_row.addWidget(self.model_combo, 1)
 
         self.load_models_btn = QPushButton("Refresh Models", eng_box)
-        self.load_models_btn.clicked.connect(self.trigger_load_models)
+        self.load_models_btn.clicked.connect(
+            lambda: self.trigger_load_models(force_refresh=True)
+        )
         model_row.addWidget(self.load_models_btn)
         eng_form.addRow("Model:", model_row)
 
@@ -304,10 +309,10 @@ class AgentSettingsDialog(QDialog):
         self.load_models_btn.setEnabled(bool(current.engine))
         self.detect_bin_btn.setEnabled(bool(current.engine))
         self.adjustSize()
-        if current.engine:
-            QTimer.singleShot(0, self.trigger_binary_probe)
         if current.engine and self._on_load_models is not None:
-            QTimer.singleShot(0, self.trigger_load_models)
+            QTimer.singleShot(0, lambda: self.trigger_load_models(force_refresh=False))
+        elif current.engine:
+            QTimer.singleShot(0, lambda: self.trigger_binary_probe(force_refresh=False))
 
     def _populate_effort_options(
         self,
@@ -362,16 +367,14 @@ class AgentSettingsDialog(QDialog):
         self.fast_check.blockSignals(False)
         self.fast_check.setEnabled(eng == "codex")
 
-        if eng:
+        if eng and self._on_load_models is not None:
+            self.trigger_load_models(force_refresh=False)
+        elif eng:
             self.trigger_binary_probe(force_refresh=False)
         else:
             self._binary_probe_seq += 1
             self.binary_status_label.setText("")
             self.binary_status_label.setToolTip("")
-
-        if eng and self._on_load_models is not None:
-            self.trigger_load_models()
-        elif not eng:
             self._load_seq += 1
             self._set_model_status("Select a CLI engine to load its available models.")
 
@@ -450,7 +453,10 @@ class AgentSettingsDialog(QDialog):
                 )
             except Exception:
                 resolved = None
-            self._binary_resolved.emit(req_seq, resolved)
+            try:
+                self._binary_resolved.emit(req_seq, resolved)
+            except RuntimeError:
+                pass
 
         threading.Thread(
             target=_worker, daemon=True, name="agent-detect-binary"
@@ -479,7 +485,7 @@ class AgentSettingsDialog(QDialog):
         if chosen:
             self.repo_root_edit.setText(chosen)
 
-    def trigger_load_models(self) -> None:
+    def trigger_load_models(self, *, force_refresh: bool = False) -> None:
         eng = self.selected_engine()
         if not eng:
             self._set_model_status("Select a CLI engine first.")
@@ -497,15 +503,25 @@ class AgentSettingsDialog(QDialog):
 
         def _worker() -> None:
             try:
-                invalidate_discovery_cache(eng)
+                if force_refresh:
+                    invalidate_discovery_cache(eng)
                 resolved = resolve_engine_binary_info(
-                    eng, configured_path=bin_path, use_cache=False
+                    eng, configured_path=bin_path, use_cache=not force_refresh
                 )
-                self._binary_resolved.emit(probe_seq, resolved)
+                try:
+                    self._binary_resolved.emit(probe_seq, resolved)
+                except RuntimeError:
+                    return
                 catalog = self._on_load_models(eng, bin_path)
-                self._models_loaded.emit(req_seq, catalog, "")
+                try:
+                    self._models_loaded.emit(req_seq, catalog, "")
+                except RuntimeError:
+                    pass
             except Exception as error:
-                self._models_loaded.emit(req_seq, None, str(error))
+                try:
+                    self._models_loaded.emit(req_seq, None, str(error))
+                except RuntimeError:
+                    pass
 
         threading.Thread(target=_worker, daemon=True, name="agent-load-models").start()
 

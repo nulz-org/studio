@@ -1947,7 +1947,7 @@ def _make_exec(path: Path, *, chmod_exec: bool = True) -> Path:
     return path
 
 
-def test_cli_discovery_priority_ordering_and_cache_invalidation(tmp_path):
+def test_cli_discovery_priority_ordering_and_cache_invalidation(tmp_path, monkeypatch):
     from tools.can_dashboard.agent import cli_discovery
 
     cli_discovery.invalidate_discovery_cache()
@@ -1966,7 +1966,15 @@ def test_cli_discovery_priority_ordering_and_cache_invalidation(tmp_path):
         "CLAUDE_BIN": str(env_bin),
     }
 
-    # 1. Manual override wins over env, PATH, and OS-native discovery.
+    # 1. Manual override wins over env, PATH, and OS-native discovery without invoking augmented_path.
+    aug_calls: list[int] = []
+    orig_aug = cli_discovery.augmented_path
+
+    def _spy_aug(*args, **kwargs):
+        aug_calls.append(1)
+        return orig_aug(*args, **kwargs)
+
+    monkeypatch.setattr(cli_discovery, "augmented_path", _spy_aug)
     r_manual = cli_discovery.resolve_engine_binary_info(
         "claude",
         configured_path=str(manual_bin),
@@ -1978,6 +1986,18 @@ def test_cli_discovery_priority_ordering_and_cache_invalidation(tmp_path):
     assert Path(r_manual.path) == manual_bin.resolve()
     assert r_manual.source == "manual"
     assert r_manual.source_label == "manual override"
+    assert aug_calls == []
+    monkeypatch.setattr(cli_discovery, "augmented_path", orig_aug)
+
+    # 1b. Explicit invalid manual override must NOT silently fall back to env/PATH.
+    r_bad_manual = cli_discovery.resolve_engine_binary_info(
+        "claude",
+        configured_path=str(tmp_path / "missing" / "claude"),
+        env=base_env,
+        platform="linux",
+        linux_system_roots=(),
+    )
+    assert r_bad_manual is None
 
     # 2. Env override wins over PATH and OS-native discovery.
     r_env = cli_discovery.resolve_engine_binary_info(
@@ -2015,37 +2035,37 @@ def test_cli_discovery_priority_ordering_and_cache_invalidation(tmp_path):
     assert Path(r_xdg.path) == xdg_bin
     assert r_xdg.source == "linux_xdg"
 
-    # 5. Cache stores negative results until invalidate_discovery_cache is called.
+    # 5. Deterministic cache + invalidation check using an isolated synthetic binary name.
     fresh_bin_dir = tmp_path / "fresh_path"
     fresh_bin_dir.mkdir()
     cache_env = {"HOME": str(tmp_path / "empty_home"), "PATH": str(fresh_bin_dir)}
-    cli_discovery.invalidate_discovery_cache("codex")
+    synth_engine = "vq_test_cached_cli"
+    cli_discovery.invalidate_discovery_cache(synth_engine)
     first = cli_discovery.resolve_engine_binary_info(
-        "codex",
+        synth_engine,
         env=cache_env,
         platform="linux",
         use_cache=True,
     )
-    # Create binary after negative cache population (only guaranteed None when not on host /usr/local/bin).
-    if first is None:
-        created = _make_exec(fresh_bin_dir / "codex")
-        still_cached = cli_discovery.resolve_engine_binary_info(
-            "codex",
-            env=cache_env,
-            platform="linux",
-            use_cache=True,
-        )
-        assert still_cached is None
-        cli_discovery.invalidate_discovery_cache("codex")
-        after_invalidate = cli_discovery.resolve_engine_binary_info(
-            "codex",
-            env=cache_env,
-            platform="linux",
-            use_cache=True,
-        )
-        assert after_invalidate is not None
-        assert Path(after_invalidate.path) == created
-        assert after_invalidate.source == "path"
+    assert first is None
+    created = _make_exec(fresh_bin_dir / synth_engine)
+    still_cached = cli_discovery.resolve_engine_binary_info(
+        synth_engine,
+        env=cache_env,
+        platform="linux",
+        use_cache=True,
+    )
+    assert still_cached is None
+    cli_discovery.invalidate_discovery_cache(synth_engine)
+    after_invalidate = cli_discovery.resolve_engine_binary_info(
+        synth_engine,
+        env=cache_env,
+        platform="linux",
+        use_cache=True,
+    )
+    assert after_invalidate is not None
+    assert Path(after_invalidate.path) == created
+    assert after_invalidate.source == "path"
     cli_discovery.invalidate_discovery_cache()
 
 
@@ -2078,15 +2098,15 @@ def test_cli_discovery_windows_registry_where_pathext_and_apps(tmp_path, monkeyp
     assert Path(r_pathext.path) == codex_cmd
     assert r_pathext.source == "path"
 
-    # 2. Windows Registry App Paths / Uninstall DisplayIcon + InstallLocation resolution.
-    reg_agy_dir = tmp_path / "AntigravityInstall"
+    # 2. Windows Registry App Paths / Uninstall with REG_EXPAND_SZ %LOCALAPPDATA% expansion.
+    reg_agy_dir = local_app / "AntigravityInstall"
     reg_agy_exe = _make_exec(reg_agy_dir / "bin" / "agy.exe", chmod_exec=False)
     r_reg_dir = cli_discovery.resolve_engine_binary_info(
         "antigravity",
         env=base_env,
         platform="win32",
         registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(
-            dirs=(str(reg_agy_dir),)
+            dirs=("%LOCALAPPDATA%/AntigravityInstall",)
         ),
         where_runner=lambda _n, _e: (),
     )
@@ -2094,21 +2114,44 @@ def test_cli_discovery_windows_registry_where_pathext_and_apps(tmp_path, monkeyp
     assert Path(r_reg_dir.path) == reg_agy_exe
     assert r_reg_dir.source == "windows_registry"
 
-    reg_claude_exe = _make_exec(tmp_path / "ClaudeReg" / "claude.exe", chmod_exec=False)
-    r_reg_file = cli_discovery.resolve_engine_binary_info(
+    # 2b. Claude Desktop GUI folder (AnthropicClaude\claude.exe) is NOT treated as CLI,
+    # while Claude Desktop managed CLI under APPDATA\Claude\claude-code\* IS resolved.
+    _make_exec(local_app / "AnthropicClaude" / "claude.exe", chmod_exec=False)
+    r_claude_gui_ignored = cli_discovery.resolve_engine_binary_info(
         "claude",
         env=base_env,
         platform="win32",
-        registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(
-            files=(f'"{reg_claude_exe}",0',)
-        ),
+        registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(),
         where_runner=lambda _n, _e: (),
     )
-    assert r_reg_file is not None
-    assert Path(r_reg_file.path) == reg_claude_exe
-    assert r_reg_file.source == "windows_registry"
+    assert r_claude_gui_ignored is None
+    managed_claude = _make_exec(
+        app_data / "Claude" / "claude-code" / "1.2.3" / "claude.exe", chmod_exec=False
+    )
+    r_claude_managed = cli_discovery.resolve_engine_binary_info(
+        "claude",
+        env=base_env,
+        platform="win32",
+        registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(),
+        where_runner=lambda _n, _e: (),
+    )
+    assert r_claude_managed is not None
+    assert Path(r_claude_managed.path) == managed_claude
+    assert r_claude_managed.source == "windows_known_dir"
 
-    # 3. Windows where.exe resolution & no-window subprocess kwargs verification.
+    # 3. Windows where.exe ignores cwd matches when cwd is not on PATH, and uses no-window kwargs.
+    cwd_fake_dir = tmp_path / "cwd_fake"
+    cwd_fake_oc = _make_exec(cwd_fake_dir / "opencode.exe", chmod_exec=False)
+    monkeypatch.chdir(cwd_fake_dir)
+    r_where_cwd_ignored = cli_discovery.resolve_engine_binary_info(
+        "opencode",
+        env=base_env,
+        platform="win32",
+        registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(),
+        where_runner=lambda name, _e: (str(cwd_fake_oc),) if name == "opencode" else (),
+    )
+    assert r_where_cwd_ignored is None
+
     where_bin = _make_exec(tmp_path / "where_dir" / "opencode.exe", chmod_exec=False)
     r_where = cli_discovery.resolve_engine_binary_info(
         "opencode",

@@ -142,6 +142,7 @@ class CodexEngine:
         self._last_used: float = 0.0
         self._active_thread_id: str | None = None
         self._active_turn_id: str | None = None
+        self._binary_source: str = ""
         self._cancel_event = threading.Event()
 
     def _ensure_client(
@@ -157,7 +158,6 @@ class CodexEngine:
                 "Codex CLI binary ('codex') was not found. Configure its path in Agent Settings."
             )
         binary = resolved.path
-        self._binary_source = resolved.source
         sig = (
             binary,
             config.mcp_scope,
@@ -166,6 +166,7 @@ class CodexEngine:
             tuple((ep.name, ep.url, ep.bearer_token) for ep in mcp_servers),
         )
         with self._lock:
+            self._binary_source = resolved.source
             now = time.monotonic()
             if (
                 self._rpc is not None
@@ -302,7 +303,7 @@ class CodexEngine:
             models=tuple(models),
             default_model=default_model,
             binary_path=binary,
-            binary_source=getattr(self, "_binary_source", ""),
+            binary_source=self._binary_source,
         )
 
     def run_turn(

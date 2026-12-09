@@ -193,6 +193,7 @@ class AcpEngine:
         self._last_used: float = 0.0
         self._active_session_id: str | None = None
         self._active_mcp_sig: tuple[tuple[str, str, str], ...] | None = None
+        self._binary_source: str = ""
         self._cancel_event = threading.Event()
         self._last_config_options: list[dict[str, Any]] = []
 
@@ -214,7 +215,6 @@ class AcpEngine:
                 f"{self.engine_name!r} CLI binary was not found. Configure its path in Agent Settings."
             )
         binary = resolved.path
-        self._binary_source = resolved.source
         args, env_extra = self._spawn_args_and_env(config)
         sig = (
             binary,
@@ -223,6 +223,7 @@ class AcpEngine:
             str(config.cwd) if config.cwd else "",
         )
         with self._lock:
+            self._binary_source = resolved.source
             now = time.monotonic()
             if (
                 self._rpc is not None
@@ -314,7 +315,7 @@ class AcpEngine:
                             models=tuple(models),
                             default_model=models[0].id,
                             binary_path=binary,
-                            binary_source=getattr(self, "_binary_source", ""),
+                            binary_source=self._binary_source,
                         )
             except EngineError:
                 pass
@@ -331,7 +332,7 @@ class AcpEngine:
                         models=tuple(http_models),
                         default_model=http_default,
                         binary_path=binary,
-                        binary_source=getattr(self, "_binary_source", ""),
+                        binary_source=self._binary_source,
                     )
 
         _sid, opts = self._new_acp_session(rpc, config, ())
@@ -343,7 +344,7 @@ class AcpEngine:
             models=tuple(models),
             default_model=default_model,
             binary_path=binary,
-            binary_source=getattr(self, "_binary_source", ""),
+            binary_source=self._binary_source,
         )
 
     def _apply_config_options(
