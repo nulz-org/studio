@@ -450,9 +450,11 @@ class AgentSettingsDialog(QDialog):
                 self._cli_paths[eng] = cleaned
             else:
                 self._cli_paths.pop(eng, None)
-            # Invalidate any in-flight model discovery started for the previous binary path.
+            # Invalidate any in-flight model discovery or binary probe started for the previous path.
             self._load_seq += 1
             self._load_request_meta = None
+            self._binary_probe_seq += 1
+            self._last_probed_key = None
             self.load_models_btn.setEnabled(True)
 
     def _on_binary_editing_finished(self) -> None:

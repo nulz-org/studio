@@ -837,25 +837,23 @@ class ChatAgent:
             engine_override=engine_name,
             binary_override=binary_override,
         )
-        if not force and cfg.engine in self._model_catalog_cache:
-            return self._model_catalog_cache[cfg.engine]
-        with self._lock:
-            use_isolated = self._status not in {"idle", "error"} or (
-                self._engine is not None and self._engine_name != cfg.engine
-            )
-        if use_isolated:
-            temp_eng = self._engine_factory(cfg.engine)
+        if not force:
+            with self._lock:
+                cached = self._model_catalog_cache.get(cfg.engine)
+            if cached is not None:
+                return cached
+        # Always query models via an isolated engine instance so overlapping
+        # settings probes or cancelled previews never disturb a live session.
+        temp_eng = self._engine_factory(cfg.engine)
+        try:
+            catalog = temp_eng.list_models(cfg)
+        finally:
             try:
-                catalog = temp_eng.list_models(cfg)
-            finally:
-                try:
-                    temp_eng.close()
-                except Exception:
-                    pass
-        else:
-            eng = self._get_engine(cfg.engine)
-            catalog = eng.list_models(cfg)
-        self._model_catalog_cache[cfg.engine] = catalog
+                temp_eng.close()
+            except Exception:
+                pass
+        with self._lock:
+            self._model_catalog_cache[cfg.engine] = catalog
         return catalog
 
     def _build_mcp_endpoints(

@@ -132,12 +132,28 @@ def _natural_version_key(name: str) -> tuple[tuple[int, int | str], ...]:
     return tuple(parts)
 
 
+def _safe_is_dir(path: Path) -> bool:
+    """Return True if ``path`` is a directory, treating permission/UNC/reparse errors as False."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(path: Path) -> bool:
+    """Return True if ``path`` is a file, treating permission/UNC/reparse errors as False."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def _safe_sorted_subdirs(root: Path) -> tuple[Path, ...]:
     """Return immediate child directories of ``root`` sorted newest-version first."""
-    if not root.is_dir():
+    if not _safe_is_dir(root):
         return ()
     try:
-        children = [child for child in root.iterdir() if child.is_dir()]
+        children = [child for child in root.iterdir() if _safe_is_dir(child)]
     except OSError:
         return ()
     children.sort(key=lambda p: _natural_version_key(p.name), reverse=True)
@@ -197,16 +213,19 @@ def _windows_pathext(env: Mapping[str, str]) -> tuple[str, ...]:
 
 
 def _is_posix_executable(path: Path) -> bool:
-    if not path.is_file():
+    if not _safe_is_file(path):
         return False
     if path.suffix.lower() == ".py":
         return True
-    return os.access(path, os.X_OK)
+    try:
+        return os.access(path, os.X_OK)
+    except OSError:
+        return False
 
 
 def _exact_case_file_exists(path: Path) -> bool:
     """Verify ``path`` exists with an exact filename match (protects case-insensitive APFS)."""
-    if not path.is_file():
+    if not _safe_is_file(path):
         return False
     try:
         entries = os.listdir(path.parent)
@@ -217,7 +236,7 @@ def _exact_case_file_exists(path: Path) -> bool:
 
 def _exact_case_windows_stem(path: Path) -> Path | None:
     """Verify ``path`` exists with an exact-case stem on Windows (allows ``.EXE``/``.CMD``)."""
-    if not path.is_file():
+    if not _safe_is_file(path):
         return None
     try:
         entries = os.listdir(path.parent)
@@ -241,13 +260,13 @@ def _match_windows_file(
     """Match an executable file on Windows using supported PATHEXT order."""
     suffix = base.suffix.lower()
     if suffix:
-        if base.is_file() and (suffix in _SUPPORTED_WINDOWS_PATHEXT or suffix == ".py"):
+        if _safe_is_file(base) and (suffix in _SUPPORTED_WINDOWS_PATHEXT or suffix == ".py"):
             if exact_case:
                 return _exact_case_windows_stem(base)
             return base
     for ext in pathext:
         candidate = Path(str(base) + ext)
-        if candidate.is_file():
+        if _safe_is_file(candidate):
             if exact_case:
                 matched = _exact_case_windows_stem(candidate)
                 if matched is not None:
@@ -266,7 +285,7 @@ def _search_dirs_windows(
 ) -> str | None:
     # Iterate ``names`` outer so preferred aliases (e.g. ``cursor-agent``) beat
     # generic fallbacks (e.g. ``agent``) across all search directories.
-    valid_dirs = [Path(d) for d in dirs if d and Path(d).is_dir()]
+    valid_dirs = [Path(d) for d in dirs if d and _safe_is_dir(Path(d))]
     for name in names:
         for directory in valid_dirs:
             found = _match_windows_file(
@@ -283,7 +302,7 @@ def _search_dirs_posix(
     *,
     exact_case: bool = False,
 ) -> str | None:
-    valid_dirs = [Path(d) for d in dirs if d and Path(d).is_dir()]
+    valid_dirs = [Path(d) for d in dirs if d and _safe_is_dir(Path(d))]
     for name in names:
         for directory in valid_dirs:
             candidate = directory / name
@@ -359,6 +378,24 @@ def _clean_windows_registry_path(raw: str) -> str:
         if match:
             text = match.group(1).strip()
     return text
+
+
+def _windows_display_icon_parent(icon_clean: str) -> str:
+    """Extract parent directory from a cleaned Windows ``DisplayIcon`` value.
+
+    Accepts absolute paths and unexpanded ``REG_EXPAND_SZ`` paths starting with
+    ``%VAR%`` (validated as absolute after expansion in ``_resolve_windows_registry``),
+    while rejecting bare filenames such as ``claude.exe`` that would resolve to ``.``.
+    """
+    if not icon_clean:
+        return ""
+    if icon_clean.startswith("%"):
+        sep_idx = max(icon_clean.rfind("\\"), icon_clean.rfind("/"))
+        return icon_clean[:sep_idx] if sep_idx > 0 else ""
+    icon_path = Path(icon_clean)
+    if icon_path.is_absolute():
+        return str(icon_path.parent)
+    return ""
 
 
 def _default_windows_registry_reader(
@@ -451,13 +488,12 @@ def _default_windows_registry_reader(
                                     icon_val, _ = winreg.QueryValueEx(item_key, "DisplayIcon")
                                     if isinstance(icon_val, str):
                                         icon_clean = _clean_windows_registry_path(icon_val)
-                                        if icon_clean:
-                                            icon_path = Path(icon_clean)
-                                            # DisplayIcon typically points at a GUI executable (e.g.
-                                            # Claude.exe / OpenCode.exe); search its parent folder
-                                            # tree for CLI helpers rather than invoking the GUI.
-                                            if icon_path.is_absolute():
-                                                dirs.append(str(icon_path.parent))
+                                        # DisplayIcon typically points at a GUI executable (e.g.
+                                        # Claude.exe / OpenCode.exe); search its parent folder
+                                        # tree for CLI helpers rather than invoking the GUI.
+                                        parent = _windows_display_icon_parent(icon_clean)
+                                        if parent:
+                                            dirs.append(parent)
                                 except OSError:
                                     pass
                         except OSError:
@@ -735,7 +771,7 @@ def _macos_app_bundle_dirs(
 
     def _add_bundle(bundle: Path) -> None:
         key = str(bundle)
-        if key not in seen_bundles and bundle.is_dir():
+        if key not in seen_bundles and _safe_is_dir(bundle):
             seen_bundles.add(key)
             bundles.append(bundle)
 
@@ -745,14 +781,14 @@ def _macos_app_bundle_dirs(
 
     keywords = tuple(kw.lower() for kw in _ENGINE_APP_KEYWORDS.get(engine, (engine,)))
     for root in roots:
-        if not root.is_dir():
+        if not _safe_is_dir(root):
             continue
         try:
             children = sorted(root.iterdir())
         except OSError:
             continue
         for child in children:
-            if not child.name.endswith(".app") or not child.is_dir():
+            if not child.name.endswith(".app") or not _safe_is_dir(child):
                 continue
             stem_lower = child.stem.lower()
             if any(kw in stem_lower for kw in keywords):
@@ -996,7 +1032,7 @@ def augmented_path(
 
     def _add(path_str: str) -> None:
         key = path_str.lower() if eff_platform == "win32" else path_str
-        if path_str and key not in seen and Path(path_str).is_dir():
+        if path_str and key not in seen and _safe_is_dir(Path(path_str)):
             seen.add(key)
             parts.append(path_str)
 
@@ -1132,7 +1168,7 @@ def resolve_engine_binary_info(
                 return None
             cached_path = Path(cached.path)
             is_valid = (
-                cached_path.is_file()
+                _safe_is_file(cached_path)
                 if eff_platform == "win32"
                 else _is_posix_executable(cached_path)
             )

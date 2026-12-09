@@ -2086,6 +2086,28 @@ def test_cli_discovery_priority_ordering_and_cache_invalidation(tmp_path, monkey
     assert Path(r_path.path) == path_bin
     assert r_path.source == "path"
 
+    # 3c. Unreadable PATH entries raising PermissionError on stat must be skipped safely.
+    unreadable_dir = tmp_path / "no_perm_dir"
+    unreadable_dir.mkdir()
+    orig_path_is_dir = Path.is_dir
+
+    def _flaky_is_dir(self: Path) -> bool:
+        if self == unreadable_dir:
+            raise PermissionError("Access denied")
+        return orig_path_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", _flaky_is_dir)
+    r_after_perm = cli_discovery.resolve_engine_binary_info(
+        "claude",
+        env={**no_env_override, "PATH": f"{unreadable_dir}:{path_dir}"},
+        platform="linux",
+        linux_system_roots=(),
+    )
+    monkeypatch.setattr(Path, "is_dir", orig_path_is_dir)
+    assert r_after_perm is not None
+    assert Path(r_after_perm.path) == path_bin
+    assert r_after_perm.source == "path"
+
     # 4. OS-native discovery resolves when PATH has no match.
     empty_path_env = dict(no_env_override, PATH="")
     r_xdg = cli_discovery.resolve_engine_binary_info(
@@ -2312,6 +2334,14 @@ def test_cli_discovery_windows_registry_where_pathext_and_apps(tmp_path, monkeyp
     )
     assert r_win_nonexec is None
     assert cli_discovery._clean_windows_registry_path('"C:\\App\\foo.exe,0"') == "C:\\App\\foo.exe"
+    assert (
+        cli_discovery._windows_display_icon_parent(
+            "%LOCALAPPDATA%\\Programs\\OpenCode\\OpenCode.exe"
+        )
+        == "%LOCALAPPDATA%\\Programs\\OpenCode"
+    )
+    assert cli_discovery._windows_display_icon_parent("claude.exe") == ""
+    assert cli_discovery._windows_display_icon_parent("%LOCALAPPDATA%") == ""
     pf_dir = tmp_path / "ProgFiles"
     pf_codex = _make_exec(pf_dir / "nodejs" / "codex.cmd", chmod_exec=False)
     r_pf = cli_discovery.resolve_engine_binary_info(

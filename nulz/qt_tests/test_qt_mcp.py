@@ -17,6 +17,7 @@ from tools.can_dashboard.agent import (
     ChatQuestionOption,
     CodexEngine,
     QuestionRequest,
+    ResolvedBinary,
 )
 from tools.can_dashboard.mcp.bridge import (
     CanTxConfirmationRequest,
@@ -977,9 +978,15 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
             assert blbl.height() >= blbl.heightForWidth(max(blbl.width(), 1)), (
                 f"binary_status_label clipped: height={blbl.height()} < needed={blbl.heightForWidth(max(blbl.width(), 1))}"
             )
-            # Editing the binary path invalidates any stale in-flight catalog apply.
+            # Editing the binary path invalidates any stale in-flight catalog or probe apply.
             stale_seq = sdlg._load_seq
+            stale_probe_seq = sdlg._binary_probe_seq
             sdlg._on_binary_edited("/custom/new/codex")
+            sdlg._apply_binary_probe(
+                stale_probe_seq,
+                "",
+                ResolvedBinary(path="/stale/old/codex", source="path"),
+            )
             sdlg._apply_loaded_catalog(
                 stale_seq,
                 ModelCatalog(
