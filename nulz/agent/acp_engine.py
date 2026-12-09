@@ -12,7 +12,7 @@ from tools.can_dashboard import PRODUCT_SLUG, __version__
 from tools.can_dashboard.agent.cli_discovery import (
     build_cli_command,
     build_subprocess_env,
-    resolve_engine_binary,
+    resolve_engine_binary_info,
     spawn_cli_process,
 )
 from tools.can_dashboard.agent.cursor_context import (
@@ -206,13 +206,15 @@ class AcpEngine:
         return args, env_extra
 
     def _ensure_client(self, config: EngineConfig) -> tuple[StdioJsonRpcClient, str]:
-        binary = resolve_engine_binary(
+        resolved = resolve_engine_binary_info(
             self.engine_name, configured_path=config.binary_override
         )
-        if not binary:
+        if resolved is None:
             raise EngineError(
                 f"{self.engine_name!r} CLI binary was not found. Configure its path in Agent Settings."
             )
+        binary = resolved.path
+        self._binary_source = resolved.source
         args, env_extra = self._spawn_args_and_env(config)
         sig = (
             binary,
@@ -312,6 +314,7 @@ class AcpEngine:
                             models=tuple(models),
                             default_model=models[0].id,
                             binary_path=binary,
+                            binary_source=getattr(self, "_binary_source", ""),
                         )
             except EngineError:
                 pass
@@ -328,6 +331,7 @@ class AcpEngine:
                         models=tuple(http_models),
                         default_model=http_default,
                         binary_path=binary,
+                        binary_source=getattr(self, "_binary_source", ""),
                     )
 
         _sid, opts = self._new_acp_session(rpc, config, ())
@@ -339,6 +343,7 @@ class AcpEngine:
             models=tuple(models),
             default_model=default_model,
             binary_path=binary,
+            binary_source=getattr(self, "_binary_source", ""),
         )
 
     def _apply_config_options(

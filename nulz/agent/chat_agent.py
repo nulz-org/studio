@@ -839,6 +839,10 @@ class ChatAgent:
         )
         if not force and cfg.engine in self._model_catalog_cache:
             return self._model_catalog_cache[cfg.engine]
+        if force:
+            from tools.can_dashboard.agent.cli_discovery import invalidate_discovery_cache
+
+            invalidate_discovery_cache(cfg.engine)
         eng = self._get_engine(cfg.engine)
         catalog = eng.list_models(cfg)
         self._model_catalog_cache[cfg.engine] = catalog

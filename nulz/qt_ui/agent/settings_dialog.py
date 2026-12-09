@@ -25,6 +25,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tools.can_dashboard.agent.cli_discovery import (
+    ResolvedBinary,
+    invalidate_discovery_cache,
+    resolve_engine_binary_info,
+    source_label,
+)
 from tools.can_dashboard.agent.types import ModelCatalog
 from tools.can_dashboard.settings import (
     AGENT_ENGINES,
@@ -49,6 +55,7 @@ class AgentSettingsDialog(QDialog):
     """Configuration dialog for the embedded chat agent and local MCP server."""
 
     _models_loaded = Signal(int, object, str)
+    _binary_resolved = Signal(int, object)
 
     def __init__(
         self,
@@ -80,12 +87,14 @@ class AgentSettingsDialog(QDialog):
         self._catalog: ModelCatalog | None = None
         self._result: AgentSettings | None = None
         self._load_seq: int = 0
+        self._binary_probe_seq: int = 0
 
         self.setWindowTitle("Agent & MCP Settings")
         self.setModal(True)
         self.setMinimumWidth(620)
 
         self._models_loaded.connect(self._apply_loaded_catalog)
+        self._binary_resolved.connect(self._apply_binary_probe)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 14, 14, 14)
@@ -109,14 +118,31 @@ class AgentSettingsDialog(QDialog):
         bin_row = QHBoxLayout()
         bin_row.setSpacing(8)
         self.binary_edit = QLineEdit(eng_box)
-        self.binary_edit.setPlaceholderText("Auto-locate on PATH (or specify explicit binary path)")
+        self.binary_edit.setPlaceholderText(
+            "Auto-locate on PATH / OS-native locations (or specify explicit path)"
+        )
         self.binary_edit.setText(self._cli_paths.get(current.engine, ""))
         self.binary_edit.textEdited.connect(self._on_binary_edited)
         bin_row.addWidget(self.binary_edit, 1)
+        self.detect_bin_btn = QPushButton("Detect", eng_box)
+        self.detect_bin_btn.setToolTip(
+            "Re-scan PATH and OS-native locations (invalidates discovery cache)"
+        )
+        self.detect_bin_btn.clicked.connect(
+            lambda: self.trigger_binary_probe(force_refresh=True)
+        )
+        bin_row.addWidget(self.detect_bin_btn)
         self.browse_bin_btn = QPushButton("Browse...", eng_box)
         self.browse_bin_btn.clicked.connect(self._browse_binary)
         bin_row.addWidget(self.browse_bin_btn)
         eng_form.addRow("Binary Path:", bin_row)
+
+        self.binary_status_label = QLabel("", eng_box)
+        self.binary_status_label.setWordWrap(True)
+        self.binary_status_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
+        )
+        eng_form.addRow("", self.binary_status_label)
 
         model_row = QHBoxLayout()
         model_row.setSpacing(8)
@@ -276,7 +302,10 @@ class AgentSettingsDialog(QDialog):
         root.addLayout(btns)
 
         self.load_models_btn.setEnabled(bool(current.engine))
+        self.detect_bin_btn.setEnabled(bool(current.engine))
         self.adjustSize()
+        if current.engine:
+            QTimer.singleShot(0, self.trigger_binary_probe)
         if current.engine and self._on_load_models is not None:
             QTimer.singleShot(0, self.trigger_load_models)
 
@@ -310,6 +339,7 @@ class AgentSettingsDialog(QDialog):
         self._catalog = None
         self.binary_edit.setText(self._cli_paths.get(eng, ""))
         self.load_models_btn.setEnabled(bool(eng))
+        self.detect_bin_btn.setEnabled(bool(eng))
 
         # Reset model and effort selectors to values belonging strictly to ``eng``.
         saved_model = self._model_by_engine.get(eng, "")
@@ -331,6 +361,13 @@ class AgentSettingsDialog(QDialog):
         self.fast_check.setChecked(bool(self._fast_by_engine.get(eng, False)))
         self.fast_check.blockSignals(False)
         self.fast_check.setEnabled(eng == "codex")
+
+        if eng:
+            self.trigger_binary_probe(force_refresh=False)
+        else:
+            self._binary_probe_seq += 1
+            self.binary_status_label.setText("")
+            self.binary_status_label.setToolTip("")
 
         if eng and self._on_load_models is not None:
             self.trigger_load_models()
@@ -387,6 +424,53 @@ class AgentSettingsDialog(QDialog):
         if chosen:
             self.binary_edit.setText(chosen)
             self._on_binary_edited(chosen)
+            self.trigger_binary_probe(force_refresh=True)
+
+    def trigger_binary_probe(self, *, force_refresh: bool = False) -> None:
+        eng = self.selected_engine()
+        if not eng:
+            self._binary_probe_seq += 1
+            self.binary_status_label.setText("")
+            self.binary_status_label.setToolTip("")
+            return
+        bin_path = self.binary_edit.text().strip()
+        self._binary_probe_seq += 1
+        req_seq = self._binary_probe_seq
+        self.detect_bin_btn.setEnabled(False)
+        self.binary_status_label.setText(f"Detecting {eng} CLI binary...")
+
+        def _worker() -> None:
+            try:
+                if force_refresh:
+                    invalidate_discovery_cache(eng)
+                resolved = resolve_engine_binary_info(
+                    eng,
+                    configured_path=bin_path,
+                    use_cache=not force_refresh,
+                )
+            except Exception:
+                resolved = None
+            self._binary_resolved.emit(req_seq, resolved)
+
+        threading.Thread(
+            target=_worker, daemon=True, name="agent-detect-binary"
+        ).start()
+
+    def _apply_binary_probe(self, seq: int, resolved: object) -> None:
+        if seq != self._binary_probe_seq:
+            return
+        self.detect_bin_btn.setEnabled(bool(self.selected_engine()))
+        if isinstance(resolved, ResolvedBinary):
+            shown = self._compact_path(resolved.path) or resolved.path
+            src = resolved.source_label
+            self.binary_status_label.setText(f"Detected: {shown} ({src})")
+            self.binary_status_label.setToolTip(f"{resolved.path}\nSource: {src}")
+        else:
+            eng = self.selected_engine()
+            self.binary_status_label.setText(
+                f"Not found: {eng} CLI binary was not located on PATH or OS-native locations."
+            )
+            self.binary_status_label.setToolTip("")
 
     def _browse_repo_root(self) -> None:
         chosen = QFileDialog.getExistingDirectory(
@@ -406,11 +490,18 @@ class AgentSettingsDialog(QDialog):
         bin_path = self.binary_edit.text().strip()
         self._load_seq += 1
         req_seq = self._load_seq
+        self._binary_probe_seq += 1
+        probe_seq = self._binary_probe_seq
         self.load_models_btn.setEnabled(False)
         self._set_model_status(f"Loading models from {eng}...")
 
         def _worker() -> None:
             try:
+                invalidate_discovery_cache(eng)
+                resolved = resolve_engine_binary_info(
+                    eng, configured_path=bin_path, use_cache=False
+                )
+                self._binary_resolved.emit(probe_seq, resolved)
                 catalog = self._on_load_models(eng, bin_path)
                 self._models_loaded.emit(req_seq, catalog, "")
             except Exception as error:
@@ -456,9 +547,22 @@ class AgentSettingsDialog(QDialog):
         self._on_model_changed()
         full_src = catalog.binary_path or catalog.engine
         shown_src = self._compact_path(full_src) or full_src
+        src_tag = (
+            f" ({source_label(catalog.binary_source)})"
+            if catalog.binary_source
+            else ""
+        )
+        if catalog.binary_path and catalog.binary_source:
+            self._binary_probe_seq += 1
+            self.detect_bin_btn.setEnabled(bool(self.selected_engine()))
+            src_name = source_label(catalog.binary_source)
+            self.binary_status_label.setText(f"Detected: {shown_src} ({src_name})")
+            self.binary_status_label.setToolTip(
+                f"{catalog.binary_path}\nSource: {src_name}"
+            )
         self._set_model_status(
-            f"Loaded {len(catalog.models)} model(s) from {shown_src}.",
-            tooltip=f"Loaded {len(catalog.models)} model(s) from {full_src}.",
+            f"Loaded {len(catalog.models)} model(s) from {shown_src}{src_tag}.",
+            tooltip=f"Loaded {len(catalog.models)} model(s) from {full_src}{src_tag}.",
         )
 
     def _on_model_changed(self) -> None:

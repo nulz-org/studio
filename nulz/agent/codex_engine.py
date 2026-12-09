@@ -16,7 +16,7 @@ from tools.can_dashboard import PRODUCT_SLUG, __version__
 from tools.can_dashboard.agent.cli_discovery import (
     build_cli_command,
     build_subprocess_env,
-    resolve_engine_binary,
+    resolve_engine_binary_info,
     spawn_cli_process,
 )
 from tools.can_dashboard.agent.engine import (
@@ -149,13 +149,15 @@ class CodexEngine:
         config: EngineConfig,
         mcp_servers: tuple[McpServerEndpoint, ...],
     ) -> tuple[StdioJsonRpcClient, str]:
-        binary = resolve_engine_binary(
+        resolved = resolve_engine_binary_info(
             self.engine_name, configured_path=config.binary_override
         )
-        if not binary:
+        if resolved is None:
             raise EngineError(
                 "Codex CLI binary ('codex') was not found. Configure its path in Agent Settings."
             )
+        binary = resolved.path
+        self._binary_source = resolved.source
         sig = (
             binary,
             config.mcp_scope,
@@ -300,6 +302,7 @@ class CodexEngine:
             models=tuple(models),
             default_model=default_model,
             binary_path=binary,
+            binary_source=getattr(self, "_binary_source", ""),
         )
 
     def run_turn(

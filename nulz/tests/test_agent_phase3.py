@@ -1937,3 +1937,362 @@ def test_cli_discovery_windows_helpers_and_unbounded_permission_wait(tmp_path):
     assert not t.is_alive()
     assert results == ["deny"]
     agent.close()
+
+
+def _make_exec(path: Path, *, chmod_exec: bool = True) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    if chmod_exec:
+        path.chmod(0o755)
+    return path
+
+
+def test_cli_discovery_priority_ordering_and_cache_invalidation(tmp_path):
+    from tools.can_dashboard.agent import cli_discovery
+
+    cli_discovery.invalidate_discovery_cache()
+
+    manual_bin = _make_exec(tmp_path / "manual" / "claude")
+    env_bin = _make_exec(tmp_path / "env_dir" / "claude")
+    path_dir = tmp_path / "path_dir"
+    path_bin = _make_exec(path_dir / "claude")
+    xdg_bin_dir = tmp_path / "xdg_bin"
+    xdg_bin = _make_exec(xdg_bin_dir / "claude")
+
+    base_env = {
+        "HOME": str(tmp_path / "home"),
+        "PATH": str(path_dir),
+        "XDG_BIN_HOME": str(xdg_bin_dir),
+        "CLAUDE_BIN": str(env_bin),
+    }
+
+    # 1. Manual override wins over env, PATH, and OS-native discovery.
+    r_manual = cli_discovery.resolve_engine_binary_info(
+        "claude",
+        configured_path=str(manual_bin),
+        env=base_env,
+        platform="linux",
+        linux_system_roots=(),
+    )
+    assert r_manual is not None
+    assert Path(r_manual.path) == manual_bin.resolve()
+    assert r_manual.source == "manual"
+    assert r_manual.source_label == "manual override"
+
+    # 2. Env override wins over PATH and OS-native discovery.
+    r_env = cli_discovery.resolve_engine_binary_info(
+        "claude",
+        env=base_env,
+        platform="linux",
+        linux_system_roots=(),
+    )
+    assert r_env is not None
+    assert Path(r_env.path) == env_bin.resolve()
+    assert r_env.source == "env"
+
+    # 3. PATH wins over OS-native discovery when manual/env are unset.
+    no_env_override = dict(base_env)
+    no_env_override.pop("CLAUDE_BIN")
+    r_path = cli_discovery.resolve_engine_binary_info(
+        "claude",
+        env=no_env_override,
+        platform="linux",
+        linux_system_roots=(),
+    )
+    assert r_path is not None
+    assert Path(r_path.path) == path_bin
+    assert r_path.source == "path"
+
+    # 4. OS-native discovery resolves when PATH has no match.
+    empty_path_env = dict(no_env_override, PATH="")
+    r_xdg = cli_discovery.resolve_engine_binary_info(
+        "claude",
+        env=empty_path_env,
+        platform="linux",
+        linux_system_roots=(),
+    )
+    assert r_xdg is not None
+    assert Path(r_xdg.path) == xdg_bin
+    assert r_xdg.source == "linux_xdg"
+
+    # 5. Cache stores negative results until invalidate_discovery_cache is called.
+    fresh_bin_dir = tmp_path / "fresh_path"
+    fresh_bin_dir.mkdir()
+    cache_env = {"HOME": str(tmp_path / "empty_home"), "PATH": str(fresh_bin_dir)}
+    cli_discovery.invalidate_discovery_cache("codex")
+    first = cli_discovery.resolve_engine_binary_info(
+        "codex",
+        env=cache_env,
+        platform="linux",
+        use_cache=True,
+    )
+    # Create binary after negative cache population (only guaranteed None when not on host /usr/local/bin).
+    if first is None:
+        created = _make_exec(fresh_bin_dir / "codex")
+        still_cached = cli_discovery.resolve_engine_binary_info(
+            "codex",
+            env=cache_env,
+            platform="linux",
+            use_cache=True,
+        )
+        assert still_cached is None
+        cli_discovery.invalidate_discovery_cache("codex")
+        after_invalidate = cli_discovery.resolve_engine_binary_info(
+            "codex",
+            env=cache_env,
+            platform="linux",
+            use_cache=True,
+        )
+        assert after_invalidate is not None
+        assert Path(after_invalidate.path) == created
+        assert after_invalidate.source == "path"
+    cli_discovery.invalidate_discovery_cache()
+
+
+def test_cli_discovery_windows_registry_where_pathext_and_apps(tmp_path, monkeypatch):
+    from tools.can_dashboard.agent import cli_discovery
+
+    local_app = tmp_path / "LocalAppData"
+    app_data = tmp_path / "AppData"
+    home = tmp_path / "Users" / "dev"
+    base_env = {
+        "PATH": "",
+        "PATHEXT": ".CMD;.EXE;.BAT",
+        "LOCALAPPDATA": str(local_app),
+        "APPDATA": str(app_data),
+        "USERPROFILE": str(home),
+    }
+
+    # 1. PATHEXT order respected in PATH (.CMD before .EXE when PATHEXT puts .CMD first).
+    win_path_dir = tmp_path / "win_path"
+    codex_cmd = _make_exec(win_path_dir / "codex.cmd", chmod_exec=False)
+    _make_exec(win_path_dir / "codex.exe", chmod_exec=False)
+    r_pathext = cli_discovery.resolve_engine_binary_info(
+        "codex",
+        env={**base_env, "PATH": str(win_path_dir)},
+        platform="win32",
+        registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(),
+        where_runner=lambda _n, _e: (),
+    )
+    assert r_pathext is not None
+    assert Path(r_pathext.path) == codex_cmd
+    assert r_pathext.source == "path"
+
+    # 2. Windows Registry App Paths / Uninstall DisplayIcon + InstallLocation resolution.
+    reg_agy_dir = tmp_path / "AntigravityInstall"
+    reg_agy_exe = _make_exec(reg_agy_dir / "bin" / "agy.exe", chmod_exec=False)
+    r_reg_dir = cli_discovery.resolve_engine_binary_info(
+        "antigravity",
+        env=base_env,
+        platform="win32",
+        registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(
+            dirs=(str(reg_agy_dir),)
+        ),
+        where_runner=lambda _n, _e: (),
+    )
+    assert r_reg_dir is not None
+    assert Path(r_reg_dir.path) == reg_agy_exe
+    assert r_reg_dir.source == "windows_registry"
+
+    reg_claude_exe = _make_exec(tmp_path / "ClaudeReg" / "claude.exe", chmod_exec=False)
+    r_reg_file = cli_discovery.resolve_engine_binary_info(
+        "claude",
+        env=base_env,
+        platform="win32",
+        registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(
+            files=(f'"{reg_claude_exe}",0',)
+        ),
+        where_runner=lambda _n, _e: (),
+    )
+    assert r_reg_file is not None
+    assert Path(r_reg_file.path) == reg_claude_exe
+    assert r_reg_file.source == "windows_registry"
+
+    # 3. Windows where.exe resolution & no-window subprocess kwargs verification.
+    where_bin = _make_exec(tmp_path / "where_dir" / "opencode.exe", chmod_exec=False)
+    r_where = cli_discovery.resolve_engine_binary_info(
+        "opencode",
+        env=base_env,
+        platform="win32",
+        registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(),
+        where_runner=lambda name, _e: (str(where_bin),) if name == "opencode" else (),
+    )
+    assert r_where is not None
+    assert Path(r_where.path) == where_bin
+    assert r_where.source == "windows_where"
+
+    captured_kwargs: dict[str, object] = {}
+
+    class _FakeCompleted:
+        returncode = 0
+        stdout = f"{where_bin}\n"
+
+    def _fake_run(cmd, **kwargs):
+        captured_kwargs["cmd"] = cmd
+        captured_kwargs.update(kwargs)
+        return _FakeCompleted()
+
+    monkeypatch.setattr(cli_discovery.subprocess, "run", _fake_run)
+    monkeypatch.setattr(
+        cli_discovery,
+        "win32_no_window_kwargs",
+        lambda **_kw: {"creationflags": 0x08000000},
+    )
+    found_lines = cli_discovery._run_windows_where("opencode", base_env)
+    assert found_lines == (str(where_bin),)
+    assert captured_kwargs["cmd"] == ["where.exe", "opencode"]
+    assert captured_kwargs["creationflags"] == 0x08000000
+
+    # 4. %LOCALAPPDATA%\Microsoft\WindowsApps resolution.
+    winapps_claude = _make_exec(
+        local_app / "Microsoft" / "WindowsApps" / "claude.exe", chmod_exec=False
+    )
+    r_winapps = cli_discovery.resolve_engine_binary_info(
+        "claude",
+        env=base_env,
+        platform="win32",
+        registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(),
+        where_runner=lambda _n, _e: (),
+    )
+    assert r_winapps is not None
+    assert Path(r_winapps.path) == winapps_claude
+    assert r_winapps.source == "windows_apps"
+
+    # 5. Desktop resource directory fallback (OpenCode desktop resources).
+    desktop_oc = _make_exec(
+        local_app / "Programs" / "ai.opencode.desktop" / "resources" / "opencode-cli.exe",
+        chmod_exec=False,
+    )
+    r_desktop = cli_discovery.resolve_engine_binary_info(
+        "opencode",
+        env=base_env,
+        platform="win32",
+        registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(),
+        where_runner=lambda _n, _e: (),
+    )
+    assert r_desktop is not None
+    assert Path(r_desktop.path) == desktop_oc
+    assert r_desktop.source == "windows_known_dir"
+
+    # 6. Negative fallback when missing everywhere on Windows.
+    r_missing = cli_discovery.resolve_engine_binary_info(
+        "kimi",
+        configured_path=str(tmp_path / "does-not-exist" / "kimi.exe"),
+        env=base_env,
+        platform="win32",
+        registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(),
+        where_runner=lambda _n, _e: (),
+    )
+    assert r_missing is None
+
+
+def test_cli_discovery_macos_app_bundles_login_shell_and_linux_xdg(tmp_path):
+    from tools.can_dashboard.agent import cli_discovery
+
+    # --- macOS ---
+    mac_home = tmp_path / "mac_home"
+    apps_dir = tmp_path / "Applications"
+    agy_bundle_bin = _make_exec(
+        apps_dir / "Antigravity.app" / "Contents" / "Resources" / "app" / "bin" / "agy"
+    )
+    oc_bundle_bin = _make_exec(
+        apps_dir / "OpenCode.app" / "Contents" / "MacOS" / "opencode-cli"
+    )
+    # GUI binary with capital C must NOT match lowercase `claude` even on case-insensitive APFS.
+    _make_exec(apps_dir / "Claude.app" / "Contents" / "MacOS" / "Claude")
+
+    mac_env = {"HOME": str(mac_home), "PATH": ""}
+    r_agy = cli_discovery.resolve_engine_binary_info(
+        "antigravity",
+        env=mac_env,
+        platform="darwin",
+        macos_app_roots=(apps_dir,),
+        macos_system_roots=(),
+        macos_login_path="",
+    )
+    assert r_agy is not None
+    assert Path(r_agy.path) == agy_bundle_bin
+    assert r_agy.source == "macos_app"
+
+    r_oc = cli_discovery.resolve_engine_binary_info(
+        "opencode",
+        env=mac_env,
+        platform="darwin",
+        macos_app_roots=(apps_dir,),
+        macos_system_roots=(),
+        macos_login_path="",
+    )
+    assert r_oc is not None
+    assert Path(r_oc.path) == oc_bundle_bin
+    assert r_oc.source == "macos_app"
+
+    # Capitalized GUI binary in Claude.app/Contents/MacOS/Claude must be rejected.
+    r_claude_gui_only = cli_discovery.resolve_engine_binary_info(
+        "claude",
+        env=mac_env,
+        platform="darwin",
+        macos_app_roots=(apps_dir,),
+        macos_system_roots=(),
+        macos_login_path="",
+    )
+    assert r_claude_gui_only is None
+
+    # Login-shell PATH snapshot wins over .app bundle on macOS.
+    login_dir = tmp_path / "mac_login_bin"
+    login_codex = _make_exec(login_dir / "codex")
+    r_login = cli_discovery.resolve_engine_binary_info(
+        "codex",
+        env=mac_env,
+        platform="darwin",
+        macos_app_roots=(apps_dir,),
+        macos_system_roots=(),
+        macos_login_path=str(login_dir),
+    )
+    assert r_login is not None
+    assert Path(r_login.path) == login_codex
+    assert r_login.source == "login_shell_path"
+
+    # --- Linux XDG / Snap / Flatpak / Linuxbrew ---
+    lin_home = tmp_path / "lin_home"
+    snap_bin = tmp_path / "snap_bin"
+    flatpak_bin = tmp_path / "flatpak_bin"
+    brew_bin = tmp_path / "linuxbrew_bin"
+    xdg_data = tmp_path / "xdg_data"
+    oc_xdg = _make_exec(xdg_data / "opencode" / "bin" / "opencode")
+    codex_snap = _make_exec(snap_bin / "codex")
+    agy_brew = _make_exec(brew_bin / "agy")
+
+    lin_env = {
+        "HOME": str(lin_home),
+        "PATH": "",
+        "XDG_DATA_HOME": str(xdg_data),
+        "XDG_DATA_DIRS": "",
+    }
+    sys_roots = (snap_bin, flatpak_bin, brew_bin)
+
+    r_lin_oc = cli_discovery.resolve_engine_binary_info(
+        "opencode", env=lin_env, platform="linux", linux_system_roots=sys_roots
+    )
+    assert r_lin_oc is not None
+    assert Path(r_lin_oc.path) == oc_xdg
+    assert r_lin_oc.source == "linux_xdg"
+
+    r_lin_codex = cli_discovery.resolve_engine_binary_info(
+        "codex", env=lin_env, platform="linux", linux_system_roots=sys_roots
+    )
+    assert r_lin_codex is not None
+    assert Path(r_lin_codex.path) == codex_snap
+    assert r_lin_codex.source == "linux_xdg"
+
+    r_lin_agy = cli_discovery.resolve_engine_binary_info(
+        "antigravity", env=lin_env, platform="linux", linux_system_roots=sys_roots
+    )
+    assert r_lin_agy is not None
+    assert Path(r_lin_agy.path) == agy_brew
+    assert r_lin_agy.source == "linux_xdg"
+
+    # Negative fallback on Linux.
+    r_lin_missing = cli_discovery.resolve_engine_binary_info(
+        "kimi", env=lin_env, platform="linux", linux_system_roots=sys_roots
+    )
+    assert r_lin_missing is None

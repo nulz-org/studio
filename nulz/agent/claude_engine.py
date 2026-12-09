@@ -15,6 +15,7 @@ from tools.can_dashboard.agent.cli_discovery import (
     build_cli_command,
     build_subprocess_env,
     resolve_engine_binary,
+    resolve_engine_binary_info,
     spawn_cli_process,
     terminate_process_tree,
 )
@@ -151,13 +152,15 @@ class ClaudeEngine:
         proc.stdin.flush()
 
     def list_models(self, config: EngineConfig) -> ModelCatalog:
-        binary = resolve_engine_binary(
+        resolved = resolve_engine_binary_info(
             self.engine_name, configured_path=config.binary_override
         )
-        if not binary:
+        if resolved is None:
             raise EngineError(
                 "Claude CLI binary ('claude') was not found. Configure its path in Agent Settings."
             )
+        binary = resolved.path
+        binary_source = resolved.source
         args = [
             "--input-format",
             "stream-json",
@@ -240,6 +243,7 @@ class ClaudeEngine:
             models=tuple(models),
             default_model=default_model,
             binary_path=binary,
+            binary_source=binary_source,
         )
 
     def run_turn(

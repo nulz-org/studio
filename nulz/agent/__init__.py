@@ -9,10 +9,15 @@ from tools.can_dashboard.agent.chat_agent import (
 )
 from tools.can_dashboard.agent.claude_engine import ClaudeEngine
 from tools.can_dashboard.agent.cli_discovery import (
+    DISCOVERY_SOURCE_LABELS,
     ENGINE_BINARIES,
     ENGINE_ENV_VARS,
+    ResolvedBinary,
     augmented_path,
+    invalidate_discovery_cache,
     resolve_engine_binary,
+    resolve_engine_binary_info,
+    source_label,
 )
 from tools.can_dashboard.agent.codex_engine import CodexEngine
 from tools.can_dashboard.agent.cursor_context import (
@@ -73,6 +78,7 @@ __all__ = [
     "CodexEngine",
     "CompactionResult",
     "ContextUsage",
+    "DISCOVERY_SOURCE_LABELS",
     "ENGINE_BINARIES",
     "ENGINE_ENV_VARS",
     "EngineConfig",
@@ -90,6 +96,7 @@ __all__ = [
     "QuestionRequest",
     "QuestionResponse",
     "QueuedMessage",
+    "ResolvedBinary",
     "SelfCheckReport",
     "SelfCheckStep",
     "SessionAgreement",
@@ -103,10 +110,13 @@ __all__ = [
     "create_engine",
     "decode_token_details_proto",
     "default_sessions_dir",
+    "invalidate_discovery_cache",
     "is_tool_allowed_by_policy",
     "new_agent_id",
     "parse_slash_command",
     "read_cursor_context_usage",
     "resolve_engine_binary",
+    "resolve_engine_binary_info",
     "run_selfcheck",
+    "source_label",
 ]

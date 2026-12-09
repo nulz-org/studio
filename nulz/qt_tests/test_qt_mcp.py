@@ -954,6 +954,7 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
                 ModelCatalog(
                     engine=sdlg.selected_engine() or "codex",
                     binary_path="/Users/operator/.local/bin/agy",
+                    binary_source="macos_app",
                     models=(ModelOption(id="gpt-5-codex", name="GPT-5 Codex", context_window=200000),),
                     default_model="gpt-5-codex",
                 ),
@@ -962,6 +963,9 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
             for _ in range(4):
                 qt_app.processEvents()
             lbl = sdlg.model_status_label
+            assert "macOS .app bundle" in lbl.text()
+            assert "macOS .app bundle" in sdlg.binary_status_label.text()
+            assert sdlg.detect_bin_btn is not None
             assert lbl.width() >= 300, f"model_status_label squeezed to width={lbl.width()}"
             assert lbl.height() >= lbl.heightForWidth(lbl.width()), (
                 f"model_status_label clipped: height={lbl.height()} < needed={lbl.heightForWidth(lbl.width())}"

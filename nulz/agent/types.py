@@ -86,6 +86,7 @@ class ModelCatalog:
     models: tuple[ModelOption, ...] = ()
     default_model: str = ""
     binary_path: str = ""
+    binary_source: str = ""
     fetched_at: float = field(default_factory=time.time)
     error: str | None = None
 
@@ -101,6 +102,7 @@ class ModelCatalog:
             "models": [m.to_dict() for m in self.models],
             "default_model": self.default_model,
             "binary_path": self.binary_path,
+            "binary_source": self.binary_source,
             "fetched_at": self.fetched_at,
             "error": self.error,
         }
