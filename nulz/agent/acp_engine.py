@@ -285,6 +285,8 @@ class AcpEngine:
 
     def list_models(self, config: EngineConfig) -> ModelCatalog:
         rpc, binary = self._ensure_client(config)
+        with self._lock:
+            binary_source = self._binary_source
         supports_images = self.engine_name == "antigravity"
 
         if self.engine_name == "cursor":
@@ -315,7 +317,7 @@ class AcpEngine:
                             models=tuple(models),
                             default_model=models[0].id,
                             binary_path=binary,
-                            binary_source=self._binary_source,
+                            binary_source=binary_source,
                         )
             except EngineError:
                 pass
@@ -332,7 +334,7 @@ class AcpEngine:
                         models=tuple(http_models),
                         default_model=http_default,
                         binary_path=binary,
-                        binary_source=self._binary_source,
+                        binary_source=binary_source,
                     )
 
         _sid, opts = self._new_acp_session(rpc, config, ())
@@ -344,7 +346,7 @@ class AcpEngine:
             models=tuple(models),
             default_model=default_model,
             binary_path=binary,
-            binary_source=self._binary_source,
+            binary_source=binary_source,
         )
 
     def _apply_config_options(

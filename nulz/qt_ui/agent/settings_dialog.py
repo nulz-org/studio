@@ -55,7 +55,7 @@ class AgentSettingsDialog(QDialog):
     """Configuration dialog for the embedded chat agent and local MCP server."""
 
     _models_loaded = Signal(int, object, str)
-    _binary_resolved = Signal(int, object)
+    _binary_resolved = Signal(int, str, object)
 
     def __init__(
         self,
@@ -88,6 +88,7 @@ class AgentSettingsDialog(QDialog):
         self._result: AgentSettings | None = None
         self._load_seq: int = 0
         self._binary_probe_seq: int = 0
+        self._last_probed_key: tuple[str, str] | None = None
 
         self.setWindowTitle("Agent & MCP Settings")
         self.setModal(True)
@@ -123,9 +124,7 @@ class AgentSettingsDialog(QDialog):
         )
         self.binary_edit.setText(self._cli_paths.get(current.engine, ""))
         self.binary_edit.textEdited.connect(self._on_binary_edited)
-        self.binary_edit.editingFinished.connect(
-            lambda: self.trigger_binary_probe(force_refresh=False)
-        )
+        self.binary_edit.editingFinished.connect(self._on_binary_editing_finished)
         bin_row.addWidget(self.binary_edit, 1)
         self.detect_bin_btn = QPushButton("Detect", eng_box)
         self.detect_bin_btn.setToolTip(
@@ -373,6 +372,7 @@ class AgentSettingsDialog(QDialog):
             self.trigger_binary_probe(force_refresh=False)
         else:
             self._binary_probe_seq += 1
+            self._last_probed_key = None
             self.binary_status_label.setText("")
             self.binary_status_label.setToolTip("")
             self._load_seq += 1
@@ -396,7 +396,7 @@ class AgentSettingsDialog(QDialog):
             return ""
         try:
             home = str(Path.home())
-            if home and text.startswith(home + "/"):
+            if home and (text.startswith(home + "/") or text.startswith(home + "\\")):
                 return "~" + text[len(home) :]
         except Exception:
             pass
@@ -420,6 +420,15 @@ class AgentSettingsDialog(QDialog):
             else:
                 self._cli_paths.pop(eng, None)
 
+    def _on_binary_editing_finished(self) -> None:
+        if not self.isVisible():
+            return
+        eng = self.selected_engine()
+        bin_path = self.binary_edit.text().strip()
+        if not eng or (eng, bin_path) == self._last_probed_key:
+            return
+        self.trigger_binary_probe(force_refresh=False)
+
     def _browse_binary(self) -> None:
         chosen, _ = QFileDialog.getOpenFileName(
             self, "Select CLI Binary", self.binary_edit.text().strip() or ""
@@ -433,13 +442,14 @@ class AgentSettingsDialog(QDialog):
         eng = self.selected_engine()
         if not eng:
             self._binary_probe_seq += 1
+            self._last_probed_key = None
             self.binary_status_label.setText("")
             self.binary_status_label.setToolTip("")
             return
         bin_path = self.binary_edit.text().strip()
+        self._last_probed_key = (eng, bin_path)
         self._binary_probe_seq += 1
         req_seq = self._binary_probe_seq
-        self.detect_bin_btn.setEnabled(False)
         self.binary_status_label.setText(f"Detecting {eng} CLI binary...")
 
         def _worker() -> None:
@@ -454,7 +464,7 @@ class AgentSettingsDialog(QDialog):
             except Exception:
                 resolved = None
             try:
-                self._binary_resolved.emit(req_seq, resolved)
+                self._binary_resolved.emit(req_seq, bin_path, resolved)
             except RuntimeError:
                 pass
 
@@ -462,7 +472,9 @@ class AgentSettingsDialog(QDialog):
             target=_worker, daemon=True, name="agent-detect-binary"
         ).start()
 
-    def _apply_binary_probe(self, seq: int, resolved: object) -> None:
+    def _apply_binary_probe(
+        self, seq: int, requested_bin_path: str, resolved: object
+    ) -> None:
         if seq != self._binary_probe_seq:
             return
         self.detect_bin_btn.setEnabled(bool(self.selected_engine()))
@@ -471,6 +483,14 @@ class AgentSettingsDialog(QDialog):
             src = resolved.source_label
             self.binary_status_label.setText(f"Detected: {shown} ({src})")
             self.binary_status_label.setToolTip(f"{resolved.path}\nSource: {src}")
+        elif requested_bin_path:
+            shown = self._compact_path(requested_bin_path) or requested_bin_path
+            self.binary_status_label.setText(
+                f"Not found: configured binary path does not exist or is not executable ({shown})."
+            )
+            self.binary_status_label.setToolTip(
+                f"{requested_bin_path}\nVerify that the file exists and is executable."
+            )
         else:
             eng = self.selected_engine()
             self.binary_status_label.setText(
@@ -494,6 +514,7 @@ class AgentSettingsDialog(QDialog):
             self._set_model_status("Model loader callback is unavailable.")
             return
         bin_path = self.binary_edit.text().strip()
+        self._last_probed_key = (eng, bin_path)
         self._load_seq += 1
         req_seq = self._load_seq
         self._binary_probe_seq += 1
@@ -509,7 +530,7 @@ class AgentSettingsDialog(QDialog):
                     eng, configured_path=bin_path, use_cache=not force_refresh
                 )
                 try:
-                    self._binary_resolved.emit(probe_seq, resolved)
+                    self._binary_resolved.emit(probe_seq, bin_path, resolved)
                 except RuntimeError:
                     return
                 catalog = self._on_load_models(eng, bin_path)

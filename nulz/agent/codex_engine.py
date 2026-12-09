@@ -211,6 +211,8 @@ class CodexEngine:
 
     def list_models(self, config: EngineConfig) -> ModelCatalog:
         rpc, binary = self._ensure_client(config, ())
+        with self._lock:
+            binary_source = self._binary_source
         cache = _load_codex_models_cache(self._user_codex_home)
         raw_items: list[Any] = []
         cursor: str | None = None
@@ -303,7 +305,7 @@ class CodexEngine:
             models=tuple(models),
             default_model=default_model,
             binary_path=binary,
-            binary_source=self._binary_source,
+            binary_source=binary_source,
         )
 
     def run_turn(

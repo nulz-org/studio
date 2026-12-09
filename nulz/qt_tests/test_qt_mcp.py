@@ -965,7 +965,9 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
             lbl = sdlg.model_status_label
             assert "macOS .app bundle" in lbl.text()
             assert "macOS .app bundle" in sdlg.binary_status_label.text()
-            assert sdlg.detect_bin_btn is not None
+            assert sdlg.detect_bin_btn.isEnabled()
+            sdlg._apply_binary_probe(sdlg._binary_probe_seq, "/missing/cli/codex", None)
+            assert "configured binary path" in sdlg.binary_status_label.text()
             assert lbl.width() >= 300, f"model_status_label squeezed to width={lbl.width()}"
             assert lbl.height() >= lbl.heightForWidth(lbl.width()), (
                 f"model_status_label clipped: height={lbl.height()} < needed={lbl.heightForWidth(lbl.width())}"

@@ -68,6 +68,11 @@ DISCOVERY_SOURCE_LABELS: dict[str, str] = {
 }
 
 DEFAULT_WINDOWS_PATHEXT: tuple[str, ...] = (".com", ".exe", ".bat", ".cmd")
+_SUPPORTED_WINDOWS_PATHEXT: frozenset[str] = frozenset(DEFAULT_WINDOWS_PATHEXT)
+_GENERIC_APP_PATH_NAMES: frozenset[str] = frozenset({"agent"})
+_LOGIN_PATH_START = "__VQ_LOGIN_PATH_START__"
+_LOGIN_PATH_END = "__VQ_LOGIN_PATH_END__"
+_NATURAL_NUM_RE = re.compile(r"(\d+)")
 
 
 @dataclass(frozen=True)
@@ -99,16 +104,74 @@ def source_label(source: str) -> str:
     return DISCOVERY_SOURCE_LABELS.get(source, source)
 
 
+def _env_get(env: Mapping[str, str], name: str, *, platform: str) -> str:
+    """Case-insensitive environment lookup on Windows, exact lookup on POSIX."""
+    if platform != "win32":
+        return env.get(name, "").strip()
+    if name in env:
+        return env[name].strip()
+    upper = name.upper()
+    if upper in env:
+        return env[upper].strip()
+    target = name.lower()
+    for key, value in env.items():
+        if key.lower() == target:
+            return value.strip()
+    return ""
+
+
+def _natural_version_key(name: str) -> tuple[tuple[int, int | str], ...]:
+    """Natural sort key so ``v20.11.0 > v9.0.0`` and ``1.10.0 > 1.9.0``."""
+    parts: list[tuple[int, int | str]] = []
+    for token in _NATURAL_NUM_RE.split(name):
+        if not token:
+            continue
+        if token.isdigit():
+            parts.append((1, int(token)))
+        else:
+            parts.append((0, token.lower()))
+    return tuple(parts)
+
+
+def _safe_sorted_subdirs(root: Path) -> tuple[Path, ...]:
+    """Return immediate child directories of ``root`` sorted newest-version first."""
+    if not root.is_dir():
+        return ()
+    try:
+        children = [child for child in root.iterdir() if child.is_dir()]
+    except OSError:
+        return ()
+    children.sort(key=lambda p: _natural_version_key(p.name), reverse=True)
+    return tuple(children)
+
+
 def _effective_home(env: Mapping[str, str], *, platform: str) -> Path:
     if platform == "win32":
-        user_profile = env.get("USERPROFILE", "").strip()
+        user_profile = _env_get(env, "USERPROFILE", platform="win32")
         if user_profile:
             return Path(user_profile)
     else:
-        home_env = env.get("HOME", "").strip()
+        home_env = _env_get(env, "HOME", platform=platform)
         if home_env:
             return Path(home_env)
     return Path.home()
+
+
+def _expand_user_path(raw: str, env: Mapping[str, str], *, platform: str) -> Path:
+    """Expand leading ``~`` using ``env`` rather than the process global environment."""
+    if raw == "~":
+        return _effective_home(env, platform=platform)
+    if raw.startswith("~/") or (platform == "win32" and raw.startswith("~\\")):
+        return _effective_home(env, platform=platform) / raw[2:]
+    return Path(raw).expanduser()
+
+
+def _has_path_separator(raw: str, *, platform: str) -> bool:
+    if "/" in raw:
+        return True
+    if platform == "win32" and ("\\" in raw or ":" in raw):
+        return True
+    return False
 
 
 def _pathsep_for(platform: str) -> str:
@@ -116,7 +179,8 @@ def _pathsep_for(platform: str) -> str:
 
 
 def _windows_pathext(env: Mapping[str, str]) -> tuple[str, ...]:
-    raw = env.get("PATHEXT", "").strip()
+    """Return executable extensions supported by ``build_cli_command`` in PATHEXT order."""
+    raw = _env_get(env, "PATHEXT", platform="win32")
     if not raw:
         return DEFAULT_WINDOWS_PATHEXT
     exts: list[str] = []
@@ -127,7 +191,7 @@ def _windows_pathext(env: Mapping[str, str]) -> tuple[str, ...]:
             continue
         if not item.startswith("."):
             item = "." + item
-        if item not in seen:
+        if item in _SUPPORTED_WINDOWS_PATHEXT and item not in seen:
             seen.add(item)
             exts.append(item)
     return tuple(exts) or DEFAULT_WINDOWS_PATHEXT
@@ -152,18 +216,25 @@ def _exact_case_file_exists(path: Path) -> bool:
     return path.name in entries
 
 
-def _match_windows_file(base: Path, pathext: tuple[str, ...]) -> Path | None:
-    """Match an executable file on Windows using PATHEXT order."""
+def _match_windows_file(
+    base: Path,
+    pathext: tuple[str, ...],
+    *,
+    exact_case: bool = False,
+) -> Path | None:
+    """Match an executable file on Windows using supported PATHEXT order."""
     suffix = base.suffix.lower()
     if suffix:
-        if base.is_file() and (suffix in pathext or suffix == ".py"):
+        if (
+            base.is_file()
+            and (suffix in pathext or suffix == ".py")
+            and (not exact_case or _exact_case_file_exists(base))
+        ):
             return base
     for ext in pathext:
         candidate = Path(str(base) + ext)
-        if candidate.is_file():
+        if candidate.is_file() and (not exact_case or _exact_case_file_exists(candidate)):
             return candidate
-    if not suffix and base.is_file():
-        return base
     return None
 
 
@@ -171,6 +242,8 @@ def _search_dirs_windows(
     dirs: Sequence[Path | str],
     names: Sequence[str],
     pathext: tuple[str, ...],
+    *,
+    exact_case: bool = False,
 ) -> str | None:
     for raw_dir in dirs:
         if not raw_dir:
@@ -179,7 +252,9 @@ def _search_dirs_windows(
         if not directory.is_dir():
             continue
         for name in names:
-            found = _match_windows_file(directory / name, pathext)
+            found = _match_windows_file(
+                directory / name, pathext, exact_case=exact_case
+            )
             if found is not None:
                 return str(found)
     return None
@@ -256,15 +331,16 @@ def _clean_windows_registry_path(raw: str) -> str:
     text = (raw or "").strip()
     if not text:
         return ""
-    if text.startswith('"'):
+    was_quoted = text.startswith('"')
+    if was_quoted:
         end_quote = text.find('"', 1)
         if end_quote > 1:
             text = text[1:end_quote].strip()
         else:
             text = text.strip('"').strip()
-    else:
-        # Remove trailing icon index like `C:\App\foo.exe,0`
-        text = re.sub(r",\s*-?\d+\s*$", "", text).strip()
+    # Remove trailing icon index like `C:\App\foo.exe,0` (including inside MSI quotes).
+    text = re.sub(r",\s*-?\d+\s*$", "", text).strip()
+    if not was_quoted:
         # If a command string includes arguments after `.exe` / `.cmd` / `.bat`, keep up to binary.
         match = re.match(r"^(.+?\.(?:exe|cmd|bat|com))(?:\s+.*)?$", text, re.IGNORECASE)
         if match:
@@ -288,9 +364,11 @@ def _default_windows_registry_reader(
     dirs: list[str] = []
     hives = (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE)
 
-    # 1. App Paths\<binary>.exe and <binary>
+    # 1. App Paths\<binary>.exe and <binary> (skip generic names such as `agent`)
     app_path_keys: list[str] = []
     for name in names:
+        if name.lower() in _GENERIC_APP_PATH_NAMES:
+            continue
         app_path_keys.append(f"{name}.exe")
         app_path_keys.append(name)
     for hive in hives:
@@ -315,10 +393,10 @@ def _default_windows_registry_reader(
                 continue
 
     # 2. Uninstall keys (InstallLocation / DisplayIcon)
-    keywords = tuple(
-        kw.lower()
-        for kw in (*_ENGINE_APP_KEYWORDS.get(engine, (engine,)), *names)
-    )
+    raw_keywords = _ENGINE_APP_KEYWORDS.get(engine)
+    if raw_keywords is None:
+        raw_keywords = (engine, *names)
+    keywords = tuple(kw.lower() for kw in raw_keywords)
     uninstall_roots = (
         r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
         r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
@@ -395,15 +473,20 @@ def _resolve_windows_registry(
             if matched is not None:
                 return str(matched)
 
-    # Expand directory entries into standard nested CLI locations.
-    search_dirs: list[Path] = []
-    seen_dirs: set[str] = set()
+    # Expand directory entries into standard nested CLI locations first so
+    # helper binaries (e.g. `resources/opencode-cli.exe`, `bin/agy.exe`) win
+    # over root desktop executables, then check root folders with exact-case
+    # matching so capitalized GUI apps (Claude.exe / OpenCode.exe / Codex.exe)
+    # are not mistaken for lowercase CLI binaries on case-insensitive NTFS.
+    nested_dirs: list[Path] = []
+    seen_nested: set[str] = set()
+    root_dirs: list[Path] = []
+    seen_roots: set[str] = set()
     rel_subdirs = (
-        Path("."),
         Path("bin"),
-        Path("resources"),
-        Path("resources") / "bin",
         Path("resources") / "app" / "bin",
+        Path("resources") / "bin",
+        Path("resources"),
         Path("cli"),
     )
     for raw_dir in hint.dirs:
@@ -412,24 +495,26 @@ def _resolve_windows_registry(
             continue
         base = Path(cleaned_dir)
         for rel in rel_subdirs:
-            candidate_dir = base if rel == Path(".") else base / rel
+            candidate_dir = base / rel
             key = str(candidate_dir).lower()
-            if key not in seen_dirs:
-                seen_dirs.add(key)
-                search_dirs.append(candidate_dir)
+            if key not in seen_nested:
+                seen_nested.add(key)
+                nested_dirs.append(candidate_dir)
         # Also include versioned child folders under `cli/` (e.g. OpenCode desktop).
-        cli_root = base / "cli"
-        if cli_root.is_dir():
-            try:
-                for child in sorted(cli_root.iterdir(), reverse=True):
-                    if child.is_dir():
-                        key = str(child).lower()
-                        if key not in seen_dirs:
-                            seen_dirs.add(key)
-                            search_dirs.append(child)
-            except OSError:
-                pass
-    return _search_dirs_windows(search_dirs, names, pathext)
+        for child in _safe_sorted_subdirs(base / "cli"):
+            key = str(child).lower()
+            if key not in seen_nested:
+                seen_nested.add(key)
+                nested_dirs.append(child)
+        root_key = str(base).lower()
+        if root_key not in seen_roots:
+            seen_roots.add(root_key)
+            root_dirs.append(base)
+
+    found_nested = _search_dirs_windows(nested_dirs, names, pathext)
+    if found_nested:
+        return found_nested
+    return _search_dirs_windows(root_dirs, names, pathext, exact_case=True)
 
 
 def _run_windows_where(name: str, env: Mapping[str, str]) -> Sequence[str]:
@@ -490,16 +575,16 @@ def _resolve_windows_where(
 
 
 def _windows_apps_dirs(env: Mapping[str, str]) -> tuple[Path, ...]:
-    local_app = env.get("LOCALAPPDATA", "").strip()
+    local_app = _env_get(env, "LOCALAPPDATA", platform="win32")
     if not local_app:
         return ()
     return (Path(local_app) / "Microsoft" / "WindowsApps",)
 
 
 def _windows_known_bin_dirs(env: Mapping[str, str]) -> tuple[Path, ...]:
-    local_app = env.get("LOCALAPPDATA", "").strip()
-    app_data = env.get("APPDATA", "").strip()
-    prog_files = env.get("ProgramFiles", "").strip()
+    local_app = _env_get(env, "LOCALAPPDATA", platform="win32")
+    app_data = _env_get(env, "APPDATA", platform="win32")
+    prog_files = _env_get(env, "ProgramFiles", platform="win32")
     home = _effective_home(env, platform="win32")
     dirs: list[Path] = []
     if app_data:
@@ -534,8 +619,8 @@ def _windows_engine_candidates(
     engine: str, env: Mapping[str, str]
 ) -> tuple[Path, ...]:
     """Known Windows desktop/standalone CLI locations when not on PATH."""
-    local_app = env.get("LOCALAPPDATA", "").strip()
-    app_data = env.get("APPDATA", "").strip()
+    local_app = _env_get(env, "LOCALAPPDATA", platform="win32")
+    app_data = _env_get(env, "APPDATA", platform="win32")
     home = _effective_home(env, platform="win32")
     out: list[Path] = []
     if engine == "antigravity":
@@ -565,10 +650,10 @@ def _windows_engine_candidates(
                 Path(local_app) / "Programs" / "OpenCode" / "resources" / "opencode-cli.exe"
             )
         if app_data:
-            cli_root = Path(app_data) / "ai.opencode.desktop" / "cli"
-            if cli_root.is_dir():
-                for child in sorted(cli_root.iterdir(), reverse=True):
-                    out.append(child / "opencode-cli.exe")
+            for child in _safe_sorted_subdirs(
+                Path(app_data) / "ai.opencode.desktop" / "cli"
+            ):
+                out.append(child / "opencode-cli.exe")
         out.append(home / ".opencode" / "bin" / "opencode.exe")
     elif engine == "codex":
         if local_app:
@@ -584,10 +669,8 @@ def _windows_engine_candidates(
         if local_app:
             out.append(Path(local_app) / "Programs" / "claude-code" / "claude.exe")
         if app_data:
-            claude_code_root = Path(app_data) / "Claude" / "claude-code"
-            if claude_code_root.is_dir():
-                for child in sorted(claude_code_root.iterdir(), reverse=True):
-                    out.append(child / "claude.exe")
+            for child in _safe_sorted_subdirs(Path(app_data) / "Claude" / "claude-code"):
+                out.append(child / "claude.exe")
             out.append(Path(app_data) / "npm" / "claude.cmd")
     elif engine == "cursor":
         if local_app:
@@ -664,17 +747,9 @@ def _macos_app_bundle_dirs(
     # Desktop-managed CLI binaries in ~/Library/Application Support.
     app_support = home / "Library" / "Application Support"
     if engine == "claude":
-        cc_root = app_support / "Claude" / "claude-code"
-        if cc_root.is_dir():
-            for child in sorted(cc_root.iterdir(), reverse=True):
-                if child.is_dir():
-                    dirs.append(child)
+        dirs.extend(_safe_sorted_subdirs(app_support / "Claude" / "claude-code"))
     elif engine == "opencode":
-        oc_root = app_support / "ai.opencode.desktop" / "cli"
-        if oc_root.is_dir():
-            for child in sorted(oc_root.iterdir(), reverse=True):
-                if child.is_dir():
-                    dirs.append(child)
+        dirs.extend(_safe_sorted_subdirs(app_support / "ai.opencode.desktop" / "cli"))
     return tuple(dirs)
 
 
@@ -704,10 +779,8 @@ def _macos_known_bin_dirs(
         home / ".mise" / "shims",
         *sys_dirs,
     ]
-    nvm_versions = home / ".nvm" / "versions" / "node"
-    if nvm_versions.is_dir():
-        for child in sorted(nvm_versions.iterdir(), reverse=True):
-            dirs.append(child / "bin")
+    for child in _safe_sorted_subdirs(home / ".nvm" / "versions" / "node"):
+        dirs.append(child / "bin")
     return tuple(dirs)
 
 
@@ -774,10 +847,8 @@ def _linux_xdg_and_shim_dirs(
     _add(home / ".asdf" / "shims")
     _add(home / ".mise" / "shims")
 
-    nvm_versions = home / ".nvm" / "versions" / "node"
-    if nvm_versions.is_dir():
-        for child in sorted(nvm_versions.iterdir(), reverse=True):
-            _add(child / "bin")
+    for child in _safe_sorted_subdirs(home / ".nvm" / "versions" / "node"):
+        _add(child / "bin")
     return tuple(dirs)
 
 
@@ -807,7 +878,7 @@ _DISCOVERY_CACHE: dict[tuple[str, ...], ResolvedBinary | None] = {}
 
 
 def invalidate_discovery_cache(engine: str | None = None) -> None:
-    """Invalidate cached CLI binary resolution results (and login-shell PATH on full clear)."""
+    """Invalidate cached CLI binary resolution results and the macOS login-shell PATH cache."""
     global _LOGIN_PATH_CACHE, _LOGIN_PATH_LOADED
     with _DISCOVERY_LOCK:
         if engine is None:
@@ -819,6 +890,32 @@ def invalidate_discovery_cache(engine: str | None = None) -> None:
     with _LOGIN_PATH_LOCK:
         _LOGIN_PATH_CACHE = None
         _LOGIN_PATH_LOADED = False
+
+
+def _extract_login_path_output(stdout: str) -> str:
+    """Extract the sentinel-delimited PATH payload from login-shell stdout."""
+    start = stdout.find(_LOGIN_PATH_START)
+    if start < 0:
+        return ""
+    start += len(_LOGIN_PATH_START)
+    end = stdout.find(_LOGIN_PATH_END, start)
+    if end < 0:
+        return ""
+    return stdout[start:end].strip()
+
+
+def _macos_login_path_command(shell: str) -> list[str]:
+    """Build a login-shell command that prints ``$PATH`` delimited by sentinel markers."""
+    shell_name = Path(shell).name.lower()
+    if shell_name == "fish":
+        return [
+            shell,
+            "-lc",
+            f'printf "{_LOGIN_PATH_START}%s{_LOGIN_PATH_END}" (string join : $PATH)',
+        ]
+    if shell_name in {"nu", "xonsh", "pwsh", "powershell"}:
+        shell = "/bin/zsh"
+    return [shell, "-lc", f'printf "{_LOGIN_PATH_START}%s{_LOGIN_PATH_END}" "$PATH"']
 
 
 def _read_macos_login_path(*, platform: str | None = None) -> str:
@@ -834,14 +931,15 @@ def _read_macos_login_path(*, platform: str | None = None) -> str:
         shell = os.environ.get("SHELL") or "/bin/zsh"
         try:
             proc = subprocess.run(
-                [shell, "-lc", 'printf "%s" "$PATH"'],
+                _macos_login_path_command(shell),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=2.0,
                 check=False,
             )
-            if proc.returncode == 0 and proc.stdout.strip():
-                _LOGIN_PATH_CACHE = proc.stdout.strip()
+            if proc.returncode == 0 and proc.stdout:
+                _LOGIN_PATH_CACHE = _extract_login_path_output(proc.stdout)
         except (OSError, subprocess.TimeoutExpired):
             _LOGIN_PATH_CACHE = ""
         return _LOGIN_PATH_CACHE or ""
@@ -855,13 +953,14 @@ def augmented_path(
     """Build an augmented PATH suitable for GUI-launched macOS .app, Windows .exe, and Linux."""
     eff_platform = sys.platform if platform is None else platform
     env = os.environ if base_env is None else base_env
-    existing = env.get("PATH", "")
+    existing = _env_get(env, "PATH", platform=eff_platform)
     parts: list[str] = _split_path_entries(existing, platform=eff_platform, env=env)
-    seen: set[str] = set(parts)
+    seen: set[str] = {p.lower() if eff_platform == "win32" else p for p in parts}
 
     def _add(path_str: str) -> None:
-        if path_str and path_str not in seen and Path(path_str).is_dir():
-            seen.add(path_str)
+        key = path_str.lower() if eff_platform == "win32" else path_str
+        if path_str and key not in seen and Path(path_str).is_dir():
+            seen.add(key)
             parts.append(path_str)
 
     if eff_platform == "win32":
@@ -893,20 +992,25 @@ def _resolve_explicit_candidate(
         return None
     if platform == "win32":
         cleaned = _expand_windows_vars(cleaned, env)
-    expanded = Path(cleaned).expanduser()
+    expanded = _expand_user_path(cleaned, env, platform=platform)
+    is_path_spec = _has_path_separator(cleaned, platform=platform)
     if platform == "win32":
         pathext = _windows_pathext(env)
         matched = _match_windows_file(expanded, pathext)
         if matched is not None:
             return _safe_resolve(matched)
+        if is_path_spec:
+            return None
         found_raw = _search_dirs_windows(raw_path_dirs, (cleaned,), pathext)
         if found_raw:
             return found_raw
         search_path = augmented_path(env, platform="win32")
         aug_dirs = _split_path_entries(search_path, platform="win32", env=env)
         return _search_dirs_windows(aug_dirs, (cleaned,), pathext)
-    if expanded.is_file():
+    if _is_posix_executable(expanded):
         return _safe_resolve(expanded)
+    if is_path_spec:
+        return None
     found = _search_dirs_posix(raw_path_dirs, (cleaned,))
     if found:
         return found
@@ -925,16 +1029,17 @@ def _cache_key(
         platform,
         engine,
         configured_path.strip(),
-        env.get(env_var, "").strip() if env_var else "",
-        env.get("PATH", ""),
-        env.get("PATHEXT", ""),
-        env.get("HOME", ""),
-        env.get("USERPROFILE", ""),
-        env.get("LOCALAPPDATA", ""),
-        env.get("APPDATA", ""),
-        env.get("XDG_BIN_HOME", ""),
-        env.get("XDG_DATA_HOME", ""),
-        env.get("XDG_DATA_DIRS", ""),
+        _env_get(env, env_var, platform=platform) if env_var else "",
+        _env_get(env, "PATH", platform=platform),
+        _env_get(env, "PATHEXT", platform=platform),
+        _env_get(env, "HOME", platform=platform),
+        _env_get(env, "USERPROFILE", platform=platform),
+        _env_get(env, "LOCALAPPDATA", platform=platform),
+        _env_get(env, "APPDATA", platform=platform),
+        _env_get(env, "ProgramFiles", platform=platform),
+        _env_get(env, "XDG_BIN_HOME", platform=platform),
+        _env_get(env, "XDG_DATA_HOME", platform=platform),
+        _env_get(env, "XDG_DATA_DIRS", platform=platform),
     )
 
 
@@ -983,7 +1088,15 @@ def resolve_engine_binary_info(
         with _DISCOVERY_LOCK:
             if key in _DISCOVERY_CACHE:
                 cached = _DISCOVERY_CACHE[key]
-                if cached is None or Path(cached.path).is_file():
+                if cached is None:
+                    return None
+                cached_path = Path(cached.path)
+                is_valid = (
+                    cached_path.is_file()
+                    if eff_platform == "win32"
+                    else _is_posix_executable(cached_path)
+                )
+                if is_valid:
                     return cached
 
     result = _resolve_engine_binary_uncached(
@@ -1017,7 +1130,7 @@ def _resolve_engine_binary_uncached(
     linux_system_roots: Sequence[Path] | None,
     macos_login_path: str | None,
 ) -> ResolvedBinary | None:
-    raw_path = source_env.get("PATH", "")
+    raw_path = _env_get(source_env, "PATH", platform=platform)
     raw_path_dirs = _split_path_entries(raw_path, platform=platform, env=source_env)
     names = ENGINE_BINARIES.get(engine, (engine,))
 
@@ -1035,9 +1148,10 @@ def _resolve_engine_binary_uncached(
 
     # 2. Environment variable override
     env_var = ENGINE_ENV_VARS.get(engine)
-    if env_var and source_env.get(env_var, "").strip():
+    env_override = _env_get(source_env, env_var, platform=platform) if env_var else ""
+    if env_override:
         found = _resolve_explicit_candidate(
-            source_env[env_var],
+            env_override,
             raw_path_dirs=raw_path_dirs,
             env=source_env,
             platform=platform,

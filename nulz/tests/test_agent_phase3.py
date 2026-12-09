@@ -1989,7 +1989,10 @@ def test_cli_discovery_priority_ordering_and_cache_invalidation(tmp_path, monkey
     assert aug_calls == []
     monkeypatch.setattr(cli_discovery, "augmented_path", orig_aug)
 
-    # 1b. Explicit invalid manual override must NOT silently fall back to env/PATH.
+    # 1b. Explicit invalid manual override must NOT silently fall back to env/PATH
+    # and must NOT invoke augmented_path() when a path separator is present.
+    aug_calls.clear()
+    monkeypatch.setattr(cli_discovery, "augmented_path", _spy_aug)
     r_bad_manual = cli_discovery.resolve_engine_binary_info(
         "claude",
         configured_path=str(tmp_path / "missing" / "claude"),
@@ -1998,6 +2001,21 @@ def test_cli_discovery_priority_ordering_and_cache_invalidation(tmp_path, monkey
         linux_system_roots=(),
     )
     assert r_bad_manual is None
+    assert aug_calls == []
+
+    # 1c. Non-executable file passed as manual override on POSIX is rejected.
+    non_exec_file = _make_exec(tmp_path / "manual" / "claude_noexec", chmod_exec=False)
+    non_exec_file.chmod(0o644)
+    r_non_exec = cli_discovery.resolve_engine_binary_info(
+        "claude",
+        configured_path=str(non_exec_file),
+        env=base_env,
+        platform="linux",
+        linux_system_roots=(),
+    )
+    assert r_non_exec is None
+    assert aug_calls == []
+    monkeypatch.setattr(cli_discovery, "augmented_path", orig_aug)
 
     # 2. Env override wins over PATH and OS-native discovery.
     r_env = cli_discovery.resolve_engine_binary_info(
@@ -2115,18 +2133,42 @@ def test_cli_discovery_windows_registry_where_pathext_and_apps(tmp_path, monkeyp
     assert r_reg_dir.source == "windows_registry"
 
     # 2b. Claude Desktop GUI folder (AnthropicClaude\claude.exe) is NOT treated as CLI,
-    # while Claude Desktop managed CLI under APPDATA\Claude\claude-code\* IS resolved.
+    # Registry Uninstall root with capitalized Claude.exe is rejected by exact-case matching,
+    # nested resources/opencode-cli.exe beats root OpenCode.exe, and Claude Desktop managed
+    # CLI under APPDATA\Claude\claude-code\* uses natural version sorting (1.10.0 > 1.9.0).
     _make_exec(local_app / "AnthropicClaude" / "claude.exe", chmod_exec=False)
+    reg_gui_claude_dir = tmp_path / "AnthropicClaudeApp"
+    _make_exec(reg_gui_claude_dir / "Claude.exe", chmod_exec=False)
     r_claude_gui_ignored = cli_discovery.resolve_engine_binary_info(
         "claude",
         env=base_env,
         platform="win32",
-        registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(),
+        registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(
+            dirs=(str(reg_gui_claude_dir),)
+        ),
         where_runner=lambda _n, _e: (),
     )
     assert r_claude_gui_ignored is None
+
+    reg_oc_dir = tmp_path / "OpenCodeInstall"
+    _make_exec(reg_oc_dir / "OpenCode.exe", chmod_exec=False)
+    reg_oc_cli = _make_exec(reg_oc_dir / "resources" / "opencode-cli.exe", chmod_exec=False)
+    r_reg_oc = cli_discovery.resolve_engine_binary_info(
+        "opencode",
+        env=base_env,
+        platform="win32",
+        registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(
+            dirs=(str(reg_oc_dir),)
+        ),
+        where_runner=lambda _n, _e: (),
+    )
+    assert r_reg_oc is not None
+    assert Path(r_reg_oc.path) == reg_oc_cli
+    assert r_reg_oc.source == "windows_registry"
+
+    _make_exec(app_data / "Claude" / "claude-code" / "1.9.0" / "claude.exe", chmod_exec=False)
     managed_claude = _make_exec(
-        app_data / "Claude" / "claude-code" / "1.2.3" / "claude.exe", chmod_exec=False
+        app_data / "Claude" / "claude-code" / "1.10.0" / "claude.exe", chmod_exec=False
     )
     r_claude_managed = cli_discovery.resolve_engine_binary_info(
         "claude",
@@ -2138,6 +2180,33 @@ def test_cli_discovery_windows_registry_where_pathext_and_apps(tmp_path, monkeyp
     assert r_claude_managed is not None
     assert Path(r_claude_managed.path) == managed_claude
     assert r_claude_managed.source == "windows_known_dir"
+
+    # 2c. Windows PATHEXT ignores non-CreateProcess script extensions (.js/.vbs) and suffixless shims,
+    # _clean_windows_registry_path strips MSI quoted icon indexes, and PROGRAMFILES is matched case-insensitively.
+    js_only_dir = tmp_path / "win_js_only"
+    _make_exec(js_only_dir / "kimi.js", chmod_exec=False)
+    _make_exec(js_only_dir / "kimi", chmod_exec=False)
+    r_win_nonexec = cli_discovery.resolve_engine_binary_info(
+        "kimi",
+        env={**base_env, "PATH": str(js_only_dir), "PATHEXT": ".JS;.VBS;.CMD;.EXE"},
+        platform="win32",
+        registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(),
+        where_runner=lambda _n, _e: (),
+    )
+    assert r_win_nonexec is None
+    assert cli_discovery._clean_windows_registry_path('"C:\\App\\foo.exe,0"') == "C:\\App\\foo.exe"
+    pf_dir = tmp_path / "ProgFiles"
+    pf_codex = _make_exec(pf_dir / "nodejs" / "codex.cmd", chmod_exec=False)
+    r_pf = cli_discovery.resolve_engine_binary_info(
+        "codex",
+        env={**base_env, "PROGRAMFILES": str(pf_dir)},
+        platform="win32",
+        registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(),
+        where_runner=lambda _n, _e: (),
+    )
+    assert r_pf is not None
+    assert Path(r_pf.path) == pf_codex
+    assert r_pf.source == "windows_known_dir"
 
     # 3. Windows where.exe ignores cwd matches when cwd is not on PATH, and uses no-window kwargs.
     cwd_fake_dir = tmp_path / "cwd_fake"
@@ -2294,6 +2363,17 @@ def test_cli_discovery_macos_app_bundles_login_shell_and_linux_xdg(tmp_path):
     assert r_login is not None
     assert Path(r_login.path) == login_codex
     assert r_login.source == "login_shell_path"
+
+    # Login-shell output extraction ignores noisy profile banners; fish shell joins $PATH with ':'.
+    noisy = (
+        "Welcome banner\n"
+        f"{cli_discovery._LOGIN_PATH_START}/opt/homebrew/bin:/usr/bin{cli_discovery._LOGIN_PATH_END}\n"
+        "trailing\n"
+    )
+    assert cli_discovery._extract_login_path_output(noisy) == "/opt/homebrew/bin:/usr/bin"
+    fish_cmd = cli_discovery._macos_login_path_command("/opt/homebrew/bin/fish")
+    assert fish_cmd[0].endswith("fish") and "string join :" in fish_cmd[-1]
+    assert cli_discovery._macos_login_path_command("/opt/homebrew/bin/nu")[0] == "/bin/zsh"
 
     # --- Linux XDG / Snap / Flatpak / Linuxbrew ---
     lin_home = tmp_path / "lin_home"
