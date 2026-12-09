@@ -142,14 +142,13 @@ class CodexEngine:
         self._last_used: float = 0.0
         self._active_thread_id: str | None = None
         self._active_turn_id: str | None = None
-        self._binary_source: str = ""
         self._cancel_event = threading.Event()
 
     def _ensure_client(
         self,
         config: EngineConfig,
         mcp_servers: tuple[McpServerEndpoint, ...],
-    ) -> tuple[StdioJsonRpcClient, str]:
+    ) -> tuple[StdioJsonRpcClient, str, str]:
         resolved = resolve_engine_binary_info(
             self.engine_name, configured_path=config.binary_override
         )
@@ -158,6 +157,7 @@ class CodexEngine:
                 "Codex CLI binary ('codex') was not found. Configure its path in Agent Settings."
             )
         binary = resolved.path
+        binary_source = resolved.source
         sig = (
             binary,
             config.mcp_scope,
@@ -166,7 +166,6 @@ class CodexEngine:
             tuple((ep.name, ep.url, ep.bearer_token) for ep in mcp_servers),
         )
         with self._lock:
-            self._binary_source = resolved.source
             now = time.monotonic()
             if (
                 self._rpc is not None
@@ -175,7 +174,7 @@ class CodexEngine:
                 and (now - self._last_used) < KEEPALIVE_TTL_S
             ):
                 self._last_used = now
-                return self._rpc, binary
+                return self._rpc, binary, binary_source
             self._close_locked()
             temp_home, home_env = _prepare_runtime_codex_home(
                 mcp_servers=mcp_servers,
@@ -207,12 +206,10 @@ class CodexEngine:
             self._temp_home = temp_home
             self._proc_sig = sig
             self._last_used = now
-            return rpc, binary
+            return rpc, binary, binary_source
 
     def list_models(self, config: EngineConfig) -> ModelCatalog:
-        rpc, binary = self._ensure_client(config, ())
-        with self._lock:
-            binary_source = self._binary_source
+        rpc, binary, binary_source = self._ensure_client(config, ())
         cache = _load_codex_models_cache(self._user_codex_home)
         raw_items: list[Any] = []
         cursor: str | None = None
@@ -316,7 +313,7 @@ class CodexEngine:
     ) -> EngineTurnResult:
         cb = callbacks or EngineTurnCallbacks()
         self._cancel_event.clear()
-        rpc, _binary = self._ensure_client(config, request.mcp_servers)
+        rpc, _binary, _source = self._ensure_client(config, request.mcp_servers)
 
         text_parts: list[str] = []
         thinking_parts: list[str] = []
@@ -539,7 +536,7 @@ class CodexEngine:
         del system_prompt
         if not thread_id:
             return CompactionResult(ok=False, detail="No active Codex thread to compact.")
-        rpc, _binary = self._ensure_client(config, mcp_servers)
+        rpc, _binary, _source = self._ensure_client(config, mcp_servers)
         usage_after: list[ContextUsage] = []
         done = threading.Event()
 

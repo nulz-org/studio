@@ -1983,10 +1983,25 @@ def test_cli_discovery_priority_ordering_and_cache_invalidation(tmp_path, monkey
         linux_system_roots=(),
     )
     assert r_manual is not None
-    assert Path(r_manual.path) == manual_bin.resolve()
+    assert Path(r_manual.path) == Path(manual_bin)
     assert r_manual.source == "manual"
     assert r_manual.source_label == "manual override"
     assert aug_calls == []
+
+    # 1a. Symlink shims (Snap / Volta argv[0] dispatch) must NOT be dereferenced.
+    shim_target = _make_exec(tmp_path / "manual" / "volta-shim")
+    shim_link = tmp_path / "manual" / "claude-shim"
+    shim_link.symlink_to(shim_target)
+    r_shim = cli_discovery.resolve_engine_binary_info(
+        "claude",
+        configured_path=str(shim_link),
+        env=base_env,
+        platform="linux",
+        linux_system_roots=(),
+    )
+    assert r_shim is not None
+    assert Path(r_shim.path) == shim_link
+    assert r_shim.source == "manual"
     monkeypatch.setattr(cli_discovery, "augmented_path", orig_aug)
 
     # 1b. Explicit invalid manual override must NOT silently fall back to env/PATH
@@ -2025,8 +2040,38 @@ def test_cli_discovery_priority_ordering_and_cache_invalidation(tmp_path, monkey
         linux_system_roots=(),
     )
     assert r_env is not None
-    assert Path(r_env.path) == env_bin.resolve()
+    assert Path(r_env.path) == Path(env_bin)
     assert r_env.source == "env"
+
+    # 2b. Bare command name in env/manual override must search PATH, never hijack via CWD.
+    cwd_hijack_dir = tmp_path / "cwd_hijack"
+    _make_exec(cwd_hijack_dir / "claude")
+    monkeypatch.chdir(cwd_hijack_dir)
+    r_bare_env = cli_discovery.resolve_engine_binary_info(
+        "claude",
+        env={**base_env, "CLAUDE_BIN": "claude"},
+        platform="linux",
+        linux_system_roots=(),
+    )
+    assert r_bare_env is not None
+    assert Path(r_bare_env.path) == path_bin
+    assert r_bare_env.source == "env"
+
+    # 3b. Engine binary alias priority beats directory order (cursor-agent in later PATH dir
+    # wins over generic 'agent' in earlier PATH dir).
+    early_dir = tmp_path / "early_path"
+    late_dir = tmp_path / "late_path"
+    _make_exec(early_dir / "agent")
+    late_cursor = _make_exec(late_dir / "cursor-agent")
+    r_cursor_alias = cli_discovery.resolve_engine_binary_info(
+        "cursor",
+        env={"HOME": str(tmp_path / "home"), "PATH": f"{early_dir}:{late_dir}"},
+        platform="linux",
+        linux_system_roots=(),
+    )
+    assert r_cursor_alias is not None
+    assert Path(r_cursor_alias.path) == late_cursor
+    assert r_cursor_alias.source == "path"
 
     # 3. PATH wins over OS-native discovery when manual/env are unset.
     no_env_override = dict(base_env)
@@ -2084,6 +2129,33 @@ def test_cli_discovery_priority_ordering_and_cache_invalidation(tmp_path, monkey
     assert after_invalidate is not None
     assert Path(after_invalidate.path) == created
     assert after_invalidate.source == "path"
+
+    # 6. Concurrent invalidate_discovery_cache during an in-flight scan prevents stale cache poisoning.
+    race_engine = "vq_test_race_cli"
+    cli_discovery.invalidate_discovery_cache(race_engine)
+    orig_uncached = cli_discovery._resolve_engine_binary_uncached
+    calls = {"n": 0}
+
+    def _stale_scan(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            cli_discovery.invalidate_discovery_cache(race_engine)
+            return None
+        return cli_discovery.ResolvedBinary(path=str(created), source="path")
+
+    monkeypatch.setattr(cli_discovery, "_resolve_engine_binary_uncached", _stale_scan)
+    assert (
+        cli_discovery.resolve_engine_binary_info(
+            race_engine, env=cache_env, platform="linux", use_cache=True
+        )
+        is None
+    )
+    fresh_after_race = cli_discovery.resolve_engine_binary_info(
+        race_engine, env=cache_env, platform="linux", use_cache=True
+    )
+    monkeypatch.setattr(cli_discovery, "_resolve_engine_binary_uncached", orig_uncached)
+    assert fresh_after_race is not None
+    assert Path(fresh_after_race.path) == created
     cli_discovery.invalidate_discovery_cache()
 
 
@@ -2131,6 +2203,51 @@ def test_cli_discovery_windows_registry_where_pathext_and_apps(tmp_path, monkeyp
     assert r_reg_dir is not None
     assert Path(r_reg_dir.path) == reg_agy_exe
     assert r_reg_dir.source == "windows_registry"
+
+    # 2a. App Paths rejects capitalized GUI Claude.exe and relative paths, but accepts
+    # lowercase stem with uppercase extension (claude.EXE).
+    app_paths_dir = tmp_path / "AppPathsBin"
+    _make_exec(app_paths_dir / "Claude.exe", chmod_exec=False)
+    r_app_paths_gui = cli_discovery.resolve_engine_binary_info(
+        "claude",
+        env=base_env,
+        platform="win32",
+        registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(
+            files=(str(app_paths_dir / "Claude.exe"), "claude.exe"),
+            dirs=(".",),
+        ),
+        where_runner=lambda _n, _e: (),
+    )
+    assert r_app_paths_gui is None
+
+    upper_ext_dir = tmp_path / "UpperExtBin"
+    upper_claude = _make_exec(upper_ext_dir / "claude.EXE", chmod_exec=False)
+    r_upper_ext = cli_discovery.resolve_engine_binary_info(
+        "claude",
+        env=base_env,
+        platform="win32",
+        registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(
+            files=(str(upper_claude),)
+        ),
+        where_runner=lambda _n, _e: (),
+    )
+    assert r_upper_ext is not None
+    assert Path(r_upper_ext.path) == upper_claude
+    assert r_upper_ext.source == "windows_registry"
+
+    # Explicit .cmd manual override succeeds even if PATHEXT only lists .EXE.
+    explicit_cmd = _make_exec(tmp_path / "explicit_cmd" / "kimi.cmd", chmod_exec=False)
+    r_explicit_cmd = cli_discovery.resolve_engine_binary_info(
+        "kimi",
+        configured_path=str(explicit_cmd),
+        env={**base_env, "PATHEXT": ".EXE"},
+        platform="win32",
+        registry_reader=lambda _e, _n: cli_discovery.WindowsRegistryHint(),
+        where_runner=lambda _n, _e: (),
+    )
+    assert r_explicit_cmd is not None
+    assert Path(r_explicit_cmd.path) == explicit_cmd
+    assert r_explicit_cmd.source == "manual"
 
     # 2b. Claude Desktop GUI folder (AnthropicClaude\claude.exe) is NOT treated as CLI,
     # Registry Uninstall root with capitalized Claude.exe is rejected by exact-case matching,
@@ -2254,6 +2371,8 @@ def test_cli_discovery_windows_registry_where_pathext_and_apps(tmp_path, monkeyp
     assert found_lines == (str(where_bin),)
     assert captured_kwargs["cmd"] == ["where.exe", "opencode"]
     assert captured_kwargs["creationflags"] == 0x08000000
+    assert captured_kwargs["errors"] == "replace"
+    assert captured_kwargs["stdin"] is cli_discovery.subprocess.DEVNULL
 
     # 4. %LOCALAPPDATA%\Microsoft\WindowsApps resolution.
     winapps_claude = _make_exec(
@@ -2419,3 +2538,6 @@ def test_cli_discovery_macos_app_bundles_login_shell_and_linux_xdg(tmp_path):
         "kimi", env=lin_env, platform="linux", linux_system_roots=sys_roots
     )
     assert r_lin_missing is None
+    # Empty engine name must not synthesize `<XDG_DATA_HOME>/bin`.
+    empty_eng_dirs = cli_discovery._linux_xdg_and_shim_dirs("", lin_env, system_roots=sys_roots)
+    assert (xdg_data / "bin") not in empty_eng_dirs

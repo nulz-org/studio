@@ -6,7 +6,6 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -216,6 +215,23 @@ def _exact_case_file_exists(path: Path) -> bool:
     return path.name in entries
 
 
+def _exact_case_windows_stem(path: Path) -> Path | None:
+    """Verify ``path`` exists with an exact-case stem on Windows (allows ``.EXE``/``.CMD``)."""
+    if not path.is_file():
+        return None
+    try:
+        entries = os.listdir(path.parent)
+    except OSError:
+        return None
+    target_stem = path.stem
+    target_suffix = path.suffix.lower()
+    for entry in entries:
+        ep = Path(entry)
+        if ep.stem == target_stem and ep.suffix.lower() == target_suffix:
+            return path.parent / entry
+    return None
+
+
 def _match_windows_file(
     base: Path,
     pathext: tuple[str, ...],
@@ -225,16 +241,19 @@ def _match_windows_file(
     """Match an executable file on Windows using supported PATHEXT order."""
     suffix = base.suffix.lower()
     if suffix:
-        if (
-            base.is_file()
-            and (suffix in pathext or suffix == ".py")
-            and (not exact_case or _exact_case_file_exists(base))
-        ):
+        if base.is_file() and (suffix in _SUPPORTED_WINDOWS_PATHEXT or suffix == ".py"):
+            if exact_case:
+                return _exact_case_windows_stem(base)
             return base
     for ext in pathext:
         candidate = Path(str(base) + ext)
-        if candidate.is_file() and (not exact_case or _exact_case_file_exists(candidate)):
-            return candidate
+        if candidate.is_file():
+            if exact_case:
+                matched = _exact_case_windows_stem(candidate)
+                if matched is not None:
+                    return matched
+            else:
+                return candidate
     return None
 
 
@@ -245,13 +264,11 @@ def _search_dirs_windows(
     *,
     exact_case: bool = False,
 ) -> str | None:
-    for raw_dir in dirs:
-        if not raw_dir:
-            continue
-        directory = Path(raw_dir)
-        if not directory.is_dir():
-            continue
-        for name in names:
+    # Iterate ``names`` outer so preferred aliases (e.g. ``cursor-agent``) beat
+    # generic fallbacks (e.g. ``agent``) across all search directories.
+    valid_dirs = [Path(d) for d in dirs if d and Path(d).is_dir()]
+    for name in names:
+        for directory in valid_dirs:
             found = _match_windows_file(
                 directory / name, pathext, exact_case=exact_case
             )
@@ -266,13 +283,9 @@ def _search_dirs_posix(
     *,
     exact_case: bool = False,
 ) -> str | None:
-    for raw_dir in dirs:
-        if not raw_dir:
-            continue
-        directory = Path(raw_dir)
-        if not directory.is_dir():
-            continue
-        for name in names:
+    valid_dirs = [Path(d) for d in dirs if d and Path(d).is_dir()]
+    for name in names:
+        for directory in valid_dirs:
             candidate = directory / name
             if not _is_posix_executable(candidate):
                 continue
@@ -378,15 +391,17 @@ def _default_windows_registry_reader(
                 with winreg.OpenKey(hive, subkey) as handle:
                     try:
                         val, _ = winreg.QueryValueEx(handle, "")
-                        cleaned = _clean_windows_registry_path(str(val))
-                        if cleaned:
-                            files.append(cleaned)
+                        if isinstance(val, str):
+                            cleaned = _clean_windows_registry_path(val)
+                            if cleaned:
+                                files.append(cleaned)
                     except OSError:
                         pass
                     try:
                         path_val, _ = winreg.QueryValueEx(handle, "Path")
-                        for entry in _split_path_entries(str(path_val), platform="win32"):
-                            dirs.append(entry)
+                        if isinstance(path_val, str):
+                            for entry in _split_path_entries(path_val, platform="win32"):
+                                dirs.append(entry)
                     except OSError:
                         pass
             except OSError:
@@ -417,7 +432,8 @@ def _default_windows_registry_reader(
                                 display_name = ""
                                 try:
                                     dn_val, _ = winreg.QueryValueEx(item_key, "DisplayName")
-                                    display_name = str(dn_val)
+                                    if isinstance(dn_val, str):
+                                        display_name = dn_val
                                 except OSError:
                                     pass
                                 haystack = f"{sub_name} {display_name}".lower()
@@ -425,21 +441,23 @@ def _default_windows_registry_reader(
                                     continue
                                 try:
                                     loc_val, _ = winreg.QueryValueEx(item_key, "InstallLocation")
-                                    loc_clean = str(loc_val).strip().strip('"')
-                                    if loc_clean:
-                                        dirs.append(loc_clean)
+                                    if isinstance(loc_val, str):
+                                        loc_clean = loc_val.strip().strip('"')
+                                        if loc_clean:
+                                            dirs.append(loc_clean)
                                 except OSError:
                                     pass
                                 try:
                                     icon_val, _ = winreg.QueryValueEx(item_key, "DisplayIcon")
-                                    icon_clean = _clean_windows_registry_path(str(icon_val))
-                                    if icon_clean:
-                                        # DisplayIcon typically points at a GUI executable (e.g.
-                                        # Claude.exe / OpenCode.exe); search its parent folder
-                                        # tree for CLI helpers rather than invoking the GUI.
-                                        parent = str(Path(icon_clean).parent)
-                                        if parent:
-                                            dirs.append(parent)
+                                    if isinstance(icon_val, str):
+                                        icon_clean = _clean_windows_registry_path(icon_val)
+                                        if icon_clean:
+                                            icon_path = Path(icon_clean)
+                                            # DisplayIcon typically points at a GUI executable (e.g.
+                                            # Claude.exe / OpenCode.exe); search its parent folder
+                                            # tree for CLI helpers rather than invoking the GUI.
+                                            if icon_path.is_absolute():
+                                                dirs.append(str(icon_path.parent))
                                 except OSError:
                                     pass
                         except OSError:
@@ -460,16 +478,19 @@ def _resolve_windows_registry(
     reader = _default_windows_registry_reader if registry_reader is None else registry_reader
     hint = reader(engine, names)
     pathext = _windows_pathext(env)
-    lower_names = {n.lower() for n in names}
+    exact_names = set(names)
 
-    # Direct file entries first (must match one of the engine binary stems).
+    # Direct file entries first (must be absolute and match exact-case CLI stem so
+    # case-insensitive Windows App Paths keys like `Claude.exe` do not invoke GUI apps).
     for raw_file in hint.files:
         cleaned = _expand_windows_vars(_clean_windows_registry_path(raw_file), env)
         if not cleaned:
             continue
         cand = Path(cleaned)
-        if cand.stem.lower() in lower_names or cand.name.lower() in lower_names:
-            matched = _match_windows_file(cand, pathext)
+        if not cand.is_absolute():
+            continue
+        if cand.stem in exact_names or cand.name in exact_names:
+            matched = _match_windows_file(cand, pathext, exact_case=True)
             if matched is not None:
                 return str(matched)
 
@@ -494,6 +515,8 @@ def _resolve_windows_registry(
         if not cleaned_dir:
             continue
         base = Path(cleaned_dir)
+        if not base.is_absolute():
+            continue
         for rel in rel_subdirs:
             candidate_dir = base / rel
             key = str(candidate_dir).lower()
@@ -519,11 +542,15 @@ def _resolve_windows_registry(
 
 def _run_windows_where(name: str, env: Mapping[str, str]) -> Sequence[str]:
     """Invoke ``where.exe`` without showing a console window."""
+    encoding = "oem" if sys.platform == "win32" else "utf-8"
     try:
         proc = subprocess.run(
             ["where.exe", name],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding=encoding,
+            errors="replace",
             timeout=2.0,
             check=False,
             env=dict(env),
@@ -597,7 +624,6 @@ def _windows_known_bin_dirs(env: Mapping[str, str]) -> tuple[Path, ...]:
                 Path(local_app) / "Programs" / "ai.opencode.desktop" / "resources",
                 Path(local_app) / "Programs" / "Antigravity" / "bin",
                 Path(local_app) / "Programs" / "cursor" / "resources" / "app" / "bin",
-                Path(local_app) / "Programs",
                 Path(local_app) / "Microsoft" / "WinGet" / "Links",
             ]
         )
@@ -809,9 +835,8 @@ def _linux_xdg_and_shim_dirs(
     xdg_data_raw = env.get("XDG_DATA_HOME", "").strip()
     xdg_data = Path(xdg_data_raw) if xdg_data_raw else (home / ".local" / "share")
     _add(xdg_data.parent / "bin")
-    _add(xdg_data / engine / "bin")
-    if engine == "opencode":
-        _add(xdg_data / "opencode" / "bin")
+    if engine:
+        _add(xdg_data / engine / "bin")
     _add(xdg_data / "fnm" / "aliases" / "default" / "bin")
     _add(xdg_data / "flatpak" / "exports" / "bin")
 
@@ -875,12 +900,14 @@ _LOGIN_PATH_LOADED: bool = False
 
 _DISCOVERY_LOCK = threading.Lock()
 _DISCOVERY_CACHE: dict[tuple[str, ...], ResolvedBinary | None] = {}
+_DISCOVERY_GEN: int = 0
 
 
 def invalidate_discovery_cache(engine: str | None = None) -> None:
     """Invalidate cached CLI binary resolution results and the macOS login-shell PATH cache."""
-    global _LOGIN_PATH_CACHE, _LOGIN_PATH_LOADED
+    global _LOGIN_PATH_CACHE, _LOGIN_PATH_LOADED, _DISCOVERY_GEN
     with _DISCOVERY_LOCK:
+        _DISCOVERY_GEN += 1
         if engine is None:
             _DISCOVERY_CACHE.clear()
         else:
@@ -918,30 +945,40 @@ def _macos_login_path_command(shell: str) -> list[str]:
     return [shell, "-lc", f'printf "{_LOGIN_PATH_START}%s{_LOGIN_PATH_END}" "$PATH"']
 
 
+def _run_macos_login_shell(shell: str) -> str:
+    try:
+        proc = subprocess.run(
+            _macos_login_path_command(shell),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if proc.returncode != 0 or not proc.stdout:
+        return ""
+    return _extract_login_path_output(proc.stdout)
+
+
 def _read_macos_login_path(*, platform: str | None = None) -> str:
     """One-shot login-shell PATH lookup for macOS .app bundles (2s timeout)."""
     global _LOGIN_PATH_CACHE, _LOGIN_PATH_LOADED
     eff_platform = sys.platform if platform is None else platform
-    if eff_platform != "darwin":
+    if sys.platform != "darwin" or eff_platform != "darwin":
         return ""
     with _LOGIN_PATH_LOCK:
         if _LOGIN_PATH_LOADED:
             return _LOGIN_PATH_CACHE or ""
         _LOGIN_PATH_LOADED = True
         shell = os.environ.get("SHELL") or "/bin/zsh"
-        try:
-            proc = subprocess.run(
-                _macos_login_path_command(shell),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout:
-                _LOGIN_PATH_CACHE = _extract_login_path_output(proc.stdout)
-        except (OSError, subprocess.TimeoutExpired):
-            _LOGIN_PATH_CACHE = ""
+        found = _run_macos_login_shell(shell)
+        if not found and shell != "/bin/zsh":
+            found = _run_macos_login_shell("/bin/zsh")
+        _LOGIN_PATH_CACHE = found
         return _LOGIN_PATH_CACHE or ""
 
 
@@ -992,30 +1029,33 @@ def _resolve_explicit_candidate(
         return None
     if platform == "win32":
         cleaned = _expand_windows_vars(cleaned, env)
-    expanded = _expand_user_path(cleaned, env, platform=platform)
     is_path_spec = _has_path_separator(cleaned, platform=platform)
+    if is_path_spec:
+        expanded = _expand_user_path(cleaned, env, platform=platform)
+        # Preserve symlinks (use abspath, not resolve) so argv[0]-sensitive shims
+        # such as Snap (/snap/bin/<tool> -> /usr/bin/snap) and Volta stay intact.
+        if platform == "win32":
+            pathext = _windows_pathext(env)
+            matched = _match_windows_file(expanded, pathext)
+            return os.path.abspath(str(matched)) if matched is not None else None
+        if _is_posix_executable(expanded):
+            return os.path.abspath(str(expanded))
+        return None
+    # Bare command name: search PATH and augmented_path only (never hijack via CWD).
     if platform == "win32":
         pathext = _windows_pathext(env)
-        matched = _match_windows_file(expanded, pathext)
-        if matched is not None:
-            return _safe_resolve(matched)
-        if is_path_spec:
-            return None
         found_raw = _search_dirs_windows(raw_path_dirs, (cleaned,), pathext)
         if found_raw:
             return found_raw
         search_path = augmented_path(env, platform="win32")
         aug_dirs = _split_path_entries(search_path, platform="win32", env=env)
         return _search_dirs_windows(aug_dirs, (cleaned,), pathext)
-    if _is_posix_executable(expanded):
-        return _safe_resolve(expanded)
-    if is_path_spec:
-        return None
     found = _search_dirs_posix(raw_path_dirs, (cleaned,))
     if found:
         return found
     search_path = augmented_path(env, platform=platform)
-    return shutil.which(cleaned, path=search_path)
+    aug_dirs = _split_path_entries(search_path, platform=platform)
+    return _search_dirs_posix(aug_dirs, (cleaned,))
 
 
 def _cache_key(
@@ -1084,20 +1124,20 @@ def resolve_engine_binary_info(
         )
     )
     key = _cache_key(eff_platform, engine, configured_path, source_env)
-    if use_cache and not has_custom_injectors:
-        with _DISCOVERY_LOCK:
-            if key in _DISCOVERY_CACHE:
-                cached = _DISCOVERY_CACHE[key]
-                if cached is None:
-                    return None
-                cached_path = Path(cached.path)
-                is_valid = (
-                    cached_path.is_file()
-                    if eff_platform == "win32"
-                    else _is_posix_executable(cached_path)
-                )
-                if is_valid:
-                    return cached
+    with _DISCOVERY_LOCK:
+        cache_gen = _DISCOVERY_GEN
+        if use_cache and not has_custom_injectors and key in _DISCOVERY_CACHE:
+            cached = _DISCOVERY_CACHE[key]
+            if cached is None:
+                return None
+            cached_path = Path(cached.path)
+            is_valid = (
+                cached_path.is_file()
+                if eff_platform == "win32"
+                else _is_posix_executable(cached_path)
+            )
+            if is_valid:
+                return cached
 
     result = _resolve_engine_binary_uncached(
         engine,
@@ -1113,7 +1153,8 @@ def resolve_engine_binary_info(
     )
     if use_cache and not has_custom_injectors:
         with _DISCOVERY_LOCK:
-            _DISCOVERY_CACHE[key] = result
+            if _DISCOVERY_GEN == cache_gen:
+                _DISCOVERY_CACHE[key] = result
     return result
 
 
@@ -1275,7 +1316,11 @@ def build_subprocess_env(
 ) -> dict[str, str]:
     """Build child environment with augmented PATH and optional overrides."""
     env = dict(os.environ if base_env is None else base_env)
-    env["PATH"] = augmented_path(env)
+    aug = augmented_path(env)
+    if sys.platform == "win32":
+        for existing_key in [k for k in env if k.lower() == "path" and k != "PATH"]:
+            env.pop(existing_key, None)
+    env["PATH"] = aug
     if extra_env:
         for key, value in extra_env.items():
             env[str(key)] = str(value)

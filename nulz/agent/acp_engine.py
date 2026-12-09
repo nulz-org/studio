@@ -193,7 +193,6 @@ class AcpEngine:
         self._last_used: float = 0.0
         self._active_session_id: str | None = None
         self._active_mcp_sig: tuple[tuple[str, str, str], ...] | None = None
-        self._binary_source: str = ""
         self._cancel_event = threading.Event()
         self._last_config_options: list[dict[str, Any]] = []
 
@@ -206,7 +205,7 @@ class AcpEngine:
             env_extra.setdefault("KIMI_CODE_TRUST_WORKSPACE", "1")
         return args, env_extra
 
-    def _ensure_client(self, config: EngineConfig) -> tuple[StdioJsonRpcClient, str]:
+    def _ensure_client(self, config: EngineConfig) -> tuple[StdioJsonRpcClient, str, str]:
         resolved = resolve_engine_binary_info(
             self.engine_name, configured_path=config.binary_override
         )
@@ -215,6 +214,7 @@ class AcpEngine:
                 f"{self.engine_name!r} CLI binary was not found. Configure its path in Agent Settings."
             )
         binary = resolved.path
+        binary_source = resolved.source
         args, env_extra = self._spawn_args_and_env(config)
         sig = (
             binary,
@@ -223,7 +223,6 @@ class AcpEngine:
             str(config.cwd) if config.cwd else "",
         )
         with self._lock:
-            self._binary_source = resolved.source
             now = time.monotonic()
             if (
                 self._rpc is not None
@@ -232,7 +231,7 @@ class AcpEngine:
                 and (now - self._last_used) < KEEPALIVE_TTL_S
             ):
                 self._last_used = now
-                return self._rpc, binary
+                return self._rpc, binary, binary_source
             self._close_rpc_locked()
             cmd = build_cli_command(binary, args)
             env = build_subprocess_env(extra_env=env_extra)
@@ -260,7 +259,7 @@ class AcpEngine:
             self._rpc = rpc
             self._proc_sig = sig
             self._last_used = now
-            return rpc, binary
+            return rpc, binary, binary_source
 
     def _new_acp_session(
         self,
@@ -284,9 +283,7 @@ class AcpEngine:
         return sid, opts
 
     def list_models(self, config: EngineConfig) -> ModelCatalog:
-        rpc, binary = self._ensure_client(config)
-        with self._lock:
-            binary_source = self._binary_source
+        rpc, binary, binary_source = self._ensure_client(config)
         supports_images = self.engine_name == "antigravity"
 
         if self.engine_name == "cursor":
@@ -396,7 +393,7 @@ class AcpEngine:
     ) -> EngineTurnResult:
         cb = callbacks or EngineTurnCallbacks()
         self._cancel_event.clear()
-        rpc, binary = self._ensure_client(config)
+        rpc, binary, _source = self._ensure_client(config)
 
         text_parts: list[str] = []
         thinking_parts: list[str] = []
@@ -543,7 +540,7 @@ class AcpEngine:
                     # the ACP process cleanly before session/load so fresh mcpServers attach.
                     with self._lock:
                         self._close_rpc_locked()
-                    rpc, binary = self._ensure_client(config)
+                    rpc, binary, _source = self._ensure_client(config)
                     rpc.set_handlers(
                         on_notification=_on_notification,
                         on_server_request=_on_server_request,
@@ -678,7 +675,7 @@ class AcpEngine:
                     idle_timeout_s=120.0,
                 ),
             )
-            rpc, _binary = self._ensure_client(config)
+            rpc, _binary, _source = self._ensure_client(config)
             new_sid, _opts = self._new_acp_session(rpc, config, mcp_servers)
             self._active_session_id = new_sid
             seed_prompt = (
@@ -706,7 +703,7 @@ class AcpEngine:
             )
 
         if self.engine_name == "opencode" and self._opencode_http is not None:
-            rpc, binary = self._ensure_client(config)
+            rpc, binary, _source = self._ensure_client(config)
             del rpc
             if self._opencode_http.base_url or self._opencode_http.ensure_started(
                 binary, cwd=config.cwd, extra_env=config.extra_env, timeout_s=6.0

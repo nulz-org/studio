@@ -839,8 +839,22 @@ class ChatAgent:
         )
         if not force and cfg.engine in self._model_catalog_cache:
             return self._model_catalog_cache[cfg.engine]
-        eng = self._get_engine(cfg.engine)
-        catalog = eng.list_models(cfg)
+        with self._lock:
+            use_isolated = self._status not in {"idle", "error"} or (
+                self._engine is not None and self._engine_name != cfg.engine
+            )
+        if use_isolated:
+            temp_eng = self._engine_factory(cfg.engine)
+            try:
+                catalog = temp_eng.list_models(cfg)
+            finally:
+                try:
+                    temp_eng.close()
+                except Exception:
+                    pass
+        else:
+            eng = self._get_engine(cfg.engine)
+            catalog = eng.list_models(cfg)
         self._model_catalog_cache[cfg.engine] = catalog
         return catalog
 

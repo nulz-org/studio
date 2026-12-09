@@ -966,12 +966,37 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
             assert "macOS .app bundle" in lbl.text()
             assert "macOS .app bundle" in sdlg.binary_status_label.text()
             assert sdlg.detect_bin_btn.isEnabled()
-            sdlg._apply_binary_probe(sdlg._binary_probe_seq, "/missing/cli/codex", None)
-            assert "configured binary path" in sdlg.binary_status_label.text()
             assert lbl.width() >= 300, f"model_status_label squeezed to width={lbl.width()}"
             assert lbl.height() >= lbl.heightForWidth(lbl.width()), (
                 f"model_status_label clipped: height={lbl.height()} < needed={lbl.heightForWidth(lbl.width())}"
             )
+            sdlg._apply_binary_probe(sdlg._binary_probe_seq, "/missing/cli/codex", None)
+            qt_app.processEvents()
+            assert "configured binary path" in sdlg.binary_status_label.text()
+            blbl = sdlg.binary_status_label
+            assert blbl.height() >= blbl.heightForWidth(max(blbl.width(), 1)), (
+                f"binary_status_label clipped: height={blbl.height()} < needed={blbl.heightForWidth(max(blbl.width(), 1))}"
+            )
+            # Editing the binary path invalidates any stale in-flight catalog apply.
+            stale_seq = sdlg._load_seq
+            sdlg._on_binary_edited("/custom/new/codex")
+            sdlg._apply_loaded_catalog(
+                stale_seq,
+                ModelCatalog(
+                    engine=sdlg.selected_engine() or "codex",
+                    binary_path="/stale/old/codex",
+                    binary_source="path",
+                    models=(ModelOption(id="stale-model", name="Stale"),),
+                    default_model="stale-model",
+                ),
+                "",
+            )
+            assert "/stale/old/codex" not in sdlg.binary_status_label.text()
+            # Unselected engine disables binary input and browse button.
+            sdlg.engine_combo.setCurrentIndex(0)
+            qt_app.processEvents()
+            assert not sdlg.binary_edit.isEnabled()
+            assert not sdlg.browse_bin_btn.isEnabled()
         finally:
             sdlg.close()
 
