@@ -210,7 +210,7 @@ class LiveMarkerReplayAndCsvExportTest(unittest.TestCase):
             # At least one row should carry a finite numeric MAF AVG value.
             self.assertTrue(any(row[maf_avg_idx] != "" for row in rows[1:]))
 
-    def test_controller_live_mark_now_writes_mlg_and_trc_sidecar_and_history(self):
+    def test_controller_live_mark_now_writes_mlg_without_sidecar_and_history(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             clock = FakeClock()
@@ -256,14 +256,68 @@ class LiveMarkerReplayAndCsvExportTest(unittest.TestCase):
             self.assertTrue(ctrl.drain_until_idle(timeout=5.0))
             ctrl.close(timeout=5.0)
 
-            # Both MLG native marker and TRC sidecar JSON must exist and match.
+            # Live capture stores manual markers natively in .mlg without creating a sidecar.
             self.assertTrue(mlg_out.is_file())
-            sidecar = events.sidecar_path(mlg_out.with_suffix(".trc"))
-            self.assertTrue(sidecar.is_file())
-            loaded_markers, _ = events.load_sidecar(sidecar)
-            self.assertEqual([m.label for m in loaded_markers], ["Peak boost"])
+            sidecar = events.sidecar_path(mlg_out)
+            self.assertFalse(sidecar.exists())
             tl = replay.load_timeline(mlg_out, 0x6F0)
             self.assertEqual([m.label for m in tl.mlg_markers], ["Peak boost"])
+
+            # Replay annotations create the sidecar lazily and remove it once cleared.
+            tl.add_marker(0.25, "Replay note")
+            self.assertTrue(sidecar.is_file())
+            self.assertEqual(tl.clear_sidecar_markers(), 1)
+            self.assertFalse(sidecar.exists())
+
+    def test_controller_live_rename_marker_writes_renames_only_sidecar(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            clock = FakeClock()
+            ctrl = controller.DashboardController(
+                clock=clock,
+                settings=settings.Settings(record_trc=True),
+            )
+            mlg_out = root / "live_rename.mlg"
+            self.assertTrue(ctrl.start_recording(mlg_out))
+
+            generator = model.DemoGenerator()
+            origin = controller.Origin("source", 1, ctrl.generation)
+            port = ctrl.inbox.producer(origin)
+            ctrl.active_source_port = port
+            ctrl.set_source_status("connected", "test")
+            ctrl.model.clock = model.FrameClock(clock.monotonic())
+
+            marker = None
+            for tick in range(1, 10):
+                elapsed = (tick - 1) * 0.1
+                now = clock.advance(0.1)
+                for frame in generator.stock_context(tick, elapsed):
+                    port.post(model.FrameRecord(
+                        frame.arbitration_id, frame.data, elapsed, now
+                    ))
+                for frame in generator.group(tick, elapsed):
+                    port.post(model.FrameRecord(
+                        frame.arbitration_id, frame.data, elapsed, now
+                    ))
+                ctrl.pump(now=now)
+                if tick == 4:
+                    marker = ctrl.mark_now("Marker 1")
+                elif tick == 6 and marker is not None:
+                    renamed = ctrl.rename_marker(marker, "3rd gear pull")
+                    self.assertIsNotNone(renamed)
+                    self.assertEqual(renamed.label, "3rd gear pull")
+
+            ctrl.stop_recording()
+            self.assertTrue(ctrl.drain_until_idle(timeout=5.0))
+            ctrl.close(timeout=5.0)
+
+            sidecar = events.sidecar_path(mlg_out)
+            self.assertTrue(sidecar.is_file())
+            loaded_markers, loaded_renames = events.load_sidecar(sidecar)
+            self.assertEqual(loaded_markers, ())
+            self.assertEqual(list(loaded_renames.values()), ["3rd gear pull"])
+            tl = replay.load_timeline(mlg_out, 0x6F0)
+            self.assertEqual([ev.label for ev in tl.events if ev.is_manual], ["3rd gear pull"])
 
     def test_decimate_minmax_anchored_is_phase_invariant_on_sliding_window(self):
         times = [i * 0.01 for i in range(4000)]

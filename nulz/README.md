@@ -660,12 +660,15 @@ record:
 | dashboard MLG | the data blocks of the region and any in-range MLVLG v2 marker blocks (`block_type == 1`); `Elapsed` and the block timestamps drop by the elapsed time of the first kept snapshot and the header start moves forward by its whole seconds, `Date` keeps the recorded second, and a bridge record is kept only after a kept snapshot |
 | CSV loop export | RFC-4180 UTF-8 CSV containing `Elapsed` and all selected decoded channels plus evaluated `fx:` virtual channels over the `IN..OUT` loop region |
 
-Live and replay markers (`Mark`, shortcut `M`) write MLVLG v2 marker blocks
-(`block_type == 1`, 54 bytes, NUL-terminated ASCII, no CRC) during active MLG
-recording and persist manual markers for TRC/candump files in a
-`<stem>.events.json` sidecar beside the log. Auto-detected events (`Knock`,
-`MAP`, `Launch Control`) combine with manual markers in the `Events` jump-list
-and render as vertical ticks on the replay timeline.
+Live markers (`Mark`, shortcut `M`) write native MLVLG v2 marker blocks
+(`block_type == 1`, 54 bytes, NUL-terminated ASCII, no CRC) inside the active
+`.mlg` stream without creating an `.events.json` sidecar. A
+`<stem>.events.json` sidecar is created lazily only when markers are added,
+edited, or renamed during replay (or renamed live), keeping raw log files
+immutable, and is removed automatically if all sidecar markers and renames are
+cleared. Auto-detected events (`Knock`, `MAP`, `Launch Control`) combine with
+manual markers in the `Events` jump-list and render as vertical ticks on the
+replay timeline.
 
 The excerpt is written to a temporary file in the output directory, checked
 by the validator of its format, and then renamed, so a failed save leaves no

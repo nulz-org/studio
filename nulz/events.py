@@ -3,9 +3,9 @@
 Events capture both user-triggered manual markers (``Manual``) and
 deterministic transitions detected from decoded telemetry streams (``Knock``,
 ``MAP``, ``Launch Control``). Manual markers written during live capture are
-stored natively inside ``.mlg`` files as MLVLG v2 type-1 marker blocks, and
-mirrored to a ``<stem>.events.json`` sidecar for ``.trc`` recordings and
-post-hoc marker renames without mutating raw trace files.
+stored natively inside ``.mlg`` files as MLVLG v2 type-1 marker blocks.
+A ``<stem>.events.json`` sidecar is created lazily only for replay-time manual
+annotations and marker renames, keeping raw log files immutable.
 """
 
 from __future__ import annotations

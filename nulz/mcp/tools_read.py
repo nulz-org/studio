@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from tools.can_dashboard import __version__
-from tools.can_dashboard.events import decimate_minmax
+from tools.can_dashboard.events import decimate_minmax, sidecar_path
 from tools.can_dashboard.mcp.bridge import WorkbenchBridge
 from tools.can_dashboard.mcp.errors import NotFoundError, ValidationError
 from tools.can_dashboard.mcp.protocol import READ_ONLY_ANNOTATIONS, ToolRegistry, ToolSpec
@@ -971,7 +971,7 @@ def register_read_tools(
                     st = resolved.stat()
                 except OSError:
                     continue
-                sidecar = resolved.with_suffix(resolved.suffix + ".markers.json")
+                sidecar = sidecar_path(resolved)
                 entries.append((
                     st.st_mtime,
                     {

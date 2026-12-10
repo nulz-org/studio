@@ -243,7 +243,7 @@ class _ControllerRecordingMixin:
     def mark_now(
         self, label: str | None = None, *, now: float | None = None
     ) -> EventRecord | None:
-        """Insert a manual recording marker into the active MLG stream and TRC sidecar."""
+        """Insert a manual recording marker into the active MLG stream."""
         if self.recorder is None or self.player is not None:
             return None
         current = self.clock.monotonic() if now is None else now
@@ -284,15 +284,6 @@ class _ControllerRecordingMixin:
                 return None
         self._live_manual_markers.append(record)
         self.live_events.append(record)
-        if self._live_trc_path is not None:
-            try:
-                dashboard_events.save_sidecar(
-                    self._live_trc_path,
-                    self._live_manual_markers,
-                    self._live_marker_renames,
-                )
-            except OSError as error:
-                self.log.warning("failed to persist TRC marker sidecar: %s", error)
         return record
 
     def events(self) -> tuple[EventRecord, ...]:
@@ -368,12 +359,12 @@ class _ControllerRecordingMixin:
                 self._live_manual_markers[idx] = updated
                 break
         self._live_marker_renames[event.rename_key] = cleaned
-        target_path = self._live_trc_path or self._live_mlg_path
+        target_path = self._live_mlg_path or self._live_trc_path
         if target_path is not None and target_path.parent.exists():
             try:
                 dashboard_events.save_sidecar(
                     target_path,
-                    self._live_manual_markers,
+                    (),
                     self._live_marker_renames,
                 )
             except OSError as error:

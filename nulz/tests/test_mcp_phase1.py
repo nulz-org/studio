@@ -618,6 +618,8 @@ def test_mcp_list_recordings_open_loop_and_replay_markers(tmp_path):
             },
         )
         assert added["count"] == 2
+        recs_with_sidecar = _call("list_recordings", {"directory": str(logs_dir)})
+        assert recs_with_sidecar["recordings"][0]["has_markers_sidecar"] is True
         ev_list = _call("list_events", {"kinds": ["Manual"]})
         assert [e["label"] for e in ev_list["events"]] == ["WOT start", "Knock dip"]
 
@@ -634,5 +636,7 @@ def test_mcp_list_recordings_open_loop_and_replay_markers(tmp_path):
         cleared = _call("manage_markers", {"action": "clear"})
         assert cleared["removed_count"] == 1
         assert _call("list_events", {"kinds": ["Manual"]})["events"] == []
+        recs_after_clear = _call("list_recordings", {"directory": str(logs_dir)})
+        assert recs_after_clear["recordings"][0]["has_markers_sidecar"] is False
     finally:
         ctrl.close()

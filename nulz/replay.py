@@ -39,6 +39,7 @@ from tools.can_dashboard.events import (
     load_sidecar,
     merge_events,
     save_sidecar,
+    sidecar_path,
 )
 from tools.can_dashboard.sources import SourceStatus
 from tools.can_dashboard.model import (
@@ -690,6 +691,14 @@ class Timeline:
         )
         return self.events
 
+    def _persist_sidecar(self) -> None:
+        if not self.path.parent.exists():
+            return
+        if self.sidecar_markers or self.sidecar_renames:
+            save_sidecar(self.path, self.sidecar_markers, self.sidecar_renames)
+        else:
+            sidecar_path(self.path).unlink(missing_ok=True)
+
     def rename_marker(
         self,
         event: EventRecord,
@@ -727,8 +736,8 @@ class Timeline:
             self.sidecar_renames.pop(event.rename_key, None)
         else:
             self.sidecar_renames[event.rename_key] = cleaned
-        if persist and self.path.parent.exists():
-            save_sidecar(self.path, self.sidecar_markers, self.sidecar_renames)
+        if persist:
+            self._persist_sidecar()
         self.rebuild_events()
         for item in self.events:
             if item.is_manual and abs(item.time - event.time) <= 1e-6 and item.label == cleaned:
@@ -756,8 +765,8 @@ class Timeline:
             original_label=cleaned,
         )
         self.sidecar_markers = (*self.sidecar_markers, record)
-        if persist and self.path.parent.exists():
-            save_sidecar(self.path, self.sidecar_markers, self.sidecar_renames)
+        if persist:
+            self._persist_sidecar()
         self.rebuild_events()
         return record
 
@@ -787,8 +796,8 @@ class Timeline:
             return None
         self.sidecar_markers = tuple(kept)
         self.sidecar_renames.pop(removed.rename_key, None)
-        if persist and self.path.parent.exists():
-            save_sidecar(self.path, self.sidecar_markers, self.sidecar_renames)
+        if persist:
+            self._persist_sidecar()
         self.rebuild_events()
         return removed
 
@@ -798,8 +807,8 @@ class Timeline:
         if count == 0:
             return 0
         self.sidecar_markers = ()
-        if persist and self.path.parent.exists():
-            save_sidecar(self.path, self.sidecar_markers, self.sidecar_renames)
+        if persist:
+            self._persist_sidecar()
         self.rebuild_events()
         return count
 
