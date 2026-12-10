@@ -37,7 +37,7 @@ from tools.can_dashboard.qt_ui.theme import (
 )
 from tools.can_dashboard.rom.defs import ScalingDef
 from tools.can_dashboard.rom.engine import RomSession
-from tools.can_dashboard.rom.ops import TableViewMode, nudge_selection
+from tools.can_dashboard.rom.ops import TableViewMode, compute_view_matrix, nudge_selection
 from tools.can_dashboard.rom.tracker import RomLiveTracker
 from tools.can_dashboard.workspace import WidgetSpec
 
@@ -345,11 +345,15 @@ class _Rom2DCurveCanvas(QWidget):
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, f"Cannot render table: {exc}")
             return
         try:
-            cmp_vals = (
-                session.read_table_matrix_cached(tbl.id, source="compare")[0]
-                if session.compare_bytes is not None
-                else session.read_table_matrix_cached(tbl.id, source="stock")[0]
-            )
+            if session.has_compare:
+                cmp_rows = compute_view_matrix(session, tbl.id, "compare")
+                cmp_vals = (
+                    tuple(float(v) if v is not None else math.nan for v in cmp_rows[0])
+                    if cmp_rows
+                    else ()
+                )
+            else:
+                cmp_vals = session.read_table_matrix_cached(tbl.id, source="stock")[0]
         except (ValueError, IndexError):
             cmp_vals = ()
         all_vals = [v for v in (*cur_vals, *cmp_vals) if math.isfinite(v)]
@@ -660,7 +664,13 @@ class Rom2DWidgetCard(WidgetCardBase):
         self.mirror_badge.hide()
         bar.addWidget(self.mirror_badge)
 
-        self.unit_label = QLabel("", self._toolbar_wrap)
+        self.unit_label = QPushButton("", self._toolbar_wrap)
+        self.unit_label.setObjectName("RomUnitBtn")
+        self.unit_label.setFlat(True)
+        self.unit_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.unit_label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.unit_label.setToolTip("Click to switch display units (Metric / Imperial / Raw)")
+        self.unit_label.clicked.connect(self._open_unit_menu)
         bar.addWidget(self.unit_label)
 
         self.live_readout = QLabel("", self._toolbar_wrap)
@@ -718,6 +728,9 @@ class Rom2DWidgetCard(WidgetCardBase):
     def extra_menu_actions(self, menu: QMenu) -> None:
         menu.addAction("Edit Value...\tEnter", self.open_math_dialog)
         menu.addAction("Axis Setup...\tX", self.open_axis_dialog)
+        menu.addAction("Table Properties & Raw Hex...", self.open_properties_dialog)
+        units_menu = menu.addMenu("Display Units")
+        self._populate_unit_menu(units_menu)
         menu.addSeparator()
         menu.addAction(
             "Switch to Curve View\tK" if self.view_toggle_btn.isChecked() else "Switch to Table View\tK",
@@ -1007,6 +1020,108 @@ class Rom2DWidgetCard(WidgetCardBase):
         if dlg.exec() == dlg.DialogCode.Accepted:
             self._handle_edited()
 
+    def open_properties_dialog(self) -> None:
+        from tools.can_dashboard.qt_ui.rom.dialogs import TablePropertiesDialog
+
+        session = self._get_session()
+        if session is None or not self._table_id:
+            return
+        try:
+            dlg = TablePropertiesDialog(session, self._table_id, parent=self)
+        except (KeyError, IndexError, ValueError):
+            return
+        dlg.exec()
+
+    def _populate_unit_menu(self, menu: QMenu) -> None:
+        session = self._get_session()
+        if session is None or not self._table_id:
+            act = menu.addAction("(No ROM loaded)")
+            act.setEnabled(False)
+            return
+        try:
+            tbl = session.table(self._table_id)
+            active = session.active_scaling(tbl.id)
+        except KeyError:
+            return
+        avail = list(tbl.available_scalings)
+        has_raw = any(
+            s.expression.strip().lower() in ("", "x")
+            and (s.units.strip().lower() == "raw" or s.name.strip().lower() == "raw")
+            for s in avail
+        )
+        for idx, sc in enumerate(avail):
+            label = sc.units or sc.name or f"Scaling {idx + 1}"
+            if sc.name and sc.units and sc.name.lower() != sc.units.lower():
+                label = f"{sc.units} ({sc.name})"
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(sc == active)
+            act.triggered.connect(lambda _c=False, i=idx: self._select_table_scaling(i))
+        if not has_raw:
+            raw_act = menu.addAction("Raw (unscaled)")
+            raw_act.setCheckable(True)
+            raw_act.setChecked(
+                active.expression.strip().lower() in ("", "x")
+                and active.units.strip().lower() == "raw"
+            )
+            raw_act.triggered.connect(lambda _c=False: self._select_table_scaling("raw"))
+        if tbl.x_axis is not None:
+            ax_avail = list(tbl.x_axis.available_scalings)
+            if len(ax_avail) > 1 or tbl.x_axis.scaling.units.strip().lower() != "raw":
+                ax_sub = menu.addMenu("X Axis Units")
+                cur_ax = session.active_axis_scaling(tbl.id, "x")
+                ax_has_raw = any(
+                    s.expression.strip().lower() in ("", "x")
+                    and (s.units.strip().lower() == "raw" or s.name.strip().lower() == "raw")
+                    for s in ax_avail
+                )
+                for idx, sc in enumerate(ax_avail):
+                    act = ax_sub.addAction(sc.units or sc.name or f"Scaling {idx + 1}")
+                    act.setCheckable(True)
+                    act.setChecked(sc == cur_ax)
+                    act.triggered.connect(
+                        lambda _c=False, i=idx: self._select_axis_scaling("x", i)
+                    )
+                if not ax_has_raw:
+                    ra = ax_sub.addAction("Raw (unscaled)")
+                    ra.setCheckable(True)
+                    ra.setChecked(
+                        cur_ax.expression.strip().lower() in ("", "x")
+                        and cur_ax.units.strip().lower() == "raw"
+                    )
+                    ra.triggered.connect(lambda _c=False: self._select_axis_scaling("x", "raw"))
+
+    def _open_unit_menu(self) -> None:
+        menu = QMenu(self)
+        self._populate_unit_menu(menu)
+        menu.exec(self.unit_label.mapToGlobal(self.unit_label.rect().bottomLeft()))
+
+    def _select_table_scaling(self, selector: int | str) -> None:
+        session = self._get_session()
+        if session is None or not self._table_id:
+            return
+        try:
+            session.set_table_scaling(self._table_id, selector)
+        except (KeyError, IndexError, ValueError):
+            return
+        self._last_meta_sig = None
+        self._update_meta()
+        self.curve_canvas.update()
+        self.table_canvas.update()
+
+    def _select_axis_scaling(self, axis: str, selector: int | str) -> None:
+        session = self._get_session()
+        if session is None or not self._table_id:
+            return
+        try:
+            session.set_axis_scaling(self._table_id, axis, selector)  # type: ignore[arg-type]
+        except (KeyError, IndexError, ValueError):
+            return
+        self._last_meta_sig = None
+        self._update_meta()
+        self.curve_canvas.update()
+        self.table_canvas.update()
+
     def set_theme(self, theme: ThemeTokens) -> None:
         super().set_theme(theme)
         self._toolbar_wrap.setStyleSheet(
@@ -1034,9 +1149,13 @@ class Rom2DWidgetCard(WidgetCardBase):
         self._ensure_watched()
         session = self._get_session()
         rev = session.revision if session is not None else -1
+        cmp_sess = session.compare_session if session is not None else None
         static_sig = (
             id(session) if session is not None else 0,
             rev,
+            id(cmp_sess) if cmp_sess is not None else 0,
+            cmp_sess.revision if cmp_sess is not None else -1,
+            id(session.compare_bytes) if (session is not None and session.compare_bytes is not None) else 0,
             self.stack.currentIndex(),
             self._table_id,
             ctx.theme.name,

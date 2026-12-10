@@ -1,0 +1,412 @@
+"""Multi-ROM session manager, cross-ROM table matching, and full-table copy (#243)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from pathlib import Path
+from typing import Literal
+
+from tools.can_dashboard.rom.defs import RomDefinition, RomDefinitionPack, TableDef
+from tools.can_dashboard.rom.engine import RomSession
+
+
+@dataclass
+class ManagedRomSession:
+    """One open ROM session tracked inside ``RomSessionManager``."""
+
+    session_id: str
+    session: RomSession
+    label: str
+    compare_session_id: str | None = None
+
+    @property
+    def xmlid(self) -> str:
+        return self.session.definition.rom_id.xmlid
+
+    @property
+    def is_dirty(self) -> bool:
+        return self.session.is_dirty
+
+    def display_title(self) -> str:
+        star = " *" if self.is_dirty else ""
+        return f"{self.xmlid} · {self.label}{star}"
+
+
+@dataclass(frozen=True)
+class CrossRomCopyResult:
+    """Summary of copying one calibration table between two open ROM sessions."""
+
+    source_rom_id: str
+    target_rom_id: str
+    source_table_id: str
+    target_table_id: str
+    table_name: str
+    cells_copied: int
+    axes_copied: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+
+def find_matching_table(
+    source_tbl: TableDef, target_def: RomDefinition
+) -> TableDef | None:
+    """Match ``source_tbl`` in ``target_def`` by exact name, case-insensitive name, or ID."""
+    for cand in target_def.tables:
+        if cand.name == source_tbl.name:
+            return cand
+    cf = source_tbl.name.casefold()
+    for cand in target_def.tables:
+        if cand.name.casefold() == cf:
+            return cand
+    return target_def.table_by_id(source_tbl.id)
+
+
+def copy_table_between_sessions(
+    source_session: RomSession,
+    source_table_id: str,
+    target_session: RomSession,
+    target_table_id: str | None = None,
+    *,
+    copy_axes: bool = True,
+) -> CrossRomCopyResult:
+    """Copy a full table (values + optional editable axes) from ``source_session`` to ``target_session``."""
+    src_tbl = source_session.table(source_table_id)
+    if target_table_id is not None:
+        dst_tbl = target_session.table(target_table_id)
+    else:
+        matched = find_matching_table(src_tbl, target_session.definition)
+        if matched is None:
+            raise KeyError(
+                f"Target ROM {target_session.definition.rom_id.xmlid!r} has no table "
+                f"matching {src_tbl.name!r}"
+            )
+        dst_tbl = matched
+
+    warnings: list[str] = []
+    axes_copied: list[str] = []
+    cells_copied = 0
+    src_rid = source_session.definition.rom_id.xmlid
+    dst_rid = target_session.definition.rom_id.xmlid
+
+    if src_tbl.is_switch or dst_tbl.is_switch:
+        if not (src_tbl.is_switch and dst_tbl.is_switch):
+            raise ValueError(
+                f"Cannot copy between incompatible table types {src_tbl.type!r} and {dst_tbl.type!r}"
+            )
+        src_name, src_raw = source_session.read_switch_state(src_tbl.id)
+        chosen_state: str | None = None
+        dst_states = dst_tbl.states or ()
+        if src_name is not None:
+            for st in dst_states:
+                if st.name.casefold() == src_name.casefold():
+                    chosen_state = st.name
+                    break
+        if chosen_state is None:
+            for st in dst_states:
+                if st.data == src_raw:
+                    chosen_state = st.name
+                    break
+        if chosen_state is None:
+            raise ValueError(
+                f"Source switch state {src_name or src_raw.hex()!r} has no matching state in "
+                f"{dst_rid}:{dst_tbl.name}"
+            )
+        if target_session.write_switch_state(dst_tbl.id, chosen_state):
+            cells_copied = 1
+        return CrossRomCopyResult(
+            source_rom_id=src_rid,
+            target_rom_id=dst_rid,
+            source_table_id=src_tbl.id,
+            target_table_id=dst_tbl.id,
+            table_name=dst_tbl.name,
+            cells_copied=cells_copied,
+            warnings=tuple(warnings),
+        )
+
+    if src_tbl.is_bitwise or dst_tbl.is_bitwise:
+        if not (src_tbl.is_bitwise and dst_tbl.is_bitwise):
+            raise ValueError(
+                f"Cannot copy between incompatible table types {src_tbl.type!r} and {dst_tbl.type!r}"
+            )
+        src_bits = source_session.read_bitwise_state(src_tbl.id)
+        dst_bit_names = {b.name.casefold(): b.name for b in (dst_tbl.bits or ())}
+        for bname, enabled in src_bits.items():
+            dst_name = dst_bit_names.get(bname.casefold())
+            if dst_name is None:
+                warnings.append(f"Skipped unmatched bit {bname!r}")
+                continue
+            if target_session.write_bitwise_bit(dst_tbl.id, dst_name, enabled):
+                cells_copied += 1
+        return CrossRomCopyResult(
+            source_rom_id=src_rid,
+            target_rom_id=dst_rid,
+            source_table_id=src_tbl.id,
+            target_table_id=dst_tbl.id,
+            table_name=dst_tbl.name,
+            cells_copied=cells_copied,
+            warnings=tuple(warnings),
+        )
+
+    if src_tbl.storage_type == "bloblist" or dst_tbl.storage_type == "bloblist":
+        raise ValueError("Cannot numerically copy bloblist tables across ROMs")
+
+    dst_scaling = target_session.active_scaling(dst_tbl.id)
+    if not dst_scaling.is_writable:
+        raise ValueError(
+            f"Target table {dst_tbl.name!r} scaling ({dst_scaling.units}) is read-only"
+        )
+
+    src_mat = source_session.read_table_matrix(src_tbl.id, source="current")
+    rows = min(src_tbl.rows, dst_tbl.rows)
+    cols = min(src_tbl.cols, dst_tbl.cols)
+    if (src_tbl.rows, src_tbl.cols) != (dst_tbl.rows, dst_tbl.cols):
+        warnings.append(
+            f"Shape mismatch ({src_tbl.rows}x{src_tbl.cols} -> {dst_tbl.rows}x{dst_tbl.cols}); "
+            f"copied overlapping {rows}x{cols} region"
+        )
+
+    updates: dict[tuple[int, int], float] = {}
+    for r in range(rows):
+        for c in range(cols):
+            val = src_mat[r][c]
+            if math.isfinite(val):
+                updates[(r, c)] = val
+    if updates:
+        changed = target_session.write_table_cells(
+            dst_tbl.id,
+            updates,
+            label=f"Copy {src_tbl.name} from {src_rid}",
+        )
+        if changed:
+            cells_copied = len(updates)
+
+    if copy_axes:
+        for ax_key in ("x", "y"):
+            axis_name: Literal["x", "y"] = ax_key  # type: ignore[assignment]
+            src_ax = src_tbl.x_axis if ax_key == "x" else src_tbl.y_axis
+            dst_ax = dst_tbl.x_axis if ax_key == "x" else dst_tbl.y_axis
+            if src_ax is None or dst_ax is None or not dst_ax.is_editable:
+                continue
+            dst_ax_sc = target_session.active_axis_scaling(dst_tbl.id, axis_name)
+            if not dst_ax_sc.is_writable:
+                continue
+            try:
+                src_vals = source_session.read_axis_values(src_tbl.id, axis_name)
+            except (IndexError, ValueError):
+                continue
+            ax_len = min(len(src_vals), dst_ax.length)
+            ax_updates: dict[int, float] = {}
+            for idx in range(ax_len):
+                val = src_vals[idx]
+                if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                    ax_updates[idx] = float(val)
+            if ax_updates:
+                if target_session.write_axis_values(
+                    dst_tbl.id,
+                    axis_name,
+                    ax_updates,
+                    label=f"Copy {ax_key.upper()} axis ({src_tbl.name}) from {src_rid}",
+                ):
+                    axes_copied.append(ax_key)
+
+    return CrossRomCopyResult(
+        source_rom_id=src_rid,
+        target_rom_id=dst_rid,
+        source_table_id=src_tbl.id,
+        target_table_id=dst_tbl.id,
+        table_name=dst_tbl.name,
+        cells_copied=cells_copied,
+        axes_copied=tuple(axes_copied),
+        warnings=tuple(warnings),
+    )
+
+
+class RomSessionManager:
+    """Manages multiple simultaneously open ``RomSession`` instances and cross-ROM compare/copy."""
+
+    def __init__(self) -> None:
+        self._entries: dict[str, ManagedRomSession] = {}
+        self._order: list[str] = []
+        self._active_id: str | None = None
+        self._seq: int = 0
+
+    def _next_id(self) -> str:
+        self._seq += 1
+        return f"rom-{self._seq}"
+
+    def _unique_label(self, base: str) -> str:
+        existing = {entry.label for entry in self._entries.values()}
+        if base not in existing:
+            return base
+        n = 2
+        while f"{base} ({n})" in existing:
+            n += 1
+        return f"{base} ({n})"
+
+    @property
+    def active_session_id(self) -> str | None:
+        return self._active_id
+
+    @property
+    def active_session(self) -> RomSession | None:
+        if self._active_id is None:
+            return None
+        entry = self._entries.get(self._active_id)
+        return entry.session if entry is not None else None
+
+    @property
+    def active_entry(self) -> ManagedRomSession | None:
+        if self._active_id is None:
+            return None
+        return self._entries.get(self._active_id)
+
+    @property
+    def sessions(self) -> tuple[ManagedRomSession, ...]:
+        return tuple(self._entries[sid] for sid in self._order if sid in self._entries)
+
+    def __len__(self) -> int:
+        return len(self._order)
+
+    def entry(self, session_id: str) -> ManagedRomSession:
+        item = self._entries.get(session_id)
+        if item is None:
+            raise KeyError(f"Unknown ROM session_id: {session_id!r}")
+        return item
+
+    def get(self, session_id: str) -> RomSession:
+        return self.entry(session_id).session
+
+    def find_by_path(self, path: Path | str) -> ManagedRomSession | None:
+        target = Path(path).expanduser().resolve()
+        for entry in self.sessions:
+            if entry.session.source_path is not None:
+                try:
+                    if entry.session.source_path.resolve() == target:
+                        return entry
+                except OSError:
+                    continue
+        return None
+
+    def open_session(
+        self,
+        session: RomSession,
+        *,
+        label: str | None = None,
+        activate: bool = True,
+    ) -> str:
+        base_label = (
+            label.strip()
+            if label and label.strip()
+            else (
+                session.source_path.name
+                if session.source_path is not None
+                else session.definition.rom_id.xmlid
+            )
+        )
+        sid = self._next_id()
+        managed = ManagedRomSession(
+            session_id=sid,
+            session=session,
+            label=self._unique_label(base_label),
+        )
+        self._entries[sid] = managed
+        self._order.append(sid)
+        if activate or self._active_id is None:
+            self._active_id = sid
+        return sid
+
+    def open_image(
+        self,
+        image_path: Path | str,
+        pack: RomDefinitionPack,
+        *,
+        definition: RomDefinition | None = None,
+        activate: bool = True,
+        reuse_existing: bool = False,
+    ) -> tuple[str, RomSession]:
+        if reuse_existing:
+            existing = self.find_by_path(image_path)
+            if existing is not None:
+                if activate:
+                    self._active_id = existing.session_id
+                return existing.session_id, existing.session
+        session = RomSession.open_image(image_path, pack, definition=definition)
+        sid = self.open_session(session, activate=activate)
+        return sid, session
+
+    def set_active(self, session_id: str) -> RomSession:
+        item = self.entry(session_id)
+        self._active_id = item.session_id
+        return item.session
+
+    def rename_session(self, session_id: str, base_label: str) -> str:
+        item = self.entry(session_id)
+        clean = base_label.strip() or item.rom_id
+        existing = {
+            e.label for sid, e in self._entries.items() if sid != session_id
+        }
+        if clean not in existing:
+            item.label = clean
+        else:
+            n = 2
+            while f"{clean} ({n})" in existing:
+                n += 1
+            item.label = f"{clean} ({n})"
+        return item.label
+
+    def close_session(self, session_id: str) -> RomSession | None:
+        item = self._entries.pop(session_id, None)
+        if item is None:
+            return None
+        if session_id in self._order:
+            self._order.remove(session_id)
+        # Detach any open sessions comparing against the closed session.
+        for other in self._entries.values():
+            if other.compare_session_id == session_id or other.session.compare_session is item.session:
+                other.compare_session_id = None
+                other.session.clear_compare()
+        if self._active_id == session_id:
+            self._active_id = self._order[-1] if self._order else None
+        return item.session
+
+    def dirty_sessions(self) -> tuple[ManagedRomSession, ...]:
+        return tuple(entry for entry in self.sessions if entry.is_dirty)
+
+    def set_compare_session(
+        self, target_session_id: str, compare_session_id: str | None
+    ) -> None:
+        target = self.entry(target_session_id)
+        if compare_session_id is None:
+            target.compare_session_id = None
+            target.session.clear_compare()
+            return
+        if compare_session_id == target_session_id:
+            raise ValueError("Cannot compare a ROM session against itself.")
+        compare = self.entry(compare_session_id)
+        target.compare_session_id = compare.session_id
+        target.session.set_compare_session(compare.session, label=compare.display_title())
+
+    def other_sessions(self, session_id: str | None = None) -> tuple[ManagedRomSession, ...]:
+        exclude = session_id if session_id is not None else self._active_id
+        return tuple(e for e in self.sessions if e.session_id != exclude)
+
+    def copy_table(
+        self,
+        source_session_id: str,
+        target_session_id: str,
+        source_table_id: str,
+        *,
+        target_table_id: str | None = None,
+        copy_axes: bool = True,
+    ) -> CrossRomCopyResult:
+        src = self.get(source_session_id)
+        dst = self.get(target_session_id)
+        if src is dst:
+            raise ValueError("Source and target ROM sessions must be different.")
+        return copy_table_between_sessions(
+            src,
+            source_table_id,
+            dst,
+            target_table_id,
+            copy_axes=copy_axes,
+        )

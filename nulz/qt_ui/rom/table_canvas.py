@@ -758,9 +758,13 @@ class _RomTableCanvas(QWidget):
         w, h = max(1, self.width()), max(1, self.height())
         dpr = max(1.0, float(self.devicePixelRatioF()))
         sel_key = frozenset(self._selected)
+        cmp_sess = session.compare_session
         key = (
             id(session),
             session.revision,
+            id(cmp_sess) if cmp_sess is not None else 0,
+            cmp_sess.revision if cmp_sess is not None else -1,
+            id(session.compare_bytes) if session.compare_bytes is not None else 0,
             tbl.id,
             w,
             h,

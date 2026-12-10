@@ -11,8 +11,10 @@ import tempfile
 from typing import Callable, Iterable, Literal
 
 from tools.can_dashboard.rom.checksums import (
+    ChecksumProvider,
     ChecksumReport,
     recalculate_checksums as recalc_rom_checksums,
+    resolve_checksum_provider,
     verify_checksums as verify_rom_checksums,
 )
 from tools.can_dashboard.rom.defs import (
@@ -326,11 +328,22 @@ class RomSession:
     ) -> None:
         self.definition = definition
         self.stock_bytes = bytes(image_bytes)
+        self._saved_bytes = bytes(image_bytes)
         self.working = bytearray(image_bytes)
         self.source_path = Path(source_path) if source_path is not None else None
         self.compare_bytes: bytes | None = None
         self.compare_path: Path | None = None
+        self.compare_session: RomSession | None = None
+        self.compare_label: str = ""
         self.warnings: list[str] = list(warnings)
+        self.checksum_provider: ChecksumProvider | None = resolve_checksum_provider(
+            definition
+        )
+        if self.checksum_provider is None:
+            self.warnings.append(
+                f"No checksum provider registered for {definition.rom_id.xmlid}; "
+                "manual-override mode (checksums will not be verified or recalculated on save/export)."
+            )
 
         self._undo_stack: list[Transaction] = []
         self._redo_stack: list[Transaction] = []
@@ -354,6 +367,25 @@ class RomSession:
     def revision(self) -> int:
         """Monotonic counter incremented on every edit, undo, redo, or compare change."""
         return self._revision
+
+    @property
+    def is_dirty(self) -> bool:
+        """True when working image bytes differ from the last opened or saved snapshot."""
+        return bytes(self.working) != self._saved_bytes
+
+    @property
+    def has_compare(self) -> bool:
+        """True when either a raw compare image or a cross-ROM compare session is attached."""
+        return self.compare_bytes is not None or self.compare_session is not None
+
+    @property
+    def has_checksum_provider(self) -> bool:
+        return self.checksum_provider is not None
+
+    def checksum_provider_info(self) -> tuple[str, str] | None:
+        if self.checksum_provider is None:
+            return None
+        return (self.checksum_provider.provider_id, self.checksum_provider.display_name)
 
     def _bump_revision(self, *, clear_compare_only: bool = False) -> None:
         self._revision += 1
@@ -463,12 +495,55 @@ class RomSession:
             )
         self.compare_bytes = data
         self.compare_path = path
+        self.compare_session = None
+        self.compare_label = path.name
         self._bump_revision(clear_compare_only=True)
         return notes
+
+    def set_compare_session(
+        self, other: RomSession | None, *, label: str = ""
+    ) -> None:
+        """Attach another open ``RomSession`` for cross-ROM comparison by table name."""
+        if other is self:
+            raise ValueError("Cannot compare a ROM session against itself.")
+        self.compare_session = other
+        if other is not None:
+            self.compare_bytes = None
+            self.compare_path = other.source_path
+            self.compare_label = (
+                label.strip()
+                or (other.source_path.name if other.source_path else other.definition.rom_id.xmlid)
+            )
+        else:
+            self.compare_path = None
+            self.compare_label = ""
+        self._bump_revision(clear_compare_only=True)
+
+    def find_compare_table(
+        self, table_id: str
+    ) -> tuple[RomSession, TableDef] | None:
+        """Locate the matching table in ``compare_session`` by name (exact, case-insensitive, or ID)."""
+        other = self.compare_session
+        if other is None:
+            return None
+        tbl = self.table(table_id)
+        for cand in other.definition.tables:
+            if cand.name == tbl.name:
+                return (other, cand)
+        cf = tbl.name.casefold()
+        for cand in other.definition.tables:
+            if cand.name.casefold() == cf:
+                return (other, cand)
+        by_id = other.definition.table_by_id(tbl.id)
+        if by_id is not None:
+            return (other, by_id)
+        return None
 
     def clear_compare(self) -> None:
         self.compare_bytes = None
         self.compare_path = None
+        self.compare_session = None
+        self.compare_label = ""
         self._bump_revision(clear_compare_only=True)
 
     def table(self, table_id: str) -> TableDef:
@@ -1369,6 +1444,8 @@ class RomSession:
         )
 
     def verify_checksums(self, *, source: ImageSource = "current") -> ChecksumReport | None:
+        if self.checksum_provider is not None:
+            return self.checksum_provider.verify(self._buffer(source), self.definition)
         layout = self.definition.checksum_layout
         if layout is None:
             return None
@@ -1382,10 +1459,48 @@ class RomSession:
             if mismatches:
                 raise MirrorParityError(mismatches)
         raw = bytes(self.working)
+        if recalculate_checksums and self.checksum_provider is not None:
+            return self.checksum_provider.recalculate(raw, self.definition)
         layout = self.definition.checksum_layout
         if recalculate_checksums and layout is not None:
             return recalc_rom_checksums(raw, layout)
         return raw
+
+    def mark_saved(self) -> None:
+        """Record the current working buffer as saved so ``is_dirty`` resets to ``False``."""
+        self._saved_bytes = bytes(self.working)
+
+    def save(
+        self,
+        *,
+        recalculate_checksums: bool = True,
+        verify_mirrors: bool = True,
+    ) -> Path:
+        """Atomically save working image back to ``source_path`` and clear dirty flag."""
+        if self.source_path is None:
+            raise ValueError("ROM session has no source path; use save_as().")
+        return self.save_as(
+            self.source_path,
+            recalculate_checksums=recalculate_checksums,
+            verify_mirrors=verify_mirrors,
+        )
+
+    def save_as(
+        self,
+        output_path: Path | str,
+        *,
+        recalculate_checksums: bool = True,
+        verify_mirrors: bool = True,
+    ) -> Path:
+        """Atomically write working image to ``output_path``, bind ``source_path``, and clear dirty flag."""
+        dest = self.export_file(
+            output_path,
+            recalculate_checksums=recalculate_checksums,
+            verify_mirrors=verify_mirrors,
+        )
+        self.source_path = dest.resolve()
+        self.mark_saved()
+        return dest
 
     def export_file(
         self,

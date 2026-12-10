@@ -8,6 +8,7 @@ from PySide6.QtCore import QMimeData, QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QDrag, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import (
 from tools.can_dashboard.qt_ui.icons import render_icon
 from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
 from tools.can_dashboard.rom.engine import RomSession
+from tools.can_dashboard.rom.manager import ManagedRomSession, find_matching_table
 
 ROM_TABLE_MIME_TYPE = "application/x-vq-rom-table-id"
 CAT_PATH_ROLE = Qt.ItemDataRole.UserRole + 2
@@ -139,6 +141,10 @@ class RomCalibrationTreeDock(QFrame):
 
     table_open_requested = Signal(str)
     table_revert_requested = Signal(str)
+    table_properties_requested = Signal(str)
+    table_copy_from_requested = Signal(str, str)  # (source_session_id, target_table_id)
+    session_selected = Signal(str)
+    session_close_requested = Signal(str)
     load_defs_requested = Signal()
     open_rom_requested = Signal()
     compare_rom_requested = Signal()
@@ -153,6 +159,8 @@ class RomCalibrationTreeDock(QFrame):
         self.setObjectName("RomTreeDock")
         self._theme: ThemeTokens = DARK_THEME
         self._session: RomSession | None = None
+        self._open_sessions: tuple[ManagedRomSession, ...] = ()
+        self._active_session_id: str | None = None
         self._pack_summary: str = "No definitions loaded"
         self._table_items: dict[str, QTreeWidgetItem] = {}
         self._cat_items: list[tuple[QTreeWidgetItem, str, int, list[str]]] = []
@@ -223,7 +231,25 @@ class RomCalibrationTreeDock(QFrame):
         quick.addWidget(self.export_btn, 1)
         top_v.addLayout(quick)
 
-        # Search + Mod filter button (exact matched 26px height: 24px content + 2px border).
+        # Multi-ROM active session selector (visible whenever 1+ ROMs are open).
+        self._rom_bar = QWidget(top_controls)
+        rom_bar_l = QHBoxLayout(self._rom_bar)
+        rom_bar_l.setContentsMargins(0, 0, 0, 0)
+        rom_bar_l.setSpacing(4)
+        self.rom_selector = QComboBox(self._rom_bar)
+        self.rom_selector.setFixedHeight(24)
+        self.rom_selector.setToolTip("Switch active open ROM")
+        self.rom_selector.currentIndexChanged.connect(self._on_rom_selector_changed)
+        rom_bar_l.addWidget(self.rom_selector, 1)
+        self.close_rom_btn = QPushButton("x", self._rom_bar)
+        self.close_rom_btn.setFixedSize(22, 24)
+        self.close_rom_btn.setToolTip("Close active ROM")
+        self.close_rom_btn.clicked.connect(self._on_close_rom_clicked)
+        rom_bar_l.addWidget(self.close_rom_btn)
+        self._rom_bar.hide()
+        top_v.addWidget(self._rom_bar)
+
+        # Search + User Level (1..5) + Mod filter button.
         search_row = QHBoxLayout()
         search_row.setSpacing(4)
         self.search_input = QLineEdit(top_controls)
@@ -235,6 +261,16 @@ class RomCalibrationTreeDock(QFrame):
         self.search_input.setClearButtonEnabled(True)
         self.search_input.textChanged.connect(self.rebuild_tree)
         search_row.addWidget(self.search_input, 1)
+
+        self.user_level_combo = QComboBox(top_controls)
+        self.user_level_combo.setFixedHeight(26)
+        self.user_level_combo.setFixedWidth(48)
+        self.user_level_combo.setToolTip("Max User Level filter (1 = Beginner .. 5 = Debug/All)")
+        for lvl in range(1, 6):
+            self.user_level_combo.addItem(f"L{lvl}", lvl)
+        self.user_level_combo.setCurrentIndex(4)  # L5 = show all levels by default
+        self.user_level_combo.currentIndexChanged.connect(self.rebuild_tree)
+        search_row.addWidget(self.user_level_combo)
 
         self.modified_only_btn = QPushButton("Mod", top_controls)
         self.modified_only_btn.setCheckable(True)
@@ -355,6 +391,47 @@ class RomCalibrationTreeDock(QFrame):
         self._update_id_badge_style()
         self.rebuild_tree()
 
+    def set_open_sessions(
+        self,
+        entries: tuple[ManagedRomSession, ...],
+        active_session_id: str | None,
+    ) -> None:
+        self._open_sessions = tuple(entries)
+        self._active_session_id = active_session_id
+        self.rom_selector.blockSignals(True)
+        try:
+            self.rom_selector.clear()
+            sel_idx = -1
+            for idx, entry in enumerate(self._open_sessions):
+                self.rom_selector.addItem(entry.display_title(), entry.session_id)
+                if entry.session_id == active_session_id:
+                    sel_idx = idx
+            if sel_idx >= 0:
+                self.rom_selector.setCurrentIndex(sel_idx)
+        finally:
+            self.rom_selector.blockSignals(False)
+        self._rom_bar.setVisible(len(self._open_sessions) > 0)
+        self.close_rom_btn.setEnabled(active_session_id is not None)
+
+    def _on_rom_selector_changed(self, idx: int) -> None:
+        sid = self.rom_selector.itemData(idx)
+        if isinstance(sid, str) and sid and sid != self._active_session_id:
+            self.session_selected.emit(sid)
+
+    def _on_close_rom_clicked(self) -> None:
+        if self._active_session_id:
+            self.session_close_requested.emit(self._active_session_id)
+
+    def max_user_level(self) -> int:
+        val = self.user_level_combo.currentData()
+        return int(val) if isinstance(val, int) else 5
+
+    def set_max_user_level(self, level: int) -> None:
+        clamped = max(1, min(5, int(level)))
+        idx = self.user_level_combo.findData(clamped)
+        if idx >= 0:
+            self.user_level_combo.setCurrentIndex(idx)
+
     def _sync_buttons(self) -> None:
         has_rom = self._session is not None
         self.compare_btn.setEnabled(has_rom)
@@ -450,8 +527,12 @@ class RomCalibrationTreeDock(QFrame):
         info_lines: list[str] = []
         if self._session.source_path is not None:
             info_lines.append(self._session.source_path.name)
-        if self._session.compare_bytes is not None and self._session.compare_path is not None:
-            info_lines.append(f"Compare: {self._session.compare_path.name}")
+        if self._session.has_compare:
+            cmp_lbl = (
+                self._session.compare_label
+                or (self._session.compare_path.name if self._session.compare_path else "Compare ROM")
+            )
+            info_lines.append(f"Compare: {cmp_lbl}")
         if info_lines:
             self.info_label.setText("\n".join(info_lines))
             self.info_label.setToolTip(
@@ -463,11 +544,14 @@ class RomCalibrationTreeDock(QFrame):
 
         query = self.search_input.text().strip().lower()
         mod_only = self.modified_only_btn.isChecked()
+        max_lvl = self.max_user_level()
 
         # Build a nested hierarchy by splitting category paths on " / ".
         root_node: dict = {"children": {}, "tables": []}
         for tbl in self._session.definition.tables:
             mod_n = mod_counts.get(tbl.id, 0)
+            if tbl.userlevel > max_lvl:
+                continue
             if mod_only and mod_n == 0:
                 continue
             if query and query not in tbl.name.lower() and query not in tbl.category.lower():
@@ -601,6 +685,23 @@ class RomCalibrationTreeDock(QFrame):
             "Open Parameters Group" if tbl.is_param else "Open Table",
             lambda tid=table_id: self.table_open_requested.emit(tid),
         )
+        menu.addAction(
+            "Table Properties & Raw Hex...",
+            lambda tid=table_id: self.table_properties_requested.emit(tid),
+        )
+        other_matches = [
+            entry
+            for entry in self._open_sessions
+            if entry.session is not self._session
+            and find_matching_table(tbl, entry.session.definition) is not None
+        ]
+        if other_matches:
+            copy_menu = menu.addMenu("Copy Table From Open ROM")
+            for entry in other_matches:
+                copy_menu.addAction(
+                    entry.display_title(),
+                    lambda sid=entry.session_id, tid=table_id: self.table_copy_from_requested.emit(sid, tid),
+                )
         rev_act = menu.addAction(
             "Revert Table to Stock",
             lambda tid=table_id: self.table_revert_requested.emit(tid),

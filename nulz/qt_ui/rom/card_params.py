@@ -209,6 +209,41 @@ class RomParamsWidgetCard(WidgetCardBase):
 
         diff_act = menu.addAction("ROM Diff Summary...", self._open_diff_summary)
         diff_act.setEnabled(session is not None)
+        if session is not None and self._active_tid:
+            menu.addAction(
+                "Active Parameter Properties & Raw Hex...",
+                self._open_active_properties,
+            )
+            try:
+                active_tbl = session.table(self._active_tid)
+                if active_tbl.is_1d:
+                    units_sub = menu.addMenu("Active Parameter Units")
+                    active_sc = session.active_scaling(active_tbl.id)
+                    avail = list(active_tbl.available_scalings)
+                    has_raw = any(
+                        s.expression.strip().lower() in ("", "x")
+                        and (s.units.strip().lower() == "raw" or s.name.strip().lower() == "raw")
+                        for s in avail
+                    )
+                    for idx, sc in enumerate(avail):
+                        act = units_sub.addAction(sc.units or sc.name or f"Scaling {idx + 1}")
+                        act.setCheckable(True)
+                        act.setChecked(sc == active_sc)
+                        act.triggered.connect(
+                            lambda _c=False, tid=active_tbl.id, i=idx: self._select_param_scaling(tid, i)
+                        )
+                    if not has_raw:
+                        ra = units_sub.addAction("Raw (unscaled)")
+                        ra.setCheckable(True)
+                        ra.setChecked(
+                            active_sc.expression.strip().lower() in ("", "x")
+                            and active_sc.units.strip().lower() == "raw"
+                        )
+                        ra.triggered.connect(
+                            lambda _c=False, tid=active_tbl.id: self._select_param_scaling(tid, "raw")
+                        )
+            except KeyError:
+                pass
         rev_act = menu.addAction("Revert Visible Parameters to Stock", self._revert_all_params)
         rev_act.setEnabled(session is not None)
 
@@ -218,6 +253,32 @@ class RomParamsWidgetCard(WidgetCardBase):
         opts.pop("category", None)
         self.options_updated.emit(self.spec.id, opts)
         self.rebuild_list()
+
+    def _open_active_properties(self) -> None:
+        from tools.can_dashboard.qt_ui.rom.dialogs import TablePropertiesDialog
+
+        session = self._get_session()
+        if session is None or not self._active_tid:
+            return
+        try:
+            dlg = TablePropertiesDialog(session, self._active_tid, parent=self)
+        except (KeyError, IndexError, ValueError):
+            return
+        dlg.exec()
+
+    def _select_param_scaling(self, table_id: str, selector: int | str) -> None:
+        session = self._get_session()
+        if session is None:
+            return
+        try:
+            session.set_table_scaling(table_id, selector)
+        except (KeyError, IndexError, ValueError):
+            return
+        self.sync_values_in_place(only_table_id=table_id)
+        try:
+            self._set_inspector(session.table(table_id))
+        except KeyError:
+            pass
 
     def _open_diff_summary(self) -> None:
         session = self._get_session()

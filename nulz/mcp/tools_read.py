@@ -18,7 +18,7 @@ from tools.can_dashboard.mcp.read_result import (
     read_page_schema_properties,
 )
 from tools.can_dashboard.raw_bus import parse_hex_bytes, query_replay_raw_bus
-from tools.can_dashboard.rom.ops import compute_diff_summary
+from tools.can_dashboard.rom.ops import compute_diff_summary, compute_view_matrix
 
 _VALID_STATE_SECTIONS = frozenset({
     "summary",
@@ -212,6 +212,7 @@ def _rom_summary(session) -> dict[str, Any]:
     if session is None:
         return {"loaded": False}
     rid = session.definition.rom_id
+    cs_info = session.checksum_provider_info()
     return {
         "loaded": True,
         "xmlid": rid.xmlid,
@@ -224,8 +225,15 @@ def _rom_summary(session) -> dict[str, Any]:
         "modified_bytes": session.modified_byte_count(),
         "undo_depth": int(session.undo_depth),
         "redo_depth": int(session.redo_depth),
-        "compare_loaded": session.compare_bytes is not None,
+        "compare_loaded": session.has_compare,
+        "compare_label": session.compare_label,
         "compare_path": str(session.compare_path) if session.compare_path is not None else None,
+        "is_dirty": bool(session.is_dirty),
+        "checksum_provider": (
+            {"id": cs_info[0], "name": cs_info[1], "manual_override": False}
+            if cs_info is not None
+            else {"id": None, "name": None, "manual_override": True}
+        ),
         "warnings": list(session.warnings),
     }
 
@@ -1259,7 +1267,7 @@ def register_read_tools(
                     tbl = session.table(table_id)
                 except KeyError as error:
                     raise NotFoundError(f"Unknown ROM table: {table_id!r}") from error
-                if mode in {"compare", "delta_compare"} and session.compare_bytes is None:
+                if mode in {"compare", "delta_compare"} and not session.has_compare:
                     raise ValidationError("No compare ROM is loaded for compare view mode.")
 
                 src = "stock" if mode == "stock" else ("compare" if mode == "compare" else "current")
@@ -1272,13 +1280,27 @@ def register_read_tools(
                         )
                     try:
                         mod_cells = sorted([r, c] for r, c in session.modified_cells(table_id))
-                        raw_bytes = session.read_table_raw_bytes(table_id, source=src)
                         state_name = None
                         bits_map: dict[str, bool] | None = None
-                        if tbl.is_switch:
-                            state_name, raw_bytes = session.read_switch_state(table_id, source=src)
-                        elif tbl.is_bitwise:
-                            bits_map = session.read_bitwise_state(table_id, source=src)
+                        if mode == "compare" and session.compare_session is not None:
+                            matched = session.find_compare_table(table_id)
+                            if matched is None:
+                                raise ValueError(
+                                    f"Table {tbl.name!r} not found in compare ROM "
+                                    f"{session.compare_session.definition.rom_id.xmlid}"
+                                )
+                            cmp_sess, cmp_tbl = matched
+                            raw_bytes = cmp_sess.read_table_raw_bytes(cmp_tbl.id, source="current")
+                            if cmp_tbl.is_switch:
+                                state_name, raw_bytes = cmp_sess.read_switch_state(cmp_tbl.id, source="current")
+                            elif cmp_tbl.is_bitwise:
+                                bits_map = cmp_sess.read_bitwise_state(cmp_tbl.id, source="current")
+                        else:
+                            raw_bytes = session.read_table_raw_bytes(table_id, source=src)
+                            if tbl.is_switch:
+                                state_name, raw_bytes = session.read_switch_state(table_id, source=src)
+                            elif tbl.is_bitwise:
+                                bits_map = session.read_bitwise_state(table_id, source=src)
                     except (IndexError, ValueError) as exc:
                         raise ValidationError(str(exc)) from exc
                     out: dict[str, Any] = {
@@ -1326,7 +1348,11 @@ def register_read_tools(
                     elif mode == "stock":
                         view_matrix = session.read_table_matrix_cached(table_id, source="stock")
                     elif mode == "compare":
-                        view_matrix = session.read_table_matrix_cached(table_id, source="compare")
+                        raw_cmp = compute_view_matrix(session, table_id, "compare")
+                        view_matrix = tuple(
+                            tuple(float(v) if v is not None else math.nan for v in row)
+                            for row in raw_cmp
+                        )
                     elif mode == "delta_stock":
                         cur = session.read_table_matrix_cached(table_id, source="current")
                         stk = session.read_table_matrix_cached(table_id, source="stock")
@@ -1335,11 +1361,10 @@ def register_read_tools(
                             for crow, srow in zip(cur, stk)
                         )
                     else:
-                        cur = session.read_table_matrix_cached(table_id, source="current")
-                        cmp_m = session.read_table_matrix_cached(table_id, source="compare")
+                        raw_delta = compute_view_matrix(session, table_id, "delta")
                         view_matrix = tuple(
-                            tuple(c - s for c, s in zip(crow, srow))
-                            for crow, srow in zip(cur, cmp_m)
+                            tuple(float(v) if v is not None else math.nan for v in row)
+                            for row in raw_delta
                         )
                 except (IndexError, ValueError) as exc:
                     raise ValidationError(str(exc)) from exc
@@ -1500,7 +1525,7 @@ def register_read_tools(
                 session = bridge.rom_session()
                 if session is None:
                     raise NotFoundError("No ROM image is currently loaded.")
-                if against == "compare" and session.compare_bytes is None:
+                if against == "compare" and not session.has_compare:
                     raise ValidationError("No compare ROM is loaded.")
                 diffs = compute_diff_summary(session, against=against)
                 return {

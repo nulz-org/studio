@@ -857,7 +857,13 @@ class Rom3DWidgetCard(WidgetCardBase):
         self.cmp_pill.hide()
         bar.addWidget(self.cmp_pill)
 
-        self.unit_label = QLabel("", self._toolbar_wrap)
+        self.unit_label = QPushButton("", self._toolbar_wrap)
+        self.unit_label.setObjectName("RomUnitBtn")
+        self.unit_label.setFlat(True)
+        self.unit_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.unit_label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.unit_label.setToolTip("Click to switch display units (Metric / Imperial / Raw)")
+        self.unit_label.clicked.connect(self._open_unit_menu)
         bar.addWidget(self.unit_label)
 
         self.dirty_label = QLabel("", self._toolbar_wrap)
@@ -984,6 +990,9 @@ class Rom3DWidgetCard(WidgetCardBase):
     def extra_menu_actions(self, menu: QMenu) -> None:
         menu.addAction("Edit Value...\tEnter", self.open_math_dialog)
         menu.addAction("Axis Setup...\tX", self.open_axis_dialog)
+        menu.addAction("Table Properties & Raw Hex...", self.open_properties_dialog)
+        units_menu = menu.addMenu("Display Units")
+        self._populate_unit_menu(units_menu)
         menu.addSeparator()
         menu.addAction(
             "Switch to Table View\tK" if self.surface_btn.isChecked() else "Switch to Graphic View\tK",
@@ -1417,6 +1426,113 @@ class Rom3DWidgetCard(WidgetCardBase):
         if dlg.exec() == dlg.DialogCode.Accepted:
             self._handle_edited()
 
+    def open_properties_dialog(self) -> None:
+        from tools.can_dashboard.qt_ui.rom.dialogs import TablePropertiesDialog
+
+        session = self._get_session()
+        if session is None or not self._table_id:
+            return
+        try:
+            dlg = TablePropertiesDialog(session, self._table_id, parent=self)
+        except (KeyError, IndexError, ValueError):
+            return
+        dlg.exec()
+
+    def _populate_unit_menu(self, menu: QMenu) -> None:
+        session = self._get_session()
+        if session is None or not self._table_id:
+            act = menu.addAction("(No ROM loaded)")
+            act.setEnabled(False)
+            return
+        try:
+            tbl = session.table(self._table_id)
+            active = session.active_scaling(tbl.id)
+        except KeyError:
+            return
+        avail = list(tbl.available_scalings)
+        has_raw = any(
+            s.expression.strip().lower() in ("", "x")
+            and (s.units.strip().lower() == "raw" or s.name.strip().lower() == "raw")
+            for s in avail
+        )
+        for idx, sc in enumerate(avail):
+            label = sc.units or sc.name or f"Scaling {idx + 1}"
+            if sc.name and sc.units and sc.name.lower() != sc.units.lower():
+                label = f"{sc.units} ({sc.name})"
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(sc == active)
+            act.triggered.connect(lambda _c=False, i=idx: self._select_table_scaling(i))
+        if not has_raw:
+            raw_act = menu.addAction("Raw (unscaled)")
+            raw_act.setCheckable(True)
+            raw_act.setChecked(
+                active.expression.strip().lower() in ("", "x")
+                and active.units.strip().lower() == "raw"
+            )
+            raw_act.triggered.connect(lambda _c=False: self._select_table_scaling("raw"))
+        for ax_key, ax_label, ax in (("x", "X Axis Units", tbl.x_axis), ("y", "Y Axis Units", tbl.y_axis)):
+            if ax is None:
+                continue
+            ax_avail = list(ax.available_scalings)
+            if len(ax_avail) <= 1 and ax.scaling.units.strip().lower() == "raw":
+                continue
+            ax_sub = menu.addMenu(ax_label)
+            cur_ax = session.active_axis_scaling(tbl.id, ax_key)  # type: ignore[arg-type]
+            ax_has_raw = any(
+                s.expression.strip().lower() in ("", "x")
+                and (s.units.strip().lower() == "raw" or s.name.strip().lower() == "raw")
+                for s in ax_avail
+            )
+            for idx, sc in enumerate(ax_avail):
+                act = ax_sub.addAction(sc.units or sc.name or f"Scaling {idx + 1}")
+                act.setCheckable(True)
+                act.setChecked(sc == cur_ax)
+                act.triggered.connect(
+                    lambda _c=False, a=ax_key, i=idx: self._select_axis_scaling(a, i)
+                )
+            if not ax_has_raw:
+                ra = ax_sub.addAction("Raw (unscaled)")
+                ra.setCheckable(True)
+                ra.setChecked(
+                    cur_ax.expression.strip().lower() in ("", "x")
+                    and cur_ax.units.strip().lower() == "raw"
+                )
+                ra.triggered.connect(
+                    lambda _c=False, a=ax_key: self._select_axis_scaling(a, "raw")
+                )
+
+    def _open_unit_menu(self) -> None:
+        menu = QMenu(self)
+        self._populate_unit_menu(menu)
+        menu.exec(self.unit_label.mapToGlobal(self.unit_label.rect().bottomLeft()))
+
+    def _select_table_scaling(self, selector: int | str) -> None:
+        session = self._get_session()
+        if session is None or not self._table_id:
+            return
+        try:
+            session.set_table_scaling(self._table_id, selector)
+        except (KeyError, IndexError, ValueError):
+            return
+        self._last_meta_sig = None
+        self._update_meta()
+        self.table_canvas.update()
+        self.surface_canvas.update()
+
+    def _select_axis_scaling(self, axis: str, selector: int | str) -> None:
+        session = self._get_session()
+        if session is None or not self._table_id:
+            return
+        try:
+            session.set_axis_scaling(self._table_id, axis, selector)  # type: ignore[arg-type]
+        except (KeyError, IndexError, ValueError):
+            return
+        self._last_meta_sig = None
+        self._update_meta()
+        self.table_canvas.update()
+        self.surface_canvas.update()
+
     def set_theme(self, theme: ThemeTokens) -> None:
         super().set_theme(theme)
         self._toolbar_wrap.setStyleSheet(
@@ -1461,9 +1577,13 @@ class Rom3DWidgetCard(WidgetCardBase):
         self._ensure_watched()
         session = self._get_session()
         rev = session.revision if session is not None else -1
+        cmp_sess = session.compare_session if session is not None else None
         static_sig = (
             id(session) if session is not None else 0,
             rev,
+            id(cmp_sess) if cmp_sess is not None else 0,
+            cmp_sess.revision if cmp_sess is not None else -1,
+            id(session.compare_bytes) if (session is not None and session.compare_bytes is not None) else 0,
             self.stack.currentIndex(),
             self._table_id,
             ctx.theme.name,

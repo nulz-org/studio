@@ -2127,5 +2127,405 @@ class DefinitionManagerTest(unittest.TestCase):
             )
 
 
+class TestStep0A2MultiRomAndChecksums(unittest.TestCase):
+    """Reference-vector checksum providers, RomSessionManager, cross-ROM compare/copy, and Save/Save As."""
+
+    def test_pluggable_checksum_providers_reference_vectors(self) -> None:
+        import struct
+        from tools.can_dashboard.rom.checksums import (
+            SUBARU_16BIT_MAGIC,
+            SUBARU_32BIT_MAGIC,
+            default_checksum_registry,
+            recalculate_rom_definition_checksums,
+            resolve_checksum_provider,
+            verify_rom_definition_checksums,
+        )
+        from tools.can_dashboard.rom.defs import XmlChecksumDef
+
+        reg = default_checksum_registry()
+        pids = [p.provider_id for p in reg.providers()]
+        self.assertIn("hitachi-sh705x", pids)
+        self.assertIn("nissan-std", pids)
+        self.assertIn("subaru-32bit-denso", pids)
+        self.assertIn("subaru-16bit", pids)
+
+        # 1. Nissan std (inclusive byte end: 0x00..0x3F, sumloc=0x30, xorloc=0x34).
+        n_std_def = RomDefinition(
+            rom_id=RomIdDef("NSTD", 0, "NSTD", file_size=0x40),
+            checksum_layout=None,
+            tables=(),
+            xml_checksums=(
+                XmlChecksumDef(
+                    type="std", start=0x00, end=0x3F, sum_loc=0x30, xor_loc=0x34
+                ),
+            ),
+        )
+        p_std = resolve_checksum_provider(n_std_def)
+        self.assertIsNotNone(p_std)
+        assert p_std is not None
+        self.assertEqual(p_std.provider_id, "nissan-std")
+        buf = bytearray(b"NSTD" + bytes(range(0x3C)))
+        fixed = recalculate_rom_definition_checksums(bytes(buf), n_std_def)
+        rep = verify_rom_definition_checksums(fixed, n_std_def)
+        self.assertIsNotNone(rep)
+        assert rep is not None
+        self.assertTrue(rep.valid)
+        self.assertEqual(rep.provider_id, "nissan-std")
+        # Corrupt one covered word -> verify fails.
+        corrupt = bytearray(fixed)
+        corrupt[0x08] ^= 0xFF
+        bad_rep = verify_rom_definition_checksums(bytes(corrupt), n_std_def)
+        self.assertIsNotNone(bad_rep)
+        assert bad_rep is not None
+        self.assertFalse(bad_rep.valid)
+        re_fixed = recalculate_rom_definition_checksums(bytes(corrupt), n_std_def)
+        re_rep = verify_rom_definition_checksums(re_fixed, n_std_def)
+        self.assertIsNotNone(re_rep)
+        assert re_rep is not None
+        self.assertTrue(re_rep.valid)
+
+        # 2. Nissan alt (inclusive 16-bit halfword end: 0x04..0x1A covers bytes [0x04, 0x1C)).
+        n_alt_def = RomDefinition(
+            rom_id=RomIdDef("NALT", 0, "NALT", file_size=0x20),
+            checksum_layout=None,
+            tables=(),
+            xml_checksums=(
+                XmlChecksumDef(
+                    type="alt", start=0x04, end=0x1A, sum_loc=0x10, xor_loc=0x14
+                ),
+            ),
+        )
+        alt_buf = bytearray(range(0x20))
+        alt_fixed = recalculate_rom_definition_checksums(bytes(alt_buf), n_alt_def)
+        alt_rep = verify_rom_definition_checksums(alt_fixed, n_alt_def)
+        self.assertIsNotNone(alt_rep)
+        assert alt_rep is not None
+        self.assertTrue(alt_rep.valid)
+        # Flipping byte 0x1B (second byte of halfword 0x1A) must invalidate checksum.
+        alt_bad = bytearray(alt_fixed)
+        alt_bad[0x1B] ^= 0x01
+        alt_bad_rep = verify_rom_definition_checksums(bytes(alt_bad), n_alt_def)
+        self.assertIsNotNone(alt_bad_rep)
+        assert alt_bad_rep is not None
+        self.assertFalse(alt_bad_rep.valid)
+
+        # 3. Nissan alt2 (start=0x8204, end=0x2001F skips 0x20000 word).
+        n_alt2_def = RomDefinition(
+            rom_id=RomIdDef("NALT2", 0, "NALT2", file_size=0x20020),
+            checksum_layout=None,
+            tables=(),
+            xml_checksums=(
+                XmlChecksumDef(
+                    type="alt2",
+                    start=0x8204,
+                    end=0x2001F,
+                    sum_loc=0x96DC,
+                    xor_loc=0x96D4,
+                ),
+            ),
+        )
+        alt2_buf = bytearray(0x20020)
+        struct.pack_into(">I", alt2_buf, 0x8204, 0x12345678)
+        struct.pack_into(">I", alt2_buf, 0x20000, 0xCAFEBABE)
+        alt2_fixed = recalculate_rom_definition_checksums(bytes(alt2_buf), n_alt2_def)
+        alt2_rep = verify_rom_definition_checksums(alt2_fixed, n_alt2_def)
+        self.assertIsNotNone(alt2_rep)
+        assert alt2_rep is not None
+        self.assertTrue(alt2_rep.valid)
+        # Changing excluded 0x20000 word keeps alt2 checksum valid.
+        alt2_skip = bytearray(alt2_fixed)
+        struct.pack_into(">I", alt2_skip, 0x20000, 0xDEADBEEF)
+        alt2_skip_rep = verify_rom_definition_checksums(bytes(alt2_skip), n_alt2_def)
+        self.assertIsNotNone(alt2_skip_rep)
+        assert alt2_skip_rep is not None
+        self.assertTrue(alt2_skip_rep.valid)
+        # Changing covered 0x8204 word invalidates alt2 checksum.
+        alt2_bad = bytearray(alt2_fixed)
+        alt2_bad[0x8204] ^= 0x01
+        alt2_bad_rep = verify_rom_definition_checksums(bytes(alt2_bad), n_alt2_def)
+        self.assertIsNotNone(alt2_bad_rep)
+        assert alt2_bad_rep is not None
+        self.assertFalse(alt2_bad_rep.valid)
+
+        # 4. Subaru 32-bit Denso (explicit region AND 12-byte descriptor table).
+        sub32_def = RomDefinition(
+            rom_id=RomIdDef("SUB32", 0, "SUB32", file_size=0x40),
+            checksum_layout=None,
+            tables=(),
+            xml_checksums=(
+                XmlChecksumDef(type="subarudbw", start=0x00, end=0x1F, sum_loc=0x1C),
+            ),
+        )
+        p_s32 = resolve_checksum_provider(sub32_def)
+        self.assertIsNotNone(p_s32)
+        assert p_s32 is not None
+        self.assertEqual(p_s32.provider_id, "subaru-32bit-denso")
+        s32_buf = bytearray(0x40)
+        for off in range(0, 0x1C, 4):
+            struct.pack_into(">I", s32_buf, off, 0x01020304 + off)
+        s32_fixed = recalculate_rom_definition_checksums(bytes(s32_buf), sub32_def)
+        s32_rep = verify_rom_definition_checksums(s32_fixed, sub32_def)
+        self.assertIsNotNone(s32_rep)
+        assert s32_rep is not None
+        self.assertTrue(s32_rep.valid)
+        # Verify exact 32-bit modular sum equals SUBARU_32BIT_MAGIC.
+        total32 = sum(struct.unpack_from(">8I", s32_fixed, 0)) & 0xFFFFFFFF
+        self.assertEqual(total32, SUBARU_32BIT_MAGIC)
+        s32_bad = bytearray(s32_fixed)
+        s32_bad[0x04] ^= 0x80
+        s32_bad_rep = verify_rom_definition_checksums(bytes(s32_bad), sub32_def)
+        self.assertIsNotNone(s32_bad_rep)
+        assert s32_bad_rep is not None
+        self.assertFalse(s32_bad_rep.valid)
+
+        # Subaru 32-bit descriptor table with two (start, end, checksum) entries.
+        sub32_tbl_def = RomDefinition(
+            rom_id=RomIdDef("SUB32T", 0, "SUB32T", file_size=0x80),
+            checksum_layout=None,
+            tables=(),
+            xml_checksums=(XmlChecksumDef(type="subaru-32bit-denso", extra=(("table_addr", "0x40"),)),),
+        )
+        tbuf = bytearray(0x80)
+        struct.pack_into(">I", tbuf, 0x00, 0x11223344)
+        struct.pack_into(">I", tbuf, 0x20, 0x55667788)
+        # Entry 0: [0x00, 0x1F] -> checksum @ 0x48; Entry 1: [0x20, 0x3F] -> checksum @ 0x54; terminator 0xFFFFFFFF
+        struct.pack_into(">III", tbuf, 0x40, 0x00, 0x1F, 0)
+        struct.pack_into(">III", tbuf, 0x4C, 0x20, 0x3F, 0)
+        struct.pack_into(">III", tbuf, 0x58, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF)
+        tfixed = recalculate_rom_definition_checksums(bytes(tbuf), sub32_tbl_def)
+        trep = verify_rom_definition_checksums(tfixed, sub32_tbl_def)
+        self.assertIsNotNone(trep)
+        assert trep is not None
+        self.assertTrue(trep.valid)
+        self.assertEqual(len(trep.domains), 2)
+        tbad = bytearray(tfixed)
+        tbad[0x24] ^= 0x04
+        tbad_rep = verify_rom_definition_checksums(bytes(tbad), sub32_tbl_def)
+        self.assertIsNotNone(tbad_rep)
+        assert tbad_rep is not None
+        self.assertFalse(tbad_rep.valid)
+
+        # 5. Subaru 16-bit (sum of uint16 BE == 0x5AA5).
+        sub16_def = RomDefinition(
+            rom_id=RomIdDef("SUB16", 0, "SUB16", file_size=0x20),
+            checksum_layout=None,
+            tables=(),
+            xml_checksums=(
+                XmlChecksumDef(type="subaru-16bit", start=0x00, end=0x1F, sum_loc=0x1E),
+            ),
+        )
+        s16_buf = bytearray(range(0x20))
+        s16_fixed = recalculate_rom_definition_checksums(bytes(s16_buf), sub16_def)
+        s16_rep = verify_rom_definition_checksums(s16_fixed, sub16_def)
+        self.assertIsNotNone(s16_rep)
+        assert s16_rep is not None
+        self.assertTrue(s16_rep.valid)
+        total16 = sum(struct.unpack_from(">16H", s16_fixed, 0)) & 0xFFFF
+        self.assertEqual(total16, SUBARU_16BIT_MAGIC)
+        s16_bad = bytearray(s16_fixed)
+        s16_bad[0x02] ^= 0x10
+        s16_bad_rep = verify_rom_definition_checksums(bytes(s16_bad), sub16_def)
+        self.assertIsNotNone(s16_bad_rep)
+        assert s16_bad_rep is not None
+        self.assertFalse(s16_bad_rep.valid)
+
+        # 6. Unregistered ROM: clear non-blocking manual-override warning + successful export.
+        no_cs_def = RomDefinition(
+            rom_id=RomIdDef("NOCS", 0, "NOCS", file_size=0x20),
+            checksum_layout=None,
+            tables=(),
+        )
+        self.assertIsNone(resolve_checksum_provider(no_cs_def))
+        no_cs_sess = RomSession(no_cs_def, b"NOCS" + b"\x00" * 0x1C)
+        self.assertFalse(no_cs_sess.has_checksum_provider)
+        self.assertIsNone(no_cs_sess.checksum_provider_info())
+        self.assertTrue(any("manual-override" in w.lower() for w in no_cs_sess.warnings))
+        self.assertIsNone(no_cs_sess.verify_checksums())
+        exported = no_cs_sess.export_bytes(recalculate_checksums=True)
+        self.assertEqual(exported, bytes(no_cs_sess.working))
+
+    def test_rom_session_manager_cross_rom_compare_copy_and_save(self) -> None:
+        from tools.can_dashboard.rom.manager import RomSessionManager
+        from tools.can_dashboard.rom.ops import compute_diff_summary, compute_view_matrix
+
+        sc_a = ScalingDef(name="deg", units="deg", expression="x", to_raw="x", format="%.1f")
+        sc_b = ScalingDef(name="deg_half", units="deg", expression="x*0.5", to_raw="x*2", format="%.1f")
+        sc_rpm = ScalingDef(name="rpm", units="RPM", expression="x*50", to_raw="x/50", format="%.0f")
+        sc_kpa = ScalingDef(name="kpa", units="kPa", expression="x", to_raw="x", format="%.1f")
+        sc_psi = ScalingDef(name="psi", units="psi", expression="x*0.145038", to_raw="x/0.145038", format="%.2f")
+
+        def_a = RomDefinition(
+            rom_id=RomIdDef("ROMA", 0, "ROMA", file_size=0x80),
+            checksum_layout=None,
+            tables=(
+                TableDef(
+                    id="a_ign", type="3D", name="Main Ignition", category="Ignition",
+                    description="", address=0x10, storage_type="uint8", endian="big",
+                    size_x=2, size_y=2, scaling=sc_a, scalings=(sc_a,),
+                ),
+                TableDef(
+                    id="a_idle", type="2D", name="Idle Target", category="Idle",
+                    description="", address=0x20, storage_type="uint8", endian="big",
+                    size_x=3, size_y=1, scaling=sc_rpm, scalings=(sc_rpm,),
+                    x_axis=AxisDef(
+                        name="Coolant", kind="rom", length=3, address=0x28,
+                        storage_type="uint8", endian="big", scaling=sc_a, static_values=(), scalings=(sc_a,),
+                    ),
+                ),
+                TableDef(
+                    id="a_boost", type="3D", name="Boost Target", category="Boost",
+                    description="", address=0x30, storage_type="uint8", endian="big",
+                    size_x=3, size_y=3, scaling=sc_kpa, scalings=(sc_kpa, sc_psi),
+                ),
+                TableDef(
+                    id="a_sw", type="Switch", name="Cruise Switch", category="Switches",
+                    description="", address=0x40, storage_type="uint8", endian="big",
+                    size_x=1, size_y=1,
+                    states=(SwitchStateDef("Off", b"\x00"), SwitchStateDef("On", b"\x01")),
+                ),
+                TableDef(
+                    id="a_bw", type="BitwiseSwitch", name="DTC Mask", category="DTC",
+                    description="", address=0x44, storage_type="uint8", endian="big",
+                    size_x=1, size_y=1,
+                    bits=(BitDef("P0001", 0), BitDef("P0002", 1)),
+                ),
+            ),
+        )
+        # ROM_B has DIFFERENT addresses, DIFFERENT table IDs, and DIFFERENT scaling (x*0.5)!
+        def_b = RomDefinition(
+            rom_id=RomIdDef("ROMB", 0, "ROMB", file_size=0x80),
+            checksum_layout=None,
+            tables=(
+                TableDef(
+                    id="b_ign_reloc", type="3D", name="Main Ignition", category="Ignition",
+                    description="", address=0x50, storage_type="uint8", endian="big",
+                    size_x=2, size_y=2, scaling=sc_b, scalings=(sc_b,),
+                ),
+                TableDef(
+                    id="b_idle_reloc", type="2D", name="Idle Target", category="Idle",
+                    description="", address=0x58, storage_type="uint8", endian="big",
+                    size_x=3, size_y=1, scaling=sc_rpm, scalings=(sc_rpm,),
+                    x_axis=AxisDef(
+                        name="Coolant", kind="rom", length=3, address=0x60,
+                        storage_type="uint8", endian="big", scaling=sc_a, static_values=(), scalings=(sc_a,),
+                    ),
+                ),
+                TableDef(
+                    id="b_boost_small", type="3D", name="Boost Target", category="Boost",
+                    description="", address=0x68, storage_type="uint8", endian="big",
+                    size_x=2, size_y=2, scaling=sc_kpa, scalings=(sc_kpa,),
+                ),
+                TableDef(
+                    id="b_sw_reloc", type="Switch", name="Cruise Switch", category="Switches",
+                    description="", address=0x70, storage_type="uint8", endian="big",
+                    size_x=1, size_y=1,
+                    states=(SwitchStateDef("Off", b"\x00"), SwitchStateDef("On", b"\x01")),
+                ),
+                TableDef(
+                    id="b_bw_reloc", type="BitwiseSwitch", name="DTC Mask", category="DTC",
+                    description="", address=0x74, storage_type="uint8", endian="big",
+                    size_x=1, size_y=1,
+                    bits=(BitDef("P0001", 0), BitDef("P0002", 1)),
+                ),
+            ),
+        )
+        pack = RomDefinitionPack(schema_version="1", roms=(def_a, def_b), source_path=None)
+
+        buf_a = bytearray(0x80)
+        buf_a[0:4] = b"ROMA"
+        buf_a[0x10:0x14] = bytes([10, 12, 14, 16])  # Main Ignition: 10,12,14,16 deg
+        buf_a[0x20:0x23] = bytes([14, 16, 18])      # Idle Target: 700, 800, 900 RPM
+        buf_a[0x28:0x2B] = bytes([20, 50, 80])      # X axis
+        buf_a[0x30:0x39] = bytes([100] * 9)         # Boost 3x3
+        buf_a[0x40] = 0x00                          # Switch Off
+        buf_a[0x44] = 0x01                          # P0001=True, P0002=False
+
+        buf_b = bytearray(0x80)
+        buf_b[0:4] = b"ROMB"
+        buf_b[0x50:0x54] = bytes([24, 28, 32, 36])  # x*0.5 => 12,14,16,18 deg (+2 deg vs ROMA)
+        buf_b[0x58:0x5B] = bytes([16, 18, 20])      # Idle Target: 800, 900, 1000 RPM
+        buf_b[0x60:0x63] = bytes([25, 55, 85])      # X axis
+        buf_b[0x68:0x6C] = bytes([120, 125, 130, 135])  # Boost 2x2
+        buf_b[0x70] = 0x01                          # Switch On
+        buf_b[0x74] = 0x02                          # P0001=False, P0002=True
+
+        with tempfile.TemporaryDirectory() as td:
+            p_a = Path(td) / "rom_a.bin"
+            p_b = Path(td) / "rom_b.bin"
+            p_a.write_bytes(bytes(buf_a))
+            p_b.write_bytes(bytes(buf_b))
+
+            mgr = RomSessionManager()
+            sid_a, sess_a = mgr.open_image(p_a, pack, activate=True)
+            sid_b, sess_b = mgr.open_image(p_b, pack, activate=True)
+            self.assertEqual(len(mgr), 2)
+            self.assertIs(mgr.active_session, sess_b)
+            mgr.set_active(sid_a)
+            self.assertIs(mgr.active_session, sess_a)
+
+            # Cross-ROM compare by table name across different ROM IDs & scalings.
+            mgr.set_compare_session(sid_a, sid_b)
+            self.assertTrue(sess_a.has_compare)
+            cmp_view = compute_view_matrix(sess_a, "a_ign", "compare")
+            self.assertEqual(cmp_view, [[12.0, 14.0], [16.0, 18.0]])
+            delta_view = compute_view_matrix(sess_a, "a_ign", "delta")
+            self.assertEqual(delta_view, [[-2.0, -2.0], [-2.0, -2.0]])
+
+            diffs = compute_diff_summary(sess_a, against="compare")
+            diff_names = {d.name for d in diffs}
+            self.assertIn("Main Ignition", diff_names)
+            self.assertIn("Idle Target", diff_names)
+            self.assertIn("Cruise Switch", diff_names)
+            self.assertIn("DTC Mask", diff_names)
+
+            # Cross-ROM copy: 3D (different scaling), 2D (+ X axis), Switch, BitwiseSwitch, mismatched shape.
+            res_3d = mgr.copy_table(sid_b, sid_a, "b_ign_reloc")
+            self.assertEqual(res_3d.cells_copied, 4)
+            self.assertEqual(sess_a.read_table_matrix("a_ign"), [[12.0, 14.0], [16.0, 18.0]])
+
+            res_2d = mgr.copy_table(sid_b, sid_a, "b_idle_reloc", copy_axes=True)
+            self.assertEqual(res_2d.cells_copied, 3)
+            self.assertEqual(res_2d.axes_copied, ("x",))
+            self.assertEqual(sess_a.read_axis_values("a_idle", "x"), [25.0, 55.0, 85.0])
+
+            res_sw = mgr.copy_table(sid_b, sid_a, "b_sw_reloc")
+            self.assertEqual(res_sw.cells_copied, 1)
+            self.assertEqual(sess_a.read_switch_state("a_sw")[0], "On")
+
+            res_bw = mgr.copy_table(sid_b, sid_a, "b_bw_reloc")
+            self.assertEqual(res_bw.cells_copied, 2)
+            self.assertEqual(sess_a.read_bitwise_state("a_bw"), {"P0001": False, "P0002": True})
+
+            res_boost = mgr.copy_table(sid_b, sid_a, "b_boost_small")
+            self.assertEqual(res_boost.cells_copied, 4)
+            self.assertTrue(any("shape mismatch" in w.lower() for w in res_boost.warnings))
+
+            # Atomic Save & Save As + is_dirty lifecycle.
+            self.assertTrue(sess_a.is_dirty)
+            self.assertEqual(len(mgr.dirty_sessions()), 1)
+            saved_p = sess_a.save()
+            self.assertEqual(saved_p, p_a)
+            self.assertFalse(sess_a.is_dirty)
+            self.assertEqual(p_a.read_bytes(), bytes(sess_a.working))
+
+            sess_a.write_table_cells("a_ign", {(0, 0): 20.0})
+            self.assertTrue(sess_a.is_dirty)
+            sess_a.undo()
+            self.assertFalse(sess_a.is_dirty)
+
+            p_a_copy = Path(td) / "rom_a_v2.bin"
+            sess_a.write_table_cells("a_ign", {(0, 0): 22.0})
+            out_v2 = sess_a.save_as(p_a_copy)
+            self.assertEqual(out_v2.resolve(), p_a_copy.resolve())
+            self.assertEqual(sess_a.source_path, p_a_copy.resolve())
+            self.assertFalse(sess_a.is_dirty)
+            self.assertEqual(p_a_copy.read_bytes()[0x10], 22)
+
+            # Closing compare session automatically detaches compare link on ROM_A.
+            mgr.close_session(sid_b)
+            self.assertFalse(sess_a.has_compare)
+            self.assertEqual(len(mgr), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

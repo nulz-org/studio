@@ -857,3 +857,244 @@ def test_rom_ui_hardening_empty_switch_unknown_combo_hex_axis_and_checksum_btn(
         assert psess_b.working[0x10] == 200
     finally:
         window.shutdown()
+
+
+def test_qt_step0a2_multi_rom_ux_parity(qt_app, tmp_path, monkeypatch):
+    """Verify multi-ROM session switcher, cross-ROM compare/copy, tree filters, properties/hex, unit switchers, and unsaved close guard."""
+    from PySide6.QtGui import QCloseEvent
+    from PySide6.QtWidgets import QMessageBox
+    from tools.can_dashboard.qt_ui.rom.dialogs import RomDiffSummaryDialog, RomInfoDialog, TablePropertiesDialog
+    from tools.can_dashboard.qt_ui.rom.plugin import RomWorkbenchPlugin
+
+    pack_xml = tmp_path / "multi_rom.xml"
+    pack_xml.write_text(
+        """<roms>
+          <rom>
+            <romid>
+              <xmlid>MRA1</xmlid>
+              <internalidaddress>0</internalidaddress>
+              <internalidstring>MRA1</internalidstring>
+            </romid>
+            <table name="Main Ignition" type="3D" category="Ignition" userlevel="1" storageaddress="0x10" storagetype="uint8" sizex="2" sizey="2">
+              <scaling name="deg" units="deg" expression="x" to_byte="x" format="%.1f"/>
+              <scaling name="deg_x2" units="half-deg" expression="x*2" to_byte="x/2" format="%.1f"/>
+              <table name="X" type="X Axis" storageaddress="0x18" storagetype="uint8" sizex="2">
+                <scaling name="rpm" units="RPM" expression="x*100" to_byte="x/100" format="%.0f"/>
+              </table>
+              <table name="Y" type="Y Axis" storageaddress="0x1A" storagetype="uint8" sizey="2">
+                <scaling name="load" units="kPa" expression="x" to_byte="x" format="%.0f"/>
+                <scaling name="load_psi" units="psi" expression="x*0.145" to_byte="x/0.145" format="%.2f"/>
+              </table>
+            </table>
+            <table name="Idle Curve" type="2D" category="Idle" userlevel="3" storageaddress="0x20" storagetype="uint8" sizex="3">
+              <scaling name="rpm" units="RPM" expression="x*50" to_byte="x/50" format="%.0f"/>
+              <scaling name="krpm" units="kRPM" expression="x*0.05" to_byte="x/0.05" format="%.2f"/>
+              <table name="X" type="X Axis" storageaddress="0x24" storagetype="uint8" sizex="3">
+                <scaling name="temp_c" units="C" expression="x" to_byte="x" format="%.0f"/>
+              </table>
+            </table>
+            <table name="Boost Limit" type="1D" category="Limits" userlevel="5" storageaddress="0x2C" storagetype="uint8">
+              <scaling name="kpa" units="kPa" expression="x" to_byte="x" format="%.1f"/>
+              <scaling name="psi" units="psi" expression="x*0.145" to_byte="x/0.145" format="%.2f"/>
+            </table>
+          </rom>
+          <rom>
+            <romid>
+              <xmlid>MRB2</xmlid>
+              <internalidaddress>0</internalidaddress>
+              <internalidstring>MRB2</internalidstring>
+            </romid>
+            <table name="Main Ignition" type="3D" category="Ignition" userlevel="1" storageaddress="0x40" storagetype="uint8" sizex="2" sizey="2">
+              <scaling name="deg_half" units="deg" expression="x*0.5" to_byte="x*2" format="%.1f"/>
+              <table name="X" type="X Axis" storageaddress="0x48" storagetype="uint8" sizex="2">
+                <scaling name="rpm" units="RPM" expression="x*100" to_byte="x/100" format="%.0f"/>
+              </table>
+              <table name="Y" type="Y Axis" storageaddress="0x4A" storagetype="uint8" sizey="2">
+                <scaling name="load" units="kPa" expression="x" to_byte="x" format="%.0f"/>
+              </table>
+            </table>
+            <table name="Idle Curve" type="2D" category="Idle" userlevel="3" storageaddress="0x50" storagetype="uint8" sizex="3">
+              <scaling name="rpm" units="RPM" expression="x*50" to_byte="x/50" format="%.0f"/>
+              <table name="X" type="X Axis" storageaddress="0x54" storagetype="uint8" sizex="3">
+                <scaling name="temp_c" units="C" expression="x" to_byte="x" format="%.0f"/>
+              </table>
+            </table>
+            <table name="Boost Limit" type="1D" category="Limits" userlevel="5" storageaddress="0x5C" storagetype="uint8">
+              <scaling name="kpa" units="kPa" expression="x" to_byte="x" format="%.1f"/>
+            </table>
+          </rom>
+        </roms>""",
+        encoding="utf-8",
+    )
+    bin_a = tmp_path / "mra1.bin"
+    bin_b = tmp_path / "mrb2.bin"
+    buf_a = bytearray(0x80)
+    buf_a[0:4] = b"MRA1"
+    buf_a[0x10:0x14] = bytes([10, 12, 14, 16])
+    buf_a[0x18:0x1A] = bytes([10, 20])
+    buf_a[0x1A:0x1C] = bytes([50, 100])
+    buf_a[0x20:0x23] = bytes([14, 16, 18])
+    buf_a[0x24:0x27] = bytes([20, 60, 90])
+    buf_a[0x2C] = 100
+    bin_a.write_bytes(bytes(buf_a))
+
+    buf_b = bytearray(0x80)
+    buf_b[0:4] = b"MRB2"
+    buf_b[0x40:0x44] = bytes([26, 30, 34, 38])  # x*0.5 -> 13, 15, 17, 19 deg
+    buf_b[0x48:0x4A] = bytes([10, 20])
+    buf_b[0x4A:0x4C] = bytes([50, 100])
+    buf_b[0x50:0x53] = bytes([18, 20, 22])
+    buf_b[0x54:0x57] = bytes([25, 65, 95])
+    buf_b[0x5C] = 150
+    bin_b.write_bytes(bytes(buf_b))
+
+    plan = cli.parse_cli(
+        ["--demo", "--no-auto-connect", "--no-log-file", "--settings", str(tmp_path / "settings.json")]
+    )
+    assert isinstance(plan, cli.LaunchDashboard)
+    window = DashboardMainWindow(plan)
+    try:
+        plugin: RomWorkbenchPlugin = install_rom_plugin(window)
+        plugin.load_definition_pack(pack_xml, persist=False, replace_sources=True)
+        sess_a = plugin.open_rom(bin_a, persist=False, interactive=False)
+        sid_a = plugin.session_manager.active_session_id
+        sess_b = plugin.open_rom(bin_b, persist=False, interactive=False)
+        sid_b = plugin.session_manager.active_session_id
+        assert sid_a is not None and sid_b is not None and sid_a != sid_b
+        assert len(plugin.session_manager) == 2
+        assert plugin.tree_dock.rom_selector.count() == 2
+
+        # Switch active ROM via tree_dock rom_selector.
+        idx_a = plugin.tree_dock.rom_selector.findData(sid_a)
+        assert idx_a >= 0
+        plugin.tree_dock.rom_selector.setCurrentIndex(idx_a)
+        qt_app.processEvents()
+        assert plugin.session is sess_a
+        assert plugin.tree_dock.rom_id_badge.text() == "MRA1"
+
+        # User Level filter (L1 hides L3 and L5; L3 shows L1+L3; L5 shows all).
+        ign_a = sess_a.definition.table_by_name("Main Ignition")
+        idle_a = sess_a.definition.table_by_name("Idle Curve")
+        boost_a = sess_a.definition.table_by_name("Boost Limit")
+        assert ign_a is not None and idle_a is not None and boost_a is not None
+
+        plugin.tree_dock.set_max_user_level(1)
+        assert ign_a.id in plugin.tree_dock._table_items
+        assert idle_a.id not in plugin.tree_dock._table_items
+        assert boost_a.id not in plugin.tree_dock._table_items
+        plugin.tree_dock.set_max_user_level(5)
+        assert boost_a.id in plugin.tree_dock._table_items
+
+        # Cross-ROM compare against open ROM B + Diff Summary dialog.
+        plugin.compare_with_open_rom(sid_b)
+        assert sess_a.has_compare
+        plugin.set_compare_view("delta")
+        diff_dlg = RomDiffSummaryDialog(sess_a, parent=window)
+        assert diff_dlg.against_combo.count() == 2
+        diff_dlg.against_combo.setCurrentIndex(1)
+        assert diff_dlg.table.rowCount() >= 3
+        diff_dlg.close()
+
+        # Cross-ROM copy of Main Ignition from MRB2 into MRA1 (different address & scaling).
+        copy_res = plugin.copy_table_from_open_rom(sid_b, ign_a.id)
+        assert copy_res.cells_copied == 4
+        assert sess_a.read_table_matrix(ign_a.id) == [[13.0, 15.0], [17.0, 19.0]]
+        assert sess_a.is_dirty
+        assert plugin.tree_dock.rom_selector.itemText(idx_a).endswith("*")
+
+        # Modified Only filter shows only modified tables.
+        plugin.tree_dock.modified_only_btn.setChecked(True)
+        assert ign_a.id in plugin.tree_dock._table_items
+        assert idle_a.id not in plugin.tree_dock._table_items
+        plugin.tree_dock.modified_only_btn.setChecked(False)
+
+        # Table Properties & Raw Hex inspector (including modified '*' marker and compare source).
+        from PySide6.QtWidgets import QLabel
+
+        prop_dlg = TablePropertiesDialog(sess_a, ign_a.id, parent=window)
+        assert any("0x000010" in lbl.text() for lbl in prop_dlg.findChildren(QLabel))
+        assert "*" in prop_dlg.hex_view.toPlainText()
+        cmp_src_idx = prop_dlg.source_combo.findData("compare")
+        assert cmp_src_idx >= 0
+        prop_dlg.source_combo.setCurrentIndex(cmp_src_idx)
+        assert "000040" in prop_dlg.hex_view.toPlainText()
+        prop_dlg.close()
+
+        # RomInfoDialog shows clear manual-override warning when no checksum provider is bound.
+        info_dlg = RomInfoDialog(sess_a, parent=window)
+        assert not info_dlg.verify_btn.isEnabled()
+        assert "manual override" in info_dlg.cs_status.text().lower()
+        info_dlg.close()
+
+        # Per-table unit switchers on 3D, 2D, and 1D Params cards (Metric / Imperial / Raw).
+        s3 = plugin.open_table_widget(ign_a.id, force_new=True)
+        s2 = plugin.open_table_widget(idle_a.id, force_new=True)
+        sp = plugin.open_params_widget(force_new=True)
+        assert s3 is not None and s2 is not None and sp is not None
+        qt_app.processEvents()
+        c3 = window.workspace_area.canvas._cards[s3.id]
+        c2 = window.workspace_area.canvas._cards[s2.id]
+        cp = window.workspace_area.canvas._cards[sp.id]
+        assert isinstance(c3, Rom3DWidgetCard)
+        assert isinstance(c2, Rom2DWidgetCard)
+        assert isinstance(cp, RomParamsWidgetCard)
+
+        c3._select_table_scaling(1)
+        assert c3.unit_label.text() == "half-deg"
+        c3._select_table_scaling("raw")
+        assert c3.unit_label.text() == "raw"
+
+        c2._select_table_scaling(1)
+        assert c2.unit_label.text() == "kRPM"
+        c2._select_table_scaling("raw")
+        assert c2.unit_label.text() == "raw"
+
+        cp._select_param_scaling(boost_a.id, 1)
+        assert cp._row_refs[boost_a.id]["unit_lbl"].text() == "psi"
+        cp._select_param_scaling(boost_a.id, "raw")
+        assert cp._row_refs[boost_a.id]["unit_lbl"].text() == "raw"
+
+        # Unsaved-changes close guard: Cancel -> blocks close; Save -> saves & closes; Discard -> allows window close.
+        window.reset_clean_session_baseline(window.workspace)
+        def _fake_msgbox(choice: QMessageBox.StandardButton):
+            def _exec(self_box):
+                btn = self_box.button(choice)
+                if btn is None:
+                    # Fallback for non-standard accept button (e.g. manual-override Save dialog).
+                    for b in self_box.buttons():
+                        if self_box.buttonRole(b) == QMessageBox.ButtonRole.AcceptRole:
+                            btn = b
+                            break
+                if btn is not None:
+                    btn.click()
+                return 0
+            return _exec
+
+        monkeypatch.setattr(QMessageBox, "exec", _fake_msgbox(QMessageBox.StandardButton.Cancel))
+        assert plugin.close_rom(sid_a, interactive=True) is False
+        assert len(plugin.session_manager) == 2
+
+        ev_cancel = QCloseEvent()
+        window.closeEvent(ev_cancel)
+        assert not ev_cancel.isAccepted()
+        assert not window.closed
+
+        # Save on ROM close writes modified bytes to bin_a and closes ROM A.
+        monkeypatch.setattr(QMessageBox, "exec", _fake_msgbox(QMessageBox.StandardButton.Save))
+        assert plugin.close_rom(sid_a, interactive=True) is True
+        assert len(plugin.session_manager) == 1
+        assert bin_a.read_bytes()[0x10:0x14] == bytes([13, 15, 17, 19])
+
+        # Edit remaining ROM B, then Discard on window close -> window closes without overwriting bin_b.
+        ign_b = sess_b.definition.table_by_name("Main Ignition")
+        assert ign_b is not None
+        sess_b.write_table_cells(ign_b.id, {(0, 0): 40.0})
+        assert sess_b.is_dirty
+        monkeypatch.setattr(QMessageBox, "exec", _fake_msgbox(QMessageBox.StandardButton.Discard))
+        ev_discard = QCloseEvent()
+        window.closeEvent(ev_discard)
+        assert ev_discard.isAccepted()
+        assert window.closed
+        assert bin_b.read_bytes()[0x40] == 26
+    finally:
+        window.shutdown()

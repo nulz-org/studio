@@ -80,7 +80,7 @@ def build_dynamic_context_snapshot(
                 "mcu": rid.memmodel,
                 "revision": rom.revision,
                 "modified_cells": int(rom.total_modified_cells()),
-                "has_compare_rom": rom.compare_bytes is not None,
+                "has_compare_rom": rom.has_compare,
                 "undo_depth": int(rom.undo_depth),
             }
 

@@ -589,13 +589,37 @@ def compute_view_matrix(
     current = session.read_table_matrix(table_id, source="current")
     if mode == "current":
         return [[val for val in row] for row in current]
-    if session.compare_bytes is not None:
+    baseline: list[list[float | None]] | None = None
+    if session.compare_session is not None:
+        matched = session.find_compare_table(table_id)
+        if matched is None:
+            return [[None for _ in row] for row in current]
+        other_sess, other_tbl = matched
+        if other_tbl.is_switch or other_tbl.is_bitwise or other_tbl.storage_type == "bloblist":
+            return [[None for _ in row] for row in current]
         try:
-            baseline = session.read_table_matrix(table_id, source="compare")
+            other_mat = other_sess.read_table_matrix(other_tbl.id, source="current")
+        except (IndexError, ValueError):
+            return [[None for _ in row] for row in current]
+        baseline = []
+        for r, cur_row in enumerate(current):
+            brow: list[float | None] = []
+            for c in range(len(cur_row)):
+                if r < len(other_mat) and c < len(other_mat[r]):
+                    val = other_mat[r][c]
+                    brow.append(val if math.isfinite(val) else None)
+                else:
+                    brow.append(None)
+            baseline.append(brow)
+    elif session.compare_bytes is not None:
+        try:
+            raw_base = session.read_table_matrix(table_id, source="compare")
+            baseline = [[v for v in row] for row in raw_base]
         except (IndexError, ValueError):
             return [[None for _ in row] for row in current]
     elif compare_fallback_stock:
-        baseline = session.read_table_matrix(table_id, source="stock")
+        raw_base = session.read_table_matrix(table_id, source="stock")
+        baseline = [[v for v in row] for row in raw_base]
     else:
         return [[None for _ in row] for row in current]
 
@@ -605,19 +629,19 @@ def compute_view_matrix(
     for cur_row, base_row in zip(current, baseline):
         row_out: list[float | None] = []
         for cur_v, base_v in zip(cur_row, base_row):
+            if base_v is None or not (math.isfinite(cur_v) and math.isfinite(base_v)):
+                row_out.append(None)
+                continue
             if mode == "delta":
                 delta = cur_v - base_v
                 row_out.append(delta if math.isfinite(delta) else None)
             elif mode == "pct_diff":
-                if not (math.isfinite(cur_v) and math.isfinite(base_v)):
-                    row_out.append(None)
+                delta = cur_v - base_v
+                if abs(base_v) < 1e-12:
+                    row_out.append(0.0 if abs(delta) < 1e-12 else None)
                 else:
-                    delta = cur_v - base_v
-                    if abs(base_v) < 1e-12:
-                        row_out.append(0.0 if abs(delta) < 1e-12 else None)
-                    else:
-                        pct = (delta / abs(base_v)) * 100.0
-                        row_out.append(pct if math.isfinite(pct) else None)
+                    pct = (delta / abs(base_v)) * 100.0
+                    row_out.append(pct if math.isfinite(pct) else None)
             else:
                 raise ValueError(f"unsupported view mode: {mode!r}")
         out.append(row_out)
@@ -637,14 +661,115 @@ class TableDiffSummary:
     mean_delta: float | None
 
 
+def _compute_cross_rom_diff_summary(session: RomSession) -> list[TableDiffSummary]:
+    """Compare every table in ``session`` against its name-matched counterpart in ``compare_session``."""
+    summaries: list[TableDiffSummary] = []
+    for tbl in session.definition.tables:
+        matched = session.find_compare_table(tbl.id)
+        if matched is None:
+            continue
+        other_sess, other_tbl = matched
+        if tbl.is_switch and other_tbl.is_switch:
+            try:
+                cur_name, cur_raw = session.read_switch_state(tbl.id)
+                oth_name, oth_raw = other_sess.read_switch_state(other_tbl.id)
+            except (IndexError, ValueError):
+                continue
+            differs = (cur_name != oth_name) if (cur_name and oth_name) else (cur_raw != oth_raw)
+            if differs:
+                summaries.append(
+                    TableDiffSummary(
+                        table_id=tbl.id,
+                        name=tbl.name,
+                        category=tbl.category,
+                        type=tbl.type,
+                        changed_cells=1,
+                        total_cells=1,
+                        min_delta=None,
+                        max_delta=None,
+                        mean_delta=None,
+                    )
+                )
+            continue
+        if tbl.is_bitwise and other_tbl.is_bitwise:
+            try:
+                cur_bits = session.read_bitwise_state(tbl.id)
+                oth_bits = other_sess.read_bitwise_state(other_tbl.id)
+            except (IndexError, ValueError):
+                continue
+            common_keys = set(cur_bits) & set(oth_bits)
+            changed_n = sum(1 for k in common_keys if cur_bits[k] != oth_bits[k])
+            if changed_n:
+                summaries.append(
+                    TableDiffSummary(
+                        table_id=tbl.id,
+                        name=tbl.name,
+                        category=tbl.category,
+                        type=tbl.type,
+                        changed_cells=changed_n,
+                        total_cells=max(1, len(common_keys)),
+                        min_delta=None,
+                        max_delta=None,
+                        mean_delta=None,
+                    )
+                )
+            continue
+        if (
+            tbl.is_switch
+            or tbl.is_bitwise
+            or tbl.storage_type == "bloblist"
+            or other_tbl.is_switch
+            or other_tbl.is_bitwise
+            or other_tbl.storage_type == "bloblist"
+        ):
+            continue
+        try:
+            cur_mat = session.read_table_matrix(tbl.id, source="current")
+            oth_mat = other_sess.read_table_matrix(other_tbl.id, source="current")
+        except (IndexError, ValueError):
+            continue
+        rows = min(len(cur_mat), len(oth_mat))
+        cols = min(len(cur_mat[0]) if cur_mat else 0, len(oth_mat[0]) if oth_mat else 0)
+        deltas: list[float] = []
+        changed_n = 0
+        for r in range(rows):
+            for c in range(cols):
+                cv = cur_mat[r][c]
+                ov = oth_mat[r][c]
+                if not (math.isfinite(cv) and math.isfinite(ov)):
+                    continue
+                d = cv - ov
+                if abs(d) > 1e-9:
+                    changed_n += 1
+                    deltas.append(d)
+        if changed_n:
+            summaries.append(
+                TableDiffSummary(
+                    table_id=tbl.id,
+                    name=tbl.name,
+                    category=tbl.category,
+                    type=tbl.type,
+                    changed_cells=changed_n,
+                    total_cells=tbl.rows * tbl.cols,
+                    min_delta=min(deltas) if deltas else None,
+                    max_delta=max(deltas) if deltas else None,
+                    mean_delta=(sum(deltas) / len(deltas)) if deltas else None,
+                )
+            )
+    return summaries
+
+
 def compute_diff_summary(
     session: RomSession,
     *,
     against: Literal["stock", "compare"] = "stock",
 ) -> list[TableDiffSummary]:
-    """Summarize every table whose current bytes differ from ``stock`` or ``compare``."""
-    if against == "compare" and session.compare_bytes is None:
-        return []
+    """Summarize every table whose current values differ from ``stock`` or ``compare``."""
+    if against == "compare":
+        if session.compare_session is not None:
+            return _compute_cross_rom_diff_summary(session)
+        if session.compare_bytes is None:
+            return []
     base_buf = session.stock_bytes if against == "stock" else session.compare_bytes
     assert base_buf is not None
     cur_len = len(session.working)

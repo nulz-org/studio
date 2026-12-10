@@ -1,9 +1,14 @@
-"""SH7058/SH7059 ROM checksum verification and recalculation.
+"""Pluggable ROM checksum verification and recalculation.
 
-Implements the exact ``sum16`` and ``runtime32`` checksum algorithms defined by
-``patches/checksum-layouts.toml`` and embedded in ``vq-rom-defs.json``, so
-modified ``.bin`` images exported by the dashboard verify identically against
-``patches/rom_checksums.py`` without requiring repository files at runtime.
+Provides the canonical ``ChecksumProvider`` protocol and ``ChecksumRegistry``
+covering:
+- ``hitachi-sh705x``: exact ``sum16`` and ``runtime32`` layouts embedded in
+  ``vq-rom-defs.json`` (matching ``patches/rom_checksums.py``).
+- ``nissan-std`` / ``nissan-alt`` / ``nissan-alt2``: RomRaider XML Nissan
+  Hitachi SH7055/SH7058 32-bit sum/XOR checksums.
+- ``subaru-32bit-denso``: Subaru 32-bit Denso ``0x5AA5A55A`` checksum regions
+  and in-ROM descriptor tables.
+- ``subaru-16bit``: Subaru 16-bit ``0x5AA5`` checksum regions.
 """
 
 from __future__ import annotations
@@ -14,8 +19,9 @@ from functools import reduce
 from hashlib import sha256
 from operator import xor
 import sys
+from typing import Protocol, runtime_checkable
 
-from tools.can_dashboard.rom.defs import ChecksumLayoutDef
+from tools.can_dashboard.rom.defs import ChecksumLayoutDef, RomDefinition, XmlChecksumDef
 
 
 class ChecksumError(ValueError):
@@ -40,6 +46,7 @@ class ChecksumDomainStatus:
 class ChecksumReport:
     layout_key: str
     domains: tuple[ChecksumDomainStatus, ...]
+    provider_id: str = "hitachi-sh705x"
 
     @property
     def valid(self) -> bool:
@@ -335,3 +342,529 @@ def recalculate_checksums(
         )
         raise ChecksumError(f"recalculated {layout.key} failed verification: {bad}")
     return result
+
+
+# ---------------------------------------------------------------------------
+# Pluggable ChecksumProvider architecture (#243)
+# ---------------------------------------------------------------------------
+
+SUBARU_32BIT_MAGIC = 0x5AA5A55A
+SUBARU_16BIT_MAGIC = 0x5AA5
+
+
+@runtime_checkable
+class ChecksumProvider(Protocol):
+    """Protocol implemented by every pluggable ECU checksum backend."""
+
+    provider_id: str
+    display_name: str
+    aliases: tuple[str, ...]
+
+    def can_handle(self, definition: RomDefinition) -> bool:
+        ...
+
+    def verify(
+        self, image: bytes | bytearray, definition: RomDefinition
+    ) -> ChecksumReport:
+        ...
+
+    def recalculate(
+        self, image: bytes | bytearray, definition: RomDefinition
+    ) -> bytes:
+        ...
+
+
+def _normalize_xml_end(start: int, end: int, width: int, img_len: int) -> int:
+    """Resolve RomRaider XML inclusive/half-open ``end`` into an exclusive aligned end."""
+    if start < 0 or end < start or start % width != 0:
+        raise ChecksumError(
+            f"invalid checksum range [{start:#x}, {end:#x}] for width {width}"
+        )
+    if (end - start) > 0 and (end - start) % width == 0 and end <= img_len:
+        return end
+    if (end - start + 1) % width == 0 and (end + 1) <= img_len:
+        return end + 1
+    if width == 4 and (end - start + 2) % 4 == 0 and (end + 2) <= img_len:
+        # Hitachi SH705x alt XML ranges record the last 16-bit halfword address (end_excl - 2).
+        return end + 2
+    raise ChecksumError(
+        f"checksum range [{start:#x}, {end:#x}] is misaligned or out of bounds "
+        f"for width {width} and image size {img_len}"
+    )
+
+
+def _xml_extra_map(cs: XmlChecksumDef) -> dict[str, str]:
+    return {k.strip().lower(): v.strip() for k, v in cs.extra}
+
+
+def _parse_opt_hex_int(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        return int(s, 0) if s.lower().startswith("0x") else int(s, 16)
+    except ValueError:
+        return None
+
+
+class HitachiSh705xChecksumProvider:
+    """Authoritative Hitachi SH7058/SH7059 sum16 + runtime32 checksum provider."""
+
+    provider_id: str = "hitachi-sh705x"
+    display_name: str = "Hitachi SH705x (sum16 + runtime32)"
+    aliases: tuple[str, ...] = ("hitachi-sh705x", "hitachi-sh7058", "hitachi-sh7059", "sh705x")
+
+    def can_handle(self, definition: RomDefinition) -> bool:
+        return definition.checksum_layout is not None
+
+    def verify(
+        self, image: bytes | bytearray, definition: RomDefinition
+    ) -> ChecksumReport:
+        if definition.checksum_layout is None:
+            raise ChecksumError(f"{definition.rom_id.xmlid} has no Hitachi checksum layout")
+        return verify_checksums(image, definition.checksum_layout)
+
+    def recalculate(
+        self, image: bytes | bytearray, definition: RomDefinition
+    ) -> bytes:
+        if definition.checksum_layout is None:
+            raise ChecksumError(f"{definition.rom_id.xmlid} has no Hitachi checksum layout")
+        return recalculate_checksums(image, definition.checksum_layout)
+
+
+class NissanXmlChecksumProvider:
+    """RomRaider XML Nissan ``std``, ``alt``, and ``alt2`` 32-bit sum/XOR checksum provider."""
+
+    provider_id: str = "nissan-std"
+    display_name: str = "Nissan SH705x XML (std / alt / alt2)"
+    aliases: tuple[str, ...] = (
+        "nissan-std",
+        "nissan-alt",
+        "nissan-alt2",
+        "std",
+        "alt",
+        "alt2",
+    )
+    _TYPES: frozenset[str] = frozenset(aliases)
+
+    def _matching_entries(self, definition: RomDefinition) -> list[XmlChecksumDef]:
+        out: list[XmlChecksumDef] = []
+        for cs in definition.xml_checksums:
+            ctype = (cs.type or "").strip().lower()
+            if ctype in self._TYPES and cs.start is not None and cs.end is not None and cs.sum_loc is not None and cs.xor_loc is not None:
+                out.append(cs)
+        return out
+
+    def can_handle(self, definition: RomDefinition) -> bool:
+        if definition.checksum_layout is not None:
+            return False
+        if self._matching_entries(definition):
+            return True
+        mod = (definition.rom_id.checksum_module or "").strip().lower()
+        return mod in self._TYPES and bool(definition.xml_checksums)
+
+    def _ordered_domains(
+        self, image: bytes | bytearray, definition: RomDefinition
+    ) -> list[tuple[str, str, int, int, int, int, frozenset[int]]]:
+        entries = self._matching_entries(definition)
+        if not entries:
+            raise ChecksumError(
+                f"{definition.rom_id.xmlid}: no valid Nissan XML <checksum> entries"
+            )
+        img_len = len(image)
+        domains: list[tuple[str, str, int, int, int, int, frozenset[int]]] = []
+        for idx, cs in enumerate(entries):
+            ctype = (cs.type or "std").strip().lower()
+            assert cs.start is not None and cs.end is not None
+            assert cs.sum_loc is not None and cs.xor_loc is not None
+            start = cs.start
+            end_excl = _normalize_xml_end(start, cs.end, 4, img_len)
+            sum_loc = cs.sum_loc
+            xor_loc = cs.xor_loc
+            if (
+                not (0 <= sum_loc <= img_len - 4)
+                or sum_loc % 4 != 0
+                or not (0 <= xor_loc <= img_len - 4)
+                or xor_loc % 4 != 0
+                or sum_loc == xor_loc
+            ):
+                raise ChecksumError(
+                    f"{definition.rom_id.xmlid}: invalid Nissan checksum fields "
+                    f"sumloc={sum_loc:#x} xorloc={xor_loc:#x}"
+                )
+            excl: set[int] = {sum_loc, xor_loc}
+            if cs.skip_loc is not None:
+                if not (0 <= cs.skip_loc <= img_len - 4) or cs.skip_loc % 4 != 0:
+                    raise ChecksumError(
+                        f"{definition.rom_id.xmlid}: invalid skiploc={cs.skip_loc:#x}"
+                    )
+                excl.add(cs.skip_loc)
+            if ctype in ("alt2", "nissan-alt2") and start == 0x8204 and start <= 0x20000 < end_excl:
+                excl.add(0x20000)
+            key = f"{ctype}_{idx}" if len(entries) > 1 else ctype
+            domains.append((key, ctype, start, end_excl, sum_loc, xor_loc, frozenset(excl)))
+
+        # Compute narrower/alt inner regions before outer full-ROM std/alt2 regions.
+        domains.sort(key=lambda item: (item[3] - item[2], item[2]))
+        return domains
+
+    def verify(
+        self, image: bytes | bytearray, definition: RomDefinition
+    ) -> ChecksumReport:
+        domains = self._ordered_domains(image, definition)
+        statuses: list[ChecksumDomainStatus] = []
+        for key, _ctype, start, end_excl, sum_loc, xor_loc, excl in domains:
+            stored_sum = _read_u(image, sum_loc, 4)
+            stored_xor = _read_u(image, xor_loc, 4)
+            calc_xor, calc_sum = _calc_runtime32(image, start, end_excl, excl)
+            statuses.append(
+                ChecksumDomainStatus(
+                    key=f"{key}_sum",
+                    kind="runtime32_sum",
+                    field=sum_loc,
+                    stored=stored_sum,
+                    calculated=calc_sum,
+                )
+            )
+            statuses.append(
+                ChecksumDomainStatus(
+                    key=f"{key}_xor",
+                    kind="runtime32_xor",
+                    field=xor_loc,
+                    stored=stored_xor,
+                    calculated=calc_xor,
+                )
+            )
+        return ChecksumReport(
+            layout_key=f"{definition.rom_id.xmlid}:{self.provider_id}",
+            domains=tuple(statuses),
+            provider_id=self.provider_id,
+        )
+
+    def recalculate(
+        self, image: bytes | bytearray, definition: RomDefinition
+    ) -> bytes:
+        data = bytearray(image)
+        domains = self._ordered_domains(data, definition)
+        for _key, _ctype, start, end_excl, sum_loc, xor_loc, excl in domains:
+            calc_xor, calc_sum = _calc_runtime32(data, start, end_excl, excl)
+            _write_u(data, sum_loc, 4, calc_sum)
+            _write_u(data, xor_loc, 4, calc_xor)
+        result = bytes(data)
+        report = self.verify(result, definition)
+        if not report.valid:
+            bad = ", ".join(
+                f"{d.key}={d.stored:#x}/{d.calculated:#x}" for d in report.mismatches
+            )
+            raise ChecksumError(f"recalculated {report.layout_key} failed verification: {bad}")
+        return result
+
+
+class Subaru32BitDensoChecksumProvider:
+    """Subaru 32-bit Denso checksum provider (``(sum32 + stored) & 0xFFFFFFFF == 0x5AA5A55A``)."""
+
+    provider_id: str = "subaru-32bit-denso"
+    display_name: str = "Subaru 32-bit Denso (0x5AA5A55A)"
+    aliases: tuple[str, ...] = (
+        "subaru-32bit-denso",
+        "subaru-32bit",
+        "subaru_32bit",
+        "subarudbw",
+        "denso-32bit",
+        "subaru32",
+    )
+    _TYPES: frozenset[str] = frozenset(aliases)
+
+    def can_handle(self, definition: RomDefinition) -> bool:
+        if definition.checksum_layout is not None:
+            return False
+        mod = (definition.rom_id.checksum_module or "").strip().lower()
+        has_sub_tag = False
+        for cs in definition.xml_checksums:
+            ctype = (cs.type or "").strip().lower()
+            if ctype in self._TYPES or (not ctype and mod in self._TYPES):
+                has_sub_tag = True
+                extra = _xml_extra_map(cs)
+                if (
+                    (cs.start is not None and cs.end is not None and cs.sum_loc is not None)
+                    or extra.get("tableaddr")
+                    or extra.get("table_addr")
+                ):
+                    return True
+        if mod in self._TYPES or has_sub_tag:
+            fsize = int(definition.rom_id.file_size or 0)
+            return fsize == 0 or fsize >= 0x80000
+        return False
+
+    def _resolve_regions(
+        self, image: bytes | bytearray, definition: RomDefinition
+    ) -> list[tuple[str, int, int, int]]:
+        img_len = len(image)
+        regions: list[tuple[str, int, int, int]] = []
+        for idx, cs in enumerate(definition.xml_checksums):
+            ctype = (cs.type or "").strip().lower()
+            mod = (definition.rom_id.checksum_module or "").strip().lower()
+            if ctype and ctype not in self._TYPES and mod not in self._TYPES:
+                continue
+            extra = _xml_extra_map(cs)
+            table_addr = _parse_opt_hex_int(extra.get("tableaddr") or extra.get("table_addr"))
+            if table_addr is not None:
+                count_raw = extra.get("count")
+                max_entries = int(count_raw, 0) if count_raw else 32
+                regions.extend(self._read_descriptor_table(image, table_addr, max_entries))
+                continue
+            if cs.start is not None and cs.end is not None and cs.sum_loc is not None:
+                end_excl = _normalize_xml_end(cs.start, cs.end, 4, img_len)
+                if not (0 <= cs.sum_loc <= img_len - 4) or cs.sum_loc % 4 != 0:
+                    raise ChecksumError(
+                        f"{definition.rom_id.xmlid}: Subaru 32-bit sumloc={cs.sum_loc:#x} invalid"
+                    )
+                regions.append((f"subaru32_{idx}", cs.start, end_excl, cs.sum_loc))
+
+        if not regions:
+            # Standard Subaru 32-bit Denso descriptor table fallback at ROM tail.
+            default_table = 0xFFBA0 if img_len == 0x100000 else (0x7FBA0 if img_len == 0x80000 else None)
+            if default_table is not None:
+                regions = self._read_descriptor_table(image, default_table, 24)
+
+        if not regions:
+            raise ChecksumError(
+                f"{definition.rom_id.xmlid}: no Subaru 32-bit Denso checksum regions found"
+            )
+        return regions
+
+    @staticmethod
+    def _read_descriptor_table(
+        image: bytes | bytearray, table_addr: int, max_entries: int
+    ) -> list[tuple[str, int, int, int]]:
+        img_len = len(image)
+        if table_addr < 0 or table_addr % 4 != 0 or table_addr + 12 > img_len:
+            raise ChecksumError(
+                f"Subaru 32-bit checksum table address {table_addr:#x} out of bounds"
+            )
+        out: list[tuple[str, int, int, int]] = []
+        for idx in range(max(1, max_entries)):
+            off = table_addr + idx * 12
+            if off + 12 > img_len:
+                break
+            start = _read_u(image, off, 4)
+            end = _read_u(image, off + 4, 4)
+            sum_loc = off + 8
+            if start == 0xFFFFFFFF and end == 0xFFFFFFFF:
+                break
+            if start == 0 and end == 0:
+                break
+            end_excl = _normalize_xml_end(start, end, 4, img_len)
+            out.append((f"subaru32_tbl_{idx}", start, end_excl, sum_loc))
+        return out
+
+    @staticmethod
+    def _calc_subaru32(
+        image: bytes | bytearray, start: int, end_excl: int, sum_loc: int
+    ) -> int:
+        excl = frozenset({sum_loc}) if start <= sum_loc < end_excl else frozenset()
+        _xor_val, sum_val = _calc_runtime32(image, start, end_excl, excl)
+        return (SUBARU_32BIT_MAGIC - sum_val) & 0xFFFFFFFF
+
+    def verify(
+        self, image: bytes | bytearray, definition: RomDefinition
+    ) -> ChecksumReport:
+        regions = self._resolve_regions(image, definition)
+        statuses = [
+            ChecksumDomainStatus(
+                key=key,
+                kind="subaru32_denso",
+                field=sum_loc,
+                stored=_read_u(image, sum_loc, 4),
+                calculated=self._calc_subaru32(image, start, end_excl, sum_loc),
+            )
+            for key, start, end_excl, sum_loc in regions
+        ]
+        return ChecksumReport(
+            layout_key=f"{definition.rom_id.xmlid}:{self.provider_id}",
+            domains=tuple(statuses),
+            provider_id=self.provider_id,
+        )
+
+    def recalculate(
+        self, image: bytes | bytearray, definition: RomDefinition
+    ) -> bytes:
+        data = bytearray(image)
+        regions = self._resolve_regions(data, definition)
+        for _key, start, end_excl, sum_loc in regions:
+            calc = self._calc_subaru32(data, start, end_excl, sum_loc)
+            _write_u(data, sum_loc, 4, calc)
+        result = bytes(data)
+        report = self.verify(result, definition)
+        if not report.valid:
+            bad = ", ".join(
+                f"{d.key}={d.stored:#x}/{d.calculated:#x}" for d in report.mismatches
+            )
+            raise ChecksumError(f"recalculated {report.layout_key} failed verification: {bad}")
+        return result
+
+
+class Subaru16BitChecksumProvider:
+    """Subaru 16-bit ECU checksum provider (``(sum16 + stored) & 0xFFFF == 0x5AA5``)."""
+
+    provider_id: str = "subaru-16bit"
+    display_name: str = "Subaru 16-bit (0x5AA5)"
+    aliases: tuple[str, ...] = ("subaru-16bit", "subaru_16bit", "subaru16")
+    _TYPES: frozenset[str] = frozenset(aliases)
+
+    def can_handle(self, definition: RomDefinition) -> bool:
+        if definition.checksum_layout is not None:
+            return False
+        if any((cs.type or "").strip().lower() in self._TYPES for cs in definition.xml_checksums):
+            return True
+        mod = (definition.rom_id.checksum_module or "").strip().lower()
+        return mod in self._TYPES and any(
+            cs.start is not None and cs.end is not None and cs.sum_loc is not None
+            for cs in definition.xml_checksums
+        )
+
+    def _resolve_regions(
+        self, image: bytes | bytearray, definition: RomDefinition
+    ) -> list[tuple[str, int, int, int]]:
+        img_len = len(image)
+        regions: list[tuple[str, int, int, int]] = []
+        mod = (definition.rom_id.checksum_module or "").strip().lower()
+        for idx, cs in enumerate(definition.xml_checksums):
+            ctype = (cs.type or "").strip().lower()
+            if ctype and ctype not in self._TYPES and mod not in self._TYPES:
+                continue
+            if cs.start is not None and cs.end is not None and cs.sum_loc is not None:
+                end_excl = _normalize_xml_end(cs.start, cs.end, 2, img_len)
+                if not (0 <= cs.sum_loc <= img_len - 2) or cs.sum_loc % 2 != 0:
+                    raise ChecksumError(
+                        f"{definition.rom_id.xmlid}: Subaru 16-bit sumloc={cs.sum_loc:#x} invalid"
+                    )
+                regions.append((f"subaru16_{idx}", cs.start, end_excl, cs.sum_loc))
+        if not regions:
+            raise ChecksumError(
+                f"{definition.rom_id.xmlid}: no Subaru 16-bit checksum regions defined"
+            )
+        return regions
+
+    @staticmethod
+    def _calc_subaru16(
+        image: bytes | bytearray, start: int, end_excl: int, sum_loc: int
+    ) -> int:
+        excl = frozenset({sum_loc}) if start <= sum_loc < end_excl else frozenset()
+        word_sum = _calc_sum16(image, start, end_excl, excl)
+        return (SUBARU_16BIT_MAGIC - word_sum) & 0xFFFF
+
+    def verify(
+        self, image: bytes | bytearray, definition: RomDefinition
+    ) -> ChecksumReport:
+        regions = self._resolve_regions(image, definition)
+        statuses = [
+            ChecksumDomainStatus(
+                key=key,
+                kind="subaru16",
+                field=sum_loc,
+                stored=_read_u(image, sum_loc, 2),
+                calculated=self._calc_subaru16(image, start, end_excl, sum_loc),
+            )
+            for key, start, end_excl, sum_loc in regions
+        ]
+        return ChecksumReport(
+            layout_key=f"{definition.rom_id.xmlid}:{self.provider_id}",
+            domains=tuple(statuses),
+            provider_id=self.provider_id,
+        )
+
+    def recalculate(
+        self, image: bytes | bytearray, definition: RomDefinition
+    ) -> bytes:
+        data = bytearray(image)
+        regions = self._resolve_regions(data, definition)
+        for _key, start, end_excl, sum_loc in regions:
+            calc = self._calc_subaru16(data, start, end_excl, sum_loc)
+            _write_u(data, sum_loc, 2, calc)
+        result = bytes(data)
+        report = self.verify(result, definition)
+        if not report.valid:
+            bad = ", ".join(
+                f"{d.key}={d.stored:#x}/{d.calculated:#x}" for d in report.mismatches
+            )
+            raise ChecksumError(f"recalculated {report.layout_key} failed verification: {bad}")
+        return result
+
+
+class ChecksumRegistry:
+    """Ordered registry of pluggable ``ChecksumProvider`` backends."""
+
+    def __init__(self, providers: tuple[ChecksumProvider, ...] = ()) -> None:
+        self._providers: list[ChecksumProvider] = list(providers)
+
+    def register(self, provider: ChecksumProvider, *, replace: bool = True) -> None:
+        if replace:
+            self._providers = [
+                p for p in self._providers if p.provider_id != provider.provider_id
+            ]
+        self._providers.append(provider)
+
+    def providers(self) -> tuple[ChecksumProvider, ...]:
+        return tuple(self._providers)
+
+    def resolve(self, definition: RomDefinition) -> ChecksumProvider | None:
+        for provider in self._providers:
+            if provider.can_handle(definition):
+                return provider
+        return None
+
+
+_DEFAULT_CHECKSUM_REGISTRY: ChecksumRegistry | None = None
+
+
+def default_checksum_registry() -> ChecksumRegistry:
+    global _DEFAULT_CHECKSUM_REGISTRY
+    if _DEFAULT_CHECKSUM_REGISTRY is None:
+        _DEFAULT_CHECKSUM_REGISTRY = ChecksumRegistry(
+            (
+                HitachiSh705xChecksumProvider(),
+                NissanXmlChecksumProvider(),
+                Subaru32BitDensoChecksumProvider(),
+                Subaru16BitChecksumProvider(),
+            )
+        )
+    return _DEFAULT_CHECKSUM_REGISTRY
+
+
+def resolve_checksum_provider(
+    definition: RomDefinition,
+    *,
+    registry: ChecksumRegistry | None = None,
+) -> ChecksumProvider | None:
+    """Return the first registered ``ChecksumProvider`` handling ``definition``, or ``None``."""
+    reg = registry if registry is not None else default_checksum_registry()
+    return reg.resolve(definition)
+
+
+def verify_rom_definition_checksums(
+    image: bytes | bytearray,
+    definition: RomDefinition,
+    *,
+    registry: ChecksumRegistry | None = None,
+) -> ChecksumReport | None:
+    """Verify checksums using the matching pluggable provider, or return ``None`` if unregistered."""
+    provider = resolve_checksum_provider(definition, registry=registry)
+    if provider is None:
+        return None
+    return provider.verify(image, definition)
+
+
+def recalculate_rom_definition_checksums(
+    image: bytes | bytearray,
+    definition: RomDefinition,
+    *,
+    registry: ChecksumRegistry | None = None,
+) -> bytes:
+    """Recalculate checksums using the matching provider, or return ``bytes(image)`` unmodified."""
+    provider = resolve_checksum_provider(definition, registry=registry)
+    if provider is None:
+        return bytes(image)
+    return provider.recalculate(image, definition)

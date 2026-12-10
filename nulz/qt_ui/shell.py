@@ -185,6 +185,7 @@ class DashboardMainWindow(QMainWindow):
         self._extension_menus: list[QMenu] = []
         self._theme_listeners: list[Callable[[ThemeTokens], None]] = []
         self._shutdown_listeners: list[Callable[[], None]] = []
+        self._close_guards: list[Callable[[], bool]] = []
         self._menu_state_listeners: list[Callable[[dict[str, QAction]], None]] = []
         self._default_workspace_hooks: list[Callable[[Workspace], Workspace]] = []
         self._active_feed_dialog: LiveFeedDialog | None = None
@@ -598,6 +599,11 @@ class DashboardMainWindow(QMainWindow):
     def register_shutdown_listener(self, callback: Callable[[], None]) -> None:
         if callback not in self._shutdown_listeners:
             self._shutdown_listeners.append(callback)
+
+    def register_close_guard(self, guard: Callable[[], bool]) -> None:
+        """Register a callback invoked on window close; return False to cancel close."""
+        if guard not in self._close_guards:
+            self._close_guards.append(guard)
 
     def play_cue(self, cue: str) -> None:
         """Play a short non-blocking UI audio cue if sound effects are enabled."""
@@ -2508,12 +2514,17 @@ class DashboardMainWindow(QMainWindow):
         self.controller.drain_until_idle(timeout=2.0)
 
     def closeEvent(self, event) -> None:
-        if not self.closed and self.is_workspace_dirty():
-            if not self.confirm_unsaved_workspace_changes(
-                "close the application",
-                discard_reverts_workspace=True,
-            ):
-                event.ignore()
-                return
+        if not self.closed:
+            for guard in tuple(self._close_guards):
+                if not guard():
+                    event.ignore()
+                    return
+            if self.is_workspace_dirty():
+                if not self.confirm_unsaved_workspace_changes(
+                    "close the application",
+                    discard_reverts_workspace=True,
+                ):
+                    event.ignore()
+                    return
         self.shutdown()
         super().closeEvent(event)

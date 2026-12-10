@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -29,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from tools.can_dashboard.channels import ChannelCatalog
-from tools.can_dashboard.qt_ui.theme import format_axis_value
+from tools.can_dashboard.qt_ui.theme import MONO_CSS, format_axis_value
 from tools.can_dashboard.rom.def_manager import (
     DefinitionManager,
     DefinitionSourceEntry,
@@ -584,8 +585,11 @@ class RomDiffSummaryDialog(QDialog):
         top.addWidget(QLabel("Compare against:"))
         self.against_combo = QComboBox(self)
         self.against_combo.addItem("Original Loaded Image (Stock)", "stock")
-        if session.compare_bytes is not None:
-            name = session.compare_path.name if session.compare_path else "Compare .bin"
+        if session.has_compare:
+            name = (
+                session.compare_label
+                or (session.compare_path.name if session.compare_path else "Compare ROM")
+            )
             self.against_combo.addItem(f"Compare ROM ({name})", "compare")
         self.against_combo.currentIndexChanged.connect(self.refresh)
         top.addWidget(self.against_combo)
@@ -796,7 +800,7 @@ class RomInfoDialog(QDialog):
         btns = QHBoxLayout()
         verify_export_btn = QPushButton("Verify Export Preview", self)
         self.verify_btn = verify_export_btn
-        verify_export_btn.setEnabled(session.definition.checksum_layout is not None)
+        verify_export_btn.setEnabled(session.has_checksum_provider)
         verify_export_btn.clicked.connect(self._verify_export_preview)
         btns.addWidget(verify_export_btn)
         btns.addStretch(1)
@@ -877,15 +881,17 @@ class RomInfoDialog(QDialog):
         self._populate_checksums(recalculated=False)
 
     def _populate_checksums(self, *, recalculated: bool) -> None:
-        layout = self._session.definition.checksum_layout
-        if layout is None:
+        provider = self._session.checksum_provider
+        if provider is None:
             xml_cs = self._session.definition.xml_checksums
             cs_mod = self._session.definition.rom_id.checksum_module
+            self.verify_btn.setEnabled(False)
+            self.cs_status.setProperty("role", "warn")
             if xml_cs or cs_mod:
                 mod_note = f"module={cs_mod}" if cs_mod else "XML checksum rules"
                 self.cs_status.setText(
-                    f"RomRaider XML checksum metadata ({mod_note}) · "
-                    f"{len(xml_cs)} domain(s) declared (recalculation not bound)"
+                    f"Manual override (no registered checksum provider for {mod_note}) · "
+                    f"{len(xml_cs)} domain(s) declared — export allowed without recalculation"
                 )
                 self.cs_table.setHorizontalHeaderLabels(
                     ["Type", "Locations", "Range", "Skip", "Status"]
@@ -916,35 +922,43 @@ class RomInfoDialog(QDialog):
                             else "--"
                         ),
                     )
-                    self.cs_table.setItem(i, 4, QTableWidgetItem("DECLARED"))
+                    self.cs_table.setItem(i, 4, QTableWidgetItem("MANUAL"))
                 return
-            self.cs_status.setText("No checksum layout declared for this ROM.")
+            self.cs_status.setText(
+                f"Manual override: no checksum provider registered for "
+                f"{self._session.definition.rom_id.xmlid} — read/export allowed without verification."
+            )
             self.cs_table.setRowCount(0)
             return
+        self.cs_status.setProperty("role", "")
         self.cs_table.setHorizontalHeaderLabels(
             ["Domain", "Field", "Stored", "Calculated", "Status"]
         )
-        from tools.can_dashboard.rom.checksums import ChecksumError, verify_checksums
+        from tools.can_dashboard.rom.checksums import ChecksumError
 
         try:
             if recalculated:
                 exported = self._session.export_bytes(
                     recalculate_checksums=True, verify_mirrors=False
                 )
-                report = verify_checksums(exported, layout)
+                report = provider.verify(exported, self._session.definition)
                 mode = "Export preview (recalculated)"
             else:
                 report = self._session.verify_checksums()
                 mode = "Working buffer (before export recalculation)"
         except ChecksumError as exc:
-            self.cs_status.setText(f"Checksum verification error: {exc}")
+            mod = self._session.definition.rom_id.checksum_module.strip()
+            mod_tag = f"{provider.provider_id} / {mod}" if (mod and mod != provider.provider_id) else provider.provider_id
+            self.cs_status.setText(f"Checksum verification error ({mod_tag}): {exc}")
             self.cs_table.setRowCount(0)
             if hasattr(self, "verify_btn"):
                 self.verify_btn.setEnabled(False)
             return
         assert report is not None
         verdict = "VALID" if report.valid else f"{len(report.mismatches)} domain(s) will be updated on export"
-        self.cs_status.setText(f"{mode} · layout={report.layout_key} · {verdict}")
+        self.cs_status.setText(
+            f"{mode} · provider={provider.display_name} · layout={report.layout_key} · {verdict}"
+        )
         self.cs_table.setRowCount(len(report.domains))
         for i, dom in enumerate(report.domains):
             self.cs_table.setItem(i, 0, QTableWidgetItem(dom.key))
@@ -1234,3 +1248,221 @@ class DefinitionManagerDialog(QDialog):
                         present = True
                         break
             self.add_default_btn.setEnabled(not present)
+
+
+def format_hex_dump(
+    base_addr: int,
+    data: bytes,
+    *,
+    stock: bytes | None = None,
+    bytes_per_row: int = 16,
+) -> str:
+    """Format raw ROM bytes into a classic hex + ASCII dump with optional stock diff markers."""
+    if not data:
+        return "(empty)"
+    lines: list[str] = []
+    for off in range(0, len(data), bytes_per_row):
+        chunk = data[off : off + bytes_per_row]
+        hex_parts: list[str] = []
+        changed_here = False
+        for i, byte in enumerate(chunk):
+            pos = off + i
+            if stock is not None and pos < len(stock) and stock[pos] != byte:
+                hex_parts.append(f"{byte:02X}*")
+                changed_here = True
+            else:
+                hex_parts.append(f"{byte:02X} ")
+        hex_str = " ".join(hex_parts).ljust(bytes_per_row * 4 - 1)
+        ascii_str = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
+        mark = "  <-- modified" if changed_here else ""
+        lines.append(f"0x{base_addr + off:06X}  {hex_str}  |{ascii_str}|{mark}")
+    return "\n".join(lines)
+
+
+class TablePropertiesDialog(QDialog):
+    """Table metadata properties and raw ROM hex inspector (#243)."""
+
+    def __init__(
+        self,
+        session: RomSession,
+        table_id: str,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._session = session
+        self._table_id = table_id
+        self._tbl = session.table(table_id)
+        tbl = self._tbl
+
+        self.setWindowTitle(f"Table Properties & Raw Hex — {tbl.name}")
+        self.resize(700, 520)
+
+        root = QVBoxLayout(self)
+        tabs = QTabWidget(self)
+
+        # Tab 1: Structured metadata
+        prop_tab = QWidget(tabs)
+        prop_layout = QVBoxLayout(prop_tab)
+        meta_form = QFormLayout()
+        meta_form.addRow("Name:", QLabel(tbl.name))
+        meta_form.addRow("Table ID:", QLabel(tbl.id))
+        meta_form.addRow("Category:", QLabel(tbl.category))
+        meta_form.addRow("Type / User Level:", QLabel(f"{tbl.type} · Level {tbl.userlevel}"))
+        addrs = ", ".join(f"0x{a:06X}" for a in tbl.all_addresses)
+        meta_form.addRow("ROM Address(es):", QLabel(addrs))
+        mask_txt = f" · bit_mask=0x{tbl.bit_mask:X}" if tbl.bit_mask is not None else ""
+        meta_form.addRow(
+            "Storage:",
+            QLabel(
+                f"{tbl.storage_type} ({tbl.endian}-endian, {tbl.element_width}B/elem"
+                f"{mask_txt}) · {tbl.rows}x{tbl.cols} ({tbl.byte_length} bytes)"
+            ),
+        )
+        flags = [
+            name
+            for name, flag in (
+                ("swap_xy", tbl.swap_xy),
+                ("flip_x", tbl.flip_x),
+                ("flip_y", tbl.flip_y),
+            )
+            if flag
+        ]
+        meta_form.addRow("Layout Flags:", QLabel(", ".join(flags) if flags else "none"))
+        active_sc = session.active_scaling(tbl.id)
+        meta_form.addRow(
+            "Active Scaling:",
+            QLabel(
+                f"{active_sc.units or 'raw'} · expr={active_sc.expression!r} · "
+                f"to_raw={active_sc.to_raw!r} · fmt={active_sc.format!r} · "
+                f"{'writable' if active_sc.is_writable else 'read-only'}"
+            ),
+        )
+        if len(tbl.available_scalings) > 1:
+            sc_list = ", ".join(
+                f"{s.units or s.name or 'raw'} ({s.expression})"
+                for s in tbl.available_scalings
+            )
+            meta_form.addRow("Available Scalings:", QLabel(sc_list))
+        for ax_label, ax in (("X Axis", tbl.x_axis), ("Y Axis", tbl.y_axis)):
+            if ax is None:
+                continue
+            if ax.kind == "rom" and ax.address is not None:
+                ax_info = (
+                    f"{ax.name} @ 0x{ax.address:06X} ({ax.storage_type} {ax.endian}, "
+                    f"len={ax.length}, units={ax.scaling.units or 'raw'})"
+                )
+            else:
+                ax_info = f"{ax.name} (static, len={ax.length}, units={ax.scaling.units or 'raw'})"
+            meta_form.addRow(f"{ax_label}:", QLabel(ax_info))
+        if tbl.description:
+            desc = QLabel(tbl.description)
+            desc.setWordWrap(True)
+            meta_form.addRow("Description:", desc)
+        prop_layout.addLayout(meta_form)
+        prop_layout.addStretch(1)
+        tabs.addTab(prop_tab, "Properties")
+
+        # Tab 2: Raw Hex Inspector (primary table + optional axes)
+        hex_tab = QWidget(tabs)
+        hex_layout = QVBoxLayout(hex_tab)
+        bar = QHBoxLayout()
+        bar.addWidget(QLabel("Region:"))
+        self.region_combo = QComboBox(hex_tab)
+        self.region_combo.addItem(
+            f"Table @ 0x{tbl.address:06X} ({tbl.byte_length}B)", "table"
+        )
+        if tbl.x_axis is not None and tbl.x_axis.kind == "rom" and tbl.x_axis.address is not None:
+            self.region_combo.addItem(
+                f"X Axis @ 0x{tbl.x_axis.address:06X} ({tbl.x_axis.byte_length}B)", "x_axis"
+            )
+        if tbl.y_axis is not None and tbl.y_axis.kind == "rom" and tbl.y_axis.address is not None:
+            self.region_combo.addItem(
+                f"Y Axis @ 0x{tbl.y_axis.address:06X} ({tbl.y_axis.byte_length}B)", "y_axis"
+            )
+        self.region_combo.currentIndexChanged.connect(self._refresh_hex)
+        bar.addWidget(self.region_combo, 1)
+
+        self.source_combo = QComboBox(hex_tab)
+        self.source_combo.addItem("Current (working)", "current")
+        self.source_combo.addItem("Original (stock)", "stock")
+        if session.has_compare:
+            cmp_lbl = session.compare_label or "Compare ROM"
+            self.source_combo.addItem(f"Compare ({cmp_lbl})", "compare")
+        self.source_combo.currentIndexChanged.connect(self._refresh_hex)
+        bar.addWidget(self.source_combo)
+        hex_layout.addLayout(bar)
+
+        self.hex_view = QPlainTextEdit(hex_tab)
+        self.hex_view.setReadOnly(True)
+        self.hex_view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.hex_view.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
+        hex_layout.addWidget(self.hex_view, 1)
+        tabs.addTab(hex_tab, "Raw Hex")
+
+        root.addWidget(tabs, 1)
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
+        btns.rejected.connect(self.accept)
+        btns.accepted.connect(self.accept)
+        root.addWidget(btns)
+
+        self._refresh_hex()
+
+    def _refresh_hex(self) -> None:
+        region = self.region_combo.currentData() or "table"
+        source = self.source_combo.currentData() or "current"
+        tbl = self._tbl
+        if region == "x_axis" and tbl.x_axis is not None and tbl.x_axis.address is not None:
+            addr = tbl.x_axis.address
+            length = tbl.x_axis.byte_length
+        elif region == "y_axis" and tbl.y_axis is not None and tbl.y_axis.address is not None:
+            addr = tbl.y_axis.address
+            length = tbl.y_axis.byte_length
+        else:
+            addr = tbl.address
+            length = tbl.byte_length
+        try:
+            if source == "compare" and self._session.compare_session is not None:
+                matched = self._session.find_compare_table(tbl.id)
+                if matched is None:
+                    self.hex_view.setPlainText(
+                        f"Table {tbl.name!r} has no name-matched counterpart in compare ROM "
+                        f"{self._session.compare_session.definition.rom_id.xmlid}."
+                    )
+                    return
+                cmp_sess, cmp_tbl = matched
+                if region == "x_axis":
+                    if cmp_tbl.x_axis is None or cmp_tbl.x_axis.address is None:
+                        self.hex_view.setPlainText(
+                            f"Compare table {cmp_tbl.name!r} has no ROM-backed X axis."
+                        )
+                        return
+                    addr = cmp_tbl.x_axis.address
+                    length = cmp_tbl.x_axis.byte_length
+                elif region == "y_axis":
+                    if cmp_tbl.y_axis is None or cmp_tbl.y_axis.address is None:
+                        self.hex_view.setPlainText(
+                            f"Compare table {cmp_tbl.name!r} has no ROM-backed Y axis."
+                        )
+                        return
+                    addr = cmp_tbl.y_axis.address
+                    length = cmp_tbl.y_axis.byte_length
+                else:
+                    addr = cmp_tbl.address
+                    length = cmp_tbl.byte_length
+                buf = cmp_sess.working
+            else:
+                buf = self._session._buffer(source)  # type: ignore[arg-type]
+            if addr < 0 or addr + length > len(buf):
+                self.hex_view.setPlainText(
+                    f"Range [0x{addr:06X}, 0x{addr + length:06X}) out of bounds for buffer of {len(buf)} bytes."
+                )
+                return
+            data = bytes(buf[addr : addr + length])
+            stock = (
+                bytes(self._session.stock_bytes[addr : addr + length])
+                if source == "current" and addr + length <= len(self._session.stock_bytes)
+                else None
+            )
+            self.hex_view.setPlainText(format_hex_dump(addr, data, stock=stock))
+        except (ValueError, IndexError) as exc:
+            self.hex_view.setPlainText(f"Unable to read raw bytes: {exc}")
