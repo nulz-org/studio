@@ -259,14 +259,14 @@ class QtWorkbenchBridge(QObject):
 
     def load_definition_pack(self, path: Path) -> RomDefinitionPack:
         plugin = self._require_rom_plugin()
-        return plugin.load_definition_pack(path, persist=True)
+        return plugin.load_definition_pack(path, persist=True, replace_sources=False)
 
     def open_rom(
         self, rom_path: Path, *, defs_path: Path | None = None
     ) -> RomSession:
         plugin = self._require_rom_plugin()
         if defs_path is not None:
-            plugin.load_definition_pack(defs_path, persist=True)
+            plugin.load_definition_pack(defs_path, persist=True, replace_sources=False)
         elif plugin.pack is None:
             default_pack = default_definition_pack_path()
             if default_pack is None:

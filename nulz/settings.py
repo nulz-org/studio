@@ -181,6 +181,17 @@ class AgentSettings:
 
 
 @dataclass(frozen=True)
+class DefinitionSourceSetting:
+    """One ordered ROM definition source entry persisted in settings.json."""
+
+    path: str
+    enabled: bool = True
+
+
+MAX_DEFINITION_SOURCES = 64
+
+
+@dataclass(frozen=True)
 class Settings:
     theme: str = DEFAULT_THEME
     hero: tuple[str, ...] = ()
@@ -211,8 +222,10 @@ class Settings:
     active_preset_name: str = ""
     # Default directory where .mlg / .trc recordings are written automatically.
     logs_dir: str = ""
-    # Last loaded ROM definition pack path (.json / .zip).
+    # Last loaded ROM definition pack path (.xml / .json / .zip).
     last_defs_path: str = ""
+    # Ordered priority list of ROM definition sources managed by Definition Manager.
+    definition_sources: tuple[DefinitionSourceSetting, ...] = ()
     # Last opened ROM image path (.bin) for automatic reload on launch.
     last_rom_path: str = ""
     # Last visited directory per file-dialog category (replay, rom, defs, session, etc.).
@@ -340,6 +353,33 @@ def normalize_path_str(raw: Any) -> str:
         if cleaned and len(cleaned) <= 1024:
             return cleaned
     return ""
+
+
+def normalize_definition_sources(raw: Any) -> tuple[DefinitionSourceSetting, ...]:
+    """Decode ordered XML/JSON/ZIP definition source list, deduplicating paths."""
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    result: list[DefinitionSourceSetting] = []
+    seen: set[str] = set()
+    for item in raw:
+        if len(result) >= MAX_DEFINITION_SOURCES:
+            break
+        if isinstance(item, DefinitionSourceSetting):
+            cleaned = normalize_path_str(item.path)
+            enabled = bool(item.enabled)
+        elif isinstance(item, str):
+            cleaned = normalize_path_str(item)
+            enabled = True
+        elif isinstance(item, Mapping):
+            cleaned = normalize_path_str(item.get("path"))
+            enabled = item.get("enabled") is not False
+        else:
+            continue
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        result.append(DefinitionSourceSetting(path=cleaned, enabled=enabled))
+    return tuple(result)
 
 
 def normalize_last_dirs(raw: Any) -> dict[str, str]:
@@ -627,6 +667,7 @@ def normalize(
         active_preset_name=normalize_path_str(document.get("active_preset_name"))[:120],
         logs_dir=normalize_path_str(document.get("logs_dir")),
         last_defs_path=normalize_path_str(document.get("last_defs_path")),
+        definition_sources=normalize_definition_sources(document.get("definition_sources")),
         last_rom_path=normalize_path_str(document.get("last_rom_path")),
         last_dirs=normalize_last_dirs(document.get("last_dirs")),
         show_fps_overlay=document.get("show_fps_overlay") is True,
@@ -689,6 +730,10 @@ def to_document(settings: Settings) -> dict[str, Any]:
         "active_preset_name": normalize_path_str(settings.active_preset_name)[:120],
         "logs_dir": normalize_path_str(settings.logs_dir),
         "last_defs_path": normalize_path_str(settings.last_defs_path),
+        "definition_sources": [
+            {"path": item.path, "enabled": bool(item.enabled)}
+            for item in normalize_definition_sources(settings.definition_sources)
+        ],
         "last_rom_path": normalize_path_str(settings.last_rom_path),
         "last_dirs": normalize_last_dirs(settings.last_dirs),
         "show_fps_overlay": bool(settings.show_fps_overlay),

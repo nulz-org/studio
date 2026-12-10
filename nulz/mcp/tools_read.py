@@ -1178,7 +1178,11 @@ def register_read_tools(
                         "address": f"0x{tbl.address:X}",
                         "rows": tbl.rows,
                         "cols": tbl.cols,
-                        "unit": tbl.scaling.units if tbl.scaling is not None else "",
+                        "unit": (
+                            session.active_scaling(tbl.id).units
+                            if (tbl.scaling is not None or tbl.scalings)
+                            else ""
+                        ),
                         "modified_cells": mod_n,
                         "has_mirrors": bool(tbl.has_mirrors),
                         "copy_count": int(tbl.copy_count),
@@ -1239,6 +1243,42 @@ def register_read_tools(
                 if mode in {"compare", "delta_compare"} and session.compare_bytes is None:
                     raise ValidationError("No compare ROM is loaded for compare view mode.")
 
+                src = "stock" if mode == "stock" else ("compare" if mode == "compare" else "current")
+
+                if tbl.is_switch:
+                    state_name, raw_bytes = session.read_switch_state(table_id, source=src)
+                    mod_cells = sorted([r, c] for r, c in session.modified_cells(table_id))
+                    return {
+                        "rom_id": session.definition.rom_id.xmlid,
+                        "revision": session.revision,
+                        "table": {
+                            "id": tbl.id,
+                            "name": tbl.name,
+                            "category": tbl.category,
+                            "type": tbl.type,
+                            "address": f"0x{tbl.address:X}",
+                            "mirrors": [f"0x{a:X}" for a in tbl.mirrors],
+                            "mirror_mismatches": [
+                                m.describe()
+                                for m in session.check_mirror_parity(table_id=table_id)
+                            ],
+                            "rows": 1,
+                            "cols": len(raw_bytes),
+                            "unit": "",
+                            "description": tbl.description,
+                        },
+                        "mode": mode,
+                        "row_slice": [0, 1],
+                        "col_slice": [0, len(raw_bytes)],
+                        "x_axis": {"name": None, "unit": "", "description": "", "mirrors": [], "values": []},
+                        "y_axis": {"name": None, "unit": "", "description": "", "mirrors": [], "values": []},
+                        "state": state_name,
+                        "raw_hex": raw_bytes.hex(" ").upper(),
+                        "available_states": [st.name for st in (tbl.states or ())],
+                        "values": [[int(b) for b in raw_bytes]],
+                        "modified_cells": mod_cells,
+                    }
+
                 if mode == "current":
                     view_matrix = session.read_table_matrix_cached(table_id, source="current")
                 elif mode == "stock":
@@ -1282,9 +1322,15 @@ def register_read_tools(
                     c0 = max(0, min(total_cols, col_range[0]))
                     c1 = max(c0, min(total_cols, col_range[1]))
 
-                src = "stock" if mode == "stock" else ("compare" if mode == "compare" else "current")
                 x_vals = list(session.read_axis_values_cached(table_id, "x", source=src)) if tbl.x_axis is not None else []
                 y_vals = list(session.read_axis_values_cached(table_id, "y", source=src)) if tbl.y_axis is not None else []
+                tbl_unit = (
+                    session.active_scaling(table_id).units
+                    if (tbl.scaling is not None or tbl.scalings)
+                    else ""
+                )
+                x_unit = session.active_axis_scaling(table_id, "x").units if tbl.x_axis is not None else ""
+                y_unit = session.active_axis_scaling(table_id, "y").units if tbl.y_axis is not None else ""
                 sliced = [
                     [round(float(v), 6) if isinstance(v, (int, float)) else v for v in row[c0:c1]]
                     for row in view_matrix[r0:r1]
@@ -1310,7 +1356,7 @@ def register_read_tools(
                         ],
                         "rows": total_rows,
                         "cols": total_cols,
-                        "unit": tbl.scaling.units if tbl.scaling is not None else "",
+                        "unit": tbl_unit,
                         "description": tbl.description,
                     },
                     "mode": mode,
@@ -1318,14 +1364,14 @@ def register_read_tools(
                     "col_slice": [c0, c1],
                     "x_axis": {
                         "name": tbl.x_axis.name if tbl.x_axis is not None else None,
-                        "unit": tbl.x_axis.scaling.units if (tbl.x_axis and tbl.x_axis.scaling) else "",
+                        "unit": x_unit,
                         "description": tbl.x_axis.description if tbl.x_axis is not None else "",
                         "mirrors": [f"0x{a:X}" for a in tbl.x_axis.mirrors] if tbl.x_axis is not None else [],
                         "values": x_vals[c0:c1] if x_vals else [],
                     },
                     "y_axis": {
                         "name": tbl.y_axis.name if tbl.y_axis is not None else None,
-                        "unit": tbl.y_axis.scaling.units if (tbl.y_axis and tbl.y_axis.scaling) else "",
+                        "unit": y_unit,
                         "description": tbl.y_axis.description if tbl.y_axis is not None else "",
                         "mirrors": [f"0x{a:X}" for a in tbl.y_axis.mirrors] if tbl.y_axis is not None else [],
                         "values": y_vals[r0:r1] if y_vals else [],

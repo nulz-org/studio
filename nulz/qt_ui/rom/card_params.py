@@ -401,8 +401,10 @@ class RomParamsWidgetCard(WidgetCardBase):
             meta.append(f"0x{tbl.address:06X}")
         if tbl.storage_type:
             meta.append(tbl.storage_type)
-        if tbl.scaling and tbl.scaling.units:
-            meta.append(tbl.scaling.units)
+        session = self._get_session()
+        active_sc = session.active_scaling(tbl.id) if session is not None else tbl.scaling
+        if active_sc and active_sc.units:
+            meta.append(active_sc.units)
         if meta:
             parts.append(" \u00b7 ".join(meta))
         if tbl.has_mirrors:
@@ -417,7 +419,11 @@ class RomParamsWidgetCard(WidgetCardBase):
         session = self._get_session()
         parts: list[str] = []
         if tbl.is_1d:
-            scaling = tbl.scaling or ScalingDef()
+            scaling = (
+                session.active_scaling(tbl.id)
+                if session is not None
+                else (tbl.scaling or ScalingDef())
+            )
             step = scaling.fine_step()
             unit_sfx = f" {scaling.units}" if scaling.units else ""
             parts.append(f"Step {format_axis_value(step, step)}{unit_sfx}")
@@ -649,7 +655,7 @@ class RomParamsWidgetCard(WidgetCardBase):
                 row_ref["kind"] = "switch_combo"
                 row_ref["combo"] = combo
             else:
-                scaling = tbl.scaling or ScalingDef()
+                scaling = session.active_scaling(tbl.id)
                 val = session.read_cell(tbl.id, 0, 0)
                 edit = _ScalarParamEdit(scaling.format_value(val), row_widget)
                 edit.setAlignment(Qt.AlignmentFlag.AlignRight)
@@ -663,19 +669,22 @@ class RomParamsWidgetCard(WidgetCardBase):
                     )
                 )
                 edit.revert_text_requested.connect(
-                    lambda tid=tbl.id, ed=edit, sc=scaling: self._reset_scalar_text(tid, ed, sc)
+                    lambda tid=tbl.id, ed=edit: self._reset_scalar_text(
+                        tid, ed, session.active_scaling(tid)
+                    )
                 )
                 edit.focus_step_requested.connect(
                     lambda delta, idx=focus_idx: self._jump_focus(idx, delta)
                 )
                 edit.editingFinished.connect(
-                    lambda tid=tbl.id, ed=edit, tb=tbl, sc=scaling: (
+                    lambda tid=tbl.id, ed=edit, tb=tbl: (
                         self._set_inspector(tb),
-                        self._commit_scalar(tid, ed, sc),
+                        self._commit_scalar(tid, ed, session.active_scaling(tid)),
                     )
                 )
                 primary_ctrl = edit
                 hbox.addWidget(edit)
+                unit_lbl: QLabel | None = None
                 if scaling.units:
                     unit_lbl = QLabel(scaling.units, row_widget)
                     unit_lbl.setStyleSheet(
@@ -684,6 +693,7 @@ class RomParamsWidgetCard(WidgetCardBase):
                     hbox.addWidget(unit_lbl)
                 row_ref["kind"] = "scalar"
                 row_ref["edit"] = edit
+                row_ref["unit_lbl"] = unit_lbl
                 row_ref["scaling"] = scaling
 
         if primary_ctrl is not None:
@@ -716,7 +726,11 @@ class RomParamsWidgetCard(WidgetCardBase):
             kind = ref.get("kind")
             if kind == "scalar":
                 edit: QLineEdit = ref["edit"]
-                scaling: ScalingDef = ref["scaling"]
+                scaling = session.active_scaling(tid)
+                ref["scaling"] = scaling
+                unit_lbl = ref.get("unit_lbl")
+                if unit_lbl is not None and unit_lbl.text() != scaling.units:
+                    unit_lbl.setText(scaling.units)
                 txt = scaling.format_value(session.read_cell(tid, 0, 0))
                 if edit.text() != txt:
                     edit.blockSignals(True)
@@ -769,7 +783,7 @@ class RomParamsWidgetCard(WidgetCardBase):
         session = self._get_session()
         if session is None:
             return
-        scaling = tbl.scaling or ScalingDef()
+        scaling = session.active_scaling(table_id)
         step = scaling.coarse_step() if coarse else scaling.fine_step()
         cur = session.read_cell(table_id, 0, 0)
         if session.write_table_cells(

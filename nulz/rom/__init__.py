@@ -1,4 +1,4 @@
-"""Toolkit-free offline SH7058/SH7059 ROM calibration engine and live map tracker."""
+"""Toolkit-free offline ROM calibration engine, multi-format defs, and live map tracker."""
 
 from tools.can_dashboard.rom.checksums import (
     ChecksumDomainStatus,
@@ -6,6 +6,11 @@ from tools.can_dashboard.rom.checksums import (
     ChecksumReport,
     recalculate_checksums,
     verify_checksums,
+)
+from tools.can_dashboard.rom.def_manager import (
+    DefinitionManager,
+    DefinitionSourceEntry,
+    DefinitionSourceStatus,
 )
 from tools.can_dashboard.rom.defs import (
     AxisDef,
@@ -20,9 +25,12 @@ from tools.can_dashboard.rom.defs import (
     Sum16DomainDef,
     SwitchStateDef,
     TableDef,
+    XmlChecksumDef,
     default_definition_pack_path,
     eval_scaling_expr,
     load_definition_pack,
+    load_json_definition_pack,
+    normalize_storage_type,
 )
 from tools.can_dashboard.rom.engine import (
     ByteChange,
@@ -53,6 +61,17 @@ from tools.can_dashboard.rom.ops import (
     preview_pclink_math,
     smooth_selection,
 )
+from tools.can_dashboard.rom.providers import (
+    NativeJsonProvider,
+    RomFormatProvider,
+    RomFormatRegistry,
+    default_format_registry,
+)
+from tools.can_dashboard.rom.romraider_xml import (
+    RomRaiderXmlProvider,
+    load_romraider_xml_files,
+    parse_romraider_xml,
+)
 from tools.can_dashboard.rom.tracker import (
     DEFAULT_TRAIL_LENGTH,
     TRAIL_LENGTH_CHOICES,
@@ -73,15 +92,22 @@ __all__ = [
     "ChecksumLayoutDef",
     "ChecksumReport",
     "DEFAULT_TRAIL_LENGTH",
+    "DefinitionManager",
+    "DefinitionSourceEntry",
+    "DefinitionSourceStatus",
     "MapAxisBinding",
     "MapTrackingState",
     "MirrorMismatch",
     "MirrorParityError",
+    "NativeJsonProvider",
     "PclinkExpr",
     "RomDefinition",
     "RomDefinitionPack",
+    "RomFormatProvider",
+    "RomFormatRegistry",
     "RomIdDef",
     "RomLiveTracker",
+    "RomRaiderXmlProvider",
     "RomSession",
     "Runtime32DomainDef",
     "ScalingDef",
@@ -94,11 +120,13 @@ __all__ = [
     "TableViewMode",
     "TrailPoint",
     "Transaction",
+    "XmlChecksumDef",
     "apply_pclink_math",
     "compute_diff_summary",
     "compute_view_matrix",
     "copy_selection_tsv",
     "default_definition_pack_path",
+    "default_format_registry",
     "eval_scaling_expr",
     "export_table_csv",
     "extrapolate_horizontal",
@@ -107,11 +135,14 @@ __all__ = [
     "interpolate_2d",
     "interpolate_axis",
     "interpolate_horizontal",
-    "interpolate_map_output",
     "interpolate_vertical",
     "load_definition_pack",
+    "load_json_definition_pack",
+    "load_romraider_xml_files",
+    "normalize_storage_type",
     "nudge_selection",
     "parse_pclink_expr",
+    "parse_romraider_xml",
     "paste_selection_tsv",
     "preview_pclink_math",
     "project_axis",

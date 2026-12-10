@@ -1,7 +1,8 @@
-"""ROM calibration dialogs: table math, Axis Setup, Diff Summary, and ROM Info."""
+"""ROM calibration dialogs: table math, Axis Setup, Diff Summary, ROM Info, and Definition Manager."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Callable, Iterable
 
 from PySide6.QtCore import Qt
@@ -10,6 +11,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -27,7 +29,16 @@ from PySide6.QtWidgets import (
 
 from tools.can_dashboard.channels import ChannelCatalog
 from tools.can_dashboard.qt_ui.theme import format_axis_value
-from tools.can_dashboard.rom.defs import ScalingDef
+from tools.can_dashboard.rom.def_manager import (
+    DefinitionManager,
+    DefinitionSourceEntry,
+    DefinitionSourceStatus,
+)
+from tools.can_dashboard.rom.defs import (
+    RomDefinitionPack,
+    ScalingDef,
+    default_definition_pack_path,
+)
 from tools.can_dashboard.rom.engine import RomSession
 from tools.can_dashboard.rom.ops import (
     TableDiffSummary,
@@ -109,7 +120,7 @@ class PclinkMathDialog(QDialog):
             self.expr_input.setCursorPosition(len(initial_text))
         elif self._cells:
             r0, c0 = self._cells[0]
-            scaling = self._tbl.scaling or ScalingDef()
+            scaling = session.active_scaling(table_id)
             self.expr_input.setText(scaling.format_value(session.read_cell(table_id, r0, c0)))
             self.expr_input.selectAll()
 
@@ -126,7 +137,7 @@ class PclinkMathDialog(QDialog):
             self.status_label.setText(f"Invalid expression: {exc}")
             self._ok_btn.setEnabled(False)
             return
-        scaling = self._tbl.scaling or ScalingDef()
+        scaling = self._session.active_scaling(self._table_id)
         items = list(preview.items())
         shown = items[:64]
         self.preview_table.setRowCount(len(shown))
@@ -348,7 +359,8 @@ class AxisSetupDialog(QDialog):
                 addr_sfx += f" (synced: {mirrors_txt})"
         else:
             addr_sfx = " (static)"
-        box = QGroupBox(f"{axis.upper()} Axis: {ax.name} ({ax.scaling.units}){addr_sfx}", self)
+        ax_scaling = self._session.active_axis_scaling(self._table_id, axis)  # type: ignore[arg-type]
+        box = QGroupBox(f"{axis.upper()} Axis: {ax.name} ({ax_scaling.units}){addr_sfx}", self)
         vbox = QVBoxLayout(box)
         if ax.description:
             desc_lbl = QLabel(ax.description, box)
@@ -367,7 +379,7 @@ class AxisSetupDialog(QDialog):
             idx_item.setFlags(idx_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             table.setItem(idx, 0, idx_item)
             text = (
-                ax.scaling.format_value(val)
+                ax_scaling.format_value(val)
                 if isinstance(val, (int, float))
                 else str(val)
             )
@@ -404,11 +416,10 @@ class AxisSetupDialog(QDialog):
             v1 = float(table.item(rows[-1], 1).text())
         except (AttributeError, ValueError):
             return
-        ax = self._tbl.x_axis if axis == "x" else self._tbl.y_axis
-        assert ax is not None
+        ax_scaling = self._session.active_axis_scaling(self._table_id, axis)  # type: ignore[arg-type]
         for r in rows[1:-1]:
             t = (r - rows[0]) / (rows[-1] - rows[0])
-            table.item(r, 1).setText(ax.scaling.format_value(v0 + t * (v1 - v0)))
+            table.item(r, 1).setText(ax_scaling.format_value(v0 + t * (v1 - v0)))
 
     def _save_and_accept(self) -> None:
         # Commit channel bindings and tracking options.
@@ -763,9 +774,51 @@ class RomInfoDialog(QDialog):
     def _populate_checksums(self, *, recalculated: bool) -> None:
         layout = self._session.definition.checksum_layout
         if layout is None:
+            xml_cs = self._session.definition.xml_checksums
+            cs_mod = self._session.definition.rom_id.checksum_module
+            if xml_cs or cs_mod:
+                mod_note = f"module={cs_mod}" if cs_mod else "XML checksum rules"
+                self.cs_status.setText(
+                    f"RomRaider XML checksum metadata ({mod_note}) · "
+                    f"{len(xml_cs)} domain(s) declared (recalculation not bound)"
+                )
+                self.cs_table.setHorizontalHeaderLabels(
+                    ["Type", "Locations", "Range", "Skip", "Status"]
+                )
+                self.cs_table.setRowCount(len(xml_cs))
+                for i, item in enumerate(xml_cs):
+                    loc_parts = []
+                    if item.sum_loc is not None:
+                        loc_parts.append(f"sum=0x{item.sum_loc:06X}")
+                    if item.xor_loc is not None:
+                        loc_parts.append(f"xor=0x{item.xor_loc:06X}")
+                    range_txt = (
+                        f"0x{item.start:06X}..0x{item.end:06X}"
+                        if (item.start is not None and item.end is not None)
+                        else "--"
+                    )
+                    self.cs_table.setItem(i, 0, QTableWidgetItem(item.type or "xml"))
+                    self.cs_table.setItem(
+                        i, 1, QTableWidgetItem(", ".join(loc_parts) or "--")
+                    )
+                    self.cs_table.setItem(i, 2, QTableWidgetItem(range_txt))
+                    self.cs_table.setItem(
+                        i,
+                        3,
+                        QTableWidgetItem(
+                            f"skip=0x{item.skip_loc:06X}"
+                            if item.skip_loc is not None
+                            else "--"
+                        ),
+                    )
+                    self.cs_table.setItem(i, 4, QTableWidgetItem("DECLARED"))
+                return
             self.cs_status.setText("No checksum layout declared for this ROM.")
             self.cs_table.setRowCount(0)
             return
+        self.cs_table.setHorizontalHeaderLabels(
+            ["Domain", "Field", "Stored", "Calculated", "Status"]
+        )
         if recalculated:
             from tools.can_dashboard.rom.checksums import verify_checksums
 
@@ -791,3 +844,279 @@ class RomInfoDialog(QDialog):
 
     def _verify_export_preview(self) -> None:
         self._populate_checksums(recalculated=True)
+
+
+_FORMAT_LABELS: dict[str, str] = {
+    "vq-json": "Native JSON",
+    "romraider-xml": "RomRaider XML",
+    "mixed": "Mixed",
+}
+
+
+class DefinitionManagerDialog(QDialog):
+    """Manage ordered ROM definition files (.xml / .json / .zip / folders) with priority."""
+
+    def __init__(
+        self,
+        manager: DefinitionManager,
+        *,
+        default_dir_provider: Callable[[], str] | None = None,
+        on_remember_dir: Callable[[str], None] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._working_manager = DefinitionManager(
+            manager.entries(), registry=manager.registry
+        )
+        self._default_dir_provider = default_dir_provider
+        self._on_remember_dir = on_remember_dir
+        self._updating_table = False
+
+        self.setWindowTitle("ROM Definition Manager")
+        self.resize(760, 440)
+
+        root = QVBoxLayout(self)
+        root.setSpacing(8)
+
+        hint = QLabel(
+            "Ordered priority list of ROM definition packs (.xml, .json, .zip, or folders). "
+            "Top entries match first when opening a .bin image. Cross-file RomRaider "
+            "<rom base=\"...\"> inheritance is resolved automatically across enabled XML sources.",
+            self,
+        )
+        hint.setWordWrap(True)
+        hint.setProperty("role", "muted")
+        root.addWidget(hint)
+
+        body = QHBoxLayout()
+        body.setSpacing(8)
+
+        self.table = QTableWidget(0, 5, self)
+        self.table.setHorizontalHeaderLabels(
+            ["Priority", "Source", "Format", "ROMs", "Status"]
+        )
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.itemChanged.connect(self._on_item_changed)
+        self.table.currentCellChanged.connect(lambda *_args: self._sync_buttons())
+        body.addWidget(self.table, 1)
+
+        btn_col = QVBoxLayout()
+        btn_col.setSpacing(6)
+        self.add_file_btn = QPushButton("Add Files...", self)
+        self.add_file_btn.clicked.connect(self._prompt_add_files)
+        btn_col.addWidget(self.add_file_btn)
+
+        self.add_folder_btn = QPushButton("Add Folder...", self)
+        self.add_folder_btn.clicked.connect(self._prompt_add_folder)
+        btn_col.addWidget(self.add_folder_btn)
+
+        self.add_default_btn = QPushButton("Add Default Pack", self)
+        self.add_default_btn.clicked.connect(self._add_default_pack)
+        btn_col.addWidget(self.add_default_btn)
+
+        btn_col.addSpacing(8)
+        self.move_up_btn = QPushButton("Move Up", self)
+        self.move_up_btn.clicked.connect(lambda: self.move_selected(-1))
+        btn_col.addWidget(self.move_up_btn)
+
+        self.move_down_btn = QPushButton("Move Down", self)
+        self.move_down_btn.clicked.connect(lambda: self.move_selected(1))
+        btn_col.addWidget(self.move_down_btn)
+
+        self.remove_btn = QPushButton("Remove", self)
+        self.remove_btn.clicked.connect(self.remove_selected)
+        btn_col.addWidget(self.remove_btn)
+        btn_col.addStretch(1)
+        body.addLayout(btn_col)
+        root.addLayout(body, 1)
+
+        self.summary_label = QLabel("", self)
+        self.summary_label.setProperty("role", "muted")
+        root.addWidget(self.summary_label)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+        self._reload_preview()
+
+    def result_entries(self) -> tuple[DefinitionSourceEntry, ...]:
+        return self._working_manager.entries()
+
+    def result_pack(self) -> RomDefinitionPack:
+        return self._working_manager.pack()
+
+    def result_statuses(self) -> tuple[DefinitionSourceStatus, ...]:
+        return self._working_manager.statuses()
+
+    def add_paths(self, paths: Iterable[Path | str]) -> int:
+        added = 0
+        for raw in paths:
+            p = Path(raw).resolve()
+            if self._working_manager.add(p, enabled=True):
+                added += 1
+        if added:
+            self._reload_preview(select_row=len(self._working_manager.entries()) - 1)
+        return added
+
+    def move_selected(self, delta: int) -> bool:
+        row = self.table.currentRow()
+        if row < 0:
+            return False
+        if not self._working_manager.move(row, delta):
+            return False
+        self._reload_preview(select_row=row + delta)
+        return True
+
+    def remove_selected(self) -> bool:
+        row = self.table.currentRow()
+        if row < 0:
+            return False
+        if not self._working_manager.remove(row):
+            return False
+        next_row = min(row, len(self._working_manager.entries()) - 1)
+        self._reload_preview(select_row=next_row if next_row >= 0 else None)
+        return True
+
+    def set_row_enabled(self, row: int, enabled: bool) -> bool:
+        if not self._working_manager.set_enabled(row, enabled):
+            return False
+        self._reload_preview(select_row=row)
+        return True
+
+    def _start_dir(self) -> str:
+        if self._default_dir_provider is not None:
+            return self._default_dir_provider()
+        return ""
+
+    def _prompt_add_files(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Add ROM Definition Files",
+            self._start_dir(),
+            "ROM Definitions (*.xml *.json *.zip);;RomRaider ECU XML (*.xml);;Native JSON Packs (*.json *.zip);;All files (*)",
+        )
+        if not chosen:
+            return
+        if self._on_remember_dir is not None:
+            self._on_remember_dir(chosen[0])
+        self.add_paths(chosen)
+
+    def _prompt_add_folder(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "Add ROM Definitions Folder",
+            self._start_dir(),
+        )
+        if not chosen:
+            return
+        if self._on_remember_dir is not None:
+            self._on_remember_dir(chosen)
+        self.add_paths([chosen])
+
+    def _add_default_pack(self) -> None:
+        default_pack = default_definition_pack_path()
+        if default_pack is not None:
+            self.add_paths([default_pack])
+
+    def _on_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._updating_table or item.column() != 0:
+            return
+        row = item.row()
+        enabled = item.checkState() == Qt.CheckState.Checked
+        self._working_manager.set_enabled(row, enabled)
+        self._reload_preview(select_row=row)
+
+    def _reload_preview(self, *, select_row: int | None = None) -> None:
+        pack, statuses = self._working_manager.load_all()
+        self._updating_table = True
+        try:
+            self.table.setRowCount(len(statuses))
+            for idx, st in enumerate(statuses):
+                prio_item = QTableWidgetItem(f"#{idx + 1}")
+                prio_item.setFlags(
+                    Qt.ItemFlag.ItemIsEnabled
+                    | Qt.ItemFlag.ItemIsSelectable
+                    | Qt.ItemFlag.ItemIsUserCheckable
+                )
+                prio_item.setCheckState(
+                    Qt.CheckState.Checked
+                    if st.entry.enabled
+                    else Qt.CheckState.Unchecked
+                )
+                self.table.setItem(idx, 0, prio_item)
+
+                src_path = Path(st.entry.path)
+                src_item = QTableWidgetItem(src_path.name or st.entry.path)
+                src_item.setToolTip(st.entry.path)
+                self.table.setItem(idx, 1, src_item)
+
+                fmt_label = _FORMAT_LABELS.get(st.format_id, st.format_id or "--")
+                self.table.setItem(idx, 2, QTableWidgetItem(fmt_label))
+
+                self.table.setItem(idx, 3, QTableWidgetItem(str(st.rom_count)))
+
+                if not st.entry.enabled:
+                    status_txt = "Disabled"
+                elif st.loaded:
+                    if st.rom_count == 1 and st.rom_ids:
+                        status_txt = f"OK ({st.rom_ids[0]})"
+                    elif st.rom_count == 0:
+                        status_txt = "OK (base only)"
+                    else:
+                        status_txt = "OK"
+                else:
+                    status_txt = f"Error: {st.error}"
+                status_item = QTableWidgetItem(status_txt)
+                if st.error and st.entry.enabled:
+                    status_item.setToolTip(st.error)
+                self.table.setItem(idx, 4, status_item)
+        finally:
+            self._updating_table = False
+
+        if select_row is not None and 0 <= select_row < self.table.rowCount():
+            self.table.selectRow(select_row)
+
+        loaded_n = sum(1 for st in statuses if st.loaded)
+        err_n = sum(1 for st in statuses if st.entry.enabled and not st.loaded)
+        summary = f"Total: {len(pack.roms)} matchable ROM(s) across {loaded_n} active source(s)"
+        if err_n:
+            summary += f" · {err_n} source error(s)"
+        self.summary_label.setText(summary)
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        row = self.table.currentRow()
+        count = self.table.rowCount()
+        self.move_up_btn.setEnabled(row > 0)
+        self.move_down_btn.setEnabled(0 <= row < count - 1)
+        self.remove_btn.setEnabled(0 <= row < count)
+        default_pack = default_definition_pack_path()
+        if default_pack is None:
+            self.add_default_btn.setEnabled(False)
+        else:
+            default_resolved = str(default_pack.resolve())
+            present = False
+            for e in self._working_manager.entries():
+                try:
+                    if str(Path(e.path).resolve()) == default_resolved:
+                        present = True
+                        break
+                except OSError:
+                    if e.path == default_resolved:
+                        present = True
+                        break
+            self.add_default_btn.setEnabled(not present)

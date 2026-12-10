@@ -19,6 +19,7 @@ from tools.can_dashboard.qt_ui.rom import (
 )
 from tools.can_dashboard.qt_ui.rom.dialogs import (
     AxisSetupDialog,
+    DefinitionManagerDialog,
     PclinkMathDialog,
     RomDiffSummaryDialog,
     RomInfoDialog,
@@ -453,3 +454,130 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
         ]
     finally:
         win_legacy.shutdown()
+
+
+def test_definition_manager_dialog_xml_float_and_settings_persistence(qt_app, tmp_path):
+    """Verify DefinitionManagerDialog, RomRaider XML float/geometry rendering, and restart persistence (#242)."""
+    import struct
+    from tools.can_dashboard.rom import DefinitionSourceEntry
+
+    xml_path = tmp_path / "subaru_demo.xml"
+    xml_path.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<roms>
+  <rom>
+    <romid>
+      <xmlid>SUBBASE</xmlid>
+      <memmodel>SH7058</memmodel>
+      <endian>big</endian>
+      <filesize>256</filesize>
+    </romid>
+    <table name="Boost Target" type="3D" category="Turbo//Boost" storagetype="float"
+           sizex="2" sizey="2" swapxy="true" flipx="true" userlevel="2">
+      <scaling units="bar" expression="x" to_byte="x" format="0.00"/>
+      <scaling units="PSI" expression="x*14.50377" to_byte="x/14.50377" format="0.0"/>
+      <table type="X Axis" name="TPS" storagetype="float" sizex="2">
+        <scaling units="%" expression="x" to_byte="x" format="0"/>
+      </table>
+      <table type="Y Axis" name="RPM" storagetype="float" sizey="2">
+        <scaling units="RPM" expression="x" to_byte="x" format="0"/>
+      </table>
+    </table>
+  </rom>
+  <rom base="SUBBASE">
+    <romid>
+      <xmlid>SUBXML1</xmlid>
+      <internalidaddress>0004</internalidaddress>
+      <internalidstring>SUBXML1</internalidstring>
+      <make>Subaru</make>
+      <model>Impreza</model>
+      <checksummodule>subarudbw</checksummodule>
+    </romid>
+    <checksum type="subarudbw" start="0x0" end="0x100"/>
+    <table name="Boost Target" storageaddress="0x0040">
+      <table type="X Axis" storageaddress="0x0020"/>
+      <table type="Y Axis" storageaddress="0x0030"/>
+    </table>
+  </rom>
+</roms>
+""",
+        encoding="utf-8",
+    )
+    bin_path = tmp_path / "subxml1.bin"
+    raw = bytearray(256)
+    raw[0x04 : 0x04 + 7] = b"SUBXML1"
+    struct.pack_into(">2f", raw, 0x20, 20.0, 80.0)
+    struct.pack_into(">2f", raw, 0x30, 2000.0, 5000.0)
+    struct.pack_into(">4f", raw, 0x40, 0.8, 1.0, 1.2, 1.5)
+    bin_path.write_bytes(bytes(raw))
+
+    settings_path = tmp_path / "settings.json"
+    plan = cli.parse_cli(
+        ["--demo", "--no-auto-connect", "--no-log-file", "--settings", str(settings_path)]
+    )
+    assert isinstance(plan, cli.LaunchDashboard)
+
+    json_pack = default_definition_pack_path()
+    assert json_pack is not None
+
+    window = DashboardMainWindow(plan)
+    try:
+        plugin = install_rom_plugin(window)
+        assert "rom.def_manager" in window._menu_actions
+
+        # Exercise DefinitionManagerDialog add, reorder, toggle, and apply.
+        dlg = DefinitionManagerDialog(plugin.def_manager, parent=window)
+        dlg.add_paths([xml_path])
+        assert dlg.table.rowCount() >= 2
+        # Move the newly added XML to priority #1.
+        dlg.table.selectRow(dlg.table.rowCount() - 1)
+        while dlg.table.currentRow() > 0:
+            assert dlg.move_selected(-1)
+        assert dlg.result_entries()[0].path == str(xml_path.resolve())
+        assert "matchable ROM(s)" in dlg.summary_label.text()
+
+        # Apply configured priority list to plugin (persists to settings.json).
+        pack = plugin.apply_definition_sources(dlg.result_entries(), persist=True)
+        dlg.close()
+        assert "SUBXML1" in pack.rom_ids()
+        assert "JK08A" in pack.rom_ids()
+        window.controller.wait_background(2.0)
+
+        # Auto-match the synthetic Subaru XML .bin and render 3D float widget + RomInfoDialog.
+        session = plugin.open_rom(bin_path, persist=False)
+        assert session.definition.rom_id.xmlid == "SUBXML1"
+        boost = session.definition.table_by_name("Boost Target")
+        assert boost is not None
+        spec = plugin.open_table_widget(boost.id)
+        assert spec is not None
+        qt_app.processEvents()
+        card = window.workspace_area.canvas._cards[spec.id]
+        assert isinstance(card, Rom3DWidgetCard)
+        assert not _render_to_image(card).isNull()
+        # Switch scaling to PSI and re-render cleanly.
+        session.set_table_scaling(boost.id, "PSI")
+        assert not _render_to_image(card).isNull()
+
+        info_dlg = RomInfoDialog(session, parent=window)
+        assert "subarudbw" in info_dlg.cs_status.text()
+        assert info_dlg.cs_table.rowCount() == 1
+        info_dlg.close()
+
+        # Real JK08A stock .bin also auto-matches across the same multi-pack manager.
+        jk_session = plugin.open_rom(_stock_rom_path("JK08A"), persist=False)
+        assert jk_session.definition.rom_id.xmlid == "JK08A"
+    finally:
+        window.shutdown()
+
+    # Restart window and confirm persisted definition_sources reload in priority order.
+    restarted = DashboardMainWindow(plan)
+    try:
+        plugin2 = install_rom_plugin(restarted)
+        assert plugin2.pack is not None
+        assert plugin2.def_manager.entries()[0] == DefinitionSourceEntry(
+            str(xml_path.resolve()), True
+        )
+        assert plugin2.pack.by_id("SUBXML1") is not None
+        assert plugin2.pack.by_id("JK08A") is not None
+    finally:
+        restarted.shutdown()

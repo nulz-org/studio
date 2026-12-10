@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Sequence
 import uuid
 
 from PySide6.QtCore import QSize
@@ -18,6 +18,7 @@ from tools.can_dashboard.extensions import (
 )
 from tools.can_dashboard.qt_ui.icons import render_icon
 from tools.can_dashboard.qt_ui.rom.dialogs import (
+    DefinitionManagerDialog,
     RomDiffSummaryDialog,
     RomInfoDialog,
 )
@@ -33,6 +34,10 @@ from tools.can_dashboard.qt_ui.rom.widgets import (
 if TYPE_CHECKING:
     from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
 from tools.can_dashboard.qt_ui.theme import ThemeTokens, scaled_px
+from tools.can_dashboard.rom.def_manager import (
+    DefinitionManager,
+    DefinitionSourceEntry,
+)
 from tools.can_dashboard.rom.defs import (
     RomDefinitionPack,
     default_definition_pack_path,
@@ -106,6 +111,7 @@ class RomWorkbenchPlugin:
 
     def __init__(self, window: DashboardMainWindow) -> None:
         self.window = window
+        self.def_manager = DefinitionManager()
         self.pack: RomDefinitionPack | None = None
         self.session: RomSession | None = None
         self._compare_view: TableViewMode = "current"
@@ -124,7 +130,7 @@ class RomWorkbenchPlugin:
         self.tree_dock = RomCalibrationTreeDock(window)
         self.tree_dock.table_open_requested.connect(self.open_table_widget)
         self.tree_dock.table_revert_requested.connect(self._revert_single_table)
-        self.tree_dock.load_defs_requested.connect(self.prompt_load_defs)
+        self.tree_dock.load_defs_requested.connect(self.open_definition_manager)
         self.tree_dock.open_rom_requested.connect(self.prompt_open_rom)
         self.tree_dock.compare_rom_requested.connect(self.prompt_load_compare)
         self.tree_dock.export_rom_requested.connect(self.prompt_export_rom)
@@ -170,18 +176,32 @@ class RomWorkbenchPlugin:
         # or append the starter ROM Tuning tab to a fresh default workspace.
         self._init_starter_workspace()
 
-        # Auto-load the last user-selected definition pack first, then fall back to repo default.
-        saved_defs = window.controller.settings.last_defs_path.strip()
-        candidate_defs: Path | None = None
-        if saved_defs and Path(saved_defs).exists():
-            candidate_defs = Path(saved_defs)
-        else:
-            candidate_defs = default_definition_pack_path()
-        if candidate_defs is not None:
+        # Auto-load persisted Definition Manager sources first, falling back to
+        # last_defs_path and finally the repository default JSON pack.
+        saved_sources = window.controller.settings.definition_sources
+        if saved_sources:
             try:
-                self.load_definition_pack(candidate_defs, persist=False)
+                self.apply_definition_sources(
+                    [
+                        DefinitionSourceEntry(path=s.path, enabled=s.enabled)
+                        for s in saved_sources
+                    ],
+                    persist=False,
+                )
             except Exception:
                 pass
+        else:
+            saved_defs = window.controller.settings.last_defs_path.strip()
+            candidate_defs: Path | None = None
+            if saved_defs and Path(saved_defs).exists():
+                candidate_defs = Path(saved_defs)
+            else:
+                candidate_defs = default_definition_pack_path()
+            if candidate_defs is not None:
+                try:
+                    self.load_definition_pack(candidate_defs, persist=False)
+                except Exception:
+                    pass
         # Auto-load the last opened ROM image on startup when definitions are ready.
         smoke = bool(getattr(window.plan, "smoke_test", False))
         saved_rom = window.controller.settings.last_rom_path.strip()
@@ -246,8 +266,14 @@ class RomWorkbenchPlugin:
                     handler=self.clear_compare,
                 ),
                 MenuItemSpec(
+                    item_id="rom.def_manager",
+                    label="Definition Manager...",
+                    order=38,
+                    handler=self.open_definition_manager,
+                ),
+                MenuItemSpec(
                     item_id="rom.load_defs",
-                    label="Load Definition Pack (.json / .zip)...",
+                    label="Load Definition Pack (.xml / .json / .zip)...",
                     order=40,
                     handler=self.prompt_load_defs,
                 ),
@@ -412,20 +438,104 @@ class RomWorkbenchPlugin:
                 self.window.controller.flush_settings()
         self.tracker.detach_controller()
 
-    def load_definition_pack(
-        self, path: Path | str, *, persist: bool = True
+    def _format_pack_summary(self) -> str:
+        if self.pack is None or not self.pack.roms:
+            return "No definitions loaded"
+        statuses = self.def_manager.statuses()
+        loaded_n = sum(1 for st in statuses if st.loaded)
+        if loaded_n > 1:
+            return f"Defs loaded: {len(self.pack.roms)} ROMs ({loaded_n} sources)"
+        src_name = self.pack.source_path.name if self.pack.source_path is not None else "pack"
+        return f"Defs loaded: {len(self.pack.roms)} ROMs ({src_name})"
+
+    def apply_definition_sources(
+        self,
+        entries: Sequence[DefinitionSourceEntry],
+        *,
+        persist: bool = True,
     ) -> RomDefinitionPack:
-        resolved = Path(path).resolve()
-        self.pack = load_definition_pack(resolved)
+        self.def_manager.replace_entries(entries)
+        pack, _statuses = self.def_manager.load_all()
+        self.pack = pack if pack.roms else None
         if persist:
-            self.window.controller.store_settings(last_defs_path=str(resolved))
+            settings_sources = tuple(
+                dashboard_settings.DefinitionSourceSetting(
+                    path=e.path, enabled=e.enabled
+                )
+                for e in self.def_manager.entries()
+            )
+            primary_path = str(pack.source_path) if pack.source_path is not None else ""
+            self.window.controller.store_settings(
+                definition_sources=settings_sources,
+                last_defs_path=primary_path,
+            )
             self.window.controller.flush_settings()
-        self.tree_dock.set_pack_summary(
-            f"Defs loaded: {len(self.pack.roms)} ROMs ({resolved.name})"
-        )
+        self.tree_dock.set_pack_summary(self._format_pack_summary())
         self._refresh_chrome()
         self.window.update_ecu_identity_label()
-        return self.pack
+        return pack
+
+    def load_definition_pack(
+        self,
+        path: Path | str,
+        *,
+        persist: bool = True,
+        replace_sources: bool = True,
+    ) -> RomDefinitionPack:
+        resolved = Path(path).expanduser().resolve()
+        if not resolved.exists():
+            raise FileNotFoundError(f"definition pack not found: {resolved}")
+        if replace_sources:
+            new_entries: list[DefinitionSourceEntry] = [
+                DefinitionSourceEntry(path=str(resolved), enabled=True)
+            ]
+        else:
+            new_entries = [DefinitionSourceEntry(path=str(resolved), enabled=True)]
+            for entry in self.def_manager.entries():
+                try:
+                    same = Path(entry.path).expanduser().resolve() == resolved
+                except OSError:
+                    same = entry.path == str(resolved)
+                if not same:
+                    new_entries.append(entry)
+
+        probe = DefinitionManager(new_entries, registry=self.def_manager.registry)
+        pack, statuses = probe.load_all()
+        if not statuses or not statuses[0].loaded:
+            err = statuses[0].error if statuses else f"failed to load {resolved.name}"
+            raise ValueError(err)
+
+        self.def_manager = probe
+        self.pack = pack if pack.roms else None
+        if persist:
+            settings_sources = tuple(
+                dashboard_settings.DefinitionSourceSetting(
+                    path=e.path, enabled=e.enabled
+                )
+                for e in self.def_manager.entries()
+            )
+            self.window.controller.store_settings(
+                last_defs_path=str(resolved),
+                definition_sources=settings_sources,
+            )
+            self.window.controller.flush_settings()
+        self.tree_dock.set_pack_summary(self._format_pack_summary())
+        self._refresh_chrome()
+        self.window.update_ecu_identity_label()
+        return pack
+
+    def open_definition_manager(self) -> None:
+        dlg = DefinitionManagerDialog(
+            self.def_manager,
+            default_dir_provider=lambda: self.window.dialog_dir("defs"),
+            on_remember_dir=lambda p: self.window.remember_dialog_dir("defs", p),
+            parent=self.window,
+        )
+        if dlg.exec() == DefinitionManagerDialog.DialogCode.Accepted:
+            pack = self.apply_definition_sources(dlg.result_entries(), persist=True)
+            self.window.toasts.push(
+                f"Definition Manager: {len(pack.roms)} ROM definition(s) active"
+            )
 
     def open_rom(
         self,
@@ -435,7 +545,9 @@ class RomWorkbenchPlugin:
         reveal_dock: bool = True,
     ) -> RomSession:
         if self.pack is None:
-            raise ValueError("Load a ROM definition pack (.json or .zip) first.")
+            raise ValueError(
+                "Load a ROM definition pack (.xml, .json, or .zip) via Definition Manager first."
+            )
         resolved = Path(path).resolve()
         self.session = RomSession.open_image(resolved, self.pack)
         if persist:
@@ -504,8 +616,14 @@ class RomWorkbenchPlugin:
     def export_rom(self, path: Path | str) -> Path:
         if self.session is None:
             raise ValueError("No ROM is currently loaded.")
+        has_cs = self.session.definition.checksum_layout is not None
         out = self.session.export_file(path, recalculate_checksums=True)
-        self.window.toasts.push(f"Exported verified ROM · {out.name}")
+        if has_cs:
+            self.window.toasts.push(f"Exported verified ROM · {out.name}")
+        else:
+            self.window.toasts.push(
+                f"Exported ROM (checksums not recalculated) · {out.name}"
+            )
         return out
 
     def prompt_load_defs(self) -> None:
@@ -513,14 +631,20 @@ class RomWorkbenchPlugin:
             self.window,
             "Load ROM Definition Pack",
             self.window.dialog_dir("defs"),
-            "ROM Definition Packs (*.json *.zip);;All files (*)",
+            "ROM Definitions (*.xml *.json *.zip);;RomRaider ECU XML (*.xml);;Native JSON Packs (*.json *.zip);;All files (*)",
         )
         if not chosen:
             return
         self.window.remember_dialog_dir("defs", chosen)
         try:
-            pack = self.load_definition_pack(chosen, persist=True)
-            self.window.toasts.push(f"Loaded {len(pack.roms)} ROM definitions")
+            resolved = Path(chosen).expanduser().resolve()
+            pack = self.load_definition_pack(
+                resolved, persist=True, replace_sources=False
+            )
+            st0 = self.def_manager.statuses()[0]
+            self.window.toasts.push(
+                f"Loaded {st0.rom_count} ROM(s) from {resolved.name} ({len(pack.roms)} total)"
+            )
         except Exception as exc:
             QMessageBox.warning(self.window, "Definition Pack Error", str(exc))
 

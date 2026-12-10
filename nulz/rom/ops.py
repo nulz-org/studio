@@ -16,8 +16,15 @@ Scope = Literal["cell", "row", "table"]
 TableViewMode = Literal["current", "compare", "delta", "pct_diff"]
 
 _PCLINK_RE = re.compile(
-    r"^\s*(?P<op>[=+\-*/%])?\s*(?P<val>[+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?P<pct>%)?\s*(?P<scope>[crtCRT])?\s*$"
+    r"^\s*(?P<op>[=+\-*/%])?\s*(?P<val>[+-]?(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d*)?|\.\d+))\s*(?P<pct>%)?\s*(?P<scope>[crtCRT])?\s*$"
 )
+
+
+def _parse_numeric_token(token: str) -> float:
+    tok = token.strip()
+    if tok.startswith(("0x", "0X", "+0x", "+0X", "-0x", "-0X")):
+        return float(int(tok, 16))
+    return float(tok)
 
 
 @dataclass(frozen=True)
@@ -64,7 +71,7 @@ def parse_pclink_expr(text: str) -> PclinkExpr:
             "expected [=+-*/%]<number>[%][c|r|t]"
         )
     op = match.group("op")
-    val = float(match.group("val"))
+    val = _parse_numeric_token(match.group("val"))
     has_pct = bool(match.group("pct"))
     scope_char = (match.group("scope") or "c").lower()
     scope: Scope = {"c": "cell", "r": "row", "t": "table"}[scope_char]
@@ -158,8 +165,7 @@ def nudge_selection(
     steps: int = 1,
     coarse: bool = False,
 ) -> bool:
-    tbl = session.table(table_id)
-    scaling = tbl.scaling or ScalingDef()
+    scaling = session.active_scaling(table_id)
     step = scaling.coarse_step() if coarse else scaling.fine_step()
     delta = step * float(steps)
     updates = {
@@ -431,8 +437,7 @@ def copy_selection_tsv(
     cell_set = set(cells)
     if not cell_set:
         return ""
-    tbl = session.table(table_id)
-    scaling = tbl.scaling or ScalingDef()
+    scaling = session.active_scaling(table_id)
     rows = sorted({r for r, _c in cell_set})
     cols = sorted({c for _r, c in cell_set})
     r0, r1 = rows[0], rows[-1]
@@ -466,7 +471,7 @@ def paste_selection_tsv(
                 continue
             r, c = base_r + dr, base_c + dc
             if 0 <= r < tbl.rows and 0 <= c < tbl.cols:
-                updates[(r, c)] = float(tok)
+                updates[(r, c)] = _parse_numeric_token(tok)
     if not updates:
         return 0
     changed = session.write_table_cells(table_id, updates, label="Paste TSV")
@@ -476,7 +481,9 @@ def paste_selection_tsv(
 def export_table_csv(session: RomSession, table_id: str) -> str:
     """Export a 3D/2D/1D table with its axis headers as RFC-4180 CSV."""
     tbl = session.table(table_id)
-    scaling = tbl.scaling or ScalingDef()
+    scaling = session.active_scaling(table_id)
+    x_scaling = session.active_axis_scaling(table_id, "x") if tbl.x_axis else None
+    y_scaling = session.active_axis_scaling(table_id, "y") if tbl.y_axis else None
     x_vals = session.read_axis_values(table_id, "x")
     y_vals = session.read_axis_values(table_id, "y") if tbl.is_3d else [tbl.name]
     matrix = session.read_table_matrix(table_id)
@@ -485,14 +492,14 @@ def export_table_csv(session: RomSession, table_id: str) -> str:
     writer = csv.writer(buf)
     corner = f"{tbl.y_axis.name if tbl.y_axis else 'Row'} \\ {tbl.x_axis.name if tbl.x_axis else 'Col'}"
     header = [corner] + [
-        (tbl.x_axis.scaling.format_value(v) if (tbl.x_axis and isinstance(v, (int, float))) else str(v))
+        (x_scaling.format_value(v) if (x_scaling and isinstance(v, (int, float))) else str(v))
         for v in x_vals
     ]
     writer.writerow(header)
     for r, row_vals in enumerate(matrix):
         y_label = (
-            tbl.y_axis.scaling.format_value(y_vals[r])
-            if (tbl.y_axis and isinstance(y_vals[r], (int, float)))
+            y_scaling.format_value(y_vals[r])
+            if (y_scaling and isinstance(y_vals[r], (int, float)))
             else str(y_vals[r])
         )
         writer.writerow([y_label] + [scaling.format_value(v) for v in row_vals])
@@ -586,25 +593,35 @@ def compute_diff_summary(
         cur_mat = session.read_table_matrix(tbl.id, source="current")
         base_mat = session.read_table_matrix(tbl.id, source=against)
         deltas: list[float] = []
+        changed_count = 0
         total = tbl.rows * tbl.cols
         for r in range(tbl.rows):
             for c in range(tbl.cols):
-                if session.read_cell_raw(tbl.id, r, c, source="current") != session.read_cell_raw(
-                    tbl.id, r, c, source=against
-                ):
-                    deltas.append(cur_mat[r][c] - base_mat[r][c])
-        if deltas:
+                if tbl.bit_mask is not None:
+                    differs = session.read_cell_raw(
+                        tbl.id, r, c, source="current"
+                    ) != session.read_cell_raw(tbl.id, r, c, source=against)
+                else:
+                    differs = session.read_cell_bytes(
+                        tbl.id, r, c, source="current"
+                    ) != session.read_cell_bytes(tbl.id, r, c, source=against)
+                if differs:
+                    changed_count += 1
+                    d = cur_mat[r][c] - base_mat[r][c]
+                    if math.isfinite(d):
+                        deltas.append(d)
+        if changed_count:
             summaries.append(
                 TableDiffSummary(
                     table_id=tbl.id,
                     name=tbl.name,
                     category=tbl.category,
                     type=tbl.type,
-                    changed_cells=len(deltas),
+                    changed_cells=changed_count,
                     total_cells=total,
-                    min_delta=min(deltas),
-                    max_delta=max(deltas),
-                    mean_delta=sum(deltas) / len(deltas),
+                    min_delta=min(deltas) if deltas else None,
+                    max_delta=max(deltas) if deltas else None,
+                    mean_delta=(sum(deltas) / len(deltas)) if deltas else None,
                 )
             )
     return summaries

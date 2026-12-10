@@ -4,19 +4,27 @@ from __future__ import annotations
 
 import ast
 import csv
+import math
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 import zipfile
 
 from patches import rom_checksums
+from tools.can_dashboard import settings as dashboard_settings
 from tools.can_dashboard.rom import (
     AxisDef,
     BitDef,
+    DefinitionManager,
+    DefinitionSourceEntry,
     MirrorParityError,
+    NativeJsonProvider,
     RomDefinition,
     RomDefinitionPack,
+    RomFormatProvider,
     RomIdDef,
+    RomRaiderXmlProvider,
     RomSession,
     ScalingDef,
     SwitchStateDef,
@@ -26,6 +34,7 @@ from tools.can_dashboard.rom import (
     compute_view_matrix,
     copy_selection_tsv,
     default_definition_pack_path,
+    default_format_registry,
     eval_scaling_expr,
     export_table_csv,
     extrapolate_horizontal,
@@ -38,6 +47,7 @@ from tools.can_dashboard.rom import (
     load_definition_pack,
     nudge_selection,
     parse_pclink_expr,
+    parse_romraider_xml,
     paste_selection_tsv,
     preview_pclink_math,
     smooth_selection,
@@ -57,10 +67,15 @@ def _stock_rom_path(rom_label: str) -> Path:
 
 
 class RomDefinitionPackTest(unittest.TestCase):
-    def test_rom_package_is_toolkit_and_xml_free(self):
+    def test_rom_package_is_toolkit_free_and_xml_isolated(self):
         rom_dir = ROOT / "tools/can_dashboard/rom"
-        forbidden = {"PySide6", "tkinter", "xml"}
+        always_forbidden = {"PySide6", "tkinter"}
         for path in sorted(rom_dir.glob("*.py")):
+            forbidden = (
+                always_forbidden
+                if path.name == "romraider_xml.py"
+                else (always_forbidden | {"xml"})
+            )
             tree = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
@@ -595,6 +610,648 @@ class SynchronizedMirrorsTest(unittest.TestCase):
         session.revert_table(scalar.id)
         for addr in (0x10, 0x20, 0x30):
             self.assertEqual(session.working[addr : addr + 2], b"\x00\x00")
+
+
+class SafeJepScalingEvaluatorTest(unittest.TestCase):
+    def test_jep_power_bitwise_and_math_functions(self):
+        # JEP '^' exponentiation with mathematical precedence (higher than + and right-associative).
+        self.assertAlmostEqual(eval_scaling_expr("2 + 3^2", 0), 11.0)
+        self.assertAlmostEqual(eval_scaling_expr("x^2 + 1", 3), 10.0)
+        self.assertAlmostEqual(eval_scaling_expr("2^3^2", 0), 512.0)
+        self.assertAlmostEqual(eval_scaling_expr("10^(x/100)", 200), 100.0)
+
+        # Bitwise operators on float x inputs (matching RomRaider integer semantics).
+        self.assertAlmostEqual(eval_scaling_expr("x & 0x7F", 0xFF), 127.0)
+        self.assertAlmostEqual(eval_scaling_expr("(x >> 4) & 0x0F", 0xAB), 10.0)
+        self.assertAlmostEqual(eval_scaling_expr("(x << 2) | 1", 5), 21.0)
+        self.assertAlmostEqual(eval_scaling_expr("~x & 0xFF", 0x0F), 0xF0)
+        self.assertAlmostEqual(eval_scaling_expr("xor(x, 0xFF)", 0x0F), 0xF0)
+        self.assertAlmostEqual(eval_scaling_expr("bitand(x, 0x3C)", 0xFF), 0x3C)
+        self.assertAlmostEqual(eval_scaling_expr("bitor(x, 0x80)", 0x05), 0x85)
+
+        # Math functions, uppercase X, and constants.
+        self.assertAlmostEqual(eval_scaling_expr("abs(X - 10)", 3), 7.0)
+        self.assertAlmostEqual(eval_scaling_expr("min(x, 100)", 150), 100.0)
+        self.assertAlmostEqual(eval_scaling_expr("max(0, x, 50)", 20), 50.0)
+        self.assertAlmostEqual(eval_scaling_expr("floor(x / 3)", 10), 3.0)
+        self.assertAlmostEqual(eval_scaling_expr("ceil(x / 3)", 10), 4.0)
+        self.assertAlmostEqual(eval_scaling_expr("sqrt(x)", 16), 4.0)
+        self.assertAlmostEqual(eval_scaling_expr("pow(x, 3)", 2), 8.0)
+        self.assertAlmostEqual(eval_scaling_expr("log10(x)", 1000), 3.0)
+        self.assertAlmostEqual(eval_scaling_expr("ln(e)", 0), 1.0)
+        self.assertAlmostEqual(eval_scaling_expr("sin(pi / 2)", 0), 1.0)
+
+        # 1/x formula must not crash fine_step() at x=0; DecimalFormat variants parse cleanly.
+        inv_sc = ScalingDef("RPM", "1000000/x", "1000000/x", format="0.00%")
+        self.assertEqual(inv_sc.decimals(), 2)
+        self.assertGreater(inv_sc.fine_step(), 0.0)
+        hex_sc = ScalingDef("hex", "x", "x", format="hex")
+        self.assertEqual(hex_sc.format_value(0xAB), "0xAB")
+
+    def test_rejects_injection_and_dos_expressions(self):
+        bad_exprs = [
+            "__import__('os').system('echo hi')",
+            "(lambda: 1)()",
+            "x.__class__.__mro__",
+            "[i for i in range(10)]",
+            "abs.__globals__",
+            "open('/etc/passwd')",
+            "'hello'",
+            "True",
+            "None",
+            "__op_pow(2, 3)",
+            "min(x)",
+            "abs(x, 1)",
+            "abs(v=x)",
+            "2^10000",
+            "9^9^9",
+            "1 << 100000",
+            "1 >> -1",
+            "(-2)^0.5",
+            "x + " * 140 + "1",
+            "unknown_var + 1",
+        ]
+        for expr in bad_exprs:
+            with self.subTest(expr=expr[:40]):
+                with self.assertRaises((ValueError, OverflowError)):
+                    eval_scaling_expr(expr, 5.0)
+
+
+_SUBARU_STYLE_MULTI_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<roms>
+  <scalingbase name="TempC" units="degC" expression="x-40" to_byte="x+40" format="0.0" fineincrement="1" coarseincrement="5"/>
+  <scalingbase name="TempF" units="degF" expression="(x-40)*1.8+32" to_byte="(x-32)/1.8+40" format="0.0" fineincrement="1" coarseincrement="5"/>
+  <scalingbase name="BoostFloat" units="bar" expression="x" to_byte="x" format="0.000" storagetype="float" endian="big" fineincrement="0.01" coarseincrement="0.05"/>
+
+  <!-- Child declared BEFORE parent to verify order-independent multi-level inheritance -->
+  <rom base="MIDBASE">
+    <romid>
+      <xmlid>SUBTEST01</xmlid>
+      <internalidstring>SUBTEST01</internalidstring>
+      <ecuid>1A2B3C4D5E</ecuid>
+      <year>2008</year>
+      <model>Impreza</model>
+      <submodel>WRX STI</submodel>
+    </romid>
+    <checksum type="subarudbw" start="0x0" end="0x200"/>
+    <table name="Target Boost" storageaddress="0x0040">
+      <table type="X Axis" storageaddress="0x0020"/>
+      <table type="Y Axis" storageaddress="0x0030"/>
+    </table>
+    <table name="Coolant Comp" storageaddress="0x0080">
+      <table type="Y Axis" storageaddress="0x0070"/>
+    </table>
+    <table name="DTC P0420" storageaddress="0x00A0"/>
+    <table name="Raw Flag Byte" storageaddress="0x00B0"/>
+    <table name="Little Endian Float Scalar" type="1D" category="Custom//Scalars"
+           storageaddress="0x00C0" storagetype="float" endian="little" userlevel="3">
+      <scaling units="Nm" expression="x*2" to_byte="x/2" format="0.00"/>
+    </table>
+  </rom>
+
+  <rom base="ROOTBASE">
+    <romid>
+      <xmlid>MIDBASE</xmlid>
+      <internalidaddress>0008</internalidaddress>
+      <filesize>512</filesize>
+      <make>Subaru</make>
+      <checksummodule>subarudbw</checksummodule>
+    </romid>
+    <table name="Target Boost" swapxy="true" flipx="true" flipy="true" userlevel="2">
+      <scaling name="BoostFloat"/>
+      <scaling units="PSI" expression="x*14.50377" to_byte="x/14.50377" format="0.00"/>
+    </table>
+  </rom>
+
+  <rom>
+    <romid>
+      <xmlid>ROOTBASE</xmlid>
+      <memmodel>SH7058</memmodel>
+      <endian>big</endian>
+    </romid>
+    <table name="Target Boost" type="3D" category="Turbo//Boost" sizex="3" sizey="2">
+      <description>3D float boost surface with swapxy/flipx/flipy.</description>
+      <scaling name="BoostFloat"/>
+      <table type="X Axis" name="Throttle" storagetype="float" sizex="3">
+        <scaling units="%" expression="x" to_byte="x" format="0.0"/>
+      </table>
+      <table type="Y Axis" name="Engine Speed" storagetype="float" sizey="2">
+        <scaling units="RPM" expression="x" to_byte="x" format="0"/>
+      </table>
+    </table>
+    <table name="Coolant Comp" type="2D" category="Fuel//Warmup" storagetype="uint8" sizey="4" flipy="true" userlevel="4">
+      <scaling name="TempC"/>
+      <scaling name="TempF"/>
+      <table type="Y Axis" name="Coolant Temp" storagetype="uint8" sizey="4">
+        <scaling name="TempC"/>
+        <scaling name="TempF"/>
+      </table>
+    </table>
+    <table name="DTC P0420" type="Switch" category="Diagnostics//DTC" storagetype="bloblist" userlevel="5">
+      <state name="Enabled" data="01 02 03 04"/>
+      <state name="Disabled" data="00 00 00 00"/>
+    </table>
+    <table name="Raw Flag Byte" type="1D" category="Diagnostics//Flags" storagetype="hex" userlevel="5">
+      <scaling units="hex" expression="x" to_byte="x" format="hex"/>
+    </table>
+    <table name="Unimplemented Base Table" type="1D" category="Fuel" storagetype="uint8">
+      <scaling units="raw" expression="x" to_byte="x" format="0"/>
+    </table>
+  </rom>
+</roms>
+"""
+
+
+class RomRaiderXmlProviderTest(unittest.TestCase):
+    def test_provider_protocol_and_real_jk08a_xml_parity(self):
+        reg = default_format_registry()
+        xml_provider = reg.get("romraider-xml")
+        json_provider = reg.get("vq-json")
+        self.assertIsInstance(xml_provider, RomFormatProvider)
+        self.assertIsInstance(json_provider, RomFormatProvider)
+        self.assertIsInstance(xml_provider, RomRaiderXmlProvider)
+        self.assertIsInstance(json_provider, NativeJsonProvider)
+
+        jk08a_xml_path = ROOT / "defs/JK08A.xml"
+        xml_pack = load_definition_pack(jk08a_xml_path)
+        self.assertEqual(xml_pack.rom_ids(), ("JK08A",))
+        xml_def = xml_pack.by_id("JK08A")
+        assert xml_def is not None
+        self.assertEqual(len(xml_def.xml_checksums), 2)
+        self.assertEqual(xml_def.xml_checksums[0].type, "alt")
+        self.assertEqual(xml_def.xml_checksums[1].type, "alt2")
+        self.assertEqual(xml_def.xml_checksums[1].skip_loc, 0x20000)
+
+        stock_path = _stock_rom_path("JK08A")
+        xml_session = RomSession.open_image(stock_path, xml_pack)
+        json_pack = load_definition_pack(default_definition_pack_path())
+        json_session = RomSession.open_image(stock_path, json_pack)
+
+        # Cross-check 3D map values, axis breakpoints, logparam->channel_key, and userlevel.
+        xml_tbl = xml_session.definition.table_by_name("Intake CVTC Target - Main")
+        json_tbl = json_session.definition.table_by_name("Intake CVTC Target - Main")
+        assert xml_tbl is not None and json_tbl is not None
+        self.assertEqual(xml_tbl.category, "Variable Valve Timing / Intake Cam")
+        self.assertEqual(xml_tbl.userlevel, 1)
+        assert xml_tbl.x_axis is not None and xml_tbl.y_axis is not None
+        self.assertEqual(xml_tbl.x_axis.channel_key, "normalized_load")
+        self.assertEqual(xml_tbl.y_axis.channel_key, "stock_rpm")
+        self.assertEqual(
+            xml_session.read_table_matrix(xml_tbl.id),
+            json_session.read_table_matrix(json_tbl.id),
+        )
+        self.assertEqual(
+            xml_session.read_axis_values(xml_tbl.id, "x"),
+            json_session.read_axis_values(json_tbl.id, "x"),
+        )
+        self.assertEqual(
+            xml_session.read_axis_values(xml_tbl.id, "y"),
+            json_session.read_axis_values(json_tbl.id, "y"),
+        )
+
+        # Verify Switch (with sizey="12" DTC) and BitwiseSwitch userlevel=5.
+        immo = xml_session.definition.table_by_name("Developer Immobilizer")
+        assert immo is not None
+        self.assertEqual(immo.userlevel, 5)
+        self.assertEqual(xml_session.read_switch_state(immo.id)[0], "Enabled (Stock)")
+
+        bw = xml_session.definition.table_by_name("Launch Control Stationary Enable by Map")
+        assert bw is not None
+        self.assertEqual(bw.userlevel, 5)
+        self.assertEqual(len(bw.bits or ()), 5)
+
+        # Verify hex mask="7F" / "80" (no 0x prefix in RomRaider XML) parses as 0x7F / 0x80.
+        masks = {t.bit_mask for t in xml_session.definition.tables if t.bit_mask is not None}
+        self.assertTrue({0x7F, 0x80} <= masks)
+
+    def test_multilevel_inheritance_float_geometry_bloblist_hex_and_multi_scaling(self):
+        pack = parse_romraider_xml(_SUBARU_STYLE_MULTI_XML)
+        # Abstract bases (ROOTBASE, MIDBASE) must not appear as matchable concrete ROMs.
+        self.assertEqual(pack.rom_ids(), ("SUBTEST01",))
+        rom_def = pack.by_id("SUBTEST01")
+        assert rom_def is not None
+        self.assertEqual(rom_def.rom_id.make, "Subaru")
+        self.assertEqual(rom_def.rom_id.year, "2008")
+        self.assertEqual(rom_def.rom_id.checksum_module, "subarudbw")
+        self.assertEqual(len(rom_def.xml_checksums), 1)
+        # Base table without storageaddress must be skipped.
+        self.assertIsNone(rom_def.table_by_name("Unimplemented Base Table"))
+
+        # Build a 512-byte synthetic ROM matching SUBTEST01 at 0x0008.
+        buf = bytearray(512)
+        buf[0x0008 : 0x0008 + 9] = b"SUBTEST01"
+        # X axis (3 big-endian floats at 0x20): raw storage [10.0, 50.0, 100.0]
+        struct.pack_into(">3f", buf, 0x0020, 10.0, 50.0, 100.0)
+        # Y axis (2 big-endian floats at 0x30): raw storage [2000.0, 6000.0]
+        struct.pack_into(">2f", buf, 0x0030, 2000.0, 6000.0)
+        # Target Boost 3D (size_x=3, size_y=2, swapxy=True, flipx=True, flipy=True):
+        # Storage is column-major (3 cols of 2 rows):
+        # sc=0: (sr=0 -> 1.0, sr=1 -> 2.0)
+        # sc=1: (sr=0 -> 3.0, sr=1 -> 4.0)
+        # sc=2: (sr=0 -> 5.0, sr=1 -> 6.0)
+        struct.pack_into(">6f", buf, 0x0040, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+        # Coolant Comp 2D (sizey=4, flipy=True -> normalized to 1x4 flip_x=True):
+        # Axis raw bytes at 0x70: [40, 60, 80, 100] -> degC [0, 20, 40, 60]
+        buf[0x0070:0x0074] = bytes([40, 60, 80, 100])
+        # Table raw bytes at 0x80: [50, 70, 90, 110] -> degC [10, 30, 50, 70]
+        buf[0x0080:0x0084] = bytes([50, 70, 90, 110])
+        # DTC P0420 bloblist (4 bytes at 0xA0)
+        buf[0x00A0:0x00A4] = b"\x01\x02\x03\x04"
+        # Raw Flag Byte hex (1 byte at 0xB0)
+        buf[0x00B0] = 0x5A
+        # Little-endian float scalar at 0xC0: raw 12.5 -> eng 25.0 Nm
+        struct.pack_into("<f", buf, 0x00C0, 12.5)
+
+        self.assertTrue(rom_def.match_image(buf))
+        session = RomSession(rom_def, bytes(buf))
+
+        # 1) 3D float table with swapxy + flipx + flipy:
+        # Logical row 0 is sr=1 (6000 RPM); logical col 0 is sc=2 (100% throttle).
+        # So logical matrix must be:
+        #   row 0 (sr=1): [sc=2: 6.0, sc=1: 4.0, sc=0: 2.0]
+        #   row 1 (sr=0): [sc=2: 5.0, sc=1: 3.0, sc=0: 1.0]
+        boost = rom_def.table_by_name("Target Boost")
+        assert boost is not None
+        self.assertEqual(boost.storage_type, "float")
+        self.assertEqual(boost.userlevel, 2)
+        self.assertEqual(len(boost.available_scalings), 2)
+        self.assertEqual(session.read_axis_values(boost.id, "x"), [100.0, 50.0, 10.0])
+        self.assertEqual(session.read_axis_values(boost.id, "y"), [6000.0, 2000.0])
+        mat = session.read_table_matrix(boost.id)
+        self.assertEqual(mat, [[6.0, 4.0, 2.0], [5.0, 3.0, 1.0]])
+
+        # Edit logical (0, 0) (which maps to sc=2, sr=1 -> linear index 5 -> offset 0x40 + 20).
+        session.write_table_cells(boost.id, {(0, 0): 1.25})
+        self.assertAlmostEqual(struct.unpack_from(">f", session.working, 0x0040 + 20)[0], 1.25, places=5)
+        self.assertEqual(session.modified_cells(boost.id), {(0, 0)})
+        session.undo()
+        self.assertEqual(session.modified_cells(boost.id), set())
+
+        # Switch Boost table from bar to PSI, read, write in PSI, switch back to bar.
+        session.set_table_scaling(boost.id, "PSI")
+        self.assertAlmostEqual(session.read_cell(boost.id, 1, 2), 14.50377, places=3)
+        session.write_table_cells(boost.id, {(1, 2): 29.00754})
+        session.set_table_scaling(boost.id, 0)  # back to bar
+        self.assertAlmostEqual(session.read_cell(boost.id, 1, 2), 2.0, places=4)
+        session.set_table_scaling(boost.id, "raw")
+        self.assertAlmostEqual(session.read_cell(boost.id, 1, 2), 2.0, places=4)
+
+        # Edit flipped X axis logical index 0 (maps to storage index 2 -> offset 0x20 + 8).
+        session.write_axis_values(boost.id, "x", {0: 95.0})
+        self.assertAlmostEqual(struct.unpack_from(">f", session.working, 0x0028)[0], 95.0, places=4)
+        self.assertEqual(session.read_axis_values(boost.id, "x")[0], 95.0)
+
+        # 2) 2D table with flipy normalized to flipx + Metric/Imperial scaling switch on table & axis.
+        comp = rom_def.table_by_name("Coolant Comp")
+        assert comp is not None
+        self.assertEqual(comp.userlevel, 4)
+        self.assertEqual(session.read_axis_values(comp.id, "x"), [60.0, 40.0, 20.0, 0.0])
+        self.assertEqual(session.read_table_matrix(comp.id), [[70.0, 50.0, 30.0, 10.0]])
+        session.set_table_scaling(comp.id, "degF")
+        session.set_axis_scaling(comp.id, "x", "degF")
+        self.assertAlmostEqual(session.read_cell(comp.id, 0, 3), 50.0, places=2)  # 10 C = 50 F
+        self.assertAlmostEqual(float(session.read_axis_values(comp.id, "x")[3]), 32.0, places=2)  # 0 C = 32 F
+        session.write_table_cells(comp.id, {(0, 3): 68.0})  # 68 F = 20 C -> raw 60
+        self.assertEqual(session.working[0x0080], 60)
+        csv_text = export_table_csv(session, comp.id)
+        self.assertIn("68.0", csv_text)
+
+        # 3) bloblist Switch round-trip.
+        dtc = rom_def.table_by_name("DTC P0420")
+        assert dtc is not None
+        self.assertEqual(dtc.storage_type, "bloblist")
+        self.assertEqual(dtc.byte_length, 4)
+        self.assertEqual(session.read_switch_state(dtc.id)[0], "Enabled")
+        session.write_switch_state(dtc.id, "Disabled")
+        self.assertEqual(session.working[0x00A0:0x00A4], b"\x00\x00\x00\x00")
+        session.undo()
+        self.assertEqual(session.read_switch_state(dtc.id)[0], "Enabled")
+
+        # 4) hex storage round-trip.
+        flag = rom_def.table_by_name("Raw Flag Byte")
+        assert flag is not None
+        self.assertEqual(flag.storage_type, "hex")
+        self.assertEqual(session.read_cell_raw(flag.id, 0, 0), 0x5A)
+        session.write_table_cells(flag.id, {(0, 0): 0xA5})
+        self.assertEqual(session.working[0x00B0], 0xA5)
+
+        # 5) Little-endian float scalar round-trip.
+        le_tbl = rom_def.table_by_name("Little Endian Float Scalar")
+        assert le_tbl is not None
+        self.assertEqual(le_tbl.endian, "little")
+        self.assertAlmostEqual(session.read_cell(le_tbl.id, 0, 0), 25.0, places=4)
+        session.write_table_cells(le_tbl.id, {(0, 0): 30.5})
+        self.assertAlmostEqual(struct.unpack_from("<f", session.working, 0x00C0)[0], 15.25, places=4)
+        with self.assertRaises(ValueError):
+            session.write_table_cells(le_tbl.id, {(0, 0): float("nan")})
+
+    def test_geometry_bijection_all_eight_flag_combinations_and_float_nan_unmodified(self):
+        for swap_xy in (False, True):
+            for flip_x in (False, True):
+                for flip_y in (False, True):
+                    tbl = TableDef(
+                        id="0x10:Geom",
+                        type="3D",
+                        name="Geom",
+                        category="Test",
+                        description="",
+                        address=0x10,
+                        storage_type="float",
+                        endian="big",
+                        size_x=4,
+                        size_y=3,
+                        swap_xy=swap_xy,
+                        flip_x=flip_x,
+                        flip_y=flip_y,
+                    )
+                    seen_linear: set[int] = set()
+                    for r in range(3):
+                        for c in range(4):
+                            lin = tbl.storage_index(r, c)
+                            self.assertNotIn(lin, seen_linear)
+                            seen_linear.add(lin)
+                            self.assertEqual(tbl.logical_coords(lin), (r, c))
+                    self.assertEqual(seen_linear, set(range(12)))
+
+        # Verify untouched IEEE-754 NaN cell is never falsely reported as modified.
+        tbl_nan = TableDef(
+            id="0x10:NanTbl",
+            type="2D",
+            name="NanTbl",
+            category="Test",
+            description="",
+            address=0x10,
+            storage_type="float",
+            endian="big",
+            size_x=2,
+            size_y=1,
+        )
+        rom_def = RomDefinition(
+            rom_id=RomIdDef("NANTEST", 0, "NT", file_size=64),
+            checksum_layout=None,
+            tables=(tbl_nan,),
+        )
+        buf = bytearray(64)
+        buf[0:2] = b"NT"
+        struct.pack_into(">2f", buf, 0x10, float("nan"), 5.0)
+        session = RomSession(rom_def, bytes(buf))
+        self.assertEqual(session.modified_cells(tbl_nan.id), set())
+        session.write_table_cells(tbl_nan.id, {(0, 1): 7.5})
+        self.assertEqual(session.modified_cells(tbl_nan.id), {(0, 1)})
+        self.assertTrue(math.isnan(session.read_cell(tbl_nan.id, 0, 0)))
+
+    def test_xml_rejects_cycles_unknown_base_and_doctype(self):
+        cyclic = """<roms>
+          <rom base="B"><romid><xmlid>A</xmlid></romid></rom>
+          <rom base="A"><romid><xmlid>B</xmlid></romid></rom>
+        </roms>"""
+        with self.assertRaises(ValueError):
+            parse_romraider_xml(cyclic)
+
+        missing_base = """<roms>
+          <rom base="DOES_NOT_EXIST"><romid><xmlid>A</xmlid><internalidaddress>0</internalidaddress><internalidstring>A</internalidstring></romid></rom>
+        </roms>"""
+        with self.assertRaises(ValueError):
+            parse_romraider_xml(missing_base)
+
+        xxe = """<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe "boom">]><roms/>"""
+        with self.assertRaises(ValueError):
+            parse_romraider_xml(xxe)
+
+        neg_addr = """<roms><rom><romid><xmlid>N</xmlid><internalidaddress>0</internalidaddress><internalidstring>N</internalidstring></romid>
+          <table name="Bad" type="1D" storageaddress="-0x10" storagetype="uint8"/></rom></roms>"""
+        with self.assertRaises(ValueError):
+            parse_romraider_xml(neg_addr)
+
+    def test_xml_axis_name_merge_size_sync_scalingbase_precedence_and_edge_cases(self):
+        xml_text = """<?xml version="1.0" encoding="UTF-8"?>
+<roms>
+  <scalingbase name="SharedScale" units="raw" expression="x" to_byte="x" format="0"/>
+
+  <rom>
+    <romid><xmlid>B1</xmlid><endian>big</endian><filesize>256</filesize></romid>
+    <table name="Map3D" type="3D" category="Fuel" storagetype="uint8" sizex="4" sizey="2">
+      <scaling name="SharedScale"/>
+      <table name="Load" type="X Axis" storagetype="uint8" sizex="4">
+        <scaling units="g/rev" expression="x*0.1" to_byte="x/0.1" format="0.0"/>
+      </table>
+      <table name="RPM" type="Y Axis" storagetype="uint8" sizey="2">
+        <scaling units="RPM" expression="x*50" to_byte="x/50" format="0"/>
+      </table>
+    </table>
+    <table name="Map2D" type="2D" category="Fuel" storagetype="uint8" sizey="3">
+      <scaling units="ms" expression="1000/x" to_byte="1000/x" format="0.0"/>
+      <table name="Temp" type="Y Axis" storagetype="uint8" sizey="3">
+        <scaling units="degC" expression="x-40" to_byte="x+40" format="0"/>
+      </table>
+    </table>
+    <table name="AxisNoType" type="2D" category="Fuel" storagetype="uint8" sizex="2">
+      <table name="Idx" type="X Axis" sizex="2"/>
+    </table>
+    <table name="Scalar1D" type="1D" category="Fuel" storagetype="hex" sizey="4">
+      <scaling units="hex" expression="x" to_byte="x" format="hex"/>
+    </table>
+  </rom>
+
+  <rom base="B1">
+    <romid><xmlid>B2</xmlid></romid>
+    <scalingbase name="SharedScale" units="scaled" expression="x*2" to_byte="x/2" format="0"/>
+  </rom>
+
+  <rom base="B2">
+    <romid><xmlid>C1</xmlid><internalidaddress>0000</internalidaddress><internalidstring>C1</internalidstring></romid>
+    <!-- Child axes omit type and appear in swapped order (RPM then Load), plus Load shrinks sizex 4->3 -->
+    <table name="Map3D" storageaddress="0x0040">
+      <table name="RPM" storageaddress="0x0020"/>
+      <table name="Load" storageaddress="0x0030" sizex="3"/>
+    </table>
+    <!-- Unnamed 2D child axis without type must merge into parent Y Axis -->
+    <table name="Map2D" storageaddress="0x0060">
+      <table storageaddress="0x0050"/>
+    </table>
+    <table name="AxisNoType" storageaddress="0x0070">
+      <table type="X Axis" storageaddress="0x0074"/>
+    </table>
+    <table name="Scalar1D" storageaddress="0x0080"/>
+  </rom>
+</roms>
+"""
+        pack = parse_romraider_xml(xml_text)
+        rom_def = pack.by_id("C1")
+        assert rom_def is not None
+
+        # 1) B2's <rom><scalingbase> override survived through C1 (not clobbered by <roms><scalingbase>).
+        m3 = rom_def.table_by_name("Map3D")
+        assert m3 is not None and m3.scaling is not None
+        self.assertEqual(m3.scaling.units, "scaled")
+        self.assertAlmostEqual(m3.scaling.raw_to_eng(5), 10.0)
+        # 2) Swapped child axes matched by name, and sizex=3 synced to table.size_x.
+        assert m3.x_axis is not None and m3.y_axis is not None
+        self.assertEqual(m3.x_axis.name, "Load")
+        self.assertEqual(m3.x_axis.address, 0x30)
+        self.assertEqual(m3.y_axis.name, "RPM")
+        self.assertEqual(m3.y_axis.address, 0x20)
+        self.assertEqual(m3.size_x, 3)
+        self.assertEqual(m3.x_axis.length, 3)
+
+        # 3) Unnamed 2D child axis inherited parent Y Axis metadata, and raw 0 in 1000/x yields NaN safely.
+        m2 = rom_def.table_by_name("Map2D")
+        assert m2 is not None and m2.x_axis is not None
+        self.assertEqual(m2.x_axis.name, "Temp")
+        self.assertEqual(m2.x_axis.address, 0x50)
+        self.assertTrue(m2.x_axis.is_editable)
+
+        # 4) ROM axis without storagetype defaults to uint8; 1D normalizes to 1x1; hex paste/math works.
+        ax_nt = rom_def.table_by_name("AxisNoType")
+        assert ax_nt is not None and ax_nt.x_axis is not None
+        self.assertEqual(ax_nt.x_axis.storage_type, "uint8")
+        self.assertTrue(ax_nt.x_axis.is_editable)
+
+        sc = rom_def.table_by_name("Scalar1D")
+        assert sc is not None
+        self.assertEqual(sc.byte_length, 1)
+
+        buf = bytearray(256)
+        buf[0:2] = b"C1"
+        buf[0x60:0x63] = bytes([0, 10, 20])  # raw 0 triggers 1000/0 -> NaN
+        buf[0x80] = 0x5A
+        session = RomSession(rom_def, bytes(buf))
+        self.assertTrue(math.isnan(session.read_cell(m2.id, 0, 0)))
+        self.assertAlmostEqual(session.read_cell(m2.id, 0, 1), 100.0)
+        # compute_diff_summary must not crash on 1/0 cells.
+        self.assertEqual(compute_diff_summary(session, against="stock"), [])
+
+        # Hex TSV copy/paste and PCLink math round-trip.
+        tsv = copy_selection_tsv(session, sc.id, [(0, 0)])
+        self.assertEqual(tsv, "0x5A")
+        self.assertEqual(paste_selection_tsv(session, sc.id, (0, 0), "0xA5"), 1)
+        self.assertEqual(session.working[0x80], 0xA5)
+        self.assertEqual(apply_pclink_math(session, sc.id, [(0, 0)], "=0x3C"), 1)
+        self.assertEqual(session.working[0x80], 0x3C)
+
+        # macOS __MACOSX/._*.xml entries in ZIP must be ignored.
+        with tempfile.TemporaryDirectory() as tmp:
+            zip_path = Path(tmp) / "macos_pack.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("__MACOSX/._def.xml", b"\x00\x05\x16\x07binary appledouble")
+                zf.writestr("def.xml", xml_text)
+            zip_pack = load_definition_pack(zip_path)
+            self.assertEqual(zip_pack.rom_ids(), ("C1",))
+
+
+class DefinitionManagerTest(unittest.TestCase):
+    def test_priority_order_cross_file_inheritance_automatch_and_settings_persistence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # Split base and child across two XML files to verify cross-file <rom base="...">.
+            base_xml = tmp_dir / "00_base.xml"
+            base_xml.write_text(
+                """<roms>
+                  <rom>
+                    <romid><xmlid>EXTBASE</xmlid><endian>big</endian><filesize>256</filesize></romid>
+                    <table name="Shared Map" type="1D" category="Fuel" storagetype="uint8">
+                      <scaling units="raw" expression="x" to_byte="x" format="0"/>
+                    </table>
+                  </rom>
+                </roms>""",
+                encoding="utf-8",
+            )
+            child_xml = tmp_dir / "10_child.xml"
+            child_xml.write_text(
+                """<roms>
+                  <rom base="EXTBASE">
+                    <romid>
+                      <xmlid>CUSTOM_A</xmlid>
+                      <internalidaddress>0010</internalidaddress>
+                      <internalidstring>CSTM</internalidstring>
+                    </romid>
+                    <table name="Shared Map" storageaddress="0x0040"/>
+                  </rom>
+                </roms>""",
+                encoding="utf-8",
+            )
+            override_xml = tmp_dir / "20_override.xml"
+            override_xml.write_text(
+                """<roms>
+                  <rom base="EXTBASE">
+                    <romid>
+                      <xmlid>CUSTOM_OVERRIDE</xmlid>
+                      <internalidaddress>0010</internalidaddress>
+                      <internalidstring>CSTM</internalidstring>
+                    </romid>
+                    <table name="Shared Map" storageaddress="0x0040"/>
+                  </rom>
+                </roms>""",
+                encoding="utf-8",
+            )
+            missing_xml = tmp_dir / "missing.xml"
+            json_pack_path = default_definition_pack_path()
+            assert json_pack_path is not None
+
+            mgr = DefinitionManager(
+                [
+                    DefinitionSourceEntry(str(override_xml), enabled=True),
+                    DefinitionSourceEntry(str(child_xml), enabled=True),
+                    DefinitionSourceEntry(str(base_xml), enabled=True),
+                    DefinitionSourceEntry(str(missing_xml), enabled=True),
+                    DefinitionSourceEntry(str(json_pack_path), enabled=True),
+                ]
+            )
+            pack, statuses = mgr.load_all()
+            self.assertEqual(len(statuses), 5)
+            # Missing entry reports error without blocking valid XML and JSON sources.
+            self.assertFalse(statuses[3].loaded)
+            self.assertIn("not found", statuses[3].error)
+            self.assertTrue(statuses[0].loaded)
+            self.assertTrue(statuses[1].loaded)
+            self.assertTrue(statuses[4].loaded)
+
+            # Synthetic CSTM image matches highest-priority CUSTOM_OVERRIDE first.
+            cstm_bin = bytearray(256)
+            cstm_bin[0x10:0x14] = b"CSTM"
+            matched = mgr.match_image(cstm_bin)
+            self.assertIsNotNone(matched)
+            assert matched is not None
+            self.assertEqual(matched.rom_id.xmlid, "CUSTOM_OVERRIDE")
+
+            # Real JK08A stock image auto-matches against the JSON pack in the same manager.
+            jk08a_bytes = _stock_rom_path("JK08A").read_bytes()
+            matched_jk = mgr.match_image(jk08a_bytes)
+            self.assertIsNotNone(matched_jk)
+            assert matched_jk is not None
+            self.assertEqual(matched_jk.rom_id.xmlid, "JK08A")
+
+            # Moving override down swaps priority so CUSTOM_A wins.
+            self.assertTrue(mgr.move(0, 1))
+            mgr.load_all()
+            matched2 = mgr.match_image(cstm_bin)
+            assert matched2 is not None
+            self.assertEqual(matched2.rom_id.xmlid, "CUSTOM_A")
+
+            # Disabling CUSTOM_A falls back to CUSTOM_OVERRIDE.
+            self.assertTrue(mgr.set_enabled(0, False))
+            mgr.load_all()
+            matched3 = mgr.match_image(cstm_bin)
+            assert matched3 is not None
+            self.assertEqual(matched3.rom_id.xmlid, "CUSTOM_OVERRIDE")
+
+            # Persist ordered definition_sources through settings.save() / settings.load().
+            settings_path = tmp_dir / "settings.json"
+            s_out = dashboard_settings.Settings(
+                definition_sources=tuple(
+                    dashboard_settings.DefinitionSourceSetting(
+                        path=e.path, enabled=e.enabled
+                    )
+                    for e in mgr.entries()
+                )
+            )
+            dashboard_settings.save(settings_path, s_out)
+            s_in = dashboard_settings.load(settings_path)
+            self.assertEqual(len(s_in.definition_sources), 5)
+            self.assertEqual(s_in.definition_sources[0].path, str(child_xml))
+            self.assertFalse(s_in.definition_sources[0].enabled)
+            self.assertEqual(s_in.definition_sources[1].path, str(override_xml))
+            self.assertTrue(s_in.definition_sources[1].enabled)
 
 
 if __name__ == "__main__":

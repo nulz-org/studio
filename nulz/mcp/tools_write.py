@@ -850,12 +850,8 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 cells = _parse_cell_coords(args.get("cells"), tbl.rows, tbl.cols)
                 steps = int(args.get("steps", 1))
                 coarse = bool(args.get("coarse", False))
-                scaling = tbl.scaling
-                step_val = (
-                    (scaling.coarse_step() if coarse else scaling.fine_step())
-                    if scaling is not None
-                    else 1.0
-                )
+                scaling = session.active_scaling(table_id)
+                step_val = scaling.coarse_step() if coarse else scaling.fine_step()
                 delta = step_val * float(steps)
                 preview = [
                     {
@@ -1203,9 +1199,14 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     ],
                 }
 
+            did_recalc = bool(recalc and session.definition.checksum_layout is not None)
             bridge.notify_rom_exported(
                 written,
-                summary=f"Exported verified ROM · {written.name}",
+                summary=(
+                    f"Exported verified ROM · {written.name}"
+                    if did_recalc
+                    else f"Exported ROM (checksums not recalculated) · {written.name}"
+                ),
             )
             return {
                 "exported": True,
@@ -1218,10 +1219,14 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 "revision": int(session.revision),
                 "modified_cells": int(session.total_modified_cells()),
                 "modified_bytes": int(session.modified_byte_count()),
-                "checksums_recalculated": bool(recalc),
+                "checksums_recalculated": did_recalc,
                 "checksums": ck_info,
                 "rationale": rationale,
-                "note": "ROM image written atomically with verified checksums. Qualify with make preflash before flashing to an ECU.",
+                "note": (
+                    "ROM image written atomically with verified checksums. Qualify with make preflash before flashing to an ECU."
+                    if did_recalc
+                    else "ROM image written atomically without checksum recalculation (no checksum layout bound for this definition)."
+                ),
             }
 
         return bridge.invoke(_run)

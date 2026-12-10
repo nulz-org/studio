@@ -297,12 +297,14 @@ class _Rom2DCurveCanvas(QWidget):
             if session.compare_bytes is not None
             else session.read_table_matrix_cached(tbl.id, source="stock")[0]
         )
-        all_vals = [*cur_vals, *cmp_vals]
+        all_vals = [v for v in (*cur_vals, *cmp_vals) if math.isfinite(v)]
         lo = min(all_vals) if all_vals else 0.0
         hi = max(all_vals) if all_vals else 1.0
         pad = max(1e-3, (hi - lo) * 0.14)
         self._vmin = lo - pad
         self._vmax = hi + pad
+        tbl_scaling = session.active_scaling(tbl.id)
+        x_scaling = session.active_axis_scaling(tbl.id, "x") if tbl.x_axis is not None else None
 
         span = max(1e-9, hi - lo)
         mid = (hi + lo) * 0.5
@@ -320,7 +322,7 @@ class _Rom2DCurveCanvas(QWidget):
         left_pad = max(36.0, float(max_ytw) + 10.0)
         x_caption = ""
         if tbl.x_axis is not None and self.height() >= 155:
-            xu = tbl.x_axis.scaling.units
+            xu = x_scaling.units if x_scaling is not None else ""
             x_caption = tbl.x_axis.name
             if xu and xu not in x_caption:
                 x_caption = f"{x_caption} ({xu})"
@@ -343,16 +345,22 @@ class _Rom2DCurveCanvas(QWidget):
 
         def _to_pt(idx: int, val: float) -> QPointF:
             x = rect.left() + (idx / max(1, n - 1)) * rect.width()
-            frac = (val - self._vmin) / max(1e-9, self._vmax - self._vmin)
+            safe_val = val if math.isfinite(val) else lo
+            frac = (safe_val - self._vmin) / max(1e-9, self._vmax - self._vmin)
             y = rect.bottom() - frac * rect.height()
             return QPointF(x, y)
 
         if cmp_vals and cmp_vals != cur_vals:
             path = QPainterPath()
+            started = False
             for i, v in enumerate(cmp_vals):
+                if not math.isfinite(v):
+                    started = False
+                    continue
                 p = _to_pt(i, v)
-                if i == 0:
+                if not started:
                     path.moveTo(p)
+                    started = True
                 else:
                     path.lineTo(p)
             painter.setPen(QPen(QColor(t.muted), 1.1, Qt.PenStyle.DashLine))
@@ -367,9 +375,16 @@ class _Rom2DCurveCanvas(QWidget):
         )
         if self._point_coords:
             path = QPainterPath()
-            path.moveTo(self._point_coords[0])
-            for p in self._point_coords[1:]:
-                path.lineTo(p)
+            started = False
+            for i, p in enumerate(self._point_coords):
+                if not math.isfinite(cur_vals[i]):
+                    started = False
+                    continue
+                if not started:
+                    path.moveTo(p)
+                    started = True
+                else:
+                    path.lineTo(p)
             painter.setPen(QPen(QColor(t.soft), 1.6))
             painter.drawPath(path)
 
@@ -397,14 +412,14 @@ class _Rom2DCurveCanvas(QWidget):
             painter.setBrush(Qt.BrushStyle.NoBrush)
 
         if cur_vals and 0 <= sel_idx < len(cur_vals):
-            x_u = tbl.x_axis.scaling.units if tbl.x_axis else ""
-            z_u = tbl.scaling.units if tbl.scaling else ""
+            x_u = x_scaling.units if x_scaling is not None else ""
+            z_u = tbl_scaling.units or ""
             xv_txt = (
-                tbl.x_axis.scaling.format_value(x_vals[sel_idx])
-                if (tbl.x_axis and sel_idx < len(x_vals) and isinstance(x_vals[sel_idx], (int, float)))
+                x_scaling.format_value(x_vals[sel_idx])
+                if (x_scaling is not None and sel_idx < len(x_vals) and isinstance(x_vals[sel_idx], (int, float)))
                 else str(sel_idx)
             )
-            zv_txt = tbl.scaling.format_value(cur_vals[sel_idx]) if tbl.scaling else f"{cur_vals[sel_idx]:.1f}"
+            zv_txt = tbl_scaling.format_value(cur_vals[sel_idx])
             if self._drag_idx is not None:
                 n_pts = len(self._drag_start_vals)
                 sfx = f" ({n_pts} pts)" if n_pts > 1 else ""
@@ -480,8 +495,8 @@ class _Rom2DCurveCanvas(QWidget):
                 px = rect.left() + (idx / max(1, n - 1)) * rect.width()
                 xv = x_vals[idx] if idx < len(x_vals) else idx
                 xlbl = (
-                    tbl.x_axis.scaling.format_value(xv)
-                    if (tbl.x_axis and isinstance(xv, (int, float)))
+                    x_scaling.format_value(xv)
+                    if (x_scaling is not None and isinstance(xv, (int, float)))
                     else str(xv)
                 )
                 tw = max(24.0, float(fm.horizontalAdvance(xlbl)) + 4.0)
@@ -796,7 +811,9 @@ class Rom2DWidgetCard(WidgetCardBase):
         sig = (id(session), session.revision, t.name, round(current_ui_scale(), 2))
         if sig != self._last_meta_sig:
             self._last_meta_sig = sig
-            unit = tbl.scaling.units if tbl.scaling else ""
+            active_sc = session.active_scaling(tbl.id)
+            x_sc = session.active_axis_scaling(tbl.id, "x") if tbl.x_axis is not None else None
+            unit = active_sc.units if active_sc else ""
             self.unit_label.setText(unit)
 
             if not (self.spec.title or "").strip():
@@ -815,8 +832,9 @@ class Rom2DWidgetCard(WidgetCardBase):
                 ax = tbl.x_axis
                 x_desc = getattr(ax, "description", "")
                 x_addr = f"0x{ax.address:06X}" if ax.address is not None else "static"
+                x_u_lbl = (x_sc.units if x_sc is not None else "") or "raw"
                 tbl_parts.append(
-                    f"X Axis: {ax.name} ({ax.scaling.units or 'raw'}) \u00b7 {x_addr}"
+                    f"X Axis: {ax.name} ({x_u_lbl}) \u00b7 {x_addr}"
                     + (f"\n{textwrap.fill(x_desc, width=64)}" if x_desc else "")
                 )
             self._table_help_text = "\n".join(tbl_parts)
@@ -860,7 +878,7 @@ class Rom2DWidgetCard(WidgetCardBase):
             try:
                 st = tracker.state_for(tbl.id)
                 if st.x_val is not None and st.interpolated_output is not None:
-                    xu = tbl.x_axis.scaling.units if tbl.x_axis else ""
+                    xu = session.active_axis_scaling(tbl.id, "x").units if tbl.x_axis else ""
                     live_txt = f"{st.x_val:.0f}{' ' + xu if xu else ''} -> {st.interpolated_output:.1f}"
             except KeyError:
                 pass

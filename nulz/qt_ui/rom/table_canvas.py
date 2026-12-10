@@ -126,7 +126,13 @@ class _RomTableCanvas(QWidget):
         if tbl is None or tbl.y_axis is None:
             return ""
         ax = tbl.y_axis
-        parts = [f"Y Axis: {ax.name}" + (f" ({ax.scaling.units})" if ax.scaling.units else "")]
+        session = self._get_session()
+        y_sc = (
+            session.active_axis_scaling(tbl.id, "y")
+            if session is not None
+            else ax.scaling
+        )
+        parts = [f"Y Axis: {ax.name}" + (f" ({y_sc.units})" if y_sc.units else "")]
         ax_desc = getattr(ax, "description", "")
         if ax_desc:
             parts.append(textwrap.fill(ax_desc, width=64))
@@ -721,7 +727,9 @@ class _RomTableCanvas(QWidget):
             if self._view_mode == "current"
             else compute_view_matrix(session, tbl.id, self._view_mode)
         )
-        scaling = tbl.scaling or ScalingDef()
+        scaling = session.active_scaling(tbl.id)
+        x_scaling = session.active_axis_scaling(tbl.id, "x") if tbl.x_axis is not None else None
+        y_scaling = session.active_axis_scaling(tbl.id, "y") if tbl.y_axis is not None else None
         modified = session._modified_cells_cached(tbl.id)
         x_vals = session.read_axis_values_cached(tbl.id, "x")
         y_vals = session.read_axis_values_cached(tbl.id, "y") if tbl.is_3d else ()
@@ -757,8 +765,8 @@ class _RomTableCanvas(QWidget):
             p.drawLine(QPointF(rail_w, 0), QPointF(rail_w, h))
 
             y_title = tbl.y_axis.name if (tbl.y_axis is not None and tbl.y_axis.name) else "Y"
-            if tbl.y_axis is not None and tbl.y_axis.scaling.units:
-                y_title = f"{y_title} ({tbl.y_axis.scaling.units})"
+            if y_scaling is not None and y_scaling.units:
+                y_title = f"{y_title} ({y_scaling.units})"
             p.save()
             p.translate(rail_w * 0.5, top + (h - top) * 0.5)
             p.rotate(-90.0)
@@ -793,8 +801,8 @@ class _RomTableCanvas(QWidget):
             p.drawRect(rect)
             xv = x_vals[c] if c < len(x_vals) else c
             label = (
-                tbl.x_axis.scaling.format_value(xv)
-                if (tbl.x_axis is not None and isinstance(xv, (int, float)))
+                x_scaling.format_value(xv)
+                if (x_scaling is not None and isinstance(xv, (int, float)))
                 else str(xv)
             )
             p.setPen(QColor("#ffffff") if is_sel_c else axis_ink)
@@ -810,8 +818,8 @@ class _RomTableCanvas(QWidget):
                 p.drawRect(rect)
                 yv = y_vals[r] if r < len(y_vals) else r
                 label = (
-                    tbl.y_axis.scaling.format_value(yv)
-                    if (tbl.y_axis is not None and isinstance(yv, (int, float)))
+                    y_scaling.format_value(yv)
+                    if (y_scaling is not None and isinstance(yv, (int, float)))
                     else str(yv)
                 )
                 p.setPen(QColor("#ffffff") if is_sel_r else axis_ink)

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 import struct
 import tempfile
-from typing import Iterable, Literal
+from typing import Callable, Iterable, Literal
 
 from tools.can_dashboard.rom.checksums import (
     ChecksumReport,
@@ -23,10 +24,13 @@ from tools.can_dashboard.rom.defs import (
 )
 
 MAX_UNDO_HISTORY = 200
+_FLOAT32_MAX = 3.4028234663852886e38
 
-_STRUCT_SPEC: dict[tuple[str, str], tuple[str, int, int]] = {
+_STRUCT_SPEC: dict[tuple[str, str], tuple[str, float, float]] = {
     ("uint8", "big"): (">B", 0, 0xFF),
     ("uint8", "little"): ("<B", 0, 0xFF),
+    ("hex", "big"): (">B", 0, 0xFF),
+    ("hex", "little"): ("<B", 0, 0xFF),
     ("int8", "big"): (">b", -0x80, 0x7F),
     ("int8", "little"): ("<b", -0x80, 0x7F),
     ("uint16", "big"): (">H", 0, 0xFFFF),
@@ -37,11 +41,22 @@ _STRUCT_SPEC: dict[tuple[str, str], tuple[str, int, int]] = {
     ("uint32", "little"): ("<I", 0, 0xFFFFFFFF),
     ("int32", "big"): (">i", -0x80000000, 0x7FFFFFFF),
     ("int32", "little"): ("<i", -0x80000000, 0x7FFFFFFF),
+    ("float", "big"): (">f", -_FLOAT32_MAX, _FLOAT32_MAX),
+    ("float", "little"): ("<f", -_FLOAT32_MAX, _FLOAT32_MAX),
 }
 
 _STRUCT_OBJ: dict[tuple[str, str], struct.Struct] = {
     key: struct.Struct(spec[0]) for key, spec in _STRUCT_SPEC.items()
 }
+
+_RAW_EQ_CODE: dict[int, str] = {1: "B", 2: "H", 4: "I"}
+
+
+def _eval_eng_safe(fn: Callable[[float], float], raw_val: int | float) -> float:
+    try:
+        return float(fn(float(raw_val)))
+    except (ZeroDivisionError, ValueError, OverflowError):
+        return math.nan
 
 ImageSource = Literal["current", "stock", "compare"]
 
@@ -108,8 +123,14 @@ def _unpack_scalar(
     storage_type: str,
     endian: str,
     bit_mask: int | None = None,
-) -> int:
+) -> int | float:
+    if storage_type == "bloblist":
+        raise ValueError("bloblist storage only supports raw/Switch byte access")
     raw = _STRUCT_OBJ[(storage_type, endian)].unpack_from(buf, offset)[0]
+    if storage_type == "float":
+        if bit_mask is not None:
+            raise ValueError("bit_mask is not supported on float storage")
+        return float(raw)
     if bit_mask is not None:
         return int(raw) & bit_mask
     return int(raw)
@@ -122,10 +143,16 @@ def _unpack_array(
     storage_type: str,
     endian: str,
     bit_mask: int | None = None,
-) -> tuple[int, ...]:
+) -> tuple[int | float, ...]:
+    if storage_type == "bloblist":
+        raise ValueError("bloblist storage only supports raw/Switch byte access")
     fmt, _lo, _hi = _STRUCT_SPEC[(storage_type, endian)]
     endian_ch, code = fmt[0], fmt[1]
     raws = struct.unpack_from(f"{endian_ch}{count}{code}", buf, offset)
+    if storage_type == "float":
+        if bit_mask is not None:
+            raise ValueError("bit_mask is not supported on float storage")
+        return raws
     if bit_mask is not None:
         return tuple(int(v) & bit_mask for v in raws)
     return raws
@@ -139,14 +166,26 @@ def _pack_scalar(
     value: float,
     bit_mask: int | None = None,
 ) -> bytes:
+    if storage_type == "bloblist":
+        raise ValueError("bloblist storage only supports raw/Switch byte access")
     fmt, lo, hi = _STRUCT_SPEC[(storage_type, endian)]
+    if storage_type == "float":
+        if bit_mask is not None:
+            raise ValueError("bit_mask is not supported on float storage")
+        fv = float(value)
+        if not math.isfinite(fv):
+            raise ValueError(f"cannot pack non-finite float value: {value!r}")
+        clamped_f = max(lo, min(hi, fv))
+        return struct.pack(fmt, clamped_f)
+    if not math.isfinite(float(value)):
+        raise ValueError(f"cannot pack non-finite value: {value!r}")
     rounded = int(round(value))
     if bit_mask is not None:
         existing_raw = int(struct.unpack_from(fmt, existing_buf, offset)[0])
         clamped = max(0, min(bit_mask, rounded))
         combined = (existing_raw & ~bit_mask) | (clamped & bit_mask)
         return struct.pack(fmt, combined)
-    clamped = max(lo, min(hi, rounded))
+    clamped = max(int(lo), min(int(hi), rounded))
     return struct.pack(fmt, clamped)
 
 
@@ -212,6 +251,8 @@ class RomSession:
         self._axis_cache: dict[tuple[str, str, ImageSource], tuple[float | str, ...]] = {}
         self._modified_cells_cache: dict[str, frozenset[tuple[int, int]]] = {}
         self._modified_counts_cache: dict[str, int] | None = None
+        self._active_table_scalings: dict[str, ScalingDef] = {}
+        self._active_axis_scalings: dict[tuple[str, str], ScalingDef] = {}
 
         for mismatch in self.check_mirror_parity(source="current"):
             self.warnings.append(f"Mirrored copy mismatch: {mismatch.describe()}")
@@ -251,16 +292,23 @@ class RomSession:
         matched = pack.match_image(data)
         if definition is None:
             if matched is None:
-                # Best-effort fallback: look for ASCII ID string at any known address.
+                # Best-effort fallback: look for ID string at any known address.
                 for candidate in pack.roms:
+                    if not candidate.rom_id.internal_id_string:
+                        continue
                     addr = candidate.rom_id.internal_id_address
-                    needle = candidate.rom_id.internal_id_string.encode("ascii")
-                    if addr + len(needle) <= len(data) and data[addr : addr + len(needle)] == needle:
+                    needle = candidate.rom_id.internal_id_string.encode("latin-1")
+                    if (
+                        addr >= 0
+                        and addr + len(needle) <= len(data)
+                        and data[addr : addr + len(needle)] == needle
+                    ):
                         matched = candidate
-                        warnings.append(
-                            f"Image size {len(data)} bytes differs from expected "
-                            f"{candidate.rom_id.file_size} bytes for {candidate.rom_id.xmlid}"
-                        )
+                        if candidate.rom_id.file_size > 0 and len(data) != candidate.rom_id.file_size:
+                            warnings.append(
+                                f"Image size {len(data)} bytes differs from expected "
+                                f"{candidate.rom_id.file_size} bytes for {candidate.rom_id.xmlid}"
+                            )
                         break
             if matched is None:
                 raise ValueError(
@@ -323,6 +371,115 @@ class RomSession:
             return self.compare_bytes
         raise ValueError(f"unknown source: {source!r}")
 
+    def active_scaling(self, table_id: str) -> ScalingDef:
+        """Return the currently active unit scaling for ``table_id``."""
+        selected = self._active_table_scalings.get(table_id)
+        if selected is not None:
+            return selected
+        tbl = self.table(table_id)
+        if tbl.scaling is not None:
+            return tbl.scaling
+        if tbl.scalings:
+            return tbl.scalings[0]
+        return ScalingDef()
+
+    def set_table_scaling(
+        self, table_id: str, selector: int | str | ScalingDef
+    ) -> ScalingDef:
+        """Select active display/edit scaling for ``table_id`` (index, unit/name, ``"raw"``, or ``ScalingDef``)."""
+        tbl = self.table(table_id)
+        chosen: ScalingDef | None = None
+        if isinstance(selector, ScalingDef):
+            chosen = selector
+        elif isinstance(selector, int) and not isinstance(selector, bool):
+            avail = tbl.available_scalings
+            if not (0 <= selector < len(avail)):
+                raise IndexError(
+                    f"scaling index {selector} out of range for {tbl.name!r} ({len(avail)} available)"
+                )
+            chosen = avail[selector]
+        elif isinstance(selector, str):
+            target = selector.strip().lower()
+            for item in tbl.available_scalings:
+                if item.units.strip().lower() == target or (
+                    item.name and item.name.strip().lower() == target
+                ):
+                    chosen = item
+                    break
+            if chosen is None and target == "raw":
+                fmt = "0.000" if tbl.storage_type == "float" else "0"
+                chosen = ScalingDef(
+                    units="raw", expression="x", to_raw="x", format=fmt, name="raw"
+                )
+            if chosen is None:
+                raise KeyError(f"unknown scaling {selector!r} for table {tbl.name!r}")
+        else:
+            raise TypeError(f"unsupported scaling selector type: {type(selector).__name__}")
+
+        self._active_table_scalings[table_id] = chosen
+        for key in [k for k in self._matrix_cache if k[0] == table_id]:
+            del self._matrix_cache[key]
+        self._revision += 1
+        return chosen
+
+    def active_axis_scaling(
+        self, table_id: str, axis: Literal["x", "y"]
+    ) -> ScalingDef:
+        """Return the currently active unit scaling for an axis of ``table_id``."""
+        selected = self._active_axis_scalings.get((table_id, axis))
+        if selected is not None:
+            return selected
+        tbl = self.table(table_id)
+        ax = tbl.x_axis if axis == "x" else tbl.y_axis
+        if ax is None:
+            return ScalingDef()
+        return ax.scaling
+
+    def set_axis_scaling(
+        self,
+        table_id: str,
+        axis: Literal["x", "y"],
+        selector: int | str | ScalingDef,
+    ) -> ScalingDef:
+        """Select active display/edit scaling for an axis of ``table_id``."""
+        tbl = self.table(table_id)
+        ax = tbl.x_axis if axis == "x" else tbl.y_axis
+        if ax is None:
+            raise ValueError(f"table {tbl.name!r} has no {axis}-axis")
+        chosen: ScalingDef | None = None
+        if isinstance(selector, ScalingDef):
+            chosen = selector
+        elif isinstance(selector, int) and not isinstance(selector, bool):
+            avail = ax.available_scalings
+            if not (0 <= selector < len(avail)):
+                raise IndexError(
+                    f"axis scaling index {selector} out of range for {ax.name!r}"
+                )
+            chosen = avail[selector]
+        elif isinstance(selector, str):
+            target = selector.strip().lower()
+            for item in ax.available_scalings:
+                if item.units.strip().lower() == target or (
+                    item.name and item.name.strip().lower() == target
+                ):
+                    chosen = item
+                    break
+            if chosen is None and target == "raw":
+                fmt = "0.000" if ax.storage_type == "float" else "0"
+                chosen = ScalingDef(
+                    units="raw", expression="x", to_raw="x", format=fmt, name="raw"
+                )
+            if chosen is None:
+                raise KeyError(f"unknown axis scaling {selector!r} for {ax.name!r}")
+        else:
+            raise TypeError(f"unsupported scaling selector type: {type(selector).__name__}")
+
+        self._active_axis_scalings[(table_id, axis)] = chosen
+        for key in [k for k in self._axis_cache if k[0] == table_id and k[1] == axis]:
+            del self._axis_cache[key]
+        self._revision += 1
+        return chosen
+
     def _cell_offset(
         self, tbl: TableDef, row: int, col: int, *, base_address: int | None = None
     ) -> int:
@@ -331,7 +488,7 @@ class RomSession:
                 f"cell ({row}, {col}) out of bounds for {tbl.name} ({tbl.rows}x{tbl.cols})"
             )
         base = tbl.address if base_address is None else base_address
-        return base + (row * tbl.cols + col) * tbl.element_width
+        return base + tbl.storage_index(row, col) * tbl.element_width
 
     def check_mirror_parity(
         self,
@@ -468,19 +625,36 @@ class RomSession:
 
     def read_cell_raw(
         self, table_id: str, row: int, col: int, *, source: ImageSource = "current"
-    ) -> int:
+    ) -> int | float:
         tbl = self.table(table_id)
         buf = self._buffer(source)
         offset = self._cell_offset(tbl, row, col)
         return _unpack_scalar(buf, offset, tbl.storage_type, tbl.endian, tbl.bit_mask)
 
+    def read_cell_bytes(
+        self, table_id: str, row: int, col: int, *, source: ImageSource = "current"
+    ) -> bytes:
+        tbl = self.table(table_id)
+        buf = self._buffer(source)
+        offset = self._cell_offset(tbl, row, col)
+        return bytes(buf[offset : offset + tbl.element_width])
+
+    def read_table_raw_bytes(
+        self, table_id: str, *, source: ImageSource = "current"
+    ) -> bytes:
+        tbl = self.table(table_id)
+        buf = self._buffer(source)
+        return bytes(buf[tbl.address : tbl.address + tbl.byte_length])
+
     def read_cell(
         self, table_id: str, row: int, col: int, *, source: ImageSource = "current"
     ) -> float:
-        tbl = self.table(table_id)
         raw = self.read_cell_raw(table_id, row, col, source=source)
-        scaling = tbl.scaling or ScalingDef()
-        return scaling.raw_to_eng(raw)
+        scaling = self.active_scaling(table_id)
+        try:
+            return scaling.raw_to_eng(raw)
+        except (ZeroDivisionError, ValueError, OverflowError):
+            return math.nan
 
     def read_table_matrix_cached(
         self, table_id: str, *, source: ImageSource = "current"
@@ -492,7 +666,7 @@ class RomSession:
             return cached
         tbl = self.table(table_id)
         buf = self._buffer(source)
-        scaling = tbl.scaling or ScalingDef()
+        scaling = self.active_scaling(table_id)
         total = tbl.rows * tbl.cols
         raws = _unpack_array(
             buf, tbl.address, total, tbl.storage_type, tbl.endian, tbl.bit_mask
@@ -504,11 +678,18 @@ class RomSession:
             from tools.can_dashboard.rom.defs import _compile_callable
 
             fn = _compile_callable(expr)
-            engs = [float(fn(float(v))) for v in raws]
+            engs = [_eval_eng_safe(fn, v) for v in raws]
+        rows = tbl.rows
         cols = tbl.cols
-        matrix = tuple(
-            tuple(engs[r * cols : (r + 1) * cols]) for r in range(tbl.rows)
-        )
+        if tbl.swap_xy or tbl.flip_x or tbl.flip_y:
+            matrix = tuple(
+                tuple(engs[tbl.storage_index(r, c)] for c in range(cols))
+                for r in range(rows)
+            )
+        else:
+            matrix = tuple(
+                tuple(engs[r * cols : (r + 1) * cols]) for r in range(rows)
+            )
         self._matrix_cache[cache_key] = matrix
         return matrix
 
@@ -536,9 +717,13 @@ class RomSession:
         ax = tbl.x_axis if axis == "x" else tbl.y_axis
         if ax is None:
             length = tbl.cols if axis == "x" else tbl.rows
-            result: tuple[float | str, ...] = tuple(float(i) for i in range(length))
+            vals: list[float | str] = [float(i) for i in range(length)]
         else:
-            result = tuple(self.read_axis_def(ax, source=source))
+            scaling = self.active_axis_scaling(table_id, axis)
+            vals = self.read_axis_def(ax, source=source, scaling=scaling)
+        if (axis == "x" and tbl.flip_x) or (axis == "y" and tbl.flip_y):
+            vals = list(reversed(vals))
+        result = tuple(vals)
         self._axis_cache[cache_key] = result
         return result
 
@@ -552,7 +737,11 @@ class RomSession:
         return list(self.read_axis_values_cached(table_id, axis, source=source))
 
     def read_axis_def(
-        self, ax: AxisDef, *, source: ImageSource = "current"
+        self,
+        ax: AxisDef,
+        *,
+        source: ImageSource = "current",
+        scaling: ScalingDef | None = None,
     ) -> list[float | str]:
         if ax.kind == "static":
             if ax.static_values is not None:
@@ -562,13 +751,14 @@ class RomSession:
             return [float(i) for i in range(ax.length)]
         buf = self._buffer(source)
         raws = _unpack_array(buf, ax.address, ax.length, ax.storage_type, ax.endian)
-        expr = ax.scaling.expression
+        active = scaling or ax.scaling
+        expr = active.expression
         if expr == "x" or not expr:
             return [float(v) for v in raws]
         from tools.can_dashboard.rom.defs import _compile_callable
 
         fn = _compile_callable(expr)
-        return [float(fn(float(v))) for v in raws]
+        return [_eval_eng_safe(fn, v) for v in raws]
 
     def read_switch_state(
         self, table_id: str, *, source: ImageSource = "current"
@@ -630,7 +820,7 @@ class RomSession:
         label: str = "Edit cells",
     ) -> bool:
         tbl = self.table(table_id)
-        scaling = tbl.scaling or ScalingDef()
+        scaling = self.active_scaling(table_id)
         edits: dict[int, bytes] = {}
         for (row, col), eng_val in updates.items():
             raw_val = scaling.eng_to_raw(float(eng_val))
@@ -659,13 +849,16 @@ class RomSession:
         if ax is None or not ax.is_editable or ax.address is None or ax.storage_type is None:
             raise ValueError(f"table {tbl.name!r} {axis}-axis is not editable in ROM")
         width = ax.element_width
+        flipped = (axis == "x" and tbl.flip_x) or (axis == "y" and tbl.flip_y)
+        scaling = self.active_axis_scaling(table_id, axis)
         edits: dict[int, bytes] = {}
         for idx, eng_val in updates.items():
             if not (0 <= idx < ax.length):
                 raise IndexError(f"axis index {idx} out of range 0..{ax.length - 1}")
-            raw_val = ax.scaling.eng_to_raw(float(eng_val))
+            storage_idx = (ax.length - 1 - idx) if flipped else idx
+            raw_val = scaling.eng_to_raw(float(eng_val))
             for base_addr in ax.all_addresses:
-                offset = base_addr + idx * width
+                offset = base_addr + storage_idx * width
                 edits[offset] = _pack_scalar(
                     self.working, offset, ax.storage_type, ax.endian, raw_val
                 )
@@ -836,19 +1029,25 @@ class RomSession:
             return res
         changed: set[tuple[int, int]] = set()
         total = tbl.rows * tbl.cols
-        cols = tbl.cols
+        width = tbl.element_width
+        eq_code = _RAW_EQ_CODE.get(width)
         for addr in tbl.all_addresses:
             if mv_work[addr : addr + byte_len] == mv_stock[addr : addr + byte_len]:
                 continue
-            cur_vals = _unpack_array(
-                self.working, addr, total, tbl.storage_type, tbl.endian, tbl.bit_mask
-            )
-            stk_vals = _unpack_array(
-                self.stock_bytes, addr, total, tbl.storage_type, tbl.endian, tbl.bit_mask
-            )
+            if tbl.bit_mask is not None or eq_code is None:
+                cur_vals = _unpack_array(
+                    self.working, addr, total, tbl.storage_type, tbl.endian, tbl.bit_mask
+                )
+                stk_vals = _unpack_array(
+                    self.stock_bytes, addr, total, tbl.storage_type, tbl.endian, tbl.bit_mask
+                )
+            else:
+                fmt = f">{total}{eq_code}"
+                cur_vals = struct.unpack_from(fmt, self.working, addr)
+                stk_vals = struct.unpack_from(fmt, self.stock_bytes, addr)
             for idx in range(total):
                 if cur_vals[idx] != stk_vals[idx]:
-                    changed.add((idx // cols, idx % cols))
+                    changed.add(tbl.logical_coords(idx))
         frozen = frozenset(changed)
         self._modified_cells_cache[table_id] = frozen
         return frozen

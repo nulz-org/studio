@@ -276,7 +276,7 @@ class RomCalibrationTreeDock(QFrame):
         self.defs_btn.setIconSize(QSize(13, 13))
         self.defs_btn.setStyleSheet(foot_btn_css)
         self.defs_btn.setFixedHeight(26)
-        self.defs_btn.setToolTip("Load ROM definition pack (.json / .zip)")
+        self.defs_btn.setToolTip("Open ROM Definition Manager (.xml / .json / .zip)")
         self.defs_btn.clicked.connect(self.load_defs_requested.emit)
         footer_row.addWidget(self.defs_btn, 1)
 

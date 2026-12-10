@@ -358,8 +358,7 @@ class _Rom3DSurfaceCanvas(QWidget):
         if self._edit_node is not None and self._edit_start_vals:
             session = self._get_session()
             if session is not None:
-                tbl = session.table(self._table_id)
-                scaling = tbl.scaling or ScalingDef()
+                scaling = session.active_scaling(self._table_id)
                 dy = self._edit_start_y - float(pt.y())
                 delta = (dy / 12.0) * scaling.fine_step()
                 self._edit_last_delta = delta
@@ -422,18 +421,20 @@ class _Rom3DSurfaceCanvas(QWidget):
 
         mat = session.read_table_matrix_cached(tbl.id)
         rows, cols = tbl.rows, tbl.cols
-        vals = [v for row in mat for v in row]
+        vals = [v for row in mat for v in row if math.isfinite(v)]
         vmin = min(vals) if vals else 0.0
         vmax = max(vals) if vals else 1.0
         vspan = (vmax - vmin) if abs(vmax - vmin) > 1e-9 else 1.0
-        scaling = tbl.scaling or ScalingDef()
+        scaling = session.active_scaling(tbl.id)
+        x_scaling = session.active_axis_scaling(tbl.id, "x") if tbl.x_axis is not None else None
+        y_scaling = session.active_axis_scaling(tbl.id, "y") if tbl.y_axis is not None else None
         unit = scaling.units or ""
         x_vals = session.read_axis_values_cached(tbl.id, "x")
         y_vals = session.read_axis_values_cached(tbl.id, "y")
 
-        def _fmt_ax(ax, values, idx: int) -> str:
-            if ax is not None and 0 <= idx < len(values) and isinstance(values[idx], (int, float)):
-                return ax.scaling.format_value(values[idx])
+        def _fmt_ax(ax_sc, values, idx: int) -> str:
+            if ax_sc is not None and 0 <= idx < len(values) and isinstance(values[idx], (int, float)):
+                return ax_sc.format_value(values[idx])
             return str(idx)
 
         w, h = float(self.width()), float(self.height())
@@ -488,7 +489,7 @@ class _Rom3DSurfaceCanvas(QWidget):
         painter.setFont(rom_mono_font(9, bold=False))
         painter.setPen(QColor(t.soft))
         for ny_i, ypt in ((0, z0), (rows // 2, y_mid_pt), (rows - 1, y1)):
-            ytxt = _fmt_ax(tbl.y_axis, y_vals, ny_i)
+            ytxt = _fmt_ax(y_scaling, y_vals, ny_i)
             tw = painter.fontMetrics().horizontalAdvance(ytxt)
             painter.drawText(
                 QRectF(ypt.x() - tw - 6.0, ypt.y() + 2.0, tw + 4.0, 13.0),
@@ -496,8 +497,8 @@ class _Rom3DSurfaceCanvas(QWidget):
                 ytxt,
             )
         y_axis_name = tbl.y_axis.name if tbl.y_axis else "Y"
-        if tbl.y_axis and tbl.y_axis.scaling.units and tbl.y_axis.scaling.units not in y_axis_name:
-            y_axis_name = f"{y_axis_name} ({tbl.y_axis.scaling.units})"
+        if y_scaling is not None and y_scaling.units and y_scaling.units not in y_axis_name:
+            y_axis_name = f"{y_axis_name} ({y_scaling.units})"
         painter.setFont(rom_mono_font(10, bold=True))
         painter.setPen(y_col)
         yw = painter.fontMetrics().horizontalAdvance(y_axis_name)
@@ -515,7 +516,7 @@ class _Rom3DSurfaceCanvas(QWidget):
         painter.setFont(rom_mono_font(9, bold=False))
         painter.setPen(QColor(t.soft))
         for nx_i, xpt in ((0, y1), (cols // 2, x_mid_pt), (cols - 1, x1)):
-            xtxt = _fmt_ax(tbl.x_axis, x_vals, nx_i)
+            xtxt = _fmt_ax(x_scaling, x_vals, nx_i)
             tw = painter.fontMetrics().horizontalAdvance(xtxt)
             painter.drawText(
                 QRectF(xpt.x() + 5.0, xpt.y() + 2.0, tw + 4.0, 13.0),
@@ -523,8 +524,8 @@ class _Rom3DSurfaceCanvas(QWidget):
                 xtxt,
             )
         x_axis_name = tbl.x_axis.name if tbl.x_axis else "X"
-        if tbl.x_axis and tbl.x_axis.scaling.units and tbl.x_axis.scaling.units not in x_axis_name:
-            x_axis_name = f"{x_axis_name} ({tbl.x_axis.scaling.units})"
+        if x_scaling is not None and x_scaling.units and x_scaling.units not in x_axis_name:
+            x_axis_name = f"{x_axis_name} ({x_scaling.units})"
         painter.setFont(rom_mono_font(10, bold=True))
         painter.setPen(x_col)
         xw = painter.fontMetrics().horizontalAdvance(x_axis_name)
@@ -541,7 +542,8 @@ class _Rom3DSurfaceCanvas(QWidget):
             row_pts: list[QPointF] = []
             for c in range(cols):
                 nx = c / max(1, cols - 1)
-                nz = (mat[r][c] - vmin) / vspan
+                raw_v = mat[r][c]
+                nz = ((raw_v - vmin) / vspan) if math.isfinite(raw_v) else 0.0
                 p = self._project_point(nx, ny, nz, w, h)
                 row_pts.append(p)
                 self._projected_nodes[(r, c)] = p
@@ -550,9 +552,10 @@ class _Rom3DSurfaceCanvas(QWidget):
         quads = []
         for r in range(rows - 1):
             for c in range(cols - 1):
-                avg_val = 0.25 * (
-                    mat[r][c] + mat[r][c + 1] + mat[r + 1][c] + mat[r + 1][c + 1]
-                )
+                corners = (mat[r][c], mat[r][c + 1], mat[r + 1][c], mat[r + 1][c + 1])
+                if not all(math.isfinite(v) for v in corners):
+                    continue
+                avg_val = 0.25 * sum(corners)
                 poly = QPolygonF([
                     pts[r][c],
                     pts[r][c + 1],
@@ -620,8 +623,8 @@ class _Rom3DSurfaceCanvas(QWidget):
                 painter.setPen(QPen(QColor("#101216" if t.is_dark else "#ffffff"), 1.6))
                 painter.setBrush(QColor(t.trace_cyan))
                 painter.drawEllipse(lp, 4.8, 4.8)
-                x_u = f" {tbl.x_axis.scaling.units}" if (tbl.x_axis and tbl.x_axis.scaling.units) else ""
-                y_u = f" {tbl.y_axis.scaling.units}" if (tbl.y_axis and tbl.y_axis.scaling.units) else ""
+                x_u = f" {x_scaling.units}" if (x_scaling is not None and x_scaling.units) else ""
+                y_u = f" {y_scaling.units}" if (y_scaling is not None and y_scaling.units) else ""
                 xv_s = f"{state.x_val:.0f}{x_u}" if state.x_val is not None else "--"
                 yv_s = f"{state.y_val:.1f}{y_u}" if state.y_val is not None else "--"
                 live_line = f"Live: {xv_s} \u00b7 {yv_s} -> {scaling.format_value(state.interpolated_output)}"
@@ -630,8 +633,8 @@ class _Rom3DSurfaceCanvas(QWidget):
         if self._edit_node is not None:
             er, ec = self._edit_node
             escr = self._projected_nodes.get(self._edit_node)
-            xv = _fmt_ax(tbl.x_axis, x_vals, ec)
-            yv = _fmt_ax(tbl.y_axis, y_vals, er)
+            xv = _fmt_ax(x_scaling, x_vals, ec)
+            yv = _fmt_ax(y_scaling, y_vals, er)
             cur_v = mat[er][ec]
             n_cells = len(self._edit_start_vals)
             suffix = f" ({n_cells} cells)" if n_cells > 1 else ""
@@ -662,8 +665,8 @@ class _Rom3DSurfaceCanvas(QWidget):
         fr = max(0, min(rows - 1, focus_cell[0]))
         fc = max(0, min(cols - 1, focus_cell[1]))
         info_rows: list[tuple[QColor, str]] = [
-            (y_col, f"{y_axis_name}: {_fmt_ax(tbl.y_axis, y_vals, fr)}"),
-            (x_col, f"{x_axis_name}: {_fmt_ax(tbl.x_axis, x_vals, fc)}"),
+            (y_col, f"{y_axis_name}: {_fmt_ax(y_scaling, y_vals, fr)}"),
+            (x_col, f"{x_axis_name}: {_fmt_ax(x_scaling, x_vals, fc)}"),
             (QColor(t.text), f"Value ({unit}): {scaling.format_value(mat[fr][fc])}" if unit else f"Value: {scaling.format_value(mat[fr][fc])}"),
         ]
         if len(sel_cells) > 1:
@@ -1180,7 +1183,10 @@ class Rom3DWidgetCard(WidgetCardBase):
         sig = (id(session), session.revision, t.name, round(current_ui_scale(), 2), vm, mod_n)
         if sig != self._last_meta_sig:
             self._last_meta_sig = sig
-            unit = tbl.scaling.units if tbl.scaling else ""
+            active_sc = session.active_scaling(tbl.id)
+            x_sc = session.active_axis_scaling(tbl.id, "x") if tbl.x_axis is not None else None
+            y_sc = session.active_axis_scaling(tbl.id, "y") if tbl.y_axis is not None else None
+            unit = active_sc.units if active_sc else ""
             self.unit_label.setText(unit)
 
             if not (self.spec.title or "").strip():
@@ -1189,8 +1195,8 @@ class Rom3DWidgetCard(WidgetCardBase):
 
             cap_l = f"{tbl.name} ({unit})" if unit else tbl.name
             x_name = tbl.x_axis.name if tbl.x_axis else ""
-            if tbl.x_axis and tbl.x_axis.scaling.units:
-                x_name = f"{x_name} ({tbl.x_axis.scaling.units})"
+            if x_sc is not None and x_sc.units:
+                x_name = f"{x_name} ({x_sc.units})"
             self._cap_left.setText(cap_l)
             self._cap_right.setText(x_name)
 
@@ -1211,7 +1217,7 @@ class Rom3DWidgetCard(WidgetCardBase):
                         y_addr += " + " + ", ".join(f"0x{m:06X}" for m in yax.mirrors)
                 else:
                     y_addr = "Static axis"
-                y_unit = f" ({yax.scaling.units})" if yax.scaling.units else ""
+                y_unit = f" ({y_sc.units})" if (y_sc is not None and y_sc.units) else ""
                 y_line = f"Y Axis: {yax.name}{y_unit} \u00b7 {y_addr}"
                 if y_desc:
                     y_line += "\n" + textwrap.fill(y_desc, width=64)
@@ -1254,7 +1260,7 @@ class Rom3DWidgetCard(WidgetCardBase):
 
             if tbl.x_axis is not None:
                 ax = tbl.x_axis
-                x_parts = [f"X Axis: {ax.name}" + (f" ({ax.scaling.units})" if ax.scaling.units else "")]
+                x_parts = [f"X Axis: {ax.name}" + (f" ({x_sc.units})" if (x_sc is not None and x_sc.units) else "")]
                 ax_desc = getattr(ax, "description", "")
                 if ax_desc:
                     x_parts.append(textwrap.fill(ax_desc, width=64))
