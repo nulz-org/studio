@@ -408,7 +408,9 @@ class RomParamsWidgetCard(WidgetCardBase):
             self._container_layout.addWidget(lbl)
             self._container_layout.addStretch(1)
             self.scroll.setWidget(self._container)
+            self._active_tid = None
             self.inspector_label.setText("")
+            self.inspector_label.setToolTip("")
             self._last_session_id = None
             self._last_revision = -1
             return
@@ -682,6 +684,7 @@ class RomParamsWidgetCard(WidgetCardBase):
         row_ref: dict = {
             "tbl": tbl,
             "name_lbl": name_lbl,
+            "help_btn": help_btn,
             "rev_btn": rev_btn,
             "modified": is_modified,
         }

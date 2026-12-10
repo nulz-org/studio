@@ -32,9 +32,12 @@ class ManagedRomSession:
     def is_dirty(self) -> bool:
         return self.session.is_dirty
 
+    def stable_title(self) -> str:
+        return f"{self.xmlid} · {self.label}"
+
     def display_title(self) -> str:
         star = " *" if self.is_dirty else ""
-        return f"{self.xmlid} · {self.label}{star}"
+        return f"{self.stable_title()}{star}"
 
 
 @dataclass(frozen=True)
@@ -198,9 +201,14 @@ def copy_table_between_sessions(
             dst_ax_sc = target_session.active_axis_scaling(dst_tbl.id, axis_name)
             if not dst_ax_sc.is_writable:
                 continue
-            src_ax_sc = source_session.active_axis_scaling(src_tbl.id, axis_name)
+            if src_ax.kind == "static":
+                src_ax_sc = src_ax.scaling
+                src_ax_avail = (src_ax.scaling,)
+            else:
+                src_ax_sc = source_session.active_axis_scaling(src_tbl.id, axis_name)
+                src_ax_avail = src_ax.available_scalings
             compat_ax_sc = match_compatible_scaling(
-                src_ax.available_scalings, src_ax_sc, dst_ax_sc
+                src_ax_avail, src_ax_sc, dst_ax_sc
             )
             if compat_ax_sc is None:
                 warnings.append(
@@ -224,6 +232,16 @@ def copy_table_between_sessions(
                 axis_updates[axis_name] = ax_map
 
     if updates or axis_updates:
+        before_cell_bytes: dict[tuple[int, int], tuple[bytes, ...]] = {}
+        if updates:
+            w = dst_tbl.element_width
+            for r, c in updates:
+                snaps: list[bytes] = []
+                for base_addr in dst_tbl.all_addresses:
+                    off = base_addr + dst_tbl.storage_index(r, c) * w
+                    if 0 <= off and off + w <= len(target_session.working):
+                        snaps.append(bytes(target_session.working[off : off + w]))
+                before_cell_bytes[(r, c)] = tuple(snaps)
         changed, axes_done = target_session.write_table_and_axes(
             dst_tbl.id,
             updates,
@@ -232,7 +250,18 @@ def copy_table_between_sessions(
         )
         if changed:
             if updates:
-                cells_copied = len(updates)
+                w = dst_tbl.element_width
+                actual_cells = 0
+                for (r, c), prev_snaps in before_cell_bytes.items():
+                    cur_snaps = tuple(
+                        bytes(target_session.working[off : off + w])
+                        for base_addr in dst_tbl.all_addresses
+                        for off in (base_addr + dst_tbl.storage_index(r, c) * w,)
+                        if 0 <= off and off + w <= len(target_session.working)
+                    )
+                    if cur_snaps != prev_snaps:
+                        actual_cells += 1
+                cells_copied = actual_cells
             axes_copied.extend(axes_done)
 
     return CrossRomCopyResult(
@@ -303,13 +332,16 @@ class RomSessionManager:
         return self.entry(session_id).session
 
     def find_by_path(self, path: Path | str) -> ManagedRomSession | None:
-        target = Path(path).expanduser().resolve()
+        try:
+            target = Path(path).expanduser().resolve()
+        except (OSError, RuntimeError):
+            return None
         for entry in self.sessions:
             if entry.session.source_path is not None:
                 try:
-                    if entry.session.source_path.resolve() == target:
+                    if entry.session.source_path.expanduser().resolve() == target:
                         return entry
-                except OSError:
+                except (OSError, RuntimeError):
                     continue
         return None
 
@@ -352,7 +384,10 @@ class RomSessionManager:
     ) -> tuple[str, RomSession]:
         if reuse_existing:
             existing = self.find_by_path(image_path)
-            if existing is not None:
+            if existing is not None and (
+                definition is None
+                or existing.session.definition.rom_id.xmlid == definition.rom_id.xmlid
+            ):
                 if activate:
                     self._active_id = existing.session_id
                 return existing.session_id, existing.session
@@ -380,7 +415,9 @@ class RomSessionManager:
             item.label = f"{clean} ({n})"
         for other in self._entries.values():
             if other.compare_session_id == session_id and other.session.compare_session is item.session:
-                other.session.compare_label = item.display_title()
+                other.session.compare_label = item.stable_title()
+                other.session.compare_path = item.session.source_path
+                other.session._bump_revision(clear_compare_only=True)
         return item.label
 
     def close_session(self, session_id: str) -> RomSession | None:
@@ -414,7 +451,7 @@ class RomSessionManager:
         if compare_session_id == target_session_id:
             raise ValueError("Cannot compare a ROM session against itself.")
         compare = self.entry(compare_session_id)
-        target.session.set_compare_session(compare.session, label=compare.display_title())
+        target.session.set_compare_session(compare.session, label=compare.stable_title())
         target.compare_session_id = compare.session_id
 
     def other_sessions(self, session_id: str | None = None) -> tuple[ManagedRomSession, ...]:

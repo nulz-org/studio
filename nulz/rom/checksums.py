@@ -718,22 +718,48 @@ class Subaru32BitDensoChecksumProvider:
     )
     _TYPES: frozenset[str] = frozenset(aliases)
 
+    @staticmethod
+    def _parse_count(count_raw: str | None, xmlid: str) -> int:
+        if count_raw is None or not count_raw.strip():
+            return 32
+        try:
+            val = int(count_raw.strip(), 0)
+        except ValueError as exc:
+            raise ChecksumError(
+                f"{xmlid}: invalid Subaru 32-bit descriptor count={count_raw!r}"
+            ) from exc
+        if val <= 0:
+            raise ChecksumError(
+                f"{xmlid}: Subaru 32-bit descriptor count must be positive, got {val}"
+            )
+        return val
+
     def can_handle(self, definition: RomDefinition) -> bool:
         if definition.checksum_layout is not None:
             return False
         mod = (definition.rom_id.checksum_module or "").strip().lower()
         has_sub_tag = False
+        has_explicit_invalid = False
         for cs in definition.xml_checksums:
             ctype = (cs.type or "").strip().lower()
             if ctype in self._TYPES or (not ctype and mod in self._TYPES):
                 has_sub_tag = True
                 extra = _xml_extra_map(cs)
-                if (
-                    (cs.start is not None and cs.end is not None and cs.sum_loc is not None)
-                    or extra.get("tableaddr")
-                    or extra.get("table_addr")
-                ):
+                raw_tbl = extra.get("tableaddr") or extra.get("table_addr")
+                if raw_tbl is not None:
+                    if _parse_opt_hex_int(raw_tbl) is None:
+                        has_explicit_invalid = True
+                        continue
+                    try:
+                        self._parse_count(extra.get("count"), definition.rom_id.xmlid)
+                    except ChecksumError:
+                        has_explicit_invalid = True
+                        continue
                     return True
+                if cs.start is not None and cs.end is not None and cs.sum_loc is not None:
+                    return True
+        if has_explicit_invalid:
+            return False
         if mod in self._TYPES or has_sub_tag:
             fsize = int(definition.rom_id.file_size or 0)
             return fsize in (0x80000, 0x100000)
@@ -745,18 +771,30 @@ class Subaru32BitDensoChecksumProvider:
         img_len = len(image)
         regions: list[tuple[str, int, int, int]] = []
         mod = (definition.rom_id.checksum_module or "").strip().lower()
+        has_explicit_spec = False
         for idx, cs in enumerate(definition.xml_checksums):
             ctype = (cs.type or "").strip().lower()
             if not (ctype in self._TYPES or (not ctype and mod in self._TYPES)):
                 continue
             extra = _xml_extra_map(cs)
-            table_addr = _parse_opt_hex_int(extra.get("tableaddr") or extra.get("table_addr"))
-            if table_addr is not None:
-                count_raw = extra.get("count")
-                max_entries = int(count_raw, 0) if count_raw else 32
-                regions.extend(self._read_descriptor_table(image, table_addr, max_entries))
+            raw_tbl = extra.get("tableaddr") or extra.get("table_addr")
+            if raw_tbl is not None:
+                has_explicit_spec = True
+                table_addr = _parse_opt_hex_int(raw_tbl)
+                if table_addr is None:
+                    raise ChecksumError(
+                        f"{definition.rom_id.xmlid}: invalid Subaru 32-bit tableaddr={raw_tbl!r}"
+                    )
+                max_entries = self._parse_count(extra.get("count"), definition.rom_id.xmlid)
+                tbl_regions = self._read_descriptor_table(image, table_addr, max_entries)
+                if not tbl_regions:
+                    raise ChecksumError(
+                        f"{definition.rom_id.xmlid}: Subaru 32-bit descriptor table at {table_addr:#x} has no valid entries"
+                    )
+                regions.extend(tbl_regions)
                 continue
             if cs.start is not None and cs.end is not None and cs.sum_loc is not None:
+                has_explicit_spec = True
                 end_excl = _normalize_xml_end(cs.start, cs.end, 4, img_len)
                 if not (0 <= cs.sum_loc <= img_len - 4) or cs.sum_loc % 4 != 0:
                     raise ChecksumError(
@@ -764,7 +802,7 @@ class Subaru32BitDensoChecksumProvider:
                     )
                 regions.append((f"subaru32_{idx}", cs.start, end_excl, cs.sum_loc))
 
-        if not regions:
+        if not regions and not has_explicit_spec:
             # Standard Subaru 32-bit Denso descriptor table fallback at ROM tail.
             default_table = 0xFFBA0 if img_len == 0x100000 else (0x7FBA0 if img_len == 0x80000 else None)
             if default_table is not None:
@@ -794,13 +832,15 @@ class Subaru32BitDensoChecksumProvider:
     def _read_descriptor_table(
         image: bytes | bytearray, table_addr: int, max_entries: int
     ) -> list[tuple[str, int, int, int]]:
+        if max_entries <= 0:
+            raise ChecksumError(f"Subaru 32-bit descriptor count must be positive, got {max_entries}")
         img_len = len(image)
         if table_addr < 0 or table_addr % 4 != 0 or table_addr + 12 > img_len:
             raise ChecksumError(
                 f"Subaru 32-bit checksum table address {table_addr:#x} out of bounds"
             )
         out: list[tuple[str, int, int, int]] = []
-        for idx in range(max(1, max_entries)):
+        for idx in range(max_entries):
             off = table_addr + idx * 12
             if off + 12 > img_len:
                 break

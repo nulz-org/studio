@@ -1083,10 +1083,50 @@ def test_qt_step0a2_multi_rom_ux_parity(qt_app, tmp_path, monkeypatch):
 
         cp._select_param_scaling(boost_a.id, 1)
         assert cp._row_refs[boost_a.id]["unit_lbl"].text() == "psi"
+        assert "psi" in cp._row_refs[boost_a.id]["help_btn"].toolTip()
         cp._select_param_scaling(boost_a.id, "raw")
         assert cp._row_refs[boost_a.id]["unit_lbl"].text() == "raw"
 
-        # Closing/clearing active session hides stale 3D/2D card chrome (cmp_pill, _x_help_btn, unit_label).
+        # 3D surface canvas tracks compare/delta view mode alongside table_canvas.
+        plugin.set_compare_view("delta")
+        assert c3.surface_canvas._view_mode == "delta"
+        c3._update_meta()
+        assert not c3.cmp_pill.isHidden()
+
+        # Closing a non-active ROM preserves active ROM's live tracker state.
+        plugin.tracker.watch_table(ign_a.id)
+        plugin.tracker.state_for(ign_a.id).hits[0][0] = 7
+        assert plugin.session is sess_a
+        assert plugin.close_rom(sid_b, interactive=False) is True
+        assert plugin.session is sess_a
+        assert plugin.tracker.state_for(ign_a.id).hits[0][0] == 7
+        # Re-open ROM B and verify load_compare failure preserves compare_session_id.
+        sess_b = plugin.open_rom(bin_b, persist=False, interactive=False)
+        sid_b = plugin.session_manager.active_session_id
+        assert sid_b is not None
+        plugin.switch_active_rom(sid_a)
+        plugin.compare_with_open_rom(sid_b)
+        active_entry = plugin.session_manager.active_entry
+        assert active_entry is not None and active_entry.compare_session_id == sid_b
+        with pytest.raises((FileNotFoundError, ValueError)):
+            plugin.load_compare(tmp_path / "does_not_exist.bin")
+        assert active_entry.compare_session_id == sid_b
+
+        # Axis-only edit enables RomDiffSummaryDialog Revert All button and updates chrome indicator.
+        from tools.can_dashboard.qt_ui.rom.dialogs import RomDiffSummaryDialog
+
+        sess_a.revert_all()
+        assert sess_a.total_modified_cells() == 0
+        sess_a.write_axis_values(ign_a.id, "x", {0: 1100.0})
+        assert sess_a.total_modified_cells() == 0
+        assert sess_a.modified_byte_count() > 0
+        plugin._refresh_chrome(tree_mode="badges")
+        assert "*" in plugin.rom_toggle_btn.text()
+        diff_dlg = RomDiffSummaryDialog(sess_a, parent=window)
+        assert diff_dlg.revert_all_btn.isEnabled()
+        diff_dlg.close()
+
+        # Closing/clearing active session hides stale 3D/2D card chrome and resets Params inspector.
         plugin.set_compare_view("delta")
         c3._update_meta()
         assert not c3.cmp_pill.isHidden()
@@ -1095,6 +1135,8 @@ def test_qt_step0a2_multi_rom_ux_parity(qt_app, tmp_path, monkeypatch):
         assert c3._x_help_btn.isHidden()
         assert c3.unit_label.isHidden()
         assert c2.unit_label.isHidden()
+        assert cp._active_tid is None
+        assert cp.inspector_label.toolTip() == ""
         # Re-open both ROMs for close-guard assertions.
         sess_a = plugin.open_rom(bin_a, persist=False, interactive=False)
         sid_a = plugin.session_manager.active_session_id

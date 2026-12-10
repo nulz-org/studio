@@ -735,6 +735,34 @@ def _compute_cross_rom_diff_summary(session: RomSession) -> list[TableDiffSummar
                 )
             continue
         if (
+            not tbl.is_switch
+            and not tbl.is_bitwise
+            and not other_tbl.is_switch
+            and not other_tbl.is_bitwise
+            and tbl.storage_type == "bloblist"
+            and other_tbl.storage_type == "bloblist"
+        ):
+            try:
+                cur_raw = session.read_table_raw_bytes(tbl.id, source="current")
+                oth_raw = other_sess.read_table_raw_bytes(other_tbl.id, source="current")
+            except (IndexError, ValueError):
+                continue
+            if cur_raw != oth_raw:
+                summaries.append(
+                    TableDiffSummary(
+                        table_id=tbl.id,
+                        name=tbl.name,
+                        category=tbl.category,
+                        type=tbl.type,
+                        changed_cells=1,
+                        total_cells=1,
+                        min_delta=None,
+                        max_delta=None,
+                        mean_delta=None,
+                    )
+                )
+            continue
+        if (
             tbl.is_switch
             or tbl.is_bitwise
             or tbl.storage_type == "bloblist"
@@ -776,12 +804,14 @@ def _compute_cross_rom_diff_summary(session: RomSession) -> list[TableDiffSummar
                 if abs(d) > 1e-9:
                     changed_n += 1
                     deltas.append(d)
-        # Account for non-overlapping cells when table dimensions differ.
+        # Account for non-overlapping cells symmetrically when table dimensions differ.
         total_cur = tbl.rows * tbl.cols
         total_oth = other_tbl.rows * other_tbl.cols
-        shape_extra = (total_cur - rows * cols) + (total_oth - rows * cols)
+        overlap = rows * cols
+        shape_extra = (total_cur - overlap) + (total_oth - overlap)
+        union_cells = total_cur + total_oth - overlap
         if shape_extra > 0:
-            changed_n += max(0, total_cur - rows * cols) or 1
+            changed_n += shape_extra
         if changed_n:
             summaries.append(
                 TableDiffSummary(
@@ -790,7 +820,7 @@ def _compute_cross_rom_diff_summary(session: RomSession) -> list[TableDiffSummar
                     category=tbl.category,
                     type=tbl.type,
                     changed_cells=changed_n,
-                    total_cells=max(total_cur, total_oth),
+                    total_cells=max(1, union_cells),
                     min_delta=min(deltas) if deltas else None,
                     max_delta=max(deltas) if deltas else None,
                     mean_delta=(sum(deltas) / len(deltas)) if deltas else None,

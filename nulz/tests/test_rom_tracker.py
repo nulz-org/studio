@@ -323,6 +323,52 @@ class RomLiveTrackerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             tr.set_hit_mode("cadence", interval_s=float("inf"))
 
+    def test_axis_unit_switch_preserves_live_projection_and_converts_readout(self) -> None:
+        from tools.can_dashboard.rom.defs import AxisDef, RomDefinition, RomIdDef, ScalingDef, TableDef
+        from tools.can_dashboard.rom.engine import RomSession
+        from tools.can_dashboard.rom.tracker import convert_axis_live_value
+
+        sc_c = ScalingDef(name="C", units="C", expression="x-50", to_raw="x+50")
+        sc_f = ScalingDef(name="F", units="F", expression="(x-50)*1.8+32", to_raw="(x-32)/1.8+50")
+        ax_ect = AxisDef(
+            kind="rom", name="ECT", address=0x10, storage_type="uint8", endian="big",
+            length=4, scaling=sc_c, static_values=None, scalings=(sc_c, sc_f), channel_key="coolant",
+        )
+        t_ect = TableDef(
+            id="t_ect", type="2D", name="ECT Comp", category="Fuel", description="",
+            address=0x20, storage_type="uint8", endian="big", size_x=4, size_y=1,
+            scaling=ScalingDef(), x_axis=ax_ect,
+        )
+        buf = bytearray(0x40)
+        buf[0x10:0x14] = bytes([40, 60, 70, 100])  # -10C, 10C, 20C, 50C
+        buf[0x20:0x24] = bytes([10, 20, 30, 40])
+        sess = RomSession(
+            RomDefinition(RomIdDef("ECT1", 0, "", file_size=0x40), None, (t_ect,)),
+            bytes(buf),
+        )
+        tr = RomLiveTracker(sess)
+        tr.watch_table("t_ect")
+        tr.observe({"coolant": 20.0}, 1.0)
+        self.assertAlmostEqual(tr.state_for("t_ect").fx or -1.0, 2.0, places=4)
+        self.assertEqual(tr.state_for("t_ect").active_c, 2)
+
+        # Switch X axis display to F and raw: projection must remain locked on index 2 (20 C = 68 F = raw 70).
+        sess.set_axis_scaling("t_ect", "x", "F")
+        tr.observe({"coolant": 20.0}, 2.0)
+        self.assertAlmostEqual(tr.state_for("t_ect").fx or -1.0, 2.0, places=4)
+        self.assertEqual(tr.state_for("t_ect").active_c, 2)
+        disp_f, u_f = convert_axis_live_value(20.0, sc_c, sess.active_axis_scaling("t_ect", "x"))
+        self.assertAlmostEqual(disp_f, 68.0, places=4)
+        self.assertEqual(u_f, "F")
+
+        sess.set_axis_scaling("t_ect", "x", "raw")
+        tr.observe({"coolant": 20.0}, 3.0)
+        self.assertAlmostEqual(tr.state_for("t_ect").fx or -1.0, 2.0, places=4)
+        self.assertEqual(tr.state_for("t_ect").active_c, 2)
+        disp_r, u_r = convert_axis_live_value(20.0, sc_c, sess.active_axis_scaling("t_ect", "x"))
+        self.assertAlmostEqual(disp_r, 70.0, places=4)
+        self.assertEqual(u_r, "raw")
+
 
 if __name__ == "__main__":
     unittest.main()

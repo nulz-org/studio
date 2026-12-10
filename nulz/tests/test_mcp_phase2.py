@@ -1463,3 +1463,85 @@ def test_mcp_step0a2_cross_rom_compare_and_xml_checksum_export(tmp_path):
     assert exp["checksums"]["provider"] == "nissan-std"
     assert not sess_a.is_dirty
     assert sess_a.verify_checksums().valid  # type: ignore[union-attr]
+
+    # 5. Undo after in-place save restores stock bytes and valid checksums.
+    undo_res = _tool_json(server, "rom_history_action", {"action": "undo"})
+    assert undo_res["changed"] is True
+    assert sess_a.modified_byte_count() == 0
+    assert sess_a.verify_checksums().valid  # type: ignore[union-attr]
+
+    # 6. Protocol enforces additionalProperties: False, top-level required, and maximum bounds.
+    bad_extra = _call_tool(server, "get_rom_info", {"__unknown_arg__": 1})
+    assert bad_extra.get("isError") is True
+    bad_req = _call_tool(server, "manage_presets", {})
+    assert bad_req.get("isError") is True
+    bad_max = _call_tool(server, "monitor_can_bus", {"mode": "wait", "timeout_s": 999})
+    assert bad_max.get("isError") is True
+
+    # 7. edit_axis dry_run reports exact axis point count (not 0).
+    axis_dry = _tool_json(
+        server,
+        "edit_rom_cells",
+        {
+            "table_id": "ign_a",
+            "expected_revision": sess_a.revision,
+            "op": "edit_axis",
+            "axis": "x",
+            "updates": [{"index": 0, "value": 1100.0}, {"index": 1, "value": 2100.0}],
+            "dry_run": True,
+            "rationale": "check axis count",
+        },
+    )
+    assert axis_dry["target_cells"] == 2
+
+    # 8. Cross-ROM read_rom_table(mode="compare") supports Switch uint8 vs bloblist, shape mismatch native axes, and errors on missing table.
+    import struct
+
+    sw_blob = TableDef(
+        id="sw_b2", type="Switch", name="Flag", category="Sw", description="",
+        address=0x28, storage_type="bloblist", endian="big", size_x=1, size_y=1,
+        states=(SwitchStateDef("Disabled", b"\x00"), SwitchStateDef("Enabled", b"\x01")),
+    )
+    ign_3 = TableDef(
+        id="ign_b3", type="2D", name="Main Ign", category="Ign", description="",
+        address=0x10, storage_type="uint8", endian="big", size_x=3, size_y=1,
+        scaling=sc_deg,
+        x_axis=AxisDef(kind="rom", name="RPM_B3", length=3, address=0x18, storage_type="uint16", endian="big", scaling=sc_rpm, static_values=(), scalings=(sc_rpm,)),
+    )
+    def_c = RomDefinition(
+        rom_id=RomIdDef("MCPC", 0, "MCPC", file_size=0x40),
+        checksum_layout=None,
+        tables=(ign_3, sw_blob),
+    )
+    buf_c = bytearray(0x40)
+    buf_c[0x10:0x13] = bytes([14, 18, 22])
+    struct.pack_into(">HHH", buf_c, 0x18, 12, 24, 36)
+    buf_c[0x28] = 1
+    sess_c = RomSession(def_c, bytes(buf_c))
+    sess_a.set_compare_session(sess_c)
+    cmp_sw2 = _tool_json(server, "read_rom_table", {"table_id": "sw_a", "mode": "compare"})
+    assert cmp_sw2["state"] == "Enabled"
+    assert cmp_sw2["compare_rom_id"] == "MCPC"
+    cmp_2d_3 = _tool_json(server, "read_rom_table", {"table_id": "ign_a", "mode": "compare"})
+    assert cmp_2d_3["table"]["cols"] == 3
+    assert len(cmp_2d_3["x_axis"]["values"]) == 3
+    assert cmp_2d_3["x_axis"]["name"] == "RPM_B3"
+
+    # 9. Non-.bin source extension (.rom) exports in-place without appending .bin.
+    p_rom = tmp_path / "custom.rom"
+    p_rom.write_bytes(bytes(buf_a))
+    sess_rom = RomSession(def_a, bytes(buf_a), source_path=p_rom)
+    sess_rom.write_table_cells("ign_a", {(0, 0): 15.0})
+    bridge_rom = HeadlessWorkbenchBridge(
+        ctrl, rom_session=sess_rom, rom_tracker=RomLiveTracker(sess_rom), artifacts_dir=tmp_path / "a_rom"
+    )
+    server_rom = DashboardMcpServer(
+        bridge_rom, auth=AuthStore(config_dir=tmp_path / "c_rom"), port=0, write_runtime_file=False, auto_register_repo_proxies=False
+    )
+    exp_rom = _tool_json(
+        server_rom,
+        "export_rom_bin",
+        {"output_path": str(p_rom), "overwrite": True, "recalculate_checksums": True},
+    )
+    assert Path(exp_rom["path"]).name == "custom.rom"
+    assert not sess_rom.is_dirty

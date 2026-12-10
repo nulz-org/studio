@@ -336,6 +336,7 @@ class RomCalibrationTreeDock(QFrame):
         t = self._theme
         h = scaled_px(24)
         fs = scaled_px(11)
+        self.modified_only_btn.setFixedHeight(scaled_px(26))
         if checked:
             self.modified_only_btn.setStyleSheet(
                 f"color: {t.amber}; border: 1px solid {t.amber}; padding: 0px 8px; "
@@ -369,6 +370,14 @@ class RomCalibrationTreeDock(QFrame):
             btn.setIconSize(QSize(ico13, ico13))
             btn.setIcon(render_icon(icon_name, theme.soft, ico13))
         self._update_id_badge_style()
+        row_h = scaled_px(24)
+        self.rom_selector.setFixedHeight(row_h)
+        self.close_rom_btn.setFixedSize(scaled_px(22), row_h)
+        self.search_input.setFixedHeight(btn_h)
+        self.search_input.setStyleSheet(
+            f"padding: 0px 6px; min-height: {row_h}px; max-height: {row_h}px; font-size: {scaled_px(12)}px;"
+        )
+        self.user_level_combo.setFixedHeight(btn_h)
         self.user_level_combo.setFixedWidth(scaled_px(56))
         self._on_mod_toggled(self.modified_only_btn.isChecked())
         self.tree.viewport().update()
@@ -704,10 +713,9 @@ class RomCalibrationTreeDock(QFrame):
             "Table Properties & Raw Hex...",
             lambda tid=table_id: self.table_properties_requested.emit(tid),
         )
-        can_copy_target = tbl.storage_type != "bloblist" and (
-            tbl.is_switch
-            or tbl.is_bitwise
-            or self._session.active_scaling(tbl.id).is_writable
+        can_copy_target = tbl.is_switch or (
+            tbl.storage_type != "bloblist"
+            and (tbl.is_bitwise or self._session.active_scaling(tbl.id).is_writable)
         )
         other_matches = []
         if can_copy_target:
@@ -715,9 +723,11 @@ class RomCalibrationTreeDock(QFrame):
                 if entry.session is self._session:
                     continue
                 cand = find_matching_table(tbl, entry.session.definition)
-                if cand is None or cand.storage_type == "bloblist":
+                if cand is None:
                     continue
                 if cand.is_switch != tbl.is_switch or cand.is_bitwise != tbl.is_bitwise:
+                    continue
+                if not tbl.is_switch and cand.storage_type == "bloblist":
                     continue
                 other_matches.append(entry)
         if other_matches:

@@ -36,8 +36,8 @@ from tools.can_dashboard.qt_ui.theme import (
 )
 from tools.can_dashboard.rom.defs import ScalingDef
 from tools.can_dashboard.rom.engine import RomSession
-from tools.can_dashboard.rom.ops import TableViewMode
-from tools.can_dashboard.rom.tracker import RomLiveTracker
+from tools.can_dashboard.rom.ops import TableViewMode, compute_view_matrix
+from tools.can_dashboard.rom.tracker import RomLiveTracker, convert_axis_live_value
 from tools.can_dashboard.workspace import WidgetSpec
 
 
@@ -73,6 +73,7 @@ class _Rom3DSurfaceCanvas(QWidget):
         self._theme: ThemeTokens = DARK_THEME
         self._projection: str = "iso"  # "iso" | "persp"
         self._mode: str = "orbit"  # "orbit" | "edit"
+        self._view_mode: TableViewMode = "current"
         self._yaw = self.DEFAULT_YAW
         self._pitch = self.DEFAULT_PITCH
         self._zoom = self.DEFAULT_ZOOM
@@ -107,6 +108,13 @@ class _Rom3DSurfaceCanvas(QWidget):
     def set_interaction_mode(self, mode: str) -> None:
         self._mode = "edit" if mode == "edit" else "orbit"
         self._sync_cursor()
+        self.update()
+
+    def set_view_mode(self, mode: TableViewMode) -> None:
+        self._view_mode = mode
+        if mode != "current":
+            self._edit_node = None
+            self._edit_start_vals.clear()
         self.update()
 
     def reset_camera(self) -> None:
@@ -295,7 +303,8 @@ class _Rom3DSurfaceCanvas(QWidget):
             return
 
         want_z_edit = (
-            best is not None
+            self._view_mode == "current"
+            and best is not None
             and not alt
             and (
                 self._mode == "edit"
@@ -439,6 +448,7 @@ class _Rom3DSurfaceCanvas(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         t = self._theme
         painter.fillRect(self.rect(), QColor(t.surface))
+        self._projected_nodes.clear()
 
         session = self._get_session()
         if session is None or not self._table_id:
@@ -453,7 +463,14 @@ class _Rom3DSurfaceCanvas(QWidget):
             return
 
         try:
-            mat = session.read_table_matrix_cached(tbl.id)
+            if self._view_mode == "current":
+                mat = session.read_table_matrix_cached(tbl.id)
+            else:
+                raw_view = compute_view_matrix(session, tbl.id, self._view_mode)
+                mat = tuple(
+                    tuple(float(v) if v is not None else math.nan for v in row)
+                    for row in raw_view
+                )
             x_vals = session.read_axis_values_cached(tbl.id, "x")
             y_vals = session.read_axis_values_cached(tbl.id, "y")
         except (ValueError, IndexError) as exc:
@@ -468,7 +485,7 @@ class _Rom3DSurfaceCanvas(QWidget):
         scaling = session.active_scaling(tbl.id)
         x_scaling = session.active_axis_scaling(tbl.id, "x") if tbl.x_axis is not None else None
         y_scaling = session.active_axis_scaling(tbl.id, "y") if tbl.y_axis is not None else None
-        unit = scaling.units or ""
+        unit = "%" if self._view_mode == "pct_diff" else (scaling.units or "")
 
         def _fmt_ax(ax_sc, values, idx: int) -> str:
             if ax_sc is not None and 0 <= idx < len(values) and isinstance(values[idx], (int, float)):
@@ -638,10 +655,10 @@ class _Rom3DSurfaceCanvas(QWidget):
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawEllipse(hscr, 6.0, 6.0)
 
-        # Live operating point + pink trail on the 3D surface.
+        # Live operating point + pink trail on the 3D surface (current view only).
         tracker = self._get_tracker()
         live_line = ""
-        if tracker.session is session:
+        if self._view_mode == "current" and tracker.session is session:
             state = tracker.state_for(tbl.id)
             if (
                 state.fx is not None
@@ -678,10 +695,18 @@ class _Rom3DSurfaceCanvas(QWidget):
                 painter.setPen(QPen(QColor("#101216" if t.is_dark else "#ffffff"), 1.6))
                 painter.setBrush(QColor(t.trace_cyan))
                 painter.drawEllipse(lp, 4.8, 4.8)
-                x_u = f" {x_scaling.units}" if (x_scaling is not None and x_scaling.units) else ""
-                y_u = f" {y_scaling.units}" if (y_scaling is not None and y_scaling.units) else ""
-                xv_s = f"{state.x_val:.0f}{x_u}" if state.x_val is not None else "--"
-                yv_s = f"{state.y_val:.1f}{y_u}" if state.y_val is not None else "--"
+                x_base = tbl.x_axis.scaling if tbl.x_axis is not None else None
+                y_base = tbl.y_axis.scaling if tbl.y_axis is not None else None
+                if state.x_val is not None and math.isfinite(state.x_val):
+                    disp_x, xu = convert_axis_live_value(state.x_val, x_base, x_scaling)
+                    xv_s = f"{disp_x:.0f}{' ' + xu if xu else ''}"
+                else:
+                    xv_s = "--"
+                if state.y_val is not None and math.isfinite(state.y_val):
+                    disp_y, yu = convert_axis_live_value(state.y_val, y_base, y_scaling)
+                    yv_s = f"{disp_y:.1f}{' ' + yu if yu else ''}"
+                else:
+                    yv_s = "--"
                 live_line = f"Live: {xv_s} \u00b7 {yv_s} -> {scaling.format_value(live_out)}"
 
         # Floating drag tooltip near edited vertex.
@@ -990,6 +1015,7 @@ class Rom3DWidgetCard(WidgetCardBase):
 
     def set_view_mode(self, mode: TableViewMode) -> None:
         self.table_canvas.set_view_mode(mode)
+        self.surface_canvas.set_view_mode(mode)
         self._last_meta_sig = None
         self._update_meta()
 
@@ -1408,9 +1434,18 @@ class Rom3DWidgetCard(WidgetCardBase):
                                 live_out = recalc_out
                         except (IndexError, ValueError):
                             pass
-                    yv = f" / {st.y_val:.1f}" if (st.y_val is not None and math.isfinite(st.y_val)) else ""
+                    x_base = tbl.x_axis.scaling if tbl.x_axis is not None else None
+                    x_act = session.active_axis_scaling(tbl.id, "x") if tbl.x_axis is not None else None
+                    disp_x, _xu = convert_axis_live_value(st.x_val, x_base, x_act)
+                    if st.y_val is not None and math.isfinite(st.y_val):
+                        y_base = tbl.y_axis.scaling if tbl.y_axis is not None else None
+                        y_act = session.active_axis_scaling(tbl.id, "y") if tbl.y_axis is not None else None
+                        disp_y, _yu = convert_axis_live_value(st.y_val, y_base, y_act)
+                        yv = f" / {disp_y:.1f}"
+                    else:
+                        yv = ""
                     out_txt = session.active_scaling(tbl.id).format_value(live_out)
-                    live_txt = f"{st.x_val:.0f}{yv} -> {out_txt}"
+                    live_txt = f"{disp_x:.0f}{yv} -> {out_txt}"
             except KeyError:
                 pass
         if live_txt != getattr(self, "_last_live_txt", None):
@@ -1425,6 +1460,7 @@ class Rom3DWidgetCard(WidgetCardBase):
             session.table(self._table_id)
         except KeyError:
             return
+        self.table_canvas._clamp_selection()
         dlg = PclinkMathDialog(
             session,
             self._table_id,
@@ -1569,10 +1605,12 @@ class Rom3DWidgetCard(WidgetCardBase):
         self._cap_right.setStyleSheet(cap_style)
         fs10 = scaled_px(10)
         fs9 = scaled_px(9)
+        min_uh = scaled_px(16)
+        max_uh = scaled_px(20)
         self.unit_label.setStyleSheet(
             f"QPushButton#RomUnitBtn {{ color: {theme.muted}; font-family: {MONO_CSS}; "
             f"font-size: {fs10}px; background: transparent; border: 1px solid transparent; "
-            f"border-radius: 2px; padding: 0px 4px; min-height: 16px; max-height: 20px; }} "
+            f"border-radius: 2px; padding: 0px 4px; min-height: {min_uh}px; max-height: {max_uh}px; }} "
             f"QPushButton#RomUnitBtn:hover {{ background-color: {theme.raised}; border-color: {theme.line}; }}"
         )
         self.cmp_pill.setStyleSheet(

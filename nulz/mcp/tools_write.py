@@ -1043,7 +1043,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                         raise ValidationError(f"axis index {idx} value cannot be encoded: {exc}") from exc
                     if len(preview) < 64:
                         preview.append({"axis": axis, "index": idx, "before": _safe_num(cur_axis[idx]), "after": after})
-                return tbl.name, [], preview
+                return tbl.name, [], preview, len(raw_updates)
 
             if op == "interpolate_axis":
                 axis = str(args.get("axis", "")).strip().lower()
@@ -1095,7 +1095,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                                 "after": _safe_num(after),
                             }
                         )
-                return tbl.name, [], preview
+                return tbl.name, [], preview, len(uniq_sorted) - 2
 
             if op == "set_switch":
                 if not tbl.is_switch or not tbl.states:
@@ -1133,7 +1133,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
 
             raise ValidationError(f"Unsupported op: {op!r}")
 
-        def _prepare() -> tuple[RomSession, str, int, str, list[tuple[int, int]], list[dict[str, Any]]]:
+        def _prepare() -> tuple[RomSession, str, int, str, list[tuple[int, int]], list[dict[str, Any]], int]:
             session = _require_rom_session(bridge)
             if session.revision != expected_revision:
                 raise McpToolError(
@@ -1141,13 +1141,18 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     f"current revision is {session.revision}. Re-read the table and retry."
                 )
             try:
-                tbl_name, coords, preview = _compute_preview(session)
+                res = _compute_preview(session)
+                if len(res) == 4:
+                    tbl_name, coords, preview, target_count = res
+                else:
+                    tbl_name, coords, preview = res
+                    target_count = len(coords)
             except (IndexError, OverflowError) as exc:
                 raise ValidationError(str(exc)) from exc
             policy = bridge.controller().settings.agent.rom_edit_policy
-            return session, tbl_name, session.revision, policy, coords, preview
+            return session, tbl_name, session.revision, policy, coords, preview, target_count
 
-        prepared_session, tbl_name, cur_rev, policy, coords, preview = bridge.invoke(_prepare)
+        prepared_session, tbl_name, cur_rev, policy, coords, preview, target_count = bridge.invoke(_prepare)
 
         if dry_run:
             return {
@@ -1157,7 +1162,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 "table_name": tbl_name,
                 "op": op,
                 "revision": cur_rev,
-                "target_cells": len(coords),
+                "target_cells": target_count,
                 "preview": preview,
                 "rationale": rationale,
             }
@@ -1168,7 +1173,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 table_name=tbl_name,
                 op=op,
                 rationale=rationale,
-                changed_cells=max(1, len(coords)),
+                changed_cells=max(1, target_count),
                 preview=tuple(preview[:32]),
             )
             ok_confirm = bridge.invoke(
@@ -1389,7 +1394,8 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     candidate = base_dir / candidate
                 if candidate.exists() and candidate.is_dir():
                     raise ValidationError(f"Target path {str(candidate.resolve())!r} is a directory.")
-                if candidate.suffix.lower() != ".bin":
+                matches_source = src_path is not None and candidate.resolve() == src_path.resolve()
+                if not matches_source and candidate.suffix.lower() not in {".bin", ".rom", ".ori"}:
                     candidate = candidate.with_name(candidate.name + ".bin")
             else:
                 base_dir = src_path.parent if src_path is not None else Path.cwd()
@@ -1473,20 +1479,20 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     }
 
             did_recalc = bool(recalc and has_checksum_backend)
-            bridge.notify_rom_exported(
-                written,
-                summary=(
-                    f"Exported verified ROM · {written.name}"
-                    if did_recalc
-                    else f"Exported ROM (checksums not recalculated) · {written.name}"
-                ),
-            )
-            if did_recalc:
+            ck_verified = bool(did_recalc and ck_info is not None and ck_info.get("valid") is True)
+            if ck_verified:
+                summary_txt = f"Exported verified ROM · {written.name}"
                 note = "ROM image written atomically with verified checksums. Qualify with make preflash before flashing to an ECU."
+            elif did_recalc:
+                summary_txt = f"Exported ROM (checksum verification failed) · {written.name}"
+                note = "ROM image written atomically, but post-write checksum verification failed. Do not flash without inspecting checksums."
             elif has_checksum_backend:
+                summary_txt = f"Exported ROM (checksums not recalculated) · {written.name}"
                 note = "ROM image written atomically without checksum recalculation (recalculate_checksums=False)."
             else:
+                summary_txt = f"Exported ROM (checksums not recalculated) · {written.name}"
                 note = "ROM image written atomically without checksum recalculation (no checksum provider bound for this definition)."
+            bridge.notify_rom_exported(written, summary=summary_txt)
             return {
                 "exported": True,
                 "path": str(written),

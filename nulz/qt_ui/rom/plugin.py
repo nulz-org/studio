@@ -143,7 +143,7 @@ class RomWorkbenchPlugin:
         self.tree_dock.load_defs_requested.connect(self.open_definition_manager)
         self.tree_dock.open_rom_requested.connect(self.prompt_open_rom)
         self.tree_dock.compare_rom_requested.connect(self.prompt_load_compare)
-        self.tree_dock.export_rom_requested.connect(self.prompt_save_rom_as)
+        self.tree_dock.export_rom_requested.connect(self.prompt_export_rom)
         self.tree_dock.open_params_requested.connect(self.open_params_widget)
         self.tree_dock.diff_requested.connect(self.open_diff_dialog)
         self.tree_dock.info_requested.connect(self.open_info_dialog)
@@ -427,11 +427,15 @@ class RomWorkbenchPlugin:
             if not found:
                 self.session_manager.open_session(value, activate=True)
         active = self.session
+        if active is None or not active.has_compare:
+            self.set_compare_view("current")
         self.tracker.set_session(active)
         self.tree_dock.set_open_sessions(
             self.session_manager.sessions, self.session_manager.active_session_id
         )
         self.tree_dock.set_session(active)
+        if active is not None:
+            self._autobind_rom_placeholders()
         self._refresh_open_cards()
         self._refresh_chrome(tree_mode="rebuild")
         self.window.update_ecu_identity_label()
@@ -652,21 +656,26 @@ class RomWorkbenchPlugin:
                 "Load a ROM definition pack (.xml, .json, or .zip) via Definition Manager first."
             )
         resolved = Path(path).expanduser().resolve()
-        _sid, sess = self.session_manager.open_image(
+        prev_active_id = self.session_manager.active_session_id
+        sid, sess = self.session_manager.open_image(
             resolved, self.pack, activate=True, reuse_existing=reuse_existing
         )
-        self.set_compare_view("current")
+        reused_same_active = reuse_existing and sid == prev_active_id
+        if not (reused_same_active and sess.has_compare):
+            self.set_compare_view("current")
         if persist:
             self.window.controller.store_settings(last_rom_path=str(resolved))
             self.window.controller.flush_settings()
-        self.tracker.set_session(sess)
+        if not reused_same_active:
+            self.tracker.set_session(sess)
         self.tree_dock.set_open_sessions(
             self.session_manager.sessions, self.session_manager.active_session_id
         )
-        self.tree_dock.set_session(sess)
-        self._autobind_rom_placeholders()
+        if not reused_same_active:
+            self.tree_dock.set_session(sess)
+            self._autobind_rom_placeholders()
         self._refresh_open_cards()
-        self._refresh_chrome()
+        self._refresh_chrome(tree_mode="badges" if reused_same_active else "rebuild")
         self.window.update_ecu_identity_label()
         if reveal_dock:
             self.window.dock_host.set_dock_visible(ROM_DOCK_ID, True)
@@ -716,7 +725,7 @@ class RomWorkbenchPlugin:
 
     def switch_active_rom(self, session_id: str) -> RomSession:
         sess = self.session_manager.set_active(session_id)
-        if not sess.has_compare and self._compare_view != "current":
+        if not sess.has_compare:
             self.set_compare_view("current")
         self.tracker.set_session(sess)
         self.tree_dock.set_open_sessions(
@@ -759,19 +768,23 @@ class RomWorkbenchPlugin:
                     return False
             elif clicked is not discard_btn or clicked is cancel_btn:
                 return False
+        prev_active = self.session
         self.session_manager.close_session(sid)
         active = self.session
+        active_changed = active is not prev_active
         if active is None or not active.has_compare:
             self.set_compare_view("current")
-        self.tracker.set_session(active)
+        if active_changed:
+            self.tracker.set_session(active)
         self.tree_dock.set_open_sessions(
             self.session_manager.sessions, self.session_manager.active_session_id
         )
-        self.tree_dock.set_session(active)
-        if active is not None:
-            self._autobind_rom_placeholders()
+        if active_changed:
+            self.tree_dock.set_session(active)
+            if active is not None:
+                self._autobind_rom_placeholders()
         self._refresh_open_cards()
-        self._refresh_chrome(tree_mode="rebuild")
+        self._refresh_chrome(tree_mode="rebuild" if active_changed else "badges")
         self.window.update_ecu_identity_label()
         return True
 
@@ -815,10 +828,10 @@ class RomWorkbenchPlugin:
     def load_compare(self, path: Path | str) -> list[str]:
         if self.session is None:
             raise ValueError("Open a primary ROM (.bin) first.")
+        notes = self.session.load_compare(path)
         entry = self.session_manager.active_entry
         if entry is not None:
             entry.compare_session_id = None
-        notes = self.session.load_compare(path)
         self._refresh_open_cards()
         self._refresh_chrome()
         return notes
@@ -1595,6 +1608,7 @@ class RomWorkbenchPlugin:
                 card._last_static_sig = None
                 card._last_render_sig = None
                 card.table_canvas._invalidate_static()
+                card.table_canvas._clamp_selection()
                 card._update_meta()
                 card.table_canvas.update()
                 card.surface_canvas.update()
@@ -1603,7 +1617,9 @@ class RomWorkbenchPlugin:
                 card._last_static_sig = None
                 card._last_render_sig = None
                 card.table_canvas._invalidate_static()
+                card.table_canvas._clamp_selection()
                 card._update_meta()
+                card._sync_table_canvas_geometry()
                 card.curve_canvas.update()
                 card.table_canvas.update()
             elif isinstance(card, RomParamsWidgetCard):
@@ -1653,8 +1669,12 @@ class RomWorkbenchPlugin:
         fname = self.session.source_path.name if self.session.source_path is not None else ""
         short_fname = (fname[:22] + "...") if len(fname) > 25 else fname
         mod_n = self.session.total_modified_cells()
+        mod_bytes = self.session.modified_byte_count()
+        has_mods = mod_n > 0 or mod_bytes > 0
         open_n = len(self.session_manager)
-        self.rom_toggle_btn.setText(f"ROM *{mod_n}" if mod_n > 0 else "ROM")
+        self.rom_toggle_btn.setText(
+            f"ROM *{mod_n}" if mod_n > 0 else ("ROM *" if mod_bytes > 0 else "ROM")
+        )
         parts = [f"ROM {rid}"]
         if open_n > 1:
             parts.append(f"[{open_n}]")
@@ -1662,6 +1682,8 @@ class RomWorkbenchPlugin:
             parts.append(short_fname)
         if mod_n > 0:
             parts.append(f"*{mod_n}")
+        elif mod_bytes > 0:
+            parts.append(f"*{mod_bytes}B")
         if self.session.has_compare:
             parts.append("CMP")
         if self.session.warnings:
@@ -1674,14 +1696,16 @@ class RomWorkbenchPlugin:
             tip_lines.append(f"File: {self.session.source_path}")
         if mod_n > 0:
             tip_lines.append(f"Modified cells: {mod_n}")
+        elif mod_bytes > 0:
+            tip_lines.append(f"Modified bytes: {mod_bytes}")
         if self.session.has_compare:
             cmp_lbl = self.session.compare_label or (
                 str(self.session.compare_path) if self.session.compare_path is not None else "Compare ROM"
             )
             tip_lines.append(f"Compare: {cmp_lbl}")
         self.status_pill.setToolTip("\n".join(tip_lines))
-        accent = t.amber if (self.session.warnings or mod_n > 0) else t.text
-        border = t.amber if (self.session.warnings or mod_n > 0) else t.line
+        accent = t.amber if (self.session.warnings or has_mods) else t.text
+        border = t.amber if (self.session.warnings or has_mods) else t.line
         self.status_pill.setStyleSheet(
             f"color: {accent}; border: 1px solid {border}; border-radius: 2px; "
             f"padding: 0 7px; font-size: {scaled_px(10)}px;"

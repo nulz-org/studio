@@ -36,10 +36,12 @@ def _norm_unit(scaling: ScalingDef) -> str:
 
 
 def _is_raw_scaling(scaling: ScalingDef) -> bool:
-    return (
-        (scaling.expression or "").strip().lower() in ("", "x")
-        and _norm_unit(scaling) == "raw"
-    )
+    if (scaling.expression or "").strip().lower() not in ("", "x"):
+        return False
+    unit = _norm_unit(scaling)
+    if unit == "raw":
+        return True
+    return unit == "" and (scaling.name or "").strip().casefold() == "raw"
 
 
 def match_compatible_scaling(
@@ -50,12 +52,14 @@ def match_compatible_scaling(
     """Resolve a scaling from ``available``/``current`` whose units match ``target``.
 
     Returns ``None`` if no compatible scaling exists (e.g., ``psi`` vs ``kPa`` without
-    a matching scaling, or ``raw`` vs an engineering-unit scaling).
+    a matching scaling, ``0.0%`` vs non-percent-scaled ``%``, or ``raw`` vs an
+    engineering-unit scaling).
     """
     target_unit = _norm_unit(target)
     cur_unit = _norm_unit(current)
     target_raw = _is_raw_scaling(target)
     cur_raw = _is_raw_scaling(current)
+    target_pct = target.is_percent_scaled
 
     if target_raw:
         if cur_raw:
@@ -66,17 +70,25 @@ def match_compatible_scaling(
         return None
 
     if target_unit == "":
-        if cur_unit == "" and not cur_raw:
+        if cur_unit == "" and not cur_raw and current.is_percent_scaled == target_pct:
             return current
         for cand in available:
-            if _norm_unit(cand) == "" and not _is_raw_scaling(cand):
+            if (
+                _norm_unit(cand) == ""
+                and not _is_raw_scaling(cand)
+                and cand.is_percent_scaled == target_pct
+            ):
                 return cand
         return None
 
-    if cur_unit == target_unit and not cur_raw:
+    if cur_unit == target_unit and not cur_raw and current.is_percent_scaled == target_pct:
         return current
     for cand in available:
-        if _norm_unit(cand) == target_unit and not _is_raw_scaling(cand):
+        if (
+            _norm_unit(cand) == target_unit
+            and not _is_raw_scaling(cand)
+            and cand.is_percent_scaled == target_pct
+        ):
             return cand
     return None
 
@@ -115,7 +127,7 @@ def match_table_in_definition(
     for cand in target_def.tables:
         if cand.name.casefold() == cf:
             return cand
-    return by_id
+    return None
 
 
 MAX_UNDO_HISTORY = 200
@@ -435,6 +447,7 @@ class RomSession:
 
         self._undo_stack: list[Transaction] = []
         self._redo_stack: list[Transaction] = []
+        self._synced_checksum_offsets: set[int] = set()
         # Per-table baseline byte snapshots for "Undo Short Term Changes" (primary + mirrors).
         self._short_term: dict[str, dict[int, bytes]] = {}
         self._table_index: dict[str, TableDef] = {
@@ -705,13 +718,7 @@ class RomSession:
             target = selector.strip().lower()
             if target == "raw":
                 for item in tbl.available_scalings:
-                    if (
-                        item.expression.strip().lower() in ("", "x")
-                        and (
-                            item.units.strip().lower() == "raw"
-                            or item.name.strip().lower() == "raw"
-                        )
-                    ):
+                    if _is_raw_scaling(item):
                         chosen = item
                         break
                 if chosen is None:
@@ -776,13 +783,7 @@ class RomSession:
             target = selector.strip().lower()
             if target == "raw":
                 for item in ax.available_scalings:
-                    if (
-                        item.expression.strip().lower() in ("", "x")
-                        and (
-                            item.units.strip().lower() == "raw"
-                            or item.name.strip().lower() == "raw"
-                        )
-                    ):
+                    if _is_raw_scaling(item):
                         chosen = item
                         break
                 if chosen is None:
@@ -1400,17 +1401,16 @@ class RomSession:
         word_mask = (1 << max_bits) - 1
         u_fmt = _UNSIGNED_SPEC[(width, tbl.endian)]
         edits: dict[int, bytes] = {}
-        changed_bits = 0
-        for idx, addr in enumerate(tbl.all_addresses):
+        changed_positions: set[int] = set()
+        for addr in tbl.all_addresses:
             if addr < 0 or addr + width > len(self.working):
                 raise IndexError(
                     f"BitwiseSwitch {tbl.name!r} at 0x{addr:X} out of bounds for ROM ({len(self.working)} bytes)"
                 )
             cur_u = int(struct.unpack_from(u_fmt, self.working, addr)[0])
-            if idx == 0:
-                changed_bits = sum(
-                    1 for pos, en in positions if bool((cur_u >> pos) & 1) != en
-                )
+            for pos, en in positions:
+                if bool((cur_u >> pos) & 1) != bool(en):
+                    changed_positions.add(pos)
             updated_u = ((cur_u | set_mask) & ~clear_mask) & word_mask
             edits[addr] = struct.pack(u_fmt, updated_u)
         committed = self._commit(
@@ -1418,7 +1418,7 @@ class RomSession:
             label=label or f"Update {tbl.name} bits",
             table_id=table_id,
         )
-        return changed_bits if committed else 0
+        return len(changed_positions) if committed else 0
 
     def write_bitwise_bit(
         self, table_id: str, bit_name: str, enabled: bool
@@ -1527,6 +1527,24 @@ class RomSession:
             table_id=table_id,
         )
 
+    def _append_stale_checksum_revert_if_stock(self, edits: dict[int, bytes]) -> None:
+        """Restore save-synced checksum bytes to stock when a revert leaves no other diffs."""
+        if not self._synced_checksum_offsets or not edits:
+            return
+        tmp = bytearray(self.working)
+        buf_len = len(tmp)
+        for off, data in edits.items():
+            if 0 <= off and off + len(data) <= buf_len:
+                tmp[off : off + len(data)] = data
+        restored: dict[int, bytes] = {}
+        for off in self._synced_checksum_offsets:
+            if 0 <= off < buf_len and tmp[off] != self.stock_bytes[off]:
+                tmp[off] = self.stock_bytes[off]
+                restored[off] = bytes([self.stock_bytes[off]])
+        if restored and bytes(tmp) == self.stock_bytes:
+            for off, val in restored.items():
+                edits.setdefault(off, val)
+
     def revert_selection(
         self, table_id: str, cells: Iterable[tuple[int, int]]
     ) -> bool:
@@ -1549,6 +1567,7 @@ class RomSession:
                     )
                 else:
                     edits[addr] = self.stock_bytes[addr : addr + byte_len]
+            self._append_stale_checksum_revert_if_stock(edits)
             return self._commit(
                 edits, label="Revert selection to stock", table_id=table_id
             )
@@ -1567,6 +1586,7 @@ class RomSession:
                     )
                 else:
                     edits[offset] = self.stock_bytes[offset : offset + width]
+        self._append_stale_checksum_revert_if_stock(edits)
         return self._commit(edits, label="Revert selection to stock", table_id=table_id)
 
     def revert_table(self, table_id: str) -> bool:
@@ -1583,6 +1603,7 @@ class RomSession:
                     f"table range [0x{addr:X}, 0x{addr + byte_len:X}) out of bounds for stock image"
                 )
             edits[addr] = self.stock_bytes[addr : addr + byte_len]
+        self._append_stale_checksum_revert_if_stock(edits)
         return self._commit(
             edits,
             label=f"Revert {tbl.name} to stock",
@@ -1740,8 +1761,36 @@ class RomSession:
             verify_mirrors=verify_mirrors,
         )
         if payload != bytes(self.working):
-            self.working[:] = payload
-            self._bump_revision()
+            cs_edits = {
+                pos: bytes([b])
+                for pos, (a, b) in enumerate(zip(self.working, payload))
+                if a != b
+            }
+            cs_changes = _merge_byte_edits(self.working, cs_edits)
+            for ch in cs_changes:
+                self.working[ch.offset : ch.offset + len(ch.after)] = ch.after
+                for off in range(ch.offset, ch.offset + len(ch.after)):
+                    self._synced_checksum_offsets.add(off)
+            if cs_changes:
+                if self._undo_stack:
+                    top = self._undo_stack[-1]
+                    self._undo_stack[-1] = Transaction(
+                        label=top.label,
+                        table_id=top.table_id,
+                        changes=top.changes + cs_changes,
+                    )
+                else:
+                    self._undo_stack.append(
+                        Transaction(
+                            label="Recalculate checksums",
+                            table_id=None,
+                            changes=cs_changes,
+                        )
+                    )
+                    if len(self._undo_stack) > MAX_UNDO_HISTORY:
+                        del self._undo_stack[: len(self._undo_stack) - MAX_UNDO_HISTORY]
+                    self._redo_stack.clear()
+                self._bump_revision()
         self.source_path = dest.resolve()
         self._saved_bytes = payload
         return dest

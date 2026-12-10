@@ -657,13 +657,19 @@ class RomDiffSummaryDialog(QDialog):
             self.table.setItem(i, 4, QTableWidgetItem(_fmt_delta(item.min_delta)))
             self.table.setItem(i, 5, QTableWidgetItem(_fmt_delta(item.max_delta)))
             self.table.setItem(i, 6, QTableWidgetItem(_fmt_delta(item.mean_delta)))
-        self.summary_label.setText(
-            f"{len(self._rows)} modified table(s) · {total_cells} cell(s)"
-        )
         stock_mod_tables = sum(
             1 for cnt in self._session.modified_table_counts().values() if cnt > 0
         )
-        self.revert_all_btn.setEnabled(stock_mod_tables > 0)
+        mod_bytes = self._session.modified_byte_count()
+        extra_bytes = (
+            f" · {mod_bytes} modified byte(s) (axes/raw)"
+            if not self._rows and mod_bytes > 0 and against == "stock"
+            else ""
+        )
+        self.summary_label.setText(
+            f"{len(self._rows)} modified table(s) · {total_cells} cell(s){extra_bytes}"
+        )
+        self.revert_all_btn.setEnabled(stock_mod_tables > 0 or mod_bytes > 0)
         self._sync_revert_buttons()
 
     def _sync_revert_buttons(self) -> None:
@@ -697,12 +703,18 @@ class RomDiffSummaryDialog(QDialog):
         stock_mod_tables = sum(
             1 for cnt in self._session.modified_table_counts().values() if cnt > 0
         )
-        if stock_mod_tables == 0:
+        mod_bytes = self._session.modified_byte_count()
+        if stock_mod_tables == 0 and mod_bytes == 0:
             return
+        prompt_txt = (
+            f"Revert all {stock_mod_tables} modified table(s) to stock?"
+            if stock_mod_tables > 0
+            else f"Revert all {mod_bytes} modified byte(s) to stock?"
+        )
         ans = QMessageBox.question(
             self,
             "Revert All Tables",
-            f"Revert all {stock_mod_tables} modified table(s) to stock?",
+            prompt_txt,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )

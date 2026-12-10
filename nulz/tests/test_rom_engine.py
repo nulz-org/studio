@@ -2542,8 +2542,8 @@ class TestStep0A2MultiRomAndChecksums(unittest.TestCase):
         from tools.can_dashboard.rom.manager import RomSessionManager, copy_table_between_sessions
         from tools.can_dashboard.rom.ops import compute_diff_summary, compute_view_matrix
 
-        # 1. Real JK03A/JK08A Nissan alt2 recalculation also updates sum16_a/sum16_b (matches HitachiSh705x).
-        jk08a_path = Path("rom-images/23710-JK08A/23710-JK08A.bin")
+        # 1. Real JK08A Nissan alt2 recalculation also updates sum16_a/sum16_b (matches HitachiSh705x).
+        jk08a_path = Path("rom-images/23710-JK08A/1JK08A-20260726-stock.bin")
         if jk08a_path.is_file():
             raw_jk = bytearray(jk08a_path.read_bytes())
             raw_jk[0x9000] ^= 0x03  # mutate calibration byte inside sum16_a & runtime_a
@@ -2568,7 +2568,7 @@ class TestStep0A2MultiRomAndChecksums(unittest.TestCase):
             pack_path = default_definition_pack_path()
             if pack_path is not None:
                 pack = load_definition_pack(pack_path)
-                jk_def = pack.by_xmlid("JK08A")
+                jk_def = pack.by_id("JK08A")
                 if jk_def is not None and jk_def.checksum_layout is not None:
                     auth_rep = verify_rom_definition_checksums(recalced, jk_def)
                     self.assertIsNotNone(auth_rep)
@@ -2679,8 +2679,16 @@ class TestStep0A2MultiRomAndChecksums(unittest.TestCase):
             self.assertFalse(s_save.is_dirty)
             s_save.undo()
             self.assertTrue(s_save.is_dirty)
+            self.assertEqual(bytes(s_save.working), init_cs)
+            self.assertEqual(s_save.modified_byte_count(), 0)
+            self.assertTrue(s_save.verify_checksums().valid)  # type: ignore[union-attr]
             s_save.redo()
             self.assertFalse(s_save.is_dirty)
+            self.assertTrue(s_save.verify_checksums().valid)  # type: ignore[union-attr]
+            # Reverting the sole edited table after save also restores checksum bytes to stock.
+            self.assertTrue(s_save.revert_table("t1"))
+            self.assertEqual(bytes(s_save.working), init_cs)
+            self.assertEqual(s_save.modified_byte_count(), 0)
             self.assertTrue(s_save.verify_checksums().valid)  # type: ignore[union-attr]
 
         # 5. Cross-ROM unit alignment, mismatch rejection, atomic undo, duplicate names, bloblist, NaN diff, rename_session.
@@ -2844,6 +2852,196 @@ class TestStep0A2MultiRomAndChecksums(unittest.TestCase):
         su1.set_compare_session(None)
         self.assertFalse(su1.has_compare)
         self.assertIsNone(su1.compare_bytes)
+
+    def test_step0a2_round2_hardening_invariants(self) -> None:
+        """Regression tests for v14.5.2 hardening across checksums, scaling, table matching, and cross-ROM ops."""
+        from tools.can_dashboard.rom.checksums import (
+            ChecksumError,
+            Subaru32BitDensoChecksumProvider,
+            resolve_checksum_provider,
+        )
+        from tools.can_dashboard.rom.defs import XmlChecksumDef
+        from tools.can_dashboard.rom.engine import (
+            match_compatible_scaling,
+            match_table_in_definition,
+        )
+        from tools.can_dashboard.rom.manager import RomSessionManager, copy_table_between_sessions
+        from tools.can_dashboard.rom.ops import compute_diff_summary
+
+        # 1. Subaru32BitDenso: explicit empty/invalid tableaddr or bad count raises ChecksumError (no 0xFFBA0 fallback).
+        sub_prov = Subaru32BitDensoChecksumProvider()
+        empty_tbl_def = RomDefinition(
+            rom_id=RomIdDef("SUBE", 0, "SUBE", file_size=0x100000),
+            checksum_layout=None,
+            tables=(),
+            xml_checksums=(XmlChecksumDef(type="subarudbw", extra=(("tableaddr", "0x100"), ("count", "4"))),),
+        )
+        sub_img = bytearray(0x100000)
+        struct.pack_into(">II", sub_img, 0xFFBA0, 0x0, 0x100)  # sentinel trap at default tail
+        with self.assertRaises(ChecksumError):
+            sub_prov.verify(bytes(sub_img), empty_tbl_def)
+
+        bad_cnt_def = RomDefinition(
+            rom_id=RomIdDef("SUBC", 0, "SUBC", file_size=0x100000),
+            checksum_layout=None,
+            tables=(),
+            xml_checksums=(XmlChecksumDef(type="subarudbw", extra=(("tableaddr", "0x100"), ("count", "abc"))),),
+        )
+        self.assertFalse(sub_prov.can_handle(bad_cnt_def))
+        with self.assertRaises(ChecksumError):
+            sub_prov.verify(bytes(sub_img), bad_cnt_def)
+
+        # 2. match_table_in_definition never matches unrelated tables sharing an arbitrary id.
+        d_id1 = RomDefinition(
+            rom_id=RomIdDef("M1", 0, "M1", file_size=0x40),
+            checksum_layout=None,
+            tables=(TableDef(id="t1", type="1D", name="Ignition Timing", category="Ign", description="", address=0x10, storage_type="uint8", endian="big", size_x=1, size_y=1),),
+        )
+        d_id2 = RomDefinition(
+            rom_id=RomIdDef("M2", 0, "M2", file_size=0x40),
+            checksum_layout=None,
+            tables=(TableDef(id="t1", type="1D", name="Target AFR", category="Fuel", description="", address=0x10, storage_type="uint8", endian="big", size_x=1, size_y=1),),
+        )
+        self.assertIsNone(match_table_in_definition(d_id1.tables[0], d_id2))
+
+        # 3. match_compatible_scaling rejects percent-scaled (0.0%) vs non-percent-scaled (%) and keeps raw consistent.
+        sc_pct_df = ScalingDef(name="p_df", units="%", expression="x/255", to_raw="x*255", format="0.0%")
+        sc_pct_100 = ScalingDef(name="p_100", units="%", expression="x*100/255", to_raw="x*255/100", format="0.0")
+        self.assertIsNone(match_compatible_scaling((sc_pct_100,), sc_pct_100, sc_pct_df))
+
+        sc_deg_named_raw = ScalingDef(name="raw", units="deg", expression="x", to_raw="x")
+        sc_deg_half = ScalingDef(name="deg", units="deg", expression="x*0.5", to_raw="x*2")
+        s_raw1 = RomSession(
+            RomDefinition(
+                rom_id=RomIdDef("R1", 0, "R1", file_size=0x40),
+                checksum_layout=None,
+                tables=(TableDef(id="t", type="1D", name="T", category="C", description="", address=0x10, storage_type="uint8", endian="big", size_x=1, size_y=1, scaling=sc_deg_named_raw),),
+            ),
+            bytes(0x40),
+        )
+        s_raw2 = RomSession(
+            RomDefinition(
+                rom_id=RomIdDef("R2", 0, "R2", file_size=0x40),
+                checksum_layout=None,
+                tables=(TableDef(id="t", type="1D", name="T", category="C", description="", address=0x10, storage_type="uint8", endian="big", size_x=1, size_y=1, scaling=sc_deg_half),),
+            ),
+            bytes(0x40),
+        )
+        s_raw1.set_table_scaling("t", "raw")
+        s_raw2.set_table_scaling("t", "raw")
+        self.assertIsNotNone(
+            match_compatible_scaling(
+                s_raw1.table("t").available_scalings,
+                s_raw1.active_scaling("t"),
+                s_raw2.active_scaling("t"),
+            )
+        )
+
+        # 4. Static source axis with multiple scalings does NOT corrupt target ROM axis when target is switched to psi.
+        sc_kpa = ScalingDef(name="kpa", units="kPa", expression="x", to_raw="x")
+        sc_psi = ScalingDef(name="psi", units="psi", expression="x*0.145038", to_raw="x/0.145038")
+        d_st_src = RomDefinition(
+            rom_id=RomIdDef("ST1", 0, "ST1", file_size=0x40),
+            checksum_layout=None,
+            tables=(
+                TableDef(
+                    id="c1", type="2D", name="Boost", category="Turbo", description="",
+                    address=0x10, storage_type="uint8", endian="big", size_x=2, size_y=1,
+                    scaling=sc_kpa,
+                    x_axis=AxisDef(kind="static", name="X", length=2, address=None, storage_type=None, endian="big", scaling=sc_kpa, static_values=(100.0, 200.0), scalings=(sc_kpa, sc_psi)),
+                ),
+            ),
+        )
+        d_st_dst = RomDefinition(
+            rom_id=RomIdDef("ST2", 0, "ST2", file_size=0x40),
+            checksum_layout=None,
+            tables=(
+                TableDef(
+                    id="c2", type="2D", name="Boost", category="Turbo", description="",
+                    address=0x10, storage_type="uint8", endian="big", size_x=2, size_y=1,
+                    scaling=sc_kpa,
+                    x_axis=AxisDef(kind="rom", name="X", length=2, address=0x20, storage_type="uint16", endian="big", scaling=sc_kpa, static_values=(), scalings=(sc_kpa, sc_psi)),
+                ),
+            ),
+        )
+        b_dst = bytearray(0x40)
+        struct.pack_into(">HH", b_dst, 0x20, 50, 80)
+        s_st_src = RomSession(d_st_src, bytes(0x40))
+        s_st_dst = RomSession(d_st_dst, bytes(b_dst))
+        s_st_dst.set_axis_scaling("c2", "x", "psi")
+        res_st = copy_table_between_sessions(s_st_src, "c1", s_st_dst, "c2", copy_axes=True)
+        self.assertEqual(res_st.axes_copied, ())
+        self.assertTrue(any("unit mismatch" in w for w in res_st.warnings))
+        self.assertEqual(struct.unpack_from(">HH", s_st_dst.working, 0x20), (50, 80))
+
+        # 5. Symmetric shape-mismatch diff + non-Switch bloblist diff + rename_session compare_path/revision sync.
+        d_sm = RomDefinition(
+            rom_id=RomIdDef("SM", 0, "SM", file_size=0x80),
+            checksum_layout=None,
+            tables=(
+                TableDef(id="m", type="3D", name="Map", category="C", description="", address=0x10, storage_type="uint8", endian="big", size_x=2, size_y=2),
+                TableDef(id="bl", type="1D", name="RawBlob", category="C", description="", address=0x40, storage_type="bloblist", endian="big", size_x=2, size_y=1),
+            ),
+        )
+        d_bg = RomDefinition(
+            rom_id=RomIdDef("BG", 0, "BG", file_size=0x80),
+            checksum_layout=None,
+            tables=(
+                TableDef(id="m", type="3D", name="Map", category="C", description="", address=0x10, storage_type="uint8", endian="big", size_x=4, size_y=4),
+                TableDef(id="bl", type="1D", name="RawBlob", category="C", description="", address=0x40, storage_type="bloblist", endian="big", size_x=2, size_y=1),
+            ),
+        )
+        b_sm = bytearray(0x80)
+        b_bg = bytearray(0x80)
+        b_bg[0x40] = 0xAA
+        s_sm = RomSession(d_sm, bytes(b_sm))
+        s_bg = RomSession(d_bg, bytes(b_bg))
+        s_sm.set_compare_session(s_bg)
+        s_bg.set_compare_session(s_sm)
+        diff_sm = {d.table_id: d for d in compute_diff_summary(s_sm, against="compare")}
+        diff_bg = {d.table_id: d for d in compute_diff_summary(s_bg, against="compare")}
+        self.assertEqual(diff_sm["m"].changed_cells, 12)
+        self.assertEqual(diff_bg["m"].changed_cells, 12)
+        self.assertIn("bl", diff_sm)
+
+        # 6. Axis-only copy reports cells_copied == 0; rename_session updates compare_path & bumps peer revision.
+        with tempfile.TemporaryDirectory() as td:
+            pa = Path(td) / "a.bin"
+            pb = Path(td) / "b.bin"
+            pb2 = Path(td) / "b2.bin"
+            pa.write_bytes(bytes(b_sm))
+            pb.write_bytes(bytes(b_bg))
+            sa = RomSession(d_sm, bytes(b_sm), source_path=pa)
+            sb = RomSession(d_bg, bytes(b_bg), source_path=pb)
+            mgr = RomSessionManager()
+            ida = mgr.open_session(sa)
+            idb = mgr.open_session(sb)
+            mgr.set_compare_session(ida, idb)
+            rev_before = sa.revision
+            sb.save_as(pb2)
+            mgr.rename_session(idb, pb2.name)
+            self.assertEqual(sa.compare_path, pb2.resolve())
+            self.assertNotIn("*", sa.compare_label)
+            self.assertGreater(sa.revision, rev_before)
+
+        # Mirror-only BitwiseSwitch update returns non-zero count.
+        d_bw_m = RomDefinition(
+            rom_id=RomIdDef("BWM", 0, "BWM", file_size=0x40),
+            checksum_layout=None,
+            tables=(
+                TableDef(
+                    id="bwm", type="BitwiseSwitch", name="Flags", category="C", description="",
+                    address=0x10, storage_type="uint8", endian="big", size_x=1, size_y=1,
+                    mirrors=(0x14,), bits=(BitDef("B0", 0),),
+                ),
+            ),
+        )
+        bbw = bytearray(0x40)
+        bbw[0x10] = 0x01
+        bbw[0x14] = 0x00  # diverged mirror
+        s_bwm = RomSession(d_bw_m, bytes(bbw))
+        self.assertEqual(s_bwm.write_bitwise_bits("bwm", {"B0": True}), 1)
+        self.assertEqual(s_bwm.working[0x14], 0x01)
 
 
 if __name__ == "__main__":

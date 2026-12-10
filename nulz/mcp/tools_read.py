@@ -1288,6 +1288,8 @@ def register_read_tools(
                         state_name = None
                         bits_map: dict[str, bool] | None = None
                         meta_tbl = tbl
+                        meta_sess = session
+                        cmp_rom_id: str | None = None
                         if mode == "compare" and session.compare_session is not None:
                             matched = session.find_compare_table(table_id)
                             if matched is None:
@@ -1296,16 +1298,28 @@ def register_read_tools(
                                     f"{session.compare_session.definition.rom_id.xmlid}"
                                 )
                             cmp_sess, cmp_tbl = matched
+                            is_raw_blob_only = (
+                                not tbl.is_switch
+                                and not tbl.is_bitwise
+                                and tbl.storage_type == "bloblist"
+                            )
+                            cmp_raw_blob_only = (
+                                not cmp_tbl.is_switch
+                                and not cmp_tbl.is_bitwise
+                                and cmp_tbl.storage_type == "bloblist"
+                            )
                             if (
                                 cmp_tbl.is_switch != tbl.is_switch
                                 or cmp_tbl.is_bitwise != tbl.is_bitwise
-                                or (cmp_tbl.storage_type == "bloblist") != (tbl.storage_type == "bloblist")
+                                or is_raw_blob_only != cmp_raw_blob_only
                             ):
                                 raise ValueError(
                                     f"Compare table {cmp_tbl.name!r} has incompatible type "
                                     f"{cmp_tbl.type}/{cmp_tbl.storage_type} (expected {tbl.type}/{tbl.storage_type})"
                                 )
                             meta_tbl = cmp_tbl
+                            meta_sess = cmp_sess
+                            cmp_rom_id = cmp_sess.definition.rom_id.xmlid
                             raw_bytes = cmp_sess.read_table_raw_bytes(cmp_tbl.id, source="current")
                             if cmp_tbl.is_switch:
                                 state_name, raw_bytes = cmp_sess.read_switch_state(cmp_tbl.id, source="current")
@@ -1323,20 +1337,20 @@ def register_read_tools(
                         "rom_id": session.definition.rom_id.xmlid,
                         "revision": session.revision,
                         "table": {
-                            "id": tbl.id,
-                            "name": tbl.name,
-                            "category": tbl.category,
-                            "type": tbl.type,
-                            "address": f"0x{tbl.address:X}",
-                            "mirrors": [f"0x{a:X}" for a in tbl.mirrors],
+                            "id": meta_tbl.id,
+                            "name": meta_tbl.name,
+                            "category": meta_tbl.category,
+                            "type": meta_tbl.type,
+                            "address": f"0x{meta_tbl.address:X}",
+                            "mirrors": [f"0x{a:X}" for a in meta_tbl.mirrors],
                             "mirror_mismatches": [
                                 m.describe()
-                                for m in session.check_mirror_parity(table_id=table_id)
+                                for m in meta_sess.check_mirror_parity(table_id=meta_tbl.id)
                             ],
                             "rows": 1,
                             "cols": len(raw_bytes),
                             "unit": "",
-                            "description": tbl.description,
+                            "description": meta_tbl.description,
                         },
                         "mode": mode,
                         "row_slice": [0, 1],
@@ -1347,6 +1361,8 @@ def register_read_tools(
                         "values": [[int(b) for b in raw_bytes]],
                         "modified_cells": mod_cells,
                     }
+                    if cmp_rom_id is not None:
+                        out["compare_rom_id"] = cmp_rom_id
                     if meta_tbl.is_switch:
                         out["state"] = state_name
                         out["available_states"] = [st.name for st in (meta_tbl.states or ())]
@@ -1358,11 +1374,54 @@ def register_read_tools(
                         ]
                     return out
 
+                meta_tbl = tbl
+                meta_sess = session
+                cmp_rom_id = None
                 try:
                     if mode == "current":
                         view_matrix = session.read_table_matrix_cached(table_id, source="current")
                     elif mode == "stock":
                         view_matrix = session.read_table_matrix_cached(table_id, source="stock")
+                    elif mode in ("compare", "delta_compare") and session.compare_session is not None:
+                        from tools.can_dashboard.rom.engine import match_compatible_scaling
+
+                        matched = session.find_compare_table(table_id)
+                        if matched is None:
+                            raise ValueError(
+                                f"Table {tbl.name!r} not found in compare ROM "
+                                f"{session.compare_session.definition.rom_id.xmlid}"
+                            )
+                        cmp_sess, cmp_tbl = matched
+                        if cmp_tbl.is_switch or cmp_tbl.is_bitwise or cmp_tbl.storage_type == "bloblist":
+                            raise ValueError(
+                                f"Compare table {cmp_tbl.name!r} has incompatible type "
+                                f"{cmp_tbl.type}/{cmp_tbl.storage_type} (expected numeric {tbl.type})"
+                            )
+                        target_sc = session.active_scaling(table_id)
+                        other_sc = match_compatible_scaling(
+                            cmp_tbl.available_scalings,
+                            cmp_sess.active_scaling(cmp_tbl.id),
+                            target_sc,
+                        )
+                        if other_sc is None:
+                            raise ValueError(
+                                f"Compare table {cmp_tbl.name!r} has incompatible units "
+                                f"({cmp_sess.active_scaling(cmp_tbl.id).units or 'raw'} vs {target_sc.units or 'raw'})"
+                            )
+                        cmp_rom_id = cmp_sess.definition.rom_id.xmlid
+                        if mode == "compare":
+                            meta_tbl = cmp_tbl
+                            meta_sess = cmp_sess
+                            raw_cmp = cmp_sess.read_table_matrix(
+                                cmp_tbl.id, source="current", scaling=other_sc
+                            )
+                            view_matrix = tuple(tuple(float(v) for v in row) for row in raw_cmp)
+                        else:
+                            raw_delta = compute_view_matrix(session, table_id, "delta")
+                            view_matrix = tuple(
+                                tuple(float(v) if v is not None else math.nan for v in row)
+                                for row in raw_delta
+                            )
                     elif mode == "compare":
                         raw_cmp = compute_view_matrix(session, table_id, "compare")
                         view_matrix = tuple(
@@ -1407,29 +1466,12 @@ def register_read_tools(
                     c0 = max(0, min(total_cols, col_range[0]))
                     c1 = max(c0, min(total_cols, col_range[1]))
 
-                x_unit = session.active_axis_scaling(table_id, "x").units if tbl.x_axis is not None else ""
-                y_unit = session.active_axis_scaling(table_id, "y").units if tbl.y_axis is not None else ""
+                axis_src = "current" if (mode == "compare" and session.compare_session is not None) else src
+                x_unit = meta_sess.active_axis_scaling(meta_tbl.id, "x").units if meta_tbl.x_axis is not None else ""
+                y_unit = meta_sess.active_axis_scaling(meta_tbl.id, "y").units if meta_tbl.y_axis is not None else ""
                 try:
-                    if mode == "compare" and session.compare_session is not None:
-                        matched = session.find_compare_table(table_id)
-                        if matched is not None:
-                            cmp_sess, cmp_tbl = matched
-                            if cmp_tbl.x_axis is not None:
-                                x_vals = list(cmp_sess.read_axis_values_cached(cmp_tbl.id, "x", source="current"))
-                                x_unit = cmp_sess.active_axis_scaling(cmp_tbl.id, "x").units
-                            else:
-                                x_vals = list(session.read_axis_values_cached(table_id, "x", source="current")) if tbl.x_axis is not None else []
-                            if cmp_tbl.y_axis is not None:
-                                y_vals = list(cmp_sess.read_axis_values_cached(cmp_tbl.id, "y", source="current"))
-                                y_unit = cmp_sess.active_axis_scaling(cmp_tbl.id, "y").units
-                            else:
-                                y_vals = list(session.read_axis_values_cached(table_id, "y", source="current")) if tbl.y_axis is not None else []
-                        else:
-                            x_vals = list(session.read_axis_values_cached(table_id, "x", source="current")) if tbl.x_axis is not None else []
-                            y_vals = list(session.read_axis_values_cached(table_id, "y", source="current")) if tbl.y_axis is not None else []
-                    else:
-                        x_vals = list(session.read_axis_values_cached(table_id, "x", source=src)) if tbl.x_axis is not None else []
-                        y_vals = list(session.read_axis_values_cached(table_id, "y", source=src)) if tbl.y_axis is not None else []
+                    x_vals = list(meta_sess.read_axis_values_cached(meta_tbl.id, "x", source=axis_src)) if meta_tbl.x_axis is not None else []
+                    y_vals = list(meta_sess.read_axis_values_cached(meta_tbl.id, "y", source=axis_src)) if meta_tbl.y_axis is not None else []
                 except (IndexError, ValueError) as exc:
                     raise ValidationError(str(exc)) from exc
                 tbl_unit = (
@@ -1467,45 +1509,48 @@ def register_read_tools(
                     for r, c in session.modified_cells(table_id)
                     if r0 <= r < r1 and c0 <= c < c1
                 )
-                return {
+                res_out: dict[str, Any] = {
                     "rom_id": session.definition.rom_id.xmlid,
                     "revision": session.revision,
                     "table": {
-                        "id": tbl.id,
-                        "name": tbl.name,
-                        "category": tbl.category,
-                        "type": tbl.type,
-                        "address": f"0x{tbl.address:X}",
-                        "mirrors": [f"0x{a:X}" for a in tbl.mirrors],
+                        "id": meta_tbl.id,
+                        "name": meta_tbl.name,
+                        "category": meta_tbl.category,
+                        "type": meta_tbl.type,
+                        "address": f"0x{meta_tbl.address:X}",
+                        "mirrors": [f"0x{a:X}" for a in meta_tbl.mirrors],
                         "mirror_mismatches": [
                             m.describe()
-                            for m in session.check_mirror_parity(table_id=table_id)
+                            for m in meta_sess.check_mirror_parity(table_id=meta_tbl.id)
                         ],
                         "rows": total_rows,
                         "cols": total_cols,
                         "unit": tbl_unit,
-                        "description": tbl.description,
+                        "description": meta_tbl.description,
                     },
                     "mode": mode,
                     "row_slice": [r0, r1],
                     "col_slice": [c0, c1],
                     "x_axis": {
-                        "name": tbl.x_axis.name if tbl.x_axis is not None else None,
+                        "name": meta_tbl.x_axis.name if meta_tbl.x_axis is not None else None,
                         "unit": x_unit,
-                        "description": tbl.x_axis.description if tbl.x_axis is not None else "",
-                        "mirrors": [f"0x{a:X}" for a in tbl.x_axis.mirrors] if tbl.x_axis is not None else [],
+                        "description": meta_tbl.x_axis.description if meta_tbl.x_axis is not None else "",
+                        "mirrors": [f"0x{a:X}" for a in meta_tbl.x_axis.mirrors] if meta_tbl.x_axis is not None else [],
                         "values": x_vals_safe,
                     },
                     "y_axis": {
-                        "name": tbl.y_axis.name if tbl.y_axis is not None else None,
+                        "name": meta_tbl.y_axis.name if meta_tbl.y_axis is not None else None,
                         "unit": y_unit,
-                        "description": tbl.y_axis.description if tbl.y_axis is not None else "",
-                        "mirrors": [f"0x{a:X}" for a in tbl.y_axis.mirrors] if tbl.y_axis is not None else [],
+                        "description": meta_tbl.y_axis.description if meta_tbl.y_axis is not None else "",
+                        "mirrors": [f"0x{a:X}" for a in meta_tbl.y_axis.mirrors] if meta_tbl.y_axis is not None else [],
                         "values": y_vals_safe,
                     },
                     "values": sliced,
                     "modified_cells": mod_cells,
                 }
+                if cmp_rom_id is not None:
+                    res_out["compare_rom_id"] = cmp_rom_id
+                return res_out
 
             return bridge.invoke(_collect)
 

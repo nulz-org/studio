@@ -279,9 +279,18 @@ class QtWorkbenchBridge(QObject):
                 default_pack, persist=False, replace_sources=False
             )
             loaded_defs = True
+        existing = plugin.session_manager.find_by_path(rom_path)
+        reuse_existing = existing is not None and defs_path is None
+        if reuse_existing and existing is not None and not existing.is_dirty:
+            try:
+                disk_bytes = Path(rom_path).expanduser().resolve().read_bytes()
+                if disk_bytes != existing.session.stock_bytes:
+                    reuse_existing = False
+            except OSError:
+                pass
         try:
             session = plugin.open_rom(
-                rom_path, interactive=False, reuse_existing=True
+                rom_path, interactive=False, reuse_existing=reuse_existing
             )
         except Exception:
             if loaded_defs:
@@ -291,6 +300,18 @@ class QtWorkbenchBridge(QObject):
                 except Exception:
                     plugin.pack = prev_pack
             raise
+        if (
+            existing is not None
+            and not reuse_existing
+            and not existing.is_dirty
+            and existing.session is not session
+        ):
+            plugin.session_manager.close_session(existing.session_id)
+            plugin.tree_dock.set_open_sessions(
+                plugin.session_manager.sessions,
+                plugin.session_manager.active_session_id,
+            )
+            plugin._refresh_chrome(tree_mode="badges")
         if defs_path is not None:
             plugin.apply_definition_sources(
                 list(plugin.def_manager.entries()), persist=True
@@ -314,24 +335,62 @@ class QtWorkbenchBridge(QObject):
         can_undo: bool = False,
     ) -> None:
         plugin = getattr(self.window, "rom_plugin", None)
+        edited_sid = (
+            plugin.session_manager.active_session_id if plugin is not None else None
+        )
         if plugin is not None:
             plugin._on_rom_edited()
-        if table_id:
-            card = self._find_rom_card(table_id)
-            tcanvas = self._table_canvas_for_card(card)
-            if tcanvas is not None:
-                if cells:
-                    tcanvas.select_cells([(int(r), int(c)) for r, c in cells])
-                else:
-                    if hasattr(tcanvas, "_invalidate_static"):
-                        tcanvas._invalidate_static()
-                    tcanvas.update()
+            if table_id is None:
+                plugin._refresh_open_cards()
+            else:
+                from tools.can_dashboard.qt_ui.rom.card_2d import Rom2DWidgetCard
+                from tools.can_dashboard.qt_ui.rom.card_3d import Rom3DWidgetCard
+                from tools.can_dashboard.qt_ui.rom.card_params import RomParamsWidgetCard
+
+                for card in self.window.workspace_area.canvas.all_cards():
+                    if isinstance(card, RomParamsWidgetCard):
+                        card.sync_values_in_place(only_table_id=table_id)
+                    elif isinstance(card, Rom3DWidgetCard) and card._table_id == table_id:
+                        card._last_meta_sig = None
+                        card._last_static_sig = None
+                        card._last_render_sig = None
+                        card.table_canvas._invalidate_static()
+                        card._update_meta()
+                        if cells:
+                            card.table_canvas.select_cells([(int(r), int(c)) for r, c in cells])
+                        else:
+                            card.table_canvas.update()
+                        card.surface_canvas.update()
+                    elif isinstance(card, Rom2DWidgetCard) and card._table_id == table_id:
+                        card._last_meta_sig = None
+                        card._last_static_sig = None
+                        card._last_render_sig = None
+                        card.table_canvas._invalidate_static()
+                        card._update_meta()
+                        if cells:
+                            card.table_canvas.select_cells([(int(r), int(c)) for r, c in cells])
+                        else:
+                            card.table_canvas.update()
+                        card.curve_canvas.update()
         if summary:
-            if can_undo and plugin is not None:
+            if can_undo and plugin is not None and edited_sid is not None:
+                def _undo_edited_session(sid: str = edited_sid) -> None:
+                    if plugin.session_manager.active_session_id == sid:
+                        plugin.undo_edit()
+                        return
+                    try:
+                        target_sess = plugin.session_manager.get(sid)
+                    except KeyError:
+                        return
+                    tx = target_sess.undo()
+                    if tx is not None:
+                        plugin._refresh_chrome(tree_mode="badges")
+                        self.window.toasts.push(f"Undo: {tx.label}")
+
                 self.window.toasts.push(
                     summary,
                     action_label="Undo",
-                    on_action=plugin.undo_edit,
+                    on_action=_undo_edited_session,
                 )
             else:
                 self.window.toasts.push(summary)

@@ -38,7 +38,7 @@ from tools.can_dashboard.qt_ui.theme import (
 from tools.can_dashboard.rom.defs import ScalingDef
 from tools.can_dashboard.rom.engine import RomSession
 from tools.can_dashboard.rom.ops import TableViewMode, compute_view_matrix, nudge_selection
-from tools.can_dashboard.rom.tracker import RomLiveTracker
+from tools.can_dashboard.rom.tracker import RomLiveTracker, convert_axis_live_value
 from tools.can_dashboard.workspace import WidgetSpec
 
 
@@ -88,14 +88,21 @@ class _Rom2DCurveCanvas(QWidget):
         self.update()
 
     def _sync_selection_from_table(self, n: int) -> set[int]:
+        raw_sel = self._get_selected() if self._get_selected is not None else []
         if self._get_selected is not None:
-            cols = {c for _r, c in self._get_selected() if 0 <= c < n}
+            cols = {c for _r, c in raw_sel if 0 <= c < n}
             if cols:
                 self._selected_indices = cols
         valid = {i for i in self._selected_indices if 0 <= i < n}
         if not valid and n > 0:
             valid = {0}
         self._selected_indices = valid
+        if (
+            self._set_selected is not None
+            and valid
+            and any(not (0 <= c < n) for _r, c in raw_sel)
+        ):
+            self._set_selected([(0, i) for i in sorted(valid)], (0, min(valid)))
         return valid
 
     def _commit_selection(self, indices: set[int], anchor: int, cursor: int) -> None:
@@ -324,6 +331,7 @@ class _Rom2DCurveCanvas(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         t = self._theme
         painter.fillRect(self.rect(), QColor(t.bg))
+        self._point_coords = []
 
         session = self._get_session()
         if session is None or not self._table_id:
@@ -979,6 +987,7 @@ class Rom2DWidgetCard(WidgetCardBase):
             else:
                 self._mirror_help_text = ""
                 self.mirror_badge.hide()
+            self._sync_table_canvas_geometry()
 
         live_txt = ""
         if tracker.session is session:
@@ -1001,9 +1010,11 @@ class Rom2DWidgetCard(WidgetCardBase):
                                 live_out = recalc_out
                         except (IndexError, ValueError):
                             pass
-                    xu = session.active_axis_scaling(tbl.id, "x").units if tbl.x_axis else ""
+                    x_base = tbl.x_axis.scaling if tbl.x_axis is not None else None
+                    x_act = session.active_axis_scaling(tbl.id, "x") if tbl.x_axis is not None else None
+                    disp_x, xu = convert_axis_live_value(st.x_val, x_base, x_act)
                     out_txt = session.active_scaling(tbl.id).format_value(live_out)
-                    live_txt = f"{st.x_val:.0f}{' ' + xu if xu else ''} -> {out_txt}"
+                    live_txt = f"{disp_x:.0f}{' ' + xu if xu else ''} -> {out_txt}"
             except KeyError:
                 pass
         if live_txt != getattr(self, "_last_live_txt", None):
@@ -1018,6 +1029,7 @@ class Rom2DWidgetCard(WidgetCardBase):
             session.table(self._table_id)
         except KeyError:
             return
+        self.table_canvas._clamp_selection()
         dlg = PclinkMathDialog(
             session,
             self._table_id,
@@ -1150,10 +1162,12 @@ class Rom2DWidgetCard(WidgetCardBase):
             f"QWidget#RomToolbarWrap {{ background-color: {theme.panel_head}; border-bottom: 1px solid {theme.thin}; }}"
         )
         fs10 = scaled_px(10)
+        min_uh = scaled_px(16)
+        max_uh = scaled_px(20)
         self.unit_label.setStyleSheet(
             f"QPushButton#RomUnitBtn {{ color: {theme.muted}; font-family: {MONO_CSS}; "
             f"font-size: {fs10}px; background: transparent; border: 1px solid transparent; "
-            f"border-radius: 2px; padding: 0px 4px; min-height: 16px; max-height: 20px; }} "
+            f"border-radius: 2px; padding: 0px 4px; min-height: {min_uh}px; max-height: {max_uh}px; }} "
             f"QPushButton#RomUnitBtn:hover {{ background-color: {theme.raised}; border-color: {theme.line}; }}"
         )
         self.live_readout.setStyleSheet(

@@ -155,6 +155,13 @@ def _validate_value_against_schema(
             for opt in allowed
         ):
             raise ValidationError(f"{path} must be one of {allowed!r}")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        min_val = schema.get("minimum")
+        if isinstance(min_val, (int, float)) and value < min_val:
+            raise ValidationError(f"{path} must be >= {min_val}, got {value}")
+        max_val = schema.get("maximum")
+        if isinstance(max_val, (int, float)) and value > max_val:
+            raise ValidationError(f"{path} must be <= {max_val}, got {value}")
     if isinstance(value, list) and isinstance(schema.get("items"), dict):
         item_schema = schema["items"]
         for idx, item in enumerate(value):
@@ -164,6 +171,12 @@ def _validate_value_against_schema(
         for req_key in schema.get("required", ()):
             if req_key not in value:
                 raise ValidationError(f"missing required field {path}.{req_key}")
+        if schema.get("additionalProperties") is False:
+            unknown = sorted(k for k in value if k not in props)
+            if unknown:
+                raise ValidationError(
+                    f"unexpected field(s) in {path}: {', '.join(unknown)}"
+                )
         for k, v in value.items():
             if k in props and isinstance(props[k], dict):
                 _validate_value_against_schema(v, props[k], f"{path}.{k}")
@@ -173,8 +186,17 @@ def _validate_tool_arguments(schema: dict[str, Any], arguments: dict[str, Any]) 
     _validate_finite_json(arguments)
     if not isinstance(schema, dict):
         return
+    for req_key in schema.get("required", ()):
+        if req_key not in arguments:
+            raise ValidationError(f"{req_key} is required (missing required argument)")
     props = schema.get("properties")
     if isinstance(props, dict):
+        if schema.get("additionalProperties") is False:
+            unknown = sorted(k for k in arguments if k not in props)
+            if unknown:
+                raise ValidationError(
+                    f"unexpected argument(s): {', '.join(unknown)}"
+                )
         for k, v in arguments.items():
             if k in props and isinstance(props[k], dict):
                 _validate_value_against_schema(v, props[k], k)

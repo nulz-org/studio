@@ -127,6 +127,31 @@ class MapAxisBinding:
     y_scale: float = 1.0
 
 
+def _is_qh0_axis_scaling(scaling) -> bool:
+    units = (getattr(scaling, "units", "") or "").lower()
+    return "qh0 flow quantity" in units or "qh0 flow potential" in units
+
+
+def convert_axis_live_value(
+    value: float, base_scaling, active_scaling
+) -> tuple[float, str]:
+    """Convert a live telemetry axis value from base definition scaling into active display scaling."""
+    base_u = (getattr(base_scaling, "units", "") or "") if base_scaling is not None else ""
+    if active_scaling is None or base_scaling is None or active_scaling == base_scaling:
+        return value, (getattr(active_scaling, "units", "") if active_scaling is not None else base_u)
+    if _is_qh0_axis_scaling(base_scaling):
+        return value, (active_scaling.units or "")
+    if getattr(base_scaling, "is_writable", False):
+        try:
+            raw = base_scaling.eng_to_raw(float(value))
+            conv = active_scaling.raw_to_eng(raw)
+            if math.isfinite(conv):
+                return conv, (active_scaling.units or "")
+        except (ValueError, ZeroDivisionError, OverflowError):
+            pass
+    return value, base_u
+
+
 def _infer_axis_binding(axis, scaling=None) -> tuple[str | None, float]:
     """Resolve an axis's telemetry channel and scale factor into breakpoint units."""
     if axis is None:
@@ -472,7 +497,12 @@ class RomLiveTracker:
         key = (table_id, axis)
         if key in self._bp_cache:
             return self._bp_cache[key]
-        raw = self._session.read_axis_values_cached(table_id, axis)
+        tbl = self._session.table(table_id)
+        ax = tbl.x_axis if axis == "x" else tbl.y_axis
+        if ax is not None and not _is_qh0_axis_scaling(ax.scaling):
+            raw = self._session.read_axis_values(table_id, axis, scaling=ax.scaling)
+        else:
+            raw = self._session.read_axis_values_cached(table_id, axis)
         try:
             nums = tuple(float(v) for v in raw)
         except (TypeError, ValueError):
