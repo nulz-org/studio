@@ -34,6 +34,18 @@ def _match_predicate(value: float | None, op: str, threshold: float) -> bool:
     raise ValidationError(f"Unsupported where operator: {op!r}")
 
 
+def _require_finite_float(raw: Any, name: str) -> float:
+    if isinstance(raw, bool):
+        raise ValidationError(f"{name} must be a finite number, not bool.")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{name} must be a finite number.") from exc
+    if not math.isfinite(val):
+        raise ValidationError(f"{name} must be a finite number.")
+    return val
+
+
 def _parse_where(raw: Any) -> list[tuple[str, str, float]]:
     if raw is None:
         return []
@@ -48,7 +60,7 @@ def _parse_where(raw: Any) -> list[tuple[str, str, float]]:
             raise ValidationError(
                 "Each where predicate requires channel, op in [>,>=,<,<=,==,!=], and numeric value."
             )
-        parsed.append((ch, op, float(item["value"])))
+        parsed.append((ch, op, _require_finite_float(item["value"], "where.value")))
     return parsed
 
 
@@ -76,10 +88,20 @@ def register_correlate_tools(
                 raise ValidationError("target_channels must contain at least one channel key.")
             where_preds = _parse_where(filters.get("where"))
             event_kind = str(filters.get("event_kind", "")).strip() or None
-            event_window_s = max(0.05, float(filters.get("event_window_s", 1.5)))
+            event_window_s = max(
+                0.05, _require_finite_float(filters.get("event_window_s", 1.5), "event_window_s")
+            )
             use_loop = bool(filters.get("use_loop", False))
-            t_start = filters.get("t_start")
-            t_end = filters.get("t_end")
+            t_start = (
+                _require_finite_float(filters["t_start"], "t_start")
+                if filters.get("t_start") is not None
+                else None
+            )
+            t_end = (
+                _require_finite_float(filters["t_end"], "t_end")
+                if filters.get("t_end") is not None
+                else None
+            )
 
             def _gather():
                 ctrl = bridge.controller()
@@ -97,9 +119,11 @@ def register_correlate_tools(
 
                 tracker = bridge.rom_tracker()
                 binding = tracker.binding_for(table_id) if tracker is not None else None
+                explicit_x = bool(filters.get("x_channel"))
+                explicit_y = bool(filters.get("y_channel"))
                 x_ch = (
                     str(filters["x_channel"]).strip()
-                    if filters.get("x_channel")
+                    if explicit_x
                     else (
                         (binding.x_channel if binding is not None else None)
                         or (tbl.x_axis.channel_key if tbl.x_axis is not None else None)
@@ -107,7 +131,7 @@ def register_correlate_tools(
                 )
                 y_ch = (
                     str(filters["y_channel"]).strip()
-                    if filters.get("y_channel")
+                    if explicit_y
                     else (
                         (binding.y_channel if binding is not None else None)
                         or (
@@ -116,6 +140,16 @@ def register_correlate_tools(
                             else None
                         )
                     )
+                )
+                x_scale = (
+                    float(binding.x_scale)
+                    if (not explicit_x and binding is not None and binding.x_channel == x_ch)
+                    else 1.0
+                )
+                y_scale = (
+                    float(binding.y_scale)
+                    if (not explicit_y and binding is not None and binding.y_channel == y_ch)
+                    else 1.0
                 )
                 if not x_ch:
                     raise McpToolError(
@@ -194,6 +228,8 @@ def register_correlate_tools(
                     session.revision,
                     x_ch,
                     y_ch,
+                    x_scale,
+                    y_scale,
                     x_bp,
                     y_bp,
                     rom_matrix,
@@ -209,6 +245,8 @@ def register_correlate_tools(
                 revision,
                 x_ch,
                 y_ch,
+                x_scale,
+                y_scale,
                 x_bp,
                 y_bp,
                 rom_matrix,
@@ -268,9 +306,11 @@ def register_correlate_tools(
                 if not pred_ok:
                     continue
 
-                _fx, c_idx = project_axis(float(x_val), x_bp)
+                _fx, c_idx = project_axis(float(x_val) * x_scale, x_bp)
+                c_idx = max(0, min(cols - 1, c_idx))
                 if tbl.is_3d:
-                    _fy, r_idx = project_axis(float(y_val), y_bp)
+                    _fy, r_idx = project_axis(float(y_val) * y_scale, y_bp)
+                    r_idx = max(0, min(rows - 1, r_idx))
                 else:
                     r_idx = 0
 
@@ -292,6 +332,12 @@ def register_correlate_tools(
                     if cur_max is None or fval > cur_max:
                         ch_max[ch][r_idx][c_idx] = fval
 
+            def _safe_mean(total: float, cnt: int) -> float | None:
+                if cnt <= 0:
+                    return None
+                val = total / cnt
+                return round(val, 4) if math.isfinite(val) else None
+
             channel_matrices: dict[str, Any] = {}
             for ch in target_channels:
                 mean_mat: list[list[float | None]] = []
@@ -299,9 +345,7 @@ def register_correlate_tools(
                     row_mean: list[float | None] = []
                     for c in range(cols):
                         cnt = ch_cnt[ch][r][c]
-                        row_mean.append(
-                            round(ch_sum[ch][r][c] / cnt, 4) if cnt > 0 else None
-                        )
+                        row_mean.append(_safe_mean(ch_sum[ch][r][c], cnt))
                     mean_mat.append(row_mean)
                 channel_matrices[ch] = {
                     "mean": mean_mat,
@@ -317,8 +361,8 @@ def register_correlate_tools(
                     entry: dict[str, Any] = {
                         "row": r,
                         "col": c,
-                        "x": x_bp[c],
-                        "y": y_bp[r] if tbl.is_3d else None,
+                        "x": x_bp[c] if c < len(x_bp) else None,
+                        "y": (y_bp[r] if (tbl.is_3d and r < len(y_bp)) else None),
                         "hits": hits[r][c],
                         "rom_value": (
                             rom_matrix[r][c]
@@ -329,7 +373,7 @@ def register_correlate_tools(
                     for ch in target_channels:
                         cnt = ch_cnt[ch][r][c]
                         entry[ch] = {
-                            "mean": round(ch_sum[ch][r][c] / cnt, 4) if cnt > 0 else None,
+                            "mean": _safe_mean(ch_sum[ch][r][c], cnt),
                             "min": ch_min[ch][r][c],
                             "max": ch_max[ch][r][c],
                         }

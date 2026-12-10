@@ -305,6 +305,18 @@ class _Rom3DSurfaceCanvas(QWidget):
         if want_z_edit and best is not None:
             session = self._get_session()
             if session is not None:
+                try:
+                    scaling = session.active_scaling(self._table_id)
+                except KeyError:
+                    scaling = None
+                if scaling is not None and not scaling.is_writable:
+                    win = self.window()
+                    if hasattr(win, "toasts"):
+                        win.toasts.push(
+                            f"Read-only scaling ({scaling.units}): cannot drag surface"
+                        )
+                    event.accept()
+                    return
                 sel = self._selected_set()
                 if best in sel and len(sel) > 1:
                     targets = sorted(sel)
@@ -312,16 +324,22 @@ class _Rom3DSurfaceCanvas(QWidget):
                     targets = [best]
                     if self._set_selected is not None:
                         self._set_selected(targets, best)
-                anchor_val = session.read_cell(self._table_id, best[0], best[1])
+                try:
+                    anchor_val = session.read_cell(self._table_id, best[0], best[1])
+                except (KeyError, ValueError, IndexError):
+                    anchor_val = math.nan
                 if not math.isfinite(anchor_val):
                     event.accept()
                     return
                 self._edit_node = best
-                self._edit_start_vals = {
-                    cell: val
-                    for cell in targets
-                    if math.isfinite(val := session.read_cell(self._table_id, cell[0], cell[1]))
-                }
+                self._edit_start_vals = {}
+                for cell in targets:
+                    try:
+                        val = session.read_cell(self._table_id, cell[0], cell[1])
+                    except (KeyError, ValueError, IndexError):
+                        continue
+                    if math.isfinite(val):
+                        self._edit_start_vals[cell] = val
                 self._edit_start_y = float(pt.y())
                 self._edit_last_delta = 0.0
                 self._sync_cursor(mods)
@@ -413,6 +431,12 @@ class _Rom3DSurfaceCanvas(QWidget):
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
+        try:
+            self._paint_surface(painter)
+        finally:
+            painter.end()
+
+    def _paint_surface(self, painter: QPainter) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         t = self._theme
         painter.fillRect(self.rect(), QColor(t.surface))
@@ -421,15 +445,22 @@ class _Rom3DSurfaceCanvas(QWidget):
         if session is None or not self._table_id:
             painter.setPen(QColor(t.muted))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Open a ROM (.bin) for 3D surface")
-            painter.end()
             return
         try:
             tbl = session.table(self._table_id)
         except KeyError:
-            painter.end()
+            painter.setPen(QColor(t.muted))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Table not in loaded ROM")
             return
 
-        mat = session.read_table_matrix_cached(tbl.id)
+        try:
+            mat = session.read_table_matrix_cached(tbl.id)
+            x_vals = session.read_axis_values_cached(tbl.id, "x")
+            y_vals = session.read_axis_values_cached(tbl.id, "y")
+        except (ValueError, IndexError) as exc:
+            painter.setPen(QColor(t.muted))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, f"Cannot render surface: {exc}")
+            return
         rows, cols = tbl.rows, tbl.cols
         vals = [v for row in mat for v in row if math.isfinite(v)]
         vmin = min(vals) if vals else 0.0
@@ -439,8 +470,6 @@ class _Rom3DSurfaceCanvas(QWidget):
         x_scaling = session.active_axis_scaling(tbl.id, "x") if tbl.x_axis is not None else None
         y_scaling = session.active_axis_scaling(tbl.id, "y") if tbl.y_axis is not None else None
         unit = scaling.units or ""
-        x_vals = session.read_axis_values_cached(tbl.id, "x")
-        y_vals = session.read_axis_values_cached(tbl.id, "y")
 
         def _fmt_ax(ax_sc, values, idx: int) -> str:
             if ax_sc is not None and 0 <= idx < len(values) and isinstance(values[idx], (int, float)):
@@ -623,11 +652,15 @@ class _Rom3DSurfaceCanvas(QWidget):
                 and math.isfinite(state.fy)
                 and math.isfinite(state.interpolated_output)
             ):
+                from tools.can_dashboard.rom.tracker import interpolate_map_output
+
                 trail_pts = []
                 for tp in state.trail:
                     nx = tp.fx / max(1, cols - 1)
                     ny = tp.fy / max(1, rows - 1)
-                    nz = (state.interpolated_output - vmin) / vspan
+                    tp_z = interpolate_map_output(mat, tp.fy, tp.fx)
+                    z_val = tp_z if (tp_z is not None and math.isfinite(tp_z)) else state.interpolated_output
+                    nz = (z_val - vmin) / vspan
                     trail_pts.append(self._project_point(nx, ny, nz, w, h))
                 if len(trail_pts) >= 2:
                     painter.setPen(QPen(QColor("#f46b92"), 2.0))
@@ -718,7 +751,6 @@ class _Rom3DSurfaceCanvas(QWidget):
         painter.drawRoundedRect(hrect, 2.0, 2.0)
         painter.setPen(QColor(t.muted))
         painter.drawText(hrect.adjusted(7, 0, -7, 0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, hint_txt)
-        painter.end()
 
 
 class Rom3DWidgetCard(WidgetCardBase):
@@ -1176,8 +1208,13 @@ class Rom3DWidgetCard(WidgetCardBase):
 
     def _revert_table(self) -> None:
         session = self._get_session()
-        if session is not None and self._table_id and session.revert_table(self._table_id):
-            self._handle_edited()
+        if session is None or not self._table_id:
+            return
+        try:
+            if session.revert_table(self._table_id):
+                self._handle_edited()
+        except (KeyError, ValueError, IndexError):
+            pass
 
     def _reset_tracking(self) -> None:
         if self._table_id:
@@ -1185,14 +1222,30 @@ class Rom3DWidgetCard(WidgetCardBase):
             self.table_canvas.update()
             self.surface_canvas.update()
 
+    def _clear_stale_meta(self) -> None:
+        self._last_meta_sig = None
+        self.unit_label.setText("")
+        self.dirty_label.setText("")
+        self.dirty_label.hide()
+        self.mirror_badge.hide()
+        self._table_help_text = ""
+        self._mirror_help_text = ""
+        self._title_help_btn.hide()
+        self._cap_left.setText("")
+        self._cap_right.setText("")
+        if hasattr(self, "live_readout"):
+            self.live_readout.setText("")
+
     def _update_meta(self) -> None:
         t = self._theme
         session = self._get_session()
         if session is None or not self._table_id:
+            self._clear_stale_meta()
             return
         try:
             tbl = session.table(self._table_id)
         except KeyError:
+            self._clear_stale_meta()
             return
         tracker = self._get_tracker()
         vm = self.table_canvas._view_mode

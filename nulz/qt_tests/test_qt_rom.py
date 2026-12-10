@@ -679,5 +679,73 @@ def test_rom_ui_hardening_empty_switch_unknown_combo_hex_axis_and_checksum_btn(
         ]
         assert len(verify_btns) == 1 and not verify_btns[0].isEnabled()
         info_dlg.close()
+
+        # Round-2 Qt hardening: negative scalar Enter does not double-subtract, PclinkMathDialog
+        # prefixes negative values with '=', and 2D curve survives short compare ROM.
+        neg_xml = tmp_path / "neg_ro.xml"
+        neg_xml.write_text(
+            """<roms>
+              <rom>
+                <romid>
+                  <xmlid>NEG1</xmlid>
+                  <internalidaddress>0</internalidaddress>
+                  <internalidstring>NEG1</internalidstring>
+                </romid>
+                <table name="NegScalar" type="1D" category="Fueling - A/F Learning" storageaddress="0x10" storagetype="int8">
+                  <scaling units="deg" expression="x" to_byte="x" format="0"/>
+                </table>
+                <table name="High2D" type="2D" category="Fueling - A/F Learning" storageaddress="0x60" storagetype="uint8" sizex="3">
+                  <scaling units="raw" expression="x" to_byte="x" format="0"/>
+                </table>
+              </rom>
+            </roms>""",
+            encoding="utf-8",
+        )
+        neg_bin = tmp_path / "neg1.bin"
+        nbuf = bytearray(128)
+        nbuf[0:4] = b"NEG1"
+        nbuf[0x10] = (-5) & 0xFF
+        nbuf[0x60:0x63] = bytes([10, 20, 30])
+        neg_bin.write_bytes(bytes(nbuf))
+        short_cmp = tmp_path / "short_cmp.bin"
+        short_cmp.write_bytes(bytes(32))
+
+        plugin.load_definition_pack(neg_xml, persist=False, replace_sources=True)
+        nsess = plugin.open_rom(neg_bin, persist=False, interactive=False)
+        # Tree dock keeps "Fueling - A/F Learning" as one folder instead of splitting on "/".
+        top_labels = [
+            plugin.tree_dock.tree.topLevelItem(i).text(0)
+            for i in range(plugin.tree_dock.tree.topLevelItemCount())
+        ]
+        assert any("Fueling - A/F Learning" in lbl for lbl in top_labels)
+
+        neg_tbl = nsess.definition.table_by_name("NegScalar")
+        assert neg_tbl is not None
+        math_dlg = PclinkMathDialog(nsess, neg_tbl.id, [(0, 0)], parent=window)
+        assert math_dlg.expr_input.text() == "=-5"
+        math_dlg.close()
+
+        npspec = plugin.open_params_widget(category=neg_tbl.category, force_new=True)
+        assert npspec is not None
+        qt_app.processEvents()
+        npcard = window.workspace_area.canvas._cards[npspec.id]
+        assert isinstance(npcard, RomParamsWidgetCard)
+        neg_edit = npcard._row_refs[neg_tbl.id]["edit"]
+        # Pressing Enter without modifying "-5" keeps -5, and typing "-10" assigns -10.
+        npcard._commit_scalar(neg_tbl.id, neg_edit)
+        assert nsess.read_cell(neg_tbl.id, 0, 0) == -5.0
+        neg_edit.setText("-10")
+        npcard._commit_scalar(neg_tbl.id, neg_edit)
+        assert nsess.read_cell(neg_tbl.id, 0, 0) == -10.0
+
+        # Short compare ROM does not crash 2D curve paintEvent.
+        nsess.load_compare(short_cmp)
+        high2d = nsess.definition.table_by_name("High2D")
+        assert high2d is not None
+        spec2 = plugin.open_table_widget(high2d.id, force_new=True)
+        assert spec2 is not None
+        qt_app.processEvents()
+        c2 = window.workspace_area.canvas._cards[spec2.id]
+        assert not _render_to_image(c2).isNull()
     finally:
         window.shutdown()

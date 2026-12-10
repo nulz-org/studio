@@ -99,7 +99,7 @@ def _jsonrpc_error(ident: Any, code: int, message: str) -> dict[str, Any]:
 
 
 def _truncate_json(value: Any, limit: int = MAX_ACTIVITY_JSON_CHARS) -> str:
-    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     if len(text) <= limit:
         return text
     return text[:limit] + f"... <truncated {len(text) - limit} chars>"
@@ -116,7 +116,7 @@ def _format_tool_result(result: Any) -> dict[str, Any]:
     text = (
         result
         if isinstance(result, str)
-        else json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+        else json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     )
     payload: dict[str, Any] = {
         "content": [{"type": "text", "text": text}],

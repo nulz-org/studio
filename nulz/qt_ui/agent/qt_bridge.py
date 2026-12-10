@@ -265,8 +265,10 @@ class QtWorkbenchBridge(QObject):
         self, rom_path: Path, *, defs_path: Path | None = None
     ) -> RomSession:
         plugin = self._require_rom_plugin()
+        prev_entries = list(plugin.definition_manager.entries())
+        prev_pack = plugin.pack
         if defs_path is not None:
-            plugin.load_definition_pack(defs_path, persist=True, replace_sources=False)
+            plugin.load_definition_pack(defs_path, persist=False, replace_sources=False)
         elif plugin.pack is None:
             default_pack = default_definition_pack_path()
             if default_pack is None:
@@ -274,7 +276,21 @@ class QtWorkbenchBridge(QObject):
             plugin.load_definition_pack(
                 default_pack, persist=False, replace_sources=False
             )
-        return plugin.open_rom(rom_path)
+        try:
+            session = plugin.open_rom(rom_path, interactive=False)
+        except Exception:
+            if defs_path is not None:
+                # Roll back definition manager entries so failed open_rom has no side effects.
+                try:
+                    plugin.apply_definition_sources(prev_entries, persist=False)
+                except Exception:
+                    plugin.pack = prev_pack
+            raise
+        if defs_path is not None:
+            plugin.apply_definition_sources(
+                list(plugin.definition_manager.entries()), persist=True
+            )
+        return session
 
     def load_compare_rom(self, path: Path) -> list[str]:
         plugin = self._require_rom_plugin()

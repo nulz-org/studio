@@ -472,7 +472,11 @@ class RomCalibrationTreeDock(QFrame):
                 continue
             if query and query not in tbl.name.lower() and query not in tbl.category.lower():
                 continue
-            parts = [p.strip() for p in (tbl.category or "General").split("/") if p.strip()]
+            raw_cat = tbl.category or "General"
+            if "//" in raw_cat:
+                parts = [p.strip() for p in raw_cat.split("//") if p.strip()]
+            else:
+                parts = [p.strip() for p in raw_cat.split(" / ") if p.strip()]
             if not parts:
                 parts = ["General"]
             node = root_node

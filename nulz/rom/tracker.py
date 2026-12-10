@@ -28,39 +28,40 @@ def project_axis(value: float, breakpoints: Sequence[float]) -> tuple[float, int
     if n == 1:
         return 0.0, 0
 
-    first = float(breakpoints[0])
-    last = float(breakpoints[-1])
-    descending = last < first
-
-    if not descending:
-        if value <= first:
-            return 0.0, 0
-        if value >= last:
+    nums = [float(b) for b in breakpoints]
+    if all(math.isfinite(v) for v in nums):
+        is_asc = all(nums[i] <= nums[i + 1] for i in range(n - 1)) and nums[0] < nums[-1]
+        is_desc = all(nums[i] >= nums[i + 1] for i in range(n - 1)) and nums[0] > nums[-1]
+        if is_asc:
+            if value < nums[0]:
+                return 0.0, 0
+            for idx in range(n - 1):
+                a = nums[idx]
+                b = nums[idx + 1]
+                if a <= value <= b:
+                    span = b - a
+                    frac = 0.0 if abs(span) < 1e-12 else (value - a) / span
+                    coord = idx + max(0.0, min(1.0, frac))
+                    return coord, int(round(coord))
             return float(n - 1), n - 1
-        for idx in range(n - 1):
-            a = float(breakpoints[idx])
-            b = float(breakpoints[idx + 1])
-            if a <= value <= b:
-                span = b - a
-                frac = 0.0 if abs(span) < 1e-12 else (value - a) / span
-                coord = idx + max(0.0, min(1.0, frac))
-                return coord, int(round(coord))
-    else:
-        if value >= first:
-            return 0.0, 0
-        if value <= last:
+        if is_desc:
+            if value > nums[0]:
+                return 0.0, 0
+            for idx in range(n - 1):
+                a = nums[idx]
+                b = nums[idx + 1]
+                if a >= value >= b:
+                    span = b - a
+                    frac = 0.0 if abs(span) < 1e-12 else (value - a) / span
+                    coord = idx + max(0.0, min(1.0, frac))
+                    return coord, int(round(coord))
             return float(n - 1), n - 1
-        for idx in range(n - 1):
-            a = float(breakpoints[idx])
-            b = float(breakpoints[idx + 1])
-            if a >= value >= b:
-                span = b - a
-                frac = 0.0 if abs(span) < 1e-12 else (value - a) / span
-                coord = idx + max(0.0, min(1.0, frac))
-                return coord, int(round(coord))
 
-    # Fallback for non-monotonic axis: pick nearest breakpoint.
-    best_idx = min(range(n), key=lambda i: abs(float(breakpoints[i]) - value))
+    # Fallback for non-monotonic or partially non-finite axis: pick nearest finite breakpoint.
+    finite_indices = [i for i in range(n) if math.isfinite(nums[i])]
+    if not finite_indices:
+        return 0.0, 0
+    best_idx = min(finite_indices, key=lambda i: abs(nums[i] - value))
     return float(best_idx), best_idx
 
 
@@ -120,12 +121,15 @@ def _infer_axis_binding(axis, scaling=None) -> tuple[str | None, float]:
         return None, 1.0
     if axis.channel_key:
         return axis.channel_key, 1.0
-    eff_scaling = scaling if scaling is not None else getattr(axis, "scaling", None)
-    units = (eff_scaling.units if eff_scaling is not None else "").lower()
-    if "qh0 flow quantity" in units:
-        return ("alpha_n_flow", 100.0 / 256.0) if "%" in units else ("alpha_n_flow", 1.0)
-    if "qh0 flow potential" in units:
-        return ("request_flow", 100.0 / 65536.0) if "%" in units else ("request_flow", 1.0)
+    base_scaling = getattr(axis, "scaling", None)
+    eff_scaling = scaling if scaling is not None else base_scaling
+    active_units = (eff_scaling.units if eff_scaling is not None else "").lower()
+    base_units = (base_scaling.units if base_scaling is not None else "").lower()
+    id_units = active_units if ("qh0 flow" in active_units) else base_units
+    if "qh0 flow quantity" in id_units:
+        return ("alpha_n_flow", 100.0 / 256.0) if "%" in active_units else ("alpha_n_flow", 1.0)
+    if "qh0 flow potential" in id_units:
+        return ("request_flow", 100.0 / 65536.0) if "%" in active_units else ("request_flow", 1.0)
     return None, 1.0
 
 
@@ -210,7 +214,8 @@ class RomLiveTracker:
         self._hit_interval_s = max(0.0, float(hit_interval_s))
         self._default_overlay_channel = default_overlay_channel
         self._bindings: dict[str, MapAxisBinding] = {}
-        self._custom_bindings: set[str] = set()
+        self._custom_x_bindings: set[str] = set()
+        self._custom_y_bindings: set[str] = set()
         self._states: dict[str, MapTrackingState] = {}
         self._tracked_tables: set[str] = set()
         self._controller = None
@@ -236,7 +241,8 @@ class RomLiveTracker:
         self._states.clear()
         self._tracked_tables.clear()
         self._bindings.clear()
-        self._custom_bindings.clear()
+        self._custom_x_bindings.clear()
+        self._custom_y_bindings.clear()
         self._bp_cache.clear()
         self._bp_cache_rev = -1
         if session is None:
@@ -271,7 +277,17 @@ class RomLiveTracker:
     def tracked_table_ids(self) -> tuple[str, ...]:
         return tuple(sorted(self._tracked_tables))
 
+    def _sync_revision(self) -> None:
+        if self._session is None:
+            return
+        rev = self._session.revision
+        if rev != self._bp_cache_rev:
+            self._bp_cache.clear()
+            self._bp_cache_rev = rev
+            self._refresh_auto_bindings()
+
     def binding_for(self, table_id: str) -> MapAxisBinding:
+        self._sync_revision()
         binding = self._bindings.get(table_id)
         if binding is None:
             binding = MapAxisBinding(overlay_channel=self._default_overlay_channel)
@@ -298,14 +314,19 @@ class RomLiveTracker:
                 x_scale=cur.x_scale if x_channel is None else 1.0,
                 y_scale=cur.y_scale if y_channel is None else 1.0,
             )
+            if x_channel is not None:
+                self._custom_x_bindings.add(table_id)
+            if y_channel is not None:
+                self._custom_y_bindings.add(table_id)
         else:
             updated = MapAxisBinding(
                 x_channel=x_channel,
                 y_channel=y_channel,
                 overlay_channel=overlay_channel,
             )
+            self._custom_x_bindings.add(table_id)
+            self._custom_y_bindings.add(table_id)
         self._bindings[table_id] = updated
-        self._custom_bindings.add(table_id)
         if table_id in self._states:
             self._states[table_id].reset_trail()
             self._states[table_id].reset_hits()
@@ -359,19 +380,23 @@ class RomLiveTracker:
         if self._session is None:
             return
         for tbl in self._session.definition.tables:
-            if tbl.id in self._custom_bindings or not (tbl.is_3d or tbl.is_2d):
+            if not (tbl.is_3d or tbl.is_2d):
                 continue
             cur = self._bindings.get(tbl.id)
-            x_ch, x_scale = _infer_axis_binding(
-                tbl.x_axis, self._session.active_axis_scaling(tbl.id, "x")
-            )
-            y_ch, y_scale = (
-                _infer_axis_binding(
+            if tbl.id in self._custom_x_bindings and cur is not None:
+                x_ch, x_scale = cur.x_channel, cur.x_scale
+            else:
+                x_ch, x_scale = _infer_axis_binding(
+                    tbl.x_axis, self._session.active_axis_scaling(tbl.id, "x")
+                )
+            if tbl.id in self._custom_y_bindings and cur is not None:
+                y_ch, y_scale = cur.y_channel, cur.y_scale
+            elif tbl.is_3d:
+                y_ch, y_scale = _infer_axis_binding(
                     tbl.y_axis, self._session.active_axis_scaling(tbl.id, "y")
                 )
-                if tbl.is_3d
-                else (None, 1.0)
-            )
+            else:
+                y_ch, y_scale = None, 1.0
             overlay = cur.overlay_channel if cur is not None else self._default_overlay_channel
             self._bindings[tbl.id] = MapAxisBinding(
                 x_channel=x_ch,
@@ -385,11 +410,7 @@ class RomLiveTracker:
         self, table_id: str, axis: Literal["x", "y"]
     ) -> tuple[float, ...] | None:
         assert self._session is not None
-        rev = self._session.revision
-        if rev != self._bp_cache_rev:
-            self._bp_cache.clear()
-            self._bp_cache_rev = rev
-            self._refresh_auto_bindings()
+        self._sync_revision()
         key = (table_id, axis)
         if key in self._bp_cache:
             return self._bp_cache[key]
@@ -416,10 +437,7 @@ class RomLiveTracker:
         """Update operating point, trail, hit counts, and overlay averages."""
         if self._session is None:
             return
-        if self._session.revision != self._bp_cache_rev:
-            self._bp_cache.clear()
-            self._bp_cache_rev = self._session.revision
-            self._refresh_auto_bindings()
+        self._sync_revision()
         targets = tuple(table_ids) if table_ids is not None else tuple(self._tracked_tables)
         for table_id in targets:
             tbl = self._session.table(table_id)
@@ -441,6 +459,8 @@ class RomLiveTracker:
             if x_bp is None:
                 continue
             fx, active_c = project_axis(x_val, x_bp)
+            fx = max(0.0, min(float(max(0, state.cols - 1)), fx))
+            active_c = max(0, min(state.cols - 1, active_c))
 
             if tbl.is_3d:
                 y_ch = binding.y_channel
@@ -453,6 +473,8 @@ class RomLiveTracker:
                 if y_bp is None:
                     continue
                 fy, active_r = project_axis(y_val, y_bp)
+                fy = max(0.0, min(float(max(0, state.rows - 1)), fy))
+                active_r = max(0, min(state.rows - 1, active_r))
             else:
                 y_val = 0.0
                 fy = 0.0
@@ -508,11 +530,11 @@ class RomLiveTracker:
         scope: ResetScope = "all",
     ) -> None:
         """Reset trail, hits/overlay, or both for one table or globally."""
-        targets = (
-            [self._states[table_id]]
-            if table_id is not None and table_id in self._states
-            else list(self._states.values())
-        )
+        if table_id is None:
+            targets = list(self._states.values())
+        else:
+            state = self._states.get(table_id)
+            targets = [state] if state is not None else []
         for state in targets:
             if scope in ("trail", "all"):
                 state.reset_trail()

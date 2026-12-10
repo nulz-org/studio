@@ -1595,6 +1595,284 @@ class DefinitionManagerTest(unittest.TestCase):
         # interpolate_map_output returns None (not NaN) on NaN cells.
         self.assertIsNone(interpolate_map_output([[1.0, float("nan")], [2.0, 3.0]], 0.5, 0.5))
 
+    def test_round2_xml_inheritance_scaling_jep_engine_and_checksums(self) -> None:
+        from tools.can_dashboard.rom import checksums as rom_cs
+        from tools.can_dashboard.rom import defs as rom_defs
+        from tools.can_dashboard.rom import engine as rom_engine
+        from tools.can_dashboard.rom import ops
+
+        # 1. JEP log=log10, ln=natural log, fmod remainder, if(cond, a, b), &&/||/!
+        self.assertAlmostEqual(rom_defs.eval_scaling_expr("log(x)", 100.0), 2.0)
+        self.assertAlmostEqual(rom_defs.eval_scaling_expr("ln(e)", 0.0), 1.0)
+        self.assertAlmostEqual(rom_defs.eval_scaling_expr("-7 % 4", 0.0), -3.0)
+        self.assertEqual(rom_defs.eval_scaling_expr("if(x>127, x-256, x)", 200.0), -56.0)
+        self.assertEqual(rom_defs.eval_scaling_expr("if(x>127 && x<250, 1, 0)", 200.0), 1.0)
+        self.assertEqual(rom_defs.eval_scaling_expr("if(!x, 9, 2)", 0.0), 9.0)
+
+        # 2. ScalingDef formatting: %f default 6 decimals, 0.0%, suffix dots, %04.4X, OOM clamp, coarse_step overflow.
+        self.assertEqual(ScalingDef(format="%f").format_value(14.7), "14.700000")
+        self.assertEqual(ScalingDef(format="0.0%").format_value(0.123), "12.3%")
+        self.assertEqual(ScalingDef(format="0.00 deg.").format_value(12.345), "12.35")
+        self.assertEqual(ScalingDef(format="0.00;-0.000").decimals(), 2)
+        self.assertEqual(ScalingDef(format="%04.4X").format_value(0x2A), "0x002A")
+        self.assertLessEqual(ScalingDef(format="%.999999999f").decimals(), 15)
+        self.assertLessEqual(len(ScalingDef(format="%999999999X").format_value(1.0)), 40)
+        self.assertTrue(math.isfinite(ScalingDef(fine=1e308).coarse_step()))
+
+        # 3. RomRaider XML: scaling overrides, chained scalingbase, BitwiseSwitch sizey=4 & bit merge by position,
+        # duplicate child tables, 2D X/Y axis mismatch, static axis size override, case-insensitive match,
+        # orphan stub filtering, empty attrs, internalidhex with 0x tokens, and multi-ROM bad-base isolation.
+        xml = """<roms>
+          <scalingbase name="BaseA" units="deg" expression="x*0.5" to_byte="x*2" format="0.0"/>
+          <scalingbase name="BaseB" base="BaseA" format="0.00"/>
+          <scalingbase name="RPM50" units="RPM" expression="x*50" to_byte="x/50" format="0"/>
+          <rom>
+            <romid><xmlid>BASE</xmlid><offset>0x10</offset></romid>
+            <table name="MAF" type="2D" category="Fuel" storagetype="uint16" endian="little" sizex="2">
+              <scaling units="N/A" expression="x" to_byte="x" format="0"/>
+              <table type="X Axis" name="V" storagetype="uint8" sizex="2"/>
+            </table>
+            <table name="RPMMap" type="1D" storagetype="uint8">
+              <scaling units="RPM" expression="x*12.5" to_byte="x/12.5" format="0"/>
+            </table>
+            <table name="ROExpr" type="1D" storagetype="uint8">
+              <scaling units="RPM" expression="x*50" to_byte="x/50" format="0"/>
+            </table>
+            <table name="Chained" type="1D" storagetype="uint8">
+              <scaling base="BaseB"/>
+            </table>
+            <table name="CIDMask" type="BitwiseSwitch" sizey="4">
+              <bit position="31" name="OldBit31"/>
+            </table>
+            <table name="TFP" type="2D" storagetype="uint8" sizex="2">
+              <table type="Static X Axis" sizex="2"><data>10</data><data>20</data></table>
+            </table>
+            <table name="StaticShrink" type="2D" storagetype="uint8" sizex="4">
+              <table type="Static X Axis" sizex="4"><data>1</data><data>2</data><data>3</data><data>4</data></table>
+            </table>
+            <table name="ParentOnly" type="1D" storagetype="uint8" storageaddress="0x30"/>
+          </rom>
+          <rom base="BASE">
+            <romid>
+              <xmlid>CHILD1</xmlid>
+              <internalidaddress>0x10</internalidaddress>
+              <internalidhex>0x31 0x4A</internalidhex>
+              <offset>0x0</offset>
+            </romid>
+            <table name="maf" storageaddress="0x20" category="" endian="">
+              <scaling units="Airflow g/s" expression="x*0.25" to_raw="x*4" format="0.00"/>
+              <table type="Y Axis" storageaddress="0x28"/>
+            </table>
+            <table name="MAF" storageaddress="0x30"/>
+            <table name="RPMMap" storageaddress="0x34">
+              <scaling base="RPM50"/>
+            </table>
+            <table name="ROExpr" storageaddress="0x35">
+              <scaling units="RPM" expression="x*12.5"/>
+            </table>
+            <table name="Chained" storageaddress="0x36"/>
+            <table name="CIDMask" storageaddress="0x38">
+              <bit position="31" name="NewBit31"/>
+            </table>
+            <table name="TFP" storageaddress="0x40">
+              <table type="Y Axis" storageaddress="0x44"/>
+            </table>
+            <table name="StaticShrink" storageaddress="0x48" sizex="2">
+              <table type="Static X Axis" sizex="2"/>
+            </table>
+            <table name="OrphanStub" storageaddress="0x50"/>
+          </rom>
+          <rom base="MISSING_BASE">
+            <romid><xmlid>BROKEN_CHILD</xmlid><internalidaddress>0</internalidaddress><internalidstring>BRK</internalidstring></romid>
+          </rom>
+        </roms>"""
+        pack = parse_romraider_xml(xml)
+        self.assertEqual(pack.rom_ids(), ("CHILD1",))
+        rom = pack.roms[0]
+        img = bytearray(0x80)
+        img[0x10:0x12] = b"\x31\x4A"
+        self.assertTrue(rom.match_image(img))
+        mafs = [t for t in rom.tables if t.name.lower() == "maf"]
+        self.assertEqual(len(mafs), 2)
+        self.assertEqual(mafs[0].category, "Fuel")
+        self.assertEqual(mafs[0].endian, "little")
+        self.assertEqual(mafs[0].scaling.units, "Airflow g/s")  # type: ignore[union-attr]
+        self.assertAlmostEqual(mafs[0].scaling.eng_to_raw(2.0), 8.0)  # type: ignore[union-attr]
+        self.assertEqual(mafs[0].x_axis.address, 0x28)  # type: ignore[union-attr]
+        self.assertEqual(mafs[1].type, "2D")
+        self.assertEqual(mafs[1].storage_type, "uint16")
+        rpm_tbl = rom.table_by_name("RPMMap")
+        assert rpm_tbl is not None and rpm_tbl.scaling is not None
+        self.assertAlmostEqual(rpm_tbl.scaling.raw_to_eng(2.0), 100.0)
+        ro_tbl = rom.table_by_name("ROExpr")
+        assert ro_tbl is not None and ro_tbl.scaling is not None
+        self.assertFalse(ro_tbl.scaling.is_writable)
+        ch_tbl = rom.table_by_name("Chained")
+        assert ch_tbl is not None and ch_tbl.scaling is not None
+        self.assertEqual(ch_tbl.scaling.units, "deg")
+        self.assertEqual(ch_tbl.scaling.format, "0.00")
+        cid = rom.table_by_name("CIDMask")
+        assert cid is not None and cid.bits is not None
+        self.assertEqual(cid.storage_type, "uint32")
+        self.assertEqual(len(cid.bits), 1)
+        self.assertEqual(cid.bits[0].name, "NewBit31")
+        tfp = rom.table_by_name("TFP")
+        assert tfp is not None and tfp.x_axis is not None
+        self.assertEqual(tfp.x_axis.kind, "rom")
+        self.assertEqual(tfp.x_axis.address, 0x44)
+        sshrink = rom.table_by_name("StaticShrink")
+        assert sshrink is not None
+        self.assertEqual(sshrink.size_x, 2)
+        self.assertIsNone(rom.table_by_name("OrphanStub"))
+        parent_only = rom.table_by_name("ParentOnly")
+        assert parent_only is not None
+        self.assertEqual(parent_only.address, 0x20)  # 0x30 - parent offset 0x10
+
+        # 4. Cross-file same-xmlid overlay + local scalingbase precedence + parse error propagation in DefinitionManager.
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            base_f = td / "base.xml"
+            base_f.write_text(
+                '<roms><scalingbase name="S1" units="u" expression="x*2" to_byte="x/2"/>'
+                '<rom><romid><xmlid>OV1</xmlid><internalidaddress>0</internalidaddress>'
+                '<internalidstring>OV1</internalidstring></romid>'
+                '<table name="T1" type="1D" storageaddress="0x10" storagetype="uint8"><scaling base="S1"/></table>'
+                "</rom></roms>",
+                encoding="utf-8",
+            )
+            ov_f = td / "overlay.xml"
+            ov_f.write_text(
+                '<roms><scalingbase name="S1" units="u" expression="x*99" to_byte="x/99"/>'
+                '<rom base="OV1"><romid><xmlid>OV1</xmlid></romid>'
+                '<table name="T1" storageaddress="0x12"/>'
+                "</rom></roms>",
+                encoding="utf-8",
+            )
+            low_dir = td / "low"
+            low_dir.mkdir()
+            (low_dir / "00_sb.xml").write_text(
+                '<roms><scalingbase name="S1" units="u" expression="x*3" to_byte="x/3"/></roms>',
+                encoding="utf-8",
+            )
+            (low_dir / "10_rom.xml").write_text(
+                '<roms><rom><romid><xmlid>LOW1</xmlid><internalidaddress>0</internalidaddress>'
+                '<internalidstring>LOW1</internalidstring></romid>'
+                '<table name="T" type="1D" storageaddress="0x10" storagetype="uint8"><scaling base="S1"/></table>'
+                "</rom></roms>",
+                encoding="utf-8",
+            )
+            broken_dir = td / "broken_dir"
+            broken_dir.mkdir()
+            (broken_dir / "a_base.xml").write_text(
+                "<roms><rom><romid><xmlid>AB</xmlid></romid></rom></roms>",
+                encoding="utf-8",
+            )
+            (broken_dir / "b_bad.xml").write_text("<roms><rom><broken", encoding="utf-8")
+
+            mgr = DefinitionManager(
+                [
+                    DefinitionSourceEntry(str(ov_f)),
+                    DefinitionSourceEntry(str(base_f)),
+                    DefinitionSourceEntry(str(low_dir)),
+                    DefinitionSourceEntry(str(broken_dir)),
+                ]
+            )
+            mpack, mstatuses = mgr.load_all()
+            self.assertTrue(mstatuses[0].loaded)
+            self.assertEqual(mpack.by_id("OV1").tables[0].address, 0x12)  # type: ignore[union-attr]
+            self.assertAlmostEqual(
+                mpack.by_id("LOW1").tables[0].scaling.raw_to_eng(1.0), 3.0  # type: ignore[union-attr]
+            )
+            self.assertFalse(mstatuses[3].loaded)
+
+        # 5. BitwiseSwitch shared-byte preservation, overlapping bit_mask resync, _merge_byte_edits pop,
+        # interpolate_axis negative index guard, apply_pclink_math NaN skip, compute_diff_summary short compare.
+        bw_a = TableDef(
+            id="bw_a", type="BitwiseSwitch", name="A", category="Cfg", description="",
+            address=0x00, storage_type="uint8", endian="big", size_x=1, size_y=1,
+            bits=(BitDef(name="b0", position=0),),
+        )
+        bw_b = TableDef(
+            id="bw_b", type="BitwiseSwitch", name="B", category="Cfg", description="",
+            address=0x00, storage_type="uint8", endian="big", size_x=1, size_y=1,
+            bits=(BitDef(name="b7", position=7),),
+        )
+        m1 = TableDef(
+            id="m1", type="1D", name="M1", category="Cfg", description="",
+            address=0x04, storage_type="uint16", endian="big", size_x=1, size_y=1,
+            bit_mask=0x0003, scaling=ScalingDef(), mirrors=(0x10,),
+        )
+        m2 = TableDef(
+            id="m2", type="1D", name="M2", category="Cfg", description="",
+            address=0x05, storage_type="uint8", endian="big", size_x=1, size_y=1,
+            bit_mask=0xF0, scaling=ScalingDef(), mirrors=(0x11,),
+        )
+        m3 = TableDef(
+            id="m3", type="1D", name="M3", category="Cfg", description="",
+            address=0x04, storage_type="uint16", endian="big", size_x=1, size_y=1,
+            bit_mask=0x000C, scaling=ScalingDef(), mirrors=(0x10,),
+        )
+        flt_tbl = TableDef(
+            id="flt", type="2D", name="Flt", category="Test", description="",
+            address=0x20, storage_type="float", endian="big", size_x=3, size_y=1,
+            scaling=ScalingDef(),
+            x_axis=AxisDef(
+                kind="rom", name="X", address=0x30, storage_type="uint8",
+                endian="big", length=4, scaling=ScalingDef(), static_values=None,
+            ),
+        )
+        mirror_only_short = TableDef(
+            id="mshort", type="2D", name="MShort", category="Test", description="",
+            address=0x38, storage_type="uint8", endian="big", size_x=2, size_y=1,
+            scaling=ScalingDef(), mirrors=(0x08,),
+        )
+        srom = RomDefinition(
+            rom_id=RomIdDef(xmlid="S1", internal_id_address=0, internal_id_string="", file_size=0x40),
+            checksum_layout=None,
+            tables=(bw_a, bw_b, m1, m2, m3, flt_tbl, mirror_only_short),
+        )
+        sbuf = bytearray(0x40)
+        sbuf[0x04:0x06] = b"\x00\xAD"
+        struct.pack_into(">3f", sbuf, 0x20, 10.0, float("nan"), 20.0)
+        sbuf[0x30:0x34] = bytes([10, 20, 30, 100])
+        sess = RomSession(srom, bytes(sbuf))
+        sess.write_bitwise_bit("bw_a", "b0", True)
+        sess.write_bitwise_bit("bw_b", "b7", True)
+        self.assertEqual(sess.working[0x00], 0x81)
+        sess.revert_table("bw_a")
+        self.assertEqual(sess.working[0x00], 0x80)
+        self.assertFalse(sess.is_table_modified("bw_a"))
+        self.assertTrue(sess.is_table_modified("bw_b"))
+
+        sess.resync_mirrors()
+        self.assertEqual(sess.working[0x10:0x12], b"\x00\xAD")
+        self.assertEqual(sess.check_mirror_parity(), [])
+        self.assertEqual(
+            rom_engine._merge_byte_edits(bytearray(b"\x11\x11"), {0: b"\x22\x22", 1: b"\x11"})[0].after,
+            b"\x22",
+        )
+        self.assertEqual(ops.apply_pclink_math(sess, "flt", [(0, 0)], "+5t"), 2)
+        with self.assertRaises(IndexError):
+            ops.interpolate_axis(sess, "flt", "x", [-1, 0, 1])
+
+        sess.compare_bytes = bytes(0x20)
+        sess.working[0x08] = 5
+        diffs = ops.compute_diff_summary(sess, against="compare")
+        mshort_diff = next(d for d in diffs if d.table_id == "mshort")
+        self.assertEqual(mshort_diff.mean_delta, 5.0)
+
+        # 6. Checksum domain bounds & alignment validation.
+        bad_layout = rom_defs.ChecksumLayoutDef(
+            key="bad",
+            rom_size=16,
+            recalculation_order=("s1",),
+            sum16_domains=(rom_defs.Sum16DomainDef(key="s1", field=0, start=2, end=15),),
+            runtime32_domains=(),
+            build_stock_prefix=None,
+        )
+        with self.assertRaises(rom_cs.ChecksumError):
+            rom_cs.verify_checksums(bytes(16), bad_layout)
+
 
 if __name__ == "__main__":
     unittest.main()

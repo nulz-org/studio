@@ -211,6 +211,59 @@ class RomLiveTrackerTest(unittest.TestCase):
         self.assertEqual(tq_bind.y_channel, "stock_rpm")
         self.assertAlmostEqual(tq_bind.x_scale, 100.0 / 65536.0)
 
+    def test_round2_tracker_reset_duplicate_bp_raw_scaling_and_overlay(self) -> None:
+        # Duplicate trailing breakpoints should not teleport from col 2 to col 4 at 300.
+        fx, col = project_axis(300.0, [100.0, 200.0, 300.0, 300.0, 300.0])
+        self.assertAlmostEqual(fx, 2.0)
+        self.assertEqual(col, 2)
+        # Non-monotonic first==last and leading NaN fallback.
+        self.assertEqual(project_axis(50.0, [0.0, 100.0, 50.0, 0.0]), (2.0, 2))
+        self.assertEqual(project_axis(5.0, [float("nan"), 10.0, 20.0]), (1.0, 1))
+
+        # reset(unwatched_table_id) must NOT wipe other tables' state; overlay-only set_binding
+        # keeps auto x_scale tracking across scaling switches including raw.
+        from tools.can_dashboard.rom.defs import AxisDef, RomDefinition, RomIdDef, ScalingDef, TableDef
+        from tools.can_dashboard.rom.engine import RomSession
+
+        sc_pct = ScalingDef(units="QH0 Flow Quantity [%]", expression="x*100/256", to_raw="x*256/100")
+        sc_raw = ScalingDef(units="QH0 Flow Quantity [raw]", expression="x", to_raw="x")
+        ax_x = AxisDef(
+            kind="rom", name="QH0", address=0x10, storage_type="uint8", endian="big",
+            length=4, scaling=sc_pct, static_values=None, scalings=(sc_pct, sc_raw),
+        )
+        t1 = TableDef(
+            id="t1", type="2D", name="T1", category="Fuel", description="",
+            address=0x20, storage_type="uint8", endian="big", size_x=4, size_y=1,
+            scaling=ScalingDef(), x_axis=ax_x,
+        )
+        t2 = TableDef(
+            id="t2", type="2D", name="T2", category="Fuel", description="",
+            address=0x24, storage_type="uint8", endian="big", size_x=4, size_y=1,
+            scaling=ScalingDef(), x_axis=ax_x,
+        )
+        buf = bytearray(0x40)
+        buf[0x10:0x14] = bytes([0, 64, 128, 255])
+        sess = RomSession(
+            RomDefinition(
+                rom_id=RomIdDef(xmlid="TK1", internal_id_address=0, internal_id_string="", file_size=0x40),
+                checksum_layout=None,
+                tables=(t1, t2),
+            ),
+            bytes(buf),
+        )
+        tr = RomLiveTracker(sess)
+        tr.watch_table("t1")
+        tr.observe({"alpha_n_flow": 128.0}, 1.0)
+        self.assertEqual(sum(sum(r) for r in tr.state_for("t1").hits), 1)
+        tr.reset("t2", scope="all")
+        self.assertEqual(sum(sum(r) for r in tr.state_for("t1").hits), 1)
+
+        tr.set_binding("t1", overlay_channel="afr_b1", keep_unset=True)
+        sess.set_axis_scaling("t1", "x", "raw")
+        b = tr.binding_for("t1")
+        self.assertEqual(b.x_channel, "alpha_n_flow")
+        self.assertEqual(b.x_scale, 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

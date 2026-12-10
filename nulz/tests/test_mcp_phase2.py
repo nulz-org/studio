@@ -1120,3 +1120,118 @@ def test_mcp_rom_mirror_parity_resync_and_axis_descriptions(tmp_path):
     )
     assert exp_ok["exported"] is True
     assert (tmp_path / "synced.bin").is_file()
+
+
+def test_mcp_round2_hardening_validation_json_and_paths(tmp_path):
+    from tools.can_dashboard.rom.defs import BitDef
+
+    buf = bytearray(0x80)
+    buf[0x10:0x14] = bytes([10, 20, 30, 100])
+    buf[0x20:0x24] = bytes([1, 2, 3, 4])
+    buf[0x30] = 0x81
+    ax = AxisDef(
+        kind="rom",
+        name="X",
+        address=0x10,
+        storage_type="uint8",
+        endian="big",
+        length=4,
+        scaling=ScalingDef(units="raw", expression="x", to_raw="x"),
+        static_values=None,
+    )
+    ro_tbl = TableDef(
+        id="ro_t",
+        type="2D",
+        name="ROTable",
+        category="Test",
+        description="",
+        address=0x20,
+        storage_type="uint8",
+        endian="big",
+        size_x=4,
+        size_y=1,
+        scaling=ScalingDef(units="deg", expression="x*0.5", to_raw="x", to_raw_defined=False),
+        x_axis=ax,
+    )
+    bw_tbl = TableDef(
+        id="bw_t",
+        type="BitwiseSwitch",
+        name="BW",
+        category="Test",
+        description="",
+        address=0x30,
+        storage_type="uint8",
+        endian="big",
+        size_x=1,
+        size_y=1,
+        bits=(BitDef(name="b0", position=0), BitDef(name="b7", position=7)),
+    )
+    rom_def = RomDefinition(
+        rom_id=RomIdDef(xmlid="MCP2", internal_id_address=0, internal_id_string="", file_size=len(buf)),
+        checksum_layout=None,
+        tables=(ro_tbl, bw_tbl),
+    )
+    rom_path = tmp_path / "mcp2.bin"
+    rom_path.write_bytes(bytes(buf))
+    session = RomSession(rom_def, bytes(buf), source_path=rom_path)
+    ctrl = DashboardController(settings_path=tmp_path / "s2.json")
+    bridge = HeadlessWorkbenchBridge(
+        ctrl, rom_session=session, rom_tracker=RomLiveTracker(session), artifacts_dir=tmp_path / "a2"
+    )
+    server = DashboardMcpServer(
+        bridge, auth=AuthStore(config_dir=tmp_path / "c2"), port=0, write_runtime_file=False, auto_register_repo_proxies=False
+    )
+
+    # read_rom_table returns structured bits for BitwiseSwitch.
+    bw_read = _tool_json(server, "read_rom_table", {"table_id": "bw_t"})
+    assert bw_read["bits"] == {"b0": True, "b7": True}
+
+    # dry_run rejects read-only scaling and negative interpolate_axis indices.
+    ro_err = _call_tool(
+        server,
+        "edit_rom_cells",
+        {
+            "table_id": "ro_t",
+            "op": "fill",
+            "cells": [[0, 0]],
+            "value": 5.0,
+            "expected_revision": session.revision,
+            "rationale": "test",
+            "dry_run": True,
+        },
+    )
+    assert ro_err["isError"] is True
+    assert "read-only" in ro_err["content"][0]["text"].lower()
+
+    neg_ax_err = _call_tool(
+        server,
+        "edit_rom_cells",
+        {
+            "table_id": "ro_t",
+            "op": "interpolate_axis",
+            "axis": "x",
+            "indices": [-1, 1, 2],
+            "expected_revision": session.revision,
+            "rationale": "test",
+            "dry_run": True,
+        },
+    )
+    assert neg_ax_err["isError"] is True
+    assert session.read_axis_values("ro_t", "x") == [10.0, 20.0, 30.0, 100.0]
+
+    # export_rom_bin preserves dotted stem and rejects directory targets.
+    dotted = _tool_json(
+        server, "export_rom_bin", {"output_path": str(tmp_path / "my.tune.v2")}
+    )
+    assert dotted["filename"] == "my.tune.v2.bin"
+    dir_err = _call_tool(
+        server, "export_rom_bin", {"output_path": str(tmp_path), "overwrite": True}
+    )
+    assert dir_err["isError"] is True
+
+    # Unknown table_id in rom_history_action returns clean error (not internal_error).
+    unk_err = _call_tool(
+        server, "rom_history_action", {"action": "revert_table", "table_id": "nope"}
+    )
+    assert unk_err["isError"] is True
+    assert "not_found" in unk_err["content"][0]["text"]

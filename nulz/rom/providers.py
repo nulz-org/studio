@@ -61,17 +61,18 @@ class NativeJsonProvider:
             try:
                 with zipfile.ZipFile(path, "r") as archive:
                     for name in archive.namelist():
+                        norm = name.replace("\\", "/")
                         if (
-                            name.endswith("/")
-                            or name.startswith("__MACOSX/")
-                            or "/__MACOSX/" in name
-                            or Path(name).name.startswith("._")
+                            norm.endswith("/")
+                            or norm.startswith("__MACOSX/")
+                            or "/__MACOSX/" in norm
+                            or Path(norm).name.startswith("._")
                         ):
                             continue
                         if (
-                            name == DEFAULT_PACK_NAME
-                            or name.endswith(f"/{DEFAULT_PACK_NAME}")
-                            or name.endswith(".romdef.json")
+                            norm == DEFAULT_PACK_NAME
+                            or norm.endswith(f"/{DEFAULT_PACK_NAME}")
+                            or norm.endswith(".romdef.json")
                         ):
                             return True
             except (OSError, zipfile.BadZipFile):

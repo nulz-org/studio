@@ -148,7 +148,13 @@ def apply_pclink_math(
     preview = preview_pclink_math(session, table_id, cells, expr_text)
     if not preview:
         return 0
-    updates = {coord: after for coord, (_before, after) in preview.items()}
+    updates = {
+        coord: after
+        for coord, (_before, after) in preview.items()
+        if math.isfinite(after)
+    }
+    if not updates:
+        return 0
     changed = session.write_table_cells(
         table_id, updates, label=f"Math {parsed.raw}"
     )
@@ -197,16 +203,22 @@ def nudge_selection(
 def _numeric_coords(
     session: RomSession, table_id: str, axis: Literal["x", "y"]
 ) -> list[float]:
+    tbl = session.table(table_id)
+    expected_len = tbl.cols if axis == "x" else tbl.rows
     raw_vals = session.read_axis_values(table_id, axis)
+    if len(raw_vals) != expected_len:
+        return [float(i) for i in range(expected_len)]
     try:
         nums = [float(v) for v in raw_vals]
     except (TypeError, ValueError):
-        return [float(i) for i in range(len(raw_vals))]
-    if len(nums) >= 2 and all(math.isfinite(v) for v in nums):
+        return [float(i) for i in range(expected_len)]
+    if len(nums) >= 2 and all(math.isfinite(v) for v in nums) and nums[0] != nums[-1]:
         # Verify monotonic non-degenerate span.
-        if nums[0] != nums[-1]:
+        is_asc = all(nums[i] <= nums[i + 1] for i in range(len(nums) - 1))
+        is_desc = all(nums[i] >= nums[i + 1] for i in range(len(nums) - 1))
+        if is_asc or is_desc:
             return nums
-    return [float(i) for i in range(len(raw_vals))]
+    return [float(i) for i in range(expected_len)]
 
 
 def interpolate_horizontal(
@@ -441,17 +453,31 @@ def interpolate_axis(
     indices: Iterable[int],
 ) -> bool:
     """Linearly interpolate ROM axis breakpoints between the first and last index."""
-    idx_sorted = sorted(set(indices))
+    raw_indices = list(indices)
+    for item in raw_indices:
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise TypeError(f"axis index must be an integer, got {item!r}")
+    idx_sorted = sorted(set(raw_indices))
     if len(idx_sorted) < 3:
         return False
     values = session.read_axis_values(table_id, axis)
     i0, i1 = idx_sorted[0], idx_sorted[-1]
+    if i0 < 0 or i1 >= len(values):
+        raise IndexError(
+            f"axis indices [{i0}..{i1}] out of range 0..{len(values) - 1}"
+        )
     v0 = float(values[i0])
     v1 = float(values[i1])
+    if not (math.isfinite(v0) and math.isfinite(v1)):
+        return False
     updates: dict[int, float] = {}
     for idx in idx_sorted[1:-1]:
         t = (idx - i0) / (i1 - i0)
-        updates[idx] = v0 + t * (v1 - v0)
+        val = v0 + t * (v1 - v0)
+        if math.isfinite(val):
+            updates[idx] = val
+    if not updates:
+        return False
     return session.write_axis_values(
         table_id, axis, updates, label=f"Interpolate {axis.upper()} axis"
     )
@@ -490,10 +516,21 @@ def paste_selection_tsv(
     """Paste tab/comma/whitespace-separated numeric values starting at ``anchor``."""
     tbl = session.table(table_id)
     base_r, base_c = anchor
-    lines = [line for line in tsv_text.splitlines() if line.strip()]
+    raw_lines = tsv_text.splitlines()
+    while raw_lines and not raw_lines[0].strip():
+        raw_lines.pop(0)
+    while raw_lines and not raw_lines[-1].strip():
+        raw_lines.pop()
     updates: dict[tuple[int, int], float] = {}
-    for dr, line in enumerate(lines):
-        tokens = line.split("\t") if "\t" in line else re.split(r"[,\s]+", line.strip())
+    for dr, line in enumerate(raw_lines):
+        if not line.strip():
+            continue
+        if "\t" in line:
+            tokens = line.split("\t")
+        elif "," in line:
+            tokens = line.split(",")
+        else:
+            tokens = line.strip().split()
         for dc, token in enumerate(tokens):
             tok = token.strip()
             if not tok or tok == "--":
@@ -607,6 +644,13 @@ def compute_diff_summary(
     cur_len = len(session.working)
     base_len = len(base_buf)
     summaries: list[TableDiffSummary] = []
+    from tools.can_dashboard.rom.engine import (
+        _UNSIGNED_SPEC,
+        _table_effective_bit_mask,
+        _unpack_scalar,
+    )
+    import struct as _struct
+
     for tbl in session.definition.tables:
         byte_len = tbl.byte_length
         valid_addrs = [
@@ -616,12 +660,22 @@ def compute_diff_summary(
         ]
         if not valid_addrs:
             continue
+        eff_mask = _table_effective_bit_mask(tbl)
         if tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist":
-            if any(
-                session.working[addr : addr + byte_len]
-                != base_buf[addr : addr + byte_len]
-                for addr in valid_addrs
-            ):
+            if eff_mask is not None:
+                u_fmt = _UNSIGNED_SPEC[(tbl.element_width, tbl.endian)]
+                differs_any = any(
+                    (int(_struct.unpack_from(u_fmt, session.working, addr)[0]) & eff_mask)
+                    != (int(_struct.unpack_from(u_fmt, base_buf, addr)[0]) & eff_mask)
+                    for addr in valid_addrs
+                )
+            else:
+                differs_any = any(
+                    session.working[addr : addr + byte_len]
+                    != base_buf[addr : addr + byte_len]
+                    for addr in valid_addrs
+                )
+            if differs_any:
                 summaries.append(
                     TableDiffSummary(
                         table_id=tbl.id,
@@ -644,8 +698,7 @@ def compute_diff_summary(
         ):
             continue
 
-        cur_mat = session.read_table_matrix(tbl.id, source="current")
-        base_mat = session.read_table_matrix(tbl.id, source=against)
+        scaling = session.active_scaling(tbl.id)
         deltas: list[float] = []
         changed_coords: set[tuple[int, int]] = set()
         total = tbl.rows * tbl.cols
@@ -653,28 +706,36 @@ def compute_diff_summary(
         for r in range(tbl.rows):
             for c in range(tbl.cols):
                 idx = tbl.storage_index(r, c)
-                differs = False
+                diff_addr: int | None = None
                 for addr in valid_addrs:
                     off = addr + idx * width
                     if tbl.bit_mask is not None:
-                        from tools.can_dashboard.rom.engine import _unpack_scalar
-
                         if _unpack_scalar(
                             session.working, off, tbl.storage_type, tbl.endian, tbl.bit_mask
                         ) != _unpack_scalar(
                             base_buf, off, tbl.storage_type, tbl.endian, tbl.bit_mask
                         ):
-                            differs = True
+                            diff_addr = addr
                             break
                     else:
                         if session.working[off : off + width] != base_buf[off : off + width]:
-                            differs = True
+                            diff_addr = addr
                             break
-                if differs:
+                if diff_addr is not None:
                     changed_coords.add((r, c))
-                    d = cur_mat[r][c] - base_mat[r][c]
-                    if math.isfinite(d):
-                        deltas.append(d)
+                    off = diff_addr + idx * width
+                    try:
+                        cur_raw = _unpack_scalar(
+                            session.working, off, tbl.storage_type, tbl.endian, tbl.bit_mask
+                        )
+                        base_raw = _unpack_scalar(
+                            base_buf, off, tbl.storage_type, tbl.endian, tbl.bit_mask
+                        )
+                        d = scaling.raw_to_eng(cur_raw) - scaling.raw_to_eng(base_raw)
+                        if math.isfinite(d):
+                            deltas.append(d)
+                    except (ZeroDivisionError, ValueError, OverflowError, IndexError):
+                        pass
         if changed_coords:
             summaries.append(
                 TableDiffSummary(

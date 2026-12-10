@@ -67,7 +67,9 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
         return self.server.owner  # type: ignore[attr-defined]
 
     def _send_json(self, status: int, body: Any, *, extra_headers: dict[str, str] | None = None) -> None:
-        raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        raw = json.dumps(
+            body, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))

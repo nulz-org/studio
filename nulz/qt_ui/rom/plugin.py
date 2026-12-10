@@ -197,8 +197,13 @@ class RomWorkbenchPlugin:
         elif not sources_configured:
             saved_defs = window.controller.settings.last_defs_path.strip()
             candidates: list[Path] = []
-            if saved_defs and Path(saved_defs).expanduser().exists():
-                candidates.append(Path(saved_defs).expanduser())
+            if saved_defs and "\x00" not in saved_defs:
+                try:
+                    saved_defs_p = Path(saved_defs).expanduser()
+                    if saved_defs_p.exists():
+                        candidates.append(saved_defs_p)
+                except (OSError, ValueError):
+                    pass
             default_pack = default_definition_pack_path()
             if default_pack is not None and default_pack not in candidates:
                 candidates.append(default_pack)
@@ -211,9 +216,16 @@ class RomWorkbenchPlugin:
         # Auto-load the last opened ROM image on startup when definitions are ready.
         smoke = bool(getattr(window.plan, "smoke_test", False))
         saved_rom = window.controller.settings.last_rom_path.strip()
-        if not smoke and self.pack is not None and saved_rom and Path(saved_rom).is_file():
+        if not smoke and self.pack is not None and saved_rom and "\x00" not in saved_rom:
             try:
-                self.open_rom(Path(saved_rom), persist=False, reveal_dock=False)
+                saved_rom_p = Path(saved_rom).expanduser()
+                if saved_rom_p.is_file():
+                    self.open_rom(
+                        saved_rom_p,
+                        persist=False,
+                        reveal_dock=False,
+                        interactive=False,
+                    )
             except Exception:
                 pass
         self._refresh_chrome()
@@ -551,13 +563,15 @@ class RomWorkbenchPlugin:
         *,
         persist: bool = True,
         reveal_dock: bool = True,
+        interactive: bool = True,
     ) -> RomSession:
         if self.pack is None:
             raise ValueError(
                 "Load a ROM definition pack (.xml, .json, or .zip) via Definition Manager first."
             )
-        resolved = Path(path).resolve()
+        resolved = Path(path).expanduser().resolve()
         self.session = RomSession.open_image(resolved, self.pack)
+        self._compare_view = "current"
         if persist:
             self.window.controller.store_settings(last_rom_path=str(resolved))
             self.window.controller.flush_settings()
@@ -578,7 +592,7 @@ class RomWorkbenchPlugin:
                 f"Warning: {len(mismatches)} mirrored copy mismatch(es) in "
                 f"{self.session.definition.rom_id.xmlid}"
             )
-            if reveal_dock:
+            if interactive and reveal_dock:
                 summary = "\n".join(f"- {item.describe()}" for item in mismatches[:6])
                 if len(mismatches) > 6:
                     summary += f"\n... and {len(mismatches) - 6} more"
@@ -619,6 +633,7 @@ class RomWorkbenchPlugin:
     def clear_compare(self) -> None:
         if self.session is not None:
             self.session.clear_compare()
+            self._compare_view = "current"
             self._refresh_chrome()
 
     def export_rom(self, path: Path | str) -> Path:
@@ -967,6 +982,21 @@ class RomWorkbenchPlugin:
                                 options=new_opts,
                             )
                             changed = True
+                        elif cur_tid:
+                            new_opts = dict(w.options)
+                            new_opts["table_id"] = ""
+                            w = WidgetSpec(
+                                id=w.id,
+                                type=w.type,
+                                title="ROM Table",
+                                ids=w.ids,
+                                x=w.x,
+                                y=w.y,
+                                w=w.w,
+                                h=w.h,
+                                options=new_opts,
+                            )
+                            changed = True
                     elif cur_tid in valid_ids:
                         self.tracker.watch_table(cur_tid)
                 new_widgets.append(w)
@@ -1103,7 +1133,10 @@ class RomWorkbenchPlugin:
     def _on_table_dropped(self, payload: bytes, col: int, row: int) -> None:
         table_id = payload.decode("utf-8", "ignore").strip()
         if table_id:
-            self.open_table_widget(table_id, col=col, row=row, force_new=True)
+            try:
+                self.open_table_widget(table_id, col=col, row=row, force_new=True)
+            except KeyError:
+                pass
 
     def undo_edit(self) -> None:
         if self.session is not None and self.session.undo() is not None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -121,35 +122,57 @@ class PclinkMathDialog(QDialog):
         elif self._cells:
             r0, c0 = self._cells[0]
             scaling = session.active_scaling(table_id)
-            self.expr_input.setText(scaling.format_value(session.read_cell(table_id, r0, c0)))
-            self.expr_input.selectAll()
+            try:
+                cur_val = session.read_cell(table_id, r0, c0)
+            except (ValueError, IndexError):
+                cur_val = math.nan
+            formatted = scaling.format_value(cur_val)
+            if formatted != "--":
+                # Prefix negative values with '=' so Enter assigns rather than subtracts.
+                prefill = f"={formatted}" if formatted.startswith("-") else formatted
+                self.expr_input.setText(prefill)
+                self.expr_input.selectAll()
 
     def _update_preview(self) -> None:
         text = self.expr_input.text().strip()
         self.preview_table.setRowCount(0)
+        scaling = self._session.active_scaling(self._table_id)
+        if not scaling.is_writable:
+            self.status_label.setText(
+                f"Read-only scaling ({scaling.units}): no inverse expression (to_byte/to_raw)."
+            )
+            self._ok_btn.setEnabled(False)
+            return
         if not text:
             self.status_label.setText("Enter an expression to preview changes.")
             self._ok_btn.setEnabled(False)
             return
         try:
             preview = preview_pclink_math(self._session, self._table_id, self._cells, text)
-        except (ValueError, ZeroDivisionError) as exc:
+        except (ValueError, ZeroDivisionError, IndexError) as exc:
             self.status_label.setText(f"Invalid expression: {exc}")
             self._ok_btn.setEnabled(False)
             return
-        scaling = self._session.active_scaling(self._table_id)
         items = list(preview.items())
+        finite_count = sum(1 for _coord, (_b, a) in items if math.isfinite(a))
         shown = items[:64]
         self.preview_table.setRowCount(len(shown))
         for idx, ((r, c), (before, after)) in enumerate(shown):
             delta = after - before
+            delta_txt = f"{delta:+g}" if math.isfinite(delta) else "--"
             self.preview_table.setItem(idx, 0, QTableWidgetItem(f"R{r}, C{c}"))
             self.preview_table.setItem(idx, 1, QTableWidgetItem(scaling.format_value(before)))
             self.preview_table.setItem(idx, 2, QTableWidgetItem(scaling.format_value(after)))
-            self.preview_table.setItem(idx, 3, QTableWidgetItem(f"{delta:+g}"))
+            self.preview_table.setItem(idx, 3, QTableWidgetItem(delta_txt))
         extra = f" (showing first {len(shown)} of {len(items)})" if len(items) > len(shown) else ""
-        self.status_label.setText(f"Will update {len(items)} cell(s){extra}.")
-        self._ok_btn.setEnabled(bool(items))
+        if finite_count == 0:
+            self.status_label.setText("Expression produces no finite updates.")
+            self._ok_btn.setEnabled(False)
+            return
+        skipped = len(items) - finite_count
+        skip_note = f" ({skipped} non-finite skipped)" if skipped else ""
+        self.status_label.setText(f"Will update {finite_count} cell(s){skip_note}{extra}.")
+        self._ok_btn.setEnabled(True)
 
     def _apply_and_accept(self) -> None:
         text = self.expr_input.text().strip()
@@ -157,7 +180,7 @@ class PclinkMathDialog(QDialog):
             self.applied_count = apply_pclink_math(
                 self._session, self._table_id, self._cells, text
             )
-        except (ValueError, ZeroDivisionError) as exc:
+        except (ValueError, ZeroDivisionError, IndexError) as exc:
             QMessageBox.warning(self, "Invalid Expression", str(exc))
             return
         self.accept()
@@ -298,12 +321,17 @@ class AxisSetupDialog(QDialog):
         for axis_label, ax in (("X", self._tbl.x_axis), ("Y", self._tbl.y_axis)):
             if ax is None or ax.address is None or not ax.is_editable:
                 continue
+            ax_addrs = set(ax.all_addresses)
             others: list[str] = []
             for other in self._session.definition.tables:
                 if other.id == self._tbl.id:
                     continue
-                if (other.x_axis is not None and other.x_axis.address == ax.address) or (
-                    other.y_axis is not None and other.y_axis.address == ax.address
+                if (
+                    other.x_axis is not None
+                    and bool(ax_addrs & set(other.x_axis.all_addresses))
+                ) or (
+                    other.y_axis is not None
+                    and bool(ax_addrs & set(other.y_axis.all_addresses))
                 ):
                     others.append(other.name)
                     unique_others.add(other.id)
@@ -392,7 +420,7 @@ class AxisSetupDialog(QDialog):
             table.setItem(idx, 1, val_item)
         vbox.addWidget(table, 1)
 
-        if ax.is_editable:
+        if ax.is_editable and ax_scaling.is_writable:
             self._editable_tables.append((axis, table))
             interp_btn = QPushButton("Interpolate Selected", box)
             interp_btn.setEnabled(False)
@@ -402,7 +430,12 @@ class AxisSetupDialog(QDialog):
             self._interp_buttons.append(interp_btn)
             vbox.addWidget(interp_btn)
         else:
-            note = QLabel("Static read-only axis", box)
+            note_text = (
+                "Read-only scaling (no inverse expression)"
+                if ax.is_editable and not ax_scaling.is_writable
+                else "Static read-only axis"
+            )
+            note = QLabel(note_text, box)
             note.setProperty("role", "muted")
             vbox.addWidget(note)
 
@@ -430,7 +463,74 @@ class AxisSetupDialog(QDialog):
     def _save_and_accept(self) -> None:
         from tools.can_dashboard.rom.ops import _parse_numeric_token
 
-        # Commit channel bindings and tracking options.
+        # 1. Validate ALL modified editable ROM axis rows before committing anything.
+        pending_axis_writes: list[tuple[str, dict[int, float]]] = []
+        if self.unlock_edit_check.isChecked():
+            initial_map = getattr(self, "_initial_axis_texts", {})
+            for axis, table in (("x", self.x_table), ("y", self.y_table)):
+                if table is None:
+                    continue
+                ax = self._tbl.x_axis if axis == "x" else self._tbl.y_axis
+                if ax is None or not ax.is_editable:
+                    continue
+                ax_scaling = self._session.active_axis_scaling(self._table_id, axis)  # type: ignore[arg-type]
+                updates: dict[int, float] = {}
+                for r in range(table.rowCount()):
+                    item = table.item(r, 1)
+                    if item is None:
+                        continue
+                    cur_txt = item.text().strip()
+                    if cur_txt == initial_map.get((axis, r), "").strip():
+                        continue
+                    try:
+                        val = _parse_numeric_token(cur_txt)
+                    except ValueError:
+                        QMessageBox.warning(
+                            self,
+                            "Invalid Breakpoint",
+                            f"{axis.upper()} axis row {r} has invalid numeric value {item.text()!r}.",
+                        )
+                        return
+                    if not ax_scaling.is_writable:
+                        QMessageBox.warning(
+                            self,
+                            "Read-Only Axis Scaling",
+                            f"{axis.upper()} axis scaling ({ax_scaling.units}) has no inverse expression.",
+                        )
+                        return
+                    try:
+                        raw_check = ax_scaling.eng_to_raw(val)
+                        if not math.isfinite(raw_check):
+                            raise ValueError("non-finite raw value")
+                    except (ValueError, ZeroDivisionError, OverflowError) as exc:
+                        QMessageBox.warning(
+                            self,
+                            "Invalid Breakpoint",
+                            f"{axis.upper()} axis row {r} cannot be encoded: {exc}",
+                        )
+                        return
+                    updates[r] = val
+                if updates:
+                    pending_axis_writes.append((axis, updates))
+
+        # 2. Commit axis writes (all pre-validated), rolling back nothing partially.
+        for axis, updates in pending_axis_writes:
+            try:
+                self._session.write_axis_values(
+                    self._table_id,
+                    axis,  # type: ignore[arg-type]
+                    updates,
+                    label=f"Edit {axis.upper()} axis ({self._tbl.name})",
+                )
+            except (ValueError, ZeroDivisionError, IndexError, OverflowError) as exc:
+                QMessageBox.warning(
+                    self,
+                    "Axis Write Failed",
+                    str(exc),
+                )
+                return
+
+        # 3. Commit channel bindings and tracking options only after axis writes succeed.
         self._tracker.set_binding(
             self._table_id,
             x_channel=self.x_combo.currentData(),
@@ -443,47 +543,6 @@ class AxisSetupDialog(QDialog):
         hit_mode = self.hit_mode_combo.currentData()
         if hit_mode in ("cadence", "on_entry"):
             self._tracker.set_hit_mode(hit_mode)
-        # Commit only modified editable ROM axis rows so untouched float/NaN rows stay intact.
-        if self.unlock_edit_check.isChecked():
-            initial_map = getattr(self, "_initial_axis_texts", {})
-            for axis, table in (("x", self.x_table), ("y", self.y_table)):
-                if table is None:
-                    continue
-                ax = self._tbl.x_axis if axis == "x" else self._tbl.y_axis
-                if ax is None or not ax.is_editable:
-                    continue
-                updates: dict[int, float] = {}
-                for r in range(table.rowCount()):
-                    item = table.item(r, 1)
-                    if item is None:
-                        continue
-                    cur_txt = item.text().strip()
-                    if cur_txt == initial_map.get((axis, r), "").strip():
-                        continue
-                    try:
-                        updates[r] = _parse_numeric_token(cur_txt)
-                    except ValueError:
-                        QMessageBox.warning(
-                            self,
-                            "Invalid Breakpoint",
-                            f"{axis.upper()} axis row {r} has invalid numeric value {item.text()!r}.",
-                        )
-                        return
-                if updates:
-                    try:
-                        self._session.write_axis_values(
-                            self._table_id,
-                            axis,  # type: ignore[arg-type]
-                            updates,
-                            label=f"Edit {axis.upper()} axis ({self._tbl.name})",
-                        )
-                    except (ValueError, ZeroDivisionError, IndexError) as exc:
-                        QMessageBox.warning(
-                            self,
-                            "Axis Write Failed",
-                            str(exc),
-                        )
-                        return
         self.accept()
 
 
@@ -583,6 +642,11 @@ class RomDiffSummaryDialog(QDialog):
         self.summary_label.setText(
             f"{len(self._rows)} modified table(s) · {total_cells} cell(s)"
         )
+        stock_mod_tables = sum(
+            1 for cnt in self._session.modified_table_counts().values() if cnt > 0
+        )
+        self.revert_all_btn.setEnabled(stock_mod_tables > 0)
+        self.revert_table_btn.setEnabled(stock_mod_tables > 0)
 
     def _selected_summary(self) -> TableDiffSummary | None:
         row = self.table.currentRow()
@@ -606,11 +670,16 @@ class RomDiffSummaryDialog(QDialog):
             self.refresh()
 
     def _revert_all(self) -> None:
-        if len(self._rows) > 1:
+        stock_mod_tables = sum(
+            1 for cnt in self._session.modified_table_counts().values() if cnt > 0
+        )
+        if stock_mod_tables == 0:
+            return
+        if stock_mod_tables > 1:
             ans = QMessageBox.question(
                 self,
                 "Revert All Tables",
-                f"Revert all {len(self._rows)} modified table(s) to stock?",
+                f"Revert all {stock_mod_tables} modified table(s) to stock?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -841,17 +910,24 @@ class RomInfoDialog(QDialog):
         self.cs_table.setHorizontalHeaderLabels(
             ["Domain", "Field", "Stored", "Calculated", "Status"]
         )
-        if recalculated:
-            from tools.can_dashboard.rom.checksums import verify_checksums
+        from tools.can_dashboard.rom.checksums import ChecksumError, verify_checksums
 
-            exported = self._session.export_bytes(
-                recalculate_checksums=True, verify_mirrors=False
-            )
-            report = verify_checksums(exported, layout)
-            mode = "Export preview (recalculated)"
-        else:
-            report = self._session.verify_checksums()
-            mode = "Working buffer (before export recalculation)"
+        try:
+            if recalculated:
+                exported = self._session.export_bytes(
+                    recalculate_checksums=True, verify_mirrors=False
+                )
+                report = verify_checksums(exported, layout)
+                mode = "Export preview (recalculated)"
+            else:
+                report = self._session.verify_checksums()
+                mode = "Working buffer (before export recalculation)"
+        except ChecksumError as exc:
+            self.cs_status.setText(f"Checksum verification error: {exc}")
+            self.cs_table.setRowCount(0)
+            if hasattr(self, "verify_btn"):
+                self.verify_btn.setEnabled(False)
+            return
         assert report is not None
         verdict = "VALID" if report.valid else f"{len(report.mismatches)} domain(s) will be updated on export"
         self.cs_status.setText(f"{mode} · layout={report.layout_key} · {verdict}")

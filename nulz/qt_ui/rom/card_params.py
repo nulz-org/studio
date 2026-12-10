@@ -337,7 +337,7 @@ class RomParamsWidgetCard(WidgetCardBase):
                 first_tbl = tables[0]
             is_collapsed = (
                 (category in self._collapsed)
-                and not (query or mod_only or self._category_filter)
+                and not (query or mod_only)
             )
             sec_wrap = QFrame(self._container)
             sec_wrap.setObjectName("ParamSecHeader")
@@ -581,7 +581,10 @@ class RomParamsWidgetCard(WidgetCardBase):
             top_line.addWidget(name_wrap, 1)
             vbox_row.addLayout(top_line)
 
-            state_map = session.read_bitwise_state(tbl.id)
+            try:
+                state_map = session.read_bitwise_state(tbl.id)
+            except (ValueError, IndexError, KeyError):
+                state_map = {}
             bit_checks: list[tuple[str, QCheckBox]] = []
             for bit in tbl.bits:
                 chk = QCheckBox(bit.name, row_widget)
@@ -609,7 +612,10 @@ class RomParamsWidgetCard(WidgetCardBase):
             hbox.addWidget(name_wrap, 1)
 
             if tbl.is_switch and tbl.states and len(tbl.states) == 2 and all(len(st.name) <= 9 for st in tbl.states):
-                cur_name, _raw = session.read_switch_state(tbl.id)
+                try:
+                    cur_name, _raw = session.read_switch_state(tbl.id)
+                except (ValueError, IndexError, KeyError):
+                    cur_name = None
                 seg_box = QHBoxLayout()
                 seg_box.setSpacing(2)
                 seg_btns: list[tuple[str, bool, QPushButton]] = []
@@ -640,7 +646,10 @@ class RomParamsWidgetCard(WidgetCardBase):
                 combo.setMinimumWidth(118)
                 combo.setMaximumWidth(165)
                 combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContentsOnFirstShow)
-                cur_name, cur_raw = session.read_switch_state(tbl.id)
+                try:
+                    cur_name, cur_raw = session.read_switch_state(tbl.id)
+                except (ValueError, IndexError, KeyError):
+                    cur_name, cur_raw = None, b""
                 if cur_name is None:
                     combo.addItem(f"(unknown: {cur_raw.hex(' ').upper()})", None)
                 for st in tbl.states:
@@ -661,7 +670,10 @@ class RomParamsWidgetCard(WidgetCardBase):
                 row_ref["kind"] = "switch_combo"
                 row_ref["combo"] = combo
             elif tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist":
-                raw_hex = session.read_table_raw_bytes(tbl.id).hex(" ").upper()
+                try:
+                    raw_hex = session.read_table_raw_bytes(tbl.id).hex(" ").upper()
+                except (ValueError, IndexError, KeyError):
+                    raw_hex = ""
                 raw_lbl = QLabel(raw_hex or "--", row_widget)
                 raw_lbl.setStyleSheet(
                     f"color: {t.muted}; font-family: {MONO_CSS}; font-size: 10px; border: none; background: transparent;"
@@ -672,11 +684,19 @@ class RomParamsWidgetCard(WidgetCardBase):
                 row_ref["raw_lbl"] = raw_lbl
             else:
                 scaling = session.active_scaling(tbl.id)
-                val = session.read_cell(tbl.id, 0, 0)
+                try:
+                    val = session.read_cell(tbl.id, 0, 0)
+                except (ValueError, IndexError, KeyError):
+                    val = math.nan
                 edit = _ScalarParamEdit(scaling.format_value(val), row_widget)
                 edit.setAlignment(Qt.AlignmentFlag.AlignRight)
                 edit.setFixedSize(84, 22)
-                edit.setToolTip("Enter value or math expression (=V, +V, -V, *V, /V, +V%, -V%)")
+                edit.setReadOnly(not scaling.is_writable)
+                edit.setToolTip(
+                    "Read-only scaling (no inverse expression)"
+                    if not scaling.is_writable
+                    else "Enter value (-10, 42) or math (=V, +V, - V, *V, /V, +V%, -V%)"
+                )
                 edit.setStyleSheet(self._scalar_edit_style(is_modified))
                 edit.focused.connect(lambda tb=tbl: self._set_inspector(tb))
                 edit.step_requested.connect(
@@ -685,9 +705,7 @@ class RomParamsWidgetCard(WidgetCardBase):
                     )
                 )
                 edit.revert_text_requested.connect(
-                    lambda tid=tbl.id, ed=edit: self._reset_scalar_text(
-                        tid, ed, session.active_scaling(tid)
-                    )
+                    lambda tid=tbl.id, ed=edit: self._reset_scalar_text(tid, ed)
                 )
                 edit.focus_step_requested.connect(
                     lambda delta, idx=focus_idx: self._jump_focus(idx, delta)
@@ -695,7 +713,7 @@ class RomParamsWidgetCard(WidgetCardBase):
                 edit.editingFinished.connect(
                     lambda tid=tbl.id, ed=edit, tb=tbl: (
                         self._set_inspector(tb),
-                        self._commit_scalar(tid, ed, session.active_scaling(tid)),
+                        self._commit_scalar(tid, ed),
                     )
                 )
                 primary_ctrl = edit
@@ -739,60 +757,64 @@ class RomParamsWidgetCard(WidgetCardBase):
                 ref["name_lbl"].setStyleSheet(self._name_lbl_style(is_mod))
                 ref["rev_btn"].setVisible(is_mod)
             kind = ref.get("kind")
-            if kind == "scalar":
-                edit: QLineEdit = ref["edit"]
-                scaling = session.active_scaling(tid)
-                ref["scaling"] = scaling
-                unit_lbl = ref.get("unit_lbl")
-                if unit_lbl is not None:
-                    if unit_lbl.text() != scaling.units:
-                        unit_lbl.setText(scaling.units)
-                    unit_lbl.setVisible(bool(scaling.units))
-                txt = scaling.format_value(session.read_cell(tid, 0, 0))
-                if edit.text() != txt:
-                    edit.blockSignals(True)
-                    edit.setText(txt)
-                    edit.blockSignals(False)
-                edit.setStyleSheet(self._scalar_edit_style(is_mod))
-            elif kind == "bitwise":
-                state_map = session.read_bitwise_state(tid)
-                for bname, chk in ref["checks"]:
-                    want = state_map.get(bname, False)
-                    if chk.isChecked() != want:
-                        chk.blockSignals(True)
-                        chk.setChecked(want)
-                        chk.blockSignals(False)
-            elif kind == "switch_seg":
-                cur_name, _raw = session.read_switch_state(tid)
-                for sname, is_on, btn in ref["buttons"]:
-                    btn.setStyleSheet(self._switch_btn_style(sname == cur_name, is_on))
-            elif kind == "switch_combo":
-                combo: QComboBox = ref["combo"]
-                cur_name, cur_raw = session.read_switch_state(tid)
-                combo.blockSignals(True)
-                try:
-                    unk_idx = combo.findData(None)
-                    if cur_name is not None:
-                        if unk_idx >= 0:
-                            combo.removeItem(unk_idx)
-                        idx = combo.findData(cur_name)
-                        if idx >= 0 and combo.currentIndex() != idx:
-                            combo.setCurrentIndex(idx)
-                    else:
-                        unk_txt = f"(unknown: {cur_raw.hex(' ').upper()})"
-                        if unk_idx < 0:
-                            combo.insertItem(0, unk_txt, None)
-                            unk_idx = 0
+            try:
+                if kind == "scalar":
+                    edit: QLineEdit = ref["edit"]
+                    scaling = session.active_scaling(tid)
+                    ref["scaling"] = scaling
+                    edit.setReadOnly(not scaling.is_writable)
+                    unit_lbl = ref.get("unit_lbl")
+                    if unit_lbl is not None:
+                        if unit_lbl.text() != scaling.units:
+                            unit_lbl.setText(scaling.units)
+                        unit_lbl.setVisible(bool(scaling.units))
+                    txt = scaling.format_value(session.read_cell(tid, 0, 0))
+                    if edit.text() != txt:
+                        edit.blockSignals(True)
+                        edit.setText(txt)
+                        edit.blockSignals(False)
+                    edit.setStyleSheet(self._scalar_edit_style(is_mod))
+                elif kind == "bitwise":
+                    state_map = session.read_bitwise_state(tid)
+                    for bname, chk in ref["checks"]:
+                        want = state_map.get(bname, False)
+                        if chk.isChecked() != want:
+                            chk.blockSignals(True)
+                            chk.setChecked(want)
+                            chk.blockSignals(False)
+                elif kind == "switch_seg":
+                    cur_name, _raw = session.read_switch_state(tid)
+                    for sname, is_on, btn in ref["buttons"]:
+                        btn.setStyleSheet(self._switch_btn_style(sname == cur_name, is_on))
+                elif kind == "switch_combo":
+                    combo: QComboBox = ref["combo"]
+                    cur_name, cur_raw = session.read_switch_state(tid)
+                    combo.blockSignals(True)
+                    try:
+                        unk_idx = combo.findData(None)
+                        if cur_name is not None:
+                            if unk_idx >= 0:
+                                combo.removeItem(unk_idx)
+                            idx = combo.findData(cur_name)
+                            if idx >= 0 and combo.currentIndex() != idx:
+                                combo.setCurrentIndex(idx)
                         else:
-                            combo.setItemText(unk_idx, unk_txt)
-                        combo.setCurrentIndex(unk_idx)
-                finally:
-                    combo.blockSignals(False)
-            elif kind == "raw_hex":
-                raw_lbl: QLabel = ref["raw_lbl"]
-                raw_lbl.setText(
-                    session.read_table_raw_bytes(tid).hex(" ").upper() or "--"
-                )
+                            unk_txt = f"(unknown: {cur_raw.hex(' ').upper()})"
+                            if unk_idx < 0:
+                                combo.insertItem(0, unk_txt, None)
+                                unk_idx = 0
+                            else:
+                                combo.setItemText(unk_idx, unk_txt)
+                            combo.setCurrentIndex(unk_idx)
+                    finally:
+                        combo.blockSignals(False)
+                elif kind == "raw_hex":
+                    raw_lbl: QLabel = ref["raw_lbl"]
+                    raw_lbl.setText(
+                        session.read_table_raw_bytes(tid).hex(" ").upper() or "--"
+                    )
+            except (KeyError, ValueError, IndexError):
+                pass
 
     def _jump_focus(self, current_idx: int, delta: int) -> None:
         if not self._param_controls:
@@ -804,13 +826,20 @@ class RomParamsWidgetCard(WidgetCardBase):
             ctrl.selectAll()
         self.scroll.ensureWidgetVisible(ctrl)
 
-    def _reset_scalar_text(self, table_id: str, edit: QLineEdit, scaling: ScalingDef) -> None:
+    def _reset_scalar_text(
+        self, table_id: str, edit: QLineEdit, scaling: ScalingDef | None = None
+    ) -> None:
         session = self._get_session()
-        if session is not None:
+        if session is None:
+            return
+        try:
+            eff_scaling = scaling if scaling is not None else session.active_scaling(table_id)
             val = session.read_cell(table_id, 0, 0)
-            edit.blockSignals(True)
-            edit.setText(scaling.format_value(val))
-            edit.blockSignals(False)
+        except (KeyError, ValueError, IndexError):
+            return
+        edit.blockSignals(True)
+        edit.setText(eff_scaling.format_value(val))
+        edit.blockSignals(False)
 
     def _step_scalar(
         self, table_id: str, tbl: TableDef, direction: int, coarse: bool
@@ -818,9 +847,14 @@ class RomParamsWidgetCard(WidgetCardBase):
         session = self._get_session()
         if session is None:
             return
-        scaling = session.active_scaling(table_id)
-        step = scaling.coarse_step() if coarse else scaling.fine_step()
-        cur = session.read_cell(table_id, 0, 0)
+        try:
+            scaling = session.active_scaling(table_id)
+            if not scaling.is_writable:
+                return
+            step = scaling.coarse_step() if coarse else scaling.fine_step()
+            cur = session.read_cell(table_id, 0, 0)
+        except (KeyError, ValueError, IndexError):
+            return
         if not math.isfinite(cur):
             return
         nxt = cur + direction * step
@@ -832,7 +866,7 @@ class RomParamsWidgetCard(WidgetCardBase):
                 {(0, 0): nxt},
                 label="Step parameter",
             )
-        except (ValueError, ZeroDivisionError):
+        except (KeyError, ValueError, ZeroDivisionError, IndexError):
             return
         if changed:
             self._set_inspector(tbl)
@@ -841,7 +875,13 @@ class RomParamsWidgetCard(WidgetCardBase):
 
     def _revert_single_param(self, table_id: str) -> None:
         session = self._get_session()
-        if session is not None and session.revert_table(table_id):
+        if session is None:
+            return
+        try:
+            reverted = session.revert_table(table_id)
+        except (KeyError, ValueError, IndexError):
+            return
+        if reverted:
             try:
                 name = session.table(table_id).name
             except KeyError:
@@ -855,36 +895,65 @@ class RomParamsWidgetCard(WidgetCardBase):
     def _commit_switch(self, table_id: str, state_name: str) -> None:
         session = self._get_session()
         if session is not None and state_name:
-            if session.write_switch_state(table_id, state_name):
+            try:
+                changed = session.write_switch_state(table_id, state_name)
+            except (KeyError, ValueError, IndexError):
+                return
+            if changed:
                 self._on_rom_edited()
                 self.sync_values_in_place(only_table_id=table_id)
 
     def _commit_bit(self, table_id: str, bit_name: str, enabled: bool) -> None:
         session = self._get_session()
         if session is not None:
-            if session.write_bitwise_bit(table_id, bit_name, enabled):
+            try:
+                changed = session.write_bitwise_bit(table_id, bit_name, enabled)
+            except (KeyError, ValueError, IndexError):
+                return
+            if changed:
                 self._on_rom_edited()
                 self.sync_values_in_place(only_table_id=table_id)
 
-    def _commit_scalar(self, table_id: str, edit: QLineEdit, scaling: ScalingDef) -> None:
+    def _commit_scalar(
+        self, table_id: str, edit: QLineEdit, scaling: ScalingDef | None = None
+    ) -> None:
         session = self._get_session()
         if session is None:
             return
+        try:
+            eff_scaling = scaling if scaling is not None else session.active_scaling(table_id)
+            cur_val = session.read_cell(table_id, 0, 0)
+        except (KeyError, ValueError, IndexError):
+            return
+        if not eff_scaling.is_writable:
+            self._reset_scalar_text(table_id, edit, eff_scaling)
+            return
         expr = edit.text().strip()
         if not expr:
-            self._reset_scalar_text(table_id, edit, scaling)
+            self._reset_scalar_text(table_id, edit, eff_scaling)
             return
-        # Support both plain numbers and math formulas (=V, +V, -V, *V, /V, +V%, -V%, %V).
+        # Pressing Enter without changing displayed text must never overwrite rounded/negative values.
+        if expr == eff_scaling.format_value(cur_val):
+            return
+        # Plain negative literals (-10, -5.5, -0x05) assign the negative value instead of subtracting.
+        import re as _re
+
+        if _re.fullmatch(
+            r"-(?:0[xX][0-9a-fA-F]+|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)",
+            expr,
+        ):
+            expr = f"={expr}"
+        # Support both plain numbers and math formulas (=V, +V, - V, *V, /V, +V%, -V%, %V).
         try:
             changed = apply_pclink_math(session, table_id, [(0, 0)], expr)
-        except (ValueError, ZeroDivisionError):
-            self._reset_scalar_text(table_id, edit, scaling)
+        except (KeyError, ValueError, ZeroDivisionError, IndexError):
+            self._reset_scalar_text(table_id, edit, eff_scaling)
             return
         if changed > 0:
             self._on_rom_edited()
             self.sync_values_in_place(only_table_id=table_id)
         else:
-            self._reset_scalar_text(table_id, edit, scaling)
+            self._reset_scalar_text(table_id, edit, eff_scaling)
 
     def refresh(self, ctx: WidgetRenderContext) -> None:
         super().refresh(ctx)

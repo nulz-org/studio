@@ -119,6 +119,39 @@ def normalize_storage_type(raw: str) -> str:
     return mapped
 
 
+def normalize_endian(raw: str | None, *, default: str = "big") -> str:
+    """Normalize endianness names to ``'big'`` or ``'little'``."""
+    if raw is None:
+        return default
+    text = str(raw).strip().lower()
+    if not text:
+        return default
+    if text in ("big", "be", "big-endian"):
+        return "big"
+    if text in ("little", "le", "little-endian"):
+        return "little"
+    raise ValueError(f"unsupported endian: {raw!r}")
+
+
+def parse_hex_bytes(raw: str, *, strict_single_token: bool = False) -> bytes:
+    """Parse space-separated or contiguous hex byte strings (optional ``0x`` prefixes)."""
+    tokens = raw.strip().split()
+    if not tokens:
+        return b""
+    cleaned: list[str] = []
+    for tok in tokens:
+        if tok.lower().startswith("0x"):
+            tok = tok[2:]
+        if not tok:
+            raise ValueError(f"empty hex token in {raw!r}")
+        if len(tok) % 2 == 1:
+            if strict_single_token and len(tokens) == 1 and len(tok) > 1:
+                raise ValueError(f"odd-length hex string: {raw!r}")
+            tok = "0" + tok
+        cleaned.append(tok)
+    return bytes.fromhex("".join(cleaned))
+
+
 def _safe_pow(a: float, b: float) -> float:
     fa = float(a)
     fb = float(b)
@@ -180,6 +213,22 @@ def _bit_invert(a: float) -> float:
     return float(~_to_safe_bit_int(a))
 
 
+def _safe_mod(a: float, b: float) -> float:
+    fa = float(a)
+    fb = float(b)
+    if fb == 0.0:
+        raise ZeroDivisionError("float modulo by zero")
+    return float(math.fmod(fa, fb))
+
+
+def _op_not(v: float) -> float:
+    return 0.0 if float(v) else 1.0
+
+
+def _op_bool(v: Any) -> float:
+    return 1.0 if bool(v) else 0.0
+
+
 def _safe_min(*args: float) -> float:
     return float(min(args))
 
@@ -203,8 +252,8 @@ _SAFE_FUNC_TABLE: dict[str, tuple[str, Callable[..., float], int, int]] = {
     "ceil": ("__fn_ceil", lambda v: float(math.ceil(float(v))), 1, 1),
     "sqrt": ("__fn_sqrt", lambda v: float(math.sqrt(float(v))), 1, 1),
     "exp": ("__fn_exp", _safe_exp, 1, 1),
-    "log": ("__fn_log", lambda v: float(math.log(float(v))), 1, 1),
-    "ln": ("__fn_log", lambda v: float(math.log(float(v))), 1, 1),
+    "log": ("__fn_log10", lambda v: float(math.log10(float(v))), 1, 1),
+    "ln": ("__fn_ln", lambda v: float(math.log(float(v))), 1, 1),
     "log10": ("__fn_log10", lambda v: float(math.log10(float(v))), 1, 1),
     "sin": ("__fn_sin", lambda v: float(math.sin(float(v))), 1, 1),
     "cos": ("__fn_cos", lambda v: float(math.cos(float(v))), 1, 1),
@@ -219,20 +268,26 @@ _SAFE_CONSTANTS: dict[str, float] = {
 _SAFE_ENV: dict[str, Any] = {
     "__builtins__": {},
     "__op_pow": _safe_pow,
+    "__op_mod": _safe_mod,
     "__op_and": _bit_and,
     "__op_or": _bit_or,
     "__op_lshift": _bit_lshift,
     "__op_rshift": _bit_rshift,
     "__op_inv": _bit_invert,
+    "__op_not": _op_not,
+    "__op_bool": _op_bool,
     **{entry[0]: entry[1] for entry in _SAFE_FUNC_TABLE.values()},
 }
+
+_JEP_IF_RE = re.compile(r"\bif\s*\(", re.IGNORECASE)
+_JEP_BANG_RE = re.compile(r"!(?!=)")
 
 
 def _preprocess_jep_expr(expr: str) -> str:
     """Normalize a RomRaider JEP expression string before AST parsing.
 
     In RomRaider/JEP, ``^`` is exponentiation (higher precedence than ``*``/``/``),
-    so translating ``^`` -> ``**`` preserves both semantics and math precedence.
+    ``if(cond, a, b)`` is conditional selection, and ``&&``/``||``/``!`` are logical ops.
     """
     text = (expr or "x").strip()
     if not text:
@@ -243,6 +298,14 @@ def _preprocess_jep_expr(expr: str) -> str:
         )
     if "^" in text:
         text = text.replace("^", "**")
+    if "&&" in text:
+        text = text.replace("&&", " and ")
+    if "||" in text:
+        text = text.replace("||", " or ")
+    if "!" in text:
+        text = _JEP_BANG_RE.sub(" not ", text)
+    if _JEP_IF_RE.search(text):
+        text = _JEP_IF_RE.sub("__jep_if(", text)
     return text
 
 
@@ -286,6 +349,12 @@ def _rewrite_safe_node(node: ast.AST, expr: str) -> ast.expr:
                 args=[operand],
                 keywords=[],
             )
+        if isinstance(node.op, ast.Not):
+            return ast.Call(
+                func=ast.Name(id="__op_not", ctx=ast.Load()),
+                args=[operand],
+                keywords=[],
+            )
         if isinstance(node.op, (ast.UAdd, ast.USub)):
             return ast.UnaryOp(op=node.op, operand=operand)
         raise ValueError(
@@ -296,6 +365,7 @@ def _rewrite_safe_node(node: ast.AST, expr: str) -> ast.expr:
         right = _rewrite_safe_node(node.right, expr)
         op_call_map: dict[type[ast.operator], str] = {
             ast.Pow: "__op_pow",
+            ast.Mod: "__op_mod",
             ast.BitAnd: "__op_and",
             ast.BitOr: "__op_or",
             ast.LShift: "__op_lshift",
@@ -309,11 +379,48 @@ def _rewrite_safe_node(node: ast.AST, expr: str) -> ast.expr:
                 keywords=[],
             )
         if isinstance(
-            node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod)
+            node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv)
         ):
             return ast.BinOp(left=left, op=node.op, right=right)
         raise ValueError(
             f"unsupported binary operator {type(node.op).__name__} in {expr!r}"
+        )
+    if isinstance(node, ast.Compare):
+        allowed_cmp = (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)
+        for op in node.ops:
+            if not isinstance(op, allowed_cmp):
+                raise ValueError(
+                    f"unsupported comparison operator {type(op).__name__} in {expr!r}"
+                )
+        cmp_node = ast.Compare(
+            left=_rewrite_safe_node(node.left, expr),
+            ops=list(node.ops),
+            comparators=[_rewrite_safe_node(c, expr) for c in node.comparators],
+        )
+        return ast.Call(
+            func=ast.Name(id="__op_bool", ctx=ast.Load()),
+            args=[cmp_node],
+            keywords=[],
+        )
+    if isinstance(node, ast.BoolOp):
+        if not isinstance(node.op, (ast.And, ast.Or)):
+            raise ValueError(
+                f"unsupported boolean operator {type(node.op).__name__} in {expr!r}"
+            )
+        bool_node = ast.BoolOp(
+            op=node.op,
+            values=[_rewrite_safe_node(v, expr) for v in node.values],
+        )
+        return ast.Call(
+            func=ast.Name(id="__op_bool", ctx=ast.Load()),
+            args=[bool_node],
+            keywords=[],
+        )
+    if isinstance(node, ast.IfExp):
+        return ast.IfExp(
+            test=_rewrite_safe_node(node.test, expr),
+            body=_rewrite_safe_node(node.body, expr),
+            orelse=_rewrite_safe_node(node.orelse, expr),
         )
     if isinstance(node, ast.Call):
         if node.keywords:
@@ -325,6 +432,16 @@ def _rewrite_safe_node(node: ast.AST, expr: str) -> ast.expr:
                 f"only direct function calls are allowed in scaling expression {expr!r}"
             )
         fname = node.func.id.lower()
+        if fname == "__jep_if":
+            if len(node.args) != 3:
+                raise ValueError(
+                    f"function 'if' expects 3 arguments, got {len(node.args)} in {expr!r}"
+                )
+            return ast.IfExp(
+                test=_rewrite_safe_node(node.args[0], expr),
+                body=_rewrite_safe_node(node.args[1], expr),
+                orelse=_rewrite_safe_node(node.args[2], expr),
+            )
         spec = _SAFE_FUNC_TABLE.get(fname)
         if spec is None:
             raise ValueError(
@@ -395,10 +512,12 @@ def eval_scaling_expr(expr: str, x: float) -> float:
     return float(_compile_callable(expr)(fx))
 
 
-_FORMAT_FRAC_RE = re.compile(r"[0#]+")
+_DECIMAL_FRAC_RE = re.compile(r"[0#,]*\.([0#]+)")
 _PRINTF_FLOAT_RE = re.compile(r"^%[#0\-+ ]*\d*(?:\.(\d+))?[fFgGeE]$")
-_PRINTF_HEX_RE = re.compile(r"^%[#0\-+ ]*(\d*)([xX])$")
+_PRINTF_HEX_RE = re.compile(r"^%[#0\-+ ]*(\d*)(?:\.(\d+))?([xX])$")
 _PREFIX_HEX_RE = re.compile(r"^0[xX]([0#]+)$")
+MAX_FORMAT_DECIMALS = 15
+MAX_FORMAT_HEX_WIDTH = 32
 
 
 @dataclass(frozen=True)
@@ -434,19 +553,25 @@ class ScalingDef:
             return True
         return bool(_PREFIX_HEX_RE.match(fmt) or _PRINTF_HEX_RE.match(fmt))
 
+    def _is_percent_format(self) -> bool:
+        fmt = (self.format or "0").strip()
+        if not fmt or fmt.startswith("%"):
+            return False
+        pos_fmt = fmt.split(";", 1)[0].rstrip()
+        return pos_fmt.endswith("%")
+
     def decimals(self) -> int:
         fmt = (self.format or "0").strip()
         m_printf = _PRINTF_FLOAT_RE.match(fmt)
         if m_printf is not None:
-            return int(m_printf.group(1)) if m_printf.group(1) is not None else 0
+            prec = int(m_printf.group(1)) if m_printf.group(1) is not None else 6
+            return max(0, min(MAX_FORMAT_DECIMALS, prec))
         if self.is_hex_format():
             return 0
-        if "." in fmt:
-            after = fmt.rsplit(".", 1)[1]
-            match = _FORMAT_FRAC_RE.match(after)
-            if match is not None:
-                return len(match.group(0))
-            return 0
+        pos_fmt = fmt.split(";", 1)[0]
+        match = _DECIMAL_FRAC_RE.search(pos_fmt)
+        if match is not None:
+            return max(0, min(MAX_FORMAT_DECIMALS, len(match.group(1))))
         return 0
 
     def format_value(self, value: float | None) -> str:
@@ -460,27 +585,34 @@ class ScalingDef:
             return f"{sign}0x{abs(iv):02X}"
         m_phex = _PREFIX_HEX_RE.match(fmt)
         if m_phex is not None:
-            width = max(1, len(m_phex.group(1)))
+            width = max(1, min(MAX_FORMAT_HEX_WIDTH, len(m_phex.group(1))))
             iv = int(round(value))
             sign = "-" if iv < 0 else ""
             return f"{sign}0x{abs(iv):0{width}X}"
         m_chex = _PRINTF_HEX_RE.match(fmt)
         if m_chex is not None:
-            width = int(m_chex.group(1)) if m_chex.group(1) else 2
-            spec = m_chex.group(2)
+            w1 = int(m_chex.group(1)) if m_chex.group(1) else 0
+            w2 = int(m_chex.group(2)) if m_chex.group(2) else 0
+            width = max(1, min(MAX_FORMAT_HEX_WIDTH, max(w1, w2) or 2))
+            spec = m_chex.group(3)
             iv = int(round(value))
             sign = "-" if iv < 0 else ""
             return f"{sign}0x{abs(iv):0{width}{spec}}"
+        is_pct = self._is_percent_format()
+        display_val = value * 100.0 if is_pct else value
+        if not math.isfinite(display_val):
+            return "--"
+        suffix = "%" if is_pct else ""
         dec = self.decimals()
         if dec <= 0:
-            rounded = round(value)
+            rounded = round(display_val)
             if rounded == 0:
-                return "0"
-            return f"{rounded:.0f}"
-        rounded_f = round(value, dec)
+                return f"0{suffix}"
+            return f"{rounded:.0f}{suffix}"
+        rounded_f = round(display_val, dec)
         if rounded_f == 0.0:
             rounded_f = 0.0
-        return f"{rounded_f:.{dec}f}"
+        return f"{rounded_f:.{dec}f}{suffix}"
 
     def fine_step(self) -> float:
         if self.fine is not None and math.isfinite(self.fine) and self.fine > 0:
@@ -498,7 +630,9 @@ class ScalingDef:
     def coarse_step(self) -> float:
         if self.coarse is not None and math.isfinite(self.coarse) and self.coarse > 0:
             return float(self.coarse)
-        return self.fine_step() * 5.0
+        fine = self.fine_step()
+        coarse = fine * 5.0
+        return coarse if math.isfinite(coarse) and coarse > 0 else fine
 
 
 @dataclass(frozen=True)
@@ -809,13 +943,10 @@ class RomDefinition:
             return False
         needle: bytes | None = None
         if self.rom_id.internal_id_hex:
-            cleaned = re.sub(r"\s+", "", self.rom_id.internal_id_hex)
-            if cleaned.lower().startswith("0x"):
-                cleaned = cleaned[2:]
-            if not cleaned or len(cleaned) % 2 != 0:
-                return False
             try:
-                needle = bytes.fromhex(cleaned)
+                needle = parse_hex_bytes(
+                    self.rom_id.internal_id_hex, strict_single_token=True
+                )
             except ValueError:
                 return False
         elif self.rom_id.internal_id_string:
@@ -840,7 +971,7 @@ class RomDefinitionPack:
     def by_id(self, xmlid: str) -> RomDefinition | None:
         target = xmlid.strip().upper()
         for rom in self.roms:
-            if rom.rom_id.xmlid.upper() == target:
+            if rom.rom_id.xmlid.strip().upper() == target:
                 return rom
         return None
 
@@ -938,6 +1069,11 @@ def _parse_axis_dict(raw: dict[str, Any] | None) -> AxisDef | None:
     )
     static_raw = raw.get("static_values")
     static_values = tuple(static_raw) if static_raw is not None else None
+    if static_values is not None and len(static_values) > MAX_STATIC_AXIS_LENGTH:
+        raise ValueError(
+            f"static axis values length {len(static_values)} exceeds safety limit "
+            f"{MAX_STATIC_AXIS_LENGTH}"
+        )
     scaling = _parse_scaling_dict(raw.get("scaling")) or ScalingDef()
     scalings = _parse_scalings_list(raw.get("scalings"), scaling)
     address = int(raw["address"]) if raw.get("address") is not None else None
@@ -950,13 +1086,14 @@ def _parse_axis_dict(raw: dict[str, Any] | None) -> AxisDef | None:
         raise ValueError(
             f"static axis length {length} exceeds safety limit {MAX_STATIC_AXIS_LENGTH}"
         )
+    endian = normalize_endian(raw.get("endian"), default="big")
     mirrors = _parse_mirrors(raw.get("mirrors"), address) if kind == "rom" else ()
     return AxisDef(
         kind=kind,
         name=str(raw.get("name", "Axis")),
         address=address,
         storage_type=storage_type,
-        endian=str(raw.get("endian", "big")),
+        endian=endian,
         length=length,
         scaling=scaling,
         static_values=static_values,
@@ -1042,14 +1179,14 @@ def _parse_table_dict(raw: dict[str, Any]) -> TableDef:
         if states_raw is not None
         else None
     )
-    if states is not None and storage_type == "bloblist" and states:
+    if states is not None and states:
         expected_len = len(states[0].data)
         if expected_len <= 0:
-            raise ValueError(f"bloblist table {raw.get('name')!r} has empty state data")
+            raise ValueError(f"switch table {raw.get('name')!r} has empty state data")
         for st in states[1:]:
             if len(st.data) != expected_len:
                 raise ValueError(
-                    f"bloblist table {raw.get('name')!r} has inconsistent state lengths "
+                    f"switch table {raw.get('name')!r} has inconsistent state lengths "
                     f"({len(st.data)} != {expected_len})"
                 )
     bits_raw = raw.get("bits")
@@ -1075,6 +1212,11 @@ def _parse_table_dict(raw: dict[str, Any]) -> TableDef:
     size_y = int(raw.get("size_y", 1))
     if size_x <= 0 or size_y <= 0:
         raise ValueError(f"table dimensions must be positive, got {size_x}x{size_y}")
+    if table_type in ("1D", "2D", "BitwiseSwitch") and size_y != 1:
+        raise ValueError(
+            f"{table_type} table {raw.get('name')!r} must have size_y == 1, got {size_y}"
+        )
+    endian = normalize_endian(raw.get("endian"), default="big")
     primary_scaling = _parse_scaling_dict(raw.get("scaling"))
     scalings = _parse_scalings_list(raw.get("scalings"), primary_scaling)
     return TableDef(
@@ -1085,7 +1227,7 @@ def _parse_table_dict(raw: dict[str, Any]) -> TableDef:
         description=str(raw.get("description", "")),
         address=address,
         storage_type=storage_type,
-        endian=str(raw.get("endian", "big")),
+        endian=endian,
         size_x=size_x,
         size_y=size_y,
         bit_mask=int(raw["bit_mask"]) if raw.get("bit_mask") is not None else None,
@@ -1204,10 +1346,10 @@ def load_json_definition_pack(path: Path | str) -> RomDefinitionPack:
             members = [
                 name
                 for name in all_names
-                if not name.endswith("/")
-                and not name.startswith("__MACOSX/")
-                and "/__MACOSX/" not in name
-                and not Path(name).name.startswith("._")
+                if not name.replace("\\", "/").endswith("/")
+                and not name.replace("\\", "/").startswith("__MACOSX/")
+                and "/__MACOSX/" not in name.replace("\\", "/")
+                and not Path(name.replace("\\", "/")).name.startswith("._")
             ]
             candidates = [
                 name

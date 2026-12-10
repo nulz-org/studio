@@ -43,6 +43,7 @@ from tools.can_dashboard.rom.defs import (
     _clamp_userlevel,
     _compile_expr,
     normalize_storage_type,
+    parse_hex_bytes,
     safe_read_file_bytes,
     safe_read_zip_member,
 )
@@ -83,11 +84,12 @@ def _strip_ns(tag: str) -> str:
 
 
 def _is_ignored_zip_member(name: str) -> bool:
+    norm = name.replace("\\", "/")
     return (
-        name.endswith("/")
-        or name.startswith("__MACOSX/")
-        or "/__MACOSX/" in name
-        or Path(name).name.startswith("._")
+        norm.endswith("/")
+        or norm.startswith("__MACOSX/")
+        or "/__MACOSX/" in norm
+        or Path(norm).name.startswith("._")
     )
 
 
@@ -203,20 +205,7 @@ def _normalize_category(raw: str | None) -> str:
 
 
 def _parse_hex_bytes(raw: str) -> bytes:
-    tokens = raw.strip().split()
-    if not tokens:
-        return b""
-    cleaned: list[str] = []
-    for tok in tokens:
-        if tok.lower().startswith("0x"):
-            tok = tok[2:]
-        if not tok:
-            continue
-        if len(tok) % 2 == 1:
-            tok = "0" + tok
-        cleaned.append(tok)
-    joined = "".join(cleaned)
-    return bytes.fromhex(joined)
+    return parse_hex_bytes(raw)
 
 
 def _parse_static_values(items: Sequence[str]) -> tuple[float | str, ...]:
@@ -274,6 +263,7 @@ class _RawAxis:
     description: str = ""
     scalings: list[dict[str, str]] = field(default_factory=list)
     data_values: list[str] = field(default_factory=list)
+    addr_offset: int | None = None
 
     def copy(self) -> _RawAxis:
         return _RawAxis(
@@ -284,6 +274,7 @@ class _RawAxis:
             description=self.description,
             scalings=[dict(s) for s in self.scalings],
             data_values=list(self.data_values),
+            addr_offset=self.addr_offset,
         )
 
 
@@ -296,6 +287,8 @@ class _RawTable:
     axes: list[_RawAxis] = field(default_factory=list)
     states: list[tuple[str, str]] = field(default_factory=list)
     bits: list[tuple[str, int]] = field(default_factory=list)
+    addr_offset: int | None = None
+    unmatched_child_stub: bool = False
 
     def copy(self) -> _RawTable:
         return _RawTable(
@@ -306,6 +299,8 @@ class _RawTable:
             axes=[a.copy() for a in self.axes],
             states=list(self.states),
             bits=list(self.bits),
+            addr_offset=self.addr_offset,
+            unmatched_child_stub=self.unmatched_child_stub,
         )
 
 
@@ -520,6 +515,52 @@ def _parse_raw_roms_from_xml_text(
     return raw_roms
 
 
+def _normalize_scaling_attrs(raw_attrs: Mapping[str, str]) -> dict[str, str]:
+    """Normalize scaling attribute aliases (toexpr -> expression, to_raw/frexpr -> to_byte)."""
+    out = {k: v for k, v in raw_attrs.items() if v != ""}
+    if "toexpr" in out:
+        if "expression" not in out:
+            out["expression"] = out["toexpr"]
+        out.pop("toexpr", None)
+    for inv_alias in ("to_raw", "frexpr"):
+        if inv_alias in out:
+            if "to_byte" not in out:
+                out["to_byte"] = out[inv_alias]
+            out.pop(inv_alias, None)
+    return out
+
+
+def _resolve_scaling_base_chain(
+    ref: str,
+    scaling_bases: Mapping[str, Mapping[str, str]] | None,
+) -> dict[str, str]:
+    """Iteratively resolve ``<scalingbase base="...">`` chains with cycle protection."""
+    if not ref or not scaling_bases:
+        return {}
+    chain: list[dict[str, str]] = []
+    visited: set[str] = set()
+    cur = ref.strip().lower()
+    while cur and cur in scaling_bases:
+        if cur in visited or len(chain) >= MAX_INHERITANCE_DEPTH:
+            break
+        visited.add(cur)
+        entry = _normalize_scaling_attrs(scaling_bases[cur])
+        chain.append(entry)
+        nxt = entry.get("base", "").strip().lower()
+        if not nxt or nxt == cur:
+            break
+        cur = nxt
+    merged: dict[str, str] = {}
+    for entry in reversed(chain):
+        prev_expr = merged.get("expression", "").strip()
+        new_expr = entry.get("expression", "").strip()
+        new_inv = entry.get("to_byte", "").strip()
+        if new_expr and new_expr != prev_expr and not new_inv:
+            merged.pop("to_byte", None)
+        merged.update(entry)
+    return merged
+
+
 def _scaling_merge_key(attrs: Mapping[str, str]) -> str:
     for key in ("base", "name", "units"):
         val = attrs.get(key, "").strip().lower()
@@ -535,11 +576,24 @@ def _effective_scaling_units(
     direct = attrs.get("units", "").strip().lower()
     if direct:
         return direct
-    if scaling_bases:
-        ref = (attrs.get("base") or attrs.get("name") or "").strip().lower()
-        if ref and ref in scaling_bases:
-            return scaling_bases[ref].get("units", "").strip().lower()
+    ref = (attrs.get("base") or attrs.get("name") or "").strip()
+    if ref and scaling_bases:
+        base_resolved = _resolve_scaling_base_chain(ref, scaling_bases)
+        return base_resolved.get("units", "").strip().lower()
     return ""
+
+
+def _is_placeholder_identity_scaling(
+    attrs: Mapping[str, str],
+    scaling_bases: Mapping[str, Mapping[str, str]] | None,
+) -> bool:
+    norm = _normalize_scaling_attrs(attrs)
+    ref = (norm.get("base") or norm.get("name") or "").strip()
+    resolved = _resolve_scaling_base_chain(ref, scaling_bases) if ref else {}
+    resolved.update(norm)
+    units = resolved.get("units", "").strip().lower()
+    expr = resolved.get("expression", "x").strip().lower()
+    return units in ("", "raw", "n/a") and expr in ("", "x")
 
 
 def _merge_scalings(
@@ -549,11 +603,12 @@ def _merge_scalings(
     scaling_bases: Mapping[str, Mapping[str, str]] | None = None,
 ) -> list[dict[str, str]]:
     if not child_scalings:
-        return [dict(s) for s in parent_scalings]
+        return [_normalize_scaling_attrs(s) for s in parent_scalings]
     if not parent_scalings:
-        return [dict(s) for s in child_scalings]
-    merged = [dict(s) for s in parent_scalings]
-    for c_sc in child_scalings:
+        return [_normalize_scaling_attrs(s) for s in child_scalings]
+    merged = [_normalize_scaling_attrs(s) for s in parent_scalings]
+    for c_raw in child_scalings:
+        c_sc = _normalize_scaling_attrs(c_raw)
         c_key = _scaling_merge_key(c_sc)
         c_units = _effective_scaling_units(c_sc, scaling_bases)
         matched_idx: int | None = None
@@ -568,18 +623,54 @@ def _merge_scalings(
                     matched_idx = idx
                     break
         if matched_idx is None and len(merged) == 1 and len(child_scalings) == 1:
-            # Single scaling partial override (e.g. overriding only format/fineincrement).
             has_expr = any(
-                k in c_sc for k in ("expression", "toexpr", "to_byte", "to_raw", "frexpr", "base", "name")
+                k in c_sc for k in ("expression", "to_byte", "base", "name")
             )
-            if not has_expr:
+            if not has_expr or _is_placeholder_identity_scaling(merged[0], scaling_bases):
                 matched_idx = 0
         if matched_idx is not None:
-            updated = dict(merged[matched_idx])
-            updated.update({k: v for k, v in c_sc.items() if v != ""})
+            p_prev = merged[matched_idx]
+            p_base = (p_prev.get("base") or p_prev.get("name") or "").strip().lower()
+            c_base = (c_sc.get("base") or c_sc.get("name") or "").strip().lower()
+            if c_base and c_base != p_base and (
+                scaling_bases and c_base in scaling_bases
+            ):
+                # Switching to a different <scalingbase>: drop inherited formula/storage attrs.
+                updated = {
+                    k: v
+                    for k, v in p_prev.items()
+                    if k not in ("expression", "to_byte", "storagetype", "endian", "base", "name", "units", "format", "fineincrement", "coarseincrement", "inc")
+                }
+                updated.update(c_sc)
+            else:
+                updated = dict(p_prev)
+                if "expression" in c_sc and "to_byte" not in c_sc:
+                    prev_expr = p_prev.get("expression", "").strip()
+                    if c_sc["expression"].strip() != prev_expr:
+                        updated.pop("to_byte", None)
+                updated.update(c_sc)
             merged[matched_idx] = updated
         else:
             merged.append(dict(c_sc))
+    return merged
+
+
+def _merge_bits_by_position(
+    parent_bits: Sequence[tuple[str, int]],
+    child_bits: Sequence[tuple[str, int]],
+) -> list[tuple[str, int]]:
+    if not child_bits:
+        return list(parent_bits)
+    if not parent_bits:
+        return list(child_bits)
+    merged = list(parent_bits)
+    idx_by_pos = {pos: i for i, (_name, pos) in enumerate(merged)}
+    for cname, cpos in child_bits:
+        if cpos in idx_by_pos:
+            merged[idx_by_pos[cpos]] = (cname, cpos)
+        else:
+            idx_by_pos[cpos] = len(merged)
+            merged.append((cname, cpos))
     return merged
 
 
@@ -608,16 +699,20 @@ def _merge_axis(
     child: _RawAxis,
     *,
     scaling_bases: Mapping[str, Mapping[str, str]] | None = None,
+    child_offset: int | None = None,
 ) -> _RawAxis:
     merged = parent.copy()
-    merged.attrs.update(child.attrs)
+    non_empty_child = {k: v for k, v in child.attrs.items() if v != ""}
+    merged.attrs.update(non_empty_child)
+    if non_empty_child.get("storageaddress"):
+        merged.addr_offset = child_offset
     if child.explicit_slot:
         merged.slot = child.slot
         merged.explicit_slot = True
-        slot_info = _axis_slot(child.attrs.get("type"))
+        slot_info = _axis_slot(non_empty_child.get("type"))
         if slot_info is not None:
             merged.is_static = slot_info[1]
-    elif child.attrs.get("storageaddress"):
+    elif non_empty_child.get("storageaddress"):
         merged.is_static = False
     if child.description:
         merged.description = child.description
@@ -627,8 +722,9 @@ def _merge_axis(
         )
     if child.data_values:
         merged.data_values = list(child.data_values)
-        if not child.attrs.get("storageaddress"):
+        if not non_empty_child.get("storageaddress"):
             merged.attrs.pop("storageaddress", None)
+            merged.addr_offset = None
             merged.is_static = True
     return merged
 
@@ -638,9 +734,13 @@ def _merge_table(
     child: _RawTable,
     *,
     scaling_bases: Mapping[str, Mapping[str, str]] | None = None,
+    child_offset: int | None = None,
 ) -> _RawTable:
     merged = parent.copy()
-    merged.attrs.update(child.attrs)
+    non_empty_child = {k: v for k, v in child.attrs.items() if v != ""}
+    merged.attrs.update(non_empty_child)
+    if non_empty_child.get("storageaddress"):
+        merged.addr_offset = child_offset
     if child.description:
         merged.description = child.description
     if child.scalings:
@@ -650,33 +750,37 @@ def _merge_table(
     if child.states:
         merged.states = _merge_named_pairs(merged.states, child.states)  # type: ignore[assignment]
     if child.bits:
-        merged.bits = _merge_named_pairs(merged.bits, child.bits)  # type: ignore[assignment]
+        merged.bits = _merge_bits_by_position(merged.bits, child.bits)
 
     # Track whether child explicitly overrode table dimensions.
-    child_set_sx = "sizex" in child.attrs
-    child_set_sy = "sizey" in child.attrs
+    child_set_sx = bool(non_empty_child.get("sizex"))
+    child_set_sy = bool(non_empty_child.get("sizey"))
     touched_slots: set[str] = set()
+    is_2d_table = _normalize_table_type(merged.attrs.get("type")) == "2D"
 
     for child_ax in child.axes:
         match_idx: int | None = None
         child_name = child_ax.attrs.get("name", "").strip()
 
-        # 1. Explicit type="X Axis"/"Y Axis" matches parent axis of same slot.
-        if child_ax.explicit_slot:
+        # 1. Single-axis (2D) table with 1 parent axis and 1 child axis merges regardless of X/Y slot label.
+        if is_2d_table and len(merged.axes) == 1 and len(child.axes) == 1:
+            match_idx = 0
+        # 2. Explicit type="X Axis"/"Y Axis" matches parent axis of same slot.
+        if match_idx is None and child_ax.explicit_slot:
             for i, p_ax in enumerate(merged.axes):
                 if p_ax.slot == child_ax.slot:
                     match_idx = i
                     break
-        # 2. Match by axis name before falling back to positional slot (handles swapped order without type).
+        # 3. Match by axis name before falling back to positional slot (handles swapped order without type).
         if match_idx is None and child_name:
             for i, p_ax in enumerate(merged.axes):
                 if p_ax.attrs.get("name", "").strip() == child_name:
                     match_idx = i
                     break
-        # 3. Single-axis (2D) table: unnamed child axis without explicit type merges into the sole parent axis.
+        # 4. Single-axis table: unnamed child axis without explicit type merges into the sole parent axis.
         if match_idx is None and not child_ax.explicit_slot and len(merged.axes) == 1:
             match_idx = 0
-        # 4. Fallback positional slot match.
+        # 5. Fallback positional slot match.
         if match_idx is None:
             for i, p_ax in enumerate(merged.axes):
                 if p_ax.slot == child_ax.slot:
@@ -685,50 +789,76 @@ def _merge_table(
 
         if match_idx is not None:
             merged_ax = _merge_axis(
-                merged.axes[match_idx], child_ax, scaling_bases=scaling_bases
+                merged.axes[match_idx],
+                child_ax,
+                scaling_bases=scaling_bases,
+                child_offset=child_offset,
             )
             merged.axes[match_idx] = merged_ax
         else:
             merged_ax = child_ax.copy()
+            if merged_ax.attrs.get("storageaddress", "").strip():
+                merged_ax.addr_offset = child_offset
             merged.axes.append(merged_ax)
         touched_slots.add(merged_ax.slot)
 
         # Synchronize size overrides between child axis and parent table.
-        ax_child_sx = child_ax.attrs.get("sizex")
-        ax_child_sy = child_ax.attrs.get("sizey")
+        ax_child_sx = child_ax.attrs.get("sizex", "").strip() or None
+        ax_child_sy = child_ax.attrs.get("sizey", "").strip() or None
         ax_child_data_len = str(len(child_ax.data_values)) if child_ax.data_values else None
+        effective_ax_len: str | None = None
         if merged_ax.slot == "x":
             override_x = ax_child_sx or ax_child_sy or ax_child_data_len
             if override_x:
                 merged_ax.attrs["sizex"] = override_x
+                effective_ax_len = override_x
                 if not child_set_sx:
                     merged.attrs["sizex"] = override_x
             elif child_set_sx:
-                merged_ax.attrs["sizex"] = child.attrs["sizex"]
+                merged_ax.attrs["sizex"] = non_empty_child["sizex"]
+                effective_ax_len = non_empty_child["sizex"].strip()
         elif merged_ax.slot == "y":
             override_y = ax_child_sy or ax_child_sx or ax_child_data_len
             if override_y:
                 merged_ax.attrs["sizey"] = override_y
+                effective_ax_len = override_y
                 if not child_set_sy:
                     merged.attrs["sizey"] = override_y
             elif child_set_sy:
-                merged_ax.attrs["sizey"] = child.attrs["sizey"]
+                merged_ax.attrs["sizey"] = non_empty_child["sizey"]
+                effective_ax_len = non_empty_child["sizey"].strip()
+        if (
+            effective_ax_len
+            and merged_ax.is_static
+            and not child_ax.data_values
+            and merged_ax.data_values
+            and str(len(merged_ax.data_values)) != effective_ax_len
+        ):
+            merged_ax.data_values = []
 
     # Propagate table sizex/sizey overrides to any inherited axis not touched by child.axes.
     if child_set_sx and "x" not in touched_slots:
         for ax in merged.axes:
             if ax.slot == "x":
-                ax.attrs["sizex"] = child.attrs["sizex"]
-                if ax.is_static and ax.data_values and str(len(ax.data_values)) != child.attrs["sizex"].strip():
+                ax.attrs["sizex"] = non_empty_child["sizex"]
+                if ax.is_static and ax.data_values and str(len(ax.data_values)) != non_empty_child["sizex"].strip():
                     ax.data_values = []
     if child_set_sy and "y" not in touched_slots:
         for ax in merged.axes:
             if ax.slot == "y":
-                ax.attrs["sizey"] = child.attrs["sizey"]
-                if ax.is_static and ax.data_values and str(len(ax.data_values)) != child.attrs["sizey"].strip():
+                ax.attrs["sizey"] = non_empty_child["sizey"]
+                if ax.is_static and ax.data_values and str(len(ax.data_values)) != non_empty_child["sizey"].strip():
                     ax.data_values = []
 
     return merged
+
+
+class _UnknownBaseRomError(ValueError):
+    """Raised when a <rom base="..."> references an undefined base xmlid."""
+
+
+class _InheritanceSafetyError(ValueError):
+    """Raised on cyclic or excessively deep <rom base="..."> inheritance chains."""
 
 
 def _resolve_raw_rom(
@@ -749,11 +879,11 @@ def _resolve_raw_rom(
     cur = key
     while cur not in resolved_cache:
         if cur in chain_set:
-            raise ValueError(
+            raise _InheritanceSafetyError(
                 f"cyclic <rom base=...> inheritance detected involving {raw_by_key[cur].xmlid!r}"
             )
         if len(chain) >= MAX_INHERITANCE_DEPTH:
-            raise ValueError(
+            raise _InheritanceSafetyError(
                 f"<rom base=...> inheritance depth exceeds limit ({MAX_INHERITANCE_DEPTH}) "
                 f"for {raw_by_key[key].xmlid!r}"
             )
@@ -764,7 +894,7 @@ def _resolve_raw_rom(
             break
         base_key = raw.base.strip().upper()
         if base_key not in raw_by_key:
-            raise ValueError(
+            raise _UnknownBaseRomError(
                 f"ROM {raw.xmlid!r} references unknown base {raw.base!r}"
             )
         cur = base_key
@@ -774,6 +904,16 @@ def _resolve_raw_rom(
             continue
         raw = raw_by_key[node_key]
         if not raw.base:
+            root_offset = _parse_signed_hex_int(raw.romid_fields.get("offset")) or 0
+            root_tables: list[_RawTable] = []
+            for t in raw.tables:
+                tc = t.copy()
+                if tc.addr_offset is None and tc.attrs.get("storageaddress", "").strip():
+                    tc.addr_offset = root_offset
+                for ax in tc.axes:
+                    if ax.addr_offset is None and ax.attrs.get("storageaddress", "").strip():
+                        ax.addr_offset = root_offset
+                root_tables.append(tc)
             resolved_cache[node_key] = _RawRom(
                 xmlid=raw.xmlid,
                 base=None,
@@ -781,20 +921,27 @@ def _resolve_raw_rom(
                 file_scaling_bases={k: dict(v) for k, v in raw.file_scaling_bases.items()},
                 rom_scaling_bases={k: dict(v) for k, v in raw.rom_scaling_bases.items()},
                 checksums=list(raw.checksums),
-                tables=[t.copy() for t in raw.tables],
+                tables=root_tables,
                 source_path=raw.source_path,
             )
             continue
 
         parent = resolved_cache[raw.base.strip().upper()]
 
-        # Inherit romid metadata except concrete identity fields (internalidstring / internalidhex).
-        merged_romid = {
-            k: v
-            for k, v in parent.romid_fields.items()
-            if k not in ("internalidstring", "internalidhex")
-        }
+        # Inherit romid metadata; keep concrete identity fields on same-xmlid refinements,
+        # but exclude them for distinct child ROMs so abstract children do not hijack parent IDs.
+        same_xmlid = raw.xmlid.strip().upper() == parent.xmlid.strip().upper()
+        merged_romid = (
+            dict(parent.romid_fields)
+            if same_xmlid
+            else {
+                k: v
+                for k, v in parent.romid_fields.items()
+                if k not in ("internalidstring", "internalidhex")
+            }
+        )
         merged_romid.update(raw.romid_fields)
+        child_offset = _parse_signed_hex_int(merged_romid.get("offset")) or 0
 
         # Precedence: extra scalingbase files -> parent file -> child file -> parent <rom> -> child <rom>.
         merged_file_bases = {k: dict(v) for k, v in parent.file_scaling_bases.items()}
@@ -809,23 +956,63 @@ def _resolve_raw_rom(
 
         merged_checksums = list(raw.checksums) if raw.checksums else list(parent.checksums)
 
-        # Preserve duplicate-named tables while still merging child overrides onto parent tables.
+        # Preserve duplicate-named tables while merging child overrides onto parent templates
+        # (including case-insensitive fallback and repeated child instances of 1 parent template).
+        parent_templates: list[_RawTable] = [ptbl.copy() for ptbl in parent.tables]
         out_tables: list[_RawTable] = [ptbl.copy() for ptbl in parent.tables]
         parent_idx_by_name: dict[str, list[int]] = {}
-        for idx, ptbl in enumerate(out_tables):
+        parent_idx_by_cf: dict[str, list[int]] = {}
+        for idx, ptbl in enumerate(parent_templates):
             parent_idx_by_name.setdefault(ptbl.name, []).append(idx)
-        child_seen_counts: dict[str, int] = {}
+            parent_idx_by_cf.setdefault(ptbl.name.casefold(), []).append(idx)
+        child_seen_counts: dict[tuple[int, ...], int] = {}
         for ctbl in raw.tables:
-            occ = child_seen_counts.get(ctbl.name, 0)
-            child_seen_counts[ctbl.name] = occ + 1
-            p_indices = parent_idx_by_name.get(ctbl.name, [])
-            if occ < len(p_indices):
-                target_idx = p_indices[occ]
-                out_tables[target_idx] = _merge_table(
-                    out_tables[target_idx], ctbl, scaling_bases=eff_merge_bases
-                )
+            p_indices = parent_idx_by_name.get(ctbl.name)
+            if not p_indices:
+                p_indices = parent_idx_by_cf.get(ctbl.name.casefold())
+            if p_indices:
+                match_key = tuple(p_indices)
+                occ = child_seen_counts.get(match_key, 0)
+                child_seen_counts[match_key] = occ + 1
+                if occ < len(p_indices):
+                    target_idx = p_indices[occ]
+                    out_tables[target_idx] = _merge_table(
+                        out_tables[target_idx],
+                        ctbl,
+                        scaling_bases=eff_merge_bases,
+                        child_offset=child_offset,
+                    )
+                else:
+                    # Repeated child instance referencing the same parent template: merge cleanly.
+                    out_tables.append(
+                        _merge_table(
+                            parent_templates[p_indices[-1]],
+                            ctbl,
+                            scaling_bases=eff_merge_bases,
+                            child_offset=child_offset,
+                        )
+                    )
             else:
-                out_tables.append(ctbl.copy())
+                clone = ctbl.copy()
+                if clone.addr_offset is None and clone.attrs.get("storageaddress", "").strip():
+                    clone.addr_offset = child_offset
+                for ax in clone.axes:
+                    if ax.addr_offset is None and ax.attrs.get("storageaddress", "").strip():
+                        ax.addr_offset = child_offset
+                # Mark unmatched address-only stubs in child ROMs so they do not synthesize fake 1D uint8 tables.
+                has_schema = bool(
+                    clone.scalings
+                    or clone.axes
+                    or clone.states
+                    or clone.bits
+                    or any(
+                        clone.attrs.get(k, "").strip()
+                        for k in ("type", "storagetype", "category", "sizex", "sizey")
+                    )
+                )
+                if not has_schema:
+                    clone.unmatched_child_stub = True
+                out_tables.append(clone)
 
         resolved_cache[node_key] = _RawRom(
             xmlid=raw.xmlid,
@@ -846,20 +1033,23 @@ def _materialize_scaling(
     scaling_bases: Mapping[str, Mapping[str, str]],
 ) -> tuple[ScalingDef, dict[str, str]]:
     """Resolve ``<scaling base="..." / name="...">`` against ``<scalingbase>``."""
-    base_ref = (raw_attrs.get("base") or raw_attrs.get("name") or "").strip()
+    norm_raw = _normalize_scaling_attrs(raw_attrs)
+    base_ref = (norm_raw.get("base") or norm_raw.get("name") or "").strip()
     merged: dict[str, str] = {}
-    if base_ref and base_ref.lower() in scaling_bases:
-        merged.update(scaling_bases[base_ref.lower()])
-    merged.update({k: v for k, v in raw_attrs.items() if v != ""})
+    if base_ref:
+        merged.update(_resolve_scaling_base_chain(base_ref, scaling_bases))
+    # If raw overrides expression without specifying inverse to_byte, drop inherited base to_byte.
+    if (
+        "expression" in norm_raw
+        and "to_byte" not in norm_raw
+        and norm_raw["expression"].strip() != merged.get("expression", "").strip()
+    ):
+        merged.pop("to_byte", None)
+    merged.update(norm_raw)
 
     units = merged.get("units", "raw").strip() or "raw"
-    expr = (merged.get("expression") or merged.get("toexpr") or "x").strip() or "x"
-    raw_inv = (
-        merged.get("to_byte")
-        or merged.get("to_raw")
-        or merged.get("frexpr")
-        or ""
-    ).strip()
+    expr = merged.get("expression", "x").strip() or "x"
+    raw_inv = merged.get("to_byte", "").strip()
     to_raw_defined = bool(raw_inv) or expr.lower() in ("", "x")
     to_raw = raw_inv if raw_inv else "x"
     fmt = merged.get("format", "0").strip() or "0"
@@ -967,9 +1157,12 @@ def _materialize_axis(
         )
 
     raw_addr = _parse_hex_addr(raw_ax.attrs.get("storageaddress"))
-    addr = (raw_addr - rom_offset) if raw_addr is not None else None
-    if addr is not None and addr < 0:
-        addr = None
+    eff_offset = raw_ax.addr_offset if raw_ax.addr_offset is not None else rom_offset
+    addr = (raw_addr - eff_offset) if raw_addr is not None else None
+    if raw_addr is not None and addr is not None and addr < 0:
+        raise ValueError(
+            f"axis {name!r} storageaddress 0x{raw_addr:X} minus offset {eff_offset} is negative"
+        )
     st_raw = raw_ax.attrs.get("storagetype") or first_scaling_attrs.get("storagetype")
     if st_raw:
         storage_type: str | None = normalize_storage_type(st_raw)
@@ -1028,10 +1221,13 @@ def _materialize_table(
     used_ids: dict[str, int],
     rom_offset: int = 0,
 ) -> TableDef | None:
+    if raw.unmatched_child_stub:
+        return None
     raw_address = _parse_hex_addr(raw.attrs.get("storageaddress"))
     if raw_address is None:
         return None
-    address = raw_address - rom_offset
+    eff_offset = raw.addr_offset if raw.addr_offset is not None else rom_offset
+    address = raw_address - eff_offset
     if address < 0:
         return None
 
@@ -1058,13 +1254,34 @@ def _materialize_table(
         else:
             table_type = "1D"
 
+    raw_sx = _parse_int_auto(raw.attrs.get("sizex"))
+    raw_sy = _parse_int_auto(raw.attrs.get("sizey"))
+
     st_raw = raw.attrs.get("storagetype") or first_scaling_attrs.get("storagetype")
     if st_raw:
         storage_type = normalize_storage_type(st_raw)
     elif table_type == "Switch":
         storage_type = "bloblist"
+    elif table_type == "BitwiseSwitch":
+        # RomRaider TableBitwiseSwitch uses sizey (bytes: 1/2/4) when storagetype is omitted.
+        bw_bytes = raw_sy or raw_sx or 1
+        if bw_bytes == 4:
+            storage_type = "uint32"
+        elif bw_bytes == 2:
+            storage_type = "uint16"
+        else:
+            storage_type = "uint8"
     else:
         storage_type = "uint8"
+
+    if table_type == "BitwiseSwitch" and storage_type in ("float", "bloblist"):
+        bw_bytes = raw_sy or raw_sx or (4 if storage_type == "float" else 1)
+        if bw_bytes == 4:
+            storage_type = "uint32"
+        elif bw_bytes == 2:
+            storage_type = "uint16"
+        else:
+            storage_type = "uint8"
 
     endian = _parse_endian(
         raw.attrs.get("endian") or first_scaling_attrs.get("endian"),
@@ -1077,6 +1294,8 @@ def _materialize_table(
     userlevel = _parse_userlevel_safe(raw.attrs.get("userlevel"))
     mask_raw = raw.attrs.get("mask") or raw.attrs.get("bit_mask")
     bit_mask = _parse_hex_addr(mask_raw) if mask_raw else None
+    if storage_type in ("float", "bloblist"):
+        bit_mask = None
 
     states: tuple[SwitchStateDef, ...] | None = None
     if raw.states:
@@ -1109,9 +1328,6 @@ def _materialize_table(
                 )
         bits = tuple(BitDef(name=bname, position=pos) for bname, pos in raw.bits)
 
-    raw_sx = _parse_int_auto(raw.attrs.get("sizex"))
-    raw_sy = _parse_int_auto(raw.attrs.get("sizey"))
-
     x_axis: AxisDef | None = None
     y_axis: AxisDef | None = None
 
@@ -1135,22 +1351,28 @@ def _materialize_table(
         if size_x <= 0 or size_y <= 0:
             return None
         if ax_x_raw is not None:
-            x_axis = _materialize_axis(
-                ax_x_raw,
-                default_endian=endian,
-                default_length=size_x,
-                scaling_bases=scaling_bases,
-                rom_offset=rom_offset,
-            )
+            try:
+                x_axis = _materialize_axis(
+                    ax_x_raw,
+                    default_endian=endian,
+                    default_length=size_x,
+                    scaling_bases=scaling_bases,
+                    rom_offset=rom_offset,
+                )
+            except ValueError:
+                return None
             size_x = x_axis.length
         if ax_y_raw is not None:
-            y_axis = _materialize_axis(
-                ax_y_raw,
-                default_endian=endian,
-                default_length=size_y,
-                scaling_bases=scaling_bases,
-                rom_offset=rom_offset,
-            )
+            try:
+                y_axis = _materialize_axis(
+                    ax_y_raw,
+                    default_endian=endian,
+                    default_length=size_y,
+                    scaling_bases=scaling_bases,
+                    rom_offset=rom_offset,
+                )
+            except ValueError:
+                return None
             size_y = y_axis.length
         if size_x <= 0 or size_y <= 0:
             return None
@@ -1182,14 +1404,17 @@ def _materialize_table(
             flip_x = bool(flip_x or flip_y)
             flip_y = False
         if single_ax_raw is not None:
-            x_axis = _materialize_axis(
-                single_ax_raw,
-                default_endian=endian,
-                default_length=size_x,
-                scaling_bases=scaling_bases,
-                rom_offset=rom_offset,
-                is_2d=True,
-            )
+            try:
+                x_axis = _materialize_axis(
+                    single_ax_raw,
+                    default_endian=endian,
+                    default_length=size_x,
+                    scaling_bases=scaling_bases,
+                    rom_offset=rom_offset,
+                    is_2d=True,
+                )
+            except ValueError:
+                return None
             size_x = x_axis.length
         if size_x <= 0:
             return None
@@ -1274,6 +1499,8 @@ def _materialize_rom(
     file_size = _parse_filesize(rf.get("filesize"))
     offset = _parse_signed_hex_int(rf.get("offset")) or 0
     internal_id_address = raw_id_address - offset
+    if internal_id_address < 0:
+        return None
 
     rom_id = RomIdDef(
         xmlid=resolved.xmlid,
@@ -1386,19 +1613,30 @@ def parse_romraider_xml(
 
     resolved_cache: dict[str, _RawRom] = {}
     concrete: list[RomDefinition] = []
+    resolve_errors: list[Exception] = []
+    isolate = len(order) > 1
     for key in order:
-        resolved = _resolve_raw_rom(
-            key,
-            raw_by_key,
-            resolved_cache,
-            set(),
-            extra_scaling_bases=extra_scaling_bases,
-        )
-        rom_def = _materialize_rom(
-            resolved, extra_scaling_bases=extra_scaling_bases
-        )
-        if rom_def is not None:
-            concrete.append(rom_def)
+        try:
+            resolved = _resolve_raw_rom(
+                key,
+                raw_by_key,
+                resolved_cache,
+                set(),
+                extra_scaling_bases=extra_scaling_bases,
+            )
+            rom_def = _materialize_rom(
+                resolved, extra_scaling_bases=extra_scaling_bases
+            )
+            if rom_def is not None:
+                concrete.append(rom_def)
+        except _InheritanceSafetyError:
+            raise
+        except Exception as exc:
+            if not isolate:
+                raise
+            resolve_errors.append(exc)
+    if not concrete and resolve_errors:
+        raise resolve_errors[0]
 
     return RomDefinitionPack(
         schema_version=SCHEMA_VERSION,
@@ -1421,17 +1659,45 @@ def load_romraider_xml_files(
         else {}
     )
     claimed_local: set[str] = set()
-    per_file_keys: list[tuple[Path, list[str]]] = []
+    claimed_scalings: set[str] = set()
+    per_file_docs: list[tuple[Path, list[_RawRom]]] = []
 
     for path in paths:
         payload = safe_read_file_bytes(path)
         raw_roms, top_bases = _parse_xml_document(payload, source_path=path)
         for k, v in top_bases.items():
-            shared_scalings.setdefault(k, dict(v))
-        keys = _register_file_raw_roms(
-            raw_roms, raw_by_key, claimed_local, allow_local_override=False
+            if k not in claimed_scalings:
+                shared_scalings[k] = dict(v)
+                claimed_scalings.add(k)
+        per_file_docs.append((path, raw_roms))
+
+    # Two-pass registration: non-self-base ROMs first, then same-xmlid refinements so overlay order works.
+    per_file_keys: list[tuple[Path, list[str]]] = []
+    deferred_refinements: list[tuple[int, _RawRom]] = []
+    for file_idx, (path, raw_roms) in enumerate(per_file_docs):
+        base_batch: list[_RawRom] = []
+        file_keys: list[str] = []
+        seen_f: set[str] = set()
+        for raw in raw_roms:
+            k = raw.xmlid.strip().upper()
+            if k not in seen_f:
+                seen_f.add(k)
+                file_keys.append(k)
+            if raw.base and raw.base.strip().upper() == k:
+                deferred_refinements.append((file_idx, raw))
+            else:
+                base_batch.append(raw)
+        _register_file_raw_roms(
+            base_batch, raw_by_key, claimed_local, allow_local_override=False
         )
-        per_file_keys.append((path, keys))
+        per_file_keys.append((path, file_keys))
+    if deferred_refinements:
+        _register_file_raw_roms(
+            [raw for _i, raw in deferred_refinements],
+            raw_by_key,
+            claimed_local,
+            allow_local_override=False,
+        )
 
     resolved_cache: dict[str, _RawRom] = {}
     results: dict[Path, RomDefinitionPack] = {}
@@ -1513,10 +1779,35 @@ def _parse_source_xml_documents(
     source: Path,
 ) -> tuple[list[tuple[Path, list[_RawRom], dict[str, dict[str, str]]]], list[Exception]]:
     """Read and parse all XML payloads from a file, directory, or ZIP once."""
-    payloads = _collect_xml_payloads_from_path(source)
-    multi = len(payloads) > 1
     parsed_docs: list[tuple[Path, list[_RawRom], dict[str, dict[str, str]]]] = []
     errors: list[Exception] = []
+    if source.is_dir():
+        xml_files = _iter_dir_xml_files(source)
+        if not xml_files:
+            raise FileNotFoundError(f"no *.xml files found in {source}")
+        if len(xml_files) > MAX_DEF_ZIP_ENTRIES:
+            raise ValueError(
+                f"directory {source.name} has {len(xml_files)} XML files "
+                f"(limit {MAX_DEF_ZIP_ENTRIES})"
+            )
+        multi = len(xml_files) > 1
+        remaining = MAX_DEF_ZIP_TOTAL_BYTES
+        for fp in xml_files:
+            try:
+                payload = safe_read_file_bytes(fp, max_bytes=min(MAX_DEF_FILE_BYTES, max(0, remaining)))
+                remaining -= len(payload)
+                raw_roms, top_bases = _parse_xml_document(payload, source_path=fp)
+                parsed_docs.append((fp, raw_roms, top_bases))
+            except Exception as exc:
+                if not multi:
+                    raise
+                errors.append(exc)
+        if not parsed_docs and errors:
+            raise errors[0]
+        return parsed_docs, errors
+
+    payloads = _collect_xml_payloads_from_path(source)
+    multi = len(payloads) > 1
     for entry_path, payload in payloads:
         try:
             raw_roms, top_bases = _parse_xml_document(payload, source_path=entry_path)
@@ -1569,6 +1860,7 @@ class RomRaiderXmlProvider:
             tuple[Path, list[_RawRom], dict[str, dict[str, str]]]
         ]
         | None = None,
+        preparsed_errors: Sequence[Exception] | None = None,
     ) -> RomDefinitionPack:
         source = Path(path)
         if not source.exists():
@@ -1577,7 +1869,7 @@ class RomRaiderXmlProvider:
             parsed_docs, parse_errors = _parse_source_xml_documents(source)
         else:
             parsed_docs = list(preparsed_docs)
-            parse_errors = []
+            parse_errors = list(preparsed_errors) if preparsed_errors else []
         multi = source.is_dir() or source.suffix.lower() == ".zip"
 
         raw_by_key: dict[str, _RawRom] = (
@@ -1589,10 +1881,13 @@ class RomRaiderXmlProvider:
             else {}
         )
         claimed_local: set[str] = set()
+        claimed_local_scalings: set[str] = set()
         local_keys: list[str] = []
         for _entry_path, raw_roms, top_bases in parsed_docs:
             for k, v in top_bases.items():
-                shared_scalings.setdefault(k, dict(v))
+                if k not in claimed_local_scalings:
+                    shared_scalings[k] = dict(v)
+                    claimed_local_scalings.add(k)
             keys = _register_file_raw_roms(
                 raw_roms,
                 raw_by_key,
@@ -1605,7 +1900,9 @@ class RomRaiderXmlProvider:
         concrete: list[RomDefinition] = []
         resolve_errors: list[Exception] = []
         seen: set[str] = set()
-        for key in local_keys:
+        unique_keys = list(dict.fromkeys(local_keys))
+        isolate = multi or len(unique_keys) > 1
+        for key in unique_keys:
             if key in seen:
                 continue
             seen.add(key)
@@ -1623,14 +1920,14 @@ class RomRaiderXmlProvider:
                 if rom_def is not None:
                     concrete.append(rom_def)
             except Exception as exc:
-                if not multi:
+                if not isolate:
                     raise
                 resolve_errors.append(exc)
 
-        if not concrete and (resolve_errors or parse_errors) and not shared_scalings:
-            raise (resolve_errors[0] if resolve_errors else parse_errors[0])
         if not concrete and resolve_errors:
             raise resolve_errors[0]
+        if not concrete and parse_errors:
+            raise parse_errors[0]
 
         return RomDefinitionPack(
             schema_version=SCHEMA_VERSION,

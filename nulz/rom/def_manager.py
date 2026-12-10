@@ -27,6 +27,7 @@ from tools.can_dashboard.rom.romraider_xml import (
     RomRaiderXmlProvider,
     _RawRom,
     _parse_source_xml_documents,
+    _register_file_raw_roms,
 )
 
 
@@ -157,25 +158,22 @@ class DefinitionManager:
     def _collect_shared_xml_pool(
         self,
     ) -> tuple[
-        dict[str, _RawRom],
-        dict[str, dict[str, str]],
         dict[int, list[tuple[Path, list[_RawRom], dict[str, dict[str, str]]]]],
+        dict[int, list[Exception]],
         dict[int, Exception],
     ]:
-        """Parse enabled XML sources once to collect cross-file ROM and scaling bases."""
-        shared_roms: dict[str, _RawRom] = {}
-        shared_scalings: dict[str, dict[str, str]] = {}
+        """Parse enabled XML sources once for cross-file ROM and scaling resolution."""
         preparsed: dict[
             int, list[tuple[Path, list[_RawRom], dict[str, dict[str, str]]]]
         ] = {}
+        preparsed_errors: dict[int, list[Exception]] = {}
         parse_errors: dict[int, Exception] = {}
 
         xml_provider = self._registry.get("romraider-xml")
         if not isinstance(xml_provider, RomRaiderXmlProvider):
-            return shared_roms, shared_scalings, preparsed, parse_errors
+            return preparsed, preparsed_errors, parse_errors
 
-        # Parse in reverse priority so higher-priority entries win on xmlid/scalingbase collisions.
-        for idx in range(len(self._entries) - 1, -1, -1):
+        for idx in range(len(self._entries)):
             entry = self._entries[idx]
             if not entry.enabled:
                 continue
@@ -185,22 +183,51 @@ class DefinitionManager:
             if not xml_provider.can_load(src):
                 continue
             try:
-                docs, _errs = _parse_source_xml_documents(src)
+                docs, errs = _parse_source_xml_documents(src)
                 preparsed[idx] = docs
-                for _sub_path, raw_roms, top_bases in docs:
-                    for sb_k, sb_v in top_bases.items():
-                        shared_scalings[sb_k] = dict(sb_v)
-                    for raw in raw_roms:
-                        shared_roms[raw.xmlid.strip().upper()] = raw
+                preparsed_errors[idx] = errs
             except Exception as exc:
                 parse_errors[idx] = exc
-        return shared_roms, shared_scalings, preparsed, parse_errors
+        return preparsed, preparsed_errors, parse_errors
+
+    def _build_external_xml_pool(
+        self,
+        preparsed: Mapping[
+            int, list[tuple[Path, list[_RawRom], dict[str, dict[str, str]]]]
+        ],
+        *,
+        exclude_idx: int,
+    ) -> tuple[dict[str, _RawRom], dict[str, dict[str, str]]]:
+        """Build cross-source ROM/scaling pools excluding ``exclude_idx``."""
+        shared_roms: dict[str, _RawRom] = {}
+        shared_scalings: dict[str, dict[str, str]] = {}
+        # Lowest priority -> highest priority so higher-priority sources override lower ones,
+        # while first file within a single source wins consistently with RomRaiderXmlProvider.load.
+        for j in range(len(self._entries) - 1, -1, -1):
+            if j == exclude_idx or j not in preparsed:
+                continue
+            docs = preparsed[j]
+            source_claimed_scalings: set[str] = set()
+            source_claimed_roms: set[str] = set()
+            multi_doc = len(docs) > 1
+            for _sub_path, raw_roms, top_bases in docs:
+                for sb_k, sb_v in top_bases.items():
+                    if sb_k not in source_claimed_scalings:
+                        shared_scalings[sb_k] = dict(sb_v)
+                        source_claimed_scalings.add(sb_k)
+                _register_file_raw_roms(
+                    raw_roms,
+                    shared_roms,
+                    source_claimed_roms,
+                    allow_local_override=not multi_doc,
+                )
+        return shared_roms, shared_scalings
 
     def load_all(
         self,
     ) -> tuple[RomDefinitionPack, tuple[DefinitionSourceStatus, ...]]:
         """Load all enabled sources in priority order and build the merged pack."""
-        shared_xml_bases, shared_scaling_bases, preparsed_xml, xml_parse_errors = (
+        preparsed_xml, preparsed_xml_errors, xml_parse_errors = (
             self._collect_shared_xml_pool()
         )
         merged_roms: list[RomDefinition] = []
@@ -253,11 +280,15 @@ class DefinitionManager:
                     if isinstance(provider, RomRaiderXmlProvider):
                         if idx in xml_parse_errors:
                             raise xml_parse_errors[idx]
+                        ext_roms, ext_scalings = self._build_external_xml_pool(
+                            preparsed_xml, exclude_idx=idx
+                        )
                         sub_pack = provider.load(
                             src,
-                            extra_base_roms=shared_xml_bases,
-                            extra_scaling_bases=shared_scaling_bases,
+                            extra_base_roms=ext_roms,
+                            extra_scaling_bases=ext_scalings,
                             preparsed_docs=preparsed_xml.get(idx),
+                            preparsed_errors=preparsed_xml_errors.get(idx),
                         )
                     else:
                         sub_pack = provider.load(src)

@@ -24,9 +24,12 @@ from tools.can_dashboard.rom.defs import (
     ScalingDef,
     TableDef,
     _compile_expr,
+    parse_hex_bytes,
+    safe_read_file_bytes,
 )
 
 MAX_UNDO_HISTORY = 200
+MAX_ROM_IMAGE_BYTES = 64 * 1024 * 1024
 _FLOAT32_MAX = 3.4028234663852886e38
 
 _STRUCT_SPEC: dict[tuple[str, str], tuple[str, float, float]] = {
@@ -223,6 +226,54 @@ def _pack_scalar(
     return struct.pack(fmt, clamped)
 
 
+def _table_effective_bit_mask(tbl: TableDef) -> int | None:
+    """Return the bit mask owned by ``tbl`` for masked tables or BitwiseSwitch tables."""
+    if tbl.is_bitwise and tbl.bits and tbl.storage_type not in ("float", "bloblist"):
+        width = tbl.element_width
+        word_mask = (1 << (width * 8)) - 1
+        owned = 0
+        for b in tbl.bits:
+            if 0 <= b.position < width * 8:
+                owned |= 1 << b.position
+        return (owned & word_mask) if owned else None
+    if (
+        tbl.bit_mask is not None
+        and not tbl.is_switch
+        and not tbl.is_bitwise
+        and tbl.storage_type not in ("float", "bloblist")
+    ):
+        width = tbl.element_width
+        return tbl.bit_mask & ((1 << (width * 8)) - 1)
+    return None
+
+
+def _pack_masked_from_source(
+    dest_buf: bytes | bytearray,
+    dest_off: int,
+    src_buf: bytes | bytearray,
+    src_off: int,
+    width: int,
+    endian: str,
+    eff_mask: int,
+) -> bytes:
+    """Copy only ``eff_mask`` bits from ``src_buf[src_off]`` into ``dest_buf[dest_off]``."""
+    if dest_off < 0 or dest_off + width > len(dest_buf):
+        raise IndexError(
+            f"offset 0x{dest_off:X} out of bounds for buffer of length {len(dest_buf)}"
+        )
+    if src_off < 0 or src_off + width > len(src_buf):
+        raise IndexError(
+            f"offset 0x{src_off:X} out of bounds for buffer of length {len(src_buf)}"
+        )
+    u_fmt = _UNSIGNED_SPEC[(width, endian)]
+    word_mask = (1 << (width * 8)) - 1
+    mask = eff_mask & word_mask
+    src_u = int(struct.unpack_from(u_fmt, src_buf, src_off)[0])
+    dst_u = int(struct.unpack_from(u_fmt, dest_buf, dest_off)[0])
+    combined = ((dst_u & ~mask) | (src_u & mask)) & word_mask
+    return struct.pack(u_fmt, combined)
+
+
 def _merge_byte_edits(
     buf: bytearray, edits: dict[int, bytes]
 ) -> tuple[ByteChange, ...]:
@@ -239,6 +290,8 @@ def _merge_byte_edits(
             pos = offset + idx
             if buf[pos] != b:
                 byte_map[pos] = b
+            else:
+                byte_map.pop(pos, None)
     if not byte_map:
         return ()
     offsets = sorted(byte_map)
@@ -327,7 +380,7 @@ class RomSession:
         definition: RomDefinition | None = None,
     ) -> RomSession:
         path = Path(image_path)
-        data = path.read_bytes()
+        data = safe_read_file_bytes(path, max_bytes=MAX_ROM_IMAGE_BYTES)
         warnings: list[str] = []
         matched = pack.match_image(data)
         if definition is None:
@@ -336,11 +389,11 @@ class RomSession:
                 for candidate in pack.roms:
                     needle: bytes | None = None
                     if candidate.rom_id.internal_id_hex:
-                        cleaned = candidate.rom_id.internal_id_hex.replace(" ", "")
-                        if cleaned.lower().startswith("0x"):
-                            cleaned = cleaned[2:]
                         try:
-                            needle = bytes.fromhex(cleaned)
+                            needle = parse_hex_bytes(
+                                candidate.rom_id.internal_id_hex,
+                                strict_single_token=True,
+                            )
                         except ValueError:
                             continue
                     elif candidate.rom_id.internal_id_string:
@@ -373,10 +426,21 @@ class RomSession:
             chosen = definition
             if not chosen.match_image(data):
                 addr = chosen.rom_id.internal_id_address
-                needle_str = chosen.rom_id.internal_id_string or chosen.rom_id.internal_id_hex
                 actual = ""
-                if addr >= 0 and addr + len(needle_str) <= len(data):
-                    actual = data[addr : addr + len(needle_str)].decode("ascii", errors="replace")
+                if chosen.rom_id.internal_id_hex:
+                    needle_str = chosen.rom_id.internal_id_hex
+                    try:
+                        expected_bytes = parse_hex_bytes(
+                            needle_str, strict_single_token=True
+                        )
+                    except ValueError:
+                        expected_bytes = b""
+                    if expected_bytes and addr >= 0 and addr + len(expected_bytes) <= len(data):
+                        actual = data[addr : addr + len(expected_bytes)].hex().upper()
+                else:
+                    needle_str = chosen.rom_id.internal_id_string
+                    if needle_str and addr >= 0 and addr + len(needle_str) <= len(data):
+                        actual = data[addr : addr + len(needle_str)].decode("ascii", errors="replace")
                 warnings.append(
                     f"ROM ID mismatch: selected {chosen.rom_id.xmlid} "
                     f"(expects {needle_str!r} at 0x{addr:X}, size {chosen.rom_id.file_size}), "
@@ -386,7 +450,7 @@ class RomSession:
 
     def load_compare(self, compare_path: Path | str) -> list[str]:
         path = Path(compare_path)
-        data = path.read_bytes()
+        data = safe_read_file_bytes(path, max_bytes=MAX_ROM_IMAGE_BYTES)
         notes: list[str] = []
         if len(data) != len(self.stock_bytes):
             notes.append(
@@ -614,17 +678,18 @@ class RomSession:
                 p_start = tbl.address
                 p_end = p_start + byte_len
                 if p_end <= len(buf):
+                    eff_mask = _table_effective_bit_mask(tbl)
                     for m_addr in tbl.mirrors:
                         m_end = m_addr + byte_len
                         if m_end > len(buf):
                             continue
-                        if tbl.bit_mask is not None and not (tbl.is_switch or tbl.is_bitwise):
+                        if eff_mask is not None:
                             total = tbl.rows * tbl.cols
                             p_vals = _unpack_array(
-                                buf, p_start, total, tbl.storage_type, tbl.endian, tbl.bit_mask
+                                buf, p_start, total, tbl.storage_type, tbl.endian, eff_mask
                             )
                             m_vals = _unpack_array(
-                                buf, m_addr, total, tbl.storage_type, tbl.endian, tbl.bit_mask
+                                buf, m_addr, total, tbl.storage_type, tbl.endian, eff_mask
                             )
                             diff_cells = sum(1 for a, b in zip(p_vals, m_vals) if a != b)
                             if diff_cells:
@@ -694,37 +759,36 @@ class RomSession:
         mismatches = self.check_mirror_parity(source="current", table_id=table_id)
         if not mismatches:
             return 0
-        edits: dict[int, bytes] = {}
         staged = bytearray(self.working)
+        touched_ranges: list[tuple[int, int]] = []
         synced_regions = 0
         for item in mismatches:
             tbl = self.table(item.table_id)
-            if item.target == "table" and tbl.bit_mask is not None and not (tbl.is_switch or tbl.is_bitwise):
+            eff_mask = _table_effective_bit_mask(tbl) if item.target == "table" else None
+            if eff_mask is not None:
                 total = tbl.rows * tbl.cols
                 width = tbl.element_width
                 for idx in range(total):
                     p_off = item.primary_address + idx * width
                     m_off = item.mirror_address + idx * width
-                    p_masked = _unpack_scalar(
-                        staged, p_off, tbl.storage_type, tbl.endian, tbl.bit_mask
-                    )
-                    packed = _pack_scalar(
-                        staged,
-                        m_off,
-                        tbl.storage_type,
-                        tbl.endian,
-                        float(p_masked),
-                        tbl.bit_mask,
+                    packed = _pack_masked_from_source(
+                        staged, m_off, staged, p_off, width, tbl.endian, eff_mask
                     )
                     staged[m_off : m_off + width] = packed
-                    edits[m_off] = packed
+                touched_ranges.append((item.mirror_address, item.mirror_address + total * width))
             else:
                 primary_bytes = bytes(
                     staged[item.primary_address : item.primary_address + item.total_bytes]
                 )
                 staged[item.mirror_address : item.mirror_address + item.total_bytes] = primary_bytes
-                edits[item.mirror_address] = primary_bytes
+                touched_ranges.append((item.mirror_address, item.mirror_address + item.total_bytes))
             synced_regions += 1
+        # Build final edits from staged buffer so overlapping bit-masked mirrors never clobber each other.
+        edits: dict[int, bytes] = {}
+        for start, end in touched_ranges:
+            for pos in range(start, end):
+                if staged[pos] != self.working[pos]:
+                    edits[pos] = bytes([staged[pos]])
         label = (
             f"Resync mirrors ({self.table(table_id).name})"
             if table_id is not None
@@ -747,14 +811,24 @@ class RomSession:
         tbl = self.table(table_id)
         buf = self._buffer(source)
         offset = self._cell_offset(tbl, row, col)
-        return bytes(buf[offset : offset + tbl.element_width])
+        width = tbl.element_width
+        if offset < 0 or offset + width > len(buf):
+            raise IndexError(
+                f"cell range [0x{offset:X}, 0x{offset + width:X}) out of bounds for buffer of length {len(buf)}"
+            )
+        return bytes(buf[offset : offset + width])
 
     def read_table_raw_bytes(
         self, table_id: str, *, source: ImageSource = "current"
     ) -> bytes:
         tbl = self.table(table_id)
         buf = self._buffer(source)
-        return bytes(buf[tbl.address : tbl.address + tbl.byte_length])
+        byte_len = tbl.byte_length
+        if tbl.address < 0 or tbl.address + byte_len > len(buf):
+            raise IndexError(
+                f"table range [0x{tbl.address:X}, 0x{tbl.address + byte_len:X}) out of bounds for buffer of length {len(buf)}"
+            )
+        return bytes(buf[tbl.address : tbl.address + byte_len])
 
     def read_cell(
         self, table_id: str, row: int, col: int, *, source: ImageSource = "current"
@@ -927,11 +1001,12 @@ class RomSession:
         *,
         label: str,
         table_id: str | None = None,
+        capture_short_term: bool = True,
     ) -> bool:
         changes = _merge_byte_edits(self.working, edits)
         if not changes:
             return False
-        if table_id is not None and table_id not in self._short_term:
+        if capture_short_term and table_id is not None and table_id not in self._short_term:
             self.capture_short_term_baseline(table_id)
         for ch in changes:
             self.working[ch.offset : ch.offset + len(ch.after)] = ch.after
@@ -1006,7 +1081,9 @@ class RomSession:
                 edits[offset] = _pack_scalar(
                     self.working, offset, ax.storage_type, ax.endian, raw_val
                 )
-        return self._commit(edits, label=label, table_id=table_id)
+        return self._commit(
+            edits, label=label, table_id=table_id, capture_short_term=False
+        )
 
     def write_switch_state(self, table_id: str, state_name: str) -> bool:
         tbl = self.table(table_id)
@@ -1108,7 +1185,8 @@ class RomSession:
         baseline = self._short_term.get(table_id)
         if baseline is None:
             return False
-        if tbl.bit_mask is not None and not (tbl.is_switch or tbl.is_bitwise):
+        eff_mask = _table_effective_bit_mask(tbl)
+        if eff_mask is not None:
             edits: dict[int, bytes] = {}
             total = tbl.rows * tbl.cols
             width = tbl.element_width
@@ -1116,17 +1194,9 @@ class RomSession:
                 if len(snap) < total * width:
                     continue
                 for idx in range(total):
-                    snap_masked = _unpack_scalar(
-                        snap, idx * width, tbl.storage_type, tbl.endian, tbl.bit_mask
-                    )
                     off = base_addr + idx * width
-                    edits[off] = _pack_scalar(
-                        self.working,
-                        off,
-                        tbl.storage_type,
-                        tbl.endian,
-                        float(snap_masked),
-                        tbl.bit_mask,
+                    edits[off] = _pack_masked_from_source(
+                        self.working, off, snap, idx * width, width, tbl.endian, eff_mask
                     )
             return self._commit(
                 edits,
@@ -1146,11 +1216,21 @@ class RomSession:
         cell_list = list(cells)
         if not cell_list:
             return False
+        eff_mask = _table_effective_bit_mask(tbl)
         if tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist":
-            edits = {
-                addr: self.stock_bytes[addr : addr + tbl.byte_length]
-                for addr in tbl.all_addresses
-            }
+            edits: dict[int, bytes] = {}
+            byte_len = tbl.byte_length
+            for addr in tbl.all_addresses:
+                if addr < 0 or addr + byte_len > len(self.stock_bytes):
+                    raise IndexError(
+                        f"table range [0x{addr:X}, 0x{addr + byte_len:X}) out of bounds for stock image"
+                    )
+                if eff_mask is not None:
+                    edits[addr] = _pack_masked_from_source(
+                        self.working, addr, self.stock_bytes, addr, tbl.element_width, tbl.endian, eff_mask
+                    )
+                else:
+                    edits[addr] = self.stock_bytes[addr : addr + byte_len]
             return self._commit(
                 edits, label="Revert selection to stock", table_id=table_id
             )
@@ -1159,21 +1239,13 @@ class RomSession:
         for row, col in cell_list:
             for base_addr in tbl.all_addresses:
                 offset = self._cell_offset(tbl, row, col, base_address=base_addr)
-                if tbl.bit_mask is not None:
-                    stock_masked = _unpack_scalar(
-                        self.stock_bytes,
-                        offset,
-                        tbl.storage_type,
-                        tbl.endian,
-                        tbl.bit_mask,
+                if offset < 0 or offset + width > len(self.stock_bytes):
+                    raise IndexError(
+                        f"cell range [0x{offset:X}, 0x{offset + width:X}) out of bounds for stock image"
                     )
-                    edits[offset] = _pack_scalar(
-                        self.working,
-                        offset,
-                        tbl.storage_type,
-                        tbl.endian,
-                        float(stock_masked),
-                        tbl.bit_mask,
+                if eff_mask is not None:
+                    edits[offset] = _pack_masked_from_source(
+                        self.working, offset, self.stock_bytes, offset, width, tbl.endian, eff_mask
                     )
                 else:
                     edits[offset] = self.stock_bytes[offset : offset + width]
@@ -1181,13 +1253,18 @@ class RomSession:
 
     def revert_table(self, table_id: str) -> bool:
         tbl = self.table(table_id)
-        if tbl.bit_mask is not None:
+        eff_mask = _table_effective_bit_mask(tbl)
+        if eff_mask is not None:
             all_cells = [(r, c) for r in range(tbl.rows) for c in range(tbl.cols)]
             return self.revert_selection(table_id, all_cells)
-        edits = {
-            addr: self.stock_bytes[addr : addr + tbl.byte_length]
-            for addr in tbl.all_addresses
-        }
+        edits: dict[int, bytes] = {}
+        byte_len = tbl.byte_length
+        for addr in tbl.all_addresses:
+            if addr < 0 or addr + byte_len > len(self.stock_bytes):
+                raise IndexError(
+                    f"table range [0x{addr:X}, 0x{addr + byte_len:X}) out of bounds for stock image"
+                )
+            edits[addr] = self.stock_bytes[addr : addr + byte_len]
         return self._commit(
             edits,
             label=f"Revert {tbl.name} to stock",
@@ -1221,8 +1298,18 @@ class RomSession:
             empty: frozenset[tuple[int, int]] = frozenset()
             self._modified_cells_cache[table_id] = empty
             return empty
+        eff_mask = _table_effective_bit_mask(tbl)
         if tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist":
-            res = frozenset({(0, 0)})
+            if eff_mask is not None:
+                u_fmt = _UNSIGNED_SPEC[(tbl.element_width, tbl.endian)]
+                is_diff = any(
+                    (int(struct.unpack_from(u_fmt, self.working, addr)[0]) & eff_mask)
+                    != (int(struct.unpack_from(u_fmt, self.stock_bytes, addr)[0]) & eff_mask)
+                    for addr in valid_addrs
+                )
+                res = frozenset({(0, 0)}) if is_diff else frozenset()
+            else:
+                res = frozenset({(0, 0)})
             self._modified_cells_cache[table_id] = res
             return res
         changed: set[tuple[int, int]] = set()
@@ -1311,19 +1398,21 @@ class RomSession:
             recalculate_checksums=recalculate_checksums,
             verify_mirrors=verify_mirrors,
         )
-        with tempfile.NamedTemporaryFile(
-            prefix=dest.name + ".",
-            suffix=".tmp",
-            dir=dest.parent,
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
+        tmp_path: Path | None = None
         try:
+            with tempfile.NamedTemporaryFile(
+                prefix=dest.name + ".",
+                suffix=".tmp",
+                dir=dest.parent,
+                delete=False,
+            ) as handle:
+                tmp_path = Path(handle.name)
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(tmp_path, dest)
         except Exception:
-            tmp_path.unlink(missing_ok=True)
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
             raise
         return dest

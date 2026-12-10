@@ -51,10 +51,20 @@ class ChecksumReport:
 
 
 def _read_u(data: bytes | bytearray, offset: int, width: int) -> int:
+    if offset < 0 or offset + width > len(data):
+        raise ChecksumError(
+            f"checksum read [0x{offset:X}, 0x{offset + width:X}) out of bounds "
+            f"for image of {len(data)} bytes"
+        )
     return int.from_bytes(data[offset : offset + width], "big")
 
 
 def _write_u(data: bytearray, offset: int, width: int, value: int) -> None:
+    if offset < 0 or offset + width > len(data):
+        raise ChecksumError(
+            f"checksum write [0x{offset:X}, 0x{offset + width:X}) out of bounds "
+            f"for image of {len(data)} bytes"
+        )
     data[offset : offset + width] = value.to_bytes(width, "big")
 
 
@@ -115,12 +125,46 @@ def _calc_runtime32(
 
 
 def _validate_image(data: bytes | bytearray, layout: ChecksumLayoutDef) -> None:
+    if layout.rom_size <= 0:
+        raise ChecksumError(
+            f"layout {layout.key} has non-positive rom_size {layout.rom_size}"
+        )
     if len(data) != layout.rom_size:
         raise ChecksumError(
             f"image size {len(data)} does not match layout {layout.key} ({layout.rom_size})"
         )
+    for domain in layout.sum16_domains:
+        if not (0 <= domain.start <= domain.end <= layout.rom_size) or (
+            (domain.end - domain.start) % 2 != 0
+        ):
+            raise ChecksumError(
+                f"{layout.key}: sum16 domain {domain.key!r} has invalid range "
+                f"[{domain.start:#x}, {domain.end:#x})"
+            )
+        if not (0 <= domain.field <= layout.rom_size - 2):
+            raise ChecksumError(
+                f"{layout.key}: sum16 domain {domain.key!r} field {domain.field:#x} out of bounds"
+            )
+    for domain in layout.runtime32_domains:
+        if not (0 <= domain.start <= domain.end <= layout.rom_size) or (
+            (domain.end - domain.start) % 4 != 0
+        ):
+            raise ChecksumError(
+                f"{layout.key}: runtime32 domain {domain.key!r} has invalid range "
+                f"[{domain.start:#x}, {domain.end:#x})"
+            )
+        if not (0 <= domain.sum_field <= layout.rom_size - 4) or not (
+            0 <= domain.xor_field <= layout.rom_size - 4
+        ):
+            raise ChecksumError(
+                f"{layout.key}: runtime32 domain {domain.key!r} field out of bounds"
+            )
     prefix = layout.build_stock_prefix
     if prefix is not None:
+        if not (0 <= prefix.end <= layout.rom_size):
+            raise ChecksumError(
+                f"{layout.key}: stock prefix end {prefix.end:#x} out of bounds"
+            )
         digest = sha256(bytes(data[: prefix.end])).hexdigest()
         if digest != prefix.sha256:
             raise ChecksumError(

@@ -27,6 +27,7 @@ from tools.can_dashboard.mcp.bridge import (
 )
 from tools.can_dashboard.mcp.errors import (
     McpToolError,
+    NotFoundError,
     SafetyDeniedError,
     ValidationError,
 )
@@ -88,17 +89,35 @@ def _parse_cell_coords(raw: Any, rows: int, cols: int) -> list[tuple[int, int]]:
         if (
             not isinstance(item, (list, tuple))
             or len(item) != 2
-            or isinstance(item[0], bool)
-            or isinstance(item[1], bool)
+            or type(item[0]) is not int
+            or type(item[1]) is not int
         ):
-            raise ValidationError(f"Invalid cell coordinate {item!r}; expected [row, col].")
-        r, c = int(item[0]), int(item[1])
+            raise ValidationError(f"Invalid cell coordinate {item!r}; expected [row, col] integers.")
+        r, c = item[0], item[1]
         if not (0 <= r < rows and 0 <= c < cols):
             raise ValidationError(
                 f"Cell [{r}, {c}] out of bounds for table ({rows}x{cols})."
             )
         out.append((r, c))
     return out
+
+
+def _require_strict_int(raw: Any, name: str) -> int:
+    if type(raw) is not int:
+        raise ValidationError(f"{name} must be an integer, got {raw!r}.")
+    return raw
+
+
+def _require_finite_num(raw: Any, name: str) -> float:
+    if isinstance(raw, bool):
+        raise ValidationError(f"{name} must be a finite number, not bool.")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{name} must be a finite number, got {raw!r}.") from exc
+    if not math.isfinite(val):
+        raise ValidationError(f"{name} must be finite, got {raw!r}.")
+    return val
 
 
 def _unique_timestamped_path(directory: Path, prefix: str, suffix: str) -> Path:
@@ -723,13 +742,16 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 bridge.clear_compare_rom()
                 return {"action": "clear_compare", "ok": True}
             raw_path = str(args.get("path", "")).strip()
-            if not raw_path:
+            if not raw_path or "\x00" in raw_path:
                 raise ValidationError(f"path is required for action={action!r}.")
             target = Path(raw_path).expanduser().resolve()
             if action == "load_defs":
                 if not target.exists():
                     raise McpToolError(f"Definition source not found: {target}")
-                pack = bridge.load_definition_pack(target)
+                try:
+                    pack = bridge.load_definition_pack(target)
+                except (ValueError, FileNotFoundError, OSError) as exc:
+                    raise ValidationError(str(exc)) from exc
                 return {
                     "action": "load_defs",
                     "path": str(target),
@@ -738,15 +760,23 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
             if not target.is_file():
                 raise McpToolError(f"File not found: {target}")
             if action == "load_compare":
-                notes = bridge.load_compare_rom(target)
+                try:
+                    notes = bridge.load_compare_rom(target)
+                except (ValueError, FileNotFoundError, OSError) as exc:
+                    raise ValidationError(str(exc)) from exc
                 return {
                     "action": "load_compare",
                     "path": str(target),
                     "notes": list(notes),
                 }
             defs_raw = str(args.get("defs_path", "")).strip()
+            if "\x00" in defs_raw:
+                raise ValidationError("defs_path contains invalid characters.")
             defs_path = Path(defs_raw).expanduser().resolve() if defs_raw else None
-            session = bridge.open_rom(target, defs_path=defs_path)
+            try:
+                session = bridge.open_rom(target, defs_path=defs_path)
+            except (ValueError, FileNotFoundError, OSError) as exc:
+                raise ValidationError(str(exc)) from exc
             rid = session.definition.rom_id
             return {
                 "action": "open",
@@ -772,9 +802,9 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
             raise ValidationError("table_id is required.")
         if not rationale:
             raise ValidationError("rationale is required for ROM edits.")
-        if "expected_revision" not in args or isinstance(args["expected_revision"], bool):
+        if "expected_revision" not in args or type(args["expected_revision"]) is not int:
             raise ValidationError("expected_revision (integer) is required for ROM edits.")
-        expected_revision = int(args["expected_revision"])
+        expected_revision = args["expected_revision"]
 
         valid_ops = {
             "set_cells",
@@ -818,34 +848,47 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 "extrapolate_v",
                 "smooth",
             }
-            if op in numeric_ops and (
-                tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist"
-            ):
-                hint = (
-                    "use op='set_switch'"
-                    if tbl.is_switch
-                    else ("use op='set_bitwise'" if tbl.is_bitwise else "bloblist storage is not numerically editable")
-                )
-                raise ValidationError(
-                    f"Operation {op!r} is not supported on {tbl.type} table {tbl.name!r} ({hint})."
-                )
+            if op in numeric_ops:
+                if tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist":
+                    hint = (
+                        "use op='set_switch'"
+                        if tbl.is_switch
+                        else ("use op='set_bitwise'" if tbl.is_bitwise else "bloblist storage is not numerically editable")
+                    )
+                    raise ValidationError(
+                        f"Operation {op!r} is not supported on {tbl.type} table {tbl.name!r} ({hint})."
+                    )
+                tbl_scaling = session.active_scaling(table_id)
+                if not tbl_scaling.is_writable:
+                    raise ValidationError(
+                        f"Table {tbl.name!r} scaling ({tbl_scaling.units}) has no inverse expression and is read-only."
+                    )
 
             if op == "set_cells":
                 raw_updates = args.get("updates")
                 if not isinstance(raw_updates, list) or not raw_updates:
                     raise ValidationError("updates must be a non-empty list of {row, col, value}.")
+                tbl_scaling = session.active_scaling(table_id)
                 coords: list[tuple[int, int]] = []
                 preview: list[dict[str, Any]] = []
                 for item in raw_updates:
-                    r, c = int(item["row"]), int(item["col"])
+                    if not isinstance(item, dict) or "row" not in item or "col" not in item or "value" not in item:
+                        raise ValidationError("Each update entry must be an object with {row, col, value}.")
+                    r = _require_strict_int(item["row"], "update.row")
+                    c = _require_strict_int(item["col"], "update.col")
                     if not (0 <= r < tbl.rows and 0 <= c < tbl.cols):
                         raise ValidationError(f"Cell [{r}, {c}] out of bounds ({tbl.rows}x{tbl.cols}).")
-                    after = float(item["value"])
-                    if not math.isfinite(after):
-                        raise ValidationError(f"Cell [{r}, {c}] value must be finite, got {item['value']!r}.")
+                    after = _require_finite_num(item["value"], f"Cell [{r}, {c}] value")
+                    try:
+                        raw_check = tbl_scaling.eng_to_raw(after)
+                        if not math.isfinite(raw_check):
+                            raise ValueError("non-finite raw value")
+                    except (ValueError, ZeroDivisionError, OverflowError) as exc:
+                        raise ValidationError(f"Cell [{r}, {c}] value cannot be encoded: {exc}") from exc
                     before = _safe_num(session.read_cell(table_id, r, c))
                     coords.append((r, c))
-                    preview.append({"row": r, "col": c, "before": before, "after": after})
+                    if len(preview) < 64:
+                        preview.append({"row": r, "col": c, "before": before, "after": after})
                 return tbl.name, coords, preview
 
             if op == "pclink_math":
@@ -876,9 +919,14 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
             if op == "fill":
                 if "value" not in args:
                     raise ValidationError("value is required for op='fill'.")
-                val = float(args["value"])
-                if not math.isfinite(val):
-                    raise ValidationError(f"fill value must be finite, got {args['value']!r}.")
+                val = _require_finite_num(args["value"], "fill value")
+                tbl_scaling = session.active_scaling(table_id)
+                try:
+                    raw_check = tbl_scaling.eng_to_raw(val)
+                    if not math.isfinite(raw_check):
+                        raise ValueError("non-finite raw value")
+                except (ValueError, ZeroDivisionError, OverflowError) as exc:
+                    raise ValidationError(f"fill value cannot be encoded: {exc}") from exc
                 cells = _parse_cell_coords(args.get("cells"), tbl.rows, tbl.cols)
                 preview = [
                     {
@@ -893,7 +941,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
 
             if op == "nudge":
                 cells = _parse_cell_coords(args.get("cells"), tbl.rows, tbl.cols)
-                steps = int(args.get("steps", 1))
+                steps = _require_strict_int(args.get("steps", 1), "steps")
                 coarse = bool(args.get("coarse", False))
                 scaling = session.active_scaling(table_id)
                 step_val = scaling.coarse_step() if coarse else scaling.fine_step()
@@ -920,8 +968,6 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 "smooth",
             }:
                 cells = _parse_cell_coords(args.get("cells"), tbl.rows, tbl.cols)
-                # Preview via temporary working-byte simulation on a lightweight clone is unnecessary:
-                # report target cells; exact values are returned after commit (or on dry_run via copy).
                 preview = [
                     {"row": r, "col": c, "before": _safe_num(session.read_cell(table_id, r, c))}
                     for r, c in cells[:64]
@@ -935,19 +981,31 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 ax_def = tbl.x_axis if axis == "x" else tbl.y_axis
                 if ax_def is None or not ax_def.is_editable:
                     raise ValidationError(f"Table {tbl.name!r} {axis}-axis is not editable in ROM.")
+                ax_scaling = session.active_axis_scaling(table_id, axis)  # type: ignore[arg-type]
+                if not ax_scaling.is_writable:
+                    raise ValidationError(
+                        f"Table {tbl.name!r} {axis}-axis scaling ({ax_scaling.units}) is read-only."
+                    )
                 raw_updates = args.get("updates")
                 if not isinstance(raw_updates, list) or not raw_updates:
                     raise ValidationError("updates must be a non-empty list of {index, value}.")
                 cur_axis = session.read_axis_values(table_id, axis)  # type: ignore[arg-type]
                 preview = []
                 for item in raw_updates:
-                    idx = int(item["index"])
+                    if not isinstance(item, dict) or "index" not in item or "value" not in item:
+                        raise ValidationError("Each axis update entry must be an object with {index, value}.")
+                    idx = _require_strict_int(item["index"], "axis update index")
                     if not (0 <= idx < len(cur_axis)):
                         raise ValidationError(f"axis index {idx} out of range 0..{len(cur_axis) - 1}.")
-                    after = float(item["value"])
-                    if not math.isfinite(after):
-                        raise ValidationError(f"axis index {idx} value must be finite, got {item['value']!r}.")
-                    preview.append({"axis": axis, "index": idx, "before": _safe_num(cur_axis[idx]), "after": after})
+                    after = _require_finite_num(item["value"], f"axis index {idx} value")
+                    try:
+                        raw_check = ax_scaling.eng_to_raw(after)
+                        if not math.isfinite(raw_check):
+                            raise ValueError("non-finite raw value")
+                    except (ValueError, ZeroDivisionError, OverflowError) as exc:
+                        raise ValidationError(f"axis index {idx} value cannot be encoded: {exc}") from exc
+                    if len(preview) < 64:
+                        preview.append({"axis": axis, "index": idx, "before": _safe_num(cur_axis[idx]), "after": after})
                 return tbl.name, [], preview
 
             if op == "interpolate_axis":
@@ -957,10 +1015,41 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 ax_def = tbl.x_axis if axis == "x" else tbl.y_axis
                 if ax_def is None or not ax_def.is_editable:
                     raise ValidationError(f"Table {tbl.name!r} {axis}-axis is not editable in ROM.")
+                ax_scaling = session.active_axis_scaling(table_id, axis)  # type: ignore[arg-type]
+                if not ax_scaling.is_writable:
+                    raise ValidationError(
+                        f"Table {tbl.name!r} {axis}-axis scaling ({ax_scaling.units}) is read-only."
+                    )
                 indices = args.get("indices")
                 if not isinstance(indices, list) or len(indices) < 3:
                     raise ValidationError("indices must contain at least 3 axis indices.")
-                return tbl.name, [], [{"axis": axis, "indices": [int(i) for i in indices]}]
+                cur_axis = session.read_axis_values(table_id, axis)  # type: ignore[arg-type]
+                parsed_idx = [_require_strict_int(i, "axis index") for i in indices]
+                uniq_sorted = sorted(set(parsed_idx))
+                if len(uniq_sorted) < 3:
+                    raise ValidationError("indices must contain at least 3 distinct axis indices.")
+                i0, i1 = uniq_sorted[0], uniq_sorted[-1]
+                if i0 < 0 or i1 >= len(cur_axis):
+                    raise ValidationError(
+                        f"axis indices [{i0}..{i1}] out of range 0..{len(cur_axis) - 1}."
+                    )
+                v0 = float(cur_axis[i0])
+                v1 = float(cur_axis[i1])
+                if not (math.isfinite(v0) and math.isfinite(v1)):
+                    raise ValidationError("axis interpolation endpoints must be finite.")
+                preview = []
+                for idx in uniq_sorted[1:-1][:64]:
+                    t = (idx - i0) / (i1 - i0)
+                    after = v0 + t * (v1 - v0)
+                    preview.append(
+                        {
+                            "axis": axis,
+                            "index": idx,
+                            "before": _safe_num(cur_axis[idx]),
+                            "after": _safe_num(after),
+                        }
+                    )
+                return tbl.name, [], preview
 
             if op == "set_switch":
                 if not tbl.is_switch or not tbl.states:
@@ -1158,38 +1247,43 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
             table_id = str(args.get("table_id", "")).strip() or None
             changed = False
             tx_label: str | None = None
-            if action == "undo":
-                tx = session.undo()
-                changed = tx is not None
-                tx_label = tx.label if tx is not None else None
-            elif action == "redo":
-                tx = session.redo()
-                changed = tx is not None
-                tx_label = tx.label if tx is not None else None
-            elif action == "undo_short_term":
-                if not table_id:
-                    raise ValidationError("table_id is required for action='undo_short_term'.")
-                changed = session.undo_short_term(table_id)
-            elif action == "revert_cells":
-                if not table_id:
-                    raise ValidationError("table_id is required for action='revert_cells'.")
-                tbl = session.table(table_id)
-                if tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist":
-                    raise ValidationError(
-                        f"Use action='revert_table' for {tbl.type} table {tbl.name!r}."
-                    )
-                coords = _parse_cell_coords(args.get("cells"), tbl.rows, tbl.cols)
-                changed = session.revert_selection(table_id, coords)
-            elif action == "revert_table":
-                if not table_id:
-                    raise ValidationError("table_id is required for action='revert_table'.")
-                changed = session.revert_table(table_id)
-            elif action == "revert_all":
-                changed = session.revert_all()
-            elif action == "resync_mirrors":
-                synced = session.resync_mirrors(table_id=table_id)
-                changed = synced > 0
-                tx_label = f"Resynced {synced} mirrored region(s)" if synced else None
+            try:
+                if action == "undo":
+                    tx = session.undo()
+                    changed = tx is not None
+                    tx_label = tx.label if tx is not None else None
+                elif action == "redo":
+                    tx = session.redo()
+                    changed = tx is not None
+                    tx_label = tx.label if tx is not None else None
+                elif action == "undo_short_term":
+                    if not table_id:
+                        raise ValidationError("table_id is required for action='undo_short_term'.")
+                    changed = session.undo_short_term(table_id)
+                elif action == "revert_cells":
+                    if not table_id:
+                        raise ValidationError("table_id is required for action='revert_cells'.")
+                    tbl = session.table(table_id)
+                    if tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist":
+                        raise ValidationError(
+                            f"Use action='revert_table' for {tbl.type} table {tbl.name!r}."
+                        )
+                    coords = _parse_cell_coords(args.get("cells"), tbl.rows, tbl.cols)
+                    changed = session.revert_selection(table_id, coords)
+                elif action == "revert_table":
+                    if not table_id:
+                        raise ValidationError("table_id is required for action='revert_table'.")
+                    changed = session.revert_table(table_id)
+                elif action == "revert_all":
+                    changed = session.revert_all()
+                elif action == "resync_mirrors":
+                    synced = session.resync_mirrors(table_id=table_id)
+                    changed = synced > 0
+                    tx_label = f"Resynced {synced} mirrored region(s)" if synced else None
+            except KeyError as exc:
+                raise NotFoundError(f"Unknown ROM table_id: {table_id!r}") from exc
+            except (IndexError, ValueError) as exc:
+                raise ValidationError(str(exc)) from exc
 
             if changed:
                 bridge.notify_rom_edited(
@@ -1221,17 +1315,25 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
             session = _require_rom_session(bridge)
             src_path = session.source_path
             if raw_out:
+                if "\x00" in raw_out:
+                    raise ValidationError("output_path contains invalid characters.")
                 candidate = Path(raw_out).expanduser()
+                if not candidate.name:
+                    raise ValidationError(f"output_path {raw_out!r} must include a filename.")
                 if not candidate.is_absolute():
                     base_dir = src_path.parent if src_path is not None else Path.cwd()
                     candidate = base_dir / candidate
+                if candidate.exists() and candidate.is_dir():
+                    raise ValidationError(f"Target path {str(candidate.resolve())!r} is a directory.")
                 if candidate.suffix.lower() != ".bin":
-                    candidate = candidate.with_suffix(".bin")
+                    candidate = candidate.with_name(candidate.name + ".bin")
             else:
                 base_dir = src_path.parent if src_path is not None else Path.cwd()
                 stem = src_path.stem if src_path is not None else session.definition.rom_id.xmlid
                 candidate = base_dir / f"{stem}-edited-rev{session.revision}.bin"
             dest = candidate.resolve()
+            if dest.exists() and dest.is_dir():
+                raise ValidationError(f"Target path {str(dest)!r} is a directory.")
 
             if dest.exists() and not overwrite:
                 is_src = src_path is not None and dest == src_path.resolve()
@@ -1244,34 +1346,46 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     hint + "Specify a new output_path or pass overwrite=True."
                 )
 
+            from tools.can_dashboard.rom.checksums import ChecksumError
+
             try:
                 written = session.export_file(dest, recalculate_checksums=recalc)
             except MirrorParityError as error:
                 raise ValidationError(
                     f"{error} Call rom_history_action(action='resync_mirrors') before exporting."
                 ) from error
+            except (ChecksumError, OSError, ValueError) as error:
+                raise ValidationError(str(error)) from error
             payload = written.read_bytes()
             sha256_hex = hashlib.sha256(payload).hexdigest()
             md5_hex = hashlib.md5(payload).hexdigest()
             layout = session.definition.checksum_layout
             ck_info: dict[str, Any] | None = None
             if layout is not None:
-                report = verify_rom_checksums(payload, layout)
-                ck_info = {
-                    "layout": report.layout_key,
-                    "valid": bool(report.valid),
-                    "domains": [
-                        {
-                            "key": d.key,
-                            "kind": d.kind,
-                            "stored": f"0x{d.stored:X}",
-                            "calculated": f"0x{d.calculated:X}",
-                            "valid": bool(d.valid),
-                            "retained": bool(d.retained),
-                        }
-                        for d in report.domains
-                    ],
-                }
+                try:
+                    report = verify_rom_checksums(payload, layout)
+                    ck_info = {
+                        "layout": report.layout_key,
+                        "valid": bool(report.valid),
+                        "domains": [
+                            {
+                                "key": d.key,
+                                "kind": d.kind,
+                                "stored": f"0x{d.stored:X}",
+                                "calculated": f"0x{d.calculated:X}",
+                                "valid": bool(d.valid),
+                                "retained": bool(d.retained),
+                            }
+                            for d in report.domains
+                        ],
+                    }
+                except ChecksumError as error:
+                    ck_info = {
+                        "layout": layout.key,
+                        "valid": False,
+                        "error": str(error),
+                        "domains": [],
+                    }
 
             did_recalc = bool(recalc and session.definition.checksum_layout is not None)
             bridge.notify_rom_exported(
@@ -1282,6 +1396,12 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     else f"Exported ROM (checksums not recalculated) · {written.name}"
                 ),
             )
+            if did_recalc:
+                note = "ROM image written atomically with verified checksums. Qualify with make preflash before flashing to an ECU."
+            elif layout is not None:
+                note = "ROM image written atomically without checksum recalculation (recalculate_checksums=False)."
+            else:
+                note = "ROM image written atomically without checksum recalculation (no checksum layout bound for this definition)."
             return {
                 "exported": True,
                 "path": str(written),
@@ -1296,11 +1416,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 "checksums_recalculated": did_recalc,
                 "checksums": ck_info,
                 "rationale": rationale,
-                "note": (
-                    "ROM image written atomically with verified checksums. Qualify with make preflash before flashing to an ECU."
-                    if did_recalc
-                    else "ROM image written atomically without checksum recalculation (no checksum layout bound for this definition)."
-                ),
+                "note": note,
             }
 
         return bridge.invoke(_run)
@@ -1519,7 +1635,10 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 if not table_id:
                     raise ValidationError("table_id is required for action='open_rom_table'.")
                 session = _require_rom_session(bridge)
-                tbl = session.table(table_id)
+                try:
+                    tbl = session.table(table_id)
+                except KeyError as exc:
+                    raise NotFoundError(f"Unknown ROM table_id: {table_id!r}") from exc
                 raw_cells = args.get("select_cells")
                 selected = (
                     _parse_cell_coords(raw_cells, tbl.rows, tbl.cols)

@@ -143,16 +143,31 @@ class _Rom2DCurveCanvas(QWidget):
                     self._cursor_idx = best
                 session = self._get_session()
                 if session is not None:
-                    anchor_val = session.read_cell(self._table_id, 0, best)
+                    try:
+                        scaling = session.active_scaling(self._table_id)
+                        if not scaling.is_writable:
+                            win = self.window()
+                            if hasattr(win, "toasts"):
+                                win.toasts.push(
+                                    f"Read-only scaling ({scaling.units}): cannot drag curve"
+                                )
+                            event.accept()
+                            return
+                        anchor_val = session.read_cell(self._table_id, 0, best)
+                    except (KeyError, ValueError, IndexError):
+                        anchor_val = math.nan
                     if math.isfinite(anchor_val):
                         self._drag_idx = best
                         self._drag_start_y = float(pt.y())
                         self._drag_last_delta = 0.0
-                        self._drag_start_vals = {
-                            idx: val
-                            for idx in sorted(self._selected_indices)
-                            if math.isfinite(val := session.read_cell(self._table_id, 0, idx))
-                        }
+                        self._drag_start_vals = {}
+                        for idx in sorted(self._selected_indices):
+                            try:
+                                val = session.read_cell(self._table_id, 0, idx)
+                            except (KeyError, ValueError, IndexError):
+                                continue
+                            if math.isfinite(val):
+                                self._drag_start_vals[idx] = val
                         self.setCursor(Qt.CursorShape.SizeVerCursor)
                 event.accept()
                 return
@@ -238,12 +253,15 @@ class _Rom2DCurveCanvas(QWidget):
         if key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
             steps = 1 if key in (Qt.Key.Key_Up, Qt.Key.Key_PageUp) else -1
             coarse = shift or key in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown)
+            if not session.active_scaling(tbl.id).is_writable:
+                event.accept()
+                return
             cells = {(0, i) for i in self._sync_selection_from_table(n)}
             try:
                 if nudge_selection(session, tbl.id, cells, steps=steps, coarse=coarse):
                     self.edited.emit()
                     self.update()
-            except (ValueError, ZeroDivisionError):
+            except (ValueError, ZeroDivisionError, IndexError):
                 pass
             event.accept()
             return
@@ -283,8 +301,24 @@ class _Rom2DCurveCanvas(QWidget):
                 return
         super().keyPressEvent(event)
 
+    def set_table_id(self, table_id: str) -> None:
+        self._table_id = table_id
+        self._anchor_idx = 0
+        self._cursor_idx = 0
+        self._selected_indices = {0}
+        self._hover_idx = None
+        self._drag_idx = None
+        self._drag_start_vals.clear()
+        self.update()
+
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
+        try:
+            self._paint_curve(painter)
+        finally:
+            painter.end()
+
+    def _paint_curve(self, painter: QPainter) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         t = self._theme
         painter.fillRect(self.rect(), QColor(t.bg))
@@ -293,21 +327,29 @@ class _Rom2DCurveCanvas(QWidget):
         if session is None or not self._table_id:
             painter.setPen(QColor(t.muted))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Open a ROM (.bin) for 2D curve")
-            painter.end()
             return
         try:
             tbl = session.table(self._table_id)
         except KeyError:
-            painter.end()
+            painter.setPen(QColor(t.muted))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Table not in loaded ROM")
             return
 
-        cur_vals = session.read_table_matrix_cached(tbl.id)[0]
-        x_vals = session.read_axis_values_cached(tbl.id, "x")
-        cmp_vals = (
-            session.read_table_matrix_cached(tbl.id, source="compare")[0]
-            if session.compare_bytes is not None
-            else session.read_table_matrix_cached(tbl.id, source="stock")[0]
-        )
+        try:
+            cur_vals = session.read_table_matrix_cached(tbl.id)[0]
+            x_vals = session.read_axis_values_cached(tbl.id, "x")
+        except (ValueError, IndexError) as exc:
+            painter.setPen(QColor(t.muted))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, f"Cannot render table: {exc}")
+            return
+        try:
+            cmp_vals = (
+                session.read_table_matrix_cached(tbl.id, source="compare")[0]
+                if session.compare_bytes is not None
+                else session.read_table_matrix_cached(tbl.id, source="stock")[0]
+            )
+        except (ValueError, IndexError):
+            cmp_vals = ()
         all_vals = [v for v in (*cur_vals, *cmp_vals) if math.isfinite(v)]
         lo = min(all_vals) if all_vals else 0.0
         hi = max(all_vals) if all_vals else 1.0
@@ -536,7 +578,6 @@ class _Rom2DCurveCanvas(QWidget):
                 Qt.AlignmentFlag.AlignCenter,
                 x_caption,
             )
-        painter.end()
 
 
 class Rom2DWidgetCard(WidgetCardBase):
@@ -769,7 +810,7 @@ class Rom2DWidgetCard(WidgetCardBase):
         new_tid = str(spec.options.get("table_id", ""))
         if new_tid != self._table_id:
             self._table_id = new_tid
-            self.curve_canvas._table_id = new_tid
+            self.curve_canvas.set_table_id(new_tid)
             self.table_canvas.set_table_id(new_tid)
         self._last_meta_sig = None
         self._last_render_sig = None
@@ -812,8 +853,13 @@ class Rom2DWidgetCard(WidgetCardBase):
 
     def _revert_table(self) -> None:
         session = self._get_session()
-        if session is not None and self._table_id and session.revert_table(self._table_id):
-            self._handle_edited()
+        if session is None or not self._table_id:
+            return
+        try:
+            if session.revert_table(self._table_id):
+                self._handle_edited()
+        except (KeyError, ValueError, IndexError):
+            pass
 
     def _reset_tracking(self) -> None:
         if self._table_id:
@@ -821,14 +867,28 @@ class Rom2DWidgetCard(WidgetCardBase):
             self.curve_canvas.update()
             self.table_canvas.update()
 
+    def _clear_stale_meta(self) -> None:
+        self._last_meta_sig = None
+        self.unit_label.setText("")
+        self.dirty_label.setText("")
+        self.dirty_label.hide()
+        self.mirror_badge.hide()
+        self._table_help_text = ""
+        self._mirror_help_text = ""
+        self._title_help_btn.hide()
+        if hasattr(self, "live_readout"):
+            self.live_readout.setText("")
+
     def _update_meta(self) -> None:
         t = self._theme
         session = self._get_session()
         if session is None or not self._table_id:
+            self._clear_stale_meta()
             return
         try:
             tbl = session.table(self._table_id)
         except KeyError:
+            self._clear_stale_meta()
             return
         tracker = self._get_tracker()
         sig = (id(session), session.revision, t.name, round(current_ui_scale(), 2))

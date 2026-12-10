@@ -60,6 +60,7 @@ LAST_DIR_KEYS: frozenset[str] = frozenset({
     "defs",
     "session",
     "export_rom",
+    "export_csv",
     "export_loop",
     "logs",
 })
@@ -352,7 +353,7 @@ def default_logs_dir(
 def normalize_path_str(raw: Any) -> str:
     if isinstance(raw, str):
         cleaned = raw.strip()
-        if cleaned and len(cleaned) <= 1024:
+        if cleaned and "\x00" not in cleaned and len(cleaned) <= 1024:
             return cleaned
     return ""
 

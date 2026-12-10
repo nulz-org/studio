@@ -315,13 +315,41 @@ class _RomTableCanvas(QWidget):
         self.selection_changed.emit()
         self.update()
 
+    def _clamp_selection(self, tbl: TableDef | None = None) -> set[tuple[int, int]]:
+        if tbl is None:
+            tbl = self._table_def()
+        if tbl is None:
+            return set()
+        valid = {
+            (r, c)
+            for r, c in self._selected
+            if 0 <= r < tbl.rows and 0 <= c < tbl.cols
+        }
+        if not valid:
+            valid = {(0, 0)}
+        if valid != self._selected:
+            self._selected = valid
+        ar, ac = self._anchor
+        if not (0 <= ar < tbl.rows and 0 <= ac < tbl.cols):
+            self._anchor = sorted(valid)[0]
+        cr, cc = self._cursor
+        if not (0 <= cr < tbl.rows and 0 <= cc < tbl.cols):
+            self._cursor = self._anchor
+        return valid
+
     def select_cells(
         self,
         cells: list[tuple[int, int]] | set[tuple[int, int]],
         *,
         anchor: tuple[int, int] | None = None,
     ) -> None:
-        cleaned = set(cells)
+        tbl = self._table_def()
+        if tbl is not None:
+            cleaned = {
+                (r, c) for r, c in cells if 0 <= r < tbl.rows and 0 <= c < tbl.cols
+            }
+        else:
+            cleaned = set(cells)
         if not cleaned:
             return
         self._selected = cleaned
@@ -487,14 +515,20 @@ class _RomTableCanvas(QWidget):
             event.accept()
             return
         if not ctrl and key == Qt.Key.Key_U:
-            if session.revert_selection(tbl.id, self._selected):
-                self._after_edit()
+            try:
+                if session.revert_selection(tbl.id, self._clamp_selection(tbl)):
+                    self._after_edit()
+            except (KeyError, ValueError, IndexError):
+                pass
             event.accept()
             return
         if not ctrl and key == Qt.Key.Key_X:
             if shift:
-                if session.revert_selection(tbl.id, self._selected):
-                    self._after_edit()
+                try:
+                    if session.revert_selection(tbl.id, self._clamp_selection(tbl)):
+                        self._after_edit()
+                except (KeyError, ValueError, IndexError):
+                    pass
             else:
                 self.axis_setup_requested.emit()
             event.accept()
@@ -508,23 +542,29 @@ class _RomTableCanvas(QWidget):
 
     def _copy_tsv(self) -> None:
         session = self._get_session()
-        if session is None or not self._table_id:
+        tbl = self._table_def()
+        if session is None or tbl is None:
             return
-        text = copy_selection_tsv(session, self._table_id, self._selected)
+        try:
+            text = copy_selection_tsv(session, tbl.id, self._clamp_selection(tbl))
+        except (KeyError, ValueError, IndexError):
+            return
         if text:
             QApplication.clipboard().setText(text)
 
     def _paste_tsv(self) -> None:
         session = self._get_session()
-        if session is None or not self._table_id:
+        tbl = self._table_def()
+        if session is None or tbl is None:
             return
+        self._clamp_selection(tbl)
         text = QApplication.clipboard().text()
         if not text:
             return
         try:
-            if paste_selection_tsv(session, self._table_id, self._anchor, text) > 0:
+            if paste_selection_tsv(session, tbl.id, self._anchor, text) > 0:
                 self._after_edit()
-        except (ValueError, ZeroDivisionError) as exc:
+        except (KeyError, ValueError, ZeroDivisionError, IndexError) as exc:
             win = self.window()
             if hasattr(win, "toasts"):
                 win.toasts.push(f"Paste failed: {exc}")
@@ -547,7 +587,11 @@ class _RomTableCanvas(QWidget):
         if chosen:
             if hasattr(win, "remember_dialog_dir"):
                 win.remember_dialog_dir("export_csv", chosen)
-            Path(chosen).write_text(export_table_csv(session, tbl.id), encoding="utf-8")
+            try:
+                Path(chosen).write_text(export_table_csv(session, tbl.id), encoding="utf-8")
+            except (OSError, ValueError, IndexError, KeyError) as exc:
+                if hasattr(win, "toasts"):
+                    win.toasts.push(f"CSV export failed: {exc}")
 
     def _open_context_menu(self, pos: QPoint) -> None:
         session = self._get_session()
@@ -682,19 +726,23 @@ class _RomTableCanvas(QWidget):
 
     def _run_op(self, fn) -> None:
         session = self._get_session()
-        if session is None or not self._table_id:
+        tbl = self._table_def()
+        if session is None or tbl is None:
             return
         try:
-            if fn(session, self._table_id, self._selected):
+            if fn(session, tbl.id, self._clamp_selection(tbl)):
                 self._after_edit()
-        except (ValueError, ZeroDivisionError) as exc:
+        except (KeyError, ValueError, ZeroDivisionError, IndexError) as exc:
             win = self.window()
             if hasattr(win, "toasts"):
                 win.toasts.push(f"Edit failed: {exc}")
 
     def _run_session_bool(self, fn: Callable[[], bool]) -> None:
-        if fn():
-            self._after_edit()
+        try:
+            if fn():
+                self._after_edit()
+        except (KeyError, ValueError, IndexError):
+            pass
 
     def _ensure_static_pixmap(
         self, session: RomSession, tbl: TableDef
@@ -725,19 +773,28 @@ class _RomTableCanvas(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.fillRect(QRectF(0, 0, w, h), QColor(t.bg))
 
+        self._clamp_selection(tbl)
         left, top, cell_w, cell_h = self._grid_geometry(tbl)
         rail_w = self._rail_w if tbl.is_3d else 0.0
-        matrix = (
-            session.read_table_matrix_cached(tbl.id)
-            if self._view_mode == "current"
-            else compute_view_matrix(session, tbl.id, self._view_mode)
-        )
+        try:
+            matrix = (
+                session.read_table_matrix_cached(tbl.id)
+                if self._view_mode == "current"
+                else compute_view_matrix(session, tbl.id, self._view_mode)
+            )
+            x_vals = session.read_axis_values_cached(tbl.id, "x")
+            y_vals = session.read_axis_values_cached(tbl.id, "y") if tbl.is_3d else ()
+        except (ValueError, IndexError) as exc:
+            p.setPen(QColor(t.muted))
+            p.drawText(QRectF(0, 0, w, h), Qt.AlignmentFlag.AlignCenter, f"Cannot render table: {exc}")
+            p.end()
+            self._static_pixmap = pix
+            self._static_key = key
+            return pix
         scaling = session.active_scaling(tbl.id)
         x_scaling = session.active_axis_scaling(tbl.id, "x") if tbl.x_axis is not None else None
         y_scaling = session.active_axis_scaling(tbl.id, "y") if tbl.y_axis is not None else None
         modified = session._modified_cells_cached(tbl.id)
-        x_vals = session.read_axis_values_cached(tbl.id, "x")
-        y_vals = session.read_axis_values_cached(tbl.id, "y") if tbl.is_3d else ()
 
         finite_vals = [
             v for row in matrix for v in row if v is not None and math.isfinite(v)

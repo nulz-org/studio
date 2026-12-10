@@ -1100,26 +1100,41 @@ def register_read_tools(
             if session is None:
                 return {"loaded": False}
             info = _rom_summary(session)
-            cs_report = session.verify_checksums()
-            info["checksums"] = (
-                {
-                    "layout_key": cs_report.layout_key,
-                    "all_ok": cs_report.valid,
-                    "domains": [
-                        {
-                            "key": d.key,
-                            "kind": d.kind,
-                            "ok": d.valid,
-                            "stored": f"0x{d.stored:X}",
-                            "calculated": f"0x{d.calculated:X}",
-                            "retained": d.retained,
-                        }
-                        for d in cs_report.domains
-                    ],
+            from tools.can_dashboard.rom.checksums import ChecksumError
+
+            try:
+                cs_report = session.verify_checksums()
+            except ChecksumError as exc:
+                info["checksums"] = {
+                    "layout_key": (
+                        session.definition.checksum_layout.key
+                        if session.definition.checksum_layout is not None
+                        else None
+                    ),
+                    "all_ok": False,
+                    "error": str(exc),
+                    "domains": [],
                 }
-                if cs_report is not None
-                else None
-            )
+            else:
+                info["checksums"] = (
+                    {
+                        "layout_key": cs_report.layout_key,
+                        "all_ok": cs_report.valid,
+                        "domains": [
+                            {
+                                "key": d.key,
+                                "kind": d.kind,
+                                "ok": d.valid,
+                                "stored": f"0x{d.stored:X}",
+                                "calculated": f"0x{d.calculated:X}",
+                                "retained": d.retained,
+                            }
+                            for d in cs_report.domains
+                        ],
+                    }
+                    if cs_report is not None
+                    else None
+                )
             info["modified_tables"] = session.modified_table_counts()
             mismatches = session.check_mirror_parity(source="current")
             info["mirror_parity"] = {
@@ -1249,10 +1264,19 @@ def register_read_tools(
 
                 src = "stock" if mode == "stock" else ("compare" if mode == "compare" else "current")
 
-                if tbl.is_switch:
-                    state_name, raw_bytes = session.read_switch_state(table_id, source=src)
-                    mod_cells = sorted([r, c] for r, c in session.modified_cells(table_id))
-                    return {
+                if tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist":
+                    try:
+                        mod_cells = sorted([r, c] for r, c in session.modified_cells(table_id))
+                        raw_bytes = session.read_table_raw_bytes(table_id, source=src)
+                        state_name = None
+                        bits_map: dict[str, bool] | None = None
+                        if tbl.is_switch:
+                            state_name, raw_bytes = session.read_switch_state(table_id, source=src)
+                        elif tbl.is_bitwise:
+                            bits_map = session.read_bitwise_state(table_id, source=src)
+                    except (IndexError, ValueError) as exc:
+                        raise ValidationError(str(exc)) from exc
+                    out: dict[str, Any] = {
                         "rom_id": session.definition.rom_id.xmlid,
                         "revision": session.revision,
                         "table": {
@@ -1276,33 +1300,44 @@ def register_read_tools(
                         "col_slice": [0, len(raw_bytes)],
                         "x_axis": {"name": None, "unit": "", "description": "", "mirrors": [], "values": []},
                         "y_axis": {"name": None, "unit": "", "description": "", "mirrors": [], "values": []},
-                        "state": state_name,
                         "raw_hex": raw_bytes.hex(" ").upper(),
-                        "available_states": [st.name for st in (tbl.states or ())],
                         "values": [[int(b) for b in raw_bytes]],
                         "modified_cells": mod_cells,
                     }
+                    if tbl.is_switch:
+                        out["state"] = state_name
+                        out["available_states"] = [st.name for st in (tbl.states or ())]
+                    if tbl.is_bitwise:
+                        out["bits"] = bits_map or {}
+                        out["available_bits"] = [
+                            {"name": b.name, "position": b.position}
+                            for b in (tbl.bits or ())
+                        ]
+                    return out
 
-                if mode == "current":
-                    view_matrix = session.read_table_matrix_cached(table_id, source="current")
-                elif mode == "stock":
-                    view_matrix = session.read_table_matrix_cached(table_id, source="stock")
-                elif mode == "compare":
-                    view_matrix = session.read_table_matrix_cached(table_id, source="compare")
-                elif mode == "delta_stock":
-                    cur = session.read_table_matrix_cached(table_id, source="current")
-                    stk = session.read_table_matrix_cached(table_id, source="stock")
-                    view_matrix = tuple(
-                        tuple(c - s for c, s in zip(crow, srow))
-                        for crow, srow in zip(cur, stk)
-                    )
-                else:
-                    cur = session.read_table_matrix_cached(table_id, source="current")
-                    cmp_m = session.read_table_matrix_cached(table_id, source="compare")
-                    view_matrix = tuple(
-                        tuple(c - s for c, s in zip(crow, srow))
-                        for crow, srow in zip(cur, cmp_m)
-                    )
+                try:
+                    if mode == "current":
+                        view_matrix = session.read_table_matrix_cached(table_id, source="current")
+                    elif mode == "stock":
+                        view_matrix = session.read_table_matrix_cached(table_id, source="stock")
+                    elif mode == "compare":
+                        view_matrix = session.read_table_matrix_cached(table_id, source="compare")
+                    elif mode == "delta_stock":
+                        cur = session.read_table_matrix_cached(table_id, source="current")
+                        stk = session.read_table_matrix_cached(table_id, source="stock")
+                        view_matrix = tuple(
+                            tuple(c - s for c, s in zip(crow, srow))
+                            for crow, srow in zip(cur, stk)
+                        )
+                    else:
+                        cur = session.read_table_matrix_cached(table_id, source="current")
+                        cmp_m = session.read_table_matrix_cached(table_id, source="compare")
+                        view_matrix = tuple(
+                            tuple(c - s for c, s in zip(crow, srow))
+                            for crow, srow in zip(cur, cmp_m)
+                        )
+                except (IndexError, ValueError) as exc:
+                    raise ValidationError(str(exc)) from exc
                 total_rows = len(view_matrix)
                 total_cols = len(view_matrix[0]) if total_rows else 0
                 r0, r1 = 0, total_rows
@@ -1473,9 +1508,21 @@ def register_read_tools(
                             "type": d.type,
                             "changed_cells": d.changed_cells,
                             "total_cells": d.total_cells,
-                            "min_delta": round(d.min_delta, 6) if d.min_delta is not None else None,
-                            "max_delta": round(d.max_delta, 6) if d.max_delta is not None else None,
-                            "mean_delta": round(d.mean_delta, 6) if d.mean_delta is not None else None,
+                            "min_delta": (
+                                round(d.min_delta, 6)
+                                if (d.min_delta is not None and math.isfinite(d.min_delta))
+                                else None
+                            ),
+                            "max_delta": (
+                                round(d.max_delta, 6)
+                                if (d.max_delta is not None and math.isfinite(d.max_delta))
+                                else None
+                            ),
+                            "mean_delta": (
+                                round(d.mean_delta, 6)
+                                if (d.mean_delta is not None and math.isfinite(d.mean_delta))
+                                else None
+                            ),
                         }
                         for d in diffs
                     ],
@@ -1534,7 +1581,9 @@ def register_read_tools(
             cols = len(state.hits[0]) if rows else 0
             overlay = [
                 [
-                    round(m, 6) if (m := state.overlay_mean(r, c)) is not None else None
+                    round(m, 6)
+                    if ((m := state.overlay_mean(r, c)) is not None and math.isfinite(m))
+                    else None
                     for c in range(cols)
                 ]
                 for r in range(rows)
@@ -1554,8 +1603,16 @@ def register_read_tools(
                     else None
                 ),
                 "cursor": {
-                    "fx": round(state.fx, 4) if state.fx is not None else None,
-                    "fy": round(state.fy, 4) if state.fy is not None else None,
+                    "fx": (
+                        round(state.fx, 4)
+                        if (state.fx is not None and math.isfinite(state.fx))
+                        else None
+                    ),
+                    "fy": (
+                        round(state.fy, 4)
+                        if (state.fy is not None and math.isfinite(state.fy))
+                        else None
+                    ),
                     "row": state.active_r,
                     "col": state.active_c,
                     "x_val": _finite_or_none(state.x_val),
@@ -1566,7 +1623,11 @@ def register_read_tools(
                 "hit_counts": [list(row) for row in state.hits],
                 "overlay_mean": overlay,
                 "trail": [
-                    {"fx": round(pt.fx, 4), "fy": round(pt.fy, 4), "ts": round(pt.timestamp, 4)}
+                    {
+                        "fx": round(pt.fx, 4) if math.isfinite(pt.fx) else None,
+                        "fy": round(pt.fy, 4) if math.isfinite(pt.fy) else None,
+                        "ts": round(pt.timestamp, 4) if math.isfinite(pt.timestamp) else None,
+                    }
                     for pt in state.trail
                 ],
             }

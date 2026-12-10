@@ -119,7 +119,9 @@ class ReadResults:
 
         if snapshot is None:
             result = producer()
-            text = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+            text = json.dumps(
+                result, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            )
             revision = hashlib.sha256(text.encode("utf-8")).hexdigest()
             if expected_revision and expected_revision != revision:
                 raise ConflictError(
