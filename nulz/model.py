@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import time
-from typing import Mapping
+from typing import Iterable, Mapping
 
 from tools.can_dashboard.acceleration import AccelerationTimer
 from tools.can_dashboard.selected_map import MAP_COUNT, MapTracker
@@ -948,6 +948,8 @@ class DashboardModel:
         updated = self.updated_at.get(name)
         if updated is None:
             updated = self.watch_updated_at.get(name)
+        if updated is None:
+            updated = self.external_updated_at.get(name)
         return None if updated is None else max(0.0, now - updated)
 
     # Derived engineering properties -----------------------------------------
@@ -1115,21 +1117,52 @@ class DashboardModel:
     def update_external_values(
         self, values: Mapping[str, float], now: float | None = None
     ) -> bool:
-        """Merge finite external sensor readings into the live model state."""
+        """Merge finite external sensor readings (or clear keys on NaN) into live model state."""
         ts = time.monotonic() if now is None else float(now)
         changed = False
-        for key, raw_val in values.items():
+        for raw_key, raw_val in values.items():
             if isinstance(raw_val, bool):
                 continue
             try:
                 num = float(raw_val)
             except (TypeError, ValueError):
                 continue
+            key = str(raw_key).strip()
+            if not key:
+                continue
+            if not key.startswith("ext:"):
+                key = f"ext:{key}"
+            if math.isnan(num):
+                if key in self.external_values:
+                    del self.external_values[key]
+                    self.external_updated_at[key] = ts
+                    changed = True
+                continue
             if not math.isfinite(num):
                 continue
-            self.external_values[str(key)] = num
-            self.external_updated_at[str(key)] = ts
+            self.external_values[key] = num
+            self.external_updated_at[key] = ts
             changed = True
+        if changed:
+            self._numeric_cache = None
+        return changed
+
+    def clear_external_values(self, keys: Iterable[str] | None = None) -> bool:
+        """Remove stale external sensor values (all or a specific subset of keys)."""
+        changed = False
+        if keys is None:
+            if self.external_values or self.external_updated_at:
+                self.external_values.clear()
+                self.external_updated_at.clear()
+                changed = True
+        else:
+            for key in keys:
+                if key in self.external_values:
+                    del self.external_values[key]
+                    changed = True
+                if key in self.external_updated_at:
+                    del self.external_updated_at[key]
+                    changed = True
         if changed:
             self._numeric_cache = None
         return changed

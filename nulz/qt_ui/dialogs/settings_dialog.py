@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -334,7 +336,7 @@ class SettingsDialog(QDialog):
         init_prov = (provider_id or "python-can").strip().lower()
         matched_prov_idx = 0
         for prov in self._transport_registry.providers():
-            if prov.kind == "external_sensor":
+            if not prov.capabilities.can_frames or not prov.live_can_interfaces():
                 continue
             avail, _detail = prov.is_available()
             lbl = prov.display_name if avail else f"{prov.display_name} [unavailable]"
@@ -353,8 +355,11 @@ class SettingsDialog(QDialog):
         ch_row.setSpacing(6)
         self.channel_combo = QComboBox(conn_box)
         self.channel_combo.setEditable(True)
-        for ch in ("PCAN_USBBUS1", "PCAN_USBBUS2", "PCAN_USBBUS3", "PCAN_USBBUS4"):
-            self.channel_combo.addItem(ch)
+        if init_prov == "python-can":
+            for ch in ("PCAN_USBBUS1", "PCAN_USBBUS2", "PCAN_USBBUS3", "PCAN_USBBUS4"):
+                self.channel_combo.addItem(ch)
+        if channel and self.channel_combo.findText(channel) < 0:
+            self.channel_combo.addItem(channel)
         self.channel_combo.setCurrentText(channel)
         self.channel_combo.currentIndexChanged.connect(self._on_discovered_channel_selected)
         self.scan_adapters_btn = QPushButton("Scan...", conn_box)
@@ -464,29 +469,50 @@ class SettingsDialog(QDialog):
 
     def _populate_interfaces_for_provider(self, *, preferred_interface: str = "") -> None:
         pid = self._selected_provider_id()
-        prev_text = preferred_interface or self.interface_combo.currentText().strip()
+        prev_text = (preferred_interface or self.interface_combo.currentText()).strip().lower()
         self.interface_combo.blockSignals(True)
         self.interface_combo.clear()
         try:
             prov = self._transport_registry.get(pid)
-            ifaces = prov.supported_interfaces()
+            ifaces = prov.live_can_interfaces() or prov.supported_interfaces()
         except KeyError:
             ifaces = ("pcan",)
         for name in ifaces:
             self.interface_combo.addItem(name, name)
         if prev_text and prev_text in ifaces:
             self.interface_combo.setCurrentText(prev_text)
+        elif prev_text and pid == "python-can":
+            # Preserve custom python-can backend names (e.g. ixxat, canalystii) across reopen.
+            self.interface_combo.addItem(prev_text, prev_text)
+            self.interface_combo.setCurrentText(prev_text)
         elif ifaces:
             self.interface_combo.setCurrentIndex(0)
         self.interface_combo.blockSignals(False)
 
     def _on_provider_changed(self) -> None:
+        pid = self._selected_provider_id()
         self._populate_interfaces_for_provider()
+        cur_ch = self.channel_combo.currentText().strip()
+        if pid != "python-can" and cur_ch.upper().startswith("PCAN_USBBUS"):
+            self.channel_combo.blockSignals(True)
+            self.channel_combo.clear()
+            self.channel_combo.setCurrentText("")
+            self.channel_combo.blockSignals(False)
+        elif pid == "python-can" and not cur_ch:
+            self.channel_combo.blockSignals(True)
+            self.channel_combo.clear()
+            for ch in ("PCAN_USBBUS1", "PCAN_USBBUS2", "PCAN_USBBUS3", "PCAN_USBBUS4"):
+                self.channel_combo.addItem(ch)
+            self.channel_combo.setCurrentIndex(0)
+            self.channel_combo.blockSignals(False)
         self.scan_status_label.hide()
 
     def scan_adapters(self) -> list[DiscoveredDevice]:
         """Discover adapters for the currently selected TransportProvider and populate channels."""
         pid = self._selected_provider_id()
+        app = QApplication.instance()
+        if app is not None:
+            app.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             prov = self._transport_registry.get(pid)
             found = prov.discover()
@@ -495,21 +521,32 @@ class SettingsDialog(QDialog):
             self.scan_status_label.setText(f"Discovery failed: {exc}")
             self.scan_status_label.show()
             return []
+        finally:
+            if app is not None:
+                app.restoreOverrideCursor()
+
         self._discovered_devices = list(found)
         cur_text = self.channel_combo.currentText().strip()
+        stale_pcan_for_other = pid != "python-can" and cur_text.upper().startswith("PCAN_USBBUS")
         self.channel_combo.blockSignals(True)
         self.channel_combo.clear()
         for dev in found:
             self.channel_combo.addItem(dev.channel, dev)
             idx = self.channel_combo.count() - 1
             self.channel_combo.setItemData(idx, dev.label, role=3)  # Qt.ItemDataRole.ToolTipRole
-        if cur_text and all(d.channel != cur_text for d in found):
-            self.channel_combo.addItem(cur_text, None)
-        if cur_text:
-            self.channel_combo.setCurrentText(cur_text)
+        matched_idx = next((i for i, d in enumerate(found) if d.channel == cur_text), -1)
+        if matched_idx >= 0:
+            self.channel_combo.setCurrentIndex(matched_idx)
         elif found:
+            if cur_text and not stale_pcan_for_other:
+                self.channel_combo.addItem(cur_text, None)
             self.channel_combo.setCurrentIndex(0)
+        elif cur_text and not stale_pcan_for_other:
+            self.channel_combo.addItem(cur_text, None)
+            self.channel_combo.setCurrentText(cur_text)
         self.channel_combo.blockSignals(False)
+        if self.channel_combo.currentIndex() >= 0:
+            self._on_discovered_channel_selected(self.channel_combo.currentIndex())
         if found:
             self.scan_status_label.setText(f"Discovered {len(found)} adapter(s) for {prov.provider_id}")
         else:
@@ -522,7 +559,14 @@ class SettingsDialog(QDialog):
             return
         dev = self.channel_combo.itemData(idx)
         if isinstance(dev, DiscoveredDevice) and dev.interface:
-            self.interface_combo.setCurrentText(dev.interface)
+            pid = self._selected_provider_id()
+            try:
+                prov = self._transport_registry.get(pid)
+                live_ifaces = prov.live_can_interfaces()
+            except KeyError:
+                live_ifaces = ()
+            if not live_ifaces or dev.interface in live_ifaces or pid == "python-can":
+                self.interface_combo.setCurrentText(dev.interface)
 
     def _parse_bitrate(self) -> int:
         idx = self.bitrate_combo.currentIndex()
@@ -555,12 +599,22 @@ class SettingsDialog(QDialog):
             self.error_label.show()
             self.bitrate_combo.setFocus()
             return
-        self.error_label.hide()
         provider_id = self._selected_provider_id()
         interface = self.interface_combo.currentText().strip().lower() or (
             "pcan" if provider_id == "python-can" else "can"
         )
-        channel = self.channel_combo.currentText().strip() or "PCAN_USBBUS1"
+        channel = self.channel_combo.currentText().strip()
+        if not channel:
+            if provider_id == "python-can" and interface == "pcan":
+                channel = "PCAN_USBBUS1"
+            elif not self.demo_check.isChecked():
+                self.error_label.setText(
+                    f"Channel / DLL path is required for {provider_id}/{interface}"
+                )
+                self.error_label.show()
+                self.channel_combo.setFocus()
+                return
+        self.error_label.hide()
         self.result_value = SettingsDialogResult(
             theme=self._selected_theme(),
             logs_dir=self.logs_dir_edit.text().strip(),

@@ -360,6 +360,9 @@ class WorkbenchBridge(Protocol):
         can_id: int | None = None,
         ack: bool | None = None,
         demo: bool | None = None,
+        provider_id: str | None = None,
+        interface: str | None = None,
+        bitrate: int | None = None,
     ) -> None:
         ...
 
@@ -673,5 +676,8 @@ class HeadlessWorkbenchBridge:
         can_id: int | None = None,
         ack: bool | None = None,
         demo: bool | None = None,
+        provider_id: str | None = None,
+        interface: str | None = None,
+        bitrate: int | None = None,
     ) -> None:
-        del channel, can_id, ack, demo
+        del channel, can_id, ack, demo, provider_id, interface, bitrate

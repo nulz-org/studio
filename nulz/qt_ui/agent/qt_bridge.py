@@ -531,7 +531,16 @@ class QtWorkbenchBridge(QObject):
         can_id: int | None = None,
         ack: bool | None = None,
         demo: bool | None = None,
+        provider_id: str | None = None,
+        interface: str | None = None,
+        bitrate: int | None = None,
     ) -> None:
+        if provider_id is not None:
+            self.window._transport_provider = str(provider_id).strip().lower() or "python-can"
+        if interface is not None:
+            self.window._transport_interface = str(interface).strip().lower() or "pcan"
+        if bitrate is not None and int(bitrate) > 0:
+            self.window._bitrate = int(bitrate)
         if channel is not None:
             self.window._channel = channel
         if can_id is not None:

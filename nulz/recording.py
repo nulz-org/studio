@@ -323,17 +323,42 @@ def build_bindings(
             _watch_slot_binding(slot, watch_cals.get(slot.name))
             for slot in watch_session.slots
         )
+    seen_ext_names: set[str] = {b.spec.name for b in bindings}
+    seen_ext_keys: set[str] = set()
     for ch in external_channels:
+        ext_key = str(ch.key).strip()
+        if not ext_key or ext_key in seen_ext_keys:
+            continue
+        seen_ext_keys.add(ext_key)
+
+        def _fit_mlg(text: str, max_bytes: int) -> str:
+            raw = str(text or "").encode("utf-8")
+            if len(raw) <= max_bytes:
+                return str(text or "")
+            return raw[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+
+        base_name = _fit_mlg(ch.label or ext_key, mlvlg.MLG_FIELD_NAME_SIZE - 1) or _fit_mlg(
+            ext_key, mlvlg.MLG_FIELD_NAME_SIZE - 1
+        )
+        name = base_name
+        suffix = 2
+        while name in seen_ext_names:
+            tag = f" {suffix}"
+            name = _fit_mlg(base_name, mlvlg.MLG_FIELD_NAME_SIZE - 1 - len(tag)) + tag
+            suffix += 1
+        seen_ext_names.add(name)
+        unit = _fit_mlg(ch.unit or "", mlvlg.MLG_FIELD_UNITS_SIZE - 1)
+        group = _fit_mlg(ch.group or "External Sensors", mlvlg.MLG_FIELD_NAME_SIZE - 1) or "External"
         bindings.append(
             FieldBinding(
                 mlvlg.FieldSpec(
-                    ch.label,
-                    ch.unit,
-                    ch.group or "External Sensors",
+                    name,
+                    unit,
+                    group,
                     mlvlg.MLG_F32,
                     digits=int(ch.digits),
                 ),
-                ch.key,
+                ext_key,
                 "external",
             )
         )

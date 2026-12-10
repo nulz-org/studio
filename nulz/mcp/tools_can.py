@@ -204,8 +204,9 @@ def _submit_frames_chunked(
 class _IsoTpCollector:
     """Thin adapter over shared ``IsoTpReceiver`` for MCP ``send_can_frames``."""
 
-    def __init__(self) -> None:
-        self._rx = IsoTpReceiver()
+    def __init__(self, *, n_cr_timeout: float = 1.0) -> None:
+        self._rx = IsoTpReceiver(n_cr_timeout=max(1.0, float(n_cr_timeout)))
+        self.last_flow_control_frame: bytes | None = None
 
     @property
     def expected_len(self) -> int | None:
@@ -229,6 +230,7 @@ class _IsoTpCollector:
 
     def feed(self, frame: RawCanFrame) -> bool:
         """Process one RX frame. Returns True if an ISO-TP Flow Control frame should be sent."""
+        self.last_flow_control_frame = None
         if not frame.data:
             return False
         res = self._rx.feed(
@@ -236,6 +238,8 @@ class _IsoTpCollector:
             arbitration_id=frame.arbitration_id,
             now=frame.received_monotonic,
         )
+        if res.need_flow_control:
+            self.last_flow_control_frame = res.flow_control_frame
         return res.need_flow_control
 
 
@@ -254,7 +258,11 @@ def _collect_responses(
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     cursor = since_seq
     collected: list[RawCanFrame] = []
-    isotp = _IsoTpCollector() if isotp_reassemble else None
+    isotp = (
+        _IsoTpCollector(n_cr_timeout=max(1.0, timeout_ms / 1000.0))
+        if isotp_reassemble
+        else None
+    )
     fc_sent = False
 
     while len(collected) < max_frames:
@@ -276,12 +284,13 @@ def _collect_responses(
                 need_fc = isotp.feed(frame)
                 if need_fc and not fc_sent and flow_control_tx_id is not None:
                     fc_sent = True
+                    fc_bytes = isotp.last_flow_control_frame or ISOTP_FLOW_CONTROL
                     bridge.invoke(
-                        lambda: bridge.controller().submit_raw_can_frames(
+                        lambda payload=fc_bytes: bridge.controller().submit_raw_can_frames(
                             [
                                 (
                                     flow_control_tx_id,
-                                    ISOTP_FLOW_CONTROL,
+                                    payload,
                                     flow_control_extended,
                                     False,
                                     0.0,
@@ -373,8 +382,11 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                     "CAN transmit rejected: connection is in passive listen-only mode. "
                     "Reconnect with ACK enabled first."
                 )
+            prov = getattr(ctrl, "transport_provider", "python-can") or "python-can"
+            iface = getattr(ctrl, "transport_interface", "pcan") or "pcan"
+            ch = ctrl.pcan_channel or "PCAN"
             return (
-                ctrl.pcan_channel or "PCAN",
+                f"{prov}:{iface}:{ch}",
                 int(ctrl.bitrate),
                 bool(ctrl.control_active),
                 ctrl.raw_bus_monitor.latest_seq(),
@@ -429,6 +441,30 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
             )
         return out
 
+    def _discover_adapters_payload() -> dict[str, Any]:
+        # Fetch only the registry reference on the UI thread; run OS/driver
+        # discovery off the Qt GUI thread so scanning never freezes the UI.
+        reg = bridge.invoke(lambda: bridge.controller().transport_registry)
+        devices = reg.discover_all()
+        return {
+            "action": "discover_adapters",
+            "providers": reg.describe_providers(),
+            "devices": [
+                {
+                    "provider_id": d.provider_id,
+                    "interface": d.interface,
+                    "channel": d.channel,
+                    "label": d.label,
+                    "protocol_hint": d.protocol_hint,
+                    "details": d.details,
+                }
+                for d in devices
+            ],
+        }
+
+    def discover_can_adapters(_args: dict[str, Any]) -> dict[str, Any]:
+        return _discover_adapters_payload()
+
     def control_can_connection(args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action", "")).strip()
         if action not in {
@@ -445,27 +481,7 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
             raise McpToolError(f"Unsupported CAN connection action: {action!r}")
 
         if action == "discover_adapters":
-            def _discover() -> dict[str, Any]:
-                ctrl = bridge.controller()
-                reg = ctrl.transport_registry
-                devices = reg.discover_all()
-                return {
-                    "action": "discover_adapters",
-                    "providers": reg.describe_providers(),
-                    "devices": [
-                        {
-                            "provider_id": d.provider_id,
-                            "interface": d.interface,
-                            "channel": d.channel,
-                            "label": d.label,
-                            "protocol_hint": d.protocol_hint,
-                            "details": d.details,
-                        }
-                        for d in devices
-                    ],
-                }
-
-            return bridge.invoke(_discover)
+            return _discover_adapters_payload()
 
         if action == "disconnect":
             revoked = bridge.can_tx_gate().revoke_session_grants()
@@ -482,26 +498,63 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
             return bridge.invoke(_disconnect)
 
         if action == "connect":
-            provider_id = str(args.get("provider", "python-can")).strip().lower() or "python-can"
-            interface = str(args.get("interface", "pcan" if provider_id == "python-can" else "can")).strip().lower()
-            channel = str(args.get("channel", "PCAN_USBBUS1")).strip() or "PCAN_USBBUS1"
+            raw_provider = str(args.get("provider", "python-can")).strip().lower() or "python-can"
+            raw_interface = str(args.get("interface", "")).strip().lower()
+            raw_channel = str(args.get("channel", "")).strip()
             listen_only = bool(args.get("listen_only", True))
             raw_bitrate = args.get("bitrate")
             bitrate_val = int(raw_bitrate) if raw_bitrate is not None else None
-            can_id_val = args.get("can_id")
-            if can_id_val is None:
-                can_id = bridge.invoke(lambda: int(bridge.controller().model.can_id))
-            else:
-                can_id = parse_can_id(can_id_val, extended=False)
-            if not listen_only:
+            if bitrate_val is not None and not (1_200 <= bitrate_val <= 8_000_000):
+                raise McpToolError(f"bitrate out of range (1200..8000000): {bitrate_val}")
+
+            def _validate_connect() -> tuple[str, str, str, bool, int, int]:
+                ctrl = bridge.controller()
+                ok_tr, err_tr, norm_prov, norm_iface = ctrl.validate_live_can_transport(
+                    raw_provider, raw_interface
+                )
+                if not ok_tr:
+                    raise McpToolError(err_tr)
+                prov = ctrl.transport_registry.get(norm_prov)
+                hw_listen_only = prov.supports_hardware_listen_only(norm_iface)
+                ch = raw_channel
+                if not ch:
+                    if norm_prov == "python-can":
+                        default_ch_map = {
+                            "pcan": "PCAN_USBBUS1",
+                            "socketcan": "can0",
+                            "virtual": "vcan0",
+                            "gs_usb": "0",
+                            "kvaser": "0",
+                            "vector": "0",
+                        }
+                        ch = default_ch_map.get(norm_iface, "")
+                    if not ch:
+                        raise McpToolError(
+                            f"connect requires a non-empty 'channel' for {norm_prov}/{norm_iface}"
+                        )
+                can_id_val = args.get("can_id")
+                cid = (
+                    int(ctrl.model.can_id)
+                    if can_id_val is None
+                    else parse_can_id(can_id_val, extended=False)
+                )
+                cur_br = bitrate_val or int(ctrl.bitrate)
+                return norm_prov, norm_iface, ch, hw_listen_only, cid, cur_br
+
+            provider_id, interface, channel, hw_listen_only, can_id, eff_bitrate = (
+                bridge.invoke(_validate_connect)
+            )
+            # Require explicit operator confirmation whenever active bus ACK is
+            # enabled OR the chosen adapter lacks hardware listen-only support.
+            requires_ack_confirmation = (not listen_only) or (not hw_listen_only)
+            if requires_ack_confirmation:
                 rationale = _require_rationale(args)
-                bitrate = bitrate_val or bridge.invoke(lambda: int(bridge.controller().bitrate))
                 req = CanTxConfirmationRequest(
                     kind="control_connection",
                     action="connect_ack",
                     rationale=rationale,
                     interface=f"{provider_id}:{interface}:{channel}",
-                    bitrate=bitrate,
+                    bitrate=eff_bitrate,
                     ack_mode=True,
                     allow_session_grant=False,
                 )
@@ -511,8 +564,13 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                         "action": "connect",
                         "approved": False,
                         "connected": False,
+                        "hardware_listen_only": hw_listen_only,
                         "reason": detail,
                     }
+
+            # Always revoke prior session TX grants when opening/switching a CAN transport
+            # so approvals granted on e.g. virtual:vcan0 cannot carry over to a live vehicle bus.
+            revoked = bridge.can_tx_gate().revoke_session_grants()
 
             def _connect() -> dict[str, Any]:
                 ctrl = bridge.controller()
@@ -530,6 +588,9 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                         can_id=can_id,
                         ack=not listen_only,
                         demo=False,
+                        provider_id=provider_id,
+                        interface=interface,
+                        bitrate=int(ctrl.bitrate),
                     )
                 return {
                     "action": "connect",
@@ -541,6 +602,8 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                     "bitrate": int(ctrl.bitrate),
                     "can_id": f"0x{can_id:03X}",
                     "listen_only": listen_only,
+                    "hardware_listen_only": hw_listen_only,
+                    "revoked_tx_grants": [f"0x{cid:X}" for cid in revoked],
                     "source_state": ctrl.source_state,
                     "source_detail": ctrl.source_detail,
                 }
@@ -554,7 +617,13 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
             ctrl = bridge.controller()
             if not ctrl.control_ready():
                 raise McpToolError(ctrl.control_status)
-            interface = ctrl.pcan_channel or ("DEMO" if ctrl.demo_source else "PCAN")
+            if ctrl.demo_source:
+                interface = "DEMO"
+            else:
+                prov = getattr(ctrl, "transport_provider", "python-can") or "python-can"
+                iface = getattr(ctrl, "transport_interface", "pcan") or "pcan"
+                ch = ctrl.pcan_channel or "PCAN"
+                interface = f"{prov}:{iface}:{ch}"
             bitrate = int(ctrl.bitrate)
             preview: list[CanTxFrameSpec] = []
             if action in {"stream_start", "stream_stop", "autostart_on", "autostart_off"}:
@@ -684,6 +753,22 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
             },
             handler=send_can_frames,
             read_only=False,
+        )
+    )
+
+    registry.register(
+        ToolSpec(
+            name="discover_can_adapters",
+            description=(
+                "Read-only discovery of registered CAN, J2534 PassThru, K-Line, and "
+                "external sensor transport providers and connected host adapters."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {},
+            },
+            handler=discover_can_adapters,
+            read_only=True,
         )
     )
 

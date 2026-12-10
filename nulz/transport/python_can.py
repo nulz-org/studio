@@ -69,6 +69,11 @@ def reset_pcan_channel(channel: str) -> None:
     PCANBasic().Uninitialize(handle)
 
 
+_HARDWARE_LISTEN_ONLY_INTERFACES: frozenset[str] = frozenset(
+    {"pcan", "kvaser", "slcan", "vector", "virtual"}
+)
+
+
 def _normalize_channel_for_interface(interface: str, channel: str) -> Any:
     cleaned = channel.strip()
     if interface in ("gs_usb", "kvaser", "vector"):
@@ -86,6 +91,7 @@ def _build_python_can_kwargs(config: TransportConfig, can_module: Any) -> dict[s
         "interface": iface,
         "channel": channel,
         "receive_own_messages": False,
+        "ignore_config": True,
     }
     if iface == "pcan":
         bus_state = getattr(can_module, "BusState", None)
@@ -93,30 +99,39 @@ def _build_python_can_kwargs(config: TransportConfig, can_module: Any) -> dict[s
             kwargs["state"] = bus_state.PASSIVE if config.listen_only else bus_state.ACTIVE
         kwargs["bitrate"] = int(config.bitrate)
         kwargs["can_filters"] = None
-        kwargs["ignore_config"] = True
     elif iface == "socketcan":
         # SocketCAN bitrate and listen-only are configured at the OS netlink level (ip link).
         kwargs["can_filters"] = None
     elif iface == "slcan":
         kwargs["bitrate"] = int(config.bitrate)
+        kwargs["listen_only"] = bool(config.listen_only)
         tty_baud = config.option("tty_baudrate")
         if tty_baud is not None:
-            kwargs["ttyBaudrate"] = int(tty_baud)
+            kwargs["tty_baudrate"] = int(tty_baud)
     elif iface == "gs_usb":
         kwargs["bitrate"] = int(config.bitrate)
         bus_idx = config.option("bus")
         addr_idx = config.option("address")
+        if bus_idx is None and addr_idx is None and isinstance(channel, str) and ":" in channel:
+            parts = channel.split(":", 1)
+            try:
+                bus_idx = int(parts[0].strip(), 0)
+                addr_idx = int(parts[1].strip(), 0)
+            except ValueError:
+                bus_idx = None
+                addr_idx = None
+            else:
+                kwargs["channel"] = 0
         if bus_idx is not None:
             kwargs["bus"] = int(bus_idx)
         if addr_idx is not None:
             kwargs["address"] = int(addr_idx)
     elif iface == "kvaser":
         kwargs["bitrate"] = int(config.bitrate)
-        bus_state = getattr(can_module, "BusState", None)
-        if bus_state is not None:
-            kwargs["state"] = bus_state.PASSIVE if config.listen_only else bus_state.ACTIVE
+        kwargs["listen_only"] = bool(config.listen_only)
     elif iface == "vector":
         kwargs["bitrate"] = int(config.bitrate)
+        kwargs["listen_only"] = bool(config.listen_only)
         app_name = config.option("app_name")
         if app_name:
             kwargs["app_name"] = str(app_name)
@@ -204,9 +219,10 @@ class PythonCanConnection(TransportConnection):
         return iface == "pcan" and is_transient_pcan_error(error)
 
     def recv_frame(self, timeout_s: float = 0.1) -> FrameRecord | None:
-        if self._bus is None:
+        bus = self._bus
+        if bus is None:
             raise TransportError("CAN bus is not open")
-        msg = self._bus.recv(timeout=max(0.0, float(timeout_s)))
+        msg = bus.recv(timeout=max(0.0, float(timeout_s)))
         if msg is None:
             return None
         raw_data = msg.data
@@ -231,7 +247,8 @@ class PythonCanConnection(TransportConnection):
         is_remote_frame: bool = False,
         timeout_s: float = 0.1,
     ) -> None:
-        if self._bus is None:
+        bus = self._bus
+        if bus is None:
             raise TransportError("CAN bus is not open")
         if self.config.listen_only:
             raise TransportError("cannot transmit in listen-only mode")
@@ -242,7 +259,7 @@ class PythonCanConnection(TransportConnection):
             is_extended_id=bool(is_extended_id),
             is_remote_frame=bool(is_remote_frame),
         )
-        self._bus.send(msg, timeout=timeout_s)
+        bus.send(msg, timeout=timeout_s)
 
 
 class PythonCanTransport(TransportProvider):
@@ -268,6 +285,10 @@ class PythonCanTransport(TransportProvider):
 
     def supported_interfaces(self) -> tuple[str, ...]:
         return SUPPORTED_PYTHON_CAN_INTERFACES
+
+    def supports_hardware_listen_only(self, interface: str | None = None) -> bool:
+        iface = (interface or "pcan").strip().lower()
+        return iface in _HARDWARE_LISTEN_ONLY_INTERFACES
 
     def option_specs(self) -> tuple[TransportOptionSpec, ...]:
         return (
@@ -352,9 +373,23 @@ class PythonCanTransport(TransportProvider):
                 except Exception:
                     continue
                 for cfg in cfgs or ():
-                    ch = str(cfg.get("channel", "")).strip()
+                    raw_ch = cfg.get("channel", "")
+                    ch = str(raw_ch).strip()
+                    label_suffix = ch
+                    if iface == "gs_usb":
+                        bus_val = cfg.get("bus")
+                        addr_val = cfg.get("address")
+                        idx_val = cfg.get("index")
+                        try:
+                            int(ch, 0)
+                        except ValueError:
+                            if bus_val is not None and addr_val is not None:
+                                ch = f"{int(bus_val)}:{int(addr_val)}"
+                                label_suffix = f"{raw_ch} ({ch})" if raw_ch else ch
+                            elif idx_val is not None:
+                                ch = str(int(idx_val))
                     if ch:
-                        _add(iface, ch, f"{iface}: {ch}", details=dict(cfg))
+                        _add(iface, ch, f"{iface}: {label_suffix}", details=dict(cfg))
 
         # Linux sysfs SocketCAN discovery fallback (can*, vcan*, slcan*).
         if sys.platform == "linux":

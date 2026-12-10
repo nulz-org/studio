@@ -162,7 +162,7 @@ class TransportConnection(ABC):
     def set_baudrate(self, baudrate: int) -> None:
         raise NotImplementedError(f"{type(self).__name__} does not support baudrate changes")
 
-    def fast_init(self) -> None:
+    def fast_init(self, request: bytes | None = None) -> bytes | None:
         raise NotImplementedError(f"{type(self).__name__} does not support K-Line fast init")
 
     def five_baud_init(self, address: int) -> bytes:
@@ -194,6 +194,17 @@ class TransportProvider(ABC):
 
     def supported_interfaces(self) -> tuple[str, ...]:
         return ()
+
+    def live_can_interfaces(self) -> tuple[str, ...]:
+        """Interfaces on this provider that support raw CAN ``recv_frame()`` streaming."""
+        if not self.capabilities.can_frames:
+            return ()
+        return self.supported_interfaces()
+
+    def supports_hardware_listen_only(self, interface: str | None = None) -> bool:
+        """Return True if ``interface`` enforces silent/no-ACK listen-only in hardware."""
+        del interface
+        return bool(self.capabilities.listen_only)
 
     def option_specs(self) -> tuple[TransportOptionSpec, ...]:
         return ()

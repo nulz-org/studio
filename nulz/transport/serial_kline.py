@@ -7,6 +7,7 @@ import sys
 import time
 from typing import Any, Callable
 
+from tools.can_dashboard.model import DEFAULT_BITRATE
 from tools.can_dashboard.transport.base import (
     DiscoveredDevice,
     TransportCapabilities,
@@ -18,6 +19,7 @@ from tools.can_dashboard.transport.base import (
 )
 
 DEFAULT_KLINE_BAUDRATE = 4800  # Subaru SSM default; ISO 9141-2 / KWP2000 uses 10400.
+ISO9141_BAUDRATE = 10_400
 
 
 def _default_serial_factory(port: str, baudrate: int, timeout: float) -> Any:
@@ -84,49 +86,64 @@ class SerialKlineConnection(TransportConnection):
                 pass
 
     def flush(self) -> None:
-        if self._ser is None:
+        ser = self._ser
+        if ser is None:
             raise TransportError("serial K-Line port is not open")
-        if hasattr(self._ser, "reset_input_buffer"):
-            self._ser.reset_input_buffer()
-        if hasattr(self._ser, "reset_output_buffer"):
-            self._ser.reset_output_buffer()
+        if hasattr(ser, "reset_input_buffer"):
+            ser.reset_input_buffer()
+        if hasattr(ser, "reset_output_buffer"):
+            ser.reset_output_buffer()
 
     def set_baudrate(self, baudrate: int) -> None:
-        if self._ser is None:
+        ser = self._ser
+        if ser is None:
             raise TransportError("serial K-Line port is not open")
-        self._ser.baudrate = int(baudrate)
+        ser.baudrate = int(baudrate)
 
     def write_bytes(self, data: bytes, *, strip_echo: bool = True) -> int:
-        if self._ser is None:
+        ser = self._ser
+        if ser is None:
             raise TransportError("serial K-Line port is not open")
         payload = bytes(data)
         if not payload:
             return 0
-        written = int(self._ser.write(payload))
-        if hasattr(self._ser, "flush"):
-            self._ser.flush()
+        written = int(ser.write(payload))
+        if hasattr(ser, "flush"):
+            ser.flush()
         if strip_echo and self.config.option("strip_echo", True):
-            echo = self.read_bytes(len(payload), timeout_s=float(self.config.option("echo_timeout_s", 0.1)))
-            if echo and echo != payload:
+            baud = max(300, int(getattr(ser, "baudrate", 0) or self.config.bitrate or DEFAULT_KLINE_BAUDRATE))
+            tx_duration_s = (len(payload) * 10.0) / float(baud)
+            echo_timeout_s = max(
+                float(self.config.option("echo_timeout_s", 0.1)),
+                tx_duration_s + 0.15,
+            )
+            echo = self.read_bytes(len(payload), timeout_s=echo_timeout_s)
+            if echo != payload:
                 raise TransportError(
-                    f"K-Line echo mismatch: sent {payload.hex(' ')}, got {echo.hex(' ')}"
+                    f"K-Line echo mismatch: sent {payload.hex(' ')}, got {echo.hex(' ') or '<timeout>'}"
                 )
         return written
 
     def read_bytes(self, size: int, timeout_s: float = 0.2) -> bytes:
-        if self._ser is None:
+        ser = self._ser
+        if ser is None:
             raise TransportError("serial K-Line port is not open")
         want = max(0, int(size))
         if want == 0:
             return b""
-        prev_timeout = getattr(self._ser, "timeout", None)
-        if hasattr(self._ser, "timeout"):
-            self._ser.timeout = max(0.001, float(timeout_s))
+        had_timeout = hasattr(ser, "timeout")
+        prev_timeout = getattr(ser, "timeout", None)
         try:
             buf = bytearray()
-            deadline = time.monotonic() + max(0.001, float(timeout_s))
+            total_timeout = max(0.001, float(timeout_s))
+            deadline = time.monotonic() + total_timeout
             while len(buf) < want:
-                chunk = bytes(self._ser.read(want - len(buf)))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                if had_timeout:
+                    ser.timeout = max(0.001, remaining)
+                chunk = bytes(ser.read(want - len(buf)))
                 if chunk:
                     buf.extend(chunk)
                     continue
@@ -134,49 +151,74 @@ class SerialKlineConnection(TransportConnection):
                     break
             return bytes(buf)
         finally:
-            if prev_timeout is not None and hasattr(self._ser, "timeout"):
-                self._ser.timeout = prev_timeout
+            if had_timeout:
+                try:
+                    ser.timeout = prev_timeout
+                except Exception:
+                    pass
 
-    def fast_init(self) -> None:
+    def fast_init(self, request: bytes | None = None) -> bytes | None:
         """Send KWP2000 fast-init wake-up pulse (25 ms low, 25 ms high)."""
-        if self._ser is None:
+        ser = self._ser
+        if ser is None:
             raise TransportError("serial K-Line port is not open")
-        self.flush()
-        if hasattr(self._ser, "break_condition"):
-            self._ser.break_condition = True
-            self._sleep(0.025)
-            self._ser.break_condition = False
-            self._sleep(0.025)
-        else:
+        if not hasattr(ser, "break_condition"):
             raise TransportError("serial backend does not support break_condition for fast_init")
+        self.flush()
+        try:
+            ser.break_condition = True
+            self._sleep(0.025)
+        finally:
+            ser.break_condition = False
+        # Clear any 0x00 framing-error echo generated by the break pulse on single-wire K-Line.
+        self.flush()
+        self._sleep(0.025)
+        if request is not None:
+            self.write_bytes(request, strip_echo=True)
+        return None
 
     def five_baud_init(self, address: int) -> bytes:
-        """Perform ISO 9141-2 5-baud address bit-bang and return [sync, kb1, kb2]."""
-        if self._ser is None:
+        """Perform ISO 9141-2 5-baud address bit-bang and return [KB1, KB2]."""
+        ser = self._ser
+        if ser is None:
             raise TransportError("serial K-Line port is not open")
-        if not hasattr(self._ser, "break_condition"):
+        if not hasattr(ser, "break_condition"):
             raise TransportError("serial backend does not support break_condition for 5-baud init")
         self.flush()
         bit_time = 0.200
-        # Start bit (low / break=True)
-        self._ser.break_condition = True
-        self._sleep(bit_time)
-        # 8 data bits LSB-first (0 -> break=True, 1 -> break=False)
         addr = int(address) & 0xFF
-        for bit in range(8):
-            self._ser.break_condition = not bool((addr >> bit) & 1)
+        try:
+            # Start bit (low / break=True)
+            ser.break_condition = True
             self._sleep(bit_time)
-        # Stop bit (high / break=False)
-        self._ser.break_condition = False
+            # 8 data bits LSB-first (0 -> break=True, 1 -> break=False)
+            for bit in range(8):
+                ser.break_condition = not bool((addr >> bit) & 1)
+                self._sleep(bit_time)
+        finally:
+            # Stop bit (high / break=False)
+            ser.break_condition = False
+        # Clear break-generated 0x00 framing noise before waiting for W1 + 0x55 sync.
+        self.flush()
         self._sleep(bit_time)
 
         # Read 0x55 sync byte + KB1 + KB2
         hdr = self.read_bytes(3, timeout_s=0.5)
         if len(hdr) < 3 or hdr[0] != 0x55:
             raise TransportError(f"ISO 9141 5-baud init failed: expected 0x55 sync + 2 KB, got {hdr.hex(' ')}")
+        # ISO 9141-2 W4 delay (25..50 ms) before sending inverted KB2.
+        self._sleep(0.030)
         kb2_inv = bytes([(hdr[2] ^ 0xFF) & 0xFF])
         self.write_bytes(kb2_inv, strip_echo=True)
-        return hdr
+        # Consume ECU inverted address byte (~address) when sent so subsequent frames stay aligned.
+        expected_addr_inv = (addr ^ 0xFF) & 0xFF
+        addr_reply = self.read_bytes(1, timeout_s=0.1)
+        if addr_reply and addr_reply[0] != expected_addr_inv:
+            raise TransportError(
+                f"ISO 9141 5-baud init failed: expected inverted address 0x{expected_addr_inv:02X}, "
+                f"got 0x{addr_reply[0]:02X}"
+            )
+        return bytes(hdr[1:3])
 
 
 class SerialKlineTransport(TransportProvider):
@@ -203,6 +245,16 @@ class SerialKlineTransport(TransportProvider):
 
     def supported_interfaces(self) -> tuple[str, ...]:
         return ("kline", "ssm", "iso9141", "kwp2000")
+
+    def default_config(self) -> TransportConfig:
+        return TransportConfig(
+            provider_id=self.provider_id,
+            interface="kline",
+            channel="/dev/ttyUSB0" if sys.platform != "win32" else "COM4",
+            bitrate=DEFAULT_KLINE_BAUDRATE,
+            listen_only=False,
+            protocol="kline",
+        )
 
     def option_specs(self) -> tuple[TransportOptionSpec, ...]:
         return (
@@ -289,11 +341,15 @@ class SerialKlineTransport(TransportProvider):
         return found
 
     def open(self, config: TransportConfig) -> SerialKlineConnection:
+        iface = (config.interface or "kline").strip().lower()
+        default_baud = ISO9141_BAUDRATE if iface in ("iso9141", "kwp2000") else DEFAULT_KLINE_BAUDRATE
+        raw_baud = int(config.bitrate or 0)
+        baud = default_baud if raw_baud <= 0 or raw_baud == DEFAULT_BITRATE else raw_baud
         normalized = TransportConfig(
             provider_id=self.provider_id,
-            interface=(config.interface or "kline").strip().lower(),
+            interface=iface,
             channel=config.channel.strip(),
-            bitrate=int(config.bitrate or DEFAULT_KLINE_BAUDRATE),
+            bitrate=baud,
             listen_only=False,
             reset_channel=False,
             protocol=config.protocol or "kline",

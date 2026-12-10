@@ -1456,8 +1456,14 @@ class DashboardMainWindow(QMainWindow):
         self.controller.toggle_stream()
 
     def set_interface_channel(self, channel: str) -> None:
-        if channel == self._channel:
+        switch_to_pcan = channel.strip().upper().startswith("PCAN_USBBUS") and (
+            self._transport_provider != "python-can" or self._transport_interface != "pcan"
+        )
+        if channel == self._channel and not switch_to_pcan:
             return
+        if switch_to_pcan:
+            self._transport_provider = "python-can"
+            self._transport_interface = "pcan"
         self._channel = channel
         if self.controller.source_is_active() and not self._demo and self.controller.player is None:
             self._start_live_transport()

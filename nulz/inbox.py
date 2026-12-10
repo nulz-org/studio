@@ -203,7 +203,7 @@ class Inbox:
         *,
         recording_id: int | None = None,
     ) -> Offer:
-        is_frame = isinstance(event, FrameRecord)
+        is_frame = isinstance(event, FrameRecord) or port.origin.resource == "external"
         if is_frame and port._sealed:
             with self._lock:
                 port._sealed_frame_drops += 1
@@ -290,7 +290,7 @@ class Inbox:
             if not self._queue:
                 return Pull("empty", None, self._monotonic())
             envelope = self._queue.popleft()
-            if isinstance(envelope.event, FrameRecord):
+            if isinstance(envelope.event, FrameRecord) or envelope.origin.resource == "external":
                 self._pending_frames -= 1
             else:
                 self._pending_reliable -= 1

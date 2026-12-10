@@ -275,12 +275,37 @@ class IsoTpReceiver:
         if not data:
             return IsoTpRxResult(accepted=False, complete=False)
         raw = bytes(data)
+        ts = time.monotonic() if now is None else float(now)
+
+        # Ignore unrelated CAN IDs while a multi-frame transfer is in progress
+        # BEFORE enforcing DLC/timeout checks so foreign traffic cannot abort RX.
+        if (
+            self.expected_len is not None
+            and self.source_id is not None
+            and arbitration_id is not None
+            and arbitration_id != self.source_id
+        ):
+            return IsoTpRxResult(accepted=False, complete=False)
+
         if self.require_exact_dlc and len(raw) != 8:
             self.error = f"invalid ISO-TP CAN frame length: {len(raw)} (expected 8)"
             return IsoTpRxResult(accepted=False, complete=False, error=self.error)
 
-        ts = time.monotonic() if now is None else float(now)
         pci = (raw[0] >> 4) & 0x0F
+
+        if self.expected_len is not None:
+            if self.check_timeout(ts) is not None:
+                return IsoTpRxResult(
+                    accepted=False,
+                    complete=False,
+                    error=self.error,
+                    expected_len=self.expected_len,
+                    source_id=self.source_id,
+                )
+            # ISO 15765-2 Table 21: a new SF or FF from the same peer aborts
+            # the in-progress segmented reception and starts a new message.
+            if pci in (ISOTP_PCI_SF, ISOTP_PCI_FF):
+                self.reset()
 
         if self.expected_len is None:
             if pci == ISOTP_PCI_SF:
@@ -302,8 +327,8 @@ class IsoTpReceiver:
 
             if pci == ISOTP_PCI_FF:
                 if len(raw) < 8:
-                    self.error = f"ISO-TP First Frame too short ({len(raw)} bytes)"
-                    return IsoTpRxResult(accepted=False, complete=False, error=self.error)
+                    # ISO 15765-2 Table 14: ignore truncated/non-ISO-TP FF when DLC is not enforced.
+                    return IsoTpRxResult(accepted=False, complete=False)
                 ff_len = ((raw[0] & 0x0F) << 8) | raw[1]
                 data_start = 2
                 if ff_len == 0:
@@ -337,6 +362,16 @@ class IsoTpReceiver:
                 self.next_seq = 1
                 self._block_counter = 0
                 self._last_rx_at = ts
+                if len(self.payload) >= ff_len:
+                    del self.payload[ff_len:]
+                    self.complete = True
+                    return IsoTpRxResult(
+                        accepted=True,
+                        complete=True,
+                        payload=bytes(self.payload),
+                        expected_len=ff_len,
+                        source_id=self.source_id,
+                    )
                 return IsoTpRxResult(
                     accepted=True,
                     complete=False,
@@ -348,23 +383,6 @@ class IsoTpReceiver:
 
             # Ignore unrelated CF/FC while idle.
             return IsoTpRxResult(accepted=False, complete=False)
-
-        # Multi-frame transfer in progress.
-        if (
-            self.source_id is not None
-            and arbitration_id is not None
-            and arbitration_id != self.source_id
-        ):
-            return IsoTpRxResult(accepted=False, complete=False)
-
-        if self.check_timeout(ts) is not None:
-            return IsoTpRxResult(
-                accepted=False,
-                complete=False,
-                error=self.error,
-                expected_len=self.expected_len,
-                source_id=self.source_id,
-            )
 
         if pci != ISOTP_PCI_CF:
             return IsoTpRxResult(accepted=False, complete=False)
@@ -500,16 +518,26 @@ class IsoTpSender:
             return self.error
         ts = time.monotonic() if now is None else float(now)
         if ts >= self._fc_deadline:
+            self._waiting_fc = False
+            self._fc_deadline = None
             self.error = f"ISO-TP N_Bs timeout waiting for Flow Control ({self.n_bs_timeout:.3f}s)"
             return self.error
         return None
 
     def feed_flow_control(self, data: bytes, *, now: float | None = None) -> IsoTpFlowControl:
         """Apply an incoming Flow Control frame from the receiver."""
+        if self.error is not None:
+            raise IsoTpError(self.error)
         if not self._waiting_fc:
             return parse_flow_control(data)
         ts = time.monotonic() if now is None else float(now)
-        fc = parse_flow_control(data)
+        try:
+            fc = parse_flow_control(data)
+        except IsoTpError as exc:
+            self._waiting_fc = False
+            self._fc_deadline = None
+            self.error = str(exc)
+            raise
         if fc.status == ISOTP_FS_CTS:
             self._waiting_fc = False
             self._fc_deadline = None
@@ -520,10 +548,14 @@ class IsoTpSender:
         if fc.status == ISOTP_FS_WAIT:
             self._wft_count += 1
             if self._wft_count > self.max_wft:
+                self._waiting_fc = False
+                self._fc_deadline = None
                 self.error = f"ISO-TP Flow Control WAIT limit exceeded ({self.max_wft})"
                 raise IsoTpError(self.error)
             self._fc_deadline = ts + self.n_bs_timeout
             return fc
+        self._waiting_fc = False
+        self._fc_deadline = None
         self.error = "ISO-TP receiver reported Flow Control OVERFLOW"
         raise IsoTpError(self.error)
 
@@ -616,7 +648,17 @@ class IsoTpChannel:
             if res.complete and res.payload is not None:
                 return res.payload
 
+    def drain_rx(self, *, max_frames: int = 64) -> int:
+        """Discard stale queued frames prior to issuing a fresh request."""
+        drained = 0
+        for _ in range(max(0, int(max_frames))):
+            if self._recv_frame(0.0) is None:
+                break
+            drained += 1
+        return drained
+
     def request(self, payload: bytes, *, timeout_s: float = 1.0) -> bytes:
         """Send an ISO-TP request payload and return the reassembled response payload."""
+        self.drain_rx()
         self.send(payload)
         return self.receive(timeout_s=timeout_s)

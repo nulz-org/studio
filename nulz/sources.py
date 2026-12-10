@@ -18,7 +18,7 @@ from tools.can_dashboard.model import (
     FrameRecord,
 )
 from tools.can_dashboard.raw_log import BusRecording
-from tools.can_dashboard.transport.base import TransportConfig
+from tools.can_dashboard.transport.base import TransportConfig, TransportError
 from tools.can_dashboard.transport.isotp import (
     IsoTpReceiver,
     encode_flow_control,
@@ -489,7 +489,12 @@ class PcanConfiguration:
     reset_channel: bool = False
     provider_id: str = "python-can"
     interface: str = "pcan"
-    options: dict = field(default_factory=dict)
+    protocol: str = ""
+    options: dict = field(default_factory=dict, hash=False)
+
+
+# AEMnet X-Series wideband extended 29-bit CAN IDs (0x00000180..0x0000018F).
+_EXTERNAL_EXTENDED_CAN_IDS: frozenset[int] = frozenset(range(0x180, 0x190))
 
 
 def _reset_pcan_channel(channel):
@@ -761,7 +766,7 @@ def _read_calibration(bus, can_module, frame, emit, pacing):
             ids = ()
             prefix = read.failure_prefix()
             reason = f"{prefix}; {next_label} send failed: {error}" if prefix else f"{next_label} send failed: {error}"
-    except (ValueError, can_module.CanError) as error:
+    except (ValueError, can_module.CanError, TransportError, OSError) as error:
         ids = ()
         prefix = read.failure_prefix()
         reason = f"{prefix}; {error}" if prefix else str(error)
@@ -920,6 +925,19 @@ def _run_transport(
     reg = registry if registry is not None else default_transport_registry()
     prov_id = str(getattr(config, "provider_id", "python-can") or "python-can")
     iface = str(getattr(config, "interface", "pcan") or "pcan")
+    proto = str(getattr(config, "protocol", "") or iface)
+    try:
+        prov = reg.get(prov_id)
+    except KeyError as error:
+        _cancel_queued_on_exit(control_requests, emit, f"{prov_id}/{iface} initialization failed: {error}")
+        emit(SourceStatus("error", f"{prov_id}/{iface} initialization failed: {error}", at=time.monotonic()))
+        return
+    live_ifaces = prov.live_can_interfaces()
+    if not prov.capabilities.can_frames or (live_ifaces and iface.lower() not in live_ifaces and prov.provider_id != "python-can"):
+        msg = f"{prov_id}/{iface} does not support live raw CAN streaming"
+        _cancel_queued_on_exit(control_requests, emit, msg)
+        emit(SourceStatus("error", msg, at=time.monotonic()))
+        return
     tcfg = TransportConfig(
         provider_id=prov_id,
         interface=iface,
@@ -927,7 +945,7 @@ def _run_transport(
         bitrate=int(config.bitrate),
         listen_only=bool(config.listen_only),
         reset_channel=bool(getattr(config, "reset_channel", False)),
-        protocol=iface,
+        protocol=proto,
         options=dict(getattr(config, "options", {}) or {}),
     )
     try:
@@ -1024,7 +1042,11 @@ def _run_transport(
                 is_err = frame.is_error_frame
                 is_ext = frame.is_extended_id
                 arb_id = frame.arbitration_id
-                wanted = is_err or (not is_ext and arb_id in data_ids)
+                wanted = (
+                    is_err
+                    or (not is_ext and arb_id in data_ids)
+                    or (is_ext and arb_id in _EXTERNAL_EXTENDED_CAN_IDS)
+                )
                 cal_active = pacing.calibration_read is not None
                 if not (
                     can_skip_unwanted
@@ -1224,7 +1246,11 @@ def _run_pcan(
                 is_err = message.is_error_frame
                 is_ext = message.is_extended_id
                 arb_id = message.arbitration_id
-                wanted = is_err or (not is_ext and arb_id in data_ids)
+                wanted = (
+                    is_err
+                    or (not is_ext and arb_id in data_ids)
+                    or (is_ext and arb_id in _EXTERNAL_EXTENDED_CAN_IDS)
+                )
                 cal_active = pacing.calibration_read is not None
                 if can_skip_unwanted and not wanted and (
                     not cal_active or arb_id != CALIBRATION_RESPONSE_ID

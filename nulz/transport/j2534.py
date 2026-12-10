@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass, field
+from pathlib import Path
 import struct
 import sys
 import time
@@ -49,6 +50,10 @@ J2534_ISO9141_NO_CHECKSUM = 0x00000200
 J2534_ISO15765_FRAME_PAD = 0x00000040
 J2534_ISO15765_ADDR_TYPE = 0x00000080
 J2534_TX_MSG_TYPE = 0x00000001
+J2534_START_OF_MESSAGE = 0x00000002
+J2534_TX_INDICATION = 0x00000008
+J2534_RX_IGNORE_MASK = J2534_TX_MSG_TYPE | J2534_START_OF_MESSAGE | J2534_TX_INDICATION
+J2534_KLINE_DEFAULT_BAUDRATE = 10_400
 
 # Filter types
 J2534_PASS_FILTER = 0x00000001
@@ -222,16 +227,72 @@ def _parse_registry_entry(
     )
 
 
+def _process_bitness() -> int:
+    return struct.calcsize("P") * 8
+
+
+def read_pe_bitness(dll_path: str) -> int | None:
+    """Inspect a Windows PE header and return 32 or 64, or None if unavailable."""
+    try:
+        path = Path(dll_path)
+        if not path.is_file():
+            return None
+        with path.open("rb") as fh:
+            dos = fh.read(64)
+            if len(dos) < 64 or dos[:2] != b"MZ":
+                return None
+            pe_offset = struct.unpack_from("<I", dos, 0x3C)[0]
+            fh.seek(pe_offset)
+            sig_and_hdr = fh.read(6)
+            if len(sig_and_hdr) < 6 or sig_and_hdr[:4] != b"PE\x00\x00":
+                return None
+            machine = struct.unpack_from("<H", sig_and_hdr, 4)[0]
+            if machine == 0x014C:  # IMAGE_FILE_MACHINE_I386
+                return 32
+            if machine in (0x8664, 0xAA64):  # AMD64 / ARM64
+                return 64
+    except OSError:
+        return None
+    return None
+
+
+def _parse_int_option(value: Any, default: int) -> int:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return int(value.strip(), 0)
+    return int(value)
+
+
+def _resolve_j2534_protocol(interface: str | None, protocol: str | None) -> str:
+    iface_key = (interface or "").strip().lower()
+    proto_raw = (protocol or "").strip().lower()
+    if iface_key in ("j2534", "passthru"):
+        iface_key = ""
+    if proto_raw in ("j2534", "passthru"):
+        proto_raw = ""
+    if proto_raw in J2534_PROTOCOL_NAMES and proto_raw != "can" and iface_key in ("", "can"):
+        return proto_raw
+    if iface_key in J2534_PROTOCOL_NAMES:
+        return iface_key
+    if proto_raw in J2534_PROTOCOL_NAMES:
+        return proto_raw
+    return iface_key or proto_raw or "can"
+
+
 def _read_windows_passthru_registry() -> list[tuple[str, str, dict[str, Any]]]:
-    """Enumerate PassThruSupport.04.04 subkeys via winreg on Windows."""
+    """Enumerate PassThruSupport.04.04 subkeys matching the current Python architecture."""
     if sys.platform != "win32":
         return []
     try:
         import winreg
     except ImportError:
         return []
+    # Only query the registry view matching the current process bitness so 32-bit
+    # WOW6432Node DLLs are not offered to a 64-bit Python process (where WinDLL fails).
+    roots = (PASSTHRU_REGISTRY_ROOTS[0],)
     entries: list[tuple[str, str, dict[str, Any]]] = []
-    for root in PASSTHRU_REGISTRY_ROOTS:
+    for root in roots:
         try:
             root_key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, root)
         except OSError:
@@ -264,15 +325,21 @@ def _read_windows_passthru_registry() -> list[tuple[str, str, dict[str, Any]]]:
 def discover_j2534_devices(
     *,
     registry_reader: Callable[[], list[tuple[str, str, Mapping[str, Any]]]] | None = None,
+    check_bitness: bool = True,
 ) -> list[J2534DeviceInfo]:
     """Discover installed SAE J2534-1 (04.04) PassThru drivers from the Windows registry."""
     reader = registry_reader or _read_windows_passthru_registry
+    proc_bits = _process_bitness()
     devices: list[J2534DeviceInfo] = []
     seen_libs: set[tuple[str, str]] = set()
     for root, sub_name, values in reader():
         info = _parse_registry_entry(sub_name, values, root)
         if info is None:
             continue
+        if check_bitness:
+            dll_bits = read_pe_bitness(info.function_library)
+            if dll_bits is not None and dll_bits != proc_bits:
+                continue
         dedup_key = (info.name.lower(), info.function_library.lower())
         if dedup_key in seen_libs:
             continue
@@ -285,6 +352,12 @@ class _CtypesJ2534Api:
     """Thin ctypes adapter around a loaded Windows PassThru DLL."""
 
     def __init__(self, dll_path: str) -> None:
+        dll_bits = read_pe_bitness(dll_path)
+        proc_bits = _process_bitness()
+        if dll_bits is not None and dll_bits != proc_bits:
+            raise TransportError(
+                f"J2534 DLL {dll_path!r} is {dll_bits}-bit, incompatible with {proc_bits}-bit Python"
+            )
         if sys.platform == "win32":
             lib = ctypes.WinDLL(dll_path)  # type: ignore[attr-defined]
         else:
@@ -430,6 +503,7 @@ class J2534Connection(TransportConnection):
         self._channel_id: int | None = None
         self._protocol_id: int = J2534_PROTOCOL_CAN
         self._filter_ids: list[int] = []
+        self._kline_rx_buf = bytearray()
 
     @property
     def protocol_id(self) -> int:
@@ -465,36 +539,37 @@ class J2534Connection(TransportConnection):
         if not dll_path:
             raise TransportError("J2534 DLL path (channel) is empty")
 
-        iface_key = (self.config.interface or "").strip().lower()
-        proto_raw = (self.config.protocol or "").strip().lower()
-        proto_key = (
-            iface_key
-            if iface_key in J2534_PROTOCOL_NAMES
-            else (proto_raw or iface_key or "can")
-        )
-        if proto_key in ("j2534", "passthru", ""):
-            proto_key = "can"
+        proto_key = _resolve_j2534_protocol(self.config.interface, self.config.protocol)
         if proto_key not in J2534_PROTOCOL_NAMES:
             raise TransportError(f"unsupported J2534 protocol: {proto_key!r}")
         self._protocol_id = J2534_PROTOCOL_NAMES[proto_key]
 
         try:
             self._api = self._dll_loader(dll_path)
+        except TransportError:
+            raise
         except Exception as exc:
             raise TransportError(f"failed to load J2534 DLL {dll_path!r}: {exc}") from exc
 
         dev_id = ctypes.c_uint32(0)
         ch_id = ctypes.c_uint32(0)
-        connect_flags = int(self.config.option("connect_flags", 0))
+        connect_flags = _parse_int_option(self.config.option("connect_flags", 0), 0)
         if self.config.option("extended_id", False):
             connect_flags |= J2534_CAN_29BIT_ID
-        if self._protocol_id == J2534_PROTOCOL_ISO9141 and self.config.option("no_checksum", False):
+        if self._protocol_id in (J2534_PROTOCOL_ISO9141, J2534_PROTOCOL_ISO14230) and self.config.option(
+            "no_checksum", False
+        ):
             connect_flags |= J2534_ISO9141_NO_CHECKSUM
 
-        baudrate = int(
-            self.config.bitrate
-            or (10_400 if self._protocol_id in (J2534_PROTOCOL_ISO9141, J2534_PROTOCOL_ISO14230) else DEFAULT_BITRATE)
-        )
+        raw_baud = int(self.config.bitrate or 0)
+        if self._protocol_id in (J2534_PROTOCOL_ISO9141, J2534_PROTOCOL_ISO14230):
+            baudrate = (
+                J2534_KLINE_DEFAULT_BAUDRATE
+                if raw_baud <= 0 or raw_baud == DEFAULT_BITRATE
+                else raw_baud
+            )
+        else:
+            baudrate = raw_baud if raw_baud > 0 else DEFAULT_BITRATE
         try:
             self._check("PassThruOpen", self._api.PassThruOpen(None, ctypes.byref(dev_id)))
             self._device_id = int(dev_id.value)
@@ -516,14 +591,19 @@ class J2534Connection(TransportConnection):
             raise
 
     def _install_default_filters(self) -> None:
+        api = self._api
+        ch_id = self._channel_id
+        if api is None or ch_id is None:
+            raise TransportError("J2534 channel is not open")
         if self._protocol_id == J2534_PROTOCOL_CAN:
-            mask = _make_passthru_msg(J2534_PROTOCOL_CAN, b"\x00\x00\x00\x00")
-            pattern = _make_passthru_msg(J2534_PROTOCOL_CAN, b"\x00\x00\x00\x00")
+            tx_flags = J2534_CAN_29BIT_ID if self.config.option("extended_id", False) else 0
+            mask = _make_passthru_msg(J2534_PROTOCOL_CAN, b"\x00\x00\x00\x00", tx_flags=tx_flags)
+            pattern = _make_passthru_msg(J2534_PROTOCOL_CAN, b"\x00\x00\x00\x00", tx_flags=tx_flags)
             fid = ctypes.c_uint32(0)
             self._check(
                 "PassThruStartMsgFilter",
-                self._api.PassThruStartMsgFilter(
-                    self._channel_id,
+                api.PassThruStartMsgFilter(
+                    ch_id,
                     J2534_PASS_FILTER,
                     ctypes.byref(mask),
                     ctypes.byref(pattern),
@@ -533,8 +613,8 @@ class J2534Connection(TransportConnection):
             )
             self._filter_ids.append(int(fid.value))
         elif self._protocol_id == J2534_PROTOCOL_ISO15765:
-            tx_id = int(self.config.option("isotp_tx_id", 0x7E0))
-            rx_id = int(self.config.option("isotp_rx_id", 0x7E8))
+            tx_id = _parse_int_option(self.config.option("isotp_tx_id", 0x7E0), 0x7E0)
+            rx_id = _parse_int_option(self.config.option("isotp_rx_id", 0x7E8), 0x7E8)
             is_ext = bool(self.config.option("extended_id", False))
             self.add_isotp_flow_control_filter(tx_id, rx_id, is_extended_id=is_ext)
         elif self._protocol_id in (J2534_PROTOCOL_ISO9141, J2534_PROTOCOL_ISO14230):
@@ -543,8 +623,8 @@ class J2534Connection(TransportConnection):
             fid = ctypes.c_uint32(0)
             self._check(
                 "PassThruStartMsgFilter",
-                self._api.PassThruStartMsgFilter(
-                    self._channel_id,
+                api.PassThruStartMsgFilter(
+                    ch_id,
                     J2534_PASS_FILTER,
                     ctypes.byref(mask),
                     ctypes.byref(pattern),
@@ -562,7 +642,9 @@ class J2534Connection(TransportConnection):
         is_extended_id: bool = False,
     ) -> int:
         """Install a J2534 FLOW_CONTROL_FILTER for hardware ISO 15765-2 framing."""
-        if self._api is None or self._channel_id is None:
+        api = self._api
+        ch_id = self._channel_id
+        if api is None or ch_id is None:
             raise TransportError("J2534 channel is not open")
         flags = J2534_ISO15765_FRAME_PAD | (J2534_CAN_29BIT_ID if is_extended_id else 0)
         mask_bytes = b"\xFF\xFF\xFF\xFF"
@@ -574,8 +656,8 @@ class J2534Connection(TransportConnection):
         fid = ctypes.c_uint32(0)
         self._check(
             "PassThruStartMsgFilter",
-            self._api.PassThruStartMsgFilter(
-                self._channel_id,
+            api.PassThruStartMsgFilter(
+                ch_id,
                 J2534_FLOW_CONTROL_FILTER,
                 ctypes.byref(mask),
                 ctypes.byref(pattern),
@@ -589,12 +671,14 @@ class J2534Connection(TransportConnection):
 
     def read_battery_voltage(self) -> float:
         """Query J2534 pin-16 battery voltage in Volts via READ_VBATT IOCTL."""
-        if self._api is None or self._device_id is None:
+        api = self._api
+        dev_id = self._device_id
+        if api is None or dev_id is None:
             raise TransportError("J2534 device is not open")
         mv = ctypes.c_uint32(0)
         self._check(
             "PassThruIoctl(READ_VBATT)",
-            self._api.PassThruIoctl(self._device_id, J2534_IOCTL_READ_VBATT, None, ctypes.byref(mv)),
+            api.PassThruIoctl(dev_id, J2534_IOCTL_READ_VBATT, None, ctypes.byref(mv)),
         )
         return mv.value / 1000.0
 
@@ -605,6 +689,7 @@ class J2534Connection(TransportConnection):
         self._channel_id = None
         self._device_id = None
         self._filter_ids.clear()
+        self._kline_rx_buf.clear()
         self._open = False
         if api is None:
             return
@@ -623,35 +708,46 @@ class J2534Connection(TransportConnection):
             self._api = None
 
     def recv_frame(self, timeout_s: float = 0.1) -> FrameRecord | None:
-        if self._api is None or self._channel_id is None:
+        api = self._api
+        ch_id = self._channel_id
+        if api is None or ch_id is None:
             raise TransportError("J2534 channel is not open")
         if self._protocol_id != J2534_PROTOCOL_CAN:
             raise TransportError("recv_frame requires J2534 CAN protocol")
-        msg = PASSTHRU_MSG()
-        num = ctypes.c_uint32(1)
-        timeout_ms = max(0, int(round(float(timeout_s) * 1000.0)))
-        status = self._api.PassThruReadMsgs(
-            self._channel_id, ctypes.byref(msg), ctypes.byref(num), timeout_ms
-        )
-        if status in (J2534_ERR_TIMEOUT, J2534_ERR_BUFFER_EMPTY) or num.value == 0:
-            return None
-        self._check("PassThruReadMsgs", status)
-        raw = _extract_msg_bytes(msg)
-        if len(raw) < 4:
-            return None
-        arb_id = struct.unpack(">I", raw[:4])[0]
-        payload = raw[4:]
-        is_ext = bool(msg.RxStatus & J2534_CAN_29BIT_ID) or arb_id > 0x7FF
-        return FrameRecord(
-            arbitration_id=arb_id,
-            data=payload,
-            timestamp=msg.Timestamp / 1_000_000.0,
-            received_monotonic=time.monotonic(),
-            is_extended_id=is_ext,
-            is_remote_frame=False,
-            is_error_frame=False,
-            dlc=len(payload),
-        )
+        timeout_val = max(0.0, float(timeout_s))
+        deadline = time.monotonic() + timeout_val
+        while True:
+            rem_ms = max(0, int(round((deadline - time.monotonic()) * 1000.0)))
+            msg = PASSTHRU_MSG()
+            num = ctypes.c_uint32(1)
+            status = api.PassThruReadMsgs(
+                ch_id, ctypes.byref(msg), ctypes.byref(num), rem_ms
+            )
+            if status in (J2534_ERR_TIMEOUT, J2534_ERR_BUFFER_EMPTY) or num.value == 0:
+                return None
+            self._check("PassThruReadMsgs", status)
+            if msg.RxStatus & J2534_RX_IGNORE_MASK:
+                if time.monotonic() >= deadline:
+                    return None
+                continue
+            raw = _extract_msg_bytes(msg)
+            if len(raw) < 4:
+                if time.monotonic() >= deadline:
+                    return None
+                continue
+            arb_id = struct.unpack(">I", raw[:4])[0]
+            payload = raw[4:]
+            is_ext = bool(msg.RxStatus & J2534_CAN_29BIT_ID) or arb_id > 0x7FF
+            return FrameRecord(
+                arbitration_id=arb_id,
+                data=payload,
+                timestamp=msg.Timestamp / 1_000_000.0,
+                received_monotonic=time.monotonic(),
+                is_extended_id=is_ext,
+                is_remote_frame=False,
+                is_error_frame=False,
+                dlc=len(payload),
+            )
 
     def send_frame(
         self,
@@ -662,7 +758,9 @@ class J2534Connection(TransportConnection):
         is_remote_frame: bool = False,
         timeout_s: float = 0.1,
     ) -> None:
-        if self._api is None or self._channel_id is None:
+        api = self._api
+        ch_id = self._channel_id
+        if api is None or ch_id is None:
             raise TransportError("J2534 channel is not open")
         if self.config.listen_only:
             raise TransportError("cannot transmit in listen-only mode")
@@ -677,8 +775,8 @@ class J2534Connection(TransportConnection):
         timeout_ms = max(1, int(round(float(timeout_s) * 1000.0)))
         self._check(
             "PassThruWriteMsgs",
-            self._api.PassThruWriteMsgs(
-                self._channel_id, ctypes.byref(msg), ctypes.byref(num), timeout_ms
+            api.PassThruWriteMsgs(
+                ch_id, ctypes.byref(msg), ctypes.byref(num), timeout_ms
             ),
         )
 
@@ -690,8 +788,12 @@ class J2534Connection(TransportConnection):
         is_extended_id: bool = False,
         timeout_s: float = 1.0,
     ) -> None:
-        if self._api is None or self._channel_id is None:
+        api = self._api
+        ch_id = self._channel_id
+        if api is None or ch_id is None:
             raise TransportError("J2534 channel is not open")
+        if self.config.listen_only:
+            raise TransportError("cannot transmit in listen-only mode")
         if self._protocol_id != J2534_PROTOCOL_ISO15765:
             raise TransportError("send_isotp requires J2534 ISO15765 protocol")
         tx_flags = J2534_ISO15765_FRAME_PAD | (J2534_CAN_29BIT_ID if is_extended_id else 0)
@@ -701,8 +803,8 @@ class J2534Connection(TransportConnection):
         timeout_ms = max(1, int(round(float(timeout_s) * 1000.0)))
         self._check(
             "PassThruWriteMsgs(ISO15765)",
-            self._api.PassThruWriteMsgs(
-                self._channel_id, ctypes.byref(msg), ctypes.byref(num), timeout_ms
+            api.PassThruWriteMsgs(
+                ch_id, ctypes.byref(msg), ctypes.byref(num), timeout_ms
             ),
         )
 
@@ -712,41 +814,50 @@ class J2534Connection(TransportConnection):
         *,
         timeout_s: float = 1.0,
     ) -> bytes | None:
-        if self._api is None or self._channel_id is None:
+        api = self._api
+        ch_id = self._channel_id
+        if api is None or ch_id is None:
             raise TransportError("J2534 channel is not open")
         if self._protocol_id != J2534_PROTOCOL_ISO15765:
             raise TransportError("recv_isotp requires J2534 ISO15765 protocol")
         deadline = time.monotonic() + max(0.001, float(timeout_s))
         while True:
-            rem_ms = max(1, int(round((deadline - time.monotonic()) * 1000.0)))
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return None
+            rem_ms = max(1, int(round(rem * 1000.0)))
             msg = PASSTHRU_MSG()
             num = ctypes.c_uint32(1)
-            status = self._api.PassThruReadMsgs(
-                self._channel_id, ctypes.byref(msg), ctypes.byref(num), rem_ms
+            status = api.PassThruReadMsgs(
+                ch_id, ctypes.byref(msg), ctypes.byref(num), rem_ms
             )
-            if status in (J2534_ERR_TIMEOUT, J2534_ERR_BUFFER_EMPTY) or num.value == 0:
+            if status == J2534_ERR_TIMEOUT:
                 return None
-            self._check("PassThruReadMsgs(ISO15765)", status)
-            # Ignore TX indication echoes or First-Frame indications (DataSize == 4).
-            if msg.RxStatus & J2534_TX_MSG_TYPE:
-                if time.monotonic() >= deadline:
+            if status == J2534_ERR_BUFFER_EMPTY or num.value == 0:
+                rem_after = deadline - time.monotonic()
+                if rem_after <= 0.0:
                     return None
+                time.sleep(min(0.005, rem_after))
+                continue
+            self._check("PassThruReadMsgs(ISO15765)", status)
+            # Ignore TX echoes, TX indications, and First-Frame / START_OF_MESSAGE indications.
+            if msg.RxStatus & J2534_RX_IGNORE_MASK:
                 continue
             raw = _extract_msg_bytes(msg)
             if len(raw) <= 4:
-                if time.monotonic() >= deadline:
-                    return None
                 continue
             arb_id = struct.unpack(">I", raw[:4])[0]
             if arb_id == int(rx_id):
                 return raw[4:]
-            if time.monotonic() >= deadline:
-                return None
 
     def write_bytes(self, data: bytes, *, strip_echo: bool = True) -> int:
         del strip_echo
-        if self._api is None or self._channel_id is None:
+        api = self._api
+        ch_id = self._channel_id
+        if api is None or ch_id is None:
             raise TransportError("J2534 channel is not open")
+        if self.config.listen_only:
+            raise TransportError("cannot transmit in listen-only mode")
         if self._protocol_id not in (J2534_PROTOCOL_ISO9141, J2534_PROTOCOL_ISO14230):
             raise TransportError("write_bytes requires J2534 ISO9141 or ISO14230 protocol")
         raw = bytes(data)
@@ -754,52 +865,82 @@ class J2534Connection(TransportConnection):
         num = ctypes.c_uint32(1)
         self._check(
             "PassThruWriteMsgs(K-Line)",
-            self._api.PassThruWriteMsgs(
-                self._channel_id, ctypes.byref(msg), ctypes.byref(num), 1000
+            api.PassThruWriteMsgs(
+                ch_id, ctypes.byref(msg), ctypes.byref(num), 1000
             ),
         )
         return len(raw)
 
     def read_bytes(self, size: int, timeout_s: float = 0.2) -> bytes:
-        del size
-        if self._api is None or self._channel_id is None:
+        api = self._api
+        ch_id = self._channel_id
+        if api is None or ch_id is None:
             raise TransportError("J2534 channel is not open")
         if self._protocol_id not in (J2534_PROTOCOL_ISO9141, J2534_PROTOCOL_ISO14230):
             raise TransportError("read_bytes requires J2534 ISO9141 or ISO14230 protocol")
-        msg = PASSTHRU_MSG()
-        num = ctypes.c_uint32(1)
-        timeout_ms = max(1, int(round(float(timeout_s) * 1000.0)))
-        status = self._api.PassThruReadMsgs(
-            self._channel_id, ctypes.byref(msg), ctypes.byref(num), timeout_ms
-        )
-        if status in (J2534_ERR_TIMEOUT, J2534_ERR_BUFFER_EMPTY) or num.value == 0:
+        want = max(0, int(size))
+        if want == 0:
             return b""
-        self._check("PassThruReadMsgs(K-Line)", status)
-        return _extract_msg_bytes(msg)
+        deadline = time.monotonic() + max(0.001, float(timeout_s))
+        while len(self._kline_rx_buf) < want:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            rem_ms = max(1, int(round(rem * 1000.0)))
+            msg = PASSTHRU_MSG()
+            num = ctypes.c_uint32(1)
+            status = api.PassThruReadMsgs(
+                ch_id, ctypes.byref(msg), ctypes.byref(num), rem_ms
+            )
+            if status == J2534_ERR_TIMEOUT:
+                break
+            if status == J2534_ERR_BUFFER_EMPTY or num.value == 0:
+                rem_after = deadline - time.monotonic()
+                if rem_after <= 0.0:
+                    break
+                time.sleep(min(0.005, rem_after))
+                continue
+            self._check("PassThruReadMsgs(K-Line)", status)
+            if msg.RxStatus & J2534_RX_IGNORE_MASK:
+                continue
+            chunk = _extract_msg_bytes(msg)
+            if chunk:
+                self._kline_rx_buf.extend(chunk)
+        out = bytes(self._kline_rx_buf[:want])
+        del self._kline_rx_buf[: len(out)]
+        return out
 
     def set_baudrate(self, baudrate: int) -> None:
-        if self._api is None or self._channel_id is None:
+        api = self._api
+        ch_id = self._channel_id
+        if api is None or ch_id is None:
             raise TransportError("J2534 channel is not open")
         cfg = SCONFIG(Parameter=J2534_CFG_DATA_RATE, Value=int(baudrate))
         cfg_list = SCONFIG_LIST(NumOfParams=1, ConfigPtr=ctypes.pointer(cfg))
         self._check(
             "PassThruIoctl(SET_CONFIG)",
-            self._api.PassThruIoctl(
-                self._channel_id, J2534_IOCTL_SET_CONFIG, ctypes.byref(cfg_list), None
+            api.PassThruIoctl(
+                ch_id, J2534_IOCTL_SET_CONFIG, ctypes.byref(cfg_list), None
             ),
         )
 
     def five_baud_init(self, address: int) -> bytes:
-        if self._api is None or self._channel_id is None:
+        api = self._api
+        ch_id = self._channel_id
+        if api is None or ch_id is None:
             raise TransportError("J2534 channel is not open")
+        if self.config.listen_only:
+            raise TransportError("cannot transmit in listen-only mode")
+        if self._protocol_id not in (J2534_PROTOCOL_ISO9141, J2534_PROTOCOL_ISO14230):
+            raise TransportError("five_baud_init requires J2534 ISO9141 or ISO14230 protocol")
         in_buf = (ctypes.c_ubyte * 1)(int(address) & 0xFF)
         out_buf = (ctypes.c_ubyte * 2)(0, 0)
         in_arr = SBYTE_ARRAY(NumOfBytes=1, BytePtr=in_buf)
         out_arr = SBYTE_ARRAY(NumOfBytes=2, BytePtr=out_buf)
         self._check(
             "PassThruIoctl(FIVE_BAUD_INIT)",
-            self._api.PassThruIoctl(
-                self._channel_id,
+            api.PassThruIoctl(
+                ch_id,
                 J2534_IOCTL_FIVE_BAUD_INIT,
                 ctypes.byref(in_arr),
                 ctypes.byref(out_arr),
@@ -807,17 +948,25 @@ class J2534Connection(TransportConnection):
         )
         return bytes(out_buf[: min(2, int(out_arr.NumOfBytes))])
 
-    def fast_init(self) -> None:
-        if self._api is None or self._channel_id is None:
+    def fast_init(self, request: bytes | None = None) -> bytes | None:
+        api = self._api
+        ch_id = self._channel_id
+        if api is None or ch_id is None:
             raise TransportError("J2534 channel is not open")
-        tx = _make_passthru_msg(self._protocol_id, b"\x81\x10\xF1\x81")
+        if self.config.listen_only:
+            raise TransportError("cannot transmit in listen-only mode")
+        if self._protocol_id not in (J2534_PROTOCOL_ISO9141, J2534_PROTOCOL_ISO14230):
+            raise TransportError("fast_init requires J2534 ISO9141 or ISO14230 protocol")
+        payload = b"\x81\x10\xF1\x81" if request is None else bytes(request)
+        tx = _make_passthru_msg(self._protocol_id, payload)
         rx = PASSTHRU_MSG()
         self._check(
             "PassThruIoctl(FAST_INIT)",
-            self._api.PassThruIoctl(
-                self._channel_id, J2534_IOCTL_FAST_INIT, ctypes.byref(tx), ctypes.byref(rx)
+            api.PassThruIoctl(
+                ch_id, J2534_IOCTL_FAST_INIT, ctypes.byref(tx), ctypes.byref(rx)
             ),
         )
+        return _extract_msg_bytes(rx) if rx.DataSize > 0 else b""
 
 
 class J2534Transport(TransportProvider):
@@ -845,6 +994,19 @@ class J2534Transport(TransportProvider):
 
     def supported_interfaces(self) -> tuple[str, ...]:
         return ("can", "iso15765", "iso9141", "iso14230")
+
+    def live_can_interfaces(self) -> tuple[str, ...]:
+        return ("can",)
+
+    def default_config(self) -> TransportConfig:
+        return TransportConfig(
+            provider_id=self.provider_id,
+            interface="can",
+            channel="",
+            bitrate=DEFAULT_BITRATE,
+            listen_only=False,
+            protocol="can",
+        )
 
     def option_specs(self) -> tuple[TransportOptionSpec, ...]:
         return (
@@ -889,10 +1051,7 @@ class J2534Transport(TransportProvider):
             return True, "J2534 PassThru (custom backend)"
         if sys.platform != "win32":
             return False, "J2534 PassThru DLLs require Windows (win32)"
-        devices = self.discover()
-        if not devices:
-            return True, "Windows J2534 ready (no PassThru 04.04 drivers registered)"
-        return True, f"Windows J2534 ({len(devices)} PassThru driver(s) found)"
+        return True, f"Windows J2534 PassThru ({_process_bitness()}-bit)"
 
     def discover(self) -> list[DiscoveredDevice]:
         devices = discover_j2534_devices(registry_reader=self._registry_reader)
@@ -919,18 +1078,18 @@ class J2534Transport(TransportProvider):
         return out
 
     def open(self, config: TransportConfig) -> J2534Connection:
-        iface_key = (config.interface or "").strip().lower()
-        proto_raw = (config.protocol or "").strip().lower()
-        proto = (
-            iface_key
-            if iface_key in J2534_PROTOCOL_NAMES
-            else (proto_raw or iface_key or "can")
-        )
+        proto = _resolve_j2534_protocol(config.interface, config.protocol)
+        is_kline = proto in ("iso9141", "kline", "iso14230", "kwp2000")
+        raw_baud = int(config.bitrate or 0)
+        if is_kline:
+            baud = J2534_KLINE_DEFAULT_BAUDRATE if raw_baud <= 0 or raw_baud == DEFAULT_BITRATE else raw_baud
+        else:
+            baud = raw_baud if raw_baud > 0 else DEFAULT_BITRATE
         normalized = TransportConfig(
             provider_id=self.provider_id,
             interface=proto,
             channel=config.channel.strip(),
-            bitrate=int(config.bitrate or DEFAULT_BITRATE),
+            bitrate=baud,
             listen_only=bool(config.listen_only),
             reset_channel=False,
             protocol=proto,

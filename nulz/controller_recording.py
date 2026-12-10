@@ -56,20 +56,18 @@ class _ControllerRecordingMixin:
         start_epoch = self.clock.wall_time()
         started_mono = self.clock.monotonic()
         ext_channels = tuple(getattr(self, "_external_channel_defs", {}).values())
+        cached_has_ext = bool(
+            self._mlg_bindings
+            and any(b.source_kind == "external" for b in self._mlg_bindings)
+        )
         bindings = (
             build_bindings(
                 self.schema,
                 watch_session=self.model.watch_session,
                 external_channels=ext_channels,
             )
-            if ext_channels
-            else (
-                self._mlg_bindings
-                or build_bindings(
-                    self.schema,
-                    watch_session=self.model.watch_session,
-                )
-            )
+            if (ext_channels or cached_has_ext or not self._mlg_bindings)
+            else self._mlg_bindings
         )
         self._mlg_bindings = bindings
 

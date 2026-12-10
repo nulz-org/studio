@@ -807,6 +807,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.app.processEvents()
 
     def test_settings_dialog_transport_provider_discovery_and_session_only_safety(self) -> None:
+        import json
+        from tools.can_dashboard import settings as dashboard_settings
         from tools.can_dashboard.transport import (
             J2534Transport,
             PythonCanTransport,
@@ -822,7 +824,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     {
                         "Name": "Tactrix OpenPort 2.0",
                         "Vendor": "Tactrix",
-                        "FunctionLibrary": r"C:\Windows\SysWOW64\op20pt32.dll",
+                        "FunctionLibrary": r"C:\Windows\System32\op20pt64.dll",
                         "CAN": 1,
                         "ISO15765": 1,
                     },
@@ -852,22 +854,66 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     transport_registry=reg,
                     parent=win,
                 )
-                # Switch to J2534 provider and scan adapters.
+                # Non-CAN provider (serial-kline) is excluded from live CAN dialog.
+                self.assertEqual(dlg.provider_combo.findData("serial-kline"), -1)
+                # Switch to J2534 provider: stale PCAN channel is cleared and only live CAN interface is listed.
                 j_idx = dlg.provider_combo.findData("j2534")
                 self.assertGreaterEqual(j_idx, 0)
                 dlg.provider_combo.setCurrentIndex(j_idx)
+                self.assertEqual(dlg.channel_combo.currentText(), "")
+                self.assertEqual(dlg.interface_combo.count(), 1)
+                self.assertEqual(dlg.interface_combo.currentText(), "can")
+                # Empty J2534 channel is rejected cleanly without silently substituting PCAN_USBBUS1.
+                dlg._on_apply()
+                self.assertIsNone(dlg.result_value)
+                self.assertFalse(dlg.error_label.isHidden())
+
+                # scan_adapters() auto-selects the discovered DLL (no manual setCurrentIndex workaround).
                 found = dlg.scan_adapters()
                 self.assertEqual(len(found), 1)
-                self.assertEqual(found[0].channel, r"C:\Windows\SysWOW64\op20pt32.dll")
-                dlg.channel_combo.setCurrentIndex(0)
+                self.assertEqual(dlg.channel_combo.currentText(), r"C:\Windows\System32\op20pt64.dll")
                 dlg.bitrate_combo.setCurrentText("250000")
                 dlg._on_apply()
                 self.assertIsNotNone(dlg.result_value)
                 assert dlg.result_value is not None
                 self.assertEqual(dlg.result_value.provider_id, "j2534")
                 self.assertEqual(dlg.result_value.interface, "can")
-                self.assertEqual(dlg.result_value.channel, r"C:\Windows\SysWOW64\op20pt32.dll")
+                self.assertEqual(dlg.result_value.channel, r"C:\Windows\System32\op20pt64.dll")
                 self.assertEqual(dlg.result_value.bitrate, 250_000)
+
+                # Custom python-can backend is preserved when reopening SettingsDialog.
+                dlg_custom = SettingsDialog(
+                    theme="dark",
+                    channel="can0",
+                    can_id=0x6F0,
+                    ack=False,
+                    demo=False,
+                    autostart=False,
+                    record_trc=False,
+                    provider_id="python-can",
+                    interface="ixxat",
+                    bitrate=500_000,
+                    transport_registry=reg,
+                    parent=win,
+                )
+                self.assertEqual(dlg_custom.interface_combo.currentText(), "ixxat")
+
+                # Switching via PCAN quick-menu resets provider/interface back to python-can/pcan.
+                win._transport_provider = "j2534"
+                win._transport_interface = "can"
+                win._channel = r"C:\Windows\System32\op20pt64.dll"
+                win.set_interface_channel("PCAN_USBBUS2")
+                self.assertEqual(win._transport_provider, "python-can")
+                self.assertEqual(win._transport_interface, "pcan")
+                self.assertEqual(win._channel, "PCAN_USBBUS2")
+
+                # Session-only safety: persisting settings.json never writes any transport key.
+                win.controller.store_settings(theme="day")
+                win.controller.wait_background(2.0)
+                self.assertTrue(settings_path.is_file())
+                saved_doc = json.loads(settings_path.read_text(encoding="utf-8"))
+                for forbidden in dashboard_settings.FORBIDDEN_PERSISTED_KEYS:
+                    self.assertNotIn(forbidden, saved_doc)
 
                 # Invalid bitrate is rejected cleanly without accepting the dialog.
                 dlg_bad = SettingsDialog(

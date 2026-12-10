@@ -133,6 +133,10 @@ from tools.can_dashboard.transport import (
     TransportRegistry,
     default_transport_registry,
 )
+from tools.can_dashboard.transport.external_sensors import (
+    make_external_label,
+    sanitize_external_key,
+)
 from tools.logs import can_telemetry
 from tools.logs import can_telemetry_schema
 
@@ -305,8 +309,17 @@ class DashboardController(
         self.pcan_channel = ""
         self.pcan_listen_only = True
         self._external_sensors: dict[
-            str, tuple[ExternalSensorConnection, threading.Event, threading.Thread | None]
+            str,
+            tuple[
+                ExternalSensorConnection,
+                threading.Event,
+                threading.Thread | None,
+                ProducerPort | None,
+                Origin | None,
+            ],
         ] = {}
+        self._external_sensor_by_origin: dict[Origin, str] = {}
+        self._external_sensor_keys: dict[str, set[str]] = {}
         self._external_channel_defs: dict[str, ExternalChannelDef] = {}
         self._external_sensor_seq = 0
 
@@ -835,6 +848,37 @@ class DashboardController(
             name=name,
         )
 
+    def validate_live_can_transport(
+        self,
+        provider_id: str = "python-can",
+        interface: str = "pcan",
+    ) -> tuple[bool, str, str, str]:
+        """Validate that (provider_id, interface) supports live raw CAN streaming."""
+        norm_provider = (provider_id or "python-can").strip().lower() or "python-can"
+        try:
+            prov = self.transport_registry.get(norm_provider)
+        except KeyError:
+            return False, f"Unknown transport provider: {provider_id!r}", norm_provider, ""
+        live_ifaces = prov.live_can_interfaces()
+        default_iface = live_ifaces[0] if live_ifaces else ("pcan" if norm_provider == "python-can" else "can")
+        norm_iface = (interface or default_iface).strip().lower() or default_iface
+        if not prov.capabilities.can_frames or not live_ifaces:
+            return (
+                False,
+                f"Transport provider {norm_provider!r} does not support live CAN streaming",
+                norm_provider,
+                norm_iface,
+            )
+        if norm_provider != "python-can" and norm_iface not in live_ifaces:
+            allowed = ", ".join(live_ifaces)
+            return (
+                False,
+                f"Interface {norm_iface!r} on provider {norm_provider!r} does not support live CAN streaming (supported: {allowed})",
+                norm_provider,
+                norm_iface,
+            )
+        return True, "", norm_provider, norm_iface
+
     def start_pcan(
         self,
         channel: str,
@@ -844,12 +888,20 @@ class DashboardController(
         provider_id: str = "python-can",
         interface: str = "pcan",
         bitrate: int | None = None,
+        reset_channel: bool | None = None,
+        protocol: str = "",
         transport_options: dict | None = None,
         capture=None,
         on_stop_recording: Callable[[], None] | None = None,
         on_clear_player: Callable[[], None] | None = None,
         on_new_model: Callable[[int], None] | None = None,
     ) -> bool:
+        ok_transport, err_transport, norm_provider, norm_iface = (
+            self.validate_live_can_transport(provider_id, interface)
+        )
+        if not ok_transport:
+            self.set_source_status("error", err_transport)
+            return False
         self.stop_source(
             on_stop_recording=on_stop_recording,
             on_clear_player=on_clear_player,
@@ -859,24 +911,29 @@ class DashboardController(
             return False
         stripped = channel.strip()
         if not stripped:
-            self.set_source_status("error", "PCAN channel is empty")
+            label = (
+                "PCAN"
+                if norm_provider == "python-can" and norm_iface == "pcan"
+                else f"{norm_provider}/{norm_iface}"
+            )
+            self.set_source_status("error", f"{label} channel is empty")
             return False
-        if bitrate is not None:
+        if bitrate is not None and int(bitrate) > 0:
             self.bitrate = int(bitrate)
         if on_new_model is not None:
             on_new_model(can_id)
         else:
             self.new_model(can_id)
-        norm_provider = (provider_id or "python-can").strip().lower() or "python-can"
-        norm_iface = (interface or ("pcan" if norm_provider == "python-can" else "can")).strip().lower()
+        eff_reset = self.reset_channel if reset_channel is None else bool(reset_channel)
         config = PcanConfiguration(
             channel=stripped,
             bitrate=self.bitrate,
             can_id=can_id,
             listen_only=listen_only,
-            reset_channel=self.reset_channel,
+            reset_channel=eff_reset,
             provider_id=norm_provider,
             interface=norm_iface,
+            protocol=(protocol or norm_iface).strip().lower(),
             options=dict(transport_options or {}),
         )
         self.stop_event = threading.Event()
@@ -932,7 +989,9 @@ class DashboardController(
             listen_only=config.listen_only,
             provider_id=config.provider_id,
             interface=config.interface,
-            bitrate=config.bitrate,
+            bitrate=config.bitrate if int(config.bitrate or 0) > 0 else None,
+            reset_channel=config.reset_channel,
+            protocol=config.protocol,
             transport_options=config.options,
             capture=capture,
             on_stop_recording=on_stop_recording,
@@ -948,22 +1007,30 @@ class DashboardController(
         """Return IDs of currently attached auxiliary external sensors."""
         return tuple(self._external_sensors.keys())
 
+    def _rebuild_external_runtime(self) -> None:
+        if self.schema is not None:
+            self._mlg_bindings = build_bindings(
+                self.schema,
+                watch_session=self.model.watch_session,
+                external_channels=tuple(self._external_channel_defs.values()),
+            )
+        self.sync_workspace_runtime()
+
     def _register_external_channel_defs(
-        self, channels: tuple[ExternalChannelDef, ...] | list[ExternalChannelDef]
+        self,
+        channels: tuple[ExternalChannelDef, ...] | list[ExternalChannelDef],
+        *,
+        sensor_id: str | None = None,
     ) -> bool:
         changed = False
         for ch in channels:
+            if sensor_id is not None:
+                self._external_sensor_keys.setdefault(sensor_id, set()).add(ch.key)
             if self._external_channel_defs.get(ch.key) != ch:
                 self._external_channel_defs[ch.key] = ch
                 changed = True
         if changed:
-            if self.schema is not None:
-                self._mlg_bindings = build_bindings(
-                    self.schema,
-                    watch_session=self.model.watch_session,
-                    external_channels=tuple(self._external_channel_defs.values()),
-                )
-            self.sync_workspace_runtime()
+            self._rebuild_external_runtime()
         return changed
 
     def attach_external_sensor(
@@ -975,6 +1042,18 @@ class DashboardController(
         start_thread: bool = True,
     ) -> str:
         """Attach an auxiliary wideband/GPS/UDP sensor onto the shared session timeline."""
+        if sensor_id is not None:
+            sid = sensor_id.strip()
+            if not sid:
+                raise ValueError("sensor_id cannot be empty")
+        else:
+            sid = f"ext-{self._external_sensor_seq + 1}"
+
+        # Detach any existing sensor with the same ID BEFORE opening the new port/socket
+        # so re-attaching on the same UDP port or COM device does not fail with EADDRINUSE.
+        if sid in self._external_sensors:
+            self.detach_external_sensor(sid)
+
         if connection is None:
             conn_obj = self.transport_registry.open(config)
             if not isinstance(conn_obj, ExternalSensorConnection):
@@ -987,48 +1066,95 @@ class DashboardController(
                 conn.open()
 
         self._external_sensor_seq += 1
-        sid = (sensor_id or f"ext-{self._external_sensor_seq}").strip()
-        if sid in self._external_sensors:
-            self.detach_external_sensor(sid)
-
-        self._register_external_channel_defs(conn.channel_defs())
+        seq = self._external_sensor_seq
         stop_ev = threading.Event()
         worker: threading.Thread | None = None
-        if start_thread and (config.interface or "").strip().lower() != "aem_xseries_can":
-            origin = Origin("external", self._external_sensor_seq, self.generation)
-            port = self.inbox.producer(origin)
+        port: ProducerPort | None = None
+        origin: Origin | None = None
+        eff_iface = (conn.config.interface or config.interface or "").strip().lower()
+        try:
+            self._external_sensor_keys[sid] = set()
+            self._register_external_channel_defs(conn.channel_defs(), sensor_id=sid)
+            if start_thread and eff_iface != "aem_xseries_can":
+                origin = Origin("external", seq, self.generation)
+                port = self.inbox.producer(origin)
+                self._external_sensor_by_origin[origin] = sid
 
-            def _poll_loop() -> None:
-                while not stop_ev.is_set():
+                def _poll_loop() -> None:
                     try:
-                        samples = conn.poll_samples(timeout_s=0.05)
-                    except Exception:
-                        break
-                    for sample in samples:
-                        port.post(sample)
+                        while not stop_ev.is_set():
+                            samples = conn.poll_samples(timeout_s=0.05)
+                            for sample in samples:
+                                port.post(sample)
+                    except Exception as exc:
+                        if not stop_ev.is_set():
+                            self.log.warning("external sensor %s failed: %s", sid, exc)
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+                            port.post(WorkerExited())
 
-            worker = self.thread_factory(
-                target=_poll_loop,
-                daemon=True,
-                name=f"ext-sensor-{sid}",
-            )
-            worker.start()
+                worker = self.thread_factory(
+                    target=_poll_loop,
+                    daemon=True,
+                    name=f"ext-sensor-{sid}",
+                )
+                worker.start()
+        except Exception:
+            if origin is not None:
+                self._external_sensor_by_origin.pop(origin, None)
+            self._external_sensor_keys.pop(sid, None)
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
 
-        self._external_sensors[sid] = (conn, stop_ev, worker)
+        self._external_sensors[sid] = (conn, stop_ev, worker, port, origin)
         return sid
 
     def detach_external_sensor(self, sensor_id: str) -> bool:
         entry = self._external_sensors.pop(sensor_id, None)
         if entry is None:
             return False
-        conn, stop_ev, worker = entry
+        conn, stop_ev, worker, port, origin = entry
         stop_ev.set()
+        if port is not None:
+            port.seal_frames()
+        if origin is not None:
+            self._external_sensor_by_origin.pop(origin, None)
         try:
             conn.close()
         except Exception:
             pass
-        if worker is not None and worker.is_alive():
+        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
             worker.join(timeout=0.5)
+
+        removed_keys = self._external_sensor_keys.pop(sensor_id, set())
+        for ch in conn.channel_defs():
+            removed_keys.add(ch.key)
+
+        still_owned_keys: set[str] = set()
+        rebuilt_defs: dict[str, ExternalChannelDef] = {}
+        for other_sid, (other_conn, _ev, _th, _p, _orig) in self._external_sensors.items():
+            for ch in other_conn.channel_defs():
+                rebuilt_defs[ch.key] = ch
+                still_owned_keys.add(ch.key)
+            for k in self._external_sensor_keys.get(other_sid, ()):
+                still_owned_keys.add(k)
+                if k not in rebuilt_defs and k in self._external_channel_defs:
+                    rebuilt_defs[k] = self._external_channel_defs[k]
+
+        stale_keys = removed_keys - still_owned_keys
+        if stale_keys:
+            self.model.clear_external_values(stale_keys)
+        if not self._external_sensors:
+            self._external_channel_defs.clear()
+            self.model.clear_external_values()
+        else:
+            self._external_channel_defs = rebuilt_defs
+        self._rebuild_external_runtime()
         return True
 
     def stop_all_external_sensors(self) -> None:
@@ -1040,26 +1166,37 @@ class DashboardController(
         sample: ExternalSensorSample,
         *,
         channels: tuple[ExternalChannelDef, ...] = (),
+        sensor_id: str | None = None,
         now: float | None = None,
     ) -> bool:
         """Merge one external sensor sample onto the live model, timeline, and active recording."""
         ts = self.clock.monotonic() if now is None else float(now)
+        normalized_values: dict[str, float] = {}
+        for raw_key, raw_val in sample.values.items():
+            try:
+                ext_key = sanitize_external_key(raw_key)
+            except ValueError:
+                continue
+            normalized_values[ext_key] = raw_val
+        if not normalized_values:
+            return False
         inferred = list(channels)
-        for key in sample.values:
+        for key in normalized_values:
+            if sensor_id is not None:
+                self._external_sensor_keys.setdefault(sensor_id, set()).add(key)
             if key not in self._external_channel_defs and all(c.key != key for c in inferred):
-                short = key.removeprefix("ext:").replace("_", " ").title()
                 inferred.append(
                     ExternalChannelDef(
                         key=key,
-                        label=f"Ext {short}",
+                        label=make_external_label(key),
                         unit="",
                         digits=2,
                         group="External Sensors",
                     )
                 )
         if inferred:
-            self._register_external_channel_defs(inferred)
-        updated = self.model.update_external_values(sample.values, now=ts)
+            self._register_external_channel_defs(inferred, sensor_id=sensor_id)
+        updated = self.model.update_external_values(normalized_values, now=ts)
         if updated:
             self._record_live_sample(ts)
         return updated
@@ -1606,14 +1743,21 @@ class DashboardController(
             envelope = pulled.envelope
             processed += 1
             if envelope.origin.resource == "external":
+                sid = self._external_sensor_by_origin.get(envelope.origin)
+                if sid is None:
+                    self._last_watermark = envelope.accepted_at
+                    continue
+                if isinstance(envelope.event, WorkerExited):
+                    self.detach_external_sensor(sid)
+                    self._last_watermark = envelope.accepted_at
+                    continue
                 if isinstance(envelope.event, ExternalSensorSample):
-                    # Sync any newly discovered parser channel defs from active connections.
-                    extra_defs: list[ExternalChannelDef] = []
-                    for conn, _ev, _th in self._external_sensors.values():
-                        extra_defs.extend(conn.channel_defs())
+                    entry = self._external_sensors.get(sid)
+                    extra_defs = entry[0].channel_defs() if entry is not None else ()
                     if self.ingest_external_sample(
                         envelope.event,
-                        channels=tuple(extra_defs),
+                        channels=extra_defs,
+                        sensor_id=sid,
                         now=envelope.accepted_at,
                     ):
                         new_snapshot = True
@@ -1690,13 +1834,20 @@ class DashboardController(
                     else envelope.accepted_at
                 )
                 if self._external_sensors:
-                    for conn, _ev, _th in tuple(self._external_sensors.values()):
-                        for ext_sample in conn.feed_can_frame(event, now=frame_now):
-                            self.ingest_external_sample(
+                    for sid, (conn, _ev, _th, _p, _orig) in tuple(self._external_sensors.items()):
+                        try:
+                            ext_samples = conn.feed_can_frame(event, now=frame_now)
+                        except Exception as exc:
+                            self.log.warning("external sensor %s CAN tap error: %s", sid, exc)
+                            continue
+                        for ext_sample in ext_samples:
+                            if self.ingest_external_sample(
                                 ext_sample,
                                 channels=conn.channel_defs(),
+                                sensor_id=sid,
                                 now=frame_now,
-                            )
+                            ):
+                                new_snapshot = True
                 snapshot = self.model.process_frame(event, now=frame_now)
                 verified_now = bool(getattr(self.model, "schema_verified", False))
                 if verified_now != self._last_schema_verified:

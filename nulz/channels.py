@@ -626,7 +626,7 @@ class ChannelCatalog:
         ]
         virtuals = [spec for spec in self._ordered if spec.is_virtual]
         ext_specs: list[ChannelSpec] = []
-        seen: set[str] = {spec.key for spec in base}
+        seen: set[str] = {spec.key for spec in base} | {spec.key for spec in virtuals}
         for ch in external_channels:
             key = str(getattr(ch, "key", "")).strip()
             if not key or key in seen:
@@ -645,7 +645,10 @@ class ChannelCatalog:
                     raw_name=key,
                 )
             )
-        return ChannelCatalog((*base, *ext_specs, *virtuals))
+        return ChannelCatalog(
+            (*base, *ext_specs, *virtuals),
+            config_labels=self._config_labels,
+        )
 
     def with_virtuals(self, virtual_specs: Iterable[ChannelSpec]) -> ChannelCatalog:
         """Return a new catalog replacing any existing virtual channels."""

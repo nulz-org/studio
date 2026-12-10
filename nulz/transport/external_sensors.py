@@ -17,7 +17,7 @@ import struct
 import time
 from typing import Any, Callable, Mapping
 
-from tools.can_dashboard.model import FrameRecord
+from tools.can_dashboard.model import DEFAULT_BITRATE, FrameRecord
 from tools.can_dashboard.transport.base import (
     DiscoveredDevice,
     ExternalChannelDef,
@@ -34,8 +34,30 @@ DEFAULT_STOICH_AFR = 14.7
 DEFAULT_UDP_SENSOR_HOST = "127.0.0.1"
 DEFAULT_UDP_SENSOR_PORT = 47830
 AEM_XSERIES_DEFAULT_CAN_ID = 0x180
+MAX_UDP_DYNAMIC_CHANNELS = 64
+MAX_MLG_LABEL_BYTES = 33
 
 _CLEAN_KEY_RE = re.compile(r"[^a-z0-9_]+")
+
+
+def _validate_stoich_afr(value: float) -> float:
+    num = float(value)
+    if not math.isfinite(num) or num <= 0.0:
+        raise ValueError(f"stoich_afr must be a positive finite number, got {value!r}")
+    return num
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+
+
+def make_external_label(ext_key: str) -> str:
+    """Build a human-readable external channel label that fits within MLG limits."""
+    short = ext_key.removeprefix("ext:").replace("_", " ").title()
+    return _truncate_utf8_bytes(f"Ext {short}", MAX_MLG_LABEL_BYTES)
 
 
 def sanitize_external_key(raw: str) -> str:
@@ -76,7 +98,7 @@ class InnovateMtsParser(ExternalSensorParser):
 
     def __init__(self, *, source_id: str = "innovate_mts", stoich_afr: float = DEFAULT_STOICH_AFR) -> None:
         self.source_id = source_id
-        self.stoich_afr = float(stoich_afr)
+        self.stoich_afr = _validate_stoich_afr(stoich_afr)
         self._buf = bytearray()
 
     def channel_defs(self) -> tuple[ExternalChannelDef, ...]:
@@ -91,10 +113,10 @@ class InnovateMtsParser(ExternalSensorParser):
         self._buf.extend(data)
         out: list[ExternalSensorSample] = []
         while len(self._buf) >= 6:
-            # ISP2 packet header: byte0 has bits 1011001x (0xB2/0xB3), byte1 has bit7=1.
+            # ISP2 packet header: byte0 = 101R001L7 (0xA2/0xA3 or 0xB2/0xB3), byte1 has bit7=1.
             b0 = self._buf[0]
             b1 = self._buf[1]
-            if (b0 & 0xFE) != 0xB2 or (b1 & 0x80) == 0:
+            if (b0 & 0xEE) != 0xA2 or (b1 & 0x80) == 0:
                 del self._buf[0]
                 continue
             word_count = ((b0 & 0x01) << 7) | (b1 & 0x7F)
@@ -102,12 +124,26 @@ class InnovateMtsParser(ExternalSensorParser):
             if word_count < 2 or word_count > 64:
                 del self._buf[0]
                 continue
+            # Check partial payload sync bits early so a false header cannot swallow later packets.
+            avail_end = min(len(self._buf), pkt_len)
+            if any((self._buf[i] & 0x80) != 0 for i in range(2, avail_end)):
+                del self._buf[0]
+                continue
             if len(self._buf) < pkt_len:
                 break
             pkt = bytes(self._buf[:pkt_len])
             del self._buf[:pkt_len]
-            # Decode first LC-1 / LC-2 wideband word pair (4 bytes at offset 2).
-            d0, d1, d2, d3 = pkt[2], pkt[3], pkt[4], pkt[5]
+            # Locate the first valid LC-1 / LC-2 wideband word pair (bits 15..13 = 010, bit 9 = 1;
+            # second word bits 15..14 = 00).
+            lc_offset: int | None = None
+            for off in range(2, pkt_len - 3, 2):
+                w0, w1, w2, w3 = pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]
+                if (w0 & 0xE2) == 0x42 and (w1 & 0x80) == 0 and (w2 & 0xC0) == 0x00 and (w3 & 0x80) == 0:
+                    lc_offset = off
+                    break
+            if lc_offset is None:
+                continue
+            d0, d1, d2, d3 = pkt[lc_offset : lc_offset + 4]
             status = (d0 >> 2) & 0x07
             af_mult_raw = ((d0 & 0x01) << 7) | (d1 & 0x7F)
             af_mult = (af_mult_raw / 10.0) if af_mult_raw > 0 else self.stoich_afr
@@ -117,6 +153,10 @@ class InnovateMtsParser(ExternalSensorParser):
                 lam = (raw_lambda + 500.0) / 1000.0
                 vals["ext:wb_lambda"] = round(lam, 4)
                 vals["ext:wb_afr"] = round(lam * af_mult, 3)
+            else:
+                # Clear stale lambda/AFR during warmup, free-air DFCO, calibration, or fault.
+                vals["ext:wb_lambda"] = math.nan
+                vals["ext:wb_afr"] = math.nan
             out.append(ExternalSensorSample(source_id=self.source_id, timestamp=ts, values=vals))
         if len(self._buf) > 512:
             del self._buf[:-64]
@@ -131,7 +171,7 @@ class AemUegoSerialParser(ExternalSensorParser):
 
     def __init__(self, *, source_id: str = "aem_uego_serial", stoich_afr: float = DEFAULT_STOICH_AFR) -> None:
         self.source_id = source_id
-        self.stoich_afr = float(stoich_afr)
+        self.stoich_afr = _validate_stoich_afr(stoich_afr)
         self._buf = bytearray()
 
     def channel_defs(self) -> tuple[ExternalChannelDef, ...]:
@@ -186,11 +226,13 @@ class AemXSeriesCanParser(ExternalSensorParser):
         *,
         source_id: str = "aem_xseries_can",
         can_id: int = AEM_XSERIES_DEFAULT_CAN_ID,
+        is_extended_id: bool = True,
         stoich_afr: float = DEFAULT_STOICH_AFR,
     ) -> None:
         self.source_id = source_id
         self.can_id = int(can_id)
-        self.stoich_afr = float(stoich_afr)
+        self.is_extended_id = bool(is_extended_id)
+        self.stoich_afr = _validate_stoich_afr(stoich_afr)
 
     def channel_defs(self) -> tuple[ExternalChannelDef, ...]:
         return (
@@ -205,6 +247,8 @@ class AemXSeriesCanParser(ExternalSensorParser):
     ) -> list[ExternalSensorSample]:
         if frame.is_error_frame or frame.is_remote_frame:
             return []
+        if bool(frame.is_extended_id) != self.is_extended_id:
+            return []
         if frame.arbitration_id != self.can_id or len(frame.data) < 8:
             return []
         data = frame.data
@@ -212,11 +256,8 @@ class AemXSeriesCanParser(ExternalSensorParser):
         fault_byte = data[7]
         data_valid = bool(status_byte & 0x80)
         sensor_fault = bool(fault_byte & 0x40)
-        if not data_valid or sensor_fault:
-            return []
-        lam = struct.unpack_from(">H", data, 0)[0] * 0.0001
-        o2_pct = struct.unpack_from(">h", data, 2)[0] * 0.001
-        vbat = struct.unpack_from(">H", data, 4)[0] * 0.001
+        # AEM 30-0300 AEMnet: byte 4 = System Volts (uint8 * 0.1 V/bit).
+        vbat = data[4] * 0.1
         ts = (
             float(now)
             if now is not None
@@ -226,6 +267,21 @@ class AemXSeriesCanParser(ExternalSensorParser):
                 else time.monotonic()
             )
         )
+        if not data_valid or sensor_fault:
+            return [
+                ExternalSensorSample(
+                    source_id=self.source_id,
+                    timestamp=ts,
+                    values={
+                        "ext:wb_lambda": math.nan,
+                        "ext:wb_afr": math.nan,
+                        "ext:wb_o2_pct": math.nan,
+                        "ext:wb_vbat": round(vbat, 2),
+                    },
+                )
+            ]
+        lam = struct.unpack_from(">H", data, 0)[0] * 0.0001
+        o2_pct = struct.unpack_from(">h", data, 2)[0] * 0.001
         return [
             ExternalSensorSample(
                 source_id=self.source_id,
@@ -234,7 +290,7 @@ class AemXSeriesCanParser(ExternalSensorParser):
                     "ext:wb_lambda": round(lam, 4),
                     "ext:wb_afr": round(lam * self.stoich_afr, 3),
                     "ext:wb_o2_pct": round(o2_pct, 3),
-                    "ext:wb_vbat": round(vbat, 3),
+                    "ext:wb_vbat": round(vbat, 2),
                 },
             )
         ]
@@ -294,13 +350,13 @@ class NmeaGpsParser(ExternalSensorParser):
 
     def channel_defs(self) -> tuple[ExternalChannelDef, ...]:
         return (
-            ExternalChannelDef("ext:gps_lat", "GPS Latitude", "deg", 6, "External Sensors", "NMEA GPS latitude"),
-            ExternalChannelDef("ext:gps_lon", "GPS Longitude", "deg", 6, "External Sensors", "NMEA GPS longitude"),
-            ExternalChannelDef("ext:gps_speed_kmh", "GPS Speed", "km/h", 2, "External Sensors", "NMEA GPS ground speed"),
-            ExternalChannelDef("ext:gps_course_deg", "GPS Course", "deg", 1, "External Sensors", "NMEA GPS course over ground"),
-            ExternalChannelDef("ext:gps_alt_m", "GPS Altitude", "m", 1, "External Sensors", "NMEA GPS altitude above MSL"),
-            ExternalChannelDef("ext:gps_sats", "GPS Satellites", "", 0, "External Sensors", "NMEA GPS satellites in use"),
-            ExternalChannelDef("ext:gps_fix", "GPS Fix", "", 0, "External Sensors", "NMEA GPS fix quality (0=no fix)"),
+            ExternalChannelDef("ext:gps_lat", "Ext GPS Latitude", "deg", 6, "External Sensors", "NMEA GPS latitude"),
+            ExternalChannelDef("ext:gps_lon", "Ext GPS Longitude", "deg", 6, "External Sensors", "NMEA GPS longitude"),
+            ExternalChannelDef("ext:gps_speed_kmh", "Ext GPS Speed", "km/h", 2, "External Sensors", "NMEA GPS ground speed"),
+            ExternalChannelDef("ext:gps_course_deg", "Ext GPS Course", "deg", 1, "External Sensors", "NMEA GPS course over ground"),
+            ExternalChannelDef("ext:gps_alt_m", "Ext GPS Altitude", "m", 1, "External Sensors", "NMEA GPS altitude above MSL"),
+            ExternalChannelDef("ext:gps_sats", "Ext GPS Satellites", "", 0, "External Sensors", "NMEA GPS satellites in use"),
+            ExternalChannelDef("ext:gps_fix", "Ext GPS Fix", "", 0, "External Sensors", "NMEA GPS fix quality (0=no fix)"),
         )
 
     def parse_sentence(self, line: str, *, now: float | None = None) -> ExternalSensorSample | None:
@@ -317,6 +373,10 @@ class NmeaGpsParser(ExternalSensorParser):
             status = parts[2].upper()
             if status != "A":
                 vals["ext:gps_fix"] = 0.0
+                vals["ext:gps_lat"] = math.nan
+                vals["ext:gps_lon"] = math.nan
+                vals["ext:gps_speed_kmh"] = math.nan
+                vals["ext:gps_course_deg"] = math.nan
                 return ExternalSensorSample(source_id=self.source_id, timestamp=ts, values=vals)
             lat = _parse_nmea_coord(parts[3], parts[4])
             lon = _parse_nmea_coord(parts[5], parts[6])
@@ -365,6 +425,10 @@ class NmeaGpsParser(ExternalSensorParser):
                             vals["ext:gps_alt_m"] = round(alt, 2)
                     except ValueError:
                         pass
+            else:
+                vals["ext:gps_lat"] = math.nan
+                vals["ext:gps_lon"] = math.nan
+                vals["ext:gps_alt_m"] = math.nan
             return ExternalSensorSample(source_id=self.source_id, timestamp=ts, values=vals)
         return None
 
@@ -396,8 +460,10 @@ class UdpJsonSensorParser(ExternalSensorParser):
         *,
         source_id: str = "udp_json",
         declared_channels: tuple[ExternalChannelDef, ...] = (),
+        max_channels: int = MAX_UDP_DYNAMIC_CHANNELS,
     ) -> None:
         self.source_id = source_id
+        self.max_channels = max(1, int(max_channels))
         self._channels: dict[str, ExternalChannelDef] = {
             ch.key: ch for ch in declared_channels
         }
@@ -441,17 +507,18 @@ class UdpJsonSensorParser(ExternalSensorParser):
                 ext_key = sanitize_external_key(k)
             except ValueError:
                 continue
-            vals[ext_key] = num
             if ext_key not in self._channels:
-                short = ext_key.removeprefix("ext:").replace("_", " ").title()
+                if len(self._channels) >= self.max_channels:
+                    continue
                 self._channels[ext_key] = ExternalChannelDef(
                     key=ext_key,
-                    label=f"Ext {short}",
+                    label=make_external_label(ext_key),
                     unit="",
                     digits=2,
                     group="External Sensors",
                     description=f"UDP external sensor channel {ext_key}",
                 )
+            vals[ext_key] = num
         if not vals:
             return None
         return ExternalSensorSample(source_id=self.source_id, timestamp=ts, values=vals)
@@ -461,27 +528,49 @@ class UdpJsonSensorParser(ExternalSensorParser):
         return [sample] if sample is not None else []
 
 
+def _parse_can_id_opt(value: Any, default: int) -> int:
+    if value is None or str(value).strip() == "":
+        return default
+    if isinstance(value, str):
+        return int(value.strip(), 0)
+    return int(value)
+
+
 def create_external_parser(
-    interface: str, *, source_id: str | None = None, options: Mapping[str, Any] | None = None
+    interface: str,
+    *,
+    source_id: str | None = None,
+    channel: str | None = None,
+    options: Mapping[str, Any] | None = None,
 ) -> ExternalSensorParser:
     opts = dict(options or {})
     key = (interface or "udp_json").strip().lower()
     sid = source_id or key
-    stoich = float(opts.get("stoich_afr", DEFAULT_STOICH_AFR))
+    stoich = _validate_stoich_afr(float(opts.get("stoich_afr", DEFAULT_STOICH_AFR)))
     if key == "innovate_mts":
         return InnovateMtsParser(source_id=sid, stoich_afr=stoich)
     if key == "aem_uego_serial":
         return AemUegoSerialParser(source_id=sid, stoich_afr=stoich)
     if key == "aem_xseries_can":
+        raw_can_id = opts.get("can_id")
+        if raw_can_id is None and channel:
+            try:
+                raw_can_id = _parse_can_id_opt(channel, AEM_XSERIES_DEFAULT_CAN_ID)
+            except ValueError:
+                raw_can_id = AEM_XSERIES_DEFAULT_CAN_ID
+        can_id = _parse_can_id_opt(raw_can_id, AEM_XSERIES_DEFAULT_CAN_ID)
+        is_ext = bool(opts.get("is_extended_id", True))
         return AemXSeriesCanParser(
             source_id=sid,
-            can_id=int(opts.get("can_id", AEM_XSERIES_DEFAULT_CAN_ID)),
+            can_id=can_id,
+            is_extended_id=is_ext,
             stoich_afr=stoich,
         )
     if key == "nmea_gps":
         return NmeaGpsParser(source_id=sid)
     if key == "udp_json":
-        return UdpJsonSensorParser(source_id=sid)
+        max_ch = int(opts.get("max_channels", MAX_UDP_DYNAMIC_CHANNELS))
+        return UdpJsonSensorParser(source_id=sid, max_channels=max_ch)
     raise TransportError(f"unsupported external sensor interface: {interface!r}")
 
 
@@ -500,6 +589,7 @@ class ExternalSensorConnection(TransportConnection):
         self.parser = parser or create_external_parser(
             config.interface,
             source_id=str(config.option("source_id") or config.interface),
+            channel=config.channel,
             options=config.options,
         )
         self._serial_factory = serial_factory
@@ -551,7 +641,8 @@ class ExternalSensorConnection(TransportConnection):
         if not port_name:
             raise TransportError(f"{iface} serial port is empty")
         default_baud = 19200 if iface == "innovate_mts" else 9600
-        baud = int(self.config.bitrate or default_baud)
+        raw_baud = int(self.config.bitrate or 0)
+        baud = default_baud if raw_baud <= 0 or raw_baud == DEFAULT_BITRATE else raw_baud
         factory = self._serial_factory
         if factory is None:
             try:
@@ -618,22 +709,30 @@ class ExternalSensorConnection(TransportConnection):
     def poll_samples(self, timeout_s: float = 0.05) -> list[ExternalSensorSample]:
         if not self._open:
             raise TransportError("external sensor connection is not open")
-        if self._sock is not None:
-            self._sock.settimeout(max(0.001, float(timeout_s)))
-            out: list[ExternalSensorSample] = []
+        sock = self._sock
+        if sock is not None:
             try:
-                payload, _addr = self._sock.recvfrom(4096)
+                sock.settimeout(max(0.001, float(timeout_s)))
+                payload, _addr = sock.recvfrom(4096)
             except (socket.timeout, TimeoutError, BlockingIOError):
                 return []
             except OSError as exc:
+                if not self._open:
+                    return []
                 raise TransportError(f"UDP sensor receive failed: {exc}") from exc
             if payload:
-                out.extend(self.parser.feed_bytes(payload))
-            return out
-        if self._ser is not None:
-            if hasattr(self._ser, "timeout"):
-                self._ser.timeout = max(0.001, float(timeout_s))
-            chunk = bytes(self._ser.read(256))
+                return list(self.parser.feed_bytes(payload))
+            return []
+        ser = self._ser
+        if ser is not None:
+            try:
+                if hasattr(ser, "timeout"):
+                    ser.timeout = max(0.001, float(timeout_s))
+                chunk = bytes(ser.read(256))
+            except Exception as exc:
+                if not self._open:
+                    return []
+                raise TransportError(f"serial sensor receive failed: {exc}") from exc
             if not chunk:
                 return []
             return self.parser.feed_bytes(chunk)
