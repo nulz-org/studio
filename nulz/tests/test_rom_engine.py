@@ -3043,6 +3043,107 @@ class TestStep0A2MultiRomAndChecksums(unittest.TestCase):
         self.assertEqual(s_bwm.write_bitwise_bits("bwm", {"B0": True}), 1)
         self.assertEqual(s_bwm.working[0x14], 0x01)
 
+    def test_v1453_save_redo_short_term_subaru_and_manager_reuse(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from tools.can_dashboard.rom.checksums import (
+            ChecksumError,
+            Subaru32BitDensoChecksumProvider,
+            recalculate_rom_definition_checksums,
+        )
+        from tools.can_dashboard.rom.defs import RomDefinitionPack, XmlChecksumDef
+        from tools.can_dashboard.rom.manager import RomSessionManager
+
+        # 1. save_as() after undo clears stale redo stack so redo/undo cannot corrupt checksums.
+        d_cs = RomDefinition(
+            rom_id=RomIdDef("NCS2", 0, "NCS2", file_size=0x40),
+            checksum_layout=None,
+            tables=(
+                TableDef(id="t1", type="1D", name="T1", category="C", description="", address=0x08, storage_type="uint8", endian="big", size_x=1, size_y=1),
+                TableDef(id="t2", type="1D", name="T2", category="C", description="", address=0x09, storage_type="uint8", endian="big", size_x=1, size_y=1),
+            ),
+            xml_checksums=(XmlChecksumDef(type="std", start=0x00, end=0x3F, sum_loc=0x30, xor_loc=0x34),),
+        )
+        stock_cs = recalculate_rom_definition_checksums(bytes(b"NCS2" + bytes(0x3C)), d_cs)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "cs.bin"
+            p.write_bytes(stock_cs)
+            s = RomSession(d_cs, stock_cs, source_path=p)
+            s.write_table_cells("t1", {(0, 0): 10.0})
+            s.write_table_cells("t2", {(0, 0): 20.0})
+            s.save_as(p)
+            self.assertIsNotNone(s.undo())
+            self.assertTrue(s.can_redo)
+            s.save_as(p)
+            self.assertFalse(s.can_redo)
+            self.assertFalse(s.is_dirty)
+            self.assertTrue(s.verify_checksums().valid)  # type: ignore[union-attr]
+            # Final undo returns cleanly to stock with valid stock checksums.
+            self.assertIsNotNone(s.undo())
+            self.assertEqual(bytes(s.working), stock_cs)
+            self.assertEqual(s.modified_byte_count(), 0)
+            self.assertTrue(s.verify_checksums().valid)  # type: ignore[union-attr]
+
+            # 2. undo_short_term() after save_as() restores save-synced checksum bytes to stock.
+            s2 = RomSession(d_cs, stock_cs, source_path=p)
+            s2.write_table_cells("t1", {(0, 0): 33.0})
+            s2.save_as(p)
+            self.assertTrue(s2.undo_short_term("t1"))
+            self.assertEqual(s2.modified_table_counts(), {})
+            self.assertEqual(s2.modified_byte_count(), 0)
+            self.assertEqual(bytes(s2.working), stock_cs)
+            self.assertTrue(s2.verify_checksums().valid)  # type: ignore[union-attr]
+
+        # 3. Subaru 32-bit rejects empty/whitespace tableaddr and invalid count even without tableaddr.
+        prov = Subaru32BitDensoChecksumProvider()
+        for extra in (
+            (("tableaddr", ""),),
+            (("tableaddr", "   "),),
+            (("count", "abc"),),
+            (("count", ""),),
+            (("count", "0"),),
+        ):
+            d_bad = RomDefinition(
+                rom_id=RomIdDef("SUBBAD", 0, "SUBBAD", file_size=0x80000),
+                checksum_layout=None,
+                tables=(),
+                xml_checksums=(XmlChecksumDef(type="subarudbw", extra=extra),),
+            )
+            self.assertFalse(prov.can_handle(d_bad), msg=f"extra={extra}")
+            with self.assertRaises(ChecksumError):
+                prov.verify(bytes(0x80000), d_bad)
+
+        # 4. RomSessionManager.open_image(reuse_existing=True) matches exact RomDefinition across multiple entries.
+        d_a1 = RomDefinition(
+            rom_id=RomIdDef("DA", 0, "DA", file_size=0x40),
+            checksum_layout=None,
+            tables=(TableDef(id="t1", type="1D", name="T1", category="C", description="", address=0x10, storage_type="uint8", endian="big", size_x=1, size_y=1),),
+        )
+        d_a2 = RomDefinition(
+            rom_id=RomIdDef("DA", 0, "DA", file_size=0x40),
+            checksum_layout=None,
+            tables=(TableDef(id="t2", type="1D", name="T2", category="C", description="", address=0x14, storage_type="uint8", endian="big", size_x=1, size_y=1),),
+        )
+        d_b = RomDefinition(
+            rom_id=RomIdDef("DB", 0, "DB", file_size=0x40),
+            checksum_layout=None,
+            tables=(),
+        )
+        pack = RomDefinitionPack(schema_version=1, source_path=None, roms=(d_a1, d_b))
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "same.bin"
+            img.write_bytes(b"DA" + bytes(0x3E))
+            mgr = RomSessionManager()
+            sid_a1, _ = mgr.open_image(img, pack, definition=d_a1, reuse_existing=True)
+            sid_b, _ = mgr.open_image(img, pack, definition=d_b, reuse_existing=True)
+            sid_b2, _ = mgr.open_image(img, pack, definition=d_b, reuse_existing=True)
+            self.assertEqual(sid_b2, sid_b)
+            self.assertEqual(len(mgr), 2)
+            sid_a2, s_a2 = mgr.open_image(img, pack, definition=d_a2, reuse_existing=True)
+            self.assertNotEqual(sid_a2, sid_a1)
+            self.assertEqual(s_a2.definition, d_a2)
+            self.assertEqual(len(mgr), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

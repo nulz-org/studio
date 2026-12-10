@@ -284,7 +284,7 @@ class QtWorkbenchBridge(QObject):
         if reuse_existing and existing is not None and not existing.is_dirty:
             try:
                 disk_bytes = Path(rom_path).expanduser().resolve().read_bytes()
-                if disk_bytes != existing.session.stock_bytes:
+                if disk_bytes != existing.session._saved_bytes:
                     reuse_existing = False
             except OSError:
                 pass
@@ -306,7 +306,11 @@ class QtWorkbenchBridge(QObject):
             and not existing.is_dirty
             and existing.session is not session
         ):
+            old_label = existing.label
+            new_sid = plugin.session_manager.active_session_id
             plugin.session_manager.close_session(existing.session_id)
+            if new_sid is not None and new_sid != existing.session_id:
+                plugin.session_manager.rename_session(new_sid, old_label)
             plugin.tree_dock.set_open_sessions(
                 plugin.session_manager.sessions,
                 plugin.session_manager.active_session_id,

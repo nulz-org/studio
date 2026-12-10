@@ -127,11 +127,6 @@ class MapAxisBinding:
     y_scale: float = 1.0
 
 
-def _is_qh0_axis_scaling(scaling) -> bool:
-    units = (getattr(scaling, "units", "") or "").lower()
-    return "qh0 flow quantity" in units or "qh0 flow potential" in units
-
-
 def convert_axis_live_value(
     value: float, base_scaling, active_scaling
 ) -> tuple[float, str]:
@@ -139,8 +134,6 @@ def convert_axis_live_value(
     base_u = (getattr(base_scaling, "units", "") or "") if base_scaling is not None else ""
     if active_scaling is None or base_scaling is None or active_scaling == base_scaling:
         return value, (getattr(active_scaling, "units", "") if active_scaling is not None else base_u)
-    if _is_qh0_axis_scaling(base_scaling):
-        return value, (active_scaling.units or "")
     if getattr(base_scaling, "is_writable", False):
         try:
             raw = base_scaling.eng_to_raw(float(value))
@@ -153,20 +146,18 @@ def convert_axis_live_value(
 
 
 def _infer_axis_binding(axis, scaling=None) -> tuple[str | None, float]:
-    """Resolve an axis's telemetry channel and scale factor into breakpoint units."""
+    """Resolve an axis's telemetry channel and scale factor into base definition breakpoint units."""
     if axis is None:
         return None, 1.0
     if axis.channel_key:
         return axis.channel_key, 1.0
     base_scaling = getattr(axis, "scaling", None)
-    eff_scaling = scaling if scaling is not None else base_scaling
-    active_units = (eff_scaling.units if eff_scaling is not None else "").lower()
-    base_units = (base_scaling.units if base_scaling is not None else "").lower()
-    id_units = active_units if ("qh0 flow" in active_units) else base_units
-    if "qh0 flow quantity" in id_units:
-        return ("alpha_n_flow", 100.0 / 256.0) if "%" in active_units else ("alpha_n_flow", 1.0)
-    if "qh0 flow potential" in id_units:
-        return ("request_flow", 100.0 / 65536.0) if "%" in active_units else ("request_flow", 1.0)
+    eff_scaling = base_scaling if base_scaling is not None else scaling
+    base_units = (eff_scaling.units if eff_scaling is not None else "").lower()
+    if "qh0 flow quantity" in base_units:
+        return ("alpha_n_flow", 100.0 / 256.0) if "%" in base_units else ("alpha_n_flow", 1.0)
+    if "qh0 flow potential" in base_units:
+        return ("request_flow", 100.0 / 65536.0) if "%" in base_units else ("request_flow", 1.0)
     return None, 1.0
 
 
@@ -499,7 +490,7 @@ class RomLiveTracker:
             return self._bp_cache[key]
         tbl = self._session.table(table_id)
         ax = tbl.x_axis if axis == "x" else tbl.y_axis
-        if ax is not None and not _is_qh0_axis_scaling(ax.scaling):
+        if ax is not None:
             raw = self._session.read_axis_values(table_id, axis, scaling=ax.scaling)
         else:
             raw = self._session.read_axis_values_cached(table_id, axis)

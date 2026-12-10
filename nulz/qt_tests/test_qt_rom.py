@@ -1130,14 +1130,72 @@ def test_qt_step0a2_multi_rom_ux_parity(qt_app, tmp_path, monkeypatch):
         plugin.set_compare_view("delta")
         c3._update_meta()
         assert not c3.cmp_pill.isHidden()
+        # Surface canvas blocks edit cursor in pct_diff/delta and formats pct_diff cleanly.
+        c3.surface_canvas.set_interaction_mode("edit")
+        c3.surface_canvas._hover_node = (0, 0)
+        c3.set_view_mode("pct_diff")
+        assert c3.surface_canvas.cursor().shape() != Qt.CursorShape.SizeVerCursor
+        c3.surface_canvas.resize(320, 220)
+        c3.surface_canvas.grab()
+        # 2D curve canvas clamps stale anchor/cursor indices and blocks drag outside current view.
+        c2.curve_canvas._anchor_idx = 14
+        c2.curve_canvas._cursor_idx = 14
+        c2.curve_canvas._sync_selection_from_table(2)
+        assert 0 <= c2.curve_canvas._anchor_idx < 2
+        assert 0 <= c2.curve_canvas._cursor_idx < 2
+        c2.set_view_mode("delta")
+        assert c2.curve_canvas._view_mode == "delta"
+        # Non-fit 3D card resets table_canvas width when active ROM is cleared.
+        c3._fit_to_card = False
+        c3.table_canvas.setFixedSize(900, 400)
         plugin.session = None
+        assert c3.table_canvas.width() < 900
         assert c3.cmp_pill.isHidden()
         assert c3._x_help_btn.isHidden()
         assert c3.unit_label.isHidden()
         assert c2.unit_label.isHidden()
         assert cp._active_tid is None
         assert cp.inspector_label.toolTip() == ""
-        # Re-open both ROMs for close-guard assertions.
+        # Re-open both ROMs for Stock-Delta preservation, QtWorkbenchBridge reload, and close-guard assertions.
+        sess_a = plugin.open_rom(bin_a, persist=False, interactive=False)
+        sid_a = plugin.session_manager.active_session_id
+        sess_b = plugin.open_rom(bin_b, persist=False, interactive=False)
+        sid_b = plugin.session_manager.active_session_id
+        assert sid_a is not None and sid_b is not None
+        plugin.switch_active_rom(sid_a)
+        ign_a = sess_a.definition.table_by_name("Main Ignition")
+        assert ign_a is not None
+        sess_a.write_table_cells(ign_a.id, {(0, 0): 25.0})
+        plugin.set_compare_view("delta")
+        # Re-opening the same active ROM or closing an unrelated inactive ROM keeps Stock-Delta.
+        plugin.open_rom(bin_a, persist=False, interactive=False, reuse_existing=True)
+        assert plugin._compare_view == "delta"
+        assert plugin.close_rom(sid_b, interactive=False) is True
+        assert plugin._compare_view == "delta"
+        # In-place save + QtWorkbenchBridge.open_rom preserves undo stack and stock baseline.
+        from tools.can_dashboard.qt_ui.agent.qt_bridge import QtWorkbenchBridge
+
+        bridge = QtWorkbenchBridge(window)
+        sess_a.save_as(bin_a)
+        assert not sess_a.is_dirty
+        assert sess_a.can_undo
+        sess_after_open = bridge.open_rom(bin_a)
+        assert sess_after_open is sess_a
+        assert sess_a.can_undo
+        # External disk edit on a clean session reloads without leaving a stale " (2)" label.
+        orig_a = sess_a.stock_bytes
+        sess_a.revert_all()
+        sess_a.save_as(bin_a)
+        mutated_a = bytearray(orig_a)
+        mutated_a[0x10] = (mutated_a[0x10] + 5) & 0xFF
+        bin_a.write_bytes(bytes(mutated_a))
+        sess_reloaded = bridge.open_rom(bin_a)
+        assert sess_reloaded is not sess_a
+        reloaded_sid = plugin.session_manager.active_session_id
+        assert reloaded_sid is not None
+        assert not plugin.session_manager.entry(reloaded_sid).label.endswith(" (2)")
+        bin_a.write_bytes(orig_a)
+        plugin.close_rom(reloaded_sid, interactive=False)
         sess_a = plugin.open_rom(bin_a, persist=False, interactive=False)
         sid_a = plugin.session_manager.active_session_id
         sess_b = plugin.open_rom(bin_b, persist=False, interactive=False)

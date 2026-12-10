@@ -1518,14 +1518,20 @@ def test_mcp_step0a2_cross_rom_compare_and_xml_checksum_export(tmp_path):
     struct.pack_into(">HHH", buf_c, 0x18, 12, 24, 36)
     buf_c[0x28] = 1
     sess_c = RomSession(def_c, bytes(buf_c))
+    # Edit primary sess_a (sw_a + ign_a[0,0]) and compare sess_c (ign_b3[0,2] only) to verify compare modified_cells uses meta_sess.
+    sess_a.write_switch_state("sw_a", "On")
+    sess_a.write_table_cells("ign_a", {(0, 0): 19.0})
+    sess_c.write_table_cells("ign_b3", {(0, 2): 25.0})
     sess_a.set_compare_session(sess_c)
     cmp_sw2 = _tool_json(server, "read_rom_table", {"table_id": "sw_a", "mode": "compare"})
     assert cmp_sw2["state"] == "Enabled"
     assert cmp_sw2["compare_rom_id"] == "MCPC"
+    assert cmp_sw2["modified_cells"] == []
     cmp_2d_3 = _tool_json(server, "read_rom_table", {"table_id": "ign_a", "mode": "compare"})
     assert cmp_2d_3["table"]["cols"] == 3
     assert len(cmp_2d_3["x_axis"]["values"]) == 3
     assert cmp_2d_3["x_axis"]["name"] == "RPM_B3"
+    assert cmp_2d_3["modified_cells"] == [[0, 2]]
 
     # 9. Non-.bin source extension (.rom) exports in-place without appending .bin.
     p_rom = tmp_path / "custom.rom"

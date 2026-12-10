@@ -1284,7 +1284,6 @@ def register_read_tools(
                             f"(not {tbl.type}/{tbl.storage_type})"
                         )
                     try:
-                        mod_cells = sorted([r, c] for r, c in session.modified_cells(table_id))
                         state_name = None
                         bits_map: dict[str, bool] | None = None
                         meta_tbl = tbl
@@ -1331,6 +1330,7 @@ def register_read_tools(
                                 state_name, raw_bytes = session.read_switch_state(table_id, source=src)
                             elif tbl.is_bitwise:
                                 bits_map = session.read_bitwise_state(table_id, source=src)
+                        mod_cells = sorted([r, c] for r, c in meta_sess.modified_cells(meta_tbl.id))
                     except (IndexError, ValueError) as exc:
                         raise ValidationError(str(exc)) from exc
                     out: dict[str, Any] = {
@@ -1506,7 +1506,7 @@ def register_read_tools(
                 ] if y_vals else []
                 mod_cells = sorted(
                     [r, c]
-                    for r, c in session.modified_cells(table_id)
+                    for r, c in meta_sess.modified_cells(meta_tbl.id)
                     if r0 <= r < r1 and c0 <= c < c1
                 )
                 res_out: dict[str, Any] = {

@@ -719,11 +719,16 @@ class Subaru32BitDensoChecksumProvider:
     _TYPES: frozenset[str] = frozenset(aliases)
 
     @staticmethod
-    def _parse_count(count_raw: str | None, xmlid: str) -> int:
-        if count_raw is None or not count_raw.strip():
-            return 32
+    def _parse_count(count_raw: str | None, xmlid: str, *, default: int = 32) -> int:
+        if count_raw is None:
+            return default
+        text = count_raw.strip()
+        if not text:
+            raise ChecksumError(
+                f"{xmlid}: invalid Subaru 32-bit descriptor count={count_raw!r}"
+            )
         try:
-            val = int(count_raw.strip(), 0)
+            val = int(text, 0)
         except ValueError as exc:
             raise ChecksumError(
                 f"{xmlid}: invalid Subaru 32-bit descriptor count={count_raw!r}"
@@ -745,8 +750,9 @@ class Subaru32BitDensoChecksumProvider:
             if ctype in self._TYPES or (not ctype and mod in self._TYPES):
                 has_sub_tag = True
                 extra = _xml_extra_map(cs)
-                raw_tbl = extra.get("tableaddr") or extra.get("table_addr")
-                if raw_tbl is not None:
+                has_tbl_key = "tableaddr" in extra or "table_addr" in extra
+                if has_tbl_key:
+                    raw_tbl = extra["tableaddr"] if "tableaddr" in extra else extra["table_addr"]
                     if _parse_opt_hex_int(raw_tbl) is None:
                         has_explicit_invalid = True
                         continue
@@ -756,6 +762,12 @@ class Subaru32BitDensoChecksumProvider:
                         has_explicit_invalid = True
                         continue
                     return True
+                if "count" in extra:
+                    try:
+                        self._parse_count(extra["count"], definition.rom_id.xmlid)
+                    except ChecksumError:
+                        has_explicit_invalid = True
+                        continue
                 if cs.start is not None and cs.end is not None and cs.sum_loc is not None:
                     return True
         if has_explicit_invalid:
@@ -772,14 +784,16 @@ class Subaru32BitDensoChecksumProvider:
         regions: list[tuple[str, int, int, int]] = []
         mod = (definition.rom_id.checksum_module or "").strip().lower()
         has_explicit_spec = False
+        fallback_count = 24
         for idx, cs in enumerate(definition.xml_checksums):
             ctype = (cs.type or "").strip().lower()
             if not (ctype in self._TYPES or (not ctype and mod in self._TYPES)):
                 continue
             extra = _xml_extra_map(cs)
-            raw_tbl = extra.get("tableaddr") or extra.get("table_addr")
-            if raw_tbl is not None:
+            has_tbl_key = "tableaddr" in extra or "table_addr" in extra
+            if has_tbl_key:
                 has_explicit_spec = True
+                raw_tbl = extra["tableaddr"] if "tableaddr" in extra else extra["table_addr"]
                 table_addr = _parse_opt_hex_int(raw_tbl)
                 if table_addr is None:
                     raise ChecksumError(
@@ -793,6 +807,10 @@ class Subaru32BitDensoChecksumProvider:
                     )
                 regions.extend(tbl_regions)
                 continue
+            if "count" in extra:
+                fallback_count = self._parse_count(
+                    extra["count"], definition.rom_id.xmlid, default=24
+                )
             if cs.start is not None and cs.end is not None and cs.sum_loc is not None:
                 has_explicit_spec = True
                 end_excl = _normalize_xml_end(cs.start, cs.end, 4, img_len)
@@ -806,7 +824,7 @@ class Subaru32BitDensoChecksumProvider:
             # Standard Subaru 32-bit Denso descriptor table fallback at ROM tail.
             default_table = 0xFFBA0 if img_len == 0x100000 else (0x7FBA0 if img_len == 0x80000 else None)
             if default_table is not None:
-                regions = self._read_descriptor_table(image, default_table, 24)
+                regions = self._read_descriptor_table(image, default_table, fallback_count)
 
         if not regions:
             raise ChecksumError(

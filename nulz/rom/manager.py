@@ -331,7 +331,12 @@ class RomSessionManager:
     def get(self, session_id: str) -> RomSession:
         return self.entry(session_id).session
 
-    def find_by_path(self, path: Path | str) -> ManagedRomSession | None:
+    def find_by_path(
+        self,
+        path: Path | str,
+        *,
+        definition: RomDefinition | None = None,
+    ) -> ManagedRomSession | None:
         try:
             target = Path(path).expanduser().resolve()
         except (OSError, RuntimeError):
@@ -340,7 +345,8 @@ class RomSessionManager:
             if entry.session.source_path is not None:
                 try:
                     if entry.session.source_path.expanduser().resolve() == target:
-                        return entry
+                        if definition is None or entry.session.definition == definition:
+                            return entry
                 except (OSError, RuntimeError):
                     continue
         return None
@@ -383,11 +389,8 @@ class RomSessionManager:
         reuse_existing: bool = False,
     ) -> tuple[str, RomSession]:
         if reuse_existing:
-            existing = self.find_by_path(image_path)
-            if existing is not None and (
-                definition is None
-                or existing.session.definition.rom_id.xmlid == definition.rom_id.xmlid
-            ):
+            existing = self.find_by_path(image_path, definition=definition)
+            if existing is not None:
                 if activate:
                     self._active_id = existing.session_id
                 return existing.session_id, existing.session

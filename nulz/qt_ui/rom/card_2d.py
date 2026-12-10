@@ -66,6 +66,7 @@ class _Rom2DCurveCanvas(QWidget):
         self._set_selected = set_selected
         self._table_id = table_id
         self._theme: ThemeTokens = DARK_THEME
+        self._view_mode: TableViewMode = "current"
         self._show_live: bool = True
         self._anchor_idx: int = 0
         self._cursor_idx: int = 0
@@ -87,6 +88,14 @@ class _Rom2DCurveCanvas(QWidget):
         self._theme = theme
         self.update()
 
+    def set_view_mode(self, mode: TableViewMode) -> None:
+        self._view_mode = mode
+        if mode != "current":
+            self._drag_idx = None
+            self._drag_start_vals.clear()
+            self.unsetCursor()
+        self.update()
+
     def _sync_selection_from_table(self, n: int) -> set[int]:
         raw_sel = self._get_selected() if self._get_selected is not None else []
         if self._get_selected is not None:
@@ -97,6 +106,15 @@ class _Rom2DCurveCanvas(QWidget):
         if not valid and n > 0:
             valid = {0}
         self._selected_indices = valid
+        if n <= 0:
+            self._anchor_idx = 0
+            self._cursor_idx = 0
+        else:
+            fallback_idx = min(valid) if valid else 0
+            if not (0 <= self._anchor_idx < n):
+                self._anchor_idx = fallback_idx
+            if not (0 <= self._cursor_idx < n):
+                self._cursor_idx = fallback_idx
         if (
             self._set_selected is not None
             and valid
@@ -140,6 +158,11 @@ class _Rom2DCurveCanvas(QWidget):
             pt = event.position()
             best = self._hit_point(pt)
             if best is not None:
+                n_pts = len(self._point_coords)
+                if not (0 <= self._anchor_idx < n_pts):
+                    self._anchor_idx = best
+                if not (0 <= self._cursor_idx < n_pts):
+                    self._cursor_idx = best
                 shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
                 if shift:
                     lo, hi = min(self._anchor_idx, best), max(self._anchor_idx, best)
@@ -149,7 +172,7 @@ class _Rom2DCurveCanvas(QWidget):
                 else:
                     self._cursor_idx = best
                 session = self._get_session()
-                if session is not None:
+                if session is not None and self._view_mode == "current":
                     try:
                         scaling = session.active_scaling(self._table_id)
                         if not scaling.is_writable:
@@ -250,6 +273,10 @@ class _Rom2DCurveCanvas(QWidget):
         alt = bool(mods & Qt.KeyboardModifier.AltModifier)
 
         if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            if n <= 0:
+                event.accept()
+                return
+            self._sync_selection_from_table(n)
             dc = -1 if key == Qt.Key.Key_Left else 1
             nxt = max(0, min(n - 1, self._cursor_idx + dc))
             if shift:
@@ -740,6 +767,7 @@ class Rom2DWidgetCard(WidgetCardBase):
 
     def set_view_mode(self, mode: TableViewMode) -> None:
         self.table_canvas.set_view_mode(mode)
+        self.curve_canvas.set_view_mode(mode)
 
     def extra_menu_actions(self, menu: QMenu) -> None:
         menu.addAction("Edit Value...\tEnter", self.open_math_dialog)

@@ -1516,13 +1516,16 @@ class RomSession:
                     edits[off] = _pack_masked_from_source(
                         self.working, off, snap, idx * width, width, tbl.endian, eff_mask
                     )
+            self._append_stale_checksum_revert_if_stock(edits)
             return self._commit(
                 edits,
                 label=f"Undo short-term changes ({tbl.name})",
                 table_id=table_id,
             )
+        edits = dict(baseline)
+        self._append_stale_checksum_revert_if_stock(edits)
         return self._commit(
-            dict(baseline),
+            edits,
             label=f"Undo short-term changes ({tbl.name})",
             table_id=table_id,
         )
@@ -1789,7 +1792,7 @@ class RomSession:
                     )
                     if len(self._undo_stack) > MAX_UNDO_HISTORY:
                         del self._undo_stack[: len(self._undo_stack) - MAX_UNDO_HISTORY]
-                    self._redo_stack.clear()
+                self._redo_stack.clear()
                 self._bump_revision()
         self.source_path = dest.resolve()
         self._saved_bytes = payload

@@ -661,7 +661,10 @@ class RomWorkbenchPlugin:
             resolved, self.pack, activate=True, reuse_existing=reuse_existing
         )
         reused_same_active = reuse_existing and sid == prev_active_id
-        if not (reused_same_active and sess.has_compare):
+        can_keep_view = reused_same_active and (
+            sess.has_compare or sess.total_modified_cells() > 0
+        )
+        if not can_keep_view:
             self.set_compare_view("current")
         if persist:
             self.window.controller.store_settings(last_rom_path=str(resolved))
@@ -769,11 +772,18 @@ class RomWorkbenchPlugin:
             elif clicked is not discard_btn or clicked is cancel_btn:
                 return False
         prev_active = self.session
+        prev_had_compare = bool(prev_active is not None and prev_active.has_compare)
         self.session_manager.close_session(sid)
         active = self.session
         active_changed = active is not prev_active
-        if active is None or not active.has_compare:
-            self.set_compare_view("current")
+        lost_compare = (
+            not active_changed
+            and prev_had_compare
+            and not (active is not None and active.has_compare)
+        )
+        if active is None or active_changed or lost_compare:
+            if active is None or not active.has_compare:
+                self.set_compare_view("current")
         if active_changed:
             self.tracker.set_session(active)
         self.tree_dock.set_open_sessions(
@@ -1610,6 +1620,7 @@ class RomWorkbenchPlugin:
                 card.table_canvas._invalidate_static()
                 card.table_canvas._clamp_selection()
                 card._update_meta()
+                card._sync_table_canvas_size()
                 card.table_canvas.update()
                 card.surface_canvas.update()
             elif isinstance(card, Rom2DWidgetCard):

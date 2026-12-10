@@ -115,6 +115,7 @@ class _Rom3DSurfaceCanvas(QWidget):
         if mode != "current":
             self._edit_node = None
             self._edit_start_vals.clear()
+        self._sync_cursor()
         self.update()
 
     def reset_camera(self) -> None:
@@ -157,7 +158,7 @@ class _Rom3DSurfaceCanvas(QWidget):
         shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
         alt = bool(mods & Qt.KeyboardModifier.AltModifier)
         if self._hover_node is not None:
-            want_edit = (
+            want_edit = self._view_mode == "current" and (
                 (self._mode == "edit" and not alt and not shift)
                 or (self._mode == "orbit" and not shift and self._hover_node in self._selected_set())
             )
@@ -487,6 +488,16 @@ class _Rom3DSurfaceCanvas(QWidget):
         y_scaling = session.active_axis_scaling(tbl.id, "y") if tbl.y_axis is not None else None
         unit = "%" if self._view_mode == "pct_diff" else (scaling.units or "")
 
+        def _fmt_z(val: float, *, with_unit: bool = False) -> str:
+            if not math.isfinite(val):
+                return "--"
+            if self._view_mode == "pct_diff":
+                return f"{val:+.1f}%"
+            txt = scaling.format_value(val)
+            if with_unit and unit and not txt.endswith(unit):
+                return f"{txt} {unit}"
+            return txt
+
         def _fmt_ax(ax_sc, values, idx: int) -> str:
             if ax_sc is not None and 0 <= idx < len(values) and isinstance(values[idx], (int, float)):
                 return ax_sc.format_value(values[idx])
@@ -521,9 +532,9 @@ class _Rom3DSurfaceCanvas(QWidget):
         painter.setFont(rom_mono_font(9, bold=False))
         z_mid_val = 0.5 * (vmin + vmax)
         z_ticks = (
-            (z1, f"{scaling.format_value(vmax)} {unit}".strip()),
-            (z_mid, scaling.format_value(z_mid_val)),
-            (z0, scaling.format_value(vmin)),
+            (z1, _fmt_z(vmax, with_unit=True)),
+            (z_mid, _fmt_z(z_mid_val)),
+            (z0, _fmt_z(vmin)),
         )
         for zpt, ztxt in z_ticks:
             painter.setPen(QPen(QColor(t.muted), 1.0))
@@ -744,10 +755,16 @@ class _Rom3DSurfaceCanvas(QWidget):
         focus_cell = self._edit_node or self._hover_node or anchor or (0, 0)
         fr = max(0, min(rows - 1, focus_cell[0]))
         fc = max(0, min(cols - 1, focus_cell[1]))
+        val_str = _fmt_z(mat[fr][fc])
+        val_label = (
+            f"Value: {val_str}"
+            if self._view_mode == "pct_diff" or not unit
+            else f"Value ({unit}): {val_str}"
+        )
         info_rows: list[tuple[QColor, str]] = [
             (y_col, f"{y_axis_name}: {_fmt_ax(y_scaling, y_vals, fr)}"),
             (x_col, f"{x_axis_name}: {_fmt_ax(x_scaling, x_vals, fc)}"),
-            (QColor(t.text), f"Value ({unit}): {scaling.format_value(mat[fr][fc])}" if unit else f"Value: {scaling.format_value(mat[fr][fc])}"),
+            (QColor(t.text), val_label),
         ]
         if len(sel_cells) > 1:
             info_rows.append((QColor(t.amber), f"Selected: {len(sel_cells)} cells"))
@@ -1286,11 +1303,13 @@ class Rom3DWidgetCard(WidgetCardBase):
         session = self._get_session()
         if session is None or not self._table_id:
             self._clear_stale_meta()
+            self._sync_table_canvas_size()
             return
         try:
             tbl = session.table(self._table_id)
         except KeyError:
             self._clear_stale_meta()
+            self._sync_table_canvas_size()
             return
         tracker = self._get_tracker()
         vm = self.table_canvas._view_mode

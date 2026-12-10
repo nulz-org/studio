@@ -258,11 +258,21 @@ class RomLiveTrackerTest(unittest.TestCase):
         tr.reset("t2", scope="all")
         self.assertEqual(sum(sum(r) for r in tr.state_for("t1").hits), 1)
 
+        from tools.can_dashboard.rom.tracker import convert_axis_live_value
+
         tr.set_binding("t1", overlay_channel="afr_b1", keep_unset=True)
         sess.set_axis_scaling("t1", "x", "raw")
         b = tr.binding_for("t1")
         self.assertEqual(b.x_channel, "alpha_n_flow")
-        self.assertEqual(b.x_scale, 1.0)
+        self.assertAlmostEqual(b.x_scale, 100.0 / 256.0)
+        tr.observe({"alpha_n_flow": 128.0}, 2.0)
+        st_raw = tr.state_for("t1")
+        self.assertAlmostEqual(st_raw.fx or -1.0, 2.0, places=4)
+        disp_raw, disp_u = convert_axis_live_value(
+            st_raw.x_val or 0.0, sc_pct, sess.active_axis_scaling("t1", "x")
+        )
+        self.assertAlmostEqual(disp_raw, 128.0, places=4)
+        self.assertIn("raw", disp_u.lower())
 
     def test_round3_watch_guard_qh0_scale_crosshair_reset_and_nonfinite(self) -> None:
         from tools.can_dashboard.rom.defs import AxisDef, RomDefinition, RomIdDef, ScalingDef, TableDef
@@ -368,6 +378,80 @@ class RomLiveTrackerTest(unittest.TestCase):
         disp_r, u_r = convert_axis_live_value(20.0, sc_c, sess.active_axis_scaling("t_ect", "x"))
         self.assertAlmostEqual(disp_r, 70.0, places=4)
         self.assertEqual(u_r, "raw")
+
+    def test_qh0_axis_unit_switch_pause_custom_scaling_and_channel_key(self) -> None:
+        import struct
+        from tools.can_dashboard.rom.defs import AxisDef, RomDefinition, RomIdDef, ScalingDef, TableDef
+        from tools.can_dashboard.rom.engine import RomSession
+        from tools.can_dashboard.rom.tracker import convert_axis_live_value
+
+        sc_pct = ScalingDef(
+            name="QH0 %",
+            units="QH0 Flow Potential [%]",
+            expression="x*100/65536",
+            to_raw="x*65536/100",
+        )
+        sc_frac = ScalingDef(
+            name="QH0 frac",
+            units="QH0 Flow Potential [frac]",
+            expression="x/65536",
+            to_raw="x*65536",
+        )
+        ax_qh0 = AxisDef(
+            kind="rom", name="QH0", address=0x10, storage_type="uint16", endian="big",
+            length=4, scaling=sc_pct, static_values=None, scalings=(sc_pct, sc_frac),
+        )
+        ax_qh0_ck = AxisDef(
+            kind="rom", name="QH0_CK", address=0x10, storage_type="uint16", endian="big",
+            length=4, scaling=sc_pct, static_values=None, scalings=(sc_pct, sc_frac),
+            channel_key="qh0_pct_ch",
+        )
+        t_qh0 = TableDef(
+            id="t_qh0", type="2D", name="Req Torque", category="Torque", description="",
+            address=0x20, storage_type="uint8", endian="big", size_x=4, size_y=1,
+            scaling=ScalingDef(), x_axis=ax_qh0,
+        )
+        t_qh0_ck = TableDef(
+            id="t_qh0_ck", type="2D", name="Req Torque CK", category="Torque", description="",
+            address=0x24, storage_type="uint8", endian="big", size_x=4, size_y=1,
+            scaling=ScalingDef(), x_axis=ax_qh0_ck,
+        )
+        buf = bytearray(0x40)
+        struct.pack_into(">HHHH", buf, 0x10, 0, 16384, 32768, 65535)  # 0%, 25%, 50%, ~100%
+        buf[0x20:0x28] = bytes([10, 20, 30, 40, 10, 20, 30, 40])
+        sess = RomSession(
+            RomDefinition(RomIdDef("QH0T", 0, "", file_size=0x40), None, (t_qh0, t_qh0_ck)),
+            bytes(buf),
+        )
+        tr = RomLiveTracker(sess)
+        tr.watch_table("t_qh0")
+        tr.watch_table("t_qh0_ck")
+
+        # Initial observation in base scaling (%): 32768 raw -> 50%, fx=2.0.
+        tr.observe({"request_flow": 32768.0, "qh0_pct_ch": 50.0}, 1.0)
+        st = tr.state_for("t_qh0")
+        self.assertAlmostEqual(st.fx or -1.0, 2.0, places=4)
+        self.assertAlmostEqual(st.x_val or -1.0, 50.0, places=4)
+
+        # Switching axis to raw while paused converts displayed readout without waiting for a new frame.
+        sess.set_axis_scaling("t_qh0", "x", "raw")
+        disp_raw, u_raw = convert_axis_live_value(st.x_val or 0.0, sc_pct, sess.active_axis_scaling("t_qh0", "x"))
+        self.assertAlmostEqual(disp_raw, 32768.0, places=2)
+        self.assertEqual(u_raw, "raw")
+
+        # Switching to custom fractional scaling keeps projection pinned at index 2 and converts readout to 0.5.
+        sess.set_axis_scaling("t_qh0", "x", "QH0 frac")
+        tr.observe({"request_flow": 32768.0}, 2.0)
+        st2 = tr.state_for("t_qh0")
+        self.assertAlmostEqual(st2.fx or -1.0, 2.0, places=4)
+        disp_fr, u_fr = convert_axis_live_value(st2.x_val or 0.0, sc_pct, sess.active_axis_scaling("t_qh0", "x"))
+        self.assertAlmostEqual(disp_fr, 0.5, places=4)
+        self.assertEqual(u_fr, "QH0 Flow Potential [frac]")
+
+        # Explicit channel_key on a QH0 axis keeps projection locked on base scaling across unit switches.
+        sess.set_axis_scaling("t_qh0_ck", "x", "raw")
+        tr.observe({"qh0_pct_ch": 50.0}, 3.0)
+        self.assertAlmostEqual(tr.state_for("t_qh0_ck").fx or -1.0, 2.0, places=4)
 
 
 if __name__ == "__main__":
