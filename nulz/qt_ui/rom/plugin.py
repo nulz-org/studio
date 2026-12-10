@@ -417,18 +417,41 @@ class RomWorkbenchPlugin:
         if value is None:
             while self.session_manager.active_session_id is not None:
                 self.session_manager.close_session(self.session_manager.active_session_id)
-            return
-        for entry in self.session_manager.sessions:
-            if entry.session is value:
-                self.session_manager.set_active(entry.session_id)
-                return
-        self.session_manager.open_session(value, activate=True)
+        else:
+            found = False
+            for entry in self.session_manager.sessions:
+                if entry.session is value:
+                    self.session_manager.set_active(entry.session_id)
+                    found = True
+                    break
+            if not found:
+                self.session_manager.open_session(value, activate=True)
+        active = self.session
+        self.tracker.set_session(active)
+        self.tree_dock.set_open_sessions(
+            self.session_manager.sessions, self.session_manager.active_session_id
+        )
+        self.tree_dock.set_session(active)
+        self._refresh_open_cards()
+        self._refresh_chrome(tree_mode="rebuild")
+        self.window.update_ecu_identity_label()
+
+    @staticmethod
+    def _dirty_summary_text(session: RomSession) -> str:
+        mod_cells = session.total_modified_cells()
+        if mod_cells > 0:
+            return f"{mod_cells} modified cell(s)"
+        mod_bytes = session.modified_byte_count()
+        if mod_bytes > 0:
+            return f"{mod_bytes} modified byte(s)"
+        return "unsaved byte edits"
 
     def _sync_rom_menu_states(self, actions: dict) -> None:
         has_rom = self.session is not None
         has_cmp = has_rom and self.session.has_compare
         has_other_roms = len(self.session_manager.other_sessions()) > 0
         mod_n = self.session.total_modified_cells() if self.session is not None else 0
+        mod_bytes = self.session.modified_byte_count() if self.session is not None else 0
         rom_open = self.window.dock_host.is_dock_visible(ROM_DOCK_ID)
 
         if "rom.tree" in actions:
@@ -465,7 +488,7 @@ class RomWorkbenchPlugin:
         if "rom.redo" in actions:
             actions["rom.redo"].setEnabled(bool(self.session and self.session.can_redo))
         if "rom.revert_all" in actions:
-            actions["rom.revert_all"].setEnabled(mod_n > 0)
+            actions["rom.revert_all"].setEnabled(mod_n > 0 or mod_bytes > 0)
 
     def set_compare_view(self, mode: TableViewMode) -> None:
         self._compare_view = mode
@@ -622,6 +645,7 @@ class RomWorkbenchPlugin:
         persist: bool = True,
         reveal_dock: bool = True,
         interactive: bool = True,
+        reuse_existing: bool = False,
     ) -> RomSession:
         if self.pack is None:
             raise ValueError(
@@ -629,7 +653,7 @@ class RomWorkbenchPlugin:
             )
         resolved = Path(path).expanduser().resolve()
         _sid, sess = self.session_manager.open_image(
-            resolved, self.pack, activate=True, reuse_existing=False
+            resolved, self.pack, activate=True, reuse_existing=reuse_existing
         )
         self.set_compare_view("current")
         if persist:
@@ -716,12 +740,12 @@ class RomWorkbenchPlugin:
             return True
         entry = self.session_manager.entry(sid)
         if entry.is_dirty and interactive:
-            mod_n = entry.session.total_modified_cells()
+            change_txt = self._dirty_summary_text(entry.session)
             box = QMessageBox(self.window)
             box.setIcon(QMessageBox.Icon.Warning)
             box.setWindowTitle("Unsaved ROM Changes")
             box.setText(
-                f"ROM {entry.display_title()} has unsaved changes ({mod_n} modified cell(s))."
+                f"ROM {entry.display_title()} has unsaved changes ({change_txt})."
             )
             box.setInformativeText("Do you want to save your changes before closing this ROM?")
             save_btn = box.addButton(QMessageBox.StandardButton.Save)
@@ -757,7 +781,7 @@ class RomWorkbenchPlugin:
         if not dirty or not interactive:
             return True
         lines = [
-            f"- {entry.display_title()} ({entry.session.total_modified_cells()} modified cell(s))"
+            f"- {entry.display_title()} ({self._dirty_summary_text(entry.session)})"
             for entry in dirty
         ]
         box = QMessageBox(self.window)
@@ -823,7 +847,8 @@ class RomWorkbenchPlugin:
                 "Open a second ROM image first to compare two open ROMs side by side.",
             )
             return
-        labels = [e.display_title() for e in others]
+        labels = [f"[{idx + 1}] {e.display_title()}" for idx, e in enumerate(others)]
+        label_map = dict(zip(labels, others))
         chosen_label, ok = QInputDialog.getItem(
             self.window,
             "Compare Against Open ROM",
@@ -834,7 +859,7 @@ class RomWorkbenchPlugin:
         )
         if not ok or not chosen_label:
             return
-        match = next((e for e in others if e.display_title() == chosen_label), None)
+        match = label_map.get(chosen_label)
         if match is not None:
             try:
                 self.compare_with_open_rom(match.session_id)
@@ -897,9 +922,14 @@ class RomWorkbenchPlugin:
 
     def _preflight_save_checks(
         self, target: RomSession, *, interactive: bool, action_verb: str = "Save"
-    ) -> bool:
+    ) -> tuple[bool, bool]:
+        """Collect all save/export confirmations without mutating ``target`` on cancel.
+
+        Returns ``(proceed, need_mirror_resync)``.
+        """
         if not interactive:
-            return True
+            return True, False
+        need_resync = False
         mismatches = target.check_mirror_parity(source="current")
         if mismatches:
             summary = "\n".join(f"- {item.describe()}" for item in mismatches[:6])
@@ -919,10 +949,8 @@ class RomWorkbenchPlugin:
             box.addButton(QMessageBox.StandardButton.Cancel)
             box.exec()
             if box.clickedButton() is not resync_btn:
-                return False
-            synced = target.resync_mirrors()
-            if synced:
-                self._on_rom_edited()
+                return False, False
+            need_resync = True
         if not target.has_checksum_provider:
             cs_box = QMessageBox(self.window)
             cs_box.setIcon(QMessageBox.Icon.Warning)
@@ -941,8 +969,8 @@ class RomWorkbenchPlugin:
             cs_box.addButton(QMessageBox.StandardButton.Cancel)
             cs_box.exec()
             if cs_box.clickedButton() is not proceed_btn:
-                return False
-        return True
+                return False, False
+        return True, need_resync
 
     def save_rom(
         self, session_id: str | None = None, *, interactive: bool = True
@@ -956,8 +984,13 @@ class RomWorkbenchPlugin:
             if interactive:
                 return self.prompt_save_rom_as(session_id=sid)
             raise ValueError("ROM session has no source_path; use save_as() or export_rom().")
-        if not self._preflight_save_checks(target, interactive=interactive, action_verb="Save"):
+        ok, need_resync = self._preflight_save_checks(
+            target, interactive=interactive, action_verb="Save"
+        )
+        if not ok:
             return None
+        if need_resync and target.resync_mirrors():
+            self._on_rom_edited()
         try:
             out = target.save(recalculate_checksums=True)
         except Exception as exc:
@@ -980,8 +1013,6 @@ class RomWorkbenchPlugin:
             return None
         entry = self.session_manager.entry(sid)
         target = entry.session
-        if not self._preflight_save_checks(target, interactive=True, action_verb="Save"):
-            return None
         default_name = (
             target.source_path.name
             if target.source_path is not None
@@ -1001,6 +1032,13 @@ class RomWorkbenchPlugin:
         )
         if not chosen:
             return None
+        ok, need_resync = self._preflight_save_checks(
+            target, interactive=True, action_verb="Save"
+        )
+        if not ok:
+            return None
+        if need_resync and target.resync_mirrors():
+            self._on_rom_edited()
         self.window.remember_dialog_dir("export_rom", chosen)
         try:
             out = target.save_as(chosen, recalculate_checksums=True)
@@ -1097,8 +1135,6 @@ class RomWorkbenchPlugin:
     def prompt_export_rom(self) -> None:
         if self.session is None:
             return
-        if not self._preflight_save_checks(self.session, interactive=True, action_verb="Export"):
-            return
         default_name = (
             f"{self.session.definition.rom_id.xmlid}-modified.bin"
         )
@@ -1112,6 +1148,13 @@ class RomWorkbenchPlugin:
         )
         if not chosen:
             return
+        ok, need_resync = self._preflight_save_checks(
+            self.session, interactive=True, action_verb="Export"
+        )
+        if not ok:
+            return
+        if need_resync and self.session.resync_mirrors():
+            self._on_rom_edited()
         self.window.remember_dialog_dir("export_rom", chosen)
         try:
             self.export_rom(chosen)
@@ -1493,13 +1536,19 @@ class RomWorkbenchPlugin:
         if self.session is None:
             return
         mod_n = self.session.total_modified_cells()
-        if mod_n == 0:
+        mod_bytes = self.session.modified_byte_count()
+        if mod_n == 0 and mod_bytes == 0:
             return
         if confirm:
+            desc = (
+                f"{mod_n} modified cell(s)"
+                if mod_n > 0
+                else f"{mod_bytes} modified byte(s)"
+            )
             ans = QMessageBox.question(
                 self.window,
                 "Revert All ROM Changes",
-                f"Revert all {mod_n} modified cell(s) across the ROM to stock?",
+                f"Revert all {desc} across the ROM to stock?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -1548,6 +1597,7 @@ class RomWorkbenchPlugin:
                 card.table_canvas._invalidate_static()
                 card._update_meta()
                 card.table_canvas.update()
+                card.surface_canvas.update()
             elif isinstance(card, Rom2DWidgetCard):
                 card._last_meta_sig = None
                 card._last_static_sig = None

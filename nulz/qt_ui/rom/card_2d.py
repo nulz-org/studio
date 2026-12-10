@@ -520,8 +520,16 @@ class _Rom2DCurveCanvas(QWidget):
                     and math.isfinite(state.fx)
                     and math.isfinite(state.interpolated_output)
                 ):
+                    from tools.can_dashboard.rom.tracker import interpolate_map_output
+
+                    live_out_calc = interpolate_map_output((cur_vals,), 0.0, state.fx)
+                    live_out = (
+                        live_out_calc
+                        if (live_out_calc is not None and math.isfinite(live_out_calc))
+                        else state.interpolated_output
+                    )
                     lx = rect.left() + (state.fx / max(1, n - 1)) * rect.width()
-                    frac = (state.interpolated_output - self._vmin) / max(
+                    frac = (live_out - self._vmin) / max(
                         1e-9, self._vmax - self._vmin
                     )
                     ly = rect.bottom() - frac * rect.height()
@@ -885,10 +893,12 @@ class Rom2DWidgetCard(WidgetCardBase):
     def _clear_stale_meta(self) -> None:
         self._last_meta_sig = None
         self.unit_label.setText("")
+        self.unit_label.hide()
         self.mirror_badge.hide()
         self._table_help_text = ""
         self._mirror_help_text = ""
         self._title_help_btn.hide()
+        self._last_live_txt = ""
         if hasattr(self, "live_readout"):
             self.live_readout.setText("")
 
@@ -910,7 +920,8 @@ class Rom2DWidgetCard(WidgetCardBase):
             active_sc = session.active_scaling(tbl.id)
             x_sc = session.active_axis_scaling(tbl.id, "x") if tbl.x_axis is not None else None
             unit = active_sc.units if active_sc else ""
-            self.unit_label.setText(unit)
+            self.unit_label.setText(unit or "raw")
+            self.unit_label.show()
 
             if not (self.spec.title or "").strip():
                 self._title_label.setText(tbl.name)
@@ -979,8 +990,19 @@ class Rom2DWidgetCard(WidgetCardBase):
                     and math.isfinite(st.x_val)
                     and math.isfinite(st.interpolated_output)
                 ):
+                    live_out = st.interpolated_output
+                    if st.fx is not None and math.isfinite(st.fx):
+                        from tools.can_dashboard.rom.tracker import interpolate_map_output
+
+                        try:
+                            cur_mat = session.read_table_matrix_cached(tbl.id)
+                            recalc_out = interpolate_map_output(cur_mat, 0.0, st.fx)
+                            if recalc_out is not None and math.isfinite(recalc_out):
+                                live_out = recalc_out
+                        except (IndexError, ValueError):
+                            pass
                     xu = session.active_axis_scaling(tbl.id, "x").units if tbl.x_axis else ""
-                    out_txt = session.active_scaling(tbl.id).format_value(st.interpolated_output)
+                    out_txt = session.active_scaling(tbl.id).format_value(live_out)
                     live_txt = f"{st.x_val:.0f}{' ' + xu if xu else ''} -> {out_txt}"
             except KeyError:
                 pass
@@ -1065,7 +1087,7 @@ class Rom2DWidgetCard(WidgetCardBase):
                 and active.units.strip().lower() == "raw"
             )
             raw_act.triggered.connect(lambda _c=False: self._select_table_scaling("raw"))
-        if tbl.x_axis is not None:
+        if tbl.x_axis is not None and tbl.x_axis.kind == "rom" and tbl.x_axis.address is not None:
             ax_avail = list(tbl.x_axis.available_scalings)
             if len(ax_avail) > 1 or tbl.x_axis.scaling.units.strip().lower() != "raw":
                 ax_sub = menu.addMenu("X Axis Units")
@@ -1128,7 +1150,12 @@ class Rom2DWidgetCard(WidgetCardBase):
             f"QWidget#RomToolbarWrap {{ background-color: {theme.panel_head}; border-bottom: 1px solid {theme.thin}; }}"
         )
         fs10 = scaled_px(10)
-        self.unit_label.setStyleSheet(f"color: {theme.muted}; font-family: {MONO_CSS}; font-size: {fs10}px;")
+        self.unit_label.setStyleSheet(
+            f"QPushButton#RomUnitBtn {{ color: {theme.muted}; font-family: {MONO_CSS}; "
+            f"font-size: {fs10}px; background: transparent; border: 1px solid transparent; "
+            f"border-radius: 2px; padding: 0px 4px; min-height: 16px; max-height: 20px; }} "
+            f"QPushButton#RomUnitBtn:hover {{ background-color: {theme.raised}; border-color: {theme.line}; }}"
+        )
         self.live_readout.setStyleSheet(
             f"color: {theme.cyan}; font-family: {MONO_CSS}; font-size: {fs10}px; font-weight: 600;"
         )

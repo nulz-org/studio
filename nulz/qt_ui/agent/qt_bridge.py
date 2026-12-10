@@ -280,7 +280,9 @@ class QtWorkbenchBridge(QObject):
             )
             loaded_defs = True
         try:
-            session = plugin.open_rom(rom_path, interactive=False)
+            session = plugin.open_rom(
+                rom_path, interactive=False, reuse_existing=True
+            )
         except Exception:
             if loaded_defs:
                 # Roll back definition manager entries so failed open_rom has no side effects.
@@ -336,6 +338,9 @@ class QtWorkbenchBridge(QObject):
 
     def notify_rom_exported(self, path: Path, *, summary: str = "") -> None:
         self.window.remember_dialog_dir("export_rom", str(path))
+        plugin = getattr(self.window, "rom_plugin", None)
+        if plugin is not None:
+            plugin._refresh_chrome(tree_mode="badges")
         self.window.toasts.push(summary or f"Exported verified ROM · {path.name}")
 
     def open_rom_table_widget(

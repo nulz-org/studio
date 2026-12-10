@@ -242,7 +242,11 @@ class RomCalibrationTreeDock(QFrame):
         self.rom_selector.currentIndexChanged.connect(self._on_rom_selector_changed)
         rom_bar_l.addWidget(self.rom_selector, 1)
         self.close_rom_btn = QPushButton("x", self._rom_bar)
+        self.close_rom_btn.setObjectName("DockCloseBtn")
         self.close_rom_btn.setFixedSize(22, 24)
+        self.close_rom_btn.setStyleSheet(
+            "padding: 0px; min-height: 0px; font-weight: 600;"
+        )
         self.close_rom_btn.setToolTip("Close active ROM")
         self.close_rom_btn.clicked.connect(self._on_close_rom_clicked)
         rom_bar_l.addWidget(self.close_rom_btn)
@@ -264,7 +268,7 @@ class RomCalibrationTreeDock(QFrame):
 
         self.user_level_combo = QComboBox(top_controls)
         self.user_level_combo.setFixedHeight(26)
-        self.user_level_combo.setFixedWidth(48)
+        self.user_level_combo.setFixedWidth(scaled_px(56))
         self.user_level_combo.setToolTip("Max User Level filter (1 = Beginner .. 5 = Debug/All)")
         for lvl in range(1, 6):
             self.user_level_combo.addItem(f"L{lvl}", lvl)
@@ -365,6 +369,7 @@ class RomCalibrationTreeDock(QFrame):
             btn.setIconSize(QSize(ico13, ico13))
             btn.setIcon(render_icon(icon_name, theme.soft, ico13))
         self._update_id_badge_style()
+        self.user_level_combo.setFixedWidth(scaled_px(56))
         self._on_mod_toggled(self.modified_only_btn.isChecked())
         self.tree.viewport().update()
 
@@ -450,6 +455,37 @@ class RomCalibrationTreeDock(QFrame):
         scroll_val = self.tree.verticalScrollBar().value()
         return expanded, (sel_tid if isinstance(sel_tid, str) else None), scroll_val
 
+    def _sync_session_info(self) -> None:
+        if self._session is None:
+            self.rom_id_badge.setText("NONE")
+            self.rom_id_badge.setToolTip("")
+            self.info_label.setText(self._pack_summary)
+            self.info_label.setToolTip("")
+            self.info_label.show()
+            return
+        rid = self._session.definition.rom_id
+        self.rom_id_badge.setText(rid.xmlid)
+        self.rom_id_badge.setToolTip(
+            str(self._session.source_path) if self._session.source_path is not None else ""
+        )
+        info_lines: list[str] = []
+        if self._session.source_path is not None:
+            info_lines.append(self._session.source_path.name)
+        if self._session.has_compare:
+            cmp_lbl = (
+                self._session.compare_label
+                or (self._session.compare_path.name if self._session.compare_path else "Compare ROM")
+            )
+            info_lines.append(f"Compare: {cmp_lbl}")
+        if info_lines:
+            self.info_label.setText("\n".join(info_lines))
+            self.info_label.setToolTip(
+                str(self._session.source_path) if self._session.source_path is not None else ""
+            )
+            self.info_label.show()
+        else:
+            self.info_label.hide()
+
     def refresh_modified_state(self) -> None:
         """Update modified badges, icons, and Diff count in-place without collapsing the tree."""
         if self._session is None:
@@ -458,6 +494,7 @@ class RomCalibrationTreeDock(QFrame):
         if self.modified_only_btn.isChecked() or not self._table_items:
             self.rebuild_tree()
             return
+        self._sync_session_info()
         t = self._theme
         mod_counts = self._session.modified_table_counts()
         total_mod = sum(mod_counts.values())
@@ -512,35 +549,13 @@ class RomCalibrationTreeDock(QFrame):
         self._cat_items.clear()
         t = self._theme
         if self._session is None:
-            self.rom_id_badge.setText("NONE")
             self.diff_btn.setText("Diff (0)")
-            self.info_label.setText(self._pack_summary)
-            self.info_label.show()
+            self._sync_session_info()
             return
-        rid = self._session.definition.rom_id
-        self.rom_id_badge.setText(rid.xmlid)
-        if self._session.source_path is not None:
-            self.rom_id_badge.setToolTip(str(self._session.source_path))
+        self._sync_session_info()
         mod_counts = self._session.modified_table_counts()
         total_mod = sum(mod_counts.values())
         self.diff_btn.setText(f"Diff ({total_mod})")
-        info_lines: list[str] = []
-        if self._session.source_path is not None:
-            info_lines.append(self._session.source_path.name)
-        if self._session.has_compare:
-            cmp_lbl = (
-                self._session.compare_label
-                or (self._session.compare_path.name if self._session.compare_path else "Compare ROM")
-            )
-            info_lines.append(f"Compare: {cmp_lbl}")
-        if info_lines:
-            self.info_label.setText("\n".join(info_lines))
-            self.info_label.setToolTip(
-                str(self._session.source_path) if self._session.source_path is not None else ""
-            )
-            self.info_label.show()
-        else:
-            self.info_label.hide()
 
         query = self.search_input.text().strip().lower()
         mod_only = self.modified_only_btn.isChecked()
@@ -689,12 +704,22 @@ class RomCalibrationTreeDock(QFrame):
             "Table Properties & Raw Hex...",
             lambda tid=table_id: self.table_properties_requested.emit(tid),
         )
-        other_matches = [
-            entry
-            for entry in self._open_sessions
-            if entry.session is not self._session
-            and find_matching_table(tbl, entry.session.definition) is not None
-        ]
+        can_copy_target = tbl.storage_type != "bloblist" and (
+            tbl.is_switch
+            or tbl.is_bitwise
+            or self._session.active_scaling(tbl.id).is_writable
+        )
+        other_matches = []
+        if can_copy_target:
+            for entry in self._open_sessions:
+                if entry.session is self._session:
+                    continue
+                cand = find_matching_table(tbl, entry.session.definition)
+                if cand is None or cand.storage_type == "bloblist":
+                    continue
+                if cand.is_switch != tbl.is_switch or cand.is_bitwise != tbl.is_bitwise:
+                    continue
+                other_matches.append(entry)
         if other_matches:
             copy_menu = menu.addMenu("Copy Table From Open ROM")
             for entry in other_matches:

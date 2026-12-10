@@ -667,7 +667,13 @@ class _Rom3DSurfaceCanvas(QWidget):
                         painter.drawLine(trail_pts[i], trail_pts[i + 1])
                 lx = state.fx / max(1, cols - 1)
                 ly = state.fy / max(1, rows - 1)
-                lz = (state.interpolated_output - vmin) / vspan
+                live_z_calc = interpolate_map_output(mat, state.fy, state.fx)
+                live_out = (
+                    live_z_calc
+                    if (live_z_calc is not None and math.isfinite(live_z_calc))
+                    else state.interpolated_output
+                )
+                lz = (live_out - vmin) / vspan
                 lp = self._project_point(lx, ly, lz, w, h)
                 painter.setPen(QPen(QColor("#101216" if t.is_dark else "#ffffff"), 1.6))
                 painter.setBrush(QColor(t.trace_cyan))
@@ -676,7 +682,7 @@ class _Rom3DSurfaceCanvas(QWidget):
                 y_u = f" {y_scaling.units}" if (y_scaling is not None and y_scaling.units) else ""
                 xv_s = f"{state.x_val:.0f}{x_u}" if state.x_val is not None else "--"
                 yv_s = f"{state.y_val:.1f}{y_u}" if state.y_val is not None else "--"
-                live_line = f"Live: {xv_s} \u00b7 {yv_s} -> {scaling.format_value(state.interpolated_output)}"
+                live_line = f"Live: {xv_s} \u00b7 {yv_s} -> {scaling.format_value(live_out)}"
 
         # Floating drag tooltip near edited vertex.
         if self._edit_node is not None:
@@ -1233,14 +1239,19 @@ class Rom3DWidgetCard(WidgetCardBase):
     def _clear_stale_meta(self) -> None:
         self._last_meta_sig = None
         self.unit_label.setText("")
+        self.unit_label.hide()
+        self.cmp_pill.hide()
         self.dirty_label.setText("")
         self.dirty_label.hide()
         self.mirror_badge.hide()
         self._table_help_text = ""
+        self._x_axis_help_text = ""
         self._mirror_help_text = ""
         self._title_help_btn.hide()
+        self._x_help_btn.hide()
         self._cap_left.setText("")
         self._cap_right.setText("")
+        self._last_live_txt = ""
         if hasattr(self, "live_readout"):
             self.live_readout.setText("")
 
@@ -1265,7 +1276,8 @@ class Rom3DWidgetCard(WidgetCardBase):
             x_sc = session.active_axis_scaling(tbl.id, "x") if tbl.x_axis is not None else None
             y_sc = session.active_axis_scaling(tbl.id, "y") if tbl.y_axis is not None else None
             unit = active_sc.units if active_sc else ""
-            self.unit_label.setText(unit)
+            self.unit_label.setText(unit or "raw")
+            self.unit_label.show()
 
             if not (self.spec.title or "").strip():
                 self._title_label.setText(tbl.name)
@@ -1385,8 +1397,19 @@ class Rom3DWidgetCard(WidgetCardBase):
                     and math.isfinite(st.x_val)
                     and math.isfinite(st.interpolated_output)
                 ):
+                    live_out = st.interpolated_output
+                    if st.fx is not None and st.fy is not None and math.isfinite(st.fx) and math.isfinite(st.fy):
+                        from tools.can_dashboard.rom.tracker import interpolate_map_output
+
+                        try:
+                            cur_mat = session.read_table_matrix_cached(tbl.id)
+                            recalc_out = interpolate_map_output(cur_mat, st.fy, st.fx)
+                            if recalc_out is not None and math.isfinite(recalc_out):
+                                live_out = recalc_out
+                        except (IndexError, ValueError):
+                            pass
                     yv = f" / {st.y_val:.1f}" if (st.y_val is not None and math.isfinite(st.y_val)) else ""
-                    out_txt = session.active_scaling(tbl.id).format_value(st.interpolated_output)
+                    out_txt = session.active_scaling(tbl.id).format_value(live_out)
                     live_txt = f"{st.x_val:.0f}{yv} -> {out_txt}"
             except KeyError:
                 pass
@@ -1472,7 +1495,7 @@ class Rom3DWidgetCard(WidgetCardBase):
             )
             raw_act.triggered.connect(lambda _c=False: self._select_table_scaling("raw"))
         for ax_key, ax_label, ax in (("x", "X Axis Units", tbl.x_axis), ("y", "Y Axis Units", tbl.y_axis)):
-            if ax is None:
+            if ax is None or ax.kind != "rom" or ax.address is None:
                 continue
             ax_avail = list(ax.available_scalings)
             if len(ax_avail) <= 1 and ax.scaling.units.strip().lower() == "raw":
@@ -1546,7 +1569,12 @@ class Rom3DWidgetCard(WidgetCardBase):
         self._cap_right.setStyleSheet(cap_style)
         fs10 = scaled_px(10)
         fs9 = scaled_px(9)
-        self.unit_label.setStyleSheet(f"color: {theme.muted}; font-family: {MONO_CSS}; font-size: {fs10}px;")
+        self.unit_label.setStyleSheet(
+            f"QPushButton#RomUnitBtn {{ color: {theme.muted}; font-family: {MONO_CSS}; "
+            f"font-size: {fs10}px; background: transparent; border: 1px solid transparent; "
+            f"border-radius: 2px; padding: 0px 4px; min-height: 16px; max-height: 20px; }} "
+            f"QPushButton#RomUnitBtn:hover {{ background-color: {theme.raised}; border-color: {theme.line}; }}"
+        )
         self.cmp_pill.setStyleSheet(
             f"color: {theme.amber}; border: 1px solid {theme.amber}; border-radius: 2px; "
             f"padding: 0 4px; font-family: {MONO_CSS}; font-size: {fs9}px; font-weight: 700;"

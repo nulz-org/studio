@@ -970,9 +970,11 @@ class _RomTableCanvas(QWidget):
         session = self._get_session()
         tbl = self._table_def()
         if session is None or tbl is None:
+            self._y_help_btn.hide()
             painter.fillRect(self.rect(), QColor(t.bg))
             painter.setPen(QColor(t.muted))
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Open a ROM (.bin) to edit")
+            msg = "Open a ROM (.bin) to edit" if session is None else "Table not in loaded ROM"
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, msg)
             painter.end()
             return
 

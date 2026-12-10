@@ -900,6 +900,7 @@ class DashboardMainWindow(QMainWindow):
 
         rom_plugin = getattr(self, "rom_plugin", None)
         rom_session = getattr(rom_plugin, "session", None)
+        cmp_session = getattr(rom_session, "compare_session", None) if rom_session is not None else None
         paint_sig = (
             view.completed_groups,
             self.controller.data_epoch,
@@ -912,6 +913,9 @@ class DashboardMainWindow(QMainWindow):
             id(self._workspace),
             id(rom_session) if rom_session is not None else 0,
             rom_session.revision if rom_session is not None else -1,
+            id(cmp_session) if cmp_session is not None else 0,
+            cmp_session.revision if cmp_session is not None else -1,
+            id(rom_session.compare_bytes) if (rom_session is not None and rom_session.compare_bytes is not None) else 0,
             getattr(rom_plugin, "_compare_view", ""),
         )
         if want_fast or paint_sig != self._last_widget_paint_sig:

@@ -1361,3 +1361,105 @@ def test_mcp_round3_schema_gate_toctou_workspace_and_atomic_settings(tmp_path: P
             assert getattr(exc, "code", None) == 400
     finally:
         server.stop()
+
+
+def test_mcp_step0a2_cross_rom_compare_and_xml_checksum_export(tmp_path):
+    """Regression test for MCP read_rom_table/get_rom_diff/export_rom_bin/get_rom_info with cross-ROM compare and XML checksums."""
+    from tools.can_dashboard.rom.checksums import recalculate_rom_definition_checksums
+    from tools.can_dashboard.rom.defs import SwitchStateDef, XmlChecksumDef
+
+    sc_deg = ScalingDef(units="deg", expression="x", to_raw="x")
+    sc_rpm = ScalingDef(units="RPM", expression="x*100", to_raw="x/100")
+    ax_a = AxisDef(kind="rom", name="RPM", length=2, address=0x18, storage_type="uint8", endian="big", scaling=sc_rpm, static_values=None)
+    ax_b = AxisDef(kind="rom", name="RPM", length=2, address=0x28, storage_type="uint8", endian="big", scaling=sc_rpm, static_values=None)
+
+    def_a = RomDefinition(
+        rom_id=RomIdDef("NXMLA", 0, "NXMLA", file_size=0x40),
+        checksum_layout=None,
+        tables=(
+            TableDef(
+                id="ign_a", type="2D", name="Main Ign", category="Ign", description="",
+                address=0x10, storage_type="uint8", endian="big", size_x=2, size_y=1,
+                scaling=sc_deg, x_axis=ax_a,
+            ),
+            TableDef(
+                id="sw_a", type="Switch", name="Flag", category="Sw", description="",
+                address=0x1C, storage_type="uint8", endian="big", size_x=1, size_y=1,
+                states=(SwitchStateDef("Off", b"\x00"), SwitchStateDef("On", b"\x01")),
+            ),
+        ),
+        xml_checksums=(XmlChecksumDef(type="std", start=0x00, end=0x3F, sum_loc=0x30, xor_loc=0x34),),
+    )
+    def_b = RomDefinition(
+        rom_id=RomIdDef("NXMLB", 0, "NXMLB", file_size=0x40),
+        checksum_layout=None,
+        tables=(
+            TableDef(
+                id="ign_b", type="2D", name="Main Ign", category="Ign", description="",
+                address=0x20, storage_type="uint8", endian="big", size_x=2, size_y=1,
+                scaling=sc_deg, x_axis=ax_b,
+            ),
+            TableDef(
+                id="sw_b", type="Switch", name="Flag", category="Sw", description="",
+                address=0x2C, storage_type="uint8", endian="big", size_x=1, size_y=1,
+                states=(SwitchStateDef("Disabled", b"\x00"), SwitchStateDef("Enabled", b"\x01")),
+            ),
+        ),
+    )
+
+    buf_a = bytearray(0x40)
+    buf_a[0:5] = b"NXMLA"
+    buf_a[0x10:0x12] = bytes([10, 12])
+    buf_a[0x18:0x1A] = bytes([10, 20])
+    buf_a[0x1C] = 0x00
+    buf_a = bytearray(recalculate_rom_definition_checksums(bytes(buf_a), def_a))
+
+    buf_b = bytearray(0x40)
+    buf_b[0:5] = b"NXMLB"
+    buf_b[0x20:0x22] = bytes([14, 18])
+    buf_b[0x28:0x2A] = bytes([15, 25])
+    buf_b[0x2C] = 0x01
+
+    p_a = tmp_path / "nxmla.bin"
+    p_a.write_bytes(bytes(buf_a))
+    sess_a = RomSession(def_a, bytes(buf_a), source_path=p_a)
+    sess_b = RomSession(def_b, bytes(buf_b))
+    sess_a.set_compare_session(sess_b, label="NXMLB")
+
+    ctrl = DashboardController(settings_path=tmp_path / "s_0a2.json")
+    bridge = HeadlessWorkbenchBridge(
+        ctrl, rom_session=sess_a, rom_tracker=RomLiveTracker(sess_a), artifacts_dir=tmp_path / "a_0a2"
+    )
+    server = DashboardMcpServer(
+        bridge, auth=AuthStore(config_dir=tmp_path / "c_0a2"), port=0, write_runtime_file=False, auto_register_repo_proxies=False
+    )
+
+    # 1. read_rom_table(mode="compare") on 2D table with ROM-backed X axis succeeds and returns B's values & axis!
+    cmp_2d = _tool_json(server, "read_rom_table", {"table_id": "ign_a", "mode": "compare"})
+    assert cmp_2d["values"] == [[14.0, 18.0]]
+    assert cmp_2d["x_axis"]["values"] == [1500.0, 2500.0]
+
+    # 2. read_rom_table(mode="compare") on Switch returns compare table's available_states!
+    cmp_sw = _tool_json(server, "read_rom_table", {"table_id": "sw_a", "mode": "compare"})
+    assert cmp_sw["state"] == "Enabled"
+    assert cmp_sw["available_states"] == ["Disabled", "Enabled"]
+
+    # 3. get_rom_diff(against="compare") works across different ROM IDs.
+    diff_res = _tool_json(server, "get_rom_diff", {"against": "compare"})
+    assert diff_res["changed_tables"] == 2
+
+    # 4. export_rom_bin on XML checksum provider recalculates, verifies, reports provider, and clears is_dirty on in-place save.
+    sess_a.write_table_cells("ign_a", {(0, 0): 11.0})
+    assert sess_a.is_dirty
+    exp = _tool_json(
+        server,
+        "export_rom_bin",
+        {"output_path": str(p_a), "overwrite": True, "recalculate_checksums": True},
+    )
+    assert exp["exported"] is True
+    assert exp["checksums_recalculated"] is True
+    assert exp["checksums"] is not None
+    assert exp["checksums"]["valid"] is True
+    assert exp["checksums"]["provider"] == "nissan-std"
+    assert not sess_a.is_dirty
+    assert sess_a.verify_checksums().valid  # type: ignore[union-attr]

@@ -1412,8 +1412,12 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
 
             from tools.can_dashboard.rom.checksums import ChecksumError
 
+            is_saving_in_place = src_path is not None and dest == src_path.resolve()
             try:
-                written = session.export_file(dest, recalculate_checksums=recalc)
+                if is_saving_in_place:
+                    written = session.save_as(dest, recalculate_checksums=recalc)
+                else:
+                    written = session.export_file(dest, recalculate_checksums=recalc)
             except MirrorParityError as error:
                 raise ValidationError(
                     f"{error} Call rom_history_action(action='resync_mirrors') before exporting."
@@ -1423,13 +1427,20 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
             payload = written.read_bytes()
             sha256_hex = hashlib.sha256(payload).hexdigest()
             md5_hex = hashlib.md5(payload).hexdigest()
+            provider = session.checksum_provider
             layout = session.definition.checksum_layout
+            has_checksum_backend = provider is not None or layout is not None
             ck_info: dict[str, Any] | None = None
-            if layout is not None:
+            if has_checksum_backend:
                 try:
-                    report = verify_rom_checksums(payload, layout)
+                    if provider is not None:
+                        report = provider.verify(payload, session.definition)
+                    else:
+                        assert layout is not None
+                        report = verify_rom_checksums(payload, layout)
                     ck_info = {
                         "layout": report.layout_key,
+                        "provider": report.provider_id,
                         "valid": bool(report.valid),
                         "domains": [
                             {
@@ -1444,14 +1455,24 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                         ],
                     }
                 except ChecksumError as error:
+                    fallback_layout = (
+                        layout.key
+                        if layout is not None
+                        else (
+                            f"{session.definition.rom_id.xmlid}:{provider.provider_id}"
+                            if provider is not None
+                            else None
+                        )
+                    )
                     ck_info = {
-                        "layout": layout.key,
+                        "layout": fallback_layout,
+                        "provider": provider.provider_id if provider is not None else None,
                         "valid": False,
                         "error": str(error),
                         "domains": [],
                     }
 
-            did_recalc = bool(recalc and session.definition.checksum_layout is not None)
+            did_recalc = bool(recalc and has_checksum_backend)
             bridge.notify_rom_exported(
                 written,
                 summary=(
@@ -1462,10 +1483,10 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
             )
             if did_recalc:
                 note = "ROM image written atomically with verified checksums. Qualify with make preflash before flashing to an ECU."
-            elif layout is not None:
+            elif has_checksum_backend:
                 note = "ROM image written atomically without checksum recalculation (recalculate_checksums=False)."
             else:
-                note = "ROM image written atomically without checksum recalculation (no checksum layout bound for this definition)."
+                note = "ROM image written atomically without checksum recalculation (no checksum provider bound for this definition)."
             return {
                 "exported": True,
                 "path": str(written),

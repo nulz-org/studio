@@ -287,8 +287,8 @@ class RomParamsWidgetCard(WidgetCardBase):
         win = self.window()
         rom_plugin = getattr(win, "rom_plugin", None)
         on_jump = (
-            rom_plugin.open_table_in_workspace
-            if rom_plugin is not None and hasattr(rom_plugin, "open_table_in_workspace")
+            rom_plugin.open_table_widget
+            if rom_plugin is not None and hasattr(rom_plugin, "open_table_widget")
             else None
         )
         dlg = RomDiffSummaryDialog(
@@ -493,6 +493,10 @@ class RomParamsWidgetCard(WidgetCardBase):
                 first_tbl,
             )
             self._set_inspector(chosen)
+        else:
+            self._active_tid = None
+            self.inspector_label.setText("")
+            self.inspector_label.setToolTip("")
         self._container_layout.addStretch(1)
         self.scroll.setWidget(self._container)
         self._update_active_row_styles()
@@ -891,6 +895,16 @@ class RomParamsWidgetCard(WidgetCardBase):
                     scaling = session.active_scaling(tid)
                     ref["scaling"] = scaling
                     edit.setReadOnly(not scaling.is_writable)
+                    edit.setToolTip(
+                        "Read-only scaling (no inverse expression)"
+                        if not scaling.is_writable
+                        else "Enter value (-10, 42) or math (=V, +V, - V, *V, /V, +V%, -V%)"
+                    )
+                    help_txt = self._param_help_text(tbl)
+                    if ref.get("name_lbl") is not None:
+                        ref["name_lbl"].setToolTip(help_txt)
+                    if ref.get("help_btn") is not None:
+                        ref["help_btn"].setToolTip(help_txt)
                     unit_lbl = ref.get("unit_lbl")
                     if unit_lbl is not None:
                         if unit_lbl.text() != scaling.units:

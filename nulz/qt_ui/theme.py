@@ -495,6 +495,19 @@ QPushButton[danger="true"], QToolButton[danger="true"] {{
     color: {t.red};
     border-color: {t.red};
 }}
+QPushButton#RomUnitBtn {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 2px;
+    padding: 0px 4px;
+    min-height: 16px;
+    max-height: 20px;
+    font-size: 10px;
+}}
+QPushButton#RomUnitBtn:hover {{
+    background-color: {t.raised};
+    border-color: {t.line};
+}}
 QPushButton[active="true"], QToolButton[active="true"] {{
     color: {t.cyan};
     border-color: {t.cyan};

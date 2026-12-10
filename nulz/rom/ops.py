@@ -10,7 +10,7 @@ import re
 from typing import Iterable, Literal
 
 from tools.can_dashboard.rom.defs import ScalingDef
-from tools.can_dashboard.rom.engine import RomSession
+from tools.can_dashboard.rom.engine import RomSession, match_compatible_scaling
 
 Scope = Literal["cell", "row", "table"]
 TableViewMode = Literal["current", "compare", "delta", "pct_diff"]
@@ -586,6 +586,9 @@ def compute_view_matrix(
     compare_fallback_stock: bool = True,
 ) -> list[list[float | None]]:
     """Return cell values for ``current``, ``compare``, ``delta``, or ``pct_diff`` view."""
+    tbl = session.table(table_id)
+    if tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist":
+        return [[None for _ in range(tbl.cols)] for _ in range(tbl.rows)]
     current = session.read_table_matrix(table_id, source="current")
     if mode == "current":
         return [[val for val in row] for row in current]
@@ -597,8 +600,18 @@ def compute_view_matrix(
         other_sess, other_tbl = matched
         if other_tbl.is_switch or other_tbl.is_bitwise or other_tbl.storage_type == "bloblist":
             return [[None for _ in row] for row in current]
+        target_sc = session.active_scaling(table_id)
+        other_sc = match_compatible_scaling(
+            other_tbl.available_scalings,
+            other_sess.active_scaling(other_tbl.id),
+            target_sc,
+        )
+        if other_sc is None:
+            return [[None for _ in row] for row in current]
         try:
-            other_mat = other_sess.read_table_matrix(other_tbl.id, source="current")
+            other_mat = other_sess.read_table_matrix(
+                other_tbl.id, source="current", scaling=other_sc
+            )
         except (IndexError, ValueError):
             return [[None for _ in row] for row in current]
         baseline = []
@@ -675,7 +688,12 @@ def _compute_cross_rom_diff_summary(session: RomSession) -> list[TableDiffSummar
                 oth_name, oth_raw = other_sess.read_switch_state(other_tbl.id)
             except (IndexError, ValueError):
                 continue
-            differs = (cur_name != oth_name) if (cur_name and oth_name) else (cur_raw != oth_raw)
+            if cur_name is not None and oth_name is not None:
+                differs = cur_name.casefold() != oth_name.casefold()
+            elif (cur_name is None) != (oth_name is None):
+                differs = True
+            else:
+                differs = cur_raw != oth_raw
             if differs:
                 summaries.append(
                     TableDiffSummary(
@@ -697,8 +715,10 @@ def _compute_cross_rom_diff_summary(session: RomSession) -> list[TableDiffSummar
                 oth_bits = other_sess.read_bitwise_state(other_tbl.id)
             except (IndexError, ValueError):
                 continue
-            common_keys = set(cur_bits) & set(oth_bits)
-            changed_n = sum(1 for k in common_keys if cur_bits[k] != oth_bits[k])
+            cur_cf = {k.casefold(): v for k, v in cur_bits.items()}
+            oth_cf = {k.casefold(): v for k, v in oth_bits.items()}
+            common_keys = set(cur_cf) & set(oth_cf)
+            changed_n = sum(1 for k in common_keys if cur_cf[k] != oth_cf[k])
             if changed_n:
                 summaries.append(
                     TableDiffSummary(
@@ -723,9 +743,19 @@ def _compute_cross_rom_diff_summary(session: RomSession) -> list[TableDiffSummar
             or other_tbl.storage_type == "bloblist"
         ):
             continue
+        target_sc = session.active_scaling(tbl.id)
+        other_sc = match_compatible_scaling(
+            other_tbl.available_scalings,
+            other_sess.active_scaling(other_tbl.id),
+            target_sc,
+        )
+        if other_sc is None:
+            continue
         try:
             cur_mat = session.read_table_matrix(tbl.id, source="current")
-            oth_mat = other_sess.read_table_matrix(other_tbl.id, source="current")
+            oth_mat = other_sess.read_table_matrix(
+                other_tbl.id, source="current", scaling=other_sc
+            )
         except (IndexError, ValueError):
             continue
         rows = min(len(cur_mat), len(oth_mat))
@@ -736,12 +766,22 @@ def _compute_cross_rom_diff_summary(session: RomSession) -> list[TableDiffSummar
             for c in range(cols):
                 cv = cur_mat[r][c]
                 ov = oth_mat[r][c]
-                if not (math.isfinite(cv) and math.isfinite(ov)):
+                c_fin = math.isfinite(cv)
+                o_fin = math.isfinite(ov)
+                if not (c_fin and o_fin):
+                    if c_fin != o_fin or (not (math.isnan(cv) and math.isnan(ov)) and cv != ov):
+                        changed_n += 1
                     continue
                 d = cv - ov
                 if abs(d) > 1e-9:
                     changed_n += 1
                     deltas.append(d)
+        # Account for non-overlapping cells when table dimensions differ.
+        total_cur = tbl.rows * tbl.cols
+        total_oth = other_tbl.rows * other_tbl.cols
+        shape_extra = (total_cur - rows * cols) + (total_oth - rows * cols)
+        if shape_extra > 0:
+            changed_n += max(0, total_cur - rows * cols) or 1
         if changed_n:
             summaries.append(
                 TableDiffSummary(
@@ -750,7 +790,7 @@ def _compute_cross_rom_diff_summary(session: RomSession) -> list[TableDiffSummar
                     category=tbl.category,
                     type=tbl.type,
                     changed_cells=changed_n,
-                    total_cells=tbl.rows * tbl.cols,
+                    total_cells=max(total_cur, total_oth),
                     min_delta=min(deltas) if deltas else None,
                     max_delta=max(deltas) if deltas else None,
                     mean_delta=(sum(deltas) / len(deltas)) if deltas else None,

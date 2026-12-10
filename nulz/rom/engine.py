@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
+import stat
 import struct
 import tempfile
 from typing import Callable, Iterable, Literal
@@ -29,6 +30,93 @@ from tools.can_dashboard.rom.defs import (
     parse_hex_bytes,
     safe_read_file_bytes,
 )
+
+def _norm_unit(scaling: ScalingDef) -> str:
+    return (scaling.units or "").strip().casefold()
+
+
+def _is_raw_scaling(scaling: ScalingDef) -> bool:
+    return (
+        (scaling.expression or "").strip().lower() in ("", "x")
+        and _norm_unit(scaling) == "raw"
+    )
+
+
+def match_compatible_scaling(
+    available: tuple[ScalingDef, ...],
+    current: ScalingDef,
+    target: ScalingDef,
+) -> ScalingDef | None:
+    """Resolve a scaling from ``available``/``current`` whose units match ``target``.
+
+    Returns ``None`` if no compatible scaling exists (e.g., ``psi`` vs ``kPa`` without
+    a matching scaling, or ``raw`` vs an engineering-unit scaling).
+    """
+    target_unit = _norm_unit(target)
+    cur_unit = _norm_unit(current)
+    target_raw = _is_raw_scaling(target)
+    cur_raw = _is_raw_scaling(current)
+
+    if target_raw:
+        if cur_raw:
+            return current
+        for cand in available:
+            if _is_raw_scaling(cand):
+                return cand
+        return None
+
+    if target_unit == "":
+        if cur_unit == "" and not cur_raw:
+            return current
+        for cand in available:
+            if _norm_unit(cand) == "" and not _is_raw_scaling(cand):
+                return cand
+        return None
+
+    if cur_unit == target_unit and not cur_raw:
+        return current
+    for cand in available:
+        if _norm_unit(cand) == target_unit and not _is_raw_scaling(cand):
+            return cand
+    return None
+
+
+def match_table_in_definition(
+    source_tbl: TableDef, target_def: RomDefinition
+) -> TableDef | None:
+    """Match ``source_tbl`` in ``target_def`` prioritizing exact ID/category before bare name."""
+    by_id = target_def.table_by_id(source_tbl.id)
+    if by_id is not None and by_id.name.casefold() == source_tbl.name.casefold():
+        return by_id
+    src_cat = (source_tbl.category or "").strip().casefold()
+    for cand in target_def.tables:
+        if (
+            cand.name == source_tbl.name
+            and (cand.category or "").strip().casefold() == src_cat
+            and cand.type == source_tbl.type
+        ):
+            return cand
+    for cand in target_def.tables:
+        if (
+            cand.name == source_tbl.name
+            and (cand.category or "").strip().casefold() == src_cat
+        ):
+            return cand
+    for cand in target_def.tables:
+        if cand.name == source_tbl.name and cand.type == source_tbl.type:
+            return cand
+    for cand in target_def.tables:
+        if cand.name == source_tbl.name:
+            return cand
+    cf = source_tbl.name.casefold()
+    for cand in target_def.tables:
+        if cand.name.casefold() == cf and cand.type == source_tbl.type:
+            return cand
+    for cand in target_def.tables:
+        if cand.name.casefold() == cf:
+            return cand
+    return by_id
+
 
 MAX_UNDO_HISTORY = 200
 MAX_ROM_IMAGE_BYTES = 64 * 1024 * 1024
@@ -506,37 +594,29 @@ class RomSession:
         """Attach another open ``RomSession`` for cross-ROM comparison by table name."""
         if other is self:
             raise ValueError("Cannot compare a ROM session against itself.")
+        if other is None:
+            self.clear_compare()
+            return
         self.compare_session = other
-        if other is not None:
-            self.compare_bytes = None
-            self.compare_path = other.source_path
-            self.compare_label = (
-                label.strip()
-                or (other.source_path.name if other.source_path else other.definition.rom_id.xmlid)
-            )
-        else:
-            self.compare_path = None
-            self.compare_label = ""
+        self.compare_bytes = None
+        self.compare_path = other.source_path
+        self.compare_label = (
+            label.strip()
+            or (other.source_path.name if other.source_path else other.definition.rom_id.xmlid)
+        )
         self._bump_revision(clear_compare_only=True)
 
     def find_compare_table(
         self, table_id: str
     ) -> tuple[RomSession, TableDef] | None:
-        """Locate the matching table in ``compare_session`` by name (exact, case-insensitive, or ID)."""
+        """Locate the matching table in ``compare_session`` (ID/category/type/name priority)."""
         other = self.compare_session
         if other is None:
             return None
         tbl = self.table(table_id)
-        for cand in other.definition.tables:
-            if cand.name == tbl.name:
-                return (other, cand)
-        cf = tbl.name.casefold()
-        for cand in other.definition.tables:
-            if cand.name.casefold() == cf:
-                return (other, cand)
-        by_id = other.definition.table_by_id(tbl.id)
-        if by_id is not None:
-            return (other, by_id)
+        matched = match_table_in_definition(tbl, other.definition)
+        if matched is not None:
+            return (other, matched)
         return None
 
     def clear_compare(self) -> None:
@@ -955,12 +1035,39 @@ class RomSession:
         return matrix
 
     def read_table_matrix(
-        self, table_id: str, *, source: ImageSource = "current"
+        self,
+        table_id: str,
+        *,
+        source: ImageSource = "current",
+        scaling: ScalingDef | None = None,
     ) -> list[list[float]]:
-        return [
-            list(row)
-            for row in self.read_table_matrix_cached(table_id, source=source)
-        ]
+        if scaling is None:
+            return [
+                list(row)
+                for row in self.read_table_matrix_cached(table_id, source=source)
+            ]
+        tbl = self.table(table_id)
+        buf = self._buffer(source)
+        total = tbl.rows * tbl.cols
+        raws = _unpack_array(
+            buf, tbl.address, total, tbl.storage_type, tbl.endian, tbl.bit_mask
+        )
+        expr = scaling.expression
+        if expr == "x" or not expr:
+            engs = [float(v) for v in raws]
+        else:
+            from tools.can_dashboard.rom.defs import _compile_callable
+
+            fn = _compile_callable(expr)
+            engs = [_eval_eng_safe(fn, v) for v in raws]
+        rows = tbl.rows
+        cols = tbl.cols
+        if tbl.swap_xy or tbl.flip_x or tbl.flip_y:
+            return [
+                [engs[tbl.storage_index(r, c)] for c in range(cols)]
+                for r in range(rows)
+            ]
+        return [engs[r * cols : (r + 1) * cols] for r in range(rows)]
 
     def read_axis_values_cached(
         self,
@@ -995,8 +1102,21 @@ class RomSession:
         axis: Literal["x", "y"],
         *,
         source: ImageSource = "current",
+        scaling: ScalingDef | None = None,
     ) -> list[float | str]:
-        return list(self.read_axis_values_cached(table_id, axis, source=source))
+        if scaling is None:
+            return list(self.read_axis_values_cached(table_id, axis, source=source))
+        ax_key = self._validate_axis_name(axis)
+        tbl = self.table(table_id)
+        ax = tbl.x_axis if ax_key == "x" else tbl.y_axis
+        if ax is None:
+            length = tbl.cols if ax_key == "x" else tbl.rows
+            vals: list[float | str] = [float(i) for i in range(length)]
+        else:
+            vals = self.read_axis_def(ax, source=source, scaling=scaling)
+        if self._axis_is_flipped(tbl, ax_key, ax):
+            vals = list(reversed(vals))
+        return vals
 
     def read_axis_def(
         self,
@@ -1178,6 +1298,127 @@ class RomSession:
                     table_id=table_id,
                 )
         raise KeyError(f"unknown switch state {state_name!r} for {tbl.name!r}")
+
+    def write_table_and_axes(
+        self,
+        table_id: str,
+        cell_updates: dict[tuple[int, int], float],
+        axis_updates: dict[Literal["x", "y"], dict[int, float]] | None = None,
+        *,
+        label: str = "Edit table",
+    ) -> tuple[bool, tuple[str, ...]]:
+        """Atomically write table cells and optional editable axes in a single Undo transaction."""
+        tbl = self.table(table_id)
+        if tbl.is_switch or tbl.is_bitwise:
+            raise ValueError(
+                f"table {tbl.name!r} ({tbl.type}) does not support numeric cell writes"
+            )
+        edits: dict[int, bytes] = {}
+        if cell_updates:
+            scaling = self.active_scaling(table_id)
+            for (row, col), eng_val in cell_updates.items():
+                raw_val = scaling.eng_to_raw(float(eng_val))
+                for base_addr in tbl.all_addresses:
+                    offset = self._cell_offset(tbl, row, col, base_address=base_addr)
+                    edits[offset] = _pack_scalar(
+                        self.working,
+                        offset,
+                        tbl.storage_type,
+                        tbl.endian,
+                        raw_val,
+                        tbl.bit_mask,
+                    )
+        copied_axes: list[str] = []
+        for axis_name, updates in (axis_updates or {}).items():
+            if not updates:
+                continue
+            ax_key = self._validate_axis_name(axis_name)
+            ax = tbl.x_axis if ax_key == "x" else tbl.y_axis
+            if ax is None or not ax.is_editable or ax.address is None or ax.storage_type is None:
+                raise ValueError(f"table {tbl.name!r} {ax_key}-axis is not editable in ROM")
+            width = ax.element_width
+            flipped = self._axis_is_flipped(tbl, ax_key, ax)
+            ax_scaling = self.active_axis_scaling(table_id, ax_key)
+            ax_changed = False
+            for idx, eng_val in updates.items():
+                if not (0 <= idx < ax.length):
+                    raise IndexError(f"axis index {idx} out of range 0..{ax.length - 1}")
+                storage_idx = (ax.length - 1 - idx) if flipped else idx
+                raw_val = ax_scaling.eng_to_raw(float(eng_val))
+                for base_addr in ax.all_addresses:
+                    offset = base_addr + storage_idx * width
+                    packed = _pack_scalar(
+                        self.working, offset, ax.storage_type, ax.endian, raw_val
+                    )
+                    if bytes(self.working[offset : offset + len(packed)]) != packed:
+                        ax_changed = True
+                    edits[offset] = packed
+            if ax_changed:
+                copied_axes.append(ax_key)
+        changed = self._commit(
+            edits, label=label, table_id=table_id, capture_short_term=bool(cell_updates)
+        )
+        return changed, tuple(copied_axes) if changed else ()
+
+    def write_bitwise_bits(
+        self,
+        table_id: str,
+        bit_updates: dict[str, bool],
+        *,
+        label: str | None = None,
+    ) -> int:
+        """Atomically update multiple bits of a ``BitwiseSwitch`` in one Undo transaction."""
+        tbl = self.table(table_id)
+        if not tbl.is_bitwise or not tbl.bits:
+            raise ValueError(f"table {tbl.name!r} is not a BitwiseSwitch")
+        if tbl.storage_type in ("float", "bloblist"):
+            raise ValueError(
+                f"BitwiseSwitch {tbl.name!r} does not support storage_type {tbl.storage_type!r}"
+            )
+        if not bit_updates:
+            return 0
+        width = tbl.element_width
+        max_bits = width * 8
+        bit_map = {b.name: b for b in tbl.bits}
+        set_mask = 0
+        clear_mask = 0
+        positions: list[tuple[int, bool]] = []
+        for bit_name, enabled in bit_updates.items():
+            target = bit_map.get(bit_name)
+            if target is None:
+                raise KeyError(f"unknown bit {bit_name!r} for {tbl.name!r}")
+            if not (0 <= target.position < max_bits):
+                raise ValueError(
+                    f"bit {bit_name!r} position {target.position} out of range 0..{max_bits - 1}"
+                )
+            bit_mask = 1 << target.position
+            if enabled:
+                set_mask |= bit_mask
+            else:
+                clear_mask |= bit_mask
+            positions.append((target.position, enabled))
+        word_mask = (1 << max_bits) - 1
+        u_fmt = _UNSIGNED_SPEC[(width, tbl.endian)]
+        edits: dict[int, bytes] = {}
+        changed_bits = 0
+        for idx, addr in enumerate(tbl.all_addresses):
+            if addr < 0 or addr + width > len(self.working):
+                raise IndexError(
+                    f"BitwiseSwitch {tbl.name!r} at 0x{addr:X} out of bounds for ROM ({len(self.working)} bytes)"
+                )
+            cur_u = int(struct.unpack_from(u_fmt, self.working, addr)[0])
+            if idx == 0:
+                changed_bits = sum(
+                    1 for pos, en in positions if bool((cur_u >> pos) & 1) != en
+                )
+            updated_u = ((cur_u | set_mask) & ~clear_mask) & word_mask
+            edits[addr] = struct.pack(u_fmt, updated_u)
+        committed = self._commit(
+            edits,
+            label=label or f"Update {tbl.name} bits",
+            table_id=table_id,
+        )
+        return changed_bits if committed else 0
 
     def write_bitwise_bit(
         self, table_id: str, bit_name: str, enabled: bool
@@ -1492,14 +1733,17 @@ class RomSession:
         recalculate_checksums: bool = True,
         verify_mirrors: bool = True,
     ) -> Path:
-        """Atomically write working image to ``output_path``, bind ``source_path``, and clear dirty flag."""
-        dest = self.export_file(
+        """Atomically write working image to ``output_path``, bind ``source_path``, and sync checksums/dirty state."""
+        dest, payload = self._write_payload_atomic(
             output_path,
             recalculate_checksums=recalculate_checksums,
             verify_mirrors=verify_mirrors,
         )
+        if payload != bytes(self.working):
+            self.working[:] = payload
+            self._bump_revision()
         self.source_path = dest.resolve()
-        self.mark_saved()
+        self._saved_bytes = payload
         return dest
 
     def export_file(
@@ -1509,27 +1753,52 @@ class RomSession:
         recalculate_checksums: bool = True,
         verify_mirrors: bool = True,
     ) -> Path:
-        dest = Path(output_path)
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest, _payload = self._write_payload_atomic(
+            output_path,
+            recalculate_checksums=recalculate_checksums,
+            verify_mirrors=verify_mirrors,
+        )
+        return dest
+
+    def _write_payload_atomic(
+        self,
+        output_path: Path | str,
+        *,
+        recalculate_checksums: bool = True,
+        verify_mirrors: bool = True,
+    ) -> tuple[Path, bytes]:
         payload = self.export_bytes(
             recalculate_checksums=recalculate_checksums,
             verify_mirrors=verify_mirrors,
         )
+        dest = Path(output_path)
+        target = dest.resolve() if dest.is_symlink() else dest
+        orig_mode: int | None = None
+        if target.exists():
+            try:
+                orig_mode = stat.S_IMODE(target.stat().st_mode)
+            except OSError:
+                orig_mode = None
+        target.parent.mkdir(parents=True, exist_ok=True)
         tmp_path: Path | None = None
         try:
             with tempfile.NamedTemporaryFile(
-                prefix=dest.name + ".",
+                prefix=target.name + ".",
                 suffix=".tmp",
-                dir=dest.parent,
+                dir=target.parent,
                 delete=False,
             ) as handle:
                 tmp_path = Path(handle.name)
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp_path, dest)
+            try:
+                os.chmod(tmp_path, orig_mode if orig_mode is not None else 0o644)
+            except OSError:
+                pass
+            os.replace(tmp_path, target)
         except Exception:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
             raise
-        return dest
+        return target, payload

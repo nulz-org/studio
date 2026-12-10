@@ -1113,12 +1113,17 @@ def register_read_tools(
             try:
                 cs_report = session.verify_checksums()
             except ChecksumError as exc:
-                info["checksums"] = {
-                    "layout_key": (
-                        session.definition.checksum_layout.key
-                        if session.definition.checksum_layout is not None
+                cs_key = (
+                    session.definition.checksum_layout.key
+                    if session.definition.checksum_layout is not None
+                    else (
+                        f"{session.definition.rom_id.xmlid}:{session.checksum_provider.provider_id}"
+                        if session.checksum_provider is not None
                         else None
-                    ),
+                    )
+                )
+                info["checksums"] = {
+                    "layout_key": cs_key,
                     "all_ok": False,
                     "error": str(exc),
                     "domains": [],
@@ -1282,6 +1287,7 @@ def register_read_tools(
                         mod_cells = sorted([r, c] for r, c in session.modified_cells(table_id))
                         state_name = None
                         bits_map: dict[str, bool] | None = None
+                        meta_tbl = tbl
                         if mode == "compare" and session.compare_session is not None:
                             matched = session.find_compare_table(table_id)
                             if matched is None:
@@ -1290,6 +1296,16 @@ def register_read_tools(
                                     f"{session.compare_session.definition.rom_id.xmlid}"
                                 )
                             cmp_sess, cmp_tbl = matched
+                            if (
+                                cmp_tbl.is_switch != tbl.is_switch
+                                or cmp_tbl.is_bitwise != tbl.is_bitwise
+                                or (cmp_tbl.storage_type == "bloblist") != (tbl.storage_type == "bloblist")
+                            ):
+                                raise ValueError(
+                                    f"Compare table {cmp_tbl.name!r} has incompatible type "
+                                    f"{cmp_tbl.type}/{cmp_tbl.storage_type} (expected {tbl.type}/{tbl.storage_type})"
+                                )
+                            meta_tbl = cmp_tbl
                             raw_bytes = cmp_sess.read_table_raw_bytes(cmp_tbl.id, source="current")
                             if cmp_tbl.is_switch:
                                 state_name, raw_bytes = cmp_sess.read_switch_state(cmp_tbl.id, source="current")
@@ -1331,14 +1347,14 @@ def register_read_tools(
                         "values": [[int(b) for b in raw_bytes]],
                         "modified_cells": mod_cells,
                     }
-                    if tbl.is_switch:
+                    if meta_tbl.is_switch:
                         out["state"] = state_name
-                        out["available_states"] = [st.name for st in (tbl.states or ())]
-                    if tbl.is_bitwise:
+                        out["available_states"] = [st.name for st in (meta_tbl.states or ())]
+                    if meta_tbl.is_bitwise:
                         out["bits"] = bits_map or {}
                         out["available_bits"] = [
                             {"name": b.name, "position": b.position}
-                            for b in (tbl.bits or ())
+                            for b in (meta_tbl.bits or ())
                         ]
                     return out
 
@@ -1391,9 +1407,29 @@ def register_read_tools(
                     c0 = max(0, min(total_cols, col_range[0]))
                     c1 = max(c0, min(total_cols, col_range[1]))
 
+                x_unit = session.active_axis_scaling(table_id, "x").units if tbl.x_axis is not None else ""
+                y_unit = session.active_axis_scaling(table_id, "y").units if tbl.y_axis is not None else ""
                 try:
-                    x_vals = list(session.read_axis_values_cached(table_id, "x", source=src)) if tbl.x_axis is not None else []
-                    y_vals = list(session.read_axis_values_cached(table_id, "y", source=src)) if tbl.y_axis is not None else []
+                    if mode == "compare" and session.compare_session is not None:
+                        matched = session.find_compare_table(table_id)
+                        if matched is not None:
+                            cmp_sess, cmp_tbl = matched
+                            if cmp_tbl.x_axis is not None:
+                                x_vals = list(cmp_sess.read_axis_values_cached(cmp_tbl.id, "x", source="current"))
+                                x_unit = cmp_sess.active_axis_scaling(cmp_tbl.id, "x").units
+                            else:
+                                x_vals = list(session.read_axis_values_cached(table_id, "x", source="current")) if tbl.x_axis is not None else []
+                            if cmp_tbl.y_axis is not None:
+                                y_vals = list(cmp_sess.read_axis_values_cached(cmp_tbl.id, "y", source="current"))
+                                y_unit = cmp_sess.active_axis_scaling(cmp_tbl.id, "y").units
+                            else:
+                                y_vals = list(session.read_axis_values_cached(table_id, "y", source="current")) if tbl.y_axis is not None else []
+                        else:
+                            x_vals = list(session.read_axis_values_cached(table_id, "x", source="current")) if tbl.x_axis is not None else []
+                            y_vals = list(session.read_axis_values_cached(table_id, "y", source="current")) if tbl.y_axis is not None else []
+                    else:
+                        x_vals = list(session.read_axis_values_cached(table_id, "x", source=src)) if tbl.x_axis is not None else []
+                        y_vals = list(session.read_axis_values_cached(table_id, "y", source=src)) if tbl.y_axis is not None else []
                 except (IndexError, ValueError) as exc:
                     raise ValidationError(str(exc)) from exc
                 tbl_unit = (
@@ -1405,8 +1441,6 @@ def register_read_tools(
                     )
                     else ""
                 )
-                x_unit = session.active_axis_scaling(table_id, "x").units if tbl.x_axis is not None else ""
-                y_unit = session.active_axis_scaling(table_id, "y").units if tbl.y_axis is not None else ""
                 sliced = [
                     [
                         (

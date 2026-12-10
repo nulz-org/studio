@@ -434,6 +434,93 @@ class HitachiSh705xChecksumProvider:
         return recalculate_checksums(image, definition.checksum_layout)
 
 
+def _order_and_validate_domains(
+    layout_label: str,
+    domains: list[tuple[str, tuple[tuple[int, int], ...], int, int, frozenset[int], int]],
+) -> list[int]:
+    """Validate non-overlapping storage fields and topologically order checksum domains.
+
+    Each domain tuple is ``(key, fields, start, end_excl, excluded, word_width)`` where
+    ``fields`` is a tuple of ``(addr, width)`` byte ranges written by that domain.
+    If domain ``i`` writes any byte inside domain ``j``'s non-excluded coverage
+    (``i != j``), domain ``i`` must be computed before domain ``j``.
+    """
+    occupied: list[tuple[int, int, str]] = []
+    for key, fields, _start, _end_excl, _excl, _ww in domains:
+        for f_addr, f_width in fields:
+            f_end = f_addr + f_width
+            for prev_start, prev_end, prev_key in occupied:
+                if f_addr < prev_end and prev_start < f_end:
+                    raise ChecksumError(
+                        f"{layout_label}: overlapping checksum fields between "
+                        f"{prev_key} ({prev_start:#x}..{prev_end:#x}) and "
+                        f"{key} ({f_addr:#x}..{f_end:#x})"
+                    )
+            occupied.append((f_addr, f_end, key))
+
+    n = len(domains)
+    if n <= 1:
+        return list(range(n))
+
+    def _field_hits_coverage(
+        f_addr: int,
+        f_width: int,
+        start: int,
+        end_excl: int,
+        excluded: frozenset[int],
+        word_width: int,
+    ) -> bool:
+        f_end = f_addr + f_width
+        if f_end <= start or f_addr >= end_excl:
+            return False
+        first_word = start + ((max(f_addr, start) - start) // word_width) * word_width
+        last_byte = min(f_end, end_excl)
+        pos = first_word
+        while pos < last_byte:
+            if pos not in excluded:
+                return True
+            pos += word_width
+        return False
+
+    deps: list[set[int]] = [set() for _ in range(n)]  # j depends on i -> i before j
+    rev: list[set[int]] = [set() for _ in range(n)]
+    for i in range(n):
+        _ki, fields_i, _si, _ei, _exi, _wi = domains[i]
+        for j in range(n):
+            if i == j:
+                continue
+            _kj, _fj, start_j, end_j, excl_j, ww_j = domains[j]
+            if any(
+                _field_hits_coverage(fa, fw, start_j, end_j, excl_j, ww_j)
+                for fa, fw in fields_i
+            ):
+                deps[j].add(i)
+                rev[i].add(j)
+
+    # Kahn's topological sort with deterministic narrowest-range tie-breaker.
+    in_deg = [len(deps[i]) for i in range(n)]
+
+    def _tie_key(idx: int) -> tuple[int, int, int]:
+        return (domains[idx][3] - domains[idx][2], domains[idx][2], idx)
+
+    ready = sorted([i for i in range(n) if in_deg[i] == 0], key=_tie_key)
+    order: list[int] = []
+    while ready:
+        cur = ready.pop(0)
+        order.append(cur)
+        for nxt in rev[cur]:
+            in_deg[nxt] -= 1
+            if in_deg[nxt] == 0:
+                ready.append(nxt)
+        ready.sort(key=_tie_key)
+    if len(order) != n:
+        stuck = ", ".join(domains[i][0] for i in range(n) if in_deg[i] > 0)
+        raise ChecksumError(
+            f"{layout_label}: cyclic checksum domain dependency involving {stuck}"
+        )
+    return order
+
+
 class NissanXmlChecksumProvider:
     """RomRaider XML Nissan ``std``, ``alt``, and ``alt2`` 32-bit sum/XOR checksum provider."""
 
@@ -449,34 +536,48 @@ class NissanXmlChecksumProvider:
     )
     _TYPES: frozenset[str] = frozenset(aliases)
 
-    def _matching_entries(self, definition: RomDefinition) -> list[XmlChecksumDef]:
-        out: list[XmlChecksumDef] = []
+    def _matching_entries(
+        self, definition: RomDefinition
+    ) -> list[tuple[str, XmlChecksumDef]]:
+        mod = (definition.rom_id.checksum_module or "").strip().lower()
+        out: list[tuple[str, XmlChecksumDef]] = []
         for cs in definition.xml_checksums:
-            ctype = (cs.type or "").strip().lower()
-            if ctype in self._TYPES and cs.start is not None and cs.end is not None and cs.sum_loc is not None and cs.xor_loc is not None:
-                out.append(cs)
+            raw_type = (cs.type or "").strip().lower()
+            eff_type = raw_type if raw_type else (mod if mod in self._TYPES else "")
+            if (
+                eff_type in self._TYPES
+                and cs.start is not None
+                and cs.end is not None
+                and cs.sum_loc is not None
+                and cs.xor_loc is not None
+            ):
+                out.append((eff_type, cs))
         return out
 
     def can_handle(self, definition: RomDefinition) -> bool:
         if definition.checksum_layout is not None:
             return False
-        if self._matching_entries(definition):
-            return True
-        mod = (definition.rom_id.checksum_module or "").strip().lower()
-        return mod in self._TYPES and bool(definition.xml_checksums)
+        return bool(self._matching_entries(definition))
 
     def _ordered_domains(
         self, image: bytes | bytearray, definition: RomDefinition
-    ) -> list[tuple[str, str, int, int, int, int, frozenset[int]]]:
+    ) -> list[tuple[str, str, int, int, int, int | None, frozenset[int]]]:
+        """Return validated, topologically ordered domains.
+
+        Each tuple is ``(key, kind, start, end_excl, primary_loc, xor_loc_or_none, excluded)``.
+        ``kind`` is ``"runtime32"`` (32-bit SUM + XOR) or ``"sum16"`` (16-bit SUM).
+        """
         entries = self._matching_entries(definition)
         if not entries:
             raise ChecksumError(
                 f"{definition.rom_id.xmlid}: no valid Nissan XML <checksum> entries"
             )
         img_len = len(image)
-        domains: list[tuple[str, str, int, int, int, int, frozenset[int]]] = []
-        for idx, cs in enumerate(entries):
-            ctype = (cs.type or "std").strip().lower()
+        raw_domains: list[tuple[str, str, int, int, int, int | None, frozenset[int]]] = []
+        add_sh_sum16 = False
+        sum16_b_addr = 0x10000 if img_len == 0x80000 else 0x20000
+
+        for idx, (ctype, cs) in enumerate(entries):
             assert cs.start is not None and cs.end is not None
             assert cs.sum_loc is not None and cs.xor_loc is not None
             start = cs.start
@@ -501,42 +602,77 @@ class NissanXmlChecksumProvider:
                         f"{definition.rom_id.xmlid}: invalid skiploc={cs.skip_loc:#x}"
                     )
                 excl.add(cs.skip_loc)
-            if ctype in ("alt2", "nissan-alt2") and start == 0x8204 and start <= 0x20000 < end_excl:
-                excl.add(0x20000)
+            if ctype in ("alt2", "nissan-alt2") and start in (0x8200, 0x8204):
+                if start <= 0x8200 < end_excl:
+                    excl.add(0x8200)
+                if start <= sum16_b_addr < end_excl:
+                    excl.add(sum16_b_addr)
+                if img_len in (0x80000, 0x100000, 0x180000, 0x200000) and end_excl == img_len:
+                    add_sh_sum16 = True
             key = f"{ctype}_{idx}" if len(entries) > 1 else ctype
-            domains.append((key, ctype, start, end_excl, sum_loc, xor_loc, frozenset(excl)))
+            raw_domains.append((key, "runtime32", start, end_excl, sum_loc, xor_loc, frozenset(excl)))
 
-        # Compute narrower/alt inner regions before outer full-ROM std/alt2 regions.
-        domains.sort(key=lambda item: (item[3] - item[2], item[2]))
-        return domains
+        if add_sh_sum16 and sum16_b_addr + 2 <= img_len:
+            raw_domains.append(
+                ("sum16_a", "sum16", 0x8202, sum16_b_addr, 0x8200, None, frozenset())
+            )
+            raw_domains.append(
+                ("sum16_b", "sum16", sum16_b_addr + 2, img_len, sum16_b_addr, None, frozenset())
+            )
+
+        topo_specs: list[tuple[str, tuple[tuple[int, int], ...], int, int, frozenset[int], int]] = []
+        for key, kind, start, end_excl, loc1, loc2, excl in raw_domains:
+            if kind == "runtime32":
+                assert loc2 is not None
+                topo_specs.append((key, ((loc1, 4), (loc2, 4)), start, end_excl, excl, 4))
+            else:
+                topo_specs.append((key, ((loc1, 2),), start, end_excl, excl, 2))
+        order = _order_and_validate_domains(
+            f"{definition.rom_id.xmlid}:{self.provider_id}", topo_specs
+        )
+        return [raw_domains[i] for i in order]
 
     def verify(
         self, image: bytes | bytearray, definition: RomDefinition
     ) -> ChecksumReport:
         domains = self._ordered_domains(image, definition)
         statuses: list[ChecksumDomainStatus] = []
-        for key, _ctype, start, end_excl, sum_loc, xor_loc, excl in domains:
-            stored_sum = _read_u(image, sum_loc, 4)
-            stored_xor = _read_u(image, xor_loc, 4)
-            calc_xor, calc_sum = _calc_runtime32(image, start, end_excl, excl)
-            statuses.append(
-                ChecksumDomainStatus(
-                    key=f"{key}_sum",
-                    kind="runtime32_sum",
-                    field=sum_loc,
-                    stored=stored_sum,
-                    calculated=calc_sum,
+        for key, kind, start, end_excl, loc1, loc2, excl in domains:
+            if kind == "sum16":
+                stored = _read_u(image, loc1, 2)
+                calc = _calc_sum16(image, start, end_excl, excl)
+                statuses.append(
+                    ChecksumDomainStatus(
+                        key=key,
+                        kind="sum16",
+                        field=loc1,
+                        stored=stored,
+                        calculated=calc,
+                    )
                 )
-            )
-            statuses.append(
-                ChecksumDomainStatus(
-                    key=f"{key}_xor",
-                    kind="runtime32_xor",
-                    field=xor_loc,
-                    stored=stored_xor,
-                    calculated=calc_xor,
+            else:
+                assert loc2 is not None
+                stored_sum = _read_u(image, loc1, 4)
+                stored_xor = _read_u(image, loc2, 4)
+                calc_xor, calc_sum = _calc_runtime32(image, start, end_excl, excl)
+                statuses.append(
+                    ChecksumDomainStatus(
+                        key=f"{key}_sum",
+                        kind="runtime32_sum",
+                        field=loc1,
+                        stored=stored_sum,
+                        calculated=calc_sum,
+                    )
                 )
-            )
+                statuses.append(
+                    ChecksumDomainStatus(
+                        key=f"{key}_xor",
+                        kind="runtime32_xor",
+                        field=loc2,
+                        stored=stored_xor,
+                        calculated=calc_xor,
+                    )
+                )
         return ChecksumReport(
             layout_key=f"{definition.rom_id.xmlid}:{self.provider_id}",
             domains=tuple(statuses),
@@ -548,10 +684,15 @@ class NissanXmlChecksumProvider:
     ) -> bytes:
         data = bytearray(image)
         domains = self._ordered_domains(data, definition)
-        for _key, _ctype, start, end_excl, sum_loc, xor_loc, excl in domains:
-            calc_xor, calc_sum = _calc_runtime32(data, start, end_excl, excl)
-            _write_u(data, sum_loc, 4, calc_sum)
-            _write_u(data, xor_loc, 4, calc_xor)
+        for _key, kind, start, end_excl, loc1, loc2, excl in domains:
+            if kind == "sum16":
+                calc = _calc_sum16(data, start, end_excl, excl)
+                _write_u(data, loc1, 2, calc)
+            else:
+                assert loc2 is not None
+                calc_xor, calc_sum = _calc_runtime32(data, start, end_excl, excl)
+                _write_u(data, loc1, 4, calc_sum)
+                _write_u(data, loc2, 4, calc_xor)
         result = bytes(data)
         report = self.verify(result, definition)
         if not report.valid:
@@ -595,7 +736,7 @@ class Subaru32BitDensoChecksumProvider:
                     return True
         if mod in self._TYPES or has_sub_tag:
             fsize = int(definition.rom_id.file_size or 0)
-            return fsize == 0 or fsize >= 0x80000
+            return fsize in (0x80000, 0x100000)
         return False
 
     def _resolve_regions(
@@ -603,10 +744,10 @@ class Subaru32BitDensoChecksumProvider:
     ) -> list[tuple[str, int, int, int]]:
         img_len = len(image)
         regions: list[tuple[str, int, int, int]] = []
+        mod = (definition.rom_id.checksum_module or "").strip().lower()
         for idx, cs in enumerate(definition.xml_checksums):
             ctype = (cs.type or "").strip().lower()
-            mod = (definition.rom_id.checksum_module or "").strip().lower()
-            if ctype and ctype not in self._TYPES and mod not in self._TYPES:
+            if not (ctype in self._TYPES or (not ctype and mod in self._TYPES)):
                 continue
             extra = _xml_extra_map(cs)
             table_addr = _parse_opt_hex_int(extra.get("tableaddr") or extra.get("table_addr"))
@@ -633,7 +774,21 @@ class Subaru32BitDensoChecksumProvider:
             raise ChecksumError(
                 f"{definition.rom_id.xmlid}: no Subaru 32-bit Denso checksum regions found"
             )
-        return regions
+        topo_specs = [
+            (
+                key,
+                ((sum_loc, 4),),
+                start,
+                end_excl,
+                frozenset({sum_loc}) if start <= sum_loc < end_excl else frozenset(),
+                4,
+            )
+            for key, start, end_excl, sum_loc in regions
+        ]
+        order = _order_and_validate_domains(
+            f"{definition.rom_id.xmlid}:{self.provider_id}", topo_specs
+        )
+        return [regions[i] for i in order]
 
     @staticmethod
     def _read_descriptor_table(
@@ -717,13 +872,17 @@ class Subaru16BitChecksumProvider:
     def can_handle(self, definition: RomDefinition) -> bool:
         if definition.checksum_layout is not None:
             return False
-        if any((cs.type or "").strip().lower() in self._TYPES for cs in definition.xml_checksums):
-            return True
         mod = (definition.rom_id.checksum_module or "").strip().lower()
-        return mod in self._TYPES and any(
-            cs.start is not None and cs.end is not None and cs.sum_loc is not None
-            for cs in definition.xml_checksums
-        )
+        for cs in definition.xml_checksums:
+            ctype = (cs.type or "").strip().lower()
+            if (
+                (ctype in self._TYPES or (not ctype and mod in self._TYPES))
+                and cs.start is not None
+                and cs.end is not None
+                and cs.sum_loc is not None
+            ):
+                return True
+        return False
 
     def _resolve_regions(
         self, image: bytes | bytearray, definition: RomDefinition
@@ -733,7 +892,7 @@ class Subaru16BitChecksumProvider:
         mod = (definition.rom_id.checksum_module or "").strip().lower()
         for idx, cs in enumerate(definition.xml_checksums):
             ctype = (cs.type or "").strip().lower()
-            if ctype and ctype not in self._TYPES and mod not in self._TYPES:
+            if not (ctype in self._TYPES or (not ctype and mod in self._TYPES)):
                 continue
             if cs.start is not None and cs.end is not None and cs.sum_loc is not None:
                 end_excl = _normalize_xml_end(cs.start, cs.end, 2, img_len)
@@ -746,7 +905,21 @@ class Subaru16BitChecksumProvider:
             raise ChecksumError(
                 f"{definition.rom_id.xmlid}: no Subaru 16-bit checksum regions defined"
             )
-        return regions
+        topo_specs = [
+            (
+                key,
+                ((sum_loc, 2),),
+                start,
+                end_excl,
+                frozenset({sum_loc}) if start <= sum_loc < end_excl else frozenset(),
+                2,
+            )
+            for key, start, end_excl, sum_loc in regions
+        ]
+        order = _order_and_validate_domains(
+            f"{definition.rom_id.xmlid}:{self.provider_id}", topo_specs
+        )
+        return [regions[i] for i in order]
 
     @staticmethod
     def _calc_subaru16(

@@ -2526,6 +2526,325 @@ class TestStep0A2MultiRomAndChecksums(unittest.TestCase):
             self.assertFalse(sess_a.has_compare)
             self.assertEqual(len(mgr), 1)
 
+    def test_step0a2_adversarial_hardening(self) -> None:
+        """Regression suite for all engine, checksum, ops, and session-manager hardening fixes."""
+        import os
+        import stat
+        import struct
+        from tools.can_dashboard.rom.checksums import (
+            ChecksumError,
+            NissanXmlChecksumProvider,
+            recalculate_rom_definition_checksums,
+            resolve_checksum_provider,
+            verify_rom_definition_checksums,
+        )
+        from tools.can_dashboard.rom.defs import XmlChecksumDef
+        from tools.can_dashboard.rom.manager import RomSessionManager, copy_table_between_sessions
+        from tools.can_dashboard.rom.ops import compute_diff_summary, compute_view_matrix
+
+        # 1. Real JK03A/JK08A Nissan alt2 recalculation also updates sum16_a/sum16_b (matches HitachiSh705x).
+        jk08a_path = Path("rom-images/23710-JK08A/23710-JK08A.bin")
+        if jk08a_path.is_file():
+            raw_jk = bytearray(jk08a_path.read_bytes())
+            raw_jk[0x9000] ^= 0x03  # mutate calibration byte inside sum16_a & runtime_a
+            xml_jk_def = RomDefinition(
+                rom_id=RomIdDef("JK08A_XML", 0, "JK08A", file_size=len(raw_jk)),
+                checksum_layout=None,
+                tables=(),
+                xml_checksums=(
+                    XmlChecksumDef(type="alt", start=0x2040C, end=0x2259A, sum_loc=0x20404, xor_loc=0x20408),
+                    XmlChecksumDef(type="alt2", start=0x8204, end=0xFFFFF, sum_loc=0x96DC, xor_loc=0x96D4),
+                ),
+            )
+            recalced = recalculate_rom_definition_checksums(bytes(raw_jk), xml_jk_def)
+            rep = verify_rom_definition_checksums(recalced, xml_jk_def)
+            self.assertIsNotNone(rep)
+            assert rep is not None
+            self.assertTrue(rep.valid)
+            dom_keys = {d.key for d in rep.domains}
+            self.assertIn("sum16_a", dom_keys)
+            self.assertIn("sum16_b", dom_keys)
+            # Verify against authoritative Hitachi layout from default pack.
+            pack_path = default_definition_pack_path()
+            if pack_path is not None:
+                pack = load_definition_pack(pack_path)
+                jk_def = pack.by_xmlid("JK08A")
+                if jk_def is not None and jk_def.checksum_layout is not None:
+                    auth_rep = verify_rom_definition_checksums(recalced, jk_def)
+                    self.assertIsNotNone(auth_rep)
+                    assert auth_rep is not None
+                    self.assertTrue(auth_rep.valid)
+
+        # 2. 512KB SH7055 alt2 excludes 0x10000 and updates sum16_a/sum16_b.
+        sh7055_def = RomDefinition(
+            rom_id=RomIdDef("EM62B", 0, "EM62B", file_size=0x80000),
+            checksum_layout=None,
+            tables=(),
+            xml_checksums=(
+                XmlChecksumDef(type="alt2", start=0x8200, end=0x7FFFF, sum_loc=0x96DC, xor_loc=0x96D4),
+            ),
+        )
+        b512 = bytearray(0x80000)
+        struct.pack_into(">I", b512, 0x9000, 0x12345678)
+        b512_fixed = recalculate_rom_definition_checksums(bytes(b512), sh7055_def)
+        rep512 = verify_rom_definition_checksums(b512_fixed, sh7055_def)
+        self.assertIsNotNone(rep512)
+        assert rep512 is not None
+        self.assertTrue(rep512.valid)
+        self.assertIn("sum16_b", {d.key for d in rep512.domains})
+
+        # 3. can_handle consistency & foreign-tag filter & topological ordering + overlap detection.
+        bad_nissan = RomDefinition(
+            rom_id=RomIdDef("BN", 0, "BN", file_size=0x40, checksum_module="std"),
+            checksum_layout=None,
+            tables=(),
+            xml_checksums=(XmlChecksumDef(type="", start=0, end=0x3F, sum_loc=0x30, xor_loc=None),),
+        )
+        self.assertIsNone(resolve_checksum_provider(bad_nissan))
+        # Foreign tag under subarudbw must NOT be hijacked by Subaru32BitDenso.
+        foreign_sub = RomDefinition(
+            rom_id=RomIdDef("FSUB", 0, "FSUB", file_size=0x40, checksum_module="subarudbw"),
+            checksum_layout=None,
+            tables=(),
+            xml_checksums=(
+                XmlChecksumDef(type="foreign-algo", start=0x00, end=0x1F, sum_loc=0x1C),
+                XmlChecksumDef(type="subarudbw", start=0x20, end=0x3F, sum_loc=0x3C),
+            ),
+        )
+        fbuf = bytearray(0x40)
+        struct.pack_into(">I", fbuf, 0x1C, 0xCAFEBABE)
+        f_out = recalculate_rom_definition_checksums(bytes(fbuf), foreign_sub)
+        self.assertEqual(struct.unpack_from(">I", f_out, 0x1C)[0], 0xCAFEBABE)
+
+        # Nested outer-first Subaru 32-bit regions must topologically sort inner before outer.
+        nested_sub = RomDefinition(
+            rom_id=RomIdDef("NSUB", 0, "NSUB", file_size=0x80),
+            checksum_layout=None,
+            tables=(),
+            xml_checksums=(
+                XmlChecksumDef(type="subarudbw", start=0x00, end=0x7F, sum_loc=0x48),
+                XmlChecksumDef(type="subarudbw", start=0x20, end=0x3F, sum_loc=0x54),
+            ),
+        )
+        nbuf = bytearray(0x80)
+        struct.pack_into(">I", nbuf, 0x24, 0x11223344)
+        nfixed = recalculate_rom_definition_checksums(bytes(nbuf), nested_sub)
+        nrep = verify_rom_definition_checksums(nfixed, nested_sub)
+        self.assertIsNotNone(nrep)
+        assert nrep is not None
+        self.assertTrue(nrep.valid)
+
+        # Overlapping storage fields must raise ChecksumError.
+        overlap_sub = RomDefinition(
+            rom_id=RomIdDef("OSUB", 0, "OSUB", file_size=0x40),
+            checksum_layout=None,
+            tables=(),
+            xml_checksums=(
+                XmlChecksumDef(type="subarudbw", start=0x00, end=0x1F, sum_loc=0x1C),
+                XmlChecksumDef(type="subarudbw", start=0x20, end=0x3F, sum_loc=0x1C),
+            ),
+        )
+        with self.assertRaises(ChecksumError):
+            verify_rom_definition_checksums(bytes(0x40), overlap_sub)
+
+        # 4. save() syncs recalculated checksums into working + preserves permissions & symlinks.
+        cs_def = RomDefinition(
+            rom_id=RomIdDef("SAV1", 0, "SAV1", file_size=0x40),
+            checksum_layout=None,
+            tables=(
+                TableDef(
+                    id="t1", type="1D", name="Scalar", category="Main", description="",
+                    address=0x10, storage_type="uint8", endian="big", size_x=1, size_y=1,
+                    scaling=ScalingDef(name="raw", units="deg", expression="x", to_raw="x"),
+                ),
+            ),
+            xml_checksums=(XmlChecksumDef(type="std", start=0x00, end=0x3F, sum_loc=0x30, xor_loc=0x34),),
+        )
+        init_cs = recalculate_rom_definition_checksums(b"SAV1" + bytes(0x3C), cs_def)
+        with tempfile.TemporaryDirectory() as td:
+            real_f = Path(td) / "target.bin"
+            real_f.write_bytes(init_cs)
+            os.chmod(real_f, 0o644)
+            sym_f = Path(td) / "link.bin"
+            sym_f.symlink_to(real_f)
+
+            s_save = RomSession(cs_def, init_cs, source_path=sym_f)
+            s_save.write_table_cells("t1", {(0, 0): 42.0})
+            self.assertFalse(s_save.verify_checksums().valid)  # type: ignore[union-attr]
+            s_save.save()
+            self.assertTrue(sym_f.is_symlink())
+            self.assertEqual(stat.S_IMODE(real_f.stat().st_mode), 0o644)
+            self.assertEqual(bytes(s_save.working), real_f.read_bytes())
+            self.assertTrue(s_save.verify_checksums().valid)  # type: ignore[union-attr]
+            self.assertFalse(s_save.is_dirty)
+            s_save.undo()
+            self.assertTrue(s_save.is_dirty)
+            s_save.redo()
+            self.assertFalse(s_save.is_dirty)
+            self.assertTrue(s_save.verify_checksums().valid)  # type: ignore[union-attr]
+
+        # 5. Cross-ROM unit alignment, mismatch rejection, atomic undo, duplicate names, bloblist, NaN diff, rename_session.
+        sc_kpa = ScalingDef(name="kpa", units="kPa", expression="x", to_raw="x")
+        sc_psi = ScalingDef(name="psi", units="psi", expression="x*0.145038", to_raw="x/0.145038")
+        sc_deg = ScalingDef(name="deg", units="deg", expression="x", to_raw="x")
+        sc_inv = ScalingDef(name="inv", units="ms", expression="1000/x", to_raw="1000/x")
+
+        d_u1 = RomDefinition(
+            rom_id=RomIdDef("U1", 0, "U1", file_size=0x80),
+            checksum_layout=None,
+            tables=(
+                TableDef(
+                    id="boost_u1", type="1D", name="Boost", category="Turbo", description="",
+                    address=0x10, storage_type="uint8", endian="big", size_x=1, size_y=1,
+                    scaling=sc_kpa, scalings=(sc_kpa, sc_psi),
+                ),
+                TableDef(
+                    id="bank1", type="1D", name="Cam Map", category="VTC", description="",
+                    address=0x14, storage_type="uint8", endian="big", size_x=1, size_y=1, scaling=sc_deg,
+                ),
+                TableDef(
+                    id="bank2", type="1D", name="Cam Map", category="VTC", description="",
+                    address=0x18, storage_type="uint8", endian="big", size_x=1, size_y=1, scaling=sc_deg,
+                ),
+                TableDef(
+                    id="blob1", type="1D", name="Blob", category="Raw", description="",
+                    address=0x20, storage_type="bloblist", endian="big", size_x=1, size_y=1,
+                ),
+                TableDef(
+                    id="nan_t", type="1D", name="InvMap", category="Fuel", description="",
+                    address=0x24, storage_type="uint8", endian="big", size_x=1, size_y=1, scaling=sc_inv,
+                ),
+                TableDef(
+                    id="bw_u1", type="BitwiseSwitch", name="Flags", category="DTC", description="",
+                    address=0x28, storage_type="uint8", endian="big", size_x=1, size_y=1,
+                    bits=(BitDef("P0420", 0), BitDef("P0430", 1)),
+                ),
+                TableDef(
+                    id="t2d_u1", type="2D", name="Curve", category="Idle", description="",
+                    address=0x30, storage_type="uint8", endian="big", size_x=2, size_y=1,
+                    scaling=sc_deg,
+                    x_axis=AxisDef(
+                        kind="rom", name="X", length=2, address=0x34,
+                        storage_type="uint8", endian="big", scaling=sc_deg, static_values=(), scalings=(sc_deg,),
+                    ),
+                ),
+            ),
+        )
+        d_u2 = RomDefinition(
+            rom_id=RomIdDef("U2", 0, "U2", file_size=0x80),
+            checksum_layout=None,
+            tables=(
+                TableDef(
+                    id="boost_u2", type="1D", name="Boost", category="Turbo", description="",
+                    address=0x10, storage_type="uint8", endian="big", size_x=1, size_y=1,
+                    scaling=sc_kpa, scalings=(sc_kpa, sc_psi),
+                ),
+                TableDef(
+                    id="bank1", type="1D", name="Cam Map", category="VTC", description="",
+                    address=0x14, storage_type="uint8", endian="big", size_x=1, size_y=1, scaling=sc_deg,
+                ),
+                TableDef(
+                    id="bank2", type="1D", name="Cam Map", category="VTC", description="",
+                    address=0x18, storage_type="uint8", endian="big", size_x=1, size_y=1, scaling=sc_deg,
+                ),
+                TableDef(
+                    id="nan_t2", type="1D", name="InvMap", category="Fuel", description="",
+                    address=0x24, storage_type="uint8", endian="big", size_x=1, size_y=1, scaling=sc_inv,
+                ),
+                TableDef(
+                    id="bw_u2", type="BitwiseSwitch", name="Flags", category="DTC", description="",
+                    address=0x28, storage_type="uint8", endian="big", size_x=1, size_y=1,
+                    bits=(BitDef("p0420", 0), BitDef("p0430", 1)),
+                ),
+                TableDef(
+                    id="t2d_u2", type="2D", name="Curve", category="Idle", description="",
+                    address=0x30, storage_type="uint8", endian="big", size_x=2, size_y=1,
+                    scaling=sc_deg,
+                    x_axis=AxisDef(
+                        kind="rom", name="X", length=2, address=0x34,
+                        storage_type="uint8", endian="big", scaling=sc_deg, static_values=(), scalings=(sc_deg,),
+                    ),
+                ),
+            ),
+        )
+        bu1 = bytearray(0x80)
+        bu1[0x10] = 100
+        bu1[0x14] = 10
+        bu1[0x18] = 20
+        bu1[0x24] = 10   # 1000/10 = 100.0
+        bu1[0x28] = 0x00
+        bu1[0x30:0x32] = bytes([5, 6])
+        bu1[0x34:0x36] = bytes([10, 20])
+        bu2 = bytearray(bu1)
+        bu2[0x14] = 15
+        bu2[0x18] = 35   # Bank 2 differs by +15
+        bu2[0x24] = 0    # 1000/0 -> NaN!
+        bu2[0x28] = 0x03 # Both bits ON (lowercase names in U2)
+        bu2[0x30:0x32] = bytes([7, 8])
+        bu2[0x34:0x36] = bytes([15, 25])
+
+        su1 = RomSession(d_u1, bytes(bu1))
+        su2 = RomSession(d_u2, bytes(bu2))
+        mgr = RomSessionManager()
+        id1 = mgr.open_session(su1, label="u1.bin")
+        id2 = mgr.open_session(su2, label="u2.bin")
+        mgr.set_compare_session(id1, id2)
+
+        # rename_session("") falls back to xmlid and updates compare_label on peer.
+        self.assertEqual(mgr.rename_session(id2, "   "), "U2")
+        self.assertIn("U2", su1.compare_label)
+
+        # Unit alignment: U1 in psi vs U2 in kPa -> physically identical (delta == 0, copy preserves 100 kPa).
+        su1.set_table_scaling("boost_u1", "psi")
+        self.assertAlmostEqual(compute_view_matrix(su1, "boost_u1", "delta")[0][0], 0.0, places=4)  # type: ignore[arg-type]
+        copy_table_between_sessions(su2, "boost_u2", su1, "boost_u1")
+        self.assertEqual(su1.working[0x10], 100)
+
+        # Raw vs engineering unit mismatch: rejected on copy, None on delta.
+        su1.set_table_scaling("boost_u1", "raw")
+        with self.assertRaises(ValueError):
+            copy_table_between_sessions(su2, "boost_u2", su1, "boost_u1")
+        self.assertEqual(compute_view_matrix(su1, "boost_u1", "delta"), [[None]])
+        su1.set_table_scaling("boost_u1", 0)
+
+        # Duplicate table names match by ID first (bank2 -> bank2, not bank1).
+        self.assertEqual(compute_view_matrix(su1, "bank2", "compare"), [[35.0]])
+
+        # Bloblist in primary does not crash compute_view_matrix.
+        self.assertEqual(compute_view_matrix(su1, "blob1", "compare"), [[None]])
+
+        # NaN vs finite and case-insensitive BitwiseSwitch detected in cross-ROM diff.
+        diffs = {d.table_id: d for d in compute_diff_summary(su1, against="compare")}
+        self.assertIn("nan_t", diffs)
+        self.assertIn("bw_u1", diffs)
+        self.assertEqual(diffs["bw_u1"].changed_cells, 2)
+
+        # Atomic single-Undo copy for BitwiseSwitch (2 bits) and 2D table + X axis.
+        d_before_bw = su1.undo_depth
+        copy_table_between_sessions(su2, "bw_u2", su1, "bw_u1")
+        self.assertEqual(su1.undo_depth, d_before_bw + 1)
+        su1.undo()
+        self.assertEqual(su1.working[0x28], 0x00)
+
+        d_before_2d = su1.undo_depth
+        copy_table_between_sessions(su2, "t2d_u2", su1, "t2d_u1", copy_axes=True)
+        self.assertEqual(su1.undo_depth, d_before_2d + 1)
+        self.assertEqual(list(su1.working[0x30:0x32]), [7, 8])
+        self.assertEqual(list(su1.working[0x34:0x36]), [15, 25])
+        su1.undo()
+        self.assertEqual(list(su1.working[0x30:0x32]), [5, 6])
+        self.assertEqual(list(su1.working[0x34:0x36]), [10, 20])
+
+        # set_compare_session(None) clears compare cleanly; close_session does not wipe unrelated file compare.
+        su1.compare_bytes = bytes(bu2)
+        su1.compare_session = None
+        su1.compare_label = "file.bin"
+        mgr.close_session(id2)
+        self.assertIsNotNone(su1.compare_bytes)
+        su1.set_compare_session(None)
+        self.assertFalse(su1.has_compare)
+        self.assertIsNone(su1.compare_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -611,6 +611,7 @@ class RomDiffSummaryDialog(QDialog):
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.cellDoubleClicked.connect(self._jump_selected)
+        self.table.currentCellChanged.connect(lambda *_a: self._sync_revert_buttons())
         root.addWidget(self.table, 1)
 
         actions = QHBoxLayout()
@@ -663,7 +664,13 @@ class RomDiffSummaryDialog(QDialog):
             1 for cnt in self._session.modified_table_counts().values() if cnt > 0
         )
         self.revert_all_btn.setEnabled(stock_mod_tables > 0)
-        self.revert_table_btn.setEnabled(stock_mod_tables > 0)
+        self._sync_revert_buttons()
+
+    def _sync_revert_buttons(self) -> None:
+        item = self._selected_summary()
+        self.revert_table_btn.setEnabled(
+            item is not None and self._session.is_table_modified(item.table_id)
+        )
 
     def _selected_summary(self) -> TableDiffSummary | None:
         row = self.table.currentRow()
@@ -692,16 +699,15 @@ class RomDiffSummaryDialog(QDialog):
         )
         if stock_mod_tables == 0:
             return
-        if stock_mod_tables > 1:
-            ans = QMessageBox.question(
-                self,
-                "Revert All Tables",
-                f"Revert all {stock_mod_tables} modified table(s) to stock?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if ans != QMessageBox.StandardButton.Yes:
-                return
+        ans = QMessageBox.question(
+            self,
+            "Revert All Tables",
+            f"Revert all {stock_mod_tables} modified table(s) to stock?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
         if self._session.revert_all():
             if self._on_changed is not None:
                 self._on_changed()
@@ -812,6 +818,12 @@ class RomInfoDialog(QDialog):
         self._populate_mirrors()
         self._populate_checksums(recalculated=False)
 
+    @staticmethod
+    def _set_label_role(label: QLabel, role: str) -> None:
+        label.setProperty("role", role)
+        label.style().unpolish(label)
+        label.style().polish(label)
+
     def _populate_mirrors(self) -> None:
         if self.mirror_table is None or self.mirror_status is None:
             return
@@ -864,12 +876,12 @@ class RomInfoDialog(QDialog):
             self.mirror_status.setText(
                 f"WARNING: {len(mismatches)} mirrored region(s) differ from primary."
             )
-            self.mirror_status.setProperty("role", "warn")
+            self._set_label_role(self.mirror_status, "warn")
         else:
             self.mirror_status.setText(
                 f"All {len(rows)} synchronized mirror region(s) match primary."
             )
-            self.mirror_status.setProperty("role", "")
+            self._set_label_role(self.mirror_status, "")
         if self.resync_mirrors_btn is not None:
             self.resync_mirrors_btn.setEnabled(bool(mismatches))
 
@@ -886,7 +898,7 @@ class RomInfoDialog(QDialog):
             xml_cs = self._session.definition.xml_checksums
             cs_mod = self._session.definition.rom_id.checksum_module
             self.verify_btn.setEnabled(False)
-            self.cs_status.setProperty("role", "warn")
+            self._set_label_role(self.cs_status, "warn")
             if xml_cs or cs_mod:
                 mod_note = f"module={cs_mod}" if cs_mod else "XML checksum rules"
                 self.cs_status.setText(
@@ -930,7 +942,7 @@ class RomInfoDialog(QDialog):
             )
             self.cs_table.setRowCount(0)
             return
-        self.cs_status.setProperty("role", "")
+        self._set_label_role(self.cs_status, "")
         self.cs_table.setHorizontalHeaderLabels(
             ["Domain", "Field", "Stored", "Calculated", "Status"]
         )
@@ -949,6 +961,7 @@ class RomInfoDialog(QDialog):
         except ChecksumError as exc:
             mod = self._session.definition.rom_id.checksum_module.strip()
             mod_tag = f"{provider.provider_id} / {mod}" if (mod and mod != provider.provider_id) else provider.provider_id
+            self._set_label_role(self.cs_status, "error")
             self.cs_status.setText(f"Checksum verification error ({mod_tag}): {exc}")
             self.cs_table.setRowCount(0)
             if hasattr(self, "verify_btn"):
@@ -1328,31 +1341,38 @@ class TablePropertiesDialog(QDialog):
             if flag
         ]
         meta_form.addRow("Layout Flags:", QLabel(", ".join(flags) if flags else "none"))
-        active_sc = session.active_scaling(tbl.id)
-        meta_form.addRow(
-            "Active Scaling:",
-            QLabel(
-                f"{active_sc.units or 'raw'} · expr={active_sc.expression!r} · "
-                f"to_raw={active_sc.to_raw!r} · fmt={active_sc.format!r} · "
-                f"{'writable' if active_sc.is_writable else 'read-only'}"
-            ),
-        )
-        if len(tbl.available_scalings) > 1:
-            sc_list = ", ".join(
-                f"{s.units or s.name or 'raw'} ({s.expression})"
-                for s in tbl.available_scalings
+        if tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist":
+            meta_form.addRow(
+                "Encoding:",
+                QLabel(f"{tbl.type} ({tbl.storage_type})"),
             )
-            meta_form.addRow("Available Scalings:", QLabel(sc_list))
-        for ax_label, ax in (("X Axis", tbl.x_axis), ("Y Axis", tbl.y_axis)):
+        else:
+            active_sc = session.active_scaling(tbl.id)
+            meta_form.addRow(
+                "Active Scaling:",
+                QLabel(
+                    f"{active_sc.units or 'raw'} · expr={active_sc.expression!r} · "
+                    f"to_raw={active_sc.to_raw!r} · fmt={active_sc.format!r} · "
+                    f"{'writable' if active_sc.is_writable else 'read-only'}"
+                ),
+            )
+            if len(tbl.available_scalings) > 1:
+                sc_list = ", ".join(
+                    f"{s.units or s.name or 'raw'} ({s.expression})"
+                    for s in tbl.available_scalings
+                )
+                meta_form.addRow("Available Scalings:", QLabel(sc_list))
+        for ax_key, ax_label, ax in (("x", "X Axis", tbl.x_axis), ("y", "Y Axis", tbl.y_axis)):
             if ax is None:
                 continue
+            ax_sc = session.active_axis_scaling(tbl.id, ax_key)  # type: ignore[arg-type]
             if ax.kind == "rom" and ax.address is not None:
                 ax_info = (
                     f"{ax.name} @ 0x{ax.address:06X} ({ax.storage_type} {ax.endian}, "
-                    f"len={ax.length}, units={ax.scaling.units or 'raw'})"
+                    f"len={ax.length}, units={ax_sc.units or 'raw'})"
                 )
             else:
-                ax_info = f"{ax.name} (static, len={ax.length}, units={ax.scaling.units or 'raw'})"
+                ax_info = f"{ax.name} (static, len={ax.length}, units={ax_sc.units or 'raw'})"
             meta_form.addRow(f"{ax_label}:", QLabel(ax_info))
         if tbl.description:
             desc = QLabel(tbl.description)
@@ -1368,17 +1388,6 @@ class TablePropertiesDialog(QDialog):
         bar = QHBoxLayout()
         bar.addWidget(QLabel("Region:"))
         self.region_combo = QComboBox(hex_tab)
-        self.region_combo.addItem(
-            f"Table @ 0x{tbl.address:06X} ({tbl.byte_length}B)", "table"
-        )
-        if tbl.x_axis is not None and tbl.x_axis.kind == "rom" and tbl.x_axis.address is not None:
-            self.region_combo.addItem(
-                f"X Axis @ 0x{tbl.x_axis.address:06X} ({tbl.x_axis.byte_length}B)", "x_axis"
-            )
-        if tbl.y_axis is not None and tbl.y_axis.kind == "rom" and tbl.y_axis.address is not None:
-            self.region_combo.addItem(
-                f"Y Axis @ 0x{tbl.y_axis.address:06X} ({tbl.y_axis.byte_length}B)", "y_axis"
-            )
         self.region_combo.currentIndexChanged.connect(self._refresh_hex)
         bar.addWidget(self.region_combo, 1)
 
@@ -1388,7 +1397,7 @@ class TablePropertiesDialog(QDialog):
         if session.has_compare:
             cmp_lbl = session.compare_label or "Compare ROM"
             self.source_combo.addItem(f"Compare ({cmp_lbl})", "compare")
-        self.source_combo.currentIndexChanged.connect(self._refresh_hex)
+        self.source_combo.currentIndexChanged.connect(self._on_source_changed)
         bar.addWidget(self.source_combo)
         hex_layout.addLayout(bar)
 
@@ -1405,12 +1414,57 @@ class TablePropertiesDialog(QDialog):
         btns.accepted.connect(self.accept)
         root.addWidget(btns)
 
+        self._rebuild_region_combo()
+        self._refresh_hex()
+
+    _MAX_RAW_HEX_BYTES = 16384
+
+    def _active_hex_table(self) -> tuple[RomSession | None, TableDef | None]:
+        source = self.source_combo.currentData() or "current"
+        if source == "compare" and self._session.compare_session is not None:
+            matched = self._session.find_compare_table(self._tbl.id)
+            if matched is None:
+                return (self._session.compare_session, None)
+            return matched
+        return (self._session, self._tbl)
+
+    def _rebuild_region_combo(self) -> None:
+        prev_region = self.region_combo.currentData() or "table"
+        _sess, tbl = self._active_hex_table()
+        self.region_combo.blockSignals(True)
+        try:
+            self.region_combo.clear()
+            if tbl is not None:
+                self.region_combo.addItem(
+                    f"Table @ 0x{tbl.address:06X} ({tbl.byte_length}B)", "table"
+                )
+                if tbl.x_axis is not None and tbl.x_axis.kind == "rom" and tbl.x_axis.address is not None:
+                    self.region_combo.addItem(
+                        f"X Axis @ 0x{tbl.x_axis.address:06X} ({tbl.x_axis.byte_length}B)", "x_axis"
+                    )
+                if tbl.y_axis is not None and tbl.y_axis.kind == "rom" and tbl.y_axis.address is not None:
+                    self.region_combo.addItem(
+                        f"Y Axis @ 0x{tbl.y_axis.address:06X} ({tbl.y_axis.byte_length}B)", "y_axis"
+                    )
+                idx = self.region_combo.findData(prev_region)
+                self.region_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            self.region_combo.blockSignals(False)
+
+    def _on_source_changed(self) -> None:
+        self._rebuild_region_combo()
         self._refresh_hex()
 
     def _refresh_hex(self) -> None:
         region = self.region_combo.currentData() or "table"
         source = self.source_combo.currentData() or "current"
-        tbl = self._tbl
+        sess, tbl = self._active_hex_table()
+        if tbl is None:
+            rid = sess.definition.rom_id.xmlid if sess is not None else "Compare ROM"
+            self.hex_view.setPlainText(
+                f"Table {self._tbl.name!r} has no name-matched counterpart in compare ROM {rid}."
+            )
+            return
         if region == "x_axis" and tbl.x_axis is not None and tbl.x_axis.address is not None:
             addr = tbl.x_axis.address
             length = tbl.x_axis.byte_length
@@ -1422,34 +1476,8 @@ class TablePropertiesDialog(QDialog):
             length = tbl.byte_length
         try:
             if source == "compare" and self._session.compare_session is not None:
-                matched = self._session.find_compare_table(tbl.id)
-                if matched is None:
-                    self.hex_view.setPlainText(
-                        f"Table {tbl.name!r} has no name-matched counterpart in compare ROM "
-                        f"{self._session.compare_session.definition.rom_id.xmlid}."
-                    )
-                    return
-                cmp_sess, cmp_tbl = matched
-                if region == "x_axis":
-                    if cmp_tbl.x_axis is None or cmp_tbl.x_axis.address is None:
-                        self.hex_view.setPlainText(
-                            f"Compare table {cmp_tbl.name!r} has no ROM-backed X axis."
-                        )
-                        return
-                    addr = cmp_tbl.x_axis.address
-                    length = cmp_tbl.x_axis.byte_length
-                elif region == "y_axis":
-                    if cmp_tbl.y_axis is None or cmp_tbl.y_axis.address is None:
-                        self.hex_view.setPlainText(
-                            f"Compare table {cmp_tbl.name!r} has no ROM-backed Y axis."
-                        )
-                        return
-                    addr = cmp_tbl.y_axis.address
-                    length = cmp_tbl.y_axis.byte_length
-                else:
-                    addr = cmp_tbl.address
-                    length = cmp_tbl.byte_length
-                buf = cmp_sess.working
+                assert sess is not None
+                buf = sess.working
             else:
                 buf = self._session._buffer(source)  # type: ignore[arg-type]
             if addr < 0 or addr + length > len(buf):
@@ -1457,12 +1485,17 @@ class TablePropertiesDialog(QDialog):
                     f"Range [0x{addr:06X}, 0x{addr + length:06X}) out of bounds for buffer of {len(buf)} bytes."
                 )
                 return
-            data = bytes(buf[addr : addr + length])
+            truncated = max(0, length - self._MAX_RAW_HEX_BYTES)
+            show_len = min(length, self._MAX_RAW_HEX_BYTES)
+            data = bytes(buf[addr : addr + show_len])
             stock = (
-                bytes(self._session.stock_bytes[addr : addr + length])
-                if source == "current" and addr + length <= len(self._session.stock_bytes)
+                bytes(self._session.stock_bytes[addr : addr + show_len])
+                if source == "current" and addr + show_len <= len(self._session.stock_bytes)
                 else None
             )
-            self.hex_view.setPlainText(format_hex_dump(addr, data, stock=stock))
+            text = format_hex_dump(addr, data, stock=stock)
+            if truncated > 0:
+                text += f"\n... truncated {truncated} remaining byte(s) (showing first {show_len} of {length} bytes)"
+            self.hex_view.setPlainText(text)
         except (ValueError, IndexError) as exc:
             self.hex_view.setPlainText(f"Unable to read raw bytes: {exc}")

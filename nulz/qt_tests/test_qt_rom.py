@@ -1017,8 +1017,40 @@ def test_qt_step0a2_multi_rom_ux_parity(qt_app, tmp_path, monkeypatch):
         cmp_src_idx = prop_dlg.source_combo.findData("compare")
         assert cmp_src_idx >= 0
         prop_dlg.source_combo.setCurrentIndex(cmp_src_idx)
+        assert "0x000040" in prop_dlg.region_combo.currentText()
         assert "000040" in prop_dlg.hex_view.toPlainText()
         prop_dlg.close()
+
+        # RomDiffSummaryDialog disables Revert Table on unmodified rows in Compare mode.
+        diff_dlg2 = RomDiffSummaryDialog(sess_a, parent=window)
+        diff_dlg2.against_combo.setCurrentIndex(1)
+        idle_row = next(
+            (i for i, r in enumerate(diff_dlg2._rows) if r.table_id == idle_a.id),
+            -1,
+        )
+        assert idle_row >= 0
+        diff_dlg2.table.setCurrentCell(idle_row, 0)
+        assert not diff_dlg2.revert_table_btn.isEnabled()
+        diff_dlg2.close()
+
+        # QtWorkbenchBridge.open_rom reuses existing open session for same path (no unbounded accumulation).
+        from tools.can_dashboard.qt_ui.agent.qt_bridge import QtWorkbenchBridge
+
+        qbridge = QtWorkbenchBridge(window)
+        qbridge.open_rom(bin_a)
+        qbridge.open_rom(bin_a)
+        assert len(plugin.session_manager) == 2
+
+        # RomParamsWidgetCard clears active inspector when filter matches nothing.
+        sp_empty = plugin.open_params_widget(force_new=True)
+        assert sp_empty is not None
+        qt_app.processEvents()
+        cp_empty = window.workspace_area.canvas._cards[sp_empty.id]
+        assert isinstance(cp_empty, RomParamsWidgetCard)
+        cp_empty.search_input.setText("__no_such_parameter_xyz__")
+        assert cp_empty._active_tid is None
+        assert cp_empty.inspector_label.text() == ""
+        cp_empty.search_input.setText("")
 
         # RomInfoDialog shows clear manual-override warning when no checksum provider is bound.
         info_dlg = RomInfoDialog(sess_a, parent=window)
@@ -1053,6 +1085,26 @@ def test_qt_step0a2_multi_rom_ux_parity(qt_app, tmp_path, monkeypatch):
         assert cp._row_refs[boost_a.id]["unit_lbl"].text() == "psi"
         cp._select_param_scaling(boost_a.id, "raw")
         assert cp._row_refs[boost_a.id]["unit_lbl"].text() == "raw"
+
+        # Closing/clearing active session hides stale 3D/2D card chrome (cmp_pill, _x_help_btn, unit_label).
+        plugin.set_compare_view("delta")
+        c3._update_meta()
+        assert not c3.cmp_pill.isHidden()
+        plugin.session = None
+        assert c3.cmp_pill.isHidden()
+        assert c3._x_help_btn.isHidden()
+        assert c3.unit_label.isHidden()
+        assert c2.unit_label.isHidden()
+        # Re-open both ROMs for close-guard assertions.
+        sess_a = plugin.open_rom(bin_a, persist=False, interactive=False)
+        sid_a = plugin.session_manager.active_session_id
+        sess_b = plugin.open_rom(bin_b, persist=False, interactive=False)
+        sid_b = plugin.session_manager.active_session_id
+        assert sid_a is not None and sid_b is not None
+        plugin.switch_active_rom(sid_a)
+        ign_a = sess_a.definition.table_by_name("Main Ignition")
+        assert ign_a is not None
+        plugin.copy_table_from_open_rom(sid_b, ign_a.id)
 
         # Unsaved-changes close guard: Cancel -> blocks close; Save -> saves & closes; Discard -> allows window close.
         window.reset_clean_session_baseline(window.workspace)
