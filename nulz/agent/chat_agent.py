@@ -238,7 +238,7 @@ class ChatAgent:
         self._worker: threading.Thread | None = None
         self._cancel_requested = threading.Event()
         self._queue = ChatQueue()
-        self._model_catalog_cache: dict[str, ModelCatalog] = {}
+        self._model_catalog_cache: dict[tuple[str, str], ModelCatalog] = {}
         self._auto_title_inflight: set[str] = set()
         self._pending_question_requests: dict[str, QuestionRequest] = {}
         self._active_turn_qa_recorder: Callable[[dict[str, Any]], None] | None = None
@@ -798,7 +798,7 @@ class ChatAgent:
         resolved_binary = (
             binary_override.strip()
             if binary_override is not None
-            else agent_cfg.cli_paths.get(eng_name, "")
+            else agent_cfg.cli_paths.get(eng_name, "").strip()
         )
         return EngineConfig(
             engine=eng_name,
@@ -837,9 +837,10 @@ class ChatAgent:
             engine_override=engine_name,
             binary_override=binary_override,
         )
+        cache_key = (cfg.engine, cfg.binary_override)
         if not force:
             with self._lock:
-                cached = self._model_catalog_cache.get(cfg.engine)
+                cached = self._model_catalog_cache.get(cache_key)
             if cached is not None:
                 return cached
         # Always query models via an isolated engine instance so overlapping
@@ -853,7 +854,7 @@ class ChatAgent:
             except Exception:
                 pass
         with self._lock:
-            self._model_catalog_cache[cfg.engine] = catalog
+            self._model_catalog_cache[cache_key] = catalog
         return catalog
 
     def _build_mcp_endpoints(

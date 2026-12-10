@@ -2571,3 +2571,62 @@ def test_cli_discovery_macos_app_bundles_login_shell_and_linux_xdg(tmp_path):
     # Empty engine name must not synthesize `<XDG_DATA_HOME>/bin`.
     empty_eng_dirs = cli_discovery._linux_xdg_and_shim_dirs("", lin_env, system_roots=sys_roots)
     assert (xdg_data / "bin") not in empty_eng_dirs
+
+
+def test_chat_agent_load_models_cache_isolated_by_binary_override(tmp_path):
+    from tools.can_dashboard.agent.types import ModelCatalog, ModelOption
+
+    ctrl = DashboardController(settings_path=tmp_path / "settings.json")
+    bridge = HeadlessWorkbenchBridge(ctrl)
+    server = DashboardMcpServer(
+        bridge,
+        auth=AuthStore(config_dir=tmp_path / "cfg"),
+        port=0,
+        write_runtime_file=False,
+        auto_register_repo_proxies=False,
+    )
+    store = SessionStore(tmp_path / "sessions")
+    calls: list[str] = []
+
+    class _ProbeEngine:
+        def __init__(self, engine_name: str) -> None:
+            self.engine_name = engine_name
+            self.closed = False
+
+        def list_models(self, config):
+            calls.append(config.binary_override)
+            tag = config.binary_override or "default"
+            return ModelCatalog(
+                engine=self.engine_name,
+                models=(ModelOption(id=f"m-{tag}", name=f"Model {tag}"),),
+                default_model=f"m-{tag}",
+                binary_path=tag,
+                binary_source="manual" if config.binary_override else "path",
+            )
+
+        def close(self) -> None:
+            self.closed = True
+
+    agent = ChatAgent(server, store=store, engine_factory=_ProbeEngine)
+    try:
+        c_def = agent.load_models(engine_name="codex", force=False)
+        assert c_def.default_model == "m-default"
+
+        # Previewing an alternate binary_override must NOT poison the default cache entry.
+        c_alt = agent.load_models(
+            engine_name="codex", binary_override="/alt/v2/codex", force=True
+        )
+        assert c_alt.default_model == "m-/alt/v2/codex"
+
+        c_def_again = agent.load_models(engine_name="codex", force=False)
+        assert c_def_again.default_model == "m-default"
+
+        # Distinct binary overrides resolve independently even when force=False.
+        c_v3 = agent.load_models(
+            engine_name="codex", binary_override="/alt/v3/codex", force=False
+        )
+        assert c_v3.default_model == "m-/alt/v3/codex"
+        assert calls == ["", "/alt/v2/codex", "/alt/v3/codex"]
+    finally:
+        agent.close()
+        server.stop()
