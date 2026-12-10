@@ -806,6 +806,90 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win.deleteLater()
                 self.app.processEvents()
 
+    def test_settings_dialog_transport_provider_discovery_and_session_only_safety(self) -> None:
+        from tools.can_dashboard.transport import (
+            J2534Transport,
+            PythonCanTransport,
+            SerialKlineTransport,
+            TransportRegistry,
+        )
+
+        fake_j2534 = J2534Transport(
+            registry_reader=lambda: [
+                (
+                    r"SOFTWARE\PassThruSupport.04.04",
+                    "OpenPort 2.0",
+                    {
+                        "Name": "Tactrix OpenPort 2.0",
+                        "Vendor": "Tactrix",
+                        "FunctionLibrary": r"C:\Windows\SysWOW64\op20pt32.dll",
+                        "CAN": 1,
+                        "ISO15765": 1,
+                    },
+                )
+            ]
+        )
+        fake_serial = SerialKlineTransport(
+            port_lister=lambda: [("/dev/ttyUSB0", "FTDI KKL")]
+        )
+        reg = TransportRegistry((PythonCanTransport(), fake_j2534, fake_serial))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            win = DashboardMainWindow(_make_plan(settings_path))
+            try:
+                dlg = SettingsDialog(
+                    theme="dark",
+                    channel="PCAN_USBBUS1",
+                    can_id=0x6F0,
+                    ack=True,
+                    demo=False,
+                    autostart=False,
+                    record_trc=False,
+                    provider_id="python-can",
+                    interface="pcan",
+                    bitrate=500_000,
+                    transport_registry=reg,
+                    parent=win,
+                )
+                # Switch to J2534 provider and scan adapters.
+                j_idx = dlg.provider_combo.findData("j2534")
+                self.assertGreaterEqual(j_idx, 0)
+                dlg.provider_combo.setCurrentIndex(j_idx)
+                found = dlg.scan_adapters()
+                self.assertEqual(len(found), 1)
+                self.assertEqual(found[0].channel, r"C:\Windows\SysWOW64\op20pt32.dll")
+                dlg.channel_combo.setCurrentIndex(0)
+                dlg.bitrate_combo.setCurrentText("250000")
+                dlg._on_apply()
+                self.assertIsNotNone(dlg.result_value)
+                assert dlg.result_value is not None
+                self.assertEqual(dlg.result_value.provider_id, "j2534")
+                self.assertEqual(dlg.result_value.interface, "can")
+                self.assertEqual(dlg.result_value.channel, r"C:\Windows\SysWOW64\op20pt32.dll")
+                self.assertEqual(dlg.result_value.bitrate, 250_000)
+
+                # Invalid bitrate is rejected cleanly without accepting the dialog.
+                dlg_bad = SettingsDialog(
+                    theme="dark",
+                    channel="PCAN_USBBUS1",
+                    can_id=0x6F0,
+                    ack=True,
+                    demo=False,
+                    autostart=False,
+                    record_trc=False,
+                    transport_registry=reg,
+                    parent=win,
+                )
+                dlg_bad.bitrate_combo.setCurrentText("not-a-baud")
+                dlg_bad._on_apply()
+                self.assertIsNone(dlg_bad.result_value)
+                self.assertFalse(dlg_bad.error_label.isHidden())
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

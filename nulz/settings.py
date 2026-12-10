@@ -82,6 +82,14 @@ FORBIDDEN_PERSISTED_KEYS: frozenset[str] = frozenset({
     "schema",
     "watch_catalog",
     "configurations",
+    "transport",
+    "provider",
+    "provider_id",
+    "interface",
+    "j2534_dll",
+    "serial_port",
+    "baudrate",
+    "external_sensors",
 })
 
 

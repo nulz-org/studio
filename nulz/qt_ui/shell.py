@@ -130,6 +130,9 @@ class DashboardMainWindow(QMainWindow):
         super().__init__(parent)
         self.plan = plan
         self.closed = False
+        self._transport_provider: str = "python-can"
+        self._transport_interface: str = "pcan"
+        self._bitrate: int = int(plan.bitrate)
         self._channel = plan.channel
         self._can_id = plan.can_id
         self._ack = not plan.listen_only
@@ -836,7 +839,7 @@ class DashboardMainWindow(QMainWindow):
         elif self._demo:
             self.controller.start_demo(self._can_id)
         elif not self.plan.no_auto_connect:
-            self.controller.start_pcan(self._channel, self._can_id, listen_only=not self._ack)
+            self._start_live_transport()
         if self.plan.record is not None:
             self.controller.start_recording(self.plan.record)
 
@@ -1425,6 +1428,16 @@ class DashboardMainWindow(QMainWindow):
             return Path(raw).expanduser()
         return dashboard_settings.default_logs_dir(PRODUCT_NAME)
 
+    def _start_live_transport(self) -> None:
+        self.controller.start_pcan(
+            self._channel,
+            self._can_id,
+            listen_only=not self._ack,
+            provider_id=self._transport_provider,
+            interface=self._transport_interface,
+            bitrate=self._bitrate,
+        )
+
     def toggle_connect(self) -> None:
         if self.controller.player is not None:
             return
@@ -1437,7 +1450,7 @@ class DashboardMainWindow(QMainWindow):
         if self.controller.source_is_active():
             self.controller.stop_source()
         else:
-            self.controller.start_pcan(self._channel, self._can_id, listen_only=not self._ack)
+            self._start_live_transport()
 
     def toggle_stream(self) -> None:
         self.controller.toggle_stream()
@@ -1447,14 +1460,14 @@ class DashboardMainWindow(QMainWindow):
             return
         self._channel = channel
         if self.controller.source_is_active() and not self._demo and self.controller.player is None:
-            self.controller.start_pcan(self._channel, self._can_id, listen_only=not self._ack)
+            self._start_live_transport()
         self._sync_menu_states()
         self.toasts.push(f"Interface selected \u00b7 {channel}")
 
     def toggle_ack(self) -> None:
         self._ack = not self._ack
         if self.controller.source_is_active() and not self._demo and self.controller.player is None:
-            self.controller.start_pcan(self._channel, self._can_id, listen_only=not self._ack)
+            self._start_live_transport()
 
     def toggle_demo(self) -> None:
         self._demo = not self._demo
@@ -2107,6 +2120,10 @@ class DashboardMainWindow(QMainWindow):
             demo=self._demo,
             autostart=bool(self.controller.model.telemetry_autostart_enabled),
             record_trc=self.controller.settings.record_trc,
+            provider_id=self._transport_provider,
+            interface=self._transport_interface,
+            bitrate=self._bitrate,
+            transport_registry=self.controller.transport_registry,
             ui_rate=self.controller.settings.ui_rate,
             ui_scale=prev_ui_scale,
             sound_effects=self.controller.settings.sound_effects,
@@ -2120,8 +2137,18 @@ class DashboardMainWindow(QMainWindow):
             return
         res = dlg.result_value
         prev_demo = self._demo
-        prev_conn = (self._channel, self._can_id, self._ack)
+        prev_conn = (
+            self._transport_provider,
+            self._transport_interface,
+            self._channel,
+            self._bitrate,
+            self._can_id,
+            self._ack,
+        )
+        self._transport_provider = res.provider_id
+        self._transport_interface = res.interface
         self._channel = res.channel
+        self._bitrate = res.bitrate
         self._can_id = res.can_id
         self._ack = res.ack
         self._demo = res.demo
@@ -2155,12 +2182,19 @@ class DashboardMainWindow(QMainWindow):
             else:
                 self.controller.stop_source()
         elif (
-            (self._channel, self._can_id, self._ack) != prev_conn
+            (
+                self._transport_provider,
+                self._transport_interface,
+                self._channel,
+                self._bitrate,
+                self._can_id,
+                self._ack,
+            ) != prev_conn
             and self.controller.source_is_active()
             and not self._demo
             and self.controller.player is None
         ):
-            self.controller.start_pcan(self._channel, self._can_id, listen_only=not self._ack)
+            self._start_live_transport()
         if res.autostart != bool(self.controller.model.telemetry_autostart_enabled):
             self.controller.toggle_autostart()
         self.toasts.push(

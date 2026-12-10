@@ -615,6 +615,38 @@ class ChannelCatalog:
                 )
         return ChannelCatalog((*base, *watch_specs, *virtuals))
 
+    def with_external_channels(
+        self, external_channels: Iterable[Any]
+    ) -> ChannelCatalog:
+        """Return a new catalog replacing any external sensor channels."""
+        base = [
+            spec
+            for spec in self._ordered
+            if not spec.is_virtual and spec.source != "external"
+        ]
+        virtuals = [spec for spec in self._ordered if spec.is_virtual]
+        ext_specs: list[ChannelSpec] = []
+        seen: set[str] = {spec.key for spec in base}
+        for ch in external_channels:
+            key = str(getattr(ch, "key", "")).strip()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            ext_specs.append(
+                ChannelSpec(
+                    key=key,
+                    label=str(getattr(ch, "label", key) or key),
+                    group=str(getattr(ch, "group", "External Sensors") or "External Sensors"),
+                    unit=str(getattr(ch, "unit", "") or ""),
+                    digits=int(getattr(ch, "digits", 2)),
+                    numeric=True,
+                    description=str(getattr(ch, "description", "") or ""),
+                    source="external",
+                    raw_name=key,
+                )
+            )
+        return ChannelCatalog((*base, *ext_specs, *virtuals))
+
     def with_virtuals(self, virtual_specs: Iterable[ChannelSpec]) -> ChannelCatalog:
         """Return a new catalog replacing any existing virtual channels."""
         base = [spec for spec in self._ordered if not spec.is_virtual]

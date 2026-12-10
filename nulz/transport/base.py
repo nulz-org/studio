@@ -1,0 +1,289 @@
+"""Pluggable multi-adapter TransportProvider contract, descriptors, and registry."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from typing import Any, Literal, Mapping, Sequence
+
+from tools.can_dashboard.model import DEFAULT_BITRATE, FrameRecord
+
+
+TransportKind = Literal["can", "kline", "external_sensor"]
+OptionType = Literal["text", "int", "choice", "bool"]
+
+
+class TransportError(RuntimeError):
+    """Base error raised by transport discovery, open, send, or receive operations."""
+
+
+@dataclass(frozen=True)
+class TransportCapabilities:
+    """Feature flags advertised by a TransportProvider."""
+
+    can_frames: bool = False
+    raw_tx: bool = False
+    listen_only: bool = False
+    isotp_native: bool = False
+    kline_bytes: bool = False
+    external_channels: bool = False
+
+
+@dataclass(frozen=True)
+class TransportOptionSpec:
+    """Declarative session-only configuration field for UI rendering."""
+
+    key: str
+    label: str
+    option_type: OptionType = "text"
+    default: Any = ""
+    choices: tuple[tuple[str, Any], ...] = ()
+    placeholder: str = ""
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class DiscoveredDevice:
+    """One adapter, interface, serial port, or J2534 DLL discovered on the host."""
+
+    provider_id: str
+    interface: str
+    channel: str
+    label: str
+    protocol_hint: str = "can"
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class TransportConfig:
+    """Session-only transport connection configuration (never persisted to settings.json)."""
+
+    provider_id: str = "python-can"
+    interface: str = "pcan"
+    channel: str = "PCAN_USBBUS1"
+    bitrate: int = DEFAULT_BITRATE
+    listen_only: bool = False
+    reset_channel: bool = False
+    protocol: str = "can"
+    options: dict[str, Any] = field(default_factory=dict)
+
+    def option(self, key: str, default: Any = None) -> Any:
+        return self.options.get(key, default)
+
+
+@dataclass(frozen=True)
+class ExternalChannelDef:
+    """Metadata describing one channel produced by an external sensor input."""
+
+    key: str
+    label: str
+    unit: str = ""
+    digits: int = 2
+    group: str = "External Sensors"
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class ExternalSensorSample:
+    """One timestamped measurement bundle from an auxiliary sensor."""
+
+    source_id: str
+    timestamp: float
+    values: dict[str, float]
+
+
+class TransportConnection(ABC):
+    """Active handle to an opened CAN, J2534, K-Line, or external sensor transport."""
+
+    def __init__(self, config: TransportConfig) -> None:
+        self.config = config
+        self._open = False
+
+    @property
+    def is_open(self) -> bool:
+        return self._open
+
+    @abstractmethod
+    def open(self) -> None:
+        """Open the underlying adapter/interface handle."""
+
+    @abstractmethod
+    def close(self) -> None:
+        """Release all OS/driver resources cleanly (idempotent)."""
+
+    def is_transient_error(self, error: Exception) -> bool:
+        """Return True if a receive error is recoverable without tearing down the link."""
+        return False
+
+    # -- CAN frame operations --------------------------------------------------
+
+    def recv_frame(self, timeout_s: float = 0.1) -> FrameRecord | None:
+        raise NotImplementedError(f"{type(self).__name__} does not support CAN frames")
+
+    def send_frame(
+        self,
+        can_id: int,
+        data: bytes,
+        *,
+        is_extended_id: bool = False,
+        is_remote_frame: bool = False,
+        timeout_s: float = 0.1,
+    ) -> None:
+        raise NotImplementedError(f"{type(self).__name__} does not support CAN TX")
+
+    # -- Native ISO-TP operations (optional, e.g. J2534 ISO15765) --------------
+
+    def send_isotp(
+        self,
+        tx_id: int,
+        payload: bytes,
+        *,
+        is_extended_id: bool = False,
+        timeout_s: float = 1.0,
+    ) -> None:
+        raise NotImplementedError(f"{type(self).__name__} does not support native ISO-TP")
+
+    def recv_isotp(
+        self,
+        rx_id: int,
+        *,
+        timeout_s: float = 1.0,
+    ) -> bytes | None:
+        raise NotImplementedError(f"{type(self).__name__} does not support native ISO-TP")
+
+    # -- Serial / K-Line byte operations ---------------------------------------
+
+    def write_bytes(self, data: bytes, *, strip_echo: bool = True) -> int:
+        raise NotImplementedError(f"{type(self).__name__} does not support K-Line bytes")
+
+    def read_bytes(self, size: int, timeout_s: float = 0.2) -> bytes:
+        raise NotImplementedError(f"{type(self).__name__} does not support K-Line bytes")
+
+    def set_baudrate(self, baudrate: int) -> None:
+        raise NotImplementedError(f"{type(self).__name__} does not support baudrate changes")
+
+    def fast_init(self) -> None:
+        raise NotImplementedError(f"{type(self).__name__} does not support K-Line fast init")
+
+    def five_baud_init(self, address: int) -> bytes:
+        raise NotImplementedError(f"{type(self).__name__} does not support 5-baud init")
+
+    # -- External sensor operations --------------------------------------------
+
+    def channel_defs(self) -> tuple[ExternalChannelDef, ...]:
+        return ()
+
+    def poll_samples(self, timeout_s: float = 0.1) -> list[ExternalSensorSample]:
+        raise NotImplementedError(f"{type(self).__name__} does not support external samples")
+
+    def __enter__(self) -> TransportConnection:
+        self.open()
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
+
+
+class TransportProvider(ABC):
+    """Plugin descriptor and connection factory for one adapter/input family."""
+
+    provider_id: str = ""
+    display_name: str = ""
+    kind: TransportKind = "can"
+    capabilities: TransportCapabilities = TransportCapabilities()
+
+    def supported_interfaces(self) -> tuple[str, ...]:
+        return ()
+
+    def option_specs(self) -> tuple[TransportOptionSpec, ...]:
+        return ()
+
+    def default_config(self) -> TransportConfig:
+        ifaces = self.supported_interfaces()
+        return TransportConfig(
+            provider_id=self.provider_id,
+            interface=ifaces[0] if ifaces else self.provider_id,
+        )
+
+    def is_available(self) -> tuple[bool, str]:
+        return True, "available"
+
+    def discover(self) -> list[DiscoveredDevice]:
+        return []
+
+    @abstractmethod
+    def open(self, config: TransportConfig) -> TransportConnection:
+        """Create and open a ``TransportConnection`` for ``config``."""
+
+
+class TransportRegistry:
+    """Ordered registry of available ``TransportProvider`` plugins."""
+
+    def __init__(self, providers: Sequence[TransportProvider] = ()) -> None:
+        self._providers: dict[str, TransportProvider] = {}
+        self._order: list[str] = []
+        for provider in providers:
+            self.register(provider)
+
+    def register(self, provider: TransportProvider) -> None:
+        pid = provider.provider_id.strip().lower()
+        if not pid:
+            raise ValueError("TransportProvider.provider_id cannot be empty")
+        if pid not in self._providers:
+            self._order.append(pid)
+        self._providers[pid] = provider
+
+    def get(self, provider_id: str) -> TransportProvider:
+        key = provider_id.strip().lower()
+        prov = self._providers.get(key)
+        if prov is None:
+            raise KeyError(f"Unknown transport provider: {provider_id!r}")
+        return prov
+
+    def providers(
+        self, *, kind: TransportKind | None = None
+    ) -> tuple[TransportProvider, ...]:
+        items = [self._providers[pid] for pid in self._order if pid in self._providers]
+        if kind is not None:
+            items = [p for p in items if p.kind == kind]
+        return tuple(items)
+
+    def discover_all(
+        self, *, kind: TransportKind | None = None
+    ) -> list[DiscoveredDevice]:
+        found: list[DiscoveredDevice] = []
+        for provider in self.providers(kind=kind):
+            try:
+                found.extend(provider.discover())
+            except Exception:
+                continue
+        return found
+
+    def open(self, config: TransportConfig) -> TransportConnection:
+        return self.get(config.provider_id).open(config)
+
+    def describe_providers(
+        self, *, kind: TransportKind | None = None
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for prov in self.providers(kind=kind):
+            avail, detail = prov.is_available()
+            rows.append(
+                {
+                    "provider_id": prov.provider_id,
+                    "display_name": prov.display_name,
+                    "kind": prov.kind,
+                    "available": avail,
+                    "detail": detail,
+                    "interfaces": list(prov.supported_interfaces()),
+                    "capabilities": {
+                        "can_frames": prov.capabilities.can_frames,
+                        "raw_tx": prov.capabilities.raw_tx,
+                        "listen_only": prov.capabilities.listen_only,
+                        "isotp_native": prov.capabilities.isotp_native,
+                        "kline_bytes": prov.capabilities.kline_bytes,
+                        "external_channels": prov.capabilities.external_channels,
+                    },
+                }
+            )
+        return rows

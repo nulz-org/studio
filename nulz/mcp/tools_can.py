@@ -18,12 +18,16 @@ from tools.can_dashboard.mcp.errors import McpToolError
 from tools.can_dashboard.mcp.protocol import ToolRegistry, ToolSpec
 from tools.can_dashboard.raw_bus import RawCanFrame, parse_hex_bytes
 from tools.can_dashboard.sources import CALIBRATION_REQUEST, CALIBRATION_REQUEST_ID
+from tools.can_dashboard.transport.isotp import (
+    IsoTpReceiver,
+    encode_flow_control,
+)
 from tools.logs import can_telemetry_schema
 
 MAX_TX_BATCH = 64
 MAX_EXPECT_TIMEOUT_MS = 10_000
 MAX_EXPECT_FRAMES = 256
-ISOTP_FLOW_CONTROL = bytes.fromhex("30 00 00 00 00 00 00 00")
+ISOTP_FLOW_CONTROL = encode_flow_control()
 
 
 def _resolve_mcp_watch_args(
@@ -198,56 +202,41 @@ def _submit_frames_chunked(
 
 
 class _IsoTpCollector:
-    """Minimal ISO-TP (ISO 15765-2) single-frame and multi-frame receiver."""
+    """Thin adapter over shared ``IsoTpReceiver`` for MCP ``send_can_frames``."""
 
     def __init__(self) -> None:
-        self.expected_len: int | None = None
-        self.payload = bytearray()
-        self.next_seq: int = 1
-        self.complete: bool = False
-        self.source_id: int | None = None
-        self.error: str | None = None
+        self._rx = IsoTpReceiver()
+
+    @property
+    def expected_len(self) -> int | None:
+        return self._rx.expected_len
+
+    @property
+    def payload(self) -> bytearray:
+        return self._rx.payload
+
+    @property
+    def complete(self) -> bool:
+        return self._rx.complete
+
+    @property
+    def source_id(self) -> int | None:
+        return self._rx.source_id
+
+    @property
+    def error(self) -> str | None:
+        return self._rx.error
 
     def feed(self, frame: RawCanFrame) -> bool:
         """Process one RX frame. Returns True if an ISO-TP Flow Control frame should be sent."""
-        if self.complete or self.error is not None or not frame.data:
+        if not frame.data:
             return False
-        data = frame.data
-        pci = (data[0] >> 4) & 0x0F
-        if self.expected_len is None:
-            if pci == 0:
-                length = data[0] & 0x0F
-                if 1 <= length <= len(data) - 1:
-                    self.source_id = frame.arbitration_id
-                    self.expected_len = length
-                    self.payload.extend(data[1 : 1 + length])
-                    self.complete = True
-                return False
-            if pci == 1 and len(data) >= 2:
-                length = ((data[0] & 0x0F) << 8) | data[1]
-                if length >= 8:
-                    self.source_id = frame.arbitration_id
-                    self.expected_len = length
-                    self.payload.extend(data[2:])
-                    self.next_seq = 1
-                    return True
-            return False
-        if frame.arbitration_id != self.source_id:
-            return False
-        if pci == 2:
-            seq = data[0] & 0x0F
-            if seq != self.next_seq:
-                self.error = (
-                    f"ISO-TP sequence mismatch: expected 0x{self.next_seq:X}, got 0x{seq:X}"
-                )
-                return False
-            self.next_seq = (self.next_seq + 1) & 0x0F
-            remaining = self.expected_len - len(self.payload)
-            self.payload.extend(data[1 : 1 + min(len(data) - 1, remaining)])
-            if len(self.payload) >= self.expected_len:
-                del self.payload[self.expected_len :]
-                self.complete = True
-        return False
+        res = self._rx.feed(
+            frame.data,
+            arbitration_id=frame.arbitration_id,
+            now=frame.received_monotonic,
+        )
+        return res.need_flow_control
 
 
 def _collect_responses(
@@ -445,6 +434,7 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
         if action not in {
             "connect",
             "disconnect",
+            "discover_adapters",
             "stream_start",
             "stream_stop",
             "autostart_on",
@@ -453,6 +443,29 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
             "clear_dynamic_watch",
         }:
             raise McpToolError(f"Unsupported CAN connection action: {action!r}")
+
+        if action == "discover_adapters":
+            def _discover() -> dict[str, Any]:
+                ctrl = bridge.controller()
+                reg = ctrl.transport_registry
+                devices = reg.discover_all()
+                return {
+                    "action": "discover_adapters",
+                    "providers": reg.describe_providers(),
+                    "devices": [
+                        {
+                            "provider_id": d.provider_id,
+                            "interface": d.interface,
+                            "channel": d.channel,
+                            "label": d.label,
+                            "protocol_hint": d.protocol_hint,
+                            "details": d.details,
+                        }
+                        for d in devices
+                    ],
+                }
+
+            return bridge.invoke(_discover)
 
         if action == "disconnect":
             revoked = bridge.can_tx_gate().revoke_session_grants()
@@ -469,8 +482,12 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
             return bridge.invoke(_disconnect)
 
         if action == "connect":
+            provider_id = str(args.get("provider", "python-can")).strip().lower() or "python-can"
+            interface = str(args.get("interface", "pcan" if provider_id == "python-can" else "can")).strip().lower()
             channel = str(args.get("channel", "PCAN_USBBUS1")).strip() or "PCAN_USBBUS1"
             listen_only = bool(args.get("listen_only", True))
+            raw_bitrate = args.get("bitrate")
+            bitrate_val = int(raw_bitrate) if raw_bitrate is not None else None
             can_id_val = args.get("can_id")
             if can_id_val is None:
                 can_id = bridge.invoke(lambda: int(bridge.controller().model.can_id))
@@ -478,12 +495,12 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                 can_id = parse_can_id(can_id_val, extended=False)
             if not listen_only:
                 rationale = _require_rationale(args)
-                bitrate = bridge.invoke(lambda: int(bridge.controller().bitrate))
+                bitrate = bitrate_val or bridge.invoke(lambda: int(bridge.controller().bitrate))
                 req = CanTxConfirmationRequest(
                     kind="control_connection",
                     action="connect_ack",
                     rationale=rationale,
-                    interface=channel,
+                    interface=f"{provider_id}:{interface}:{channel}",
                     bitrate=bitrate,
                     ack_mode=True,
                     allow_session_grant=False,
@@ -499,7 +516,14 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
 
             def _connect() -> dict[str, Any]:
                 ctrl = bridge.controller()
-                ok = ctrl.start_pcan(channel, can_id, listen_only=listen_only)
+                ok = ctrl.start_pcan(
+                    channel,
+                    can_id,
+                    listen_only=listen_only,
+                    provider_id=provider_id,
+                    interface=interface,
+                    bitrate=bitrate_val,
+                )
                 if ok:
                     bridge.sync_source_mode(
                         channel=channel,
@@ -511,7 +535,10 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                     "action": "connect",
                     "approved": True,
                     "ok": ok,
+                    "provider": provider_id,
+                    "interface": interface,
                     "channel": channel,
+                    "bitrate": int(ctrl.bitrate),
                     "can_id": f"0x{can_id:03X}",
                     "listen_only": listen_only,
                     "source_state": ctrl.source_state,
@@ -677,6 +704,7 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                         "enum": [
                             "connect",
                             "disconnect",
+                            "discover_adapters",
                             "stream_start",
                             "stream_stop",
                             "autostart_on",
@@ -685,7 +713,10 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                             "clear_dynamic_watch",
                         ],
                     },
+                    "provider": {"type": "string"},
+                    "interface": {"type": "string"},
                     "channel": {"type": "string"},
+                    "bitrate": {"type": "integer", "minimum": 1200, "maximum": 8000000},
                     "can_id": {"type": ["integer", "string"]},
                     "listen_only": {"type": "boolean"},
                     "preset": {"type": "string"},

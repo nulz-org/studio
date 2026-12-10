@@ -71,6 +71,7 @@ class AsyncMlgWriter:
         bindings: tuple[FieldBinding, ...],
         port: ProducerPort,
         watch_session=None,
+        external_channels: tuple = (),
         backlog: int = DEFAULT_MLG_BACKLOG,
         recorder_factory=TelemetryMlgRecorder,
     ) -> None:
@@ -82,6 +83,7 @@ class AsyncMlgWriter:
         self.bindings = bindings
         self.port = port
         self.watch_session = watch_session
+        self.external_channels = tuple(external_channels)
         self._backlog = backlog
         self._recorder_factory = recorder_factory
 
@@ -132,12 +134,17 @@ class AsyncMlgWriter:
     def _run(self) -> None:
         recorder = None
         try:
+            rec_kwargs: dict[str, object] = {
+                "force": self.force,
+                "schema_path": self.schema_path,
+                "watch_session": self.watch_session,
+            }
+            if self.external_channels:
+                rec_kwargs["external_channels"] = self.external_channels
             recorder = self._recorder_factory(
                 self.output,
                 self.start_epoch,
-                force=self.force,
-                schema_path=self.schema_path,
-                watch_session=self.watch_session,
+                **rec_kwargs,
             )
             self.port.post(WriterReady(self.output), recording_id=self.recording_id)
         except (OSError, ValueError) as error:

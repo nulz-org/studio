@@ -18,6 +18,11 @@ from tools.can_dashboard.model import (
     FrameRecord,
 )
 from tools.can_dashboard.raw_log import BusRecording
+from tools.can_dashboard.transport.base import TransportConfig
+from tools.can_dashboard.transport.isotp import (
+    IsoTpReceiver,
+    encode_flow_control,
+)
 from tools.logs import can_telemetry_schema
 
 # Maximum ready frames drained per blocking recv() turn in the PCAN reader.
@@ -51,7 +56,7 @@ NISSAN_DIAG_SESSION_REQUEST = bytes.fromhex("02 10 C0 00 00 00 00 00")
 NISSAN_DEFAULT_SESSION_REQUEST = bytes.fromhex("02 10 81 00 00 00 00 00")
 NISSAN_CAN_ECUID_REQUEST = bytes.fromhex("02 21 10 00 00 00 00 00")
 NISSAN_ECUID_REQUEST = bytes.fromhex("02 1A 81 00 00 00 00 00")
-CALIBRATION_FLOW_CONTROL = bytes.fromhex("30 00 00 00 00 00 00 00")
+CALIBRATION_FLOW_CONTROL = encode_flow_control()
 CALIBRATION_OBD_PHASE_TIMEOUT = 0.5
 CALIBRATION_TIMEOUT = 1.0
 IDENTIFY_ECU = "identify-ecu"
@@ -149,11 +154,29 @@ class CalibrationRead:
         self.fallback_deadline = fallback_deadline
         self.request_id = request_id
         self.mode = "obd09"
-        self.length = 0
-        self.payload = bytearray()
-        self.sequence = 1
+        self._isotp = IsoTpReceiver(require_exact_dlc=True, max_payload=4095)
         self.session_opened = False
         self.reasons: list[str] = []
+
+    @property
+    def length(self) -> int:
+        return self._isotp.expected_len or 0
+
+    @length.setter
+    def length(self, value: int) -> None:
+        self._isotp.expected_len = value if value else None
+
+    @property
+    def payload(self) -> bytearray:
+        return self._isotp.payload
+
+    @property
+    def sequence(self) -> int:
+        return self._isotp.next_seq
+
+    @sequence.setter
+    def sequence(self, value: int) -> None:
+        self._isotp.next_seq = value
 
     def failure_prefix(self) -> str:
         return "; ".join(self.reasons)
@@ -176,9 +199,7 @@ class CalibrationRead:
     ) -> bytes | None:
         if reason:
             self.reasons.append(reason)
-        self.length = 0
-        self.payload.clear()
-        self.sequence = 1
+        self._isotp.reset()
         next_mode = target_mode
         if next_mode is None:
             if self.mode == "obd09":
@@ -201,6 +222,18 @@ class CalibrationRead:
             self.deadline = max(self.deadline, now + CALIBRATION_OBD_PHASE_TIMEOUT)
             return NISSAN_ECUID_REQUEST
         return None
+
+    def _feed_isotp(self, data: bytes) -> tuple[bool, bytes | None]:
+        res = self._isotp.feed(data)
+        if res.error is not None:
+            if "sequence" in res.error.lower():
+                raise ValueError("invalid calibration response sequence")
+            raise ValueError(res.error)
+        if res.need_flow_control:
+            return True, None
+        if res.complete and res.payload is not None:
+            return False, res.payload
+        return False, None
 
     def receive(self, data):
         """Return (flow control needed, completed calibration IDs)."""
@@ -226,18 +259,12 @@ class CalibrationRead:
             if (data[0] >> 4 != 1 or data[2:4] != b"\x49\x04" or not count
                     or length != 3 + 16 * count):
                 raise ValueError("ECU did not return calibration IDs")
-            self.length = length
-            self.payload.extend(data[2:])
-            return True, None
-        if data[0] != (0x20 | self.sequence):
-            raise ValueError("invalid calibration response sequence")
-        self.sequence = (self.sequence + 1) & 0x0F
-        self.payload.extend(data[1:1 + min(7, self.length - len(self.payload))])
-        if len(self.payload) < self.length:
-            return False, None
+        flow, assembled = self._feed_isotp(data)
+        if assembled is None:
+            return flow, None
         return False, tuple(
-            self.payload[offset:offset + 16].rstrip(b"\0").decode("ascii")
-            for offset in range(3, self.length, 16)
+            assembled[offset:offset + 16].rstrip(b"\0").decode("ascii")
+            for offset in range(3, len(assembled), 16)
         )
 
     def _receive_nissan10(self, data):
@@ -269,23 +296,21 @@ class CalibrationRead:
                         target_mode="nissan1a",
                     )
                 if 2 <= length <= 7 and data[1] == 0x61:
-                    return False, _decode_nissan_21_10(bytes(data[2:1 + length]))
+                    _flow, assembled = self._feed_isotp(data)
+                    assert assembled is not None
+                    return False, _decode_nissan_21_10(assembled[1:])
                 raise ValueError("ECU did not return calibration IDs")
             if pci_type == 1:
                 length = ((data[0] & 0x0F) << 8) | data[1]
                 if data[2] != 0x61 or length < 2 or length > 64:
                     raise ValueError("ECU did not return calibration IDs")
-                self.length = length
-                self.payload.extend(data[2:])
-                return True, None
+                flow, _assembled = self._feed_isotp(data)
+                return flow, None
             raise ValueError("ECU did not return calibration IDs")
-        if data[0] != (0x20 | self.sequence):
-            raise ValueError("invalid calibration response sequence")
-        self.sequence = (self.sequence + 1) & 0x0F
-        self.payload.extend(data[1:1 + min(7, self.length - len(self.payload))])
-        if len(self.payload) < self.length:
-            return False, None
-        return False, _decode_nissan_21_10(bytes(self.payload[1:self.length]))
+        flow, assembled = self._feed_isotp(data)
+        if assembled is None:
+            return flow, None
+        return False, _decode_nissan_21_10(assembled[1:])
 
     def _receive_nissan1a(self, data):
         if not self.length:
@@ -295,25 +320,21 @@ class CalibrationRead:
                 if 3 <= length <= 7 and data[1] == 0x7F and data[2] == 0x1A:
                     raise ValueError(f"ECU rejected 0x1A 0x81 (NRC 0x{data[3]:02X})")
                 if 2 <= length <= 7 and data[1] == 0x5A:
-                    ecuid = _decode_nissan_ecuid(bytes(data[2:1 + length]))
-                    return False, (ecuid,)
+                    _flow, assembled = self._feed_isotp(data)
+                    assert assembled is not None
+                    return False, (_decode_nissan_ecuid(assembled[1:]),)
                 raise ValueError("ECU did not return calibration IDs")
             if pci_type == 1:
                 length = ((data[0] & 0x0F) << 8) | data[1]
                 if data[2] != 0x5A or length < 2 or length > 64:
                     raise ValueError("ECU did not return calibration IDs")
-                self.length = length
-                self.payload.extend(data[2:])
-                return True, None
+                flow, _assembled = self._feed_isotp(data)
+                return flow, None
             raise ValueError("ECU did not return calibration IDs")
-        if data[0] != (0x20 | self.sequence):
-            raise ValueError("invalid calibration response sequence")
-        self.sequence = (self.sequence + 1) & 0x0F
-        self.payload.extend(data[1:1 + min(7, self.length - len(self.payload))])
-        if len(self.payload) < self.length:
-            return False, None
-        ecuid = _decode_nissan_ecuid(bytes(self.payload[1:self.length]))
-        return False, (ecuid,)
+        flow, assembled = self._feed_isotp(data)
+        if assembled is None:
+            return flow, None
+        return False, (_decode_nissan_ecuid(assembled[1:]),)
 
 
 @dataclass(frozen=True)
@@ -466,6 +487,9 @@ class PcanConfiguration:
     can_id: int = DEFAULT_CAN_ID
     listen_only: bool = False
     reset_channel: bool = False
+    provider_id: str = "python-can"
+    interface: str = "pcan"
+    options: dict = field(default_factory=dict)
 
 
 def _reset_pcan_channel(channel):
@@ -800,9 +824,280 @@ def run_pcan(
             _cancel_queued_on_exit(control_requests, emit, "PCAN connection cancelled")
             emit(SourceStatus("stopped", "PCAN connection cancelled", at=time.monotonic()))
             return
-        _run_pcan(config, stop_event, emit, control_requests, capture, gate_holder)
+        prov_id = getattr(config, "provider_id", "python-can")
+        iface = getattr(config, "interface", "pcan")
+        if prov_id == "python-can" and iface == "pcan":
+            _run_pcan(config, stop_event, emit, control_requests, capture, gate_holder)
+        else:
+            _run_transport(config, stop_event, emit, control_requests, capture, gate_holder)
     finally:
         _PCAN_SESSION.release()
+
+
+class _TransportBusShim:
+    """Adapt a CAN ``TransportConnection`` to the send() contract used by control helpers."""
+
+    def __init__(self, conn) -> None:
+        self._conn = conn
+
+    def send(self, message, timeout: float = 0.1) -> None:
+        self._conn.send_frame(
+            int(message.arbitration_id),
+            bytes(message.data),
+            is_extended_id=bool(getattr(message, "is_extended_id", False)),
+            is_remote_frame=bool(getattr(message, "is_remote_frame", False)),
+            timeout_s=timeout,
+        )
+
+
+class _SimpleCanModuleShim:
+    class CanError(Exception):
+        pass
+
+    @dataclass
+    class Message:
+        arbitration_id: int
+        data: bytes
+        is_extended_id: bool = False
+        is_remote_frame: bool = False
+
+
+def run_transport(
+    config,
+    stop_event,
+    emit,
+    control_requests=None,
+    capture=None,
+    gate_holder: GateHolder | None = None,
+    *,
+    registry=None,
+):
+    """Run any CAN-capable TransportProvider under the serialized session lock."""
+    if stop_event.is_set():
+        _cancel_queued_on_exit(control_requests, emit, "Transport connection cancelled")
+        emit(SourceStatus("stopped", "Transport connection cancelled", at=time.monotonic()))
+        return
+    if not _PCAN_SESSION.acquire(blocking=False):
+        emit(SourceStatus("connecting", "waiting for previous transport to close", at=time.monotonic()))
+        while not stop_event.is_set():
+            if _PCAN_SESSION.acquire(timeout=0.1):
+                break
+        else:
+            _cancel_queued_on_exit(control_requests, emit, "Transport connection cancelled")
+            emit(SourceStatus("stopped", "Transport connection cancelled", at=time.monotonic()))
+            return
+    try:
+        if stop_event.is_set():
+            _cancel_queued_on_exit(control_requests, emit, "Transport connection cancelled")
+            emit(SourceStatus("stopped", "Transport connection cancelled", at=time.monotonic()))
+            return
+        _run_transport(
+            config,
+            stop_event,
+            emit,
+            control_requests,
+            capture,
+            gate_holder,
+            registry=registry,
+        )
+    finally:
+        _PCAN_SESSION.release()
+
+
+def _run_transport(
+    config,
+    stop_event,
+    emit,
+    control_requests,
+    capture=None,
+    gate_holder: GateHolder | None = None,
+    *,
+    registry=None,
+):
+    """Read/write CAN frames through any registered CAN ``TransportProvider``."""
+    from tools.can_dashboard.transport import default_transport_registry
+
+    reg = registry if registry is not None else default_transport_registry()
+    prov_id = str(getattr(config, "provider_id", "python-can") or "python-can")
+    iface = str(getattr(config, "interface", "pcan") or "pcan")
+    tcfg = TransportConfig(
+        provider_id=prov_id,
+        interface=iface,
+        channel=str(config.channel),
+        bitrate=int(config.bitrate),
+        listen_only=bool(config.listen_only),
+        reset_channel=bool(getattr(config, "reset_channel", False)),
+        protocol=iface,
+        options=dict(getattr(config, "options", {}) or {}),
+    )
+    try:
+        conn = reg.open(tcfg)
+    except Exception as error:
+        _cancel_queued_on_exit(control_requests, emit, f"{prov_id}/{iface} initialization failed: {error}")
+        emit(SourceStatus("error", f"{prov_id}/{iface} initialization failed: {error}", at=time.monotonic()))
+        return
+
+    data_ids = frozenset(
+        (
+            *range(
+                config.can_id,
+                config.can_id + can_telemetry_schema.WATCH_FRAME_OFFSET + 1,
+            ),
+            *OBSERVED_IDS,
+        )
+    )
+    mode = "listen-only" if config.listen_only else "active/ACK"
+    terminal_error = None
+    consecutive_transient = 0
+    pacing = ControlPacing()
+    bus_shim = _TransportBusShim(conn)
+    can_shim = _SimpleCanModuleShim
+    capture_owner = getattr(capture, "__self__", None)
+    direct_bus_recording = (
+        capture_owner
+        if isinstance(capture_owner, BusRecording)
+        and getattr(capture, "__func__", None) is BusRecording.capture
+        else None
+    )
+    attached_bus_recording = getattr(capture, "bus_recording", None)
+    attached_raw_monitor = getattr(capture, "raw_bus_monitor", None)
+    capture_accepts_stamp = bool(getattr(capture, "accepts_stamp", False))
+    bus_recording = (
+        direct_bus_recording
+        if direct_bus_recording is not None
+        else (
+            attached_bus_recording
+            if isinstance(attached_bus_recording, BusRecording)
+            else None
+        )
+    )
+    post_frames = getattr(emit, "post_frames", None)
+    tx_observer = getattr(capture, "record_tx", None)
+    is_mailbox = isinstance(control_requests, ControlMailbox)
+    monotonic = time.monotonic
+    batch: list[FrameRecord] = []
+    try:
+        emit(
+            SourceStatus(
+                "connected",
+                f"{prov_id}:{iface}:{config.channel}, {config.bitrate} bit/s, {mode}",
+                at=monotonic(),
+            )
+        )
+        while not stop_event.is_set():
+            _send_control_requests(
+                bus_shim,
+                can_shim,
+                config,
+                control_requests,
+                emit,
+                pacing,
+                gate_holder=gate_holder,
+                tx_observer=tx_observer,
+            )
+            try:
+                frame = conn.recv_frame(timeout_s=pacing.wait(0.1))
+                consecutive_transient = 0
+            except Exception as error:
+                if conn.is_transient_error(error):
+                    consecutive_transient += 1
+                    if consecutive_transient < _MAX_CONSECUTIVE_TRANSIENT_ERRORS:
+                        continue
+                terminal_error = f"{prov_id}/{iface} receive failed: {error}"
+                break
+            if frame is None:
+                if pacing.calibration_read is not None:
+                    _read_calibration(bus_shim, can_shim, None, emit, pacing)
+                continue
+            burst_count = 0
+            trc_active = bus_recording is not None and bus_recording.clock is not None
+            raw_monitor_all = (
+                attached_raw_monitor is not None
+                and attached_raw_monitor.wants_all_frames
+            )
+            can_skip_unwanted = (
+                capture is None
+                or direct_bus_recording is not None
+                or attached_bus_recording is not None
+            ) and not trc_active and not raw_monitor_all
+            while frame is not None:
+                is_err = frame.is_error_frame
+                is_ext = frame.is_extended_id
+                arb_id = frame.arbitration_id
+                wanted = is_err or (not is_ext and arb_id in data_ids)
+                cal_active = pacing.calibration_read is not None
+                if not (
+                    can_skip_unwanted
+                    and not wanted
+                    and (not cal_active or arb_id != CALIBRATION_RESPONSE_ID)
+                ):
+                    if cal_active:
+                        if batch and post_frames is not None:
+                            post_frames(batch)
+                            batch.clear()
+                        _read_calibration(bus_shim, can_shim, frame, emit, pacing)
+                    if direct_bus_recording is not None:
+                        if direct_bus_recording.clock is not None:
+                            frame = direct_bus_recording.capture(frame, stamp=wanted)
+                    elif capture is not None:
+                        if capture_accepts_stamp:
+                            frame = capture(frame, stamp=wanted)
+                        else:
+                            frame = capture(frame)
+                    if wanted:
+                        if post_frames is not None:
+                            batch.append(frame)
+                        else:
+                            emit(frame)
+                burst_count += 1
+                if burst_count >= PCAN_RECV_BURST or stop_event.is_set():
+                    break
+                if pacing.pending is not None:
+                    break
+                if is_mailbox:
+                    if control_requests.has_pending():
+                        break
+                elif control_requests is not None and not control_requests.empty():
+                    break
+                try:
+                    frame = conn.recv_frame(timeout_s=0.0)
+                    consecutive_transient = 0
+                except Exception as error:
+                    if conn.is_transient_error(error):
+                        consecutive_transient += 1
+                        if consecutive_transient < _MAX_CONSECUTIVE_TRANSIENT_ERRORS:
+                            frame = None
+                            break
+                    terminal_error = f"{prov_id}/{iface} receive failed: {error}"
+                    frame = None
+                    break
+            if batch and post_frames is not None:
+                post_frames(batch)
+                batch.clear()
+            if terminal_error is not None:
+                break
+    finally:
+        if pacing.pending is not None:
+            emit(
+                ControlStatus(
+                    "cancelled",
+                    f"{prov_id}/{iface} channel closed",
+                    pacing.pending.command,
+                    request_id=pacing.pending.request_id,
+                    frame_index=pacing.pending.frame_index,
+                )
+            )
+            pacing.pending = None
+        _cancel_queued_on_exit(control_requests, emit, f"{prov_id}/{iface} channel closed")
+        try:
+            conn.close()
+        except Exception as error:
+            detail = f"close failed: {error}"
+            terminal_error = f"{terminal_error}; {detail}" if terminal_error else detail
+        if terminal_error:
+            emit(SourceStatus("error", terminal_error, at=time.monotonic()))
+        else:
+            emit(SourceStatus("stopped", f"{prov_id}/{iface} channel closed", at=time.monotonic()))
 
 
 def _run_pcan(

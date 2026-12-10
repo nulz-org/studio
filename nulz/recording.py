@@ -191,6 +191,7 @@ def build_bindings(
     schema_path: Path = DEFAULT_SCHEMA,
     *,
     watch_session: can_telemetry.WatchSession | None = None,
+    external_channels: tuple = (),
 ) -> tuple[FieldBinding, ...]:
     schema = can_telemetry.load_schema(schema_path)
     calibrations = can_telemetry.calibrations(schema)
@@ -322,6 +323,20 @@ def build_bindings(
             _watch_slot_binding(slot, watch_cals.get(slot.name))
             for slot in watch_session.slots
         )
+    for ch in external_channels:
+        bindings.append(
+            FieldBinding(
+                mlvlg.FieldSpec(
+                    ch.label,
+                    ch.unit,
+                    ch.group or "External Sensors",
+                    mlvlg.MLG_F32,
+                    digits=int(ch.digits),
+                ),
+                ch.key,
+                "external",
+            )
+        )
     return tuple(bindings)
 
 
@@ -349,6 +364,9 @@ def capture_row_values(
             value = model.watch_raw.get(
                 binding.source.removeprefix("watch:"), math.nan
             )
+        elif binding.source_kind == "external":
+            ext_vals = getattr(model, "external_values", None)
+            value = ext_vals.get(binding.source, math.nan) if ext_vals is not None else math.nan
         else:
             value = model.raw.get(binding.source, math.nan)
         values.append(value)
@@ -366,6 +384,7 @@ class TelemetryMlgRecorder:
         force: bool = False,
         schema_path: Path = DEFAULT_SCHEMA,
         watch_session: can_telemetry.WatchSession | None = None,
+        external_channels: tuple = (),
     ):
         if not math.isfinite(start_epoch) or start_epoch < 0:
             raise ValueError(f"invalid recording start time: {start_epoch!r}")
@@ -373,7 +392,12 @@ class TelemetryMlgRecorder:
         self.start_epoch = float(start_epoch)
         self.force = force
         self.watch_session = watch_session
-        self.bindings = build_bindings(schema_path, watch_session=watch_session)
+        self.external_channels = tuple(external_channels)
+        self.bindings = build_bindings(
+            schema_path,
+            watch_session=watch_session,
+            external_channels=self.external_channels,
+        )
         self.fields = tuple(binding.spec for binding in self.bindings)
         self.output_existed = self.output.exists()
         if self.output_existed and not force:

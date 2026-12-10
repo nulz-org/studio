@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import time
+from typing import Mapping
 
 from tools.can_dashboard.acceleration import AccelerationTimer
 from tools.can_dashboard.selected_map import MAP_COUNT, MapTracker
@@ -408,6 +409,8 @@ class DashboardModel:
         self.watch_raw: dict[str, int] = {}
         self.watch_engineering: dict[str, object] = {}
         self.watch_updated_at: dict[str, float] = {}
+        self.external_values: dict[str, float] = {}
+        self.external_updated_at: dict[str, float] = {}
         self._watch_calibrations: dict[str, can_telemetry.Calibration] = {}
         self._numeric_cache: dict[str, float] | None = None
         self.schema_verified = False
@@ -1109,6 +1112,28 @@ class DashboardModel:
             out["longitudinal_g"] = float(lg)
         return out
 
+    def update_external_values(
+        self, values: Mapping[str, float], now: float | None = None
+    ) -> bool:
+        """Merge finite external sensor readings into the live model state."""
+        ts = time.monotonic() if now is None else float(now)
+        changed = False
+        for key, raw_val in values.items():
+            if isinstance(raw_val, bool):
+                continue
+            try:
+                num = float(raw_val)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(num):
+                continue
+            self.external_values[str(key)] = num
+            self.external_updated_at[str(key)] = ts
+            changed = True
+        if changed:
+            self._numeric_cache = None
+        return changed
+
     def value(self, key, default=None):
         """Return shown value of any metric key (core, watch, derived, or stock)."""
         if key == "coolant":
@@ -1123,6 +1148,8 @@ class DashboardModel:
             if wname in self.watch_engineering:
                 return self.watch_engineering[wname]
             return self.watch_raw.get(wname, default)
+        if key.startswith("ext:"):
+            return self.external_values.get(key, default)
         if key in _STOCK_FIELD_KEYS:
             val = getattr(self, key, None)
             return default if val is None else val
@@ -1198,6 +1225,9 @@ class DashboardModel:
             out["coolant"] = float(self.coolant_551_c)
         if self.longitudinal_g is not None and isfinite(self.longitudinal_g):
             out["longitudinal_g"] = float(self.longitudinal_g)
+        for ext_key, ext_val in self.external_values.items():
+            if isfinite(ext_val):
+                out[ext_key] = ext_val
         if self.rear_wheel_slip_pct is not None and isfinite(self.rear_wheel_slip_pct):
             out["rear_wheel_slip_pct"] = float(self.rear_wheel_slip_pct)
         self._numeric_cache = out
