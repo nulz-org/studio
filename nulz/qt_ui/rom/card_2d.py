@@ -159,6 +159,7 @@ class _Rom2DCurveCanvas(QWidget):
                     if math.isfinite(anchor_val):
                         self._drag_idx = best
                         self._drag_start_y = float(pt.y())
+                        self._drag_vspan = max(1e-9, float(self._vmax - self._vmin))
                         self._drag_last_delta = 0.0
                         self._drag_start_vals = {}
                         for idx in sorted(self._selected_indices):
@@ -179,7 +180,8 @@ class _Rom2DCurveCanvas(QWidget):
             session = self._get_session()
             if session is not None and self._plot_rect.height() > 1 and self._drag_start_vals:
                 dy_px = self._drag_start_y - float(pt.y())
-                delta = (dy_px / self._plot_rect.height()) * (self._vmax - self._vmin)
+                vspan = getattr(self, "_drag_vspan", max(1e-9, float(self._vmax - self._vmin)))
+                delta = (dy_px / self._plot_rect.height()) * vspan
                 self._drag_last_delta = delta
                 updates = {
                     (0, idx): base_val + delta
@@ -194,7 +196,7 @@ class _Rom2DCurveCanvas(QWidget):
                             label="2D curve drag",
                         ):
                             self.edited.emit()
-                    except (ValueError, ZeroDivisionError):
+                    except (KeyError, ValueError, ZeroDivisionError, IndexError, OverflowError):
                         pass
                 self.update()
             event.accept()
@@ -870,8 +872,6 @@ class Rom2DWidgetCard(WidgetCardBase):
     def _clear_stale_meta(self) -> None:
         self._last_meta_sig = None
         self.unit_label.setText("")
-        self.dirty_label.setText("")
-        self.dirty_label.hide()
         self.mirror_badge.hide()
         self._table_help_text = ""
         self._mirror_help_text = ""
@@ -999,11 +999,11 @@ class Rom2DWidgetCard(WidgetCardBase):
             return
         try:
             session.table(self._table_id)
-        except KeyError:
+            dlg = AxisSetupDialog(
+                session, self._get_tracker(), self._table_id, self._get_catalog(), parent=self
+            )
+        except (KeyError, IndexError, ValueError):
             return
-        dlg = AxisSetupDialog(
-            session, self._get_tracker(), self._table_id, self._get_catalog(), parent=self
-        )
         if dlg.exec() == dlg.DialogCode.Accepted:
             self._handle_edited()
 

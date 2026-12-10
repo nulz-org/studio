@@ -133,38 +133,109 @@ def _validate_image(data: bytes | bytearray, layout: ChecksumLayoutDef) -> None:
         raise ChecksumError(
             f"image size {len(data)} does not match layout {layout.key} ({layout.rom_size})"
         )
+    seen_keys: set[str] = set()
+    sum16_by_key: dict[str, object] = {}
+    field_ranges: list[tuple[int, int, str]] = []
+
+    def _register_field(start: int, width: int, label: str) -> None:
+        end = start + width
+        for other_start, other_end, other_label in field_ranges:
+            if start < other_end and other_start < end:
+                raise ChecksumError(
+                    f"{layout.key}: checksum fields {label!r} [{start:#x}, {end:#x}) and "
+                    f"{other_label!r} [{other_start:#x}, {other_end:#x}) overlap"
+                )
+        field_ranges.append((start, end, label))
+
     for domain in layout.sum16_domains:
-        if not (0 <= domain.start <= domain.end <= layout.rom_size) or (
-            (domain.end - domain.start) % 2 != 0
+        if domain.key in seen_keys:
+            raise ChecksumError(
+                f"{layout.key}: duplicate checksum domain key {domain.key!r}"
+            )
+        seen_keys.add(domain.key)
+        sum16_by_key[domain.key] = domain
+        if (
+            not (0 <= domain.start < domain.end <= layout.rom_size)
+            or domain.start % 2 != 0
+            or domain.end % 2 != 0
         ):
             raise ChecksumError(
                 f"{layout.key}: sum16 domain {domain.key!r} has invalid range "
                 f"[{domain.start:#x}, {domain.end:#x})"
             )
-        if not (0 <= domain.field <= layout.rom_size - 2):
+        if not (0 <= domain.field <= layout.rom_size - 2) or domain.field % 2 != 0:
             raise ChecksumError(
-                f"{layout.key}: sum16 domain {domain.key!r} field {domain.field:#x} out of bounds"
+                f"{layout.key}: sum16 domain {domain.key!r} field {domain.field:#x} invalid"
             )
+        for ex in domain.exclusions:
+            if not (0 <= ex <= layout.rom_size - 2) or ex % 2 != 0:
+                raise ChecksumError(
+                    f"{layout.key}: sum16 domain {domain.key!r} has invalid exclusion {ex:#x}"
+                )
+        _register_field(domain.field, 2, domain.key)
+
     for domain in layout.runtime32_domains:
-        if not (0 <= domain.start <= domain.end <= layout.rom_size) or (
-            (domain.end - domain.start) % 4 != 0
+        if domain.key in seen_keys:
+            raise ChecksumError(
+                f"{layout.key}: duplicate checksum domain key {domain.key!r}"
+            )
+        seen_keys.add(domain.key)
+        if (
+            not (0 <= domain.start < domain.end <= layout.rom_size)
+            or domain.start % 4 != 0
+            or domain.end % 4 != 0
         ):
             raise ChecksumError(
                 f"{layout.key}: runtime32 domain {domain.key!r} has invalid range "
                 f"[{domain.start:#x}, {domain.end:#x})"
             )
-        if not (0 <= domain.sum_field <= layout.rom_size - 4) or not (
-            0 <= domain.xor_field <= layout.rom_size - 4
+        if (
+            not (0 <= domain.sum_field <= layout.rom_size - 4)
+            or domain.sum_field % 4 != 0
+            or not (0 <= domain.xor_field <= layout.rom_size - 4)
+            or domain.xor_field % 4 != 0
         ):
             raise ChecksumError(
-                f"{layout.key}: runtime32 domain {domain.key!r} field out of bounds"
+                f"{layout.key}: runtime32 domain {domain.key!r} field invalid"
             )
+        for ex in domain.exclusions:
+            if not (0 <= ex <= layout.rom_size - 4) or ex % 4 != 0:
+                raise ChecksumError(
+                    f"{layout.key}: runtime32 domain {domain.key!r} has invalid exclusion {ex:#x}"
+                )
+        _register_field(domain.sum_field, 4, f"{domain.key}_sum")
+        _register_field(domain.xor_field, 4, f"{domain.key}_xor")
+
+    order = layout.recalculation_order
+    if len(order) != len(set(order)) or set(order) != seen_keys:
+        raise ChecksumError(
+            f"{layout.key}: recalculation_order {list(order)!r} must list every "
+            f"checksum domain key exactly once ({sorted(seen_keys)!r})"
+        )
+
     prefix = layout.build_stock_prefix
     if prefix is not None:
         if not (0 <= prefix.end <= layout.rom_size):
             raise ChecksumError(
                 f"{layout.key}: stock prefix end {prefix.end:#x} out of bounds"
             )
+        for fstart, fend, label in field_ranges:
+            if fstart < prefix.end < fend:
+                raise ChecksumError(
+                    f"{layout.key}: stock prefix end {prefix.end:#x} splits "
+                    f"checksum field {label!r} [{fstart:#x}, {fend:#x})"
+                )
+        if prefix.retained_sum16:
+            retained = sum16_by_key.get(prefix.retained_sum16)
+            if retained is None:
+                raise ChecksumError(
+                    f"{layout.key}: retained_sum16 {prefix.retained_sum16!r} is not a sum16 domain"
+                )
+            if retained.field + 2 > prefix.end:  # type: ignore[attr-defined]
+                raise ChecksumError(
+                    f"{layout.key}: retained_sum16 {prefix.retained_sum16!r} field "
+                    f"{retained.field:#x} lies outside stock prefix [0, {prefix.end:#x})"  # type: ignore[attr-defined]
+                )
         digest = sha256(bytes(data[: prefix.end])).hexdigest()
         if digest != prefix.sha256:
             raise ChecksumError(

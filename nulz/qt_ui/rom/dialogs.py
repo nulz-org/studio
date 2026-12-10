@@ -126,8 +126,8 @@ class PclinkMathDialog(QDialog):
                 cur_val = session.read_cell(table_id, r0, c0)
             except (ValueError, IndexError):
                 cur_val = math.nan
-            formatted = scaling.format_value(cur_val)
-            if formatted != "--":
+            formatted = scaling.format_edit_value(cur_val)
+            if formatted:
                 # Prefix negative values with '=' so Enter assigns rather than subtracts.
                 prefill = f"={formatted}" if formatted.startswith("-") else formatted
                 self.expr_input.setText(prefill)
@@ -149,7 +149,7 @@ class PclinkMathDialog(QDialog):
             return
         try:
             preview = preview_pclink_math(self._session, self._table_id, self._cells, text)
-        except (ValueError, ZeroDivisionError, IndexError) as exc:
+        except (ValueError, ZeroDivisionError, IndexError, OverflowError) as exc:
             self.status_label.setText(f"Invalid expression: {exc}")
             self._ok_btn.setEnabled(False)
             return
@@ -180,7 +180,7 @@ class PclinkMathDialog(QDialog):
             self.applied_count = apply_pclink_math(
                 self._session, self._table_id, self._cells, text
             )
-        except (ValueError, ZeroDivisionError, IndexError) as exc:
+        except (ValueError, ZeroDivisionError, IndexError, OverflowError) as exc:
             QMessageBox.warning(self, "Invalid Expression", str(exc))
             return
         self.accept()
@@ -404,7 +404,10 @@ class AxisSetupDialog(QDialog):
         self._initial_axis_texts: dict[tuple[str, int], str] = getattr(
             self, "_initial_axis_texts", {}
         )
-        values = self._session.read_axis_values(self._table_id, axis)  # type: ignore[arg-type]
+        try:
+            values = self._session.read_axis_values(self._table_id, axis)  # type: ignore[arg-type]
+        except (IndexError, ValueError):
+            values = ["--"] * ax.length
         for idx, val in enumerate(values):
             idx_item = QTableWidgetItem(str(idx))
             idx_item.setFlags(idx_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
@@ -450,12 +453,12 @@ class AxisSetupDialog(QDialog):
             rows = list(range(table.rowCount()))
         if len(rows) < 3:
             return
+        ax_scaling = self._session.active_axis_scaling(self._table_id, axis)  # type: ignore[arg-type]
         try:
-            v0 = _parse_numeric_token(table.item(rows[0], 1).text())
-            v1 = _parse_numeric_token(table.item(rows[-1], 1).text())
+            v0 = _parse_numeric_token(table.item(rows[0], 1).text(), scaling=ax_scaling)
+            v1 = _parse_numeric_token(table.item(rows[-1], 1).text(), scaling=ax_scaling)
         except (AttributeError, ValueError):
             return
-        ax_scaling = self._session.active_axis_scaling(self._table_id, axis)  # type: ignore[arg-type]
         for r in rows[1:-1]:
             t = (r - rows[0]) / (rows[-1] - rows[0])
             table.item(r, 1).setText(ax_scaling.format_value(v0 + t * (v1 - v0)))
@@ -483,7 +486,7 @@ class AxisSetupDialog(QDialog):
                     if cur_txt == initial_map.get((axis, r), "").strip():
                         continue
                     try:
-                        val = _parse_numeric_token(cur_txt)
+                        val = _parse_numeric_token(cur_txt, scaling=ax_scaling)
                     except ValueError:
                         QMessageBox.warning(
                             self,
@@ -511,6 +514,16 @@ class AxisSetupDialog(QDialog):
                         return
                     updates[r] = val
                 if updates:
+                    buf_len = len(self._session.working)
+                    for base_addr in ax.all_addresses:
+                        if base_addr < 0 or base_addr + ax.byte_length > buf_len:
+                            QMessageBox.warning(
+                                self,
+                                "Axis Write Failed",
+                                f"{axis.upper()} axis address 0x{base_addr:X} is out of bounds "
+                                f"for image of {buf_len} bytes.",
+                            )
+                            return
                     pending_axis_writes.append((axis, updates))
 
         # 2. Commit axis writes (all pre-validated), rolling back nothing partially.
@@ -782,6 +795,7 @@ class RomInfoDialog(QDialog):
 
         btns = QHBoxLayout()
         verify_export_btn = QPushButton("Verify Export Preview", self)
+        self.verify_btn = verify_export_btn
         verify_export_btn.setEnabled(session.definition.checksum_layout is not None)
         verify_export_btn.clicked.connect(self._verify_export_preview)
         btns.addWidget(verify_export_btn)

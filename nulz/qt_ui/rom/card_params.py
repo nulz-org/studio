@@ -116,6 +116,7 @@ class RomParamsWidgetCard(WidgetCardBase):
         self._on_rom_edited = on_rom_edited
         self._category_filter: str = str(spec.options.get("category", "")).strip()
         self._collapsed: set[str] = set()
+        self._defaults_collapsed_session: int | None = None
         self._last_session_id: int | None = None
         self._last_revision: int = -1
         self._param_controls: list[tuple[str, QWidget]] = []
@@ -123,6 +124,7 @@ class RomParamsWidgetCard(WidgetCardBase):
         self._row_refs: dict[str, dict] = {}
         self._active_tid: str | None = str(spec.options.get("focus_table_id", "")).strip() or None
         self._pending_focus_tid: str | None = self._active_tid
+        self._rebuilding: bool = False
 
         vbox = QVBoxLayout(self.body)
         vbox.setContentsMargins(0, 0, 0, 0)
@@ -177,6 +179,14 @@ class RomParamsWidgetCard(WidgetCardBase):
 
     def focus_parameter(self, table_id: str) -> None:
         self._active_tid = table_id
+        session = self._get_session()
+        if session is not None:
+            tbl = session.definition.table_by_id(table_id)
+            if tbl is not None:
+                if tbl.category in self._collapsed:
+                    self._collapsed.discard(tbl.category)
+                    self.rebuild_list()
+                self._set_inspector(tbl)
         for tid, ctrl in self._param_controls:
             if tid == table_id:
                 ctrl.setFocus()
@@ -213,8 +223,21 @@ class RomParamsWidgetCard(WidgetCardBase):
         session = self._get_session()
         if session is None:
             return
-        dlg = RomDiffSummaryDialog(session, parent=self)
+        win = self.window()
+        rom_plugin = getattr(win, "rom_plugin", None)
+        on_jump = (
+            rom_plugin.open_table_in_workspace
+            if rom_plugin is not None and hasattr(rom_plugin, "open_table_in_workspace")
+            else None
+        )
+        dlg = RomDiffSummaryDialog(
+            session,
+            on_changed=self._on_rom_edited,
+            on_jump=on_jump,
+            parent=self,
+        )
         dlg.exec()
+        self.sync_values_in_place()
 
     def _matches_category(self, category: str) -> bool:
         if not self._category_filter:
@@ -280,6 +303,28 @@ class RomParamsWidgetCard(WidgetCardBase):
         self._on_mod_toggled(self.mod_only_btn.isChecked())
 
     def rebuild_list(self) -> None:
+        if self._rebuilding:
+            return
+        self._rebuilding = True
+        try:
+            self._rebuild_list_impl()
+        finally:
+            self._rebuilding = False
+
+    def _rebuild_list_impl(self) -> None:
+        # Block signals on old editors before hiding/detaching so focus loss
+        # never commits stale text from a previous ROM into a newly opened ROM.
+        for ref in self._row_refs.values():
+            ed = ref.get("edit")
+            if ed is not None:
+                ed.blockSignals(True)
+                if ed.hasFocus():
+                    ed.clearFocus()
+            combo = ref.get("combo")
+            if combo is not None:
+                combo.blockSignals(True)
+            for _bname, chk in ref.get("checks", ()):
+                chk.blockSignals(True)
         old = self.scroll.takeWidget()
         if old is not None:
             old.hide()
@@ -326,7 +371,13 @@ class RomParamsWidgetCard(WidgetCardBase):
                 continue
             grouped.setdefault(tbl.category, []).append(tbl)
 
-        if not query and not mod_only and not self._collapsed and not self._category_filter:
+        if (
+            self._defaults_collapsed_session != id(session)
+            and not query
+            and not mod_only
+            and not self._category_filter
+        ):
+            self._defaults_collapsed_session = id(session)
             for cat in grouped:
                 if "dtc" in cat.lower() or "diagnostic" in cat.lower():
                     self._collapsed.add(cat)
@@ -744,11 +795,27 @@ class RomParamsWidgetCard(WidgetCardBase):
         self._last_session_id = id(session)
         self._last_revision = session.revision
         mod_counts = session.modified_table_counts()
-        targets = (
-            [(only_table_id, self._row_refs[only_table_id])]
-            if (only_table_id is not None and only_table_id in self._row_refs)
-            else list(self._row_refs.items())
-        )
+        if only_table_id is not None and only_table_id in self._row_refs:
+            edited_tbl: TableDef = self._row_refs[only_table_id]["tbl"]
+            edited_ranges = [
+                (addr, addr + max(1, edited_tbl.byte_length))
+                for addr in edited_tbl.all_addresses
+            ]
+            targets: list[tuple[str, dict]] = []
+            for tid, ref in self._row_refs.items():
+                if tid == only_table_id:
+                    targets.append((tid, ref))
+                    continue
+                other: TableDef = ref["tbl"]
+                o_len = max(1, other.byte_length)
+                if any(
+                    o_addr < e_end and e_start < o_addr + o_len
+                    for o_addr in other.all_addresses
+                    for e_start, e_end in edited_ranges
+                ):
+                    targets.append((tid, ref))
+        else:
+            targets = list(self._row_refs.items())
         for tid, ref in targets:
             tbl: TableDef = ref["tbl"]
             is_mod = mod_counts.get(tid, 0) > 0
@@ -893,30 +960,42 @@ class RomParamsWidgetCard(WidgetCardBase):
             self.sync_values_in_place(only_table_id=table_id)
 
     def _commit_switch(self, table_id: str, state_name: str) -> None:
+        if self._rebuilding:
+            return
         session = self._get_session()
         if session is not None and state_name:
             try:
                 changed = session.write_switch_state(table_id, state_name)
             except (KeyError, ValueError, IndexError):
+                self.sync_values_in_place(only_table_id=table_id)
                 return
             if changed:
                 self._on_rom_edited()
                 self.sync_values_in_place(only_table_id=table_id)
+            else:
+                self.sync_values_in_place(only_table_id=table_id)
 
     def _commit_bit(self, table_id: str, bit_name: str, enabled: bool) -> None:
+        if self._rebuilding:
+            return
         session = self._get_session()
         if session is not None:
             try:
                 changed = session.write_bitwise_bit(table_id, bit_name, enabled)
             except (KeyError, ValueError, IndexError):
+                self.sync_values_in_place(only_table_id=table_id)
                 return
             if changed:
                 self._on_rom_edited()
+                self.sync_values_in_place(only_table_id=table_id)
+            else:
                 self.sync_values_in_place(only_table_id=table_id)
 
     def _commit_scalar(
         self, table_id: str, edit: QLineEdit, scaling: ScalingDef | None = None
     ) -> None:
+        if self._rebuilding:
+            return
         session = self._get_session()
         if session is None:
             return
@@ -935,9 +1014,33 @@ class RomParamsWidgetCard(WidgetCardBase):
         # Pressing Enter without changing displayed text must never overwrite rounded/negative values.
         if expr == eff_scaling.format_value(cur_val):
             return
-        # Plain negative literals (-10, -5.5, -0x05) assign the negative value instead of subtracting.
+        # On percent-formatted scalings, direct values like "30%" or "30" assign rather than doing +30% math.
         import re as _re
 
+        if eff_scaling.has_percent_suffix and _re.fullmatch(
+            r"(?:=\s*)?-?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*%?",
+            expr,
+        ):
+            raw_tok = expr[1:].strip() if expr.startswith("=") else expr
+            try:
+                target_val = eff_scaling.parse_display_value(raw_tok)
+                changed = (
+                    1
+                    if session.write_table_cells(
+                        table_id, {(0, 0): target_val}, label="Edit parameter"
+                    )
+                    else 0
+                )
+            except (KeyError, ValueError, ZeroDivisionError, IndexError, OverflowError):
+                self._reset_scalar_text(table_id, edit, eff_scaling)
+                return
+            if changed > 0:
+                self._on_rom_edited()
+                self.sync_values_in_place(only_table_id=table_id)
+            else:
+                self._reset_scalar_text(table_id, edit, eff_scaling)
+            return
+        # Plain negative literals (-10, -5.5, -0x05) assign the negative value instead of subtracting.
         if _re.fullmatch(
             r"-(?:0[xX][0-9a-fA-F]+|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)",
             expr,
@@ -946,7 +1049,7 @@ class RomParamsWidgetCard(WidgetCardBase):
         # Support both plain numbers and math formulas (=V, +V, - V, *V, /V, +V%, -V%, %V).
         try:
             changed = apply_pclink_math(session, table_id, [(0, 0)], expr)
-        except (KeyError, ValueError, ZeroDivisionError, IndexError):
+        except (KeyError, ValueError, ZeroDivisionError, IndexError, OverflowError):
             self._reset_scalar_text(table_id, edit, eff_scaling)
             return
         if changed > 0:

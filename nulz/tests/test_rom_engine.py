@@ -1873,6 +1873,259 @@ class DefinitionManagerTest(unittest.TestCase):
         with self.assertRaises(rom_cs.ChecksumError):
             rom_cs.verify_checksums(bytes(16), bad_layout)
 
+    def test_round3_hardening_jep_xml_checksums_and_stateful_invariants(self) -> None:
+        from hashlib import sha256
+        import json
+        import random
+        import zipfile
+        from tools.can_dashboard.rom import checksums as rom_cs
+        from tools.can_dashboard.rom import defs as rom_defs
+        from tools.can_dashboard.rom import ops
+        from tools.can_dashboard.rom.def_manager import DefinitionManager, DefinitionSourceEntry
+        from tools.can_dashboard.rom.romraider_xml import (
+            RomRaiderXmlProvider,
+            _InheritanceSafetyError,
+            parse_romraider_xml,
+        )
+
+        # 1. JEP unary '!' precedence, leading '!', and Python ternary 'a if (cond) else b'.
+        self.assertEqual(rom_defs.eval_scaling_expr("!(x != 0)", 0.0), 1.0)
+        self.assertEqual(rom_defs.eval_scaling_expr("! (x == 0)", 1.0), 1.0)
+        self.assertEqual(rom_defs.eval_scaling_expr("!!x", 2.0), 1.0)
+        self.assertEqual(rom_defs.eval_scaling_expr("1 + !x", 0.0), 2.0)
+        self.assertEqual(rom_defs.eval_scaling_expr("x == !0", 1.0), 1.0)
+        self.assertEqual(rom_defs.eval_scaling_expr("!x * 10", 0.0), 10.0)
+        self.assertEqual(rom_defs.eval_scaling_expr("!(x > 5) + 1", 10.0), 1.0)
+        self.assertEqual(rom_defs.eval_scaling_expr("!x == 2", 1.0), 0.0)
+        self.assertEqual(rom_defs.eval_scaling_expr("x - 256 if (x > 127) else x", 200.0), -56.0)
+
+        # 2. ScalingDef formats 0x%04X, %.1f%%, 0.0% + copy/paste TSV round-trip.
+        sc_hex = ScalingDef(format="0x%04X")
+        self.assertTrue(sc_hex.is_hex_format())
+        self.assertEqual(sc_hex.format_value(255), "0x00FF")
+        sc_printf_pct = ScalingDef(format="%.1f%%")
+        self.assertEqual(sc_printf_pct.format_value(12.34), "12.3%")
+        self.assertAlmostEqual(sc_printf_pct.parse_display_value("12.3%"), 12.3)
+
+        sc_duty = ScalingDef(units="Duty", expression="x/255", to_raw="x*255", format="0.0%")
+        t_pct = TableDef(
+            id="t_pct", type="2D", name="Duty", category="Boost", description="",
+            address=0x10, storage_type="uint8", endian="big", size_x=2, size_y=1, scaling=sc_duty,
+        )
+        pbuf = bytearray(0x20)
+        pbuf[0x10:0x12] = bytes([128, 192])
+        psess = RomSession(
+            RomDefinition(RomIdDef("P1", 0, "", file_size=0x20), None, (t_pct,)),
+            bytes(pbuf),
+        )
+        tsv = ops.copy_selection_tsv(psess, "t_pct", [(0, 0), (0, 1)])
+        self.assertEqual(tsv, "50.2%\t75.3%")
+        ops.paste_selection_tsv(psess, "t_pct", (0, 0), tsv)
+        self.assertEqual(bytes(psess.working[0x10:0x12]), bytes([128, 192]))
+
+        # 3. Windows-style '\' ZIP lookup in load_json_definition_pack.
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            win_zip = td / "win.zip"
+            pack_doc = {
+                "schema_version": 1,
+                "roms": [
+                    {
+                        "rom_id": {
+                            "xmlid": "WZ1",
+                            "internal_id_address": 0,
+                            "internal_id_string": "WZ1",
+                            "file_size": 16,
+                        },
+                        "tables": [],
+                    }
+                ],
+            }
+            with zipfile.ZipFile(win_zip, "w") as zf:
+                zf.writestr("defs\\vq-rom-defs.json", json.dumps(pack_doc))
+            loaded_zip = rom_defs.load_json_definition_pack(win_zip)
+            self.assertEqual([r.rom_id.xmlid for r in loaded_zip.roms], ["WZ1"])
+
+            # 4. RomRaiderXmlProvider.load re-raises _InheritanceSafetyError in multi-ROM files.
+            cyc_xml = td / "cyc.xml"
+            cyc_xml.write_text(
+                "<roms>"
+                "<rom><romid><xmlid>GOOD</xmlid><internalidaddress>0</internalidaddress><internalidstring>G</internalidstring></romid></rom>"
+                "<rom base='CB'><romid><xmlid>CA</xmlid><internalidaddress>0</internalidaddress><internalidstring>A</internalidstring></romid></rom>"
+                "<rom base='CA'><romid><xmlid>CB</xmlid><internalidaddress>0</internalidaddress><internalidstring>B</internalidstring></romid></rom>"
+                "</roms>",
+                encoding="utf-8",
+            )
+            with self.assertRaises(_InheritanceSafetyError):
+                RomRaiderXmlProvider().load(cyc_xml)
+
+            # 5. Same-xmlid overlay sorted before base file in a directory succeeds.
+            ov_dir = td / "ovdir"
+            ov_dir.mkdir()
+            (ov_dir / "01_overlay.xml").write_text(
+                "<roms><rom base='OVX'><romid><xmlid>OVX</xmlid></romid>"
+                "<table name='Extra' type='1D' storageaddress='0x20' storagetype='uint8'/>"
+                "</rom></roms>",
+                encoding="utf-8",
+            )
+            (ov_dir / "02_base.xml").write_text(
+                "<roms><rom><romid><xmlid>OVX</xmlid><internalidaddress>0</internalidaddress><internalidstring>OVX</internalidstring></romid>"
+                "<table name='Base' type='1D' storageaddress='0x10' storagetype='uint8'/>"
+                "</rom></roms>",
+                encoding="utf-8",
+            )
+            ov_pack = RomRaiderXmlProvider().load(ov_dir)
+            ov_rom = ov_pack.by_id("OVX")
+            self.assertIsNotNone(ov_rom)
+            self.assertEqual({t.name for t in ov_rom.tables}, {"Base", "Extra"})  # type: ignore[union-attr]
+
+            # DefinitionManager.from_settings_list ignores non-string path=None.
+            mgr_none = DefinitionManager.from_settings_list([{"path": None}, {"path": str(ov_dir)}])
+            self.assertEqual(len(mgr_none.entries()), 1)
+
+        # 6. XML inheritance: 2D cross-slot/sizey, 3-level stub clear, placeholder replace, internalidaddress offset.
+        inh_xml = """<roms>
+          <scalingbase name="RawU8" units="raw" expression="x" to_byte="x" storagetype="uint8" format="0" fineincrement="1" coarseincrement="10"/>
+          <rom>
+            <romid><xmlid>BASE</xmlid><offset>0x10000</offset><internalidaddress>0x12000</internalidaddress></romid>
+            <table name="Static2D" type="2D" storagetype="uint8" sizex="4">
+              <table type="Static X Axis" sizex="4"><data>1</data><data>2</data><data>3</data><data>4</data></table>
+            </table>
+            <table name="Rom2D" type="2D" storagetype="uint8" sizex="16">
+              <table type="X Axis" storagetype="uint8" sizex="16"/>
+            </table>
+            <table name="PlaceholderTbl" type="1D" storagetype="uint16">
+              <scaling base="RawU8"/>
+            </table>
+          </rom>
+          <rom base="BASE">
+            <romid><xmlid>MID</xmlid><offset>0x0</offset><internalidstring>MID1</internalidstring></romid>
+            <table name="Static2D" storageaddress="0x100"><table type="Static Y Axis" sizey="2"/></table>
+            <table name="Rom2D" storageaddress="0x200" sizey="8"><table storageaddress="0x300"/></table>
+            <table name="PlaceholderTbl" storageaddress="0x400">
+              <scaling units="Lambda" expression="x/32768" to_byte="x*32768" format="0.000"/>
+            </table>
+            <table name="LaterDefined" storageaddress="0x500"/>
+          </rom>
+          <rom base="MID">
+            <romid><xmlid>MID</xmlid></romid>
+            <table name="LaterDefined" type="1D" storagetype="uint16" category="Fuel">
+              <scaling units="RPM" expression="x*12.5" to_byte="x/12.5"/>
+            </table>
+          </rom>
+        </roms>"""
+        inh_pack = parse_romraider_xml(inh_xml)
+        mid = inh_pack.by_id("MID")
+        self.assertIsNotNone(mid)
+        assert mid is not None
+        self.assertEqual(mid.rom_id.internal_id_address, 0x2000)
+        self.assertEqual(mid.table_by_name("Static2D").size_x, 2)  # type: ignore[union-attr]
+        self.assertEqual(mid.table_by_name("Rom2D").size_x, 8)  # type: ignore[union-attr]
+        ph_tbl = mid.table_by_name("PlaceholderTbl")
+        assert ph_tbl is not None and ph_tbl.scaling is not None
+        self.assertEqual(ph_tbl.scaling.format, "0.000")
+        self.assertIsNone(ph_tbl.scaling.fine)
+        self.assertIsNotNone(mid.table_by_name("LaterDefined"))
+
+        # 7. Checksum validation: retained_sum16 outside prefix, unaligned exclusions, bad recalculation_order.
+        cs_img = bytearray(0x20)
+        cs_img[0x10:0x14] = b"\x12\x34\x56\x78"
+        bad_retained = rom_defs.ChecksumLayoutDef(
+            key="bad_ret", rom_size=0x20, recalculation_order=("s1", "s2"),
+            sum16_domains=(
+                rom_defs.Sum16DomainDef("s1", field=0x00, start=0x02, end=0x10),
+                rom_defs.Sum16DomainDef("s2", field=0x10, start=0x12, end=0x20),
+            ),
+            runtime32_domains=(),
+            build_stock_prefix=rom_defs.StockPrefixDef(
+                end=0x10, sha256=sha256(bytes(cs_img[:0x10])).hexdigest(), retained_sum16="s2"
+            ),
+        )
+        with self.assertRaises(rom_cs.ChecksumError):
+            rom_cs.verify_checksums(cs_img, bad_retained)
+        bad_excl = rom_defs.ChecksumLayoutDef(
+            key="bad_ex", rom_size=0x20, recalculation_order=("rt",),
+            sum16_domains=(),
+            runtime32_domains=(
+                rom_defs.Runtime32DomainDef(
+                    "rt", xor_field=0x00, sum_field=0x04, start=0x00, end=0x10,
+                    exclusions=frozenset({0x02}),
+                ),
+            ),
+            build_stock_prefix=None,
+        )
+        with self.assertRaises(rom_cs.ChecksumError):
+            rom_cs.verify_checksums(cs_img, bad_excl)
+
+        # 8. resync_mirrors does not poison _short_term, and empty BitwiseSwitch never clobbers neighbor.
+        t_mir = TableDef(
+            id="tm", type="1D", name="Mir", category="G", description="",
+            address=0x10, storage_type="uint8", endian="big", size_x=1, size_y=1,
+            scaling=ScalingDef(), mirrors=(0x14,),
+        )
+        bw_empty = TableDef(
+            id="bw_empty", type="BitwiseSwitch", name="Empty", category="G", description="",
+            address=0x18, storage_type="uint8", endian="big", size_x=1, size_y=1, bits=(),
+        )
+        bw_real = TableDef(
+            id="bw_real", type="BitwiseSwitch", name="Real", category="G", description="",
+            address=0x18, storage_type="uint8", endian="big", size_x=1, size_y=1,
+            bits=(BitDef("b0", 0),),
+        )
+        mbuf = bytearray(0x20)
+        mbuf[0x10] = 10
+        mbuf[0x14] = 99
+        msess = RomSession(
+            RomDefinition(RomIdDef("M1", 0, "", file_size=0x20), None, (t_mir, bw_empty, bw_real)),
+            bytes(mbuf),
+        )
+        msess.resync_mirrors("tm")
+        msess.write_table_cells("tm", {(0, 0): 20.0})
+        msess.undo_short_term("tm")
+        self.assertEqual(msess.check_mirror_parity(), [])
+        self.assertEqual(msess.working[0x10], 10)
+        self.assertEqual(msess.working[0x14], 10)
+
+        msess.write_bitwise_bit("bw_real", "b0", True)
+        self.assertFalse(msess.is_table_modified("bw_empty"))
+        msess.revert_table("bw_empty")
+        self.assertEqual(msess.read_bitwise_state("bw_real"), {"b0": True})
+
+        # 9. Deterministic 200-step stateful RomSession invariant fuzzer.
+        rng = random.Random(1337)
+        fz_buf = bytearray(0x20)
+        fz_buf[0x10] = 10
+        fz_buf[0x14] = 10
+        fz_buf[0x18] = 0b0101_0000
+        fzsess = RomSession(
+            RomDefinition(RomIdDef("FZ", 0, "", file_size=0x20), None, (t_mir, bw_empty, bw_real)),
+            bytes(fz_buf),
+        )
+        for _ in range(200):
+            act = rng.choice(["w_tm", "w_bw", "undo", "redo", "st", "rev_tm", "rev_empty", "resync"])
+            if act == "w_tm":
+                fzsess.write_table_cells("tm", {(0, 0): float(rng.randrange(256))})
+            elif act == "w_bw":
+                fzsess.write_bitwise_bit("bw_real", "b0", rng.choice([True, False]))
+            elif act == "undo":
+                fzsess.undo()
+            elif act == "redo":
+                fzsess.redo()
+            elif act == "st":
+                fzsess.undo_short_term(rng.choice(["tm", "bw_real"]))
+            elif act == "rev_tm":
+                fzsess.revert_table("tm")
+            elif act == "rev_empty":
+                fzsess.revert_table("bw_empty")
+            elif act == "resync":
+                fzsess.resync_mirrors()
+            self.assertEqual(fzsess.check_mirror_parity(), [])
+            self.assertEqual(fzsess.working[0x18] & 0xFE, 0b0101_0000)
+            self.assertEqual(
+                fzsess.modified_byte_count(),
+                sum(1 for a, b in zip(fzsess.stock_bytes, fzsess.working) if a != b),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

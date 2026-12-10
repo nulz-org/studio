@@ -571,7 +571,7 @@ class RomWorkbenchPlugin:
             )
         resolved = Path(path).expanduser().resolve()
         self.session = RomSession.open_image(resolved, self.pack)
-        self._compare_view = "current"
+        self.set_compare_view("current")
         if persist:
             self.window.controller.store_settings(last_rom_path=str(resolved))
             self.window.controller.flush_settings()
@@ -633,7 +633,7 @@ class RomWorkbenchPlugin:
     def clear_compare(self) -> None:
         if self.session is not None:
             self.session.clear_compare()
-            self._compare_view = "current"
+            self.set_compare_view("current")
             self._refresh_chrome()
 
     def export_rom(self, path: Path | str) -> Path:

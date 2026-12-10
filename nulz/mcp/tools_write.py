@@ -168,10 +168,14 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
 
         if action == "open":
             raw_path = str(args.get("path", "")).strip()
-            if not raw_path:
+            if not raw_path or "\x00" in raw_path:
                 raise ValidationError("path is required for action='open'.")
-            replay_path = Path(raw_path).expanduser().resolve()
-            if not replay_path.is_file():
+            try:
+                replay_path = Path(raw_path).expanduser().resolve()
+                is_file = replay_path.is_file()
+            except OSError as exc:
+                raise ValidationError(f"Invalid replay path: {exc}") from exc
+            if not is_file:
                 raise McpToolError(f"Replay file not found: {replay_path}")
             can_id_val = args.get("can_id")
 
@@ -744,9 +748,14 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
             raw_path = str(args.get("path", "")).strip()
             if not raw_path or "\x00" in raw_path:
                 raise ValidationError(f"path is required for action={action!r}.")
-            target = Path(raw_path).expanduser().resolve()
+            try:
+                target = Path(raw_path).expanduser().resolve()
+                target_exists = target.exists()
+                target_is_file = target.is_file()
+            except OSError as exc:
+                raise ValidationError(f"Invalid path: {exc}") from exc
             if action == "load_defs":
-                if not target.exists():
+                if not target_exists:
                     raise McpToolError(f"Definition source not found: {target}")
                 try:
                     pack = bridge.load_definition_pack(target)
@@ -757,7 +766,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     "path": str(target),
                     "rom_count": len(pack.roms),
                 }
-            if not target.is_file():
+            if not target_is_file:
                 raise McpToolError(f"File not found: {target}")
             if action == "load_compare":
                 try:
@@ -900,9 +909,19 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     if args.get("cells") is not None
                     else [(r, c) for r in range(tbl.rows) for c in range(tbl.cols)]
                 )
+                tbl_scaling = session.active_scaling(table_id)
+                if not tbl_scaling.is_writable:
+                    raise ValidationError(
+                        f"Table {tbl.name!r} scaling ({tbl_scaling.units}) is read-only."
+                    )
                 try:
                     prev_map = rom_ops.preview_pclink_math(session, table_id, cells, expr)
-                except (ValueError, ZeroDivisionError) as error:
+                    for _coord, (_b, after_v) in prev_map.items():
+                        if math.isfinite(after_v):
+                            raw_chk = tbl_scaling.eng_to_raw(after_v)
+                            if not math.isfinite(raw_chk):
+                                raise ValueError("non-finite raw value")
+                except (ValueError, ZeroDivisionError, IndexError, OverflowError) as error:
                     raise ValidationError(str(error)) from error
                 coords = sorted(prev_map.keys())
                 preview = [
@@ -944,19 +963,37 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 steps = _require_strict_int(args.get("steps", 1), "steps")
                 coarse = bool(args.get("coarse", False))
                 scaling = session.active_scaling(table_id)
-                step_val = scaling.coarse_step() if coarse else scaling.fine_step()
-                delta = step_val * float(steps)
-                preview = []
-                for r, c in cells[:64]:
-                    cur = session.read_cell(table_id, r, c)
-                    preview.append(
-                        {
-                            "row": r,
-                            "col": c,
-                            "before": _safe_num(cur),
-                            "after": _safe_num(cur + delta),
-                        }
+                if not scaling.is_writable:
+                    raise ValidationError(
+                        f"Table {tbl.name!r} scaling ({scaling.units}) is read-only."
                     )
+                step_val = scaling.coarse_step() if coarse else scaling.fine_step()
+                try:
+                    delta = step_val * float(steps)
+                    if not math.isfinite(delta):
+                        raise ValueError("nudge delta is non-finite")
+                except (OverflowError, ValueError) as exc:
+                    raise ValidationError(f"steps out of range: {exc}") from exc
+                preview = []
+                for r, c in cells:
+                    try:
+                        cur = session.read_cell(table_id, r, c)
+                        after = cur + delta
+                        if math.isfinite(after):
+                            raw_chk = scaling.eng_to_raw(after)
+                            if not math.isfinite(raw_chk):
+                                raise ValueError("non-finite raw value")
+                    except (IndexError, ValueError, ZeroDivisionError, OverflowError) as exc:
+                        raise ValidationError(str(exc)) from exc
+                    if len(preview) < 64:
+                        preview.append(
+                            {
+                                "row": r,
+                                "col": c,
+                                "before": _safe_num(cur),
+                                "after": _safe_num(after),
+                            }
+                        )
                 return tbl.name, cells, preview
 
             if op in {
@@ -1038,17 +1075,26 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 if not (math.isfinite(v0) and math.isfinite(v1)):
                     raise ValidationError("axis interpolation endpoints must be finite.")
                 preview = []
-                for idx in uniq_sorted[1:-1][:64]:
+                for idx in uniq_sorted[1:-1]:
                     t = (idx - i0) / (i1 - i0)
                     after = v0 + t * (v1 - v0)
-                    preview.append(
-                        {
-                            "axis": axis,
-                            "index": idx,
-                            "before": _safe_num(cur_axis[idx]),
-                            "after": _safe_num(after),
-                        }
-                    )
+                    try:
+                        raw_chk = ax_scaling.eng_to_raw(after)
+                        if not math.isfinite(raw_chk):
+                            raise ValueError("non-finite raw value")
+                    except (ValueError, ZeroDivisionError, OverflowError) as exc:
+                        raise ValidationError(
+                            f"interpolated axis index {idx} cannot be encoded: {exc}"
+                        ) from exc
+                    if len(preview) < 64:
+                        preview.append(
+                            {
+                                "axis": axis,
+                                "index": idx,
+                                "before": _safe_num(cur_axis[idx]),
+                                "after": _safe_num(after),
+                            }
+                        )
                 return tbl.name, [], preview
 
             if op == "set_switch":
@@ -1071,6 +1117,8 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 bit_name = str(args.get("bit_name", "")).strip()
                 if not bit_name or "enabled" not in args:
                     raise ValidationError("bit_name and enabled are required for op='set_bitwise'.")
+                if not isinstance(args["enabled"], bool):
+                    raise ValidationError("enabled must be a boolean for op='set_bitwise'.")
                 valid_bits = [b.name for b in tbl.bits]
                 if bit_name not in valid_bits:
                     raise ValidationError(
@@ -1080,23 +1128,26 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 return (
                     tbl.name,
                     [(0, 0)],
-                    [{"bit": bit_name, "before": cur_bits.get(bit_name), "after": bool(args["enabled"])}],
+                    [{"bit": bit_name, "before": cur_bits.get(bit_name), "after": args["enabled"]}],
                 )
 
             raise ValidationError(f"Unsupported op: {op!r}")
 
-        def _prepare() -> tuple[str, int, str, list[tuple[int, int]], list[dict[str, Any]]]:
+        def _prepare() -> tuple[RomSession, str, int, str, list[tuple[int, int]], list[dict[str, Any]]]:
             session = _require_rom_session(bridge)
             if session.revision != expected_revision:
                 raise McpToolError(
                     f"ROM revision conflict: expected {expected_revision}, "
                     f"current revision is {session.revision}. Re-read the table and retry."
                 )
-            tbl_name, coords, preview = _compute_preview(session)
+            try:
+                tbl_name, coords, preview = _compute_preview(session)
+            except (IndexError, OverflowError) as exc:
+                raise ValidationError(str(exc)) from exc
             policy = bridge.controller().settings.agent.rom_edit_policy
-            return tbl_name, session.revision, policy, coords, preview
+            return session, tbl_name, session.revision, policy, coords, preview
 
-        tbl_name, cur_rev, policy, coords, preview = bridge.invoke(_prepare)
+        prepared_session, tbl_name, cur_rev, policy, coords, preview = bridge.invoke(_prepare)
 
         if dry_run:
             return {
@@ -1134,12 +1185,19 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
 
         def _apply() -> dict[str, Any]:
             session = _require_rom_session(bridge)
+            if session is not prepared_session:
+                raise McpToolError(
+                    "ROM session changed while awaiting confirmation; re-read the active ROM and retry."
+                )
             if session.revision != expected_revision:
                 raise McpToolError(
                     f"ROM revision conflict: expected {expected_revision}, "
                     f"current revision is {session.revision}."
                 )
-            tbl = session.table(table_id)
+            try:
+                tbl = session.table(table_id)
+            except KeyError as exc:
+                raise NotFoundError(f"Unknown ROM table_id: {table_id!r}") from exc
             changed = False
             affected_cells: list[tuple[int, int]] = list(coords)
             try:
@@ -1199,7 +1257,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     changed = session.write_bitwise_bit(
                         table_id, str(args["bit_name"]).strip(), bool(args["enabled"])
                     )
-            except (KeyError, IndexError, ValueError, ZeroDivisionError) as error:
+            except (KeyError, IndexError, ValueError, ZeroDivisionError, OverflowError) as error:
                 raise McpToolError(str(error)) from error
 
             if changed:
@@ -1307,8 +1365,14 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
     # 9b. export_rom_bin
     def _export_rom_bin(args: dict[str, Any]) -> dict[str, Any]:
         raw_out = str(args.get("output_path") or "").strip()
-        recalc = bool(args.get("recalculate_checksums", True))
-        overwrite = bool(args.get("overwrite", False))
+        raw_recalc = args.get("recalculate_checksums", True)
+        raw_overwrite = args.get("overwrite", False)
+        if not isinstance(raw_recalc, bool):
+            raise ValidationError("recalculate_checksums must be a boolean.")
+        if not isinstance(raw_overwrite, bool):
+            raise ValidationError("overwrite must be a boolean.")
+        recalc = raw_recalc
+        overwrite = raw_overwrite
         rationale = str(args.get("rationale") or "").strip()
 
         def _run() -> dict[str, Any]:
@@ -1452,7 +1516,10 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
             if action == "watch":
                 if not table_id:
                     raise ValidationError("table_id is required for action='watch'.")
-                tracker.watch_table(table_id)
+                try:
+                    tracker.watch_table(table_id)
+                except KeyError as exc:
+                    raise NotFoundError(f"Unknown ROM table_id: {table_id!r}") from exc
                 return {"action": action, "tracked_tables": list(tracker.tracked_table_ids())}
             if action == "unwatch":
                 if not table_id:
@@ -1487,9 +1554,16 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 if mode not in {"cadence", "on_entry"}:
                     raise ValidationError("hit_mode must be 'cadence' or 'on_entry'.")
                 interval = args.get("interval_s")
+                parsed_interval = (
+                    None
+                    if interval is None
+                    else _require_finite_num(interval, "interval_s")
+                )
+                if parsed_interval is not None and parsed_interval < 0:
+                    raise ValidationError("interval_s must be >= 0.")
                 tracker.set_hit_mode(
                     mode,  # type: ignore[arg-type]
-                    interval_s=None if interval is None else float(interval),
+                    interval_s=parsed_interval,
                 )
                 return {"action": action, "hit_mode": tracker.hit_mode}
             # reset
@@ -1500,6 +1574,12 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
             return {"action": action, "table_id": table_id, "scope": scope}
 
         return bridge.invoke(_run)
+
+    def _validate_workspace_or_raise(ws: Workspace) -> Workspace:
+        try:
+            return Workspace.from_dict(ws.to_dict())
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
 
     # 11. manage_tabs
     def _manage_tabs(args: dict[str, Any]) -> dict[str, Any]:
@@ -1518,7 +1598,9 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 name = str(args.get("name", "")).strip() or f"Tab {len(ws.tabs) + 1}"
                 tid = new_id("tab")
                 tab = TabSpec(id=tid, name=name, widgets=())
-                next_ws = replace(ws, tabs=(*ws.tabs, tab), active_tab_id=tid)
+                next_ws = _validate_workspace_or_raise(
+                    replace(ws, tabs=(*ws.tabs, tab), active_tab_id=tid)
+                )
                 bridge.commit_workspace(next_ws, notice=f"Created tab · {name}")
                 return {"action": "create", "tab_id": tid, "name": name}
 
@@ -1533,8 +1615,10 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 name = str(args.get("name", "")).strip()
                 if not name:
                     raise ValidationError("name is required for action='rename'.")
-                next_ws = _workspace_with_tab(
-                    ws, tab_id, TabSpec(id=target.id, name=name, widgets=target.widgets)
+                next_ws = _validate_workspace_or_raise(
+                    _workspace_with_tab(
+                        ws, tab_id, TabSpec(id=target.id, name=name, widgets=target.widgets)
+                    )
                 )
                 bridge.commit_workspace(next_ws)
                 return {"action": "rename", "tab_id": tab_id, "name": name}
@@ -1558,8 +1642,11 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 )
                 new_name = str(args.get("name", "")).strip() or f"{target.name} Copy"
                 cloned = TabSpec(id=new_tid, name=new_name, widgets=cloned_widgets)
+                next_ws = _validate_workspace_or_raise(
+                    replace(ws, tabs=(*ws.tabs, cloned), active_tab_id=new_tid)
+                )
                 bridge.commit_workspace(
-                    replace(ws, tabs=(*ws.tabs, cloned), active_tab_id=new_tid),
+                    next_ws,
                     notice=f"Duplicated tab · {new_name}",
                 )
                 return {"action": "duplicate", "tab_id": new_tid, "name": new_name}
@@ -1595,12 +1682,22 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
         images = [dict(im) for im in opts.get("images", ()) if isinstance(im, dict)]
         md = str(opts.get("markdown", ""))
         added_refs: list[str] = []
+        max_img_bytes = 8 * 1024 * 1024
         for raw_p in raw_paths[:16]:
-            p = Path(str(raw_p)).expanduser().resolve()
-            if not p.is_file():
-                raise McpToolError(f"Note image file not found: {p}")
-            data = p.read_bytes()
-            if len(data) > 8 * 1024 * 1024:
+            if not isinstance(raw_p, str) or "\x00" in raw_p or not raw_p.strip():
+                raise ValidationError(f"Invalid note image path: {raw_p!r}")
+            try:
+                p = Path(raw_p).expanduser().resolve()
+                if not p.is_file():
+                    raise McpToolError(f"Note image file not found: {p}")
+                size = p.stat().st_size
+                if size > max_img_bytes:
+                    raise ValidationError(f"Note image file too large (>8 MiB): {p.name}")
+                with p.open("rb") as fh:
+                    data = fh.read(max_img_bytes + 1)
+            except OSError as exc:
+                raise ValidationError(f"Cannot read note image {raw_p!r}: {exc}") from exc
+            if len(data) > max_img_bytes:
                 raise ValidationError(f"Note image file too large (>8 MiB): {p.name}")
             mime = mimetypes.guess_type(p.name)[0] or "image/png"
             if not mime.startswith("image/"):
@@ -1679,10 +1776,35 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     raise ValidationError(f"Maximum of {MAX_WIDGETS_PER_TAB} widgets per tab reached.")
                 w_type = str(item.get("type", "instrument")).strip()
                 type_spec = w_reg.get(w_type)
-                dw = int(item.get("w", type_spec.default_w if type_spec else 8))
-                dh = int(item.get("h", type_spec.default_h if type_spec else 5))
+                if type_spec is None:
+                    raise ValidationError(f"Unknown widget type: {w_type!r}")
+                dw = _require_strict_int(
+                    item.get("w", type_spec.default_w), "widget w"
+                )
+                dh = _require_strict_int(
+                    item.get("h", type_spec.default_h), "widget h"
+                )
+                if dw <= 0 or dh <= 0 or dw > GRID_COLS:
+                    raise ValidationError(
+                        f"Invalid widget dimensions w={dw}, h={dh} (grid cols={GRID_COLS})."
+                    )
                 if "x" in item and "y" in item:
-                    wx, wy = max(0, int(item["x"])), max(0, int(item["y"]))
+                    wx = _require_strict_int(item["x"], "widget x")
+                    wy = _require_strict_int(item["y"], "widget y")
+                    if wx < 0 or wy < 0 or wx + dw > GRID_COLS:
+                        raise ValidationError(
+                            f"Widget position x={wx}, y={wy}, w={dw} out of grid bounds."
+                        )
+                    collides = any(
+                        wx < existing.x + existing.w
+                        and existing.x < wx + dw
+                        and wy < existing.y + existing.h
+                        and existing.y < wy + dh
+                        for existing in cur_widgets
+                    )
+                    if collides:
+                        rect = find_free_rect(cur_widgets, dw, dh, max_cols=GRID_COLS)
+                        wx, wy = (rect.x, rect.y) if rect is not None else (wx, wy)
                 else:
                     rect = find_free_rect(cur_widgets, dw, dh, max_cols=GRID_COLS)
                     wx, wy = (rect.x, rect.y) if rect is not None else (0, 0)
@@ -1770,8 +1892,10 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                         raise ValidationError(
                             f"operations[{idx}].action must be 'add', 'update', or 'remove'."
                         )
-                next_ws = _workspace_with_tab(
-                    ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=tuple(cur_widgets))
+                next_ws = _validate_workspace_or_raise(
+                    _workspace_with_tab(
+                        ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=tuple(cur_widgets))
+                    )
                 )
                 bridge.commit_workspace(next_ws, notice=f"Updated {len(results)} widgets · {tab.name}")
                 return {
@@ -1784,8 +1908,10 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
             if action == "add":
                 cur_widgets = list(tab.widgets)
                 cur_widgets, res = _apply_add(cur_widgets, args)
-                next_ws = _workspace_with_tab(
-                    ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=tuple(cur_widgets))
+                next_ws = _validate_workspace_or_raise(
+                    _workspace_with_tab(
+                        ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=tuple(cur_widgets))
+                    )
                 )
                 bridge.commit_workspace(next_ws, notice=f"Added widget · {res['title']}")
                 return res
@@ -1809,6 +1935,8 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 return {"action": "remove", "tab_id": tab.id, "widget_id": wid}
 
             if action == "duplicate":
+                if len(tab.widgets) >= MAX_WIDGETS_PER_TAB:
+                    raise ValidationError(f"Maximum of {MAX_WIDGETS_PER_TAB} widgets per tab reached.")
                 rect = find_free_rect(tab.widgets, target.w, target.h, max_cols=GRID_COLS)
                 nx, ny = (rect.x, rect.y) if rect is not None else (target.x, target.y + target.h)
                 cloned = WidgetSpec(
@@ -1822,8 +1950,10 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     h=target.h,
                     options=copy.deepcopy(target.options),
                 )
-                next_ws = _workspace_with_tab(
-                    ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=(*tab.widgets, cloned))
+                next_ws = _validate_workspace_or_raise(
+                    _workspace_with_tab(
+                        ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=(*tab.widgets, cloned))
+                    )
                 )
                 bridge.commit_workspace(next_ws)
                 return {"action": "duplicate", "tab_id": tab.id, "widget_id": cloned.id}
@@ -1831,8 +1961,10 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
             # update
             cur_widgets = list(tab.widgets)
             cur_widgets, res = _apply_update(cur_widgets, args)
-            next_ws = _workspace_with_tab(
-                ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=tuple(cur_widgets))
+            next_ws = _validate_workspace_or_raise(
+                _workspace_with_tab(
+                    ws, tab.id, TabSpec(id=tab.id, name=tab.name, widgets=tuple(cur_widgets))
+                )
             )
             bridge.commit_workspace(next_ws)
             return res
@@ -1887,6 +2019,10 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     workspace=ws,
                     description=desc,
                 )
+                try:
+                    entry = SessionPreset.from_dict(entry.to_dict())
+                except ValueError as exc:
+                    raise ValidationError(str(exc)) from exc
                 if existing_idx >= 0:
                     presets[existing_idx] = entry
                 else:
@@ -1938,21 +2074,16 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
             settings_updates: dict[str, Any] = {}
             applied: dict[str, Any] = {}
 
+            # 1. Validate EVERY requested field up-front so invalid inputs never partially mutate state.
             theme = args.get("theme")
             fps_overlay = args.get("show_fps_overlay")
             footer_exp = args.get("health_footer_expanded")
-            if theme is not None or fps_overlay is not None or footer_exp is not None:
-                bridge.set_ui_flags(
-                    theme=str(theme) if theme is not None else None,
-                    health_footer_expanded=bool(footer_exp) if footer_exp is not None else None,
-                    fps_overlay=bool(fps_overlay) if fps_overlay is not None else None,
-                )
-                if theme is not None:
-                    applied["theme"] = bridge.controller().settings.theme
-                if fps_overlay is not None:
-                    applied["show_fps_overlay"] = bool(fps_overlay)
-                if footer_exp is not None:
-                    applied["health_footer_expanded"] = bool(footer_exp)
+            if theme is not None and not isinstance(theme, str):
+                raise ValidationError("theme must be a string.")
+            if fps_overlay is not None and not isinstance(fps_overlay, bool):
+                raise ValidationError("show_fps_overlay must be a boolean.")
+            if footer_exp is not None and not isinstance(footer_exp, bool):
+                raise ValidationError("health_footer_expanded must be a boolean.")
 
             if "ui_rate" in args:
                 rate = dashboard_settings.normalize_ui_rate(args["ui_rate"])
@@ -1960,7 +2091,9 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 applied["ui_rate"] = rate
 
             if "record_trc" in args:
-                val = bool(args["record_trc"])
+                if not isinstance(args["record_trc"], bool):
+                    raise ValidationError("record_trc must be a boolean.")
+                val = args["record_trc"]
                 settings_updates["record_trc"] = val
                 applied["record_trc"] = val
 
@@ -1982,23 +2115,25 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                             )
                         agent_updates[k] = str(v)
                     else:
-                        agent_updates[k] = bool(v)
+                        if not isinstance(v, bool):
+                            raise ValidationError(f"agent.{k} must be a boolean.")
+                        agent_updates[k] = v
                 if agent_updates:
                     settings_updates["agent"] = replace(cur_agent, **agent_updates)
                     applied["agent"] = agent_updates
 
-            if settings_updates:
-                bridge.store_settings(**settings_updates)
-
+            validated_docks: dict[str, bool] | None = None
             if "dock_visibility" in args:
                 raw_docks = args["dock_visibility"]
                 if not isinstance(raw_docks, dict):
                     raise ValidationError("dock_visibility must be an object of {dock_id: bool}.")
-                dock_res: dict[str, bool] = {}
+                validated_docks = {}
                 for dock_id, vis in raw_docks.items():
-                    dock_res[str(dock_id)] = bridge.set_dock_visible(str(dock_id), bool(vis))
-                applied["dock_visibility"] = dock_res
+                    if not isinstance(vis, bool):
+                        raise ValidationError(f"dock_visibility[{dock_id!r}] must be a boolean.")
+                    validated_docks[str(dock_id)] = vis
 
+            next_ws_to_commit: Workspace | None = None
             if "color_mode" in args or "channel_colors" in args:
                 ws = bridge.workspace()
                 next_mode = ws.color_mode
@@ -2016,12 +2151,38 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     for ch_key, col_val in raw_cols.items():
                         if col_val is None or col_val == "":
                             next_colors.pop(str(ch_key), None)
-                        elif is_valid_color_spec(str(col_val)):
-                            next_colors[str(ch_key)] = str(col_val)
+                        elif isinstance(col_val, str) and is_valid_color_spec(col_val):
+                            next_colors[str(ch_key)] = col_val
                         else:
                             raise ValidationError(f"Invalid color spec {col_val!r} for {ch_key!r}.")
                     applied["channel_colors"] = raw_cols
-                bridge.commit_workspace(replace(ws, color_mode=next_mode, colors=next_colors))
+                next_ws_to_commit = replace(ws, color_mode=next_mode, colors=next_colors)
+
+            # 2. Apply all validated mutations atomically.
+            if theme is not None or fps_overlay is not None or footer_exp is not None:
+                bridge.set_ui_flags(
+                    theme=theme,
+                    health_footer_expanded=footer_exp,
+                    fps_overlay=fps_overlay,
+                )
+                if theme is not None:
+                    applied["theme"] = bridge.controller().settings.theme
+                if fps_overlay is not None:
+                    applied["show_fps_overlay"] = fps_overlay
+                if footer_exp is not None:
+                    applied["health_footer_expanded"] = footer_exp
+
+            if settings_updates:
+                bridge.store_settings(**settings_updates)
+
+            if validated_docks is not None:
+                dock_res: dict[str, bool] = {}
+                for dock_id, vis in validated_docks.items():
+                    dock_res[dock_id] = bridge.set_dock_visible(dock_id, vis)
+                applied["dock_visibility"] = dock_res
+
+            if next_ws_to_commit is not None:
+                bridge.commit_workspace(next_ws_to_commit)
 
             return {"updated": applied}
 

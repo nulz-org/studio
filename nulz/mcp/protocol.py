@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 import time
 from typing import Any, Callable
 
@@ -96,6 +97,87 @@ def _jsonrpc_error(ident: Any, code: int, message: str) -> dict[str, Any]:
         "id": ident,
         "error": {"code": code, "message": message},
     }
+
+
+def _validate_finite_json(value: Any, path: str = "arguments") -> None:
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValidationError(f"{path} must be a finite number, got {value!r}")
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            _validate_finite_json(v, f"{path}.{k}")
+    elif isinstance(value, list):
+        for idx, item in enumerate(value):
+            _validate_finite_json(item, f"{path}[{idx}]")
+
+
+def _matches_schema_type(value: Any, expected: str) -> bool:
+    if expected == "null":
+        return value is None
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        try:
+            return math.isfinite(float(value))
+        except OverflowError:
+            return False
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "object":
+        return isinstance(value, dict)
+    return True
+
+
+def _validate_value_against_schema(
+    value: Any, schema: dict[str, Any], path: str
+) -> None:
+    expected_type = schema.get("type")
+    if isinstance(expected_type, str):
+        if not _matches_schema_type(value, expected_type):
+            raise ValidationError(
+                f"{path} must be of type {expected_type!r}, got {type(value).__name__}"
+            )
+    elif isinstance(expected_type, list):
+        if not any(_matches_schema_type(value, t) for t in expected_type):
+            raise ValidationError(
+                f"{path} must match one of {expected_type!r}, got {type(value).__name__}"
+            )
+    if "enum" in schema:
+        allowed = schema["enum"]
+        if not any(
+            type(value) is type(opt) and value == opt
+            for opt in allowed
+        ):
+            raise ValidationError(f"{path} must be one of {allowed!r}")
+    if isinstance(value, list) and isinstance(schema.get("items"), dict):
+        item_schema = schema["items"]
+        for idx, item in enumerate(value):
+            _validate_value_against_schema(item, item_schema, f"{path}[{idx}]")
+    if isinstance(value, dict) and isinstance(schema.get("properties"), dict):
+        props = schema["properties"]
+        for req_key in schema.get("required", ()):
+            if req_key not in value:
+                raise ValidationError(f"missing required field {path}.{req_key}")
+        for k, v in value.items():
+            if k in props and isinstance(props[k], dict):
+                _validate_value_against_schema(v, props[k], f"{path}.{k}")
+
+
+def _validate_tool_arguments(schema: dict[str, Any], arguments: dict[str, Any]) -> None:
+    _validate_finite_json(arguments)
+    if not isinstance(schema, dict):
+        return
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        for k, v in arguments.items():
+            if k in props and isinstance(props[k], dict):
+                _validate_value_against_schema(v, props[k], k)
 
 
 def _truncate_json(value: Any, limit: int = MAX_ACTIVITY_JSON_CHARS) -> str:
@@ -275,6 +357,7 @@ class McpProtocolHandler:
                 label = spec.name
 
         try:
+            _validate_tool_arguments(spec.input_schema, arguments)
             raw_result = spec.handler(arguments)
             call_result = _format_tool_result(raw_result)
             duration_ms = (time.perf_counter() - started) * 1000.0

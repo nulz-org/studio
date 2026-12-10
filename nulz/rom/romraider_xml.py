@@ -314,6 +314,7 @@ class _RawRom:
     checksums: list[XmlChecksumDef]
     tables: list[_RawTable]
     source_path: Path | None = None
+    id_addr_offset: int | None = None
 
     @property
     def effective_scaling_bases(self) -> dict[str, dict[str, str]]:
@@ -622,17 +623,24 @@ def _merge_scalings(
                 if _effective_scaling_units(p_sc, scaling_bases) == c_units:
                     matched_idx = idx
                     break
+        is_placeholder_replace = False
         if matched_idx is None and len(merged) == 1 and len(child_scalings) == 1:
             has_expr = any(
                 k in c_sc for k in ("expression", "to_byte", "base", "name")
             )
-            if not has_expr or _is_placeholder_identity_scaling(merged[0], scaling_bases):
+            if not has_expr:
                 matched_idx = 0
+            elif _is_placeholder_identity_scaling(merged[0], scaling_bases):
+                matched_idx = 0
+                is_placeholder_replace = True
         if matched_idx is not None:
             p_prev = merged[matched_idx]
             p_base = (p_prev.get("base") or p_prev.get("name") or "").strip().lower()
             c_base = (c_sc.get("base") or c_sc.get("name") or "").strip().lower()
-            if c_base and c_base != p_base and (
+            if is_placeholder_replace:
+                # Replacing a generic raw/N/A placeholder scaling: do not leak placeholder attrs.
+                updated = dict(c_sc)
+            elif c_base and c_base != p_base and (
                 scaling_bases and c_base in scaling_bases
             ):
                 # Switching to a different <scalingbase>: drop inherited formula/storage attrs.
@@ -809,24 +817,42 @@ def _merge_table(
         effective_ax_len: str | None = None
         if merged_ax.slot == "x":
             override_x = ax_child_sx or ax_child_sy or ax_child_data_len
+            tbl_2d_override = (
+                non_empty_child.get("sizex") or non_empty_child.get("sizey")
+                if is_2d_table
+                else non_empty_child.get("sizex")
+            )
             if override_x:
                 merged_ax.attrs["sizex"] = override_x
+                merged_ax.attrs.pop("sizey", None)
                 effective_ax_len = override_x
                 if not child_set_sx:
                     merged.attrs["sizex"] = override_x
-            elif child_set_sx:
-                merged_ax.attrs["sizex"] = non_empty_child["sizex"]
-                effective_ax_len = non_empty_child["sizex"].strip()
+                if is_2d_table and not child_set_sy:
+                    merged.attrs.pop("sizey", None)
+            elif tbl_2d_override:
+                merged_ax.attrs["sizex"] = tbl_2d_override
+                merged_ax.attrs.pop("sizey", None)
+                effective_ax_len = tbl_2d_override.strip()
         elif merged_ax.slot == "y":
             override_y = ax_child_sy or ax_child_sx or ax_child_data_len
+            tbl_2d_override = (
+                non_empty_child.get("sizey") or non_empty_child.get("sizex")
+                if is_2d_table
+                else non_empty_child.get("sizey")
+            )
             if override_y:
                 merged_ax.attrs["sizey"] = override_y
+                merged_ax.attrs.pop("sizex", None)
                 effective_ax_len = override_y
                 if not child_set_sy:
                     merged.attrs["sizey"] = override_y
-            elif child_set_sy:
-                merged_ax.attrs["sizey"] = non_empty_child["sizey"]
-                effective_ax_len = non_empty_child["sizey"].strip()
+                if is_2d_table and not child_set_sx:
+                    merged.attrs.pop("sizex", None)
+            elif tbl_2d_override:
+                merged_ax.attrs["sizey"] = tbl_2d_override
+                merged_ax.attrs.pop("sizex", None)
+                effective_ax_len = tbl_2d_override.strip()
         if (
             effective_ax_len
             and merged_ax.is_static
@@ -837,18 +863,48 @@ def _merge_table(
             merged_ax.data_values = []
 
     # Propagate table sizex/sizey overrides to any inherited axis not touched by child.axes.
-    if child_set_sx and "x" not in touched_slots:
-        for ax in merged.axes:
-            if ax.slot == "x":
-                ax.attrs["sizex"] = non_empty_child["sizex"]
-                if ax.is_static and ax.data_values and str(len(ax.data_values)) != non_empty_child["sizex"].strip():
-                    ax.data_values = []
-    if child_set_sy and "y" not in touched_slots:
-        for ax in merged.axes:
-            if ax.slot == "y":
-                ax.attrs["sizey"] = non_empty_child["sizey"]
-                if ax.is_static and ax.data_values and str(len(ax.data_values)) != non_empty_child["sizey"].strip():
-                    ax.data_values = []
+    if is_2d_table and len(merged.axes) == 1:
+        sole_ax = merged.axes[0]
+        if sole_ax.slot not in touched_slots:
+            tbl_override = non_empty_child.get("sizex") or non_empty_child.get("sizey")
+            if tbl_override:
+                if sole_ax.slot == "x":
+                    sole_ax.attrs["sizex"] = tbl_override
+                    sole_ax.attrs.pop("sizey", None)
+                else:
+                    sole_ax.attrs["sizey"] = tbl_override
+                    sole_ax.attrs.pop("sizex", None)
+                if sole_ax.is_static and sole_ax.data_values and str(len(sole_ax.data_values)) != tbl_override.strip():
+                    sole_ax.data_values = []
+    else:
+        if child_set_sx and "x" not in touched_slots:
+            for ax in merged.axes:
+                if ax.slot == "x":
+                    ax.attrs["sizex"] = non_empty_child["sizex"]
+                    ax.attrs.pop("sizey", None)
+                    if ax.is_static and ax.data_values and str(len(ax.data_values)) != non_empty_child["sizex"].strip():
+                        ax.data_values = []
+        if child_set_sy and "y" not in touched_slots:
+            for ax in merged.axes:
+                if ax.slot == "y":
+                    ax.attrs["sizey"] = non_empty_child["sizey"]
+                    ax.attrs.pop("sizex", None)
+                    if ax.is_static and ax.data_values and str(len(ax.data_values)) != non_empty_child["sizey"].strip():
+                        ax.data_values = []
+
+    if merged.unmatched_child_stub:
+        has_schema = bool(
+            merged.scalings
+            or merged.axes
+            or merged.states
+            or merged.bits
+            or any(
+                merged.attrs.get(k, "").strip()
+                for k in ("type", "storagetype", "category", "sizex", "sizey")
+            )
+        )
+        if has_schema:
+            merged.unmatched_child_stub = False
 
     return merged
 
@@ -923,6 +979,9 @@ def _resolve_raw_rom(
                 checksums=list(raw.checksums),
                 tables=root_tables,
                 source_path=raw.source_path,
+                id_addr_offset=(
+                    root_offset if raw.romid_fields.get("internalidaddress", "").strip() else None
+                ),
             )
             continue
 
@@ -942,6 +1001,10 @@ def _resolve_raw_rom(
         )
         merged_romid.update(raw.romid_fields)
         child_offset = _parse_signed_hex_int(merged_romid.get("offset")) or 0
+        if raw.romid_fields.get("internalidaddress", "").strip():
+            id_addr_offset: int | None = child_offset
+        else:
+            id_addr_offset = parent.id_addr_offset
 
         # Precedence: extra scalingbase files -> parent file -> child file -> parent <rom> -> child <rom>.
         merged_file_bases = {k: dict(v) for k, v in parent.file_scaling_bases.items()}
@@ -1023,6 +1086,7 @@ def _resolve_raw_rom(
             checksums=merged_checksums,
             tables=out_tables,
             source_path=raw.source_path,
+            id_addr_offset=id_addr_offset,
         )
 
     return resolved_cache[key]
@@ -1127,13 +1191,15 @@ def _materialize_axis(
 
     if raw_ax.is_static:
         static_vals = _parse_static_values(raw_ax.data_values)
+        preferred_dim = (
+            raw_ax.attrs.get("sizey") or raw_ax.attrs.get("sizex")
+            if raw_ax.slot == "y"
+            else raw_ax.attrs.get("sizex") or raw_ax.attrs.get("sizey")
+        )
         length = (
             len(static_vals)
             if static_vals
-            else (
-                _parse_int_auto(raw_ax.attrs.get("sizex") or raw_ax.attrs.get("sizey"))
-                or default_length
-            )
+            else (_parse_int_auto(preferred_dim) or default_length)
         )
         if length > MAX_STATIC_AXIS_LENGTH:
             raise ValueError(
@@ -1381,11 +1447,14 @@ def _materialize_table(
         single_ax_raw = axes_by_slot.get("x") or axes_by_slot.get("y")
         ax_len = None
         if single_ax_raw is not None:
+            ax_dim_raw = (
+                single_ax_raw.attrs.get("sizey") or single_ax_raw.attrs.get("sizex")
+                if single_ax_raw.slot == "y"
+                else single_ax_raw.attrs.get("sizex") or single_ax_raw.attrs.get("sizey")
+            )
             ax_len = (
                 (len(single_ax_raw.data_values) if single_ax_raw.is_static and single_ax_raw.data_values else None)
-                or _parse_int_auto(
-                    single_ax_raw.attrs.get("sizex") or single_ax_raw.attrs.get("sizey")
-                )
+                or _parse_int_auto(ax_dim_raw)
             )
         dim_len = (
             ax_len
@@ -1498,7 +1567,8 @@ def _materialize_rom(
     rom_endian = _parse_endian(rf.get("endian"), default="big")
     file_size = _parse_filesize(rf.get("filesize"))
     offset = _parse_signed_hex_int(rf.get("offset")) or 0
-    internal_id_address = raw_id_address - offset
+    eff_id_offset = resolved.id_addr_offset if resolved.id_addr_offset is not None else offset
+    internal_id_address = raw_id_address - eff_id_offset
     if internal_id_address < 0:
         return None
 
@@ -1883,18 +1953,43 @@ class RomRaiderXmlProvider:
         claimed_local: set[str] = set()
         claimed_local_scalings: set[str] = set()
         local_keys: list[str] = []
+        deferred_refinements: list[_RawRom] = []
         for _entry_path, raw_roms, top_bases in parsed_docs:
             for k, v in top_bases.items():
                 if k not in claimed_local_scalings:
                     shared_scalings[k] = dict(v)
                     claimed_local_scalings.add(k)
-            keys = _register_file_raw_roms(
-                raw_roms,
+            if multi:
+                base_batch: list[_RawRom] = []
+                for raw in raw_roms:
+                    rk = raw.xmlid.strip().upper()
+                    if raw.base and raw.base.strip().upper() == rk:
+                        deferred_refinements.append(raw)
+                    else:
+                        base_batch.append(raw)
+                keys = _register_file_raw_roms(
+                    base_batch,
+                    raw_by_key,
+                    claimed_local,
+                    allow_local_override=False,
+                )
+                local_keys.extend(keys)
+            else:
+                keys = _register_file_raw_roms(
+                    raw_roms,
+                    raw_by_key,
+                    claimed_local,
+                    allow_local_override=True,
+                )
+                local_keys.extend(keys)
+        if deferred_refinements:
+            ref_keys = _register_file_raw_roms(
+                deferred_refinements,
                 raw_by_key,
                 claimed_local,
-                allow_local_override=not multi,
+                allow_local_override=False,
             )
-            local_keys.extend(keys)
+            local_keys.extend(ref_keys)
 
         resolved_cache: dict[str, _RawRom] = {}
         concrete: list[RomDefinition] = []
@@ -1919,6 +2014,8 @@ class RomRaiderXmlProvider:
                 )
                 if rom_def is not None:
                     concrete.append(rom_def)
+            except _InheritanceSafetyError:
+                raise
             except Exception as exc:
                 if not isolate:
                     raise

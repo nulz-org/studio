@@ -20,8 +20,13 @@ _PCLINK_RE = re.compile(
 )
 
 
-def _parse_numeric_token(token: str) -> float:
+def _parse_numeric_token(token: str, *, scaling: ScalingDef | None = None) -> float:
     tok = token.strip()
+    if scaling is not None and (scaling.has_percent_suffix or tok.endswith("%")):
+        try:
+            return scaling.parse_display_value(tok)
+        except OverflowError as exc:
+            raise ValueError(f"numeric literal out of range: {token!r}") from exc
     try:
         if tok.startswith(("0x", "0X", "+0x", "+0X", "-0x", "-0X")):
             val = float(int(tok, 16))
@@ -515,6 +520,7 @@ def paste_selection_tsv(
 ) -> int:
     """Paste tab/comma/whitespace-separated numeric values starting at ``anchor``."""
     tbl = session.table(table_id)
+    scaling = session.active_scaling(table_id)
     base_r, base_c = anchor
     raw_lines = tsv_text.splitlines()
     while raw_lines and not raw_lines[0].strip():
@@ -537,7 +543,7 @@ def paste_selection_tsv(
                 continue
             r, c = base_r + dr, base_c + dc
             if 0 <= r < tbl.rows and 0 <= c < tbl.cols:
-                updates[(r, c)] = _parse_numeric_token(tok)
+                updates[(r, c)] = _parse_numeric_token(tok, scaling=scaling)
     if not updates:
         return 0
     changed = session.write_table_cells(table_id, updates, label="Paste TSV")

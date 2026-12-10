@@ -207,19 +207,43 @@ class DefinitionManager:
             if j == exclude_idx or j not in preparsed:
                 continue
             docs = preparsed[j]
+            src_j = Path(self._entries[j].path).expanduser()
+            multi_src = src_j.is_dir() or src_j.suffix.lower() == ".zip"
             source_claimed_scalings: set[str] = set()
             source_claimed_roms: set[str] = set()
-            multi_doc = len(docs) > 1
+            deferred_refinements: list[_RawRom] = []
             for _sub_path, raw_roms, top_bases in docs:
                 for sb_k, sb_v in top_bases.items():
                     if sb_k not in source_claimed_scalings:
                         shared_scalings[sb_k] = dict(sb_v)
                         source_claimed_scalings.add(sb_k)
+                if multi_src:
+                    base_batch: list[_RawRom] = []
+                    for raw in raw_roms:
+                        rk = raw.xmlid.strip().upper()
+                        if raw.base and raw.base.strip().upper() == rk:
+                            deferred_refinements.append(raw)
+                        else:
+                            base_batch.append(raw)
+                    _register_file_raw_roms(
+                        base_batch,
+                        shared_roms,
+                        source_claimed_roms,
+                        allow_local_override=False,
+                    )
+                else:
+                    _register_file_raw_roms(
+                        raw_roms,
+                        shared_roms,
+                        source_claimed_roms,
+                        allow_local_override=True,
+                    )
+            if deferred_refinements:
                 _register_file_raw_roms(
-                    raw_roms,
+                    deferred_refinements,
                     shared_roms,
                     source_claimed_roms,
-                    allow_local_override=not multi_doc,
+                    allow_local_override=False,
                 )
         return shared_roms, shared_scalings
 
@@ -356,7 +380,10 @@ class DefinitionManager:
                 if cleaned:
                     entries.append(DefinitionSourceEntry(path=cleaned, enabled=True))
             elif isinstance(item, Mapping):
-                cleaned = str(item.get("path", "")).strip()
+                raw_path = item.get("path")
+                if not isinstance(raw_path, str):
+                    continue
+                cleaned = raw_path.strip()
                 if cleaned:
                     entries.append(
                         DefinitionSourceEntry(

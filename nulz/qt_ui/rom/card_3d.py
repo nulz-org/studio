@@ -381,25 +381,24 @@ class _Rom3DSurfaceCanvas(QWidget):
         if self._edit_node is not None and self._edit_start_vals:
             session = self._get_session()
             if session is not None:
-                scaling = session.active_scaling(self._table_id)
-                dy = self._edit_start_y - float(pt.y())
-                delta = (dy / 12.0) * scaling.fine_step()
-                self._edit_last_delta = delta
-                updates = {
-                    cell: base_val + delta
-                    for cell, base_val in self._edit_start_vals.items()
-                    if math.isfinite(base_val + delta)
-                }
-                if updates:
-                    try:
-                        if session.write_table_cells(
-                            self._table_id,
-                            updates,
-                            label="3D surface drag",
-                        ):
-                            self.edited.emit()
-                    except (ValueError, ZeroDivisionError):
-                        pass
+                try:
+                    scaling = session.active_scaling(self._table_id)
+                    dy = self._edit_start_y - float(pt.y())
+                    delta = (dy / 12.0) * scaling.fine_step()
+                    self._edit_last_delta = delta
+                    updates = {
+                        cell: base_val + delta
+                        for cell, base_val in self._edit_start_vals.items()
+                        if math.isfinite(base_val + delta)
+                    }
+                    if updates and session.write_table_cells(
+                        self._table_id,
+                        updates,
+                        label="3D surface drag",
+                    ):
+                        self.edited.emit()
+                except (KeyError, ValueError, ZeroDivisionError, IndexError, OverflowError):
+                    pass
                 self.update()
             event.accept()
             return
@@ -1410,11 +1409,11 @@ class Rom3DWidgetCard(WidgetCardBase):
             return
         try:
             session.table(self._table_id)
-        except KeyError:
+            dlg = AxisSetupDialog(
+                session, self._get_tracker(), self._table_id, self._get_catalog(), parent=self
+            )
+        except (KeyError, IndexError, ValueError):
             return
-        dlg = AxisSetupDialog(
-            session, self._get_tracker(), self._table_id, self._get_catalog(), parent=self
-        )
         if dlg.exec() == dlg.DialogCode.Accepted:
             self._handle_edited()
 

@@ -228,14 +228,14 @@ def _pack_scalar(
 
 def _table_effective_bit_mask(tbl: TableDef) -> int | None:
     """Return the bit mask owned by ``tbl`` for masked tables or BitwiseSwitch tables."""
-    if tbl.is_bitwise and tbl.bits and tbl.storage_type not in ("float", "bloblist"):
+    if tbl.is_bitwise and tbl.storage_type not in ("float", "bloblist"):
         width = tbl.element_width
         word_mask = (1 << (width * 8)) - 1
         owned = 0
-        for b in tbl.bits:
+        for b in (tbl.bits or ()):
             if 0 <= b.position < width * 8:
                 owned |= 1 << b.position
-        return (owned & word_mask) if owned else None
+        return owned & word_mask
     if (
         tbl.bit_mask is not None
         and not tbl.is_switch
@@ -677,11 +677,11 @@ class RomSession:
                 byte_len = tbl.byte_length
                 p_start = tbl.address
                 p_end = p_start + byte_len
-                if p_end <= len(buf):
+                if 0 <= p_start and p_end <= len(buf):
                     eff_mask = _table_effective_bit_mask(tbl)
                     for m_addr in tbl.mirrors:
                         m_end = m_addr + byte_len
-                        if m_end > len(buf):
+                        if m_addr < 0 or m_end > len(buf):
                             continue
                         if eff_mask is not None:
                             total = tbl.rows * tbl.cols
@@ -731,11 +731,11 @@ class RomSession:
                 ax_len = ax.byte_length
                 p_start = ax.address
                 p_end = p_start + ax_len
-                if p_end > len(buf):
+                if p_start < 0 or p_end > len(buf):
                     continue
                 for m_addr in ax.mirrors:
                     m_end = m_addr + ax_len
-                    if m_end > len(buf):
+                    if m_addr < 0 or m_end > len(buf):
                         continue
                     if mv[p_start:p_end] != mv[m_addr:m_end]:
                         diff = sum(
@@ -794,7 +794,9 @@ class RomSession:
             if table_id is not None
             else f"Resync {synced_regions} mirrored region(s)"
         )
-        committed = self._commit(edits, label=label, table_id=table_id)
+        committed = self._commit(
+            edits, label=label, table_id=table_id, capture_short_term=False
+        )
         return synced_regions if committed else 0
 
     def read_cell_raw(

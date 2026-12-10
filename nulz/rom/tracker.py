@@ -27,32 +27,35 @@ def project_axis(value: float, breakpoints: Sequence[float]) -> tuple[float, int
         return 0.0, 0
     if n == 1:
         return 0.0, 0
+    fval = float(value)
+    if math.isnan(fval):
+        return 0.0, 0
 
     nums = [float(b) for b in breakpoints]
     if all(math.isfinite(v) for v in nums):
         is_asc = all(nums[i] <= nums[i + 1] for i in range(n - 1)) and nums[0] < nums[-1]
         is_desc = all(nums[i] >= nums[i + 1] for i in range(n - 1)) and nums[0] > nums[-1]
         if is_asc:
-            if value < nums[0]:
+            if fval < nums[0]:
                 return 0.0, 0
             for idx in range(n - 1):
                 a = nums[idx]
                 b = nums[idx + 1]
-                if a <= value <= b:
+                if a <= fval <= b:
                     span = b - a
-                    frac = 0.0 if abs(span) < 1e-12 else (value - a) / span
+                    frac = 0.0 if abs(span) < 1e-12 else (fval - a) / span
                     coord = idx + max(0.0, min(1.0, frac))
                     return coord, int(round(coord))
             return float(n - 1), n - 1
         if is_desc:
-            if value > nums[0]:
+            if fval > nums[0]:
                 return 0.0, 0
             for idx in range(n - 1):
                 a = nums[idx]
                 b = nums[idx + 1]
-                if a >= value >= b:
+                if a >= fval >= b:
                     span = b - a
-                    frac = 0.0 if abs(span) < 1e-12 else (value - a) / span
+                    frac = 0.0 if abs(span) < 1e-12 else (fval - a) / span
                     coord = idx + max(0.0, min(1.0, frac))
                     return coord, int(round(coord))
             return float(n - 1), n - 1
@@ -61,7 +64,14 @@ def project_axis(value: float, breakpoints: Sequence[float]) -> tuple[float, int
     finite_indices = [i for i in range(n) if math.isfinite(nums[i])]
     if not finite_indices:
         return 0.0, 0
-    best_idx = min(finite_indices, key=lambda i: abs(nums[i] - value))
+    if math.isinf(fval):
+        best_idx = (
+            max(finite_indices, key=lambda i: nums[i])
+            if fval > 0
+            else min(finite_indices, key=lambda i: nums[i])
+        )
+        return float(best_idx), best_idx
+    best_idx = min(finite_indices, key=lambda i: abs(nums[i] - fval))
     return float(best_idx), best_idx
 
 
@@ -74,6 +84,8 @@ def interpolate_map_output(
         return None
     cols = len(matrix[0])
     if cols == 0:
+        return None
+    if not (math.isfinite(float(fx)) and math.isfinite(float(fy))):
         return None
 
     cx = max(0.0, min(float(cols - 1), float(fx)))
@@ -268,8 +280,9 @@ class RomLiveTracker:
 
     def watch_table(self, table_id: str) -> MapTrackingState:
         """Ensure ``table_id`` is actively tracked and return its state."""
+        state = self.state_for(table_id)
         self._tracked_tables.add(table_id)
-        return self.state_for(table_id)
+        return state
 
     def unwatch_table(self, table_id: str) -> None:
         self._tracked_tables.discard(table_id)
@@ -294,6 +307,25 @@ class RomLiveTracker:
             self._bindings[table_id] = binding
         return binding
 
+    def _auto_axis_binding(
+        self, table_id: str, axis: str
+    ) -> tuple[str | None, float]:
+        if self._session is None:
+            return None, 1.0
+        try:
+            tbl = self._session.table(table_id)
+        except KeyError:
+            return None, 1.0
+        if axis == "x":
+            return _infer_axis_binding(
+                tbl.x_axis, self._session.active_axis_scaling(tbl.id, "x")
+            )
+        if tbl.is_3d:
+            return _infer_axis_binding(
+                tbl.y_axis, self._session.active_axis_scaling(tbl.id, "y")
+            )
+        return None, 1.0
+
     def set_binding(
         self,
         table_id: str,
@@ -304,32 +336,55 @@ class RomLiveTracker:
         keep_unset: bool = False,
     ) -> MapAxisBinding:
         cur = self.binding_for(table_id)
-        if keep_unset:
-            updated = MapAxisBinding(
-                x_channel=cur.x_channel if x_channel is None else x_channel,
-                y_channel=cur.y_channel if y_channel is None else y_channel,
-                overlay_channel=(
-                    cur.overlay_channel if overlay_channel is None else overlay_channel
-                ),
-                x_scale=cur.x_scale if x_channel is None else 1.0,
-                y_scale=cur.y_scale if y_channel is None else 1.0,
-            )
-            if x_channel is not None:
-                self._custom_x_bindings.add(table_id)
-            if y_channel is not None:
-                self._custom_y_bindings.add(table_id)
+        auto_x_ch, auto_x_scale = self._auto_axis_binding(table_id, "x")
+        auto_y_ch, auto_y_scale = self._auto_axis_binding(table_id, "y")
+
+        new_x = cur.x_channel if (keep_unset and x_channel is None) else x_channel
+        new_y = cur.y_channel if (keep_unset and y_channel is None) else y_channel
+        new_ov = (
+            cur.overlay_channel
+            if (keep_unset and overlay_channel is None)
+            else overlay_channel
+        )
+
+        if keep_unset and x_channel is None:
+            new_x_scale = cur.x_scale
+        elif new_x == auto_x_ch:
+            new_x_scale = auto_x_scale
+            self._custom_x_bindings.discard(table_id)
         else:
-            updated = MapAxisBinding(
-                x_channel=x_channel,
-                y_channel=y_channel,
-                overlay_channel=overlay_channel,
-            )
+            new_x_scale = 1.0
             self._custom_x_bindings.add(table_id)
+
+        if keep_unset and y_channel is None:
+            new_y_scale = cur.y_scale
+        elif new_y == auto_y_ch:
+            new_y_scale = auto_y_scale
+            self._custom_y_bindings.discard(table_id)
+        else:
+            new_y_scale = 1.0
             self._custom_y_bindings.add(table_id)
+
+        updated = MapAxisBinding(
+            x_channel=new_x,
+            y_channel=new_y,
+            overlay_channel=new_ov,
+            x_scale=new_x_scale,
+            y_scale=new_y_scale,
+        )
         self._bindings[table_id] = updated
         if table_id in self._states:
-            self._states[table_id].reset_trail()
-            self._states[table_id].reset_hits()
+            st = self._states[table_id]
+            st.reset_trail()
+            st.reset_hits()
+            if new_x != cur.x_channel or new_y != cur.y_channel:
+                st.fx = None
+                st.fy = None
+                st.x_val = None
+                st.y_val = None
+                st.active_r = None
+                st.active_c = None
+                st.interpolated_output = None
         return updated
 
     def set_trail_length(self, length: int) -> None:
@@ -340,7 +395,10 @@ class RomLiveTracker:
     def set_hit_mode(self, mode: HitMode, *, interval_s: float | None = None) -> None:
         self._hit_mode = mode
         if interval_s is not None:
-            self._hit_interval_s = max(0.0, float(interval_s))
+            iv = float(interval_s)
+            if not math.isfinite(iv):
+                raise ValueError(f"interval_s must be finite, got {interval_s!r}")
+            self._hit_interval_s = max(0.0, iv)
 
     def state_for(self, table_id: str) -> MapTrackingState:
         state = self._states.get(table_id)
@@ -435,12 +493,16 @@ class RomLiveTracker:
         table_ids: Sequence[str] | None = None,
     ) -> None:
         """Update operating point, trail, hit counts, and overlay averages."""
-        if self._session is None:
+        if self._session is None or not math.isfinite(float(timestamp)):
             return
+        ts = float(timestamp)
         self._sync_revision()
         targets = tuple(table_ids) if table_ids is not None else tuple(self._tracked_tables)
         for table_id in targets:
-            tbl = self._session.table(table_id)
+            try:
+                tbl = self._session.table(table_id)
+            except KeyError:
+                continue
             if not (tbl.is_3d or tbl.is_2d):
                 continue
             state = self.state_for(table_id)
@@ -493,11 +555,11 @@ class RomLiveTracker:
 
             # Append to bounded snake trail when moved beyond threshold.
             if not state.trail:
-                state.trail.append(TrailPoint(fx, fy, timestamp, x_val, y_val))
+                state.trail.append(TrailPoint(fx, fy, ts, x_val, y_val))
             else:
                 prev = state.trail[-1]
                 if math.hypot(fx - prev.fx, fy - prev.fy) >= self._move_threshold:
-                    state.trail.append(TrailPoint(fx, fy, timestamp, x_val, y_val))
+                    state.trail.append(TrailPoint(fx, fy, ts, x_val, y_val))
 
             # Hit counter and logged overlay average.
             cell = (active_r, active_c)
@@ -507,14 +569,14 @@ class RomLiveTracker:
             else:
                 if state._last_hit_time is None:
                     record_hit = True
-                elif timestamp < state._last_hit_time:
+                elif ts < state._last_hit_time:
                     record_hit = True
-                elif (timestamp - state._last_hit_time) >= self._hit_interval_s:
+                elif (ts - state._last_hit_time) >= self._hit_interval_s:
                     record_hit = True
 
             if record_hit:
                 state.hits[active_r][active_c] += 1
-                state._last_hit_time = timestamp
+                state._last_hit_time = ts
                 state._last_hit_cell = cell
                 ov_ch = binding.overlay_channel
                 if ov_ch and ov_ch in values:

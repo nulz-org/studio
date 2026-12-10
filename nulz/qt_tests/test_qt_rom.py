@@ -747,5 +747,113 @@ def test_rom_ui_hardening_empty_switch_unknown_combo_hex_axis_and_checksum_btn(
         qt_app.processEvents()
         c2 = window.workspace_area.canvas._cards[spec2.id]
         assert not _render_to_image(c2).isNull()
+
+        # Round-3 Qt hardening:
+        # (a) Rom2DWidgetCard._clear_stale_meta works on missing table (no AttributeError: dirty_label).
+        from dataclasses import replace as _dc_replace
+        from tools.can_dashboard.qt_ui.agent.qt_bridge import QtWorkbenchBridge
+
+        assert isinstance(c2, Rom2DWidgetCard)
+        c2.update_spec(_dc_replace(c2.spec, options={**c2.spec.options, "table_id": "__missing_table__"}))
+        c2._update_meta()
+        assert c2.unit_label.text() == ""
+
+        # (b) clear_compare resets open 2D/3D card compare view back to 'current'.
+        c2.update_spec(_dc_replace(c2.spec, options={**c2.spec.options, "table_id": high2d.id}))
+        plugin.set_compare_view("delta")
+        assert c2.table_canvas._view_mode == "delta"
+        plugin.clear_compare()
+        assert c2.table_canvas._view_mode == "current"
+
+        # (c) QtWorkbenchBridge.open_rom uses plugin.def_manager cleanly and rolls back on failure.
+        qt_bridge = QtWorkbenchBridge(window)
+        opened = qt_bridge.open_rom(neg_bin, defs_path=neg_xml)
+        assert opened.definition.rom_id.xmlid == "NEG1"
+        prev_entries = list(plugin.def_manager.entries())
+        bad_bin = tmp_path / "unmatched.bin"
+        bad_bin.write_bytes(b"\x00" * 16)
+        with pytest.raises(Exception):
+            qt_bridge.open_rom(bad_bin, defs_path=neg_xml)
+        assert list(plugin.def_manager.entries()) == prev_entries
+
+        # (d) Percent-formatted (0.0%) PclinkMathDialog + RomParamsWidgetCard + AxisSetupDialog + rebuild focus guard.
+        pct_xml = tmp_path / "pct.xml"
+        pct_xml.write_text(
+            """<roms>
+              <rom>
+                <romid>
+                  <xmlid>PCT1</xmlid>
+                  <internalidaddress>0</internalidaddress>
+                  <internalidstring>PCT1</internalidstring>
+                </romid>
+                <table name="DutyScalar" type="1D" category="Boost" storageaddress="0x10" storagetype="uint8">
+                  <scaling units="Duty" expression="x/255" to_byte="x*255" format="0.0%"/>
+                </table>
+                <table name="DTCFlag" type="BitwiseSwitch" category="DTC Switches" storageaddress="0x12" storagetype="uint8">
+                  <bit position="0" name="P0001"/>
+                </table>
+                <table name="Pct2D" type="2D" category="Boost" storageaddress="0x20" storagetype="uint8" sizex="3">
+                  <scaling units="Duty" expression="x/255" to_byte="x*255" format="0.0%"/>
+                  <table name="X" type="X Axis" storageaddress="0x30" storagetype="uint8" sizex="3">
+                    <scaling units="Duty" expression="x/255" to_byte="x*255" format="0.0%"/>
+                  </table>
+                </table>
+              </rom>
+            </roms>""",
+            encoding="utf-8",
+        )
+        pct_bin_a = tmp_path / "pct_a.bin"
+        pct_bin_b = tmp_path / "pct_b.bin"
+        pbuf_a = bytearray(64)
+        pbuf_a[0:4] = b"PCT1"
+        pbuf_a[0x10] = 64  # ~25.1%
+        pbuf_a[0x20:0x23] = bytes([64, 128, 192])
+        pbuf_a[0x30:0x33] = bytes([0, 128, 255])
+        pct_bin_a.write_bytes(bytes(pbuf_a))
+        pbuf_b = bytearray(pbuf_a)
+        pbuf_b[0x10] = 200
+        pct_bin_b.write_bytes(bytes(pbuf_b))
+
+        plugin.load_definition_pack(pct_xml, persist=False, replace_sources=True)
+        psess_a = plugin.open_rom(pct_bin_a, persist=False, interactive=False)
+        duty_tbl = psess_a.definition.table_by_name("DutyScalar")
+        dtc_tbl = psess_a.definition.table_by_name("DTCFlag")
+        pct2d_tbl = psess_a.definition.table_by_name("Pct2D")
+        assert duty_tbl is not None and dtc_tbl is not None and pct2d_tbl is not None
+
+        # PclinkMathDialog pre-fills plain engineering value without '%' so Enter does not apply +25%.
+        pdlg = PclinkMathDialog(psess_a, duty_tbl.id, [(0, 0)], parent=window)
+        assert not pdlg.expr_input.text().endswith("%")
+        pdlg.close()
+
+        # AxisSetupDialog round-trips 0.0% breakpoints without failing on '%'.
+        ax_dlg = AxisSetupDialog(psess_a, plugin.tracker, pct2d_tbl.id, window.controller.catalog, parent=window)
+        ax_dlg.unlock_edit_check.setChecked(True)
+        ax_dlg.x_table.item(1, 1).setText("40.0%")
+        ax_dlg._save_and_accept()
+        assert abs(psess_a.read_axis_values(pct2d_tbl.id, "x")[1] - 0.40) < 0.01
+
+        # RomParamsWidgetCard: "30.0%" assigns 0.30 (not +30%), focus_parameter expands collapsed DTC,
+        # and rebuilding after opening ROM B does NOT write uncommitted ROM A text into ROM B.
+        pspec = plugin.open_params_widget(force_new=True)
+        assert pspec is not None
+        qt_app.processEvents()
+        pcard = window.workspace_area.canvas._cards[pspec.id]
+        assert isinstance(pcard, RomParamsWidgetCard)
+        duty_ed = pcard._row_refs[duty_tbl.id]["edit"]
+        duty_ed.setText("30.0%")
+        pcard._commit_scalar(duty_tbl.id, duty_ed)
+        assert abs(psess_a.read_cell(duty_tbl.id, 0, 0) - 0.30) < 0.01
+
+        pcard.focus_parameter(dtc_tbl.id)
+        assert dtc_tbl.id in pcard._row_refs
+
+        # Uncommitted edit on ROM A + open ROM B -> rebuild_list must NOT corrupt ROM B.
+        duty_ed_a = pcard._row_refs[duty_tbl.id]["edit"]
+        duty_ed_a.setFocus()
+        duty_ed_a.setText("99.0%")
+        psess_b = plugin.open_rom(pct_bin_b, persist=False, interactive=False)
+        pcard.rebuild_list()
+        assert psess_b.working[0x10] == 200
     finally:
         window.shutdown()

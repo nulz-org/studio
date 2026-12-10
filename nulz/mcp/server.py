@@ -101,7 +101,10 @@ class _McpRequestHandler(BaseHTTPRequestHandler):
             return False, (HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Request body too large"})
         raw = self.rfile.read(length) if length > 0 else b""
         try:
-            return True, json.loads(raw.decode("utf-8"))
+            def _reject_constant(token: str) -> Any:
+                raise ValueError(f"Non-standard JSON constant {token!r} is not allowed")
+
+            return True, json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
         except (UnicodeDecodeError, ValueError):
             return False, (
                 HTTPStatus.BAD_REQUEST,

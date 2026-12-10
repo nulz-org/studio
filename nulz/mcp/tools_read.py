@@ -1265,6 +1265,11 @@ def register_read_tools(
                 src = "stock" if mode == "stock" else ("compare" if mode == "compare" else "current")
 
                 if tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist":
+                    if mode in {"delta_stock", "delta_compare"}:
+                        raise ValidationError(
+                            f"mode {mode!r} is only supported on numeric 1D/2D/3D tables "
+                            f"(not {tbl.type}/{tbl.storage_type})"
+                        )
                     try:
                         mod_cells = sorted([r, c] for r, c in session.modified_cells(table_id))
                         raw_bytes = session.read_table_raw_bytes(table_id, source=src)
@@ -1361,8 +1366,11 @@ def register_read_tools(
                     c0 = max(0, min(total_cols, col_range[0]))
                     c1 = max(c0, min(total_cols, col_range[1]))
 
-                x_vals = list(session.read_axis_values_cached(table_id, "x", source=src)) if tbl.x_axis is not None else []
-                y_vals = list(session.read_axis_values_cached(table_id, "y", source=src)) if tbl.y_axis is not None else []
+                try:
+                    x_vals = list(session.read_axis_values_cached(table_id, "x", source=src)) if tbl.x_axis is not None else []
+                    y_vals = list(session.read_axis_values_cached(table_id, "y", source=src)) if tbl.y_axis is not None else []
+                except (IndexError, ValueError) as exc:
+                    raise ValidationError(str(exc)) from exc
                 tbl_unit = (
                     session.active_scaling(table_id).units
                     if (
@@ -1561,12 +1569,17 @@ def register_read_tools(
             session = bridge.rom_session()
             if tracker is None or session is None:
                 raise NotFoundError("ROM live tracker is not active.")
-            state = tracker.state_for(table_id)
+            try:
+                session.table(table_id)
+            except KeyError as exc:
+                raise NotFoundError(f"Unknown ROM table: {table_id!r}") from exc
+            is_watched = table_id in tracker.tracked_table_ids()
+            state = tracker._states.get(table_id)
             binding = tracker.binding_for(table_id)
             if state is None:
                 return {
                     "table_id": table_id,
-                    "watched": False,
+                    "watched": is_watched,
                     "binding": (
                         {
                             "x_channel": binding.x_channel,
@@ -1590,7 +1603,7 @@ def register_read_tools(
             ]
             return {
                 "table_id": table_id,
-                "watched": True,
+                "watched": is_watched,
                 "hit_mode": tracker.hit_mode,
                 "trail_length": tracker.trail_length,
                 "binding": (
@@ -1754,8 +1767,13 @@ def register_read_tools(
             if type(max_frames) is not int or not 1 <= max_frames <= 2000:
                 raise ValidationError("max_frames must be an integer in 1..2000")
             timeout_s = filters.get("timeout_s", 5.0)
-            if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
-                raise ValidationError("timeout_s must be a positive number")
+            if (
+                isinstance(timeout_s, bool)
+                or not isinstance(timeout_s, (int, float))
+                or not math.isfinite(float(timeout_s))
+                or timeout_s <= 0
+            ):
+                raise ValidationError("timeout_s must be a positive finite number")
             window_s = filters.get("window_s")
             t_start = filters.get("t_start")
             t_end = filters.get("t_end")

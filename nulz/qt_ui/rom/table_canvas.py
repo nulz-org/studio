@@ -557,14 +557,19 @@ class _RomTableCanvas(QWidget):
         tbl = self._table_def()
         if session is None or tbl is None:
             return
-        self._clamp_selection(tbl)
+        sel = self._clamp_selection(tbl)
+        top_left = (
+            (min(r for r, _c in sel), min(c for _r, c in sel))
+            if sel
+            else self._anchor
+        )
         text = QApplication.clipboard().text()
         if not text:
             return
         try:
-            if paste_selection_tsv(session, tbl.id, self._anchor, text) > 0:
+            if paste_selection_tsv(session, tbl.id, top_left, text) > 0:
                 self._after_edit()
-        except (KeyError, ValueError, ZeroDivisionError, IndexError) as exc:
+        except (KeyError, ValueError, ZeroDivisionError, IndexError, OverflowError) as exc:
             win = self.window()
             if hasattr(win, "toasts"):
                 win.toasts.push(f"Paste failed: {exc}")
@@ -576,7 +581,10 @@ class _RomTableCanvas(QWidget):
             return
         win = self.window()
         base_dir = win.dialog_dir("export_csv") if hasattr(win, "dialog_dir") else ""
-        default_name = f"{tbl.name.replace(' ', '_')}.csv"
+        safe_stem = "".join(
+            "_" if ch in '/\\:*?"<>|\x00' else ch for ch in tbl.name
+        ).replace(" ", "_").strip("._") or tbl.id
+        default_name = f"{safe_stem}.csv"
         initial = str(Path(base_dir) / default_name) if base_dir else default_name
         chosen, _ = QFileDialog.getSaveFileName(
             self,

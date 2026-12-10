@@ -92,7 +92,7 @@ class QtWorkbenchBridge(QObject):
 
     def _run_dispatched(self, payload: tuple[Callable[[], object], Future]) -> None:
         fn, future = payload
-        if future.cancelled():
+        if not future.set_running_or_notify_cancel():
             return
         if self._is_closed():
             future.set_exception(BridgeClosedError("Dashboard window is closing."))
@@ -265,10 +265,12 @@ class QtWorkbenchBridge(QObject):
         self, rom_path: Path, *, defs_path: Path | None = None
     ) -> RomSession:
         plugin = self._require_rom_plugin()
-        prev_entries = list(plugin.definition_manager.entries())
+        prev_entries = list(plugin.def_manager.entries())
         prev_pack = plugin.pack
+        loaded_defs = False
         if defs_path is not None:
             plugin.load_definition_pack(defs_path, persist=False, replace_sources=False)
+            loaded_defs = True
         elif plugin.pack is None:
             default_pack = default_definition_pack_path()
             if default_pack is None:
@@ -276,10 +278,11 @@ class QtWorkbenchBridge(QObject):
             plugin.load_definition_pack(
                 default_pack, persist=False, replace_sources=False
             )
+            loaded_defs = True
         try:
             session = plugin.open_rom(rom_path, interactive=False)
         except Exception:
-            if defs_path is not None:
+            if loaded_defs:
                 # Roll back definition manager entries so failed open_rom has no side effects.
                 try:
                     plugin.apply_definition_sources(prev_entries, persist=False)
@@ -288,7 +291,7 @@ class QtWorkbenchBridge(QObject):
             raise
         if defs_path is not None:
             plugin.apply_definition_sources(
-                list(plugin.definition_manager.entries()), persist=True
+                list(plugin.def_manager.entries()), persist=True
             )
         return session
 

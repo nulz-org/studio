@@ -280,7 +280,120 @@ _SAFE_ENV: dict[str, Any] = {
 }
 
 _JEP_IF_RE = re.compile(r"\bif\s*\(", re.IGNORECASE)
-_JEP_BANG_RE = re.compile(r"!(?!=)")
+_JEP_ELSE_RE = re.compile(r"\s*else\b", re.IGNORECASE)
+_JEP_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_JEP_NUM_RE = re.compile(
+    r"0[xX][0-9a-fA-F]+|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+)
+
+
+def _find_matching_paren(text: str, open_idx: int) -> int:
+    """Return index of matching ``)`` for ``text[open_idx] == '('``, or -1."""
+    depth = 0
+    for idx in range(open_idx, len(text)):
+        ch = text[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+def _rewrite_jep_if(text: str) -> str:
+    """Rewrite JEP ``if(cond, a, b)`` calls while preserving Python ``a if (cond) else b``."""
+    out: list[str] = []
+    pos = 0
+    while pos < len(text):
+        match = _JEP_IF_RE.search(text, pos)
+        if match is None:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : match.start()])
+        open_idx = match.end() - 1
+        close_idx = _find_matching_paren(text, open_idx)
+        if close_idx < 0:
+            # Unmatched paren: rewrite so AST parse reports syntax error cleanly.
+            out.append("__jep_if(")
+            pos = match.end()
+            continue
+        inner = text[open_idx + 1 : close_idx]
+        after = text[close_idx + 1 :]
+        # Check for top-level comma inside (...) or absence of trailing `else`.
+        has_top_comma = False
+        depth = 0
+        for ch in inner:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                has_top_comma = True
+                break
+        is_python_ternary = (not has_top_comma) and (_JEP_ELSE_RE.match(after) is not None)
+        rewritten_inner = _rewrite_jep_if(inner)
+        if is_python_ternary:
+            out.append(text[match.start() : open_idx + 1])
+            out.append(rewritten_inner)
+            out.append(")")
+        else:
+            out.append("__jep_if(")
+            out.append(rewritten_inner)
+            out.append(")")
+        pos = close_idx + 1
+    return "".join(out)
+
+
+def _scan_unary_operand_end(text: str, start: int) -> int:
+    """Return end index of one JEP unary operand starting at ``start`` (or ``start`` if invalid)."""
+    n = len(text)
+    idx = start
+    while idx < n and text[idx].isspace():
+        idx += 1
+    if idx >= n:
+        return start
+    ch = text[idx]
+    if ch in ("+", "-", "~") or (ch == "!" and (idx + 1 >= n or text[idx + 1] != "=")):
+        end = _scan_unary_operand_end(text, idx + 1)
+        return end if end > idx + 1 else start
+    if ch == "(":
+        close_idx = _find_matching_paren(text, idx)
+        return close_idx + 1 if close_idx >= 0 else start
+    m_num = _JEP_NUM_RE.match(text, idx)
+    if m_num is not None:
+        return m_num.end()
+    m_id = _JEP_IDENT_RE.match(text, idx)
+    if m_id is not None:
+        end = m_id.end()
+        ws = end
+        while ws < n and text[ws].isspace():
+            ws += 1
+        if ws < n and text[ws] == "(":
+            close_idx = _find_matching_paren(text, ws)
+            if close_idx >= 0:
+                return close_idx + 1
+        return end
+    return start
+
+
+def _rewrite_jep_not(text: str) -> str:
+    """Rewrite JEP unary ``!expr`` to ``__jep_not(expr)`` preserving high unary precedence."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch == "!" and (pos + 1 >= n or text[pos + 1] != "="):
+            end = _scan_unary_operand_end(text, pos + 1)
+            if end > pos + 1:
+                operand = text[pos + 1 : end].strip()
+                out.append(f"__jep_not({_rewrite_jep_not(operand)})")
+                pos = end
+                continue
+        out.append(ch)
+        pos += 1
+    return "".join(out)
 
 
 def _preprocess_jep_expr(expr: str) -> str:
@@ -302,11 +415,11 @@ def _preprocess_jep_expr(expr: str) -> str:
         text = text.replace("&&", " and ")
     if "||" in text:
         text = text.replace("||", " or ")
-    if "!" in text:
-        text = _JEP_BANG_RE.sub(" not ", text)
     if _JEP_IF_RE.search(text):
-        text = _JEP_IF_RE.sub("__jep_if(", text)
-    return text
+        text = _rewrite_jep_if(text)
+    if "!" in text:
+        text = _rewrite_jep_not(text)
+    return text.strip()
 
 
 def _rewrite_safe_node(node: ast.AST, expr: str) -> ast.expr:
@@ -432,6 +545,16 @@ def _rewrite_safe_node(node: ast.AST, expr: str) -> ast.expr:
                 f"only direct function calls are allowed in scaling expression {expr!r}"
             )
         fname = node.func.id.lower()
+        if fname == "__jep_not":
+            if len(node.args) != 1:
+                raise ValueError(
+                    f"operator '!' expects 1 operand, got {len(node.args)} in {expr!r}"
+                )
+            return ast.Call(
+                func=ast.Name(id="__op_not", ctx=ast.Load()),
+                args=[_rewrite_safe_node(node.args[0], expr)],
+                keywords=[],
+            )
         if fname == "__jep_if":
             if len(node.args) != 3:
                 raise ValueError(
@@ -513,8 +636,8 @@ def eval_scaling_expr(expr: str, x: float) -> float:
 
 
 _DECIMAL_FRAC_RE = re.compile(r"[0#,]*\.([0#]+)")
-_PRINTF_FLOAT_RE = re.compile(r"^%[#0\-+ ]*\d*(?:\.(\d+))?[fFgGeE]$")
-_PRINTF_HEX_RE = re.compile(r"^%[#0\-+ ]*(\d*)(?:\.(\d+))?([xX])$")
+_PRINTF_FLOAT_RE = re.compile(r"^%[#0\-+ ]*\d*(?:\.(\d+))?[fFgGeE](%%?)?$")
+_PRINTF_HEX_RE = re.compile(r"^(?:0[xX])?%[#0\-+ ]*(\d*)(?:\.(\d+))?([xX])$")
 _PREFIX_HEX_RE = re.compile(r"^0[xX]([0#]+)$")
 MAX_FORMAT_DECIMALS = 15
 MAX_FORMAT_HEX_WIDTH = 32
@@ -560,6 +683,61 @@ class ScalingDef:
         pos_fmt = fmt.split(";", 1)[0].rstrip()
         return pos_fmt.endswith("%")
 
+    @property
+    def is_percent_scaled(self) -> bool:
+        """True when display multiplies by 100 and appends ``%`` (Java DecimalFormat ``0.0%``)."""
+        return self._is_percent_format()
+
+    def _has_literal_percent_suffix(self) -> bool:
+        fmt = (self.format or "0").strip()
+        m_printf = _PRINTF_FLOAT_RE.match(fmt)
+        return bool(m_printf is not None and m_printf.group(2))
+
+    @property
+    def has_percent_suffix(self) -> bool:
+        """True when formatted values end with ``%`` (scaled DecimalFormat or literal printf ``%%``)."""
+        return self._is_percent_format() or self._has_literal_percent_suffix()
+
+    def parse_display_value(self, text: str) -> float:
+        """Parse a user-facing formatted value back into engineering units."""
+        raw = str(text).strip()
+        if not raw:
+            raise ValueError("empty numeric value")
+        has_pct = raw.endswith("%")
+        if has_pct:
+            if not self.has_percent_suffix:
+                raise ValueError(f"unexpected '%' suffix in numeric value {text!r}")
+            raw = raw[:-1].strip()
+            if not raw:
+                raise ValueError(f"empty numeric value in {text!r}")
+        low = raw.lower()
+        if low.startswith(("0x", "+0x", "-0x")):
+            val = float(int(low, 16))
+        else:
+            val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError(f"non-finite numeric value: {text!r}")
+        if self.is_percent_scaled:
+            val = val / 100.0
+        return val
+
+    def format_edit_value(self, value: float | None) -> str:
+        """Format an engineering value for numeric/PCLink editors without ambiguous ``%`` suffixes."""
+        if value is None or not math.isfinite(value):
+            return ""
+        if self.is_hex_format():
+            return self.format_value(value)
+        dec = self.decimals()
+        if self.is_percent_scaled:
+            dec = min(MAX_FORMAT_DECIMALS, dec + 2)
+        if dec <= 0:
+            rounded = round(value)
+            return "0" if rounded == 0 else f"{rounded:.0f}"
+        rounded_f = round(value, dec)
+        if rounded_f == 0.0:
+            rounded_f = 0.0
+        return f"{rounded_f:.{dec}f}"
+
     def decimals(self) -> int:
         fmt = (self.format or "0").strip()
         m_printf = _PRINTF_FLOAT_RE.match(fmt)
@@ -599,10 +777,11 @@ class ScalingDef:
             sign = "-" if iv < 0 else ""
             return f"{sign}0x{abs(iv):0{width}{spec}}"
         is_pct = self._is_percent_format()
+        literal_pct = self._has_literal_percent_suffix()
         display_val = value * 100.0 if is_pct else value
         if not math.isfinite(display_val):
             return "--"
-        suffix = "%" if is_pct else ""
+        suffix = "%" if (is_pct or literal_pct) else ""
         dec = self.decimals()
         if dec <= 0:
             rounded = round(display_val)
@@ -1354,13 +1533,14 @@ def load_json_definition_pack(path: Path | str) -> RomDefinitionPack:
             candidates = [
                 name
                 for name in members
-                if name.endswith(f"/{DEFAULT_PACK_NAME}") or name == DEFAULT_PACK_NAME
+                if (norm := name.replace("\\", "/")) == DEFAULT_PACK_NAME
+                or norm.endswith(f"/{DEFAULT_PACK_NAME}")
             ]
             if not candidates:
                 candidates = [
                     name
                     for name in sorted(members)
-                    if name.endswith(".romdef.json")
+                    if name.replace("\\", "/").endswith(".romdef.json")
                 ]
             if not candidates:
                 raise ValueError(

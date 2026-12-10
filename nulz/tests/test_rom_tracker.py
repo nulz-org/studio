@@ -264,6 +264,65 @@ class RomLiveTrackerTest(unittest.TestCase):
         self.assertEqual(b.x_channel, "alpha_n_flow")
         self.assertEqual(b.x_scale, 1.0)
 
+    def test_round3_watch_guard_qh0_scale_crosshair_reset_and_nonfinite(self) -> None:
+        from tools.can_dashboard.rom.defs import AxisDef, RomDefinition, RomIdDef, ScalingDef, TableDef
+        from tools.can_dashboard.rom.engine import RomSession
+
+        sc_pct = ScalingDef(units="QH0 Flow Quantity [%]", expression="x*100/256", to_raw="x*256/100")
+        ax_x = AxisDef(
+            kind="rom", name="QH0", address=0x10, storage_type="uint8", endian="big",
+            length=4, scaling=sc_pct, static_values=None,
+        )
+        t1 = TableDef(
+            id="t1", type="2D", name="Fuel Comp", category="Fuel", description="",
+            address=0x20, storage_type="uint8", endian="big", size_x=4, size_y=1,
+            scaling=ScalingDef(), x_axis=ax_x,
+        )
+        buf = bytearray(0x40)
+        buf[0x10:0x14] = bytes([0, 64, 128, 255])
+        sess = RomSession(
+            RomDefinition(RomIdDef("T3", 0, "", file_size=0x40), None, (t1,)),
+            bytes(buf),
+        )
+        tr = RomLiveTracker(sess)
+
+        # watch_table with unknown table_id must not poison _tracked_tables or observe().
+        with self.assertRaises(KeyError):
+            tr.watch_table("nonexistent")
+        self.assertEqual(tr.tracked_table_ids(), ())
+        tr.watch_table("t1")
+        tr.observe({"alpha_n_flow": 128.0}, 1.0)
+        self.assertEqual(sum(sum(r) for r in tr.state_for("t1").hits), 1)
+
+        # set_binding preserving same auto channel retains QH0 x_scale (100/256).
+        b0 = tr.binding_for("t1")
+        self.assertAlmostEqual(b0.x_scale, 100.0 / 256.0)
+        b1 = tr.set_binding("t1", x_channel=b0.x_channel, y_channel=b0.y_channel, overlay_channel="afr_b1")
+        self.assertAlmostEqual(b1.x_scale, 100.0 / 256.0)
+
+        # Changing/clearing axis channel resets stale crosshair coordinates.
+        tr.observe({"alpha_n_flow": 128.0}, 2.0)
+        self.assertIsNotNone(tr.state_for("t1").fx)
+        tr.set_binding("t1", x_channel=None, y_channel=None, overlay_channel=None)
+        st = tr.state_for("t1")
+        self.assertIsNone(st.fx)
+        self.assertIsNone(st.active_c)
+        self.assertIsNone(st.interpolated_output)
+
+        # Non-finite project_axis / interpolate_map_output / observe timestamp / set_hit_mode.
+        self.assertEqual(project_axis(float("nan"), [1000.0, 2000.0, 3000.0]), (0.0, 0))
+        self.assertEqual(project_axis(float("inf"), [2000.0, 1000.0, 3000.0]), (2.0, 2))
+        self.assertEqual(project_axis(float("-inf"), [2000.0, 1000.0, 3000.0]), (1.0, 1))
+        self.assertIsNone(interpolate_map_output([[10.0, 20.0], [30.0, 40.0]], float("nan"), 0.5))
+
+        tr.set_binding("t1", x_channel="alpha_n_flow", y_channel=None, overlay_channel=None)
+        tr.observe({"alpha_n_flow": 128.0}, float("nan"))
+        tr.observe({"alpha_n_flow": 128.0}, 10.0)
+        tr.observe({"alpha_n_flow": 128.0}, 11.0)
+        self.assertEqual(sum(sum(r) for r in tr.state_for("t1").hits), 2)
+        with self.assertRaises(ValueError):
+            tr.set_hit_mode("cadence", interval_s=float("inf"))
+
 
 if __name__ == "__main__":
     unittest.main()
