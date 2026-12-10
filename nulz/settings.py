@@ -226,6 +226,8 @@ class Settings:
     last_defs_path: str = ""
     # Ordered priority list of ROM definition sources managed by Definition Manager.
     definition_sources: tuple[DefinitionSourceSetting, ...] = ()
+    # True once the user explicitly configured (including cleared) definition_sources.
+    definition_sources_configured: bool = False
     # Last opened ROM image path (.bin) for automatic reload on launch.
     last_rom_path: str = ""
     # Last visited directory per file-dialog category (replay, rom, defs, session, etc.).
@@ -667,7 +669,15 @@ def normalize(
         active_preset_name=normalize_path_str(document.get("active_preset_name"))[:120],
         logs_dir=normalize_path_str(document.get("logs_dir")),
         last_defs_path=normalize_path_str(document.get("last_defs_path")),
-        definition_sources=normalize_definition_sources(document.get("definition_sources")),
+        definition_sources=(
+            parsed_def_sources := normalize_definition_sources(
+                document.get("definition_sources")
+            )
+        ),
+        definition_sources_configured=(
+            document.get("definition_sources_configured") is True
+            or bool(parsed_def_sources)
+        ),
         last_rom_path=normalize_path_str(document.get("last_rom_path")),
         last_dirs=normalize_last_dirs(document.get("last_dirs")),
         show_fps_overlay=document.get("show_fps_overlay") is True,
@@ -734,6 +744,9 @@ def to_document(settings: Settings) -> dict[str, Any]:
             {"path": item.path, "enabled": bool(item.enabled)}
             for item in normalize_definition_sources(settings.definition_sources)
         ],
+        "definition_sources_configured": bool(
+            settings.definition_sources_configured or settings.definition_sources
+        ),
         "last_rom_path": normalize_path_str(settings.last_rom_path),
         "last_dirs": normalize_last_dirs(settings.last_dirs),
         "show_fps_overlay": bool(settings.show_fps_overlay),

@@ -177,8 +177,12 @@ class RomWorkbenchPlugin:
         self._init_starter_workspace()
 
         # Auto-load persisted Definition Manager sources first, falling back to
-        # last_defs_path and finally the repository default JSON pack.
+        # last_defs_path and finally the repository default JSON pack unless the
+        # user explicitly cleared all sources in Definition Manager.
         saved_sources = window.controller.settings.definition_sources
+        sources_configured = bool(
+            getattr(window.controller.settings, "definition_sources_configured", False)
+        )
         if saved_sources:
             try:
                 self.apply_definition_sources(
@@ -190,18 +194,20 @@ class RomWorkbenchPlugin:
                 )
             except Exception:
                 pass
-        else:
+        elif not sources_configured:
             saved_defs = window.controller.settings.last_defs_path.strip()
-            candidate_defs: Path | None = None
-            if saved_defs and Path(saved_defs).exists():
-                candidate_defs = Path(saved_defs)
-            else:
-                candidate_defs = default_definition_pack_path()
-            if candidate_defs is not None:
+            candidates: list[Path] = []
+            if saved_defs and Path(saved_defs).expanduser().exists():
+                candidates.append(Path(saved_defs).expanduser())
+            default_pack = default_definition_pack_path()
+            if default_pack is not None and default_pack not in candidates:
+                candidates.append(default_pack)
+            for candidate_defs in candidates:
                 try:
                     self.load_definition_pack(candidate_defs, persist=False)
+                    break
                 except Exception:
-                    pass
+                    continue
         # Auto-load the last opened ROM image on startup when definitions are ready.
         smoke = bool(getattr(window.plan, "smoke_test", False))
         saved_rom = window.controller.settings.last_rom_path.strip()
@@ -467,6 +473,7 @@ class RomWorkbenchPlugin:
             primary_path = str(pack.source_path) if pack.source_path is not None else ""
             self.window.controller.store_settings(
                 definition_sources=settings_sources,
+                definition_sources_configured=True,
                 last_defs_path=primary_path,
             )
             self.window.controller.flush_settings()
@@ -517,6 +524,7 @@ class RomWorkbenchPlugin:
             self.window.controller.store_settings(
                 last_defs_path=str(resolved),
                 definition_sources=settings_sources,
+                definition_sources_configured=True,
             )
             self.window.controller.flush_settings()
         self.tree_dock.set_pack_summary(self._format_pack_summary())
@@ -713,6 +721,26 @@ class RomWorkbenchPlugin:
             synced = self.session.resync_mirrors()
             if synced:
                 self._on_rom_edited()
+        if self.session.definition.checksum_layout is None:
+            cs_box = QMessageBox(self.window)
+            cs_box.setIcon(QMessageBox.Icon.Warning)
+            cs_box.setWindowTitle("Checksum Recalculation Unavailable")
+            cs_box.setText(
+                f"ROM definition {self.session.definition.rom_id.xmlid} has no "
+                "bound checksum layout."
+            )
+            cs_box.setInformativeText(
+                "The exported .bin image will be written with unmodified checksums. "
+                "Recalculate checksums with a compatible flasher before flashing."
+            )
+            proceed_btn = cs_box.addButton(
+                "Export Without Checksum Recalculation",
+                QMessageBox.ButtonRole.AcceptRole,
+            )
+            cs_box.addButton(QMessageBox.StandardButton.Cancel)
+            cs_box.exec()
+            if cs_box.clickedButton() is not proceed_btn:
+                return
         default_name = (
             f"{self.session.definition.rom_id.xmlid}-modified.bin"
         )

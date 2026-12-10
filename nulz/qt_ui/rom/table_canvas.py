@@ -415,23 +415,19 @@ class _RomTableCanvas(QWidget):
             event.accept()
             return
         if key == Qt.Key.Key_PageUp:
-            if nudge_selection(session, tbl.id, self._selected, steps=1, coarse=True):
-                self._after_edit()
+            self._run_op(lambda s, tid, cells: nudge_selection(s, tid, cells, steps=1, coarse=True))
             event.accept()
             return
         if key == Qt.Key.Key_PageDown:
-            if nudge_selection(session, tbl.id, self._selected, steps=-1, coarse=True):
-                self._after_edit()
+            self._run_op(lambda s, tid, cells: nudge_selection(s, tid, cells, steps=-1, coarse=True))
             event.accept()
             return
         if key == Qt.Key.Key_Plus:
-            if nudge_selection(session, tbl.id, self._selected, steps=1, coarse=shift):
-                self._after_edit()
+            self._run_op(lambda s, tid, cells: nudge_selection(s, tid, cells, steps=1, coarse=shift))
             event.accept()
             return
         if key == Qt.Key.Key_Minus:
-            if nudge_selection(session, tbl.id, self._selected, steps=-1, coarse=shift):
-                self._after_edit()
+            self._run_op(lambda s, tid, cells: nudge_selection(s, tid, cells, steps=-1, coarse=shift))
             event.accept()
             return
         if ctrl and key == Qt.Key.Key_C:
@@ -463,34 +459,29 @@ class _RomTableCanvas(QWidget):
                 return
         if not ctrl and key == Qt.Key.Key_H:
             if len(self._selected) > 1:
-                if interpolate_horizontal(session, tbl.id, self._selected):
-                    self._after_edit()
+                self._run_op(interpolate_horizontal)
             else:
                 self.set_gradient(not self._gradient)
             event.accept()
             return
         if not ctrl and key == Qt.Key.Key_V:
-            if interpolate_vertical(session, tbl.id, self._selected):
-                self._after_edit()
+            self._run_op(interpolate_vertical)
             event.accept()
             return
         if not ctrl and key == Qt.Key.Key_B:
-            if interpolate_2d(session, tbl.id, self._selected):
-                self._after_edit()
+            self._run_op(interpolate_2d)
             event.accept()
             return
         if not ctrl and key == Qt.Key.Key_K:
             if len(self._selected) > 1:
-                if smooth_selection(session, tbl.id, self._selected):
-                    self._after_edit()
+                self._run_op(smooth_selection)
             else:
                 self.view_toggle_requested.emit()
             event.accept()
             return
         if not ctrl and key == Qt.Key.Key_O:
             if len(self._selected) > 1:
-                if smooth_selection(session, tbl.id, self._selected):
-                    self._after_edit()
+                self._run_op(smooth_selection)
             elif session.undo_short_term(tbl.id):
                 self._after_edit()
             event.accept()
@@ -528,8 +519,15 @@ class _RomTableCanvas(QWidget):
         if session is None or not self._table_id:
             return
         text = QApplication.clipboard().text()
-        if text and paste_selection_tsv(session, self._table_id, self._anchor, text) > 0:
-            self._after_edit()
+        if not text:
+            return
+        try:
+            if paste_selection_tsv(session, self._table_id, self._anchor, text) > 0:
+                self._after_edit()
+        except (ValueError, ZeroDivisionError) as exc:
+            win = self.window()
+            if hasattr(win, "toasts"):
+                win.toasts.push(f"Paste failed: {exc}")
 
     def _export_csv(self) -> None:
         session = self._get_session()
@@ -684,8 +682,15 @@ class _RomTableCanvas(QWidget):
 
     def _run_op(self, fn) -> None:
         session = self._get_session()
-        if session is not None and fn(session, self._table_id, self._selected):
-            self._after_edit()
+        if session is None or not self._table_id:
+            return
+        try:
+            if fn(session, self._table_id, self._selected):
+                self._after_edit()
+        except (ValueError, ZeroDivisionError) as exc:
+            win = self.window()
+            if hasattr(win, "toasts"):
+                win.toasts.push(f"Edit failed: {exc}")
 
     def _run_session_bool(self, fn: Callable[[], bool]) -> None:
         if fn():

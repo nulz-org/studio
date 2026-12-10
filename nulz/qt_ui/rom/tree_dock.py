@@ -218,7 +218,7 @@ class RomCalibrationTreeDock(QFrame):
         self.export_btn.setIconSize(QSize(13, 13))
         self.export_btn.setStyleSheet(compact_btn_css)
         self.export_btn.setFixedHeight(26)
-        self.export_btn.setToolTip("Export modified ROM image with recalculated checksums")
+        self.export_btn.setToolTip("Export modified ROM image (.bin)")
         self.export_btn.clicked.connect(self.export_rom_requested.emit)
         quick.addWidget(self.export_btn, 1)
         top_v.addLayout(quick)

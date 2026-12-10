@@ -131,6 +131,8 @@ def register_correlate_tools(
                     x_bp = tuple(float(v) for v in x_bp_raw)
                 except (TypeError, ValueError) as error:
                     raise McpToolError("X axis breakpoints are non-numeric.") from error
+                if not x_bp or not all(math.isfinite(v) for v in x_bp):
+                    raise McpToolError("X axis breakpoints contain non-finite values.")
                 y_bp: tuple[float, ...] = ()
                 if tbl.is_3d:
                     y_bp_raw = session.read_axis_values_cached(table_id, "y", source="current")
@@ -138,6 +140,8 @@ def register_correlate_tools(
                         y_bp = tuple(float(v) for v in y_bp_raw)
                     except (TypeError, ValueError) as error:
                         raise McpToolError("Y axis breakpoints are non-numeric.") from error
+                    if not y_bp or not all(math.isfinite(v) for v in y_bp):
+                        raise McpToolError("Y axis breakpoints contain non-finite values.")
 
                 rom_matrix = session.read_table_matrix_cached(table_id, source="current")
 
@@ -316,7 +320,11 @@ def register_correlate_tools(
                         "x": x_bp[c],
                         "y": y_bp[r] if tbl.is_3d else None,
                         "hits": hits[r][c],
-                        "rom_value": rom_matrix[r][c],
+                        "rom_value": (
+                            rom_matrix[r][c]
+                            if math.isfinite(rom_matrix[r][c])
+                            else None
+                        ),
                     }
                     for ch in target_channels:
                         cnt = ch_cnt[ch][r][c]
@@ -345,7 +353,10 @@ def register_correlate_tools(
                 "samples_matched": matched_samples,
                 "hit_cells_count": len(hot_cells),
                 "hits": hits,
-                "rom_values": [list(row) for row in rom_matrix],
+                "rom_values": [
+                    [v if math.isfinite(v) else None for v in row]
+                    for row in rom_matrix
+                ],
                 "channels": channel_matrices,
                 "hot_cells": hot_cells[:64],
             }

@@ -726,15 +726,17 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
             if not raw_path:
                 raise ValidationError(f"path is required for action={action!r}.")
             target = Path(raw_path).expanduser().resolve()
-            if not target.is_file():
-                raise McpToolError(f"File not found: {target}")
             if action == "load_defs":
+                if not target.exists():
+                    raise McpToolError(f"Definition source not found: {target}")
                 pack = bridge.load_definition_pack(target)
                 return {
                     "action": "load_defs",
                     "path": str(target),
                     "rom_count": len(pack.roms),
                 }
+            if not target.is_file():
+                raise McpToolError(f"File not found: {target}")
             if action == "load_compare":
                 notes = bridge.load_compare_rom(target)
                 return {
@@ -793,11 +795,40 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
         if op not in valid_ops:
             raise ValidationError(f"op must be one of {sorted(valid_ops)}")
 
+        def _safe_num(val: Any) -> Any:
+            if isinstance(val, float) and not math.isfinite(val):
+                return None
+            return val
+
         def _compute_preview(session: RomSession) -> tuple[str, list[tuple[int, int]], list[dict[str, Any]]]:
             try:
                 tbl = session.table(table_id)
             except KeyError as error:
                 raise McpToolError(f"Unknown ROM table_id: {table_id!r}") from error
+
+            numeric_ops = {
+                "set_cells",
+                "pclink_math",
+                "fill",
+                "nudge",
+                "interpolate_h",
+                "interpolate_v",
+                "interpolate_2d",
+                "extrapolate_h",
+                "extrapolate_v",
+                "smooth",
+            }
+            if op in numeric_ops and (
+                tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist"
+            ):
+                hint = (
+                    "use op='set_switch'"
+                    if tbl.is_switch
+                    else ("use op='set_bitwise'" if tbl.is_bitwise else "bloblist storage is not numerically editable")
+                )
+                raise ValidationError(
+                    f"Operation {op!r} is not supported on {tbl.type} table {tbl.name!r} ({hint})."
+                )
 
             if op == "set_cells":
                 raw_updates = args.get("updates")
@@ -809,8 +840,10 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     r, c = int(item["row"]), int(item["col"])
                     if not (0 <= r < tbl.rows and 0 <= c < tbl.cols):
                         raise ValidationError(f"Cell [{r}, {c}] out of bounds ({tbl.rows}x{tbl.cols}).")
-                    before = session.read_cell(table_id, r, c)
                     after = float(item["value"])
+                    if not math.isfinite(after):
+                        raise ValidationError(f"Cell [{r}, {c}] value must be finite, got {item['value']!r}.")
+                    before = _safe_num(session.read_cell(table_id, r, c))
                     coords.append((r, c))
                     preview.append({"row": r, "col": c, "before": before, "after": after})
                 return tbl.name, coords, preview
@@ -830,7 +863,12 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     raise ValidationError(str(error)) from error
                 coords = sorted(prev_map.keys())
                 preview = [
-                    {"row": r, "col": c, "before": prev_map[(r, c)][0], "after": prev_map[(r, c)][1]}
+                    {
+                        "row": r,
+                        "col": c,
+                        "before": _safe_num(prev_map[(r, c)][0]),
+                        "after": _safe_num(prev_map[(r, c)][1]),
+                    }
                     for r, c in coords[:64]
                 ]
                 return tbl.name, coords, preview
@@ -839,9 +877,16 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 if "value" not in args:
                     raise ValidationError("value is required for op='fill'.")
                 val = float(args["value"])
+                if not math.isfinite(val):
+                    raise ValidationError(f"fill value must be finite, got {args['value']!r}.")
                 cells = _parse_cell_coords(args.get("cells"), tbl.rows, tbl.cols)
                 preview = [
-                    {"row": r, "col": c, "before": session.read_cell(table_id, r, c), "after": val}
+                    {
+                        "row": r,
+                        "col": c,
+                        "before": _safe_num(session.read_cell(table_id, r, c)),
+                        "after": val,
+                    }
                     for r, c in cells[:64]
                 ]
                 return tbl.name, cells, preview
@@ -853,15 +898,17 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 scaling = session.active_scaling(table_id)
                 step_val = scaling.coarse_step() if coarse else scaling.fine_step()
                 delta = step_val * float(steps)
-                preview = [
-                    {
-                        "row": r,
-                        "col": c,
-                        "before": session.read_cell(table_id, r, c),
-                        "after": session.read_cell(table_id, r, c) + delta,
-                    }
-                    for r, c in cells[:64]
-                ]
+                preview = []
+                for r, c in cells[:64]:
+                    cur = session.read_cell(table_id, r, c)
+                    preview.append(
+                        {
+                            "row": r,
+                            "col": c,
+                            "before": _safe_num(cur),
+                            "after": _safe_num(cur + delta),
+                        }
+                    )
                 return tbl.name, cells, preview
 
             if op in {
@@ -876,7 +923,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 # Preview via temporary working-byte simulation on a lightweight clone is unnecessary:
                 # report target cells; exact values are returned after commit (or on dry_run via copy).
                 preview = [
-                    {"row": r, "col": c, "before": session.read_cell(table_id, r, c)}
+                    {"row": r, "col": c, "before": _safe_num(session.read_cell(table_id, r, c))}
                     for r, c in cells[:64]
                 ]
                 return tbl.name, cells, preview
@@ -885,6 +932,9 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 axis = str(args.get("axis", "")).strip().lower()
                 if axis not in {"x", "y"}:
                     raise ValidationError("axis must be 'x' or 'y'.")
+                ax_def = tbl.x_axis if axis == "x" else tbl.y_axis
+                if ax_def is None or not ax_def.is_editable:
+                    raise ValidationError(f"Table {tbl.name!r} {axis}-axis is not editable in ROM.")
                 raw_updates = args.get("updates")
                 if not isinstance(raw_updates, list) or not raw_updates:
                     raise ValidationError("updates must be a non-empty list of {index, value}.")
@@ -894,29 +944,49 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     idx = int(item["index"])
                     if not (0 <= idx < len(cur_axis)):
                         raise ValidationError(f"axis index {idx} out of range 0..{len(cur_axis) - 1}.")
-                    preview.append({"axis": axis, "index": idx, "before": cur_axis[idx], "after": float(item["value"])})
+                    after = float(item["value"])
+                    if not math.isfinite(after):
+                        raise ValidationError(f"axis index {idx} value must be finite, got {item['value']!r}.")
+                    preview.append({"axis": axis, "index": idx, "before": _safe_num(cur_axis[idx]), "after": after})
                 return tbl.name, [], preview
 
             if op == "interpolate_axis":
                 axis = str(args.get("axis", "")).strip().lower()
                 if axis not in {"x", "y"}:
                     raise ValidationError("axis must be 'x' or 'y'.")
+                ax_def = tbl.x_axis if axis == "x" else tbl.y_axis
+                if ax_def is None or not ax_def.is_editable:
+                    raise ValidationError(f"Table {tbl.name!r} {axis}-axis is not editable in ROM.")
                 indices = args.get("indices")
                 if not isinstance(indices, list) or len(indices) < 3:
                     raise ValidationError("indices must contain at least 3 axis indices.")
                 return tbl.name, [], [{"axis": axis, "indices": [int(i) for i in indices]}]
 
             if op == "set_switch":
+                if not tbl.is_switch or not tbl.states:
+                    raise ValidationError(f"Table {tbl.name!r} is not a Switch with defined states.")
                 state_name = str(args.get("state_name", "")).strip()
                 if not state_name:
                     raise ValidationError("state_name is required for op='set_switch'.")
+                valid_states = [st.name for st in tbl.states]
+                if state_name not in valid_states:
+                    raise ValidationError(
+                        f"Unknown switch state {state_name!r} for {tbl.name!r}; expected one of {valid_states}."
+                    )
                 cur_name, _raw = session.read_switch_state(table_id)
                 return tbl.name, [(0, 0)], [{"before": cur_name, "after": state_name}]
 
             if op == "set_bitwise":
+                if not tbl.is_bitwise or not tbl.bits:
+                    raise ValidationError(f"Table {tbl.name!r} is not a BitwiseSwitch with defined bits.")
                 bit_name = str(args.get("bit_name", "")).strip()
                 if not bit_name or "enabled" not in args:
                     raise ValidationError("bit_name and enabled are required for op='set_bitwise'.")
+                valid_bits = [b.name for b in tbl.bits]
+                if bit_name not in valid_bits:
+                    raise ValidationError(
+                        f"Unknown bit {bit_name!r} for {tbl.name!r}; expected one of {valid_bits}."
+                    )
                 cur_bits = session.read_bitwise_state(table_id)
                 return (
                     tbl.name,
@@ -1104,6 +1174,10 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 if not table_id:
                     raise ValidationError("table_id is required for action='revert_cells'.")
                 tbl = session.table(table_id)
+                if tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist":
+                    raise ValidationError(
+                        f"Use action='revert_table' for {tbl.type} table {tbl.name!r}."
+                    )
                 coords = _parse_cell_coords(args.get("cells"), tbl.rows, tbl.cols)
                 changed = session.revert_selection(table_id, coords)
             elif action == "revert_table":

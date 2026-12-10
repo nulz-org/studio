@@ -1180,7 +1180,11 @@ def register_read_tools(
                         "cols": tbl.cols,
                         "unit": (
                             session.active_scaling(tbl.id).units
-                            if (tbl.scaling is not None or tbl.scalings)
+                            if (
+                                tbl.scaling is not None
+                                or tbl.scalings
+                                or tbl.id in session._active_table_scalings
+                            )
                             else ""
                         ),
                         "modified_cells": mod_n,
@@ -1326,15 +1330,36 @@ def register_read_tools(
                 y_vals = list(session.read_axis_values_cached(table_id, "y", source=src)) if tbl.y_axis is not None else []
                 tbl_unit = (
                     session.active_scaling(table_id).units
-                    if (tbl.scaling is not None or tbl.scalings)
+                    if (
+                        tbl.scaling is not None
+                        or tbl.scalings
+                        or table_id in session._active_table_scalings
+                    )
                     else ""
                 )
                 x_unit = session.active_axis_scaling(table_id, "x").units if tbl.x_axis is not None else ""
                 y_unit = session.active_axis_scaling(table_id, "y").units if tbl.y_axis is not None else ""
                 sliced = [
-                    [round(float(v), 6) if isinstance(v, (int, float)) else v for v in row[c0:c1]]
+                    [
+                        (
+                            round(fv, 6)
+                            if (fv := _finite_or_none(v)) is not None
+                            else None
+                        )
+                        if isinstance(v, (int, float))
+                        else v
+                        for v in row[c0:c1]
+                    ]
                     for row in view_matrix[r0:r1]
                 ]
+                x_vals_safe = [
+                    _finite_or_none(v) if isinstance(v, (int, float)) else v
+                    for v in x_vals[c0:c1]
+                ] if x_vals else []
+                y_vals_safe = [
+                    _finite_or_none(v) if isinstance(v, (int, float)) else v
+                    for v in y_vals[r0:r1]
+                ] if y_vals else []
                 mod_cells = sorted(
                     [r, c]
                     for r, c in session.modified_cells(table_id)
@@ -1367,14 +1392,14 @@ def register_read_tools(
                         "unit": x_unit,
                         "description": tbl.x_axis.description if tbl.x_axis is not None else "",
                         "mirrors": [f"0x{a:X}" for a in tbl.x_axis.mirrors] if tbl.x_axis is not None else [],
-                        "values": x_vals[c0:c1] if x_vals else [],
+                        "values": x_vals_safe,
                     },
                     "y_axis": {
                         "name": tbl.y_axis.name if tbl.y_axis is not None else None,
                         "unit": y_unit,
                         "description": tbl.y_axis.description if tbl.y_axis is not None else "",
                         "mirrors": [f"0x{a:X}" for a in tbl.y_axis.mirrors] if tbl.y_axis is not None else [],
-                        "values": y_vals[r0:r1] if y_vals else [],
+                        "values": y_vals_safe,
                     },
                     "values": sliced,
                     "modified_cells": mod_cells,

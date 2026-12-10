@@ -312,10 +312,15 @@ class _Rom3DSurfaceCanvas(QWidget):
                     targets = [best]
                     if self._set_selected is not None:
                         self._set_selected(targets, best)
+                anchor_val = session.read_cell(self._table_id, best[0], best[1])
+                if not math.isfinite(anchor_val):
+                    event.accept()
+                    return
                 self._edit_node = best
                 self._edit_start_vals = {
-                    cell: session.read_cell(self._table_id, cell[0], cell[1])
+                    cell: val
                     for cell in targets
+                    if math.isfinite(val := session.read_cell(self._table_id, cell[0], cell[1]))
                 }
                 self._edit_start_y = float(pt.y())
                 self._edit_last_delta = 0.0
@@ -365,13 +370,18 @@ class _Rom3DSurfaceCanvas(QWidget):
                 updates = {
                     cell: base_val + delta
                     for cell, base_val in self._edit_start_vals.items()
+                    if math.isfinite(base_val + delta)
                 }
-                if session.write_table_cells(
-                    self._table_id,
-                    updates,
-                    label="3D surface drag",
-                ):
-                    self.edited.emit()
+                if updates:
+                    try:
+                        if session.write_table_cells(
+                            self._table_id,
+                            updates,
+                            label="3D surface drag",
+                        ):
+                            self.edited.emit()
+                    except (ValueError, ZeroDivisionError):
+                        pass
                 self.update()
             event.accept()
             return
@@ -605,7 +615,14 @@ class _Rom3DSurfaceCanvas(QWidget):
         live_line = ""
         if tracker.session is session:
             state = tracker.state_for(tbl.id)
-            if state.fx is not None and state.fy is not None and state.interpolated_output is not None:
+            if (
+                state.fx is not None
+                and state.fy is not None
+                and state.interpolated_output is not None
+                and math.isfinite(state.fx)
+                and math.isfinite(state.fy)
+                and math.isfinite(state.interpolated_output)
+            ):
                 trail_pts = []
                 for tp in state.trail:
                     nx = tp.fx / max(1, cols - 1)
@@ -1301,9 +1318,15 @@ class Rom3DWidgetCard(WidgetCardBase):
         if tracker.session is session:
             try:
                 st = tracker.state_for(tbl.id)
-                if st.x_val is not None and st.interpolated_output is not None:
-                    yv = f" / {st.y_val:.1f}" if st.y_val is not None else ""
-                    live_txt = f"{st.x_val:.0f}{yv} -> {st.interpolated_output:.1f}"
+                if (
+                    st.x_val is not None
+                    and st.interpolated_output is not None
+                    and math.isfinite(st.x_val)
+                    and math.isfinite(st.interpolated_output)
+                ):
+                    yv = f" / {st.y_val:.1f}" if (st.y_val is not None and math.isfinite(st.y_val)) else ""
+                    out_txt = session.active_scaling(tbl.id).format_value(st.interpolated_output)
+                    live_txt = f"{st.x_val:.0f}{yv} -> {out_txt}"
             except KeyError:
                 pass
         if live_txt != getattr(self, "_last_live_txt", None):
@@ -1313,6 +1336,10 @@ class Rom3DWidgetCard(WidgetCardBase):
     def open_math_dialog(self, initial_text: str = "") -> None:
         session = self._get_session()
         if session is None or not self._table_id:
+            return
+        try:
+            session.table(self._table_id)
+        except KeyError:
             return
         dlg = PclinkMathDialog(
             session,
@@ -1327,6 +1354,10 @@ class Rom3DWidgetCard(WidgetCardBase):
     def open_axis_dialog(self) -> None:
         session = self._get_session()
         if session is None or not self._table_id:
+            return
+        try:
+            session.table(self._table_id)
+        except KeyError:
             return
         dlg = AxisSetupDialog(
             session, self._get_tracker(), self._table_id, self._get_catalog(), parent=self

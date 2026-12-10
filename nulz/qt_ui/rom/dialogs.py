@@ -373,6 +373,9 @@ class AxisSetupDialog(QDialog):
         table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         table.verticalHeader().setVisible(False)
+        self._initial_axis_texts: dict[tuple[str, int], str] = getattr(
+            self, "_initial_axis_texts", {}
+        )
         values = self._session.read_axis_values(self._table_id, axis)  # type: ignore[arg-type]
         for idx, val in enumerate(values):
             idx_item = QTableWidgetItem(str(idx))
@@ -383,6 +386,7 @@ class AxisSetupDialog(QDialog):
                 if isinstance(val, (int, float))
                 else str(val)
             )
+            self._initial_axis_texts[(axis, idx)] = text
             val_item = QTableWidgetItem(text)
             val_item.setFlags(val_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             table.setItem(idx, 1, val_item)
@@ -406,14 +410,16 @@ class AxisSetupDialog(QDialog):
         return table
 
     def _interp_axis(self, axis: str, table: QTableWidget) -> None:
+        from tools.can_dashboard.rom.ops import _parse_numeric_token
+
         rows = sorted({idx.row() for idx in table.selectedIndexes()})
         if len(rows) < 3:
             rows = list(range(table.rowCount()))
         if len(rows) < 3:
             return
         try:
-            v0 = float(table.item(rows[0], 1).text())
-            v1 = float(table.item(rows[-1], 1).text())
+            v0 = _parse_numeric_token(table.item(rows[0], 1).text())
+            v1 = _parse_numeric_token(table.item(rows[-1], 1).text())
         except (AttributeError, ValueError):
             return
         ax_scaling = self._session.active_axis_scaling(self._table_id, axis)  # type: ignore[arg-type]
@@ -422,6 +428,8 @@ class AxisSetupDialog(QDialog):
             table.item(r, 1).setText(ax_scaling.format_value(v0 + t * (v1 - v0)))
 
     def _save_and_accept(self) -> None:
+        from tools.can_dashboard.rom.ops import _parse_numeric_token
+
         # Commit channel bindings and tracking options.
         self._tracker.set_binding(
             self._table_id,
@@ -435,8 +443,9 @@ class AxisSetupDialog(QDialog):
         hit_mode = self.hit_mode_combo.currentData()
         if hit_mode in ("cadence", "on_entry"):
             self._tracker.set_hit_mode(hit_mode)
-        # Commit editable ROM axis edits only when explicitly unlocked.
+        # Commit only modified editable ROM axis rows so untouched float/NaN rows stay intact.
         if self.unlock_edit_check.isChecked():
+            initial_map = getattr(self, "_initial_axis_texts", {})
             for axis, table in (("x", self.x_table), ("y", self.y_table)):
                 if table is None:
                     continue
@@ -448,21 +457,33 @@ class AxisSetupDialog(QDialog):
                     item = table.item(r, 1)
                     if item is None:
                         continue
+                    cur_txt = item.text().strip()
+                    if cur_txt == initial_map.get((axis, r), "").strip():
+                        continue
                     try:
-                        updates[r] = float(item.text())
+                        updates[r] = _parse_numeric_token(cur_txt)
                     except ValueError:
                         QMessageBox.warning(
                             self,
                             "Invalid Breakpoint",
-                            f"{axis.upper()} axis row {r} has non-numeric value {item.text()!r}.",
+                            f"{axis.upper()} axis row {r} has invalid numeric value {item.text()!r}.",
                         )
                         return
-                self._session.write_axis_values(
-                    self._table_id,
-                    axis,  # type: ignore[arg-type]
-                    updates,
-                    label=f"Edit {axis.upper()} axis ({self._tbl.name})",
-                )
+                if updates:
+                    try:
+                        self._session.write_axis_values(
+                            self._table_id,
+                            axis,  # type: ignore[arg-type]
+                            updates,
+                            label=f"Edit {axis.upper()} axis ({self._tbl.name})",
+                        )
+                    except (ValueError, ZeroDivisionError, IndexError) as exc:
+                        QMessageBox.warning(
+                            self,
+                            "Axis Write Failed",
+                            str(exc),
+                        )
+                        return
         self.accept()
 
 
@@ -692,6 +713,7 @@ class RomInfoDialog(QDialog):
 
         btns = QHBoxLayout()
         verify_export_btn = QPushButton("Verify Export Preview", self)
+        verify_export_btn.setEnabled(session.definition.checksum_layout is not None)
         verify_export_btn.clicked.connect(self._verify_export_preview)
         btns.addWidget(verify_export_btn)
         btns.addStretch(1)
@@ -965,7 +987,7 @@ class DefinitionManagerDialog(QDialog):
     def add_paths(self, paths: Iterable[Path | str]) -> int:
         added = 0
         for raw in paths:
-            p = Path(raw).resolve()
+            p = Path(raw).expanduser().resolve()
             if self._working_manager.add(p, enabled=True):
                 added += 1
         if added:
@@ -1108,15 +1130,17 @@ class DefinitionManagerDialog(QDialog):
         if default_pack is None:
             self.add_default_btn.setEnabled(False)
         else:
-            default_resolved = str(default_pack.resolve())
+            import os
+
+            default_resolved = os.path.normcase(str(default_pack.expanduser().resolve()))
             present = False
             for e in self._working_manager.entries():
                 try:
-                    if str(Path(e.path).resolve()) == default_resolved:
+                    if os.path.normcase(str(Path(e.path).expanduser().resolve())) == default_resolved:
                         present = True
                         break
                 except OSError:
-                    if e.path == default_resolved:
+                    if os.path.normcase(e.path) == default_resolved:
                         present = True
                         break
             self.add_default_btn.setEnabled(not present)

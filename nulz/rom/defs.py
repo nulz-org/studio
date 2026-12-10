@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from functools import lru_cache
 import json
 import math
-import operator
 from pathlib import Path
 import re
 from typing import Any, Callable
@@ -27,6 +26,55 @@ MAX_SCALING_EXPR_LEN = 512
 MAX_SCALING_AST_NODES = 128
 MAX_POW_EXPONENT = 1000.0
 MAX_BIT_SHIFT = 64
+MAX_DEF_FILE_BYTES = 32 * 1024 * 1024
+MAX_DEF_ZIP_TOTAL_BYTES = 128 * 1024 * 1024
+MAX_DEF_ZIP_ENTRIES = 2048
+MAX_STATIC_AXIS_LENGTH = 65536
+
+
+def safe_read_file_bytes(path: Path, *, max_bytes: int = MAX_DEF_FILE_BYTES) -> bytes:
+    """Read a regular file up to ``max_bytes``, rejecting special files and oversized inputs."""
+    if not path.is_file():
+        raise ValueError(f"definition source is not a regular file: {path}")
+    size = path.stat().st_size
+    if size > max_bytes:
+        raise ValueError(
+            f"definition file {path.name!r} ({size} bytes) exceeds size limit ({max_bytes} bytes)"
+        )
+    with path.open("rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(
+            f"definition file {path.name!r} exceeds size limit ({max_bytes} bytes)"
+        )
+    return data
+
+
+def safe_read_zip_member(
+    archive: zipfile.ZipFile,
+    member: str,
+    *,
+    max_file_bytes: int = MAX_DEF_FILE_BYTES,
+    remaining_total_bytes: int = MAX_DEF_ZIP_TOTAL_BYTES,
+) -> bytes:
+    """Read one ZIP entry with streaming uncompressed byte limits to guard against ZIP bombs."""
+    limit = min(max_file_bytes, remaining_total_bytes)
+    if limit <= 0:
+        raise ValueError(
+            f"archive uncompressed size exceeds safety limit ({MAX_DEF_ZIP_TOTAL_BYTES} bytes)"
+        )
+    info = archive.getinfo(member)
+    if info.file_size > limit:
+        raise ValueError(
+            f"archive member {member!r} ({info.file_size} bytes) exceeds safety limit ({limit} bytes)"
+        )
+    with archive.open(info, "r") as fh:
+        data = fh.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(
+            f"archive member {member!r} exceeds uncompressed size limit ({limit} bytes)"
+        )
+    return data
 
 STORAGE_WIDTHS: dict[str, int] = {
     "uint8": 1,
@@ -93,34 +141,43 @@ def _safe_exp(v: float) -> float:
     return float(math.exp(fv))
 
 
+def _to_safe_bit_int(v: float) -> int:
+    fv = float(v)
+    if not math.isfinite(fv):
+        raise ValueError(f"non-finite operand in bitwise expression: {fv}")
+    if abs(fv) >= float(1 << 63):
+        raise ValueError(f"bitwise operand {fv} out of safe 64-bit range")
+    return int(fv)
+
+
 def _bit_and(a: float, b: float) -> float:
-    return float(int(a) & int(b))
+    return float(_to_safe_bit_int(a) & _to_safe_bit_int(b))
 
 
 def _bit_or(a: float, b: float) -> float:
-    return float(int(a) | int(b))
+    return float(_to_safe_bit_int(a) | _to_safe_bit_int(b))
 
 
 def _bit_xor(a: float, b: float) -> float:
-    return float(int(a) ^ int(b))
+    return float(_to_safe_bit_int(a) ^ _to_safe_bit_int(b))
 
 
 def _bit_lshift(a: float, b: float) -> float:
-    shift = int(b)
+    shift = _to_safe_bit_int(b)
     if not (0 <= shift <= MAX_BIT_SHIFT):
         raise ValueError(f"bit shift {shift} out of safe range 0..{MAX_BIT_SHIFT}")
-    return float(int(a) << shift)
+    return float(_to_safe_bit_int(a) << shift)
 
 
 def _bit_rshift(a: float, b: float) -> float:
-    shift = int(b)
+    shift = _to_safe_bit_int(b)
     if not (0 <= shift <= MAX_BIT_SHIFT):
         raise ValueError(f"bit shift {shift} out of safe range 0..{MAX_BIT_SHIFT}")
-    return float(int(a) >> shift)
+    return float(_to_safe_bit_int(a) >> shift)
 
 
 def _bit_invert(a: float) -> float:
-    return float(~int(a))
+    return float(~_to_safe_bit_int(a))
 
 
 def _safe_min(*args: float) -> float:
@@ -170,25 +227,6 @@ _SAFE_ENV: dict[str, Any] = {
     **{entry[0]: entry[1] for entry in _SAFE_FUNC_TABLE.values()},
 }
 
-_BIN_OPS = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
-    ast.FloorDiv: operator.floordiv,
-    ast.Mod: operator.mod,
-    ast.Pow: _safe_pow,
-    ast.BitAnd: _bit_and,
-    ast.BitOr: _bit_or,
-    ast.LShift: _bit_lshift,
-    ast.RShift: _bit_rshift,
-}
-_UNARY_OPS = {
-    ast.UAdd: operator.pos,
-    ast.USub: operator.neg,
-    ast.Invert: _bit_invert,
-}
-
 
 def _preprocess_jep_expr(expr: str) -> str:
     """Normalize a RomRaider JEP expression string before AST parsing.
@@ -215,7 +253,17 @@ def _rewrite_safe_node(node: ast.AST, expr: str) -> ast.expr:
             raise ValueError(
                 f"unsupported constant {node.value!r} in scaling expression {expr!r}"
             )
-        return ast.Constant(value=float(node.value))
+        try:
+            fval = float(node.value)
+        except OverflowError as exc:
+            raise ValueError(
+                f"numeric constant overflow in scaling expression {expr!r}"
+            ) from exc
+        if not math.isfinite(fval):
+            raise ValueError(
+                f"non-finite numeric constant in scaling expression {expr!r}"
+            )
+        return ast.Constant(value=fval)
     if isinstance(node, ast.Name):
         ident = node.id
         if ident.startswith("_"):
@@ -318,27 +366,6 @@ def _compile_expr(expr: str) -> ast.Expression:
     return out
 
 
-def _eval_ast(node: ast.AST, x_val: float) -> float:
-    if isinstance(node, ast.Expression):
-        return _eval_ast(node.body, x_val)
-    if isinstance(node, ast.Constant):
-        return float(node.value)
-    if isinstance(node, ast.Name):
-        return float(x_val)
-    if isinstance(node, ast.UnaryOp):
-        return float(_UNARY_OPS[type(node.op)](_eval_ast(node.operand, x_val)))
-    if isinstance(node, ast.BinOp):
-        left = _eval_ast(node.left, x_val)
-        right = _eval_ast(node.right, x_val)
-        return float(_BIN_OPS[type(node.op)](left, right))
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-        fn = _SAFE_ENV.get(node.func.id)
-        if callable(fn):
-            args = [_eval_ast(arg, x_val) for arg in node.args]
-            return float(fn(*args))
-    raise ValueError(f"unexpected AST node {type(node).__name__}")
-
-
 @lru_cache(maxsize=512)
 def _compile_callable(expr: str) -> Callable[[float], float]:
     """Validate and compile a JEP-compatible scaling expression into a fast callable."""
@@ -369,6 +396,9 @@ def eval_scaling_expr(expr: str, x: float) -> float:
 
 
 _FORMAT_FRAC_RE = re.compile(r"[0#]+")
+_PRINTF_FLOAT_RE = re.compile(r"^%[#0\-+ ]*\d*(?:\.(\d+))?[fFgGeE]$")
+_PRINTF_HEX_RE = re.compile(r"^%[#0\-+ ]*(\d*)([xX])$")
+_PREFIX_HEX_RE = re.compile(r"^0[xX]([0#]+)$")
 
 
 @dataclass(frozen=True)
@@ -380,36 +410,80 @@ class ScalingDef:
     fine: float | None = None
     coarse: float | None = None
     name: str = ""
+    to_raw_defined: bool = True
+
+    @property
+    def is_writable(self) -> bool:
+        return self.to_raw_defined or (self.expression or "").strip().lower() in ("", "x")
 
     def raw_to_eng(self, raw: int | float) -> float:
         return eval_scaling_expr(self.expression, float(raw))
 
     def eng_to_raw(self, eng: float) -> float:
+        if not self.is_writable:
+            raise ValueError(
+                f"scaling {self.units!r} ({self.expression!r}) has no inverse "
+                f"expression (to_byte/to_raw) and is read-only"
+            )
         return eval_scaling_expr(self.to_raw, float(eng))
+
+    def is_hex_format(self) -> bool:
+        fmt = (self.format or "0").strip()
+        low = fmt.lower()
+        if low in ("hex", "0x"):
+            return True
+        return bool(_PREFIX_HEX_RE.match(fmt) or _PRINTF_HEX_RE.match(fmt))
 
     def decimals(self) -> int:
         fmt = (self.format or "0").strip()
+        m_printf = _PRINTF_FLOAT_RE.match(fmt)
+        if m_printf is not None:
+            return int(m_printf.group(1)) if m_printf.group(1) is not None else 0
+        if self.is_hex_format():
+            return 0
         if "." in fmt:
             after = fmt.rsplit(".", 1)[1]
             match = _FORMAT_FRAC_RE.match(after)
             if match is not None:
                 return len(match.group(0))
-            return len(after)
+            return 0
         return 0
 
     def format_value(self, value: float | None) -> str:
         if value is None or not math.isfinite(value):
             return "--"
-        fmt = (self.format or "0").strip().lower()
-        if fmt in ("hex", "0x"):
-            return f"0x{int(round(value)):02X}"
+        fmt = (self.format or "0").strip()
+        low = fmt.lower()
+        if low in ("hex", "0x"):
+            iv = int(round(value))
+            sign = "-" if iv < 0 else ""
+            return f"{sign}0x{abs(iv):02X}"
+        m_phex = _PREFIX_HEX_RE.match(fmt)
+        if m_phex is not None:
+            width = max(1, len(m_phex.group(1)))
+            iv = int(round(value))
+            sign = "-" if iv < 0 else ""
+            return f"{sign}0x{abs(iv):0{width}X}"
+        m_chex = _PRINTF_HEX_RE.match(fmt)
+        if m_chex is not None:
+            width = int(m_chex.group(1)) if m_chex.group(1) else 2
+            spec = m_chex.group(2)
+            iv = int(round(value))
+            sign = "-" if iv < 0 else ""
+            return f"{sign}0x{abs(iv):0{width}{spec}}"
         dec = self.decimals()
         if dec <= 0:
-            return f"{round(value):.0f}"
-        return f"{value:.{dec}f}"
+            rounded = round(value)
+            if rounded == 0:
+                return "0"
+            return f"{rounded:.0f}"
+        rounded_f = round(value, dec)
+        if rounded_f == 0.0:
+            rounded_f = 0.0
+        return f"{rounded_f:.{dec}f}"
 
     def fine_step(self) -> float:
-        if self.fine is not None and self.fine > 0:
+        if self.fine is not None and math.isfinite(self.fine) and self.fine > 0:
             return float(self.fine)
         # Estimate one LSB step from expression(1) - expression(0), guarding 1/x formulas.
         for a, b in ((1.0, 0.0), (2.0, 1.0)):
@@ -422,7 +496,7 @@ class ScalingDef:
         return 1.0
 
     def coarse_step(self) -> float:
-        if self.coarse is not None and self.coarse > 0:
+        if self.coarse is not None and math.isfinite(self.coarse) and self.coarse > 0:
             return float(self.coarse)
         return self.fine_step() * 5.0
 
@@ -442,6 +516,7 @@ class AxisDef:
     mirrors: tuple[int, ...] = ()
     description: str = ""
     scalings: tuple[ScalingDef, ...] = ()
+    flip: bool = False
 
     @property
     def available_scalings(self) -> tuple[ScalingDef, ...]:
@@ -554,8 +629,10 @@ class TableDef:
         """
         rows = self.rows
         cols = self.cols
-        sr = (rows - 1 - row) if self.flip_y else row
-        sc = (cols - 1 - col) if self.flip_x else col
+        eff_flip_x = (self.flip_x or self.flip_y) if self.type == "2D" else self.flip_x
+        eff_flip_y = False if self.type == "2D" else self.flip_y
+        sr = (rows - 1 - row) if eff_flip_y else row
+        sc = (cols - 1 - col) if eff_flip_x else col
         if self.swap_xy and self.type == "3D":
             return sc * rows + sr
         return sr * cols + sc
@@ -564,14 +641,16 @@ class TableDef:
         """Inverse of ``storage_index``: map linear ROM element index to ``(row, col)``."""
         rows = self.rows
         cols = self.cols
+        eff_flip_x = (self.flip_x or self.flip_y) if self.type == "2D" else self.flip_x
+        eff_flip_y = False if self.type == "2D" else self.flip_y
         if self.swap_xy and self.type == "3D":
             sc = linear_idx // rows
             sr = linear_idx % rows
         else:
             sr = linear_idx // cols
             sc = linear_idx % cols
-        row = (rows - 1 - sr) if self.flip_y else sr
-        col = (cols - 1 - sc) if self.flip_x else sc
+        row = (rows - 1 - sr) if eff_flip_y else sr
+        col = (cols - 1 - sc) if eff_flip_x else sc
         return row, col
 
     def mirror_summary_lines(self) -> list[str]:
@@ -693,6 +772,7 @@ class RomIdDef:
     flash_method: str = ""
     checksum_module: str = ""
     offset: int = 0
+    internal_id_hex: str = ""
 
 
 @dataclass(frozen=True)
@@ -725,11 +805,26 @@ class RomDefinition:
         return tuple(seen)
 
     def match_image(self, data: bytes | bytearray) -> bool:
-        if not self.rom_id.internal_id_string:
-            return False
         if self.rom_id.file_size > 0 and len(data) != self.rom_id.file_size:
             return False
-        needle = self.rom_id.internal_id_string.encode("latin-1")
+        needle: bytes | None = None
+        if self.rom_id.internal_id_hex:
+            cleaned = re.sub(r"\s+", "", self.rom_id.internal_id_hex)
+            if cleaned.lower().startswith("0x"):
+                cleaned = cleaned[2:]
+            if not cleaned or len(cleaned) % 2 != 0:
+                return False
+            try:
+                needle = bytes.fromhex(cleaned)
+            except ValueError:
+                return False
+        elif self.rom_id.internal_id_string:
+            try:
+                needle = self.rom_id.internal_id_string.encode("latin-1")
+            except UnicodeEncodeError:
+                return False
+        if not needle:
+            return False
         addr = self.rom_id.internal_id_address
         if addr < 0 or addr + len(needle) > len(data):
             return False
@@ -750,10 +845,15 @@ class RomDefinitionPack:
         return None
 
     def match_image(self, data: bytes | bytearray) -> RomDefinition | None:
+        # Prefer exact file_size matches over wildcard (file_size == 0) definitions.
+        wildcard_match: RomDefinition | None = None
         for rom in self.roms:
             if rom.match_image(data):
-                return rom
-        return None
+                if rom.rom_id.file_size > 0:
+                    return rom
+                if wildcard_match is None:
+                    wildcard_match = rom
+        return wildcard_match
 
     def rom_ids(self) -> tuple[str, ...]:
         return tuple(rom.rom_id.xmlid for rom in self.roms)
@@ -762,14 +862,27 @@ class RomDefinitionPack:
 def _parse_scaling_dict(raw: dict[str, Any] | None) -> ScalingDef | None:
     if raw is None:
         return None
+    expr = str(raw.get("expression", "x"))
+    raw_to_raw = raw.get("to_raw")
+    to_raw_present = raw_to_raw is not None and str(raw_to_raw).strip() != ""
+    to_raw = str(raw_to_raw) if to_raw_present else "x"
+    fine_raw = raw.get("fine")
+    coarse_raw = raw.get("coarse")
+    fine = float(fine_raw) if fine_raw is not None else None
+    coarse = float(coarse_raw) if coarse_raw is not None else None
+    if fine is not None and not math.isfinite(fine):
+        fine = None
+    if coarse is not None and not math.isfinite(coarse):
+        coarse = None
     scaling = ScalingDef(
         units=str(raw.get("units", "raw")),
-        expression=str(raw.get("expression", "x")),
-        to_raw=str(raw.get("to_raw", "x")),
+        expression=expr,
+        to_raw=to_raw,
         format=str(raw.get("format", "0")),
-        fine=float(raw["fine"]) if raw.get("fine") is not None else None,
-        coarse=float(raw["coarse"]) if raw.get("coarse") is not None else None,
+        fine=fine,
+        coarse=coarse,
         name=str(raw.get("name", "")),
+        to_raw_defined=to_raw_present or expr.strip().lower() in ("", "x"),
     )
     # Validate expressions eagerly at load time.
     _compile_expr(scaling.expression)
@@ -786,10 +899,11 @@ def _parse_scalings_list(
             parsed = _parse_scaling_dict(entry)
             if parsed is not None:
                 items.append(parsed)
-    if primary is not None and not items:
-        items.append(primary)
-    elif primary is not None and items and items[0] != primary:
-        items.insert(0, primary)
+    if primary is not None:
+        if not items:
+            items.append(primary)
+        elif items[0] != primary:
+            items = [primary, *[s for s in items if s != primary]]
     return tuple(items)
 
 
@@ -827,6 +941,15 @@ def _parse_axis_dict(raw: dict[str, Any] | None) -> AxisDef | None:
     scaling = _parse_scaling_dict(raw.get("scaling")) or ScalingDef()
     scalings = _parse_scalings_list(raw.get("scalings"), scaling)
     address = int(raw["address"]) if raw.get("address") is not None else None
+    if address is not None and address < 0:
+        raise ValueError(f"axis address must be non-negative, got {address!r}")
+    length = int(raw.get("length", 0))
+    if length < 0:
+        raise ValueError(f"axis length must be non-negative, got {length!r}")
+    if kind == "static" and length > MAX_STATIC_AXIS_LENGTH:
+        raise ValueError(
+            f"static axis length {length} exceeds safety limit {MAX_STATIC_AXIS_LENGTH}"
+        )
     mirrors = _parse_mirrors(raw.get("mirrors"), address) if kind == "rom" else ()
     return AxisDef(
         kind=kind,
@@ -834,7 +957,7 @@ def _parse_axis_dict(raw: dict[str, Any] | None) -> AxisDef | None:
         address=address,
         storage_type=storage_type,
         endian=str(raw.get("endian", "big")),
-        length=int(raw.get("length", 0)),
+        length=length,
         scaling=scaling,
         static_values=static_values,
         logparam=raw.get("logparam"),
@@ -842,6 +965,7 @@ def _parse_axis_dict(raw: dict[str, Any] | None) -> AxisDef | None:
         mirrors=mirrors,
         description=str(raw.get("description") or ""),
         scalings=scalings,
+        flip=bool(raw.get("flip", False)),
     )
 
 
@@ -918,6 +1042,16 @@ def _parse_table_dict(raw: dict[str, Any]) -> TableDef:
         if states_raw is not None
         else None
     )
+    if states is not None and storage_type == "bloblist" and states:
+        expected_len = len(states[0].data)
+        if expected_len <= 0:
+            raise ValueError(f"bloblist table {raw.get('name')!r} has empty state data")
+        for st in states[1:]:
+            if len(st.data) != expected_len:
+                raise ValueError(
+                    f"bloblist table {raw.get('name')!r} has inconsistent state lengths "
+                    f"({len(st.data)} != {expected_len})"
+                )
     bits_raw = raw.get("bits")
     bits = (
         tuple(
@@ -927,7 +1061,20 @@ def _parse_table_dict(raw: dict[str, Any]) -> TableDef:
         if bits_raw is not None
         else None
     )
+    if bits is not None:
+        max_bits = STORAGE_WIDTHS[storage_type] * 8
+        for b in bits:
+            if not (0 <= b.position < max_bits):
+                raise ValueError(
+                    f"bit position {b.position} out of range 0..{max_bits - 1} for {storage_type!r}"
+                )
     address = int(raw["address"])
+    if address < 0:
+        raise ValueError(f"table address must be non-negative, got {address!r}")
+    size_x = int(raw.get("size_x", 1))
+    size_y = int(raw.get("size_y", 1))
+    if size_x <= 0 or size_y <= 0:
+        raise ValueError(f"table dimensions must be positive, got {size_x}x{size_y}")
     primary_scaling = _parse_scaling_dict(raw.get("scaling"))
     scalings = _parse_scalings_list(raw.get("scalings"), primary_scaling)
     return TableDef(
@@ -939,8 +1086,8 @@ def _parse_table_dict(raw: dict[str, Any]) -> TableDef:
         address=address,
         storage_type=storage_type,
         endian=str(raw.get("endian", "big")),
-        size_x=int(raw.get("size_x", 1)),
-        size_y=int(raw.get("size_y", 1)),
+        size_x=size_x,
+        size_y=size_y,
         bit_mask=int(raw["bit_mask"]) if raw.get("bit_mask") is not None else None,
         scaling=primary_scaling,
         x_axis=_parse_axis_dict(raw.get("x_axis")),
@@ -960,10 +1107,18 @@ def parse_rom_definition_dict(
     raw: dict[str, Any], *, source_path: Path | None = None
 ) -> RomDefinition:
     rid = raw["rom_id"]
+    internal_id_address = int(rid["internal_id_address"])
+    if internal_id_address < 0:
+        raise ValueError(
+            f"internal_id_address must be non-negative, got {internal_id_address!r}"
+        )
+    file_size = int(rid["file_size"])
+    if file_size < 0:
+        raise ValueError(f"file_size must be non-negative, got {file_size!r}")
     rom_id = RomIdDef(
         xmlid=str(rid["xmlid"]),
-        internal_id_address=int(rid["internal_id_address"]),
-        internal_id_string=str(rid["internal_id_string"]),
+        internal_id_address=internal_id_address,
+        internal_id_string=str(rid.get("internal_id_string", "")),
         ecu_id=str(rid.get("ecu_id", "")),
         case_id=str(rid.get("case_id", "")),
         make=str(rid.get("make", "")),
@@ -973,11 +1128,12 @@ def parse_rom_definition_dict(
         transmission=str(rid.get("transmission", "")),
         memmodel=str(rid.get("memmodel", "")),
         endian=str(rid.get("endian", "big")),
-        file_size=int(rid["file_size"]),
+        file_size=file_size,
         year=str(rid.get("year", "")),
         flash_method=str(rid.get("flash_method", "")),
         checksum_module=str(rid.get("checksum_module", "")),
         offset=int(rid.get("offset", 0)),
+        internal_id_hex=str(rid.get("internal_id_hex", "")),
     )
     checksum_layout = _parse_checksum_layout_dict(raw.get("checksum_layout"))
     tables = tuple(_parse_table_dict(item) for item in raw.get("tables", ()))
@@ -1021,7 +1177,9 @@ def load_json_definition_pack(path: Path | str) -> RomDefinitionPack:
         candidate = source / DEFAULT_PACK_NAME
         if candidate.is_file():
             return load_json_definition_pack(candidate)
-        json_files = sorted(source.glob("*.romdef.json"))
+        json_files = sorted(
+            p for p in source.glob("*.romdef.json") if p.is_file()
+        )
         if not json_files:
             raise FileNotFoundError(
                 f"no {DEFAULT_PACK_NAME} or *.romdef.json found in {source}"
@@ -1037,9 +1195,15 @@ def load_json_definition_pack(path: Path | str) -> RomDefinitionPack:
         )
     if source.suffix.lower() == ".zip":
         with zipfile.ZipFile(source, "r") as archive:
+            all_names = archive.namelist()
+            if len(all_names) > MAX_DEF_ZIP_ENTRIES:
+                raise ValueError(
+                    f"archive {source.name} has {len(all_names)} entries "
+                    f"(limit {MAX_DEF_ZIP_ENTRIES})"
+                )
             members = [
                 name
-                for name in archive.namelist()
+                for name in all_names
                 if not name.endswith("/")
                 and not name.startswith("__MACOSX/")
                 and "/__MACOSX/" not in name
@@ -1061,8 +1225,13 @@ def load_json_definition_pack(path: Path | str) -> RomDefinitionPack:
                     f"archive {source.name} does not contain {DEFAULT_PACK_NAME}"
                 )
             merged_roms: list[RomDefinition] = []
+            remaining = MAX_DEF_ZIP_TOTAL_BYTES
             for member in candidates:
-                doc = json.loads(archive.read(member).decode("utf-8"))
+                raw_bytes = safe_read_zip_member(
+                    archive, member, remaining_total_bytes=remaining
+                )
+                remaining -= len(raw_bytes)
+                doc = json.loads(raw_bytes.decode("utf-8"))
                 pack = parse_definition_pack_document(doc, source_path=source)
                 merged_roms.extend(pack.roms)
             return RomDefinitionPack(
@@ -1070,7 +1239,7 @@ def load_json_definition_pack(path: Path | str) -> RomDefinitionPack:
                 source_path=source,
                 roms=tuple(merged_roms),
             )
-    doc = json.loads(source.read_text(encoding="utf-8"))
+    doc = json.loads(safe_read_file_bytes(source).decode("utf-8"))
     return parse_definition_pack_document(doc, source_path=source)
 
 
@@ -1078,7 +1247,7 @@ def load_definition_pack(path: Path | str) -> RomDefinitionPack:
     """Load a ROM definition pack from JSON, RomRaider XML, ZIP, or directory."""
     from tools.can_dashboard.rom.providers import default_format_registry
 
-    return default_format_registry().load(Path(path))
+    return default_format_registry().load_mixed(Path(path))
 
 
 def default_definition_pack_path() -> Path | None:

@@ -579,5 +579,105 @@ def test_definition_manager_dialog_xml_float_and_settings_persistence(qt_app, tm
         )
         assert plugin2.pack.by_id("SUBXML1") is not None
         assert plugin2.pack.by_id("JK08A") is not None
+
+        # Explicitly clearing all definition sources persists across restart (does not snap back to default).
+        plugin2.apply_definition_sources((), persist=True)
+        restarted.controller.wait_background(2.0)
+        assert plugin2.pack is None
     finally:
         restarted.shutdown()
+
+    cleared = DashboardMainWindow(plan)
+    try:
+        plugin3 = install_rom_plugin(cleared)
+        assert plugin3.pack is None
+        assert plugin3.def_manager.entries() == ()
+    finally:
+        cleared.shutdown()
+
+
+def test_rom_ui_hardening_empty_switch_unknown_combo_hex_axis_and_checksum_btn(
+    qt_app, tmp_path
+):
+    import struct
+
+    xml_path = tmp_path / "hardening.xml"
+    xml_path.write_text(
+        """<roms>
+  <rom>
+    <romid>
+      <xmlid>HRD1</xmlid>
+      <internalidaddress>0</internalidaddress>
+      <internalidstring>HRD1</internalidstring>
+      <filesize>128</filesize>
+    </romid>
+    <table name="EmptySw" type="Switch" storageaddress="0x10"/>
+    <table name="ComboSw" type="Switch" storageaddress="0x14" storagetype="uint8">
+      <state name="Mode Alpha Long" data="01"/>
+      <state name="Mode Beta Long" data="02"/>
+      <state name="Mode Gamma Long" data="03"/>
+    </table>
+    <table name="HexAxis2D" type="2D" storageaddress="0x20" storagetype="float" endian="big" sizey="3">
+      <scaling units="v" expression="x" to_byte="x" format="0.00"/>
+      <table name="HexX" type="Y Axis" storageaddress="0x40" storagetype="uint8" sizey="3">
+        <scaling units="hex" expression="x" to_byte="x" format="hex"/>
+      </table>
+    </table>
+  </rom>
+</roms>""",
+        encoding="utf-8",
+    )
+    bin_path = tmp_path / "hrd1.bin"
+    raw = bytearray(128)
+    raw[0:4] = b"HRD1"
+    raw[0x10] = 0x5A
+    raw[0x14] = 0xFF  # unknown switch state!
+    struct.pack_into(">3f", raw, 0x20, 1.0, float("nan"), 3.0)
+    raw[0x40:0x43] = bytes([0x10, 0x20, 0x30])
+    bin_path.write_bytes(bytes(raw))
+
+    plan = cli.parse_cli(
+        ["--demo", "--no-auto-connect", "--no-log-file", "--settings", str(tmp_path / "settings.json")]
+    )
+    assert isinstance(plan, cli.LaunchDashboard)
+    window = DashboardMainWindow(plan)
+    try:
+        plugin = install_rom_plugin(window)
+        plugin.load_definition_pack(xml_path, persist=False)
+        session = plugin.open_rom(bin_path, persist=False)
+
+        # RomParamsWidgetCard handles empty bloblist Switch + unknown combo state without crashing.
+        pspec = plugin.open_params_widget()
+        assert pspec is not None
+        qt_app.processEvents()
+        pcard = window.workspace_area.canvas._cards[pspec.id]
+        assert isinstance(pcard, RomParamsWidgetCard)
+        assert not _render_to_image(pcard).isNull()
+        combo_tbl = session.definition.table_by_name("ComboSw")
+        assert combo_tbl is not None
+        combo = pcard._row_refs[combo_tbl.id]["combo"]
+        assert combo.currentData() is None
+        assert "unknown" in combo.currentText().lower()
+
+        # AxisSetupDialog saves edited hex axis breakpoint cleanly.
+        hex_tbl = session.definition.table_by_name("HexAxis2D")
+        assert hex_tbl is not None
+        ax_dlg = AxisSetupDialog(
+            session, plugin.tracker, hex_tbl.id, window.controller.catalog, parent=window
+        )
+        ax_dlg.unlock_edit_check.setChecked(True)
+        ax_dlg.x_table.item(1, 1).setText("0x25")
+        ax_dlg._save_and_accept()
+        assert session.read_axis_values(hex_tbl.id, "x") == [16.0, 37.0, 48.0]
+
+        # RomInfoDialog disables Verify Export Preview when checksum_layout is None.
+        info_dlg = RomInfoDialog(session, parent=window)
+        from PySide6.QtWidgets import QPushButton
+
+        verify_btns = [
+            b for b in info_dlg.findChildren(QPushButton) if b.text() == "Verify Export Preview"
+        ]
+        assert len(verify_btns) == 1 and not verify_btns[0].isEnabled()
+        info_dlg.close()
+    finally:
+        window.shutdown()

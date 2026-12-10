@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import textwrap
 from typing import Callable
 
@@ -428,7 +429,10 @@ class RomParamsWidgetCard(WidgetCardBase):
             unit_sfx = f" {scaling.units}" if scaling.units else ""
             parts.append(f"Step {format_axis_value(step, step)}{unit_sfx}")
             if session is not None:
-                stock_val = session.read_stock_cell(tbl.id, 0, 0) if hasattr(session, "read_stock_cell") else None
+                try:
+                    stock_val = session.read_cell(tbl.id, 0, 0, source="stock")
+                except (ValueError, IndexError):
+                    stock_val = None
                 if stock_val is not None:
                     parts.append(f"Stock {scaling.format_value(stock_val)}{unit_sfx}")
             if tbl.mirrors:
@@ -636,7 +640,9 @@ class RomParamsWidgetCard(WidgetCardBase):
                 combo.setMinimumWidth(118)
                 combo.setMaximumWidth(165)
                 combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContentsOnFirstShow)
-                cur_name, _raw = session.read_switch_state(tbl.id)
+                cur_name, cur_raw = session.read_switch_state(tbl.id)
+                if cur_name is None:
+                    combo.addItem(f"(unknown: {cur_raw.hex(' ').upper()})", None)
                 for st in tbl.states:
                     combo.addItem(st.name, st.name)
                 if cur_name is not None:
@@ -654,6 +660,16 @@ class RomParamsWidgetCard(WidgetCardBase):
                 hbox.addWidget(combo)
                 row_ref["kind"] = "switch_combo"
                 row_ref["combo"] = combo
+            elif tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist":
+                raw_hex = session.read_table_raw_bytes(tbl.id).hex(" ").upper()
+                raw_lbl = QLabel(raw_hex or "--", row_widget)
+                raw_lbl.setStyleSheet(
+                    f"color: {t.muted}; font-family: {MONO_CSS}; font-size: 10px; border: none; background: transparent;"
+                )
+                raw_lbl.setToolTip("Read-only raw bytes (no states/bits declared)")
+                hbox.addWidget(raw_lbl)
+                row_ref["kind"] = "raw_hex"
+                row_ref["raw_lbl"] = raw_lbl
             else:
                 scaling = session.active_scaling(tbl.id)
                 val = session.read_cell(tbl.id, 0, 0)
@@ -684,13 +700,12 @@ class RomParamsWidgetCard(WidgetCardBase):
                 )
                 primary_ctrl = edit
                 hbox.addWidget(edit)
-                unit_lbl: QLabel | None = None
-                if scaling.units:
-                    unit_lbl = QLabel(scaling.units, row_widget)
-                    unit_lbl.setStyleSheet(
-                        f"color: {t.muted}; font-family: {MONO_CSS}; font-size: 10px; border: none; background: transparent;"
-                    )
-                    hbox.addWidget(unit_lbl)
+                unit_lbl = QLabel(scaling.units, row_widget)
+                unit_lbl.setStyleSheet(
+                    f"color: {t.muted}; font-family: {MONO_CSS}; font-size: 10px; border: none; background: transparent;"
+                )
+                unit_lbl.setVisible(bool(scaling.units))
+                hbox.addWidget(unit_lbl)
                 row_ref["kind"] = "scalar"
                 row_ref["edit"] = edit
                 row_ref["unit_lbl"] = unit_lbl
@@ -729,8 +744,10 @@ class RomParamsWidgetCard(WidgetCardBase):
                 scaling = session.active_scaling(tid)
                 ref["scaling"] = scaling
                 unit_lbl = ref.get("unit_lbl")
-                if unit_lbl is not None and unit_lbl.text() != scaling.units:
-                    unit_lbl.setText(scaling.units)
+                if unit_lbl is not None:
+                    if unit_lbl.text() != scaling.units:
+                        unit_lbl.setText(scaling.units)
+                    unit_lbl.setVisible(bool(scaling.units))
                 txt = scaling.format_value(session.read_cell(tid, 0, 0))
                 if edit.text() != txt:
                     edit.blockSignals(True)
@@ -751,13 +768,31 @@ class RomParamsWidgetCard(WidgetCardBase):
                     btn.setStyleSheet(self._switch_btn_style(sname == cur_name, is_on))
             elif kind == "switch_combo":
                 combo: QComboBox = ref["combo"]
-                cur_name, _raw = session.read_switch_state(tid)
-                if cur_name is not None:
-                    idx = combo.findData(cur_name)
-                    if idx >= 0 and combo.currentIndex() != idx:
-                        combo.blockSignals(True)
-                        combo.setCurrentIndex(idx)
-                        combo.blockSignals(False)
+                cur_name, cur_raw = session.read_switch_state(tid)
+                combo.blockSignals(True)
+                try:
+                    unk_idx = combo.findData(None)
+                    if cur_name is not None:
+                        if unk_idx >= 0:
+                            combo.removeItem(unk_idx)
+                        idx = combo.findData(cur_name)
+                        if idx >= 0 and combo.currentIndex() != idx:
+                            combo.setCurrentIndex(idx)
+                    else:
+                        unk_txt = f"(unknown: {cur_raw.hex(' ').upper()})"
+                        if unk_idx < 0:
+                            combo.insertItem(0, unk_txt, None)
+                            unk_idx = 0
+                        else:
+                            combo.setItemText(unk_idx, unk_txt)
+                        combo.setCurrentIndex(unk_idx)
+                finally:
+                    combo.blockSignals(False)
+            elif kind == "raw_hex":
+                raw_lbl: QLabel = ref["raw_lbl"]
+                raw_lbl.setText(
+                    session.read_table_raw_bytes(tid).hex(" ").upper() or "--"
+                )
 
     def _jump_focus(self, current_idx: int, delta: int) -> None:
         if not self._param_controls:
@@ -786,11 +821,20 @@ class RomParamsWidgetCard(WidgetCardBase):
         scaling = session.active_scaling(table_id)
         step = scaling.coarse_step() if coarse else scaling.fine_step()
         cur = session.read_cell(table_id, 0, 0)
-        if session.write_table_cells(
-            table_id,
-            {(0, 0): cur + direction * step},
-            label="Step parameter",
-        ):
+        if not math.isfinite(cur):
+            return
+        nxt = cur + direction * step
+        if not math.isfinite(nxt):
+            return
+        try:
+            changed = session.write_table_cells(
+                table_id,
+                {(0, 0): nxt},
+                label="Step parameter",
+            )
+        except (ValueError, ZeroDivisionError):
+            return
+        if changed:
             self._set_inspector(tbl)
             self._on_rom_edited()
             self.sync_values_in_place(only_table_id=table_id)

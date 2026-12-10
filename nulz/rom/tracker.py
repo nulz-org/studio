@@ -88,9 +88,12 @@ def interpolate_map_output(
     v01 = float(matrix[r0][c1])
     v10 = float(matrix[r1][c0])
     v11 = float(matrix[r1][c1])
+    if not all(math.isfinite(v) for v in (v00, v01, v10, v11)):
+        return None
     top = v00 + tx * (v01 - v00)
     bot = v10 + tx * (v11 - v10)
-    return top + ty * (bot - top)
+    result = top + ty * (bot - top)
+    return result if math.isfinite(result) else None
 
 
 @dataclass(frozen=True)
@@ -111,13 +114,14 @@ class MapAxisBinding:
     y_scale: float = 1.0
 
 
-def _infer_axis_binding(axis) -> tuple[str | None, float]:
+def _infer_axis_binding(axis, scaling=None) -> tuple[str | None, float]:
     """Resolve an axis's telemetry channel and scale factor into breakpoint units."""
     if axis is None:
         return None, 1.0
     if axis.channel_key:
         return axis.channel_key, 1.0
-    units = (axis.scaling.units if getattr(axis, "scaling", None) is not None else "").lower()
+    eff_scaling = scaling if scaling is not None else getattr(axis, "scaling", None)
+    units = (eff_scaling.units if eff_scaling is not None else "").lower()
     if "qh0 flow quantity" in units:
         return ("alpha_n_flow", 100.0 / 256.0) if "%" in units else ("alpha_n_flow", 1.0)
     if "qh0 flow potential" in units:
@@ -206,6 +210,7 @@ class RomLiveTracker:
         self._hit_interval_s = max(0.0, float(hit_interval_s))
         self._default_overlay_channel = default_overlay_channel
         self._bindings: dict[str, MapAxisBinding] = {}
+        self._custom_bindings: set[str] = set()
         self._states: dict[str, MapTrackingState] = {}
         self._tracked_tables: set[str] = set()
         self._controller = None
@@ -231,6 +236,7 @@ class RomLiveTracker:
         self._states.clear()
         self._tracked_tables.clear()
         self._bindings.clear()
+        self._custom_bindings.clear()
         self._bp_cache.clear()
         self._bp_cache_rev = -1
         if session is None:
@@ -238,8 +244,14 @@ class RomLiveTracker:
         for tbl in session.definition.tables:
             if not (tbl.is_3d or tbl.is_2d):
                 continue
-            x_ch, x_scale = _infer_axis_binding(tbl.x_axis)
-            y_ch, y_scale = _infer_axis_binding(tbl.y_axis) if tbl.is_3d else (None, 1.0)
+            x_ch, x_scale = _infer_axis_binding(
+                tbl.x_axis, session.active_axis_scaling(tbl.id, "x")
+            )
+            y_ch, y_scale = (
+                _infer_axis_binding(tbl.y_axis, session.active_axis_scaling(tbl.id, "y"))
+                if tbl.is_3d
+                else (None, 1.0)
+            )
             self._bindings[tbl.id] = MapAxisBinding(
                 x_channel=x_ch,
                 y_channel=y_ch,
@@ -293,6 +305,7 @@ class RomLiveTracker:
                 overlay_channel=overlay_channel,
             )
         self._bindings[table_id] = updated
+        self._custom_bindings.add(table_id)
         if table_id in self._states:
             self._states[table_id].reset_trail()
             self._states[table_id].reset_hits()
@@ -342,6 +355,32 @@ class RomLiveTracker:
     ) -> None:
         self.observe(values, timestamp, is_seek=is_seek)
 
+    def _refresh_auto_bindings(self) -> None:
+        if self._session is None:
+            return
+        for tbl in self._session.definition.tables:
+            if tbl.id in self._custom_bindings or not (tbl.is_3d or tbl.is_2d):
+                continue
+            cur = self._bindings.get(tbl.id)
+            x_ch, x_scale = _infer_axis_binding(
+                tbl.x_axis, self._session.active_axis_scaling(tbl.id, "x")
+            )
+            y_ch, y_scale = (
+                _infer_axis_binding(
+                    tbl.y_axis, self._session.active_axis_scaling(tbl.id, "y")
+                )
+                if tbl.is_3d
+                else (None, 1.0)
+            )
+            overlay = cur.overlay_channel if cur is not None else self._default_overlay_channel
+            self._bindings[tbl.id] = MapAxisBinding(
+                x_channel=x_ch,
+                y_channel=y_ch,
+                overlay_channel=overlay,
+                x_scale=x_scale,
+                y_scale=y_scale,
+            )
+
     def _numeric_breakpoints(
         self, table_id: str, axis: Literal["x", "y"]
     ) -> tuple[float, ...] | None:
@@ -350,6 +389,7 @@ class RomLiveTracker:
         if rev != self._bp_cache_rev:
             self._bp_cache.clear()
             self._bp_cache_rev = rev
+            self._refresh_auto_bindings()
         key = (table_id, axis)
         if key in self._bp_cache:
             return self._bp_cache[key]
@@ -376,6 +416,10 @@ class RomLiveTracker:
         """Update operating point, trail, hit counts, and overlay averages."""
         if self._session is None:
             return
+        if self._session.revision != self._bp_cache_rev:
+            self._bp_cache.clear()
+            self._bp_cache_rev = self._session.revision
+            self._refresh_auto_bindings()
         targets = tuple(table_ids) if table_ids is not None else tuple(self._tracked_tables)
         for table_id in targets:
             tbl = self._session.table(table_id)

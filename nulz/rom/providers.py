@@ -51,7 +51,9 @@ class NativeJsonProvider:
         if path.is_dir():
             if (path / DEFAULT_PACK_NAME).is_file():
                 return True
-            return any(path.glob("*.romdef.json"))
+            return any(p.is_file() for p in path.glob("*.romdef.json"))
+        if not path.is_file():
+            return False
         suffix = path.suffix.lower()
         if suffix == ".json":
             return True
@@ -136,13 +138,20 @@ class RomFormatRegistry:
             raise FileNotFoundError(f"definition pack not found: {source}")
         if source.is_file() and source.suffix.lower() != ".zip":
             return self.load(source)
+        if source.is_dir() and (source / DEFAULT_PACK_NAME).is_file():
+            return self.load(source)
         merged: list[RomDefinition] = []
+        seen_ids: set[str] = set()
         matched_any = False
         for provider in self._providers:
             if provider.can_load(source):
                 matched_any = True
                 sub = provider.load(source)
-                merged.extend(sub.roms)
+                for rom in sub.roms:
+                    key = rom.rom_id.xmlid.strip().upper()
+                    if key not in seen_ids:
+                        seen_ids.add(key)
+                        merged.append(rom)
         if not matched_any:
             raise ValueError(
                 f"no registered ROM definition provider can load {source.name!r}"

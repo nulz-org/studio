@@ -271,7 +271,9 @@ class QtWorkbenchBridge(QObject):
             default_pack = default_definition_pack_path()
             if default_pack is None:
                 raise McpToolError("No ROM definition pack loaded; pass defs_path.")
-            plugin.load_definition_pack(default_pack, persist=False)
+            plugin.load_definition_pack(
+                default_pack, persist=False, replace_sources=False
+            )
         return plugin.open_rom(rom_path)
 
     def load_compare_rom(self, path: Path) -> list[str]:

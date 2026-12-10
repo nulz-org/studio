@@ -143,14 +143,17 @@ class _Rom2DCurveCanvas(QWidget):
                     self._cursor_idx = best
                 session = self._get_session()
                 if session is not None:
-                    self._drag_idx = best
-                    self._drag_start_y = float(pt.y())
-                    self._drag_last_delta = 0.0
-                    self._drag_start_vals = {
-                        idx: session.read_cell(self._table_id, 0, idx)
-                        for idx in sorted(self._selected_indices)
-                    }
-                    self.setCursor(Qt.CursorShape.SizeVerCursor)
+                    anchor_val = session.read_cell(self._table_id, 0, best)
+                    if math.isfinite(anchor_val):
+                        self._drag_idx = best
+                        self._drag_start_y = float(pt.y())
+                        self._drag_last_delta = 0.0
+                        self._drag_start_vals = {
+                            idx: val
+                            for idx in sorted(self._selected_indices)
+                            if math.isfinite(val := session.read_cell(self._table_id, 0, idx))
+                        }
+                        self.setCursor(Qt.CursorShape.SizeVerCursor)
                 event.accept()
                 return
         super().mousePressEvent(event)
@@ -166,13 +169,18 @@ class _Rom2DCurveCanvas(QWidget):
                 updates = {
                     (0, idx): base_val + delta
                     for idx, base_val in self._drag_start_vals.items()
+                    if math.isfinite(base_val + delta)
                 }
-                if session.write_table_cells(
-                    self._table_id,
-                    updates,
-                    label="2D curve drag",
-                ):
-                    self.edited.emit()
+                if updates:
+                    try:
+                        if session.write_table_cells(
+                            self._table_id,
+                            updates,
+                            label="2D curve drag",
+                        ):
+                            self.edited.emit()
+                    except (ValueError, ZeroDivisionError):
+                        pass
                 self.update()
             event.accept()
             return
@@ -231,9 +239,12 @@ class _Rom2DCurveCanvas(QWidget):
             steps = 1 if key in (Qt.Key.Key_Up, Qt.Key.Key_PageUp) else -1
             coarse = shift or key in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown)
             cells = {(0, i) for i in self._sync_selection_from_table(n)}
-            if nudge_selection(session, tbl.id, cells, steps=steps, coarse=coarse):
-                self.edited.emit()
-                self.update()
+            try:
+                if nudge_selection(session, tbl.id, cells, steps=steps, coarse=coarse):
+                    self.edited.emit()
+                    self.update()
+            except (ValueError, ZeroDivisionError):
+                pass
             event.accept()
             return
         if ctrl and key == Qt.Key.Key_A:
@@ -350,7 +361,14 @@ class _Rom2DCurveCanvas(QWidget):
             y = rect.bottom() - frac * rect.height()
             return QPointF(x, y)
 
-        if cmp_vals and cmp_vals != cur_vals:
+        cmp_differs = bool(cmp_vals) and (
+            len(cmp_vals) != len(cur_vals)
+            or any(
+                (a != b) and not (math.isnan(a) and math.isnan(b))
+                for a, b in zip(cmp_vals, cur_vals)
+            )
+        )
+        if cmp_differs:
             path = QPainterPath()
             started = False
             for i, v in enumerate(cmp_vals):
@@ -448,7 +466,12 @@ class _Rom2DCurveCanvas(QWidget):
             tracker = self._get_tracker()
             if tracker.session is session:
                 state = tracker.state_for(tbl.id)
-                if state.fx is not None and state.interpolated_output is not None:
+                if (
+                    state.fx is not None
+                    and state.interpolated_output is not None
+                    and math.isfinite(state.fx)
+                    and math.isfinite(state.interpolated_output)
+                ):
                     lx = rect.left() + (state.fx / max(1, n - 1)) * rect.width()
                     frac = (state.interpolated_output - self._vmin) / max(
                         1e-9, self._vmax - self._vmin
@@ -877,9 +900,15 @@ class Rom2DWidgetCard(WidgetCardBase):
         if tracker.session is session:
             try:
                 st = tracker.state_for(tbl.id)
-                if st.x_val is not None and st.interpolated_output is not None:
+                if (
+                    st.x_val is not None
+                    and st.interpolated_output is not None
+                    and math.isfinite(st.x_val)
+                    and math.isfinite(st.interpolated_output)
+                ):
                     xu = session.active_axis_scaling(tbl.id, "x").units if tbl.x_axis else ""
-                    live_txt = f"{st.x_val:.0f}{' ' + xu if xu else ''} -> {st.interpolated_output:.1f}"
+                    out_txt = session.active_scaling(tbl.id).format_value(st.interpolated_output)
+                    live_txt = f"{st.x_val:.0f}{' ' + xu if xu else ''} -> {out_txt}"
             except KeyError:
                 pass
         if live_txt != getattr(self, "_last_live_txt", None):
@@ -889,6 +918,10 @@ class Rom2DWidgetCard(WidgetCardBase):
     def open_math_dialog(self, initial_text: str = "") -> None:
         session = self._get_session()
         if session is None or not self._table_id:
+            return
+        try:
+            session.table(self._table_id)
+        except KeyError:
             return
         dlg = PclinkMathDialog(
             session,
@@ -903,6 +936,10 @@ class Rom2DWidgetCard(WidgetCardBase):
     def open_axis_dialog(self) -> None:
         session = self._get_session()
         if session is None or not self._table_id:
+            return
+        try:
+            session.table(self._table_id)
+        except KeyError:
             return
         dlg = AxisSetupDialog(
             session, self._get_tracker(), self._table_id, self._get_catalog(), parent=self

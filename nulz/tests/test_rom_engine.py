@@ -1253,6 +1253,348 @@ class DefinitionManagerTest(unittest.TestCase):
             self.assertEqual(s_in.definition_sources[1].path, str(override_xml))
             self.assertTrue(s_in.definition_sources[1].enabled)
 
+    def test_security_xxe_utf16_zip_bomb_recursion_and_encoding(self) -> None:
+        from tools.can_dashboard.rom import defs as rom_defs
+        from tools.can_dashboard.rom.romraider_xml import MAX_INHERITANCE_DEPTH
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            prov = RomRaiderXmlProvider()
+
+            # UTF-16 / UTF-16LE / UTF-16BE XXE/ENTITY declarations must all be rejected.
+            xxe = (
+                '<?xml version="1.0" encoding="UTF-16"?>'
+                '<!DOCTYPE foo [<!ENTITY xxe "pwned">]>'
+                "<roms><rom><romid><xmlid>&xxe;</xmlid>"
+                "<internalidaddress>0</internalidaddress>"
+                "<internalidstring>pwned</internalidstring></romid></rom></roms>"
+            )
+            for enc in ("utf-16", "utf-16-le", "utf-16-be"):
+                xp = tmp_dir / f"xxe_{enc}.xml"
+                xp.write_bytes(xxe.encode(enc))
+                with self.assertRaisesRegex(ValueError, "DOCTYPE/ENTITY"):
+                    prov.load(xp)
+
+            # Comment mentioning <!DOCTYPE must NOT false-positive.
+            comment_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                "<roms><!-- Note: <!DOCTYPE not used -->"
+                "<rom><romid><xmlid>CMT1</xmlid>"
+                "<internalidaddress>0</internalidaddress>"
+                "<internalidstring>CMT1</internalidstring></romid>"
+                '<table name="S" type="1D" storageaddress="0x10" storagetype="uint8"/>'
+                "</rom></roms>"
+            )
+            self.assertEqual(parse_romraider_xml(comment_xml).rom_ids(), ("CMT1",))
+
+            # ISO-8859-1 degree symbol is preserved verbatim (no UTF-8 replacement char).
+            latin1 = (
+                '<?xml version="1.0" encoding="ISO-8859-1"?>'
+                "<roms><rom><romid><xmlid>DEG1</xmlid>"
+                "<internalidaddress>0</internalidaddress>"
+                "<internalidstring>DEG1</internalidstring></romid>"
+                '<table name="Temp" type="1D" storageaddress="0x10" storagetype="uint8">'
+                '<scaling units="\xb0C" expression="x-40" to_byte="x+40" format="0.0"/>'
+                "</table></rom></roms>"
+            ).encode("latin-1")
+            lp = tmp_dir / "latin1.xml"
+            lp.write_bytes(latin1)
+            lpack = prov.load(lp)
+            self.assertEqual(lpack.roms[0].tables[0].scaling.units, "\xb0C")  # type: ignore[union-attr]
+
+            # ZIP bomb guard rejects entries exceeding MAX_DEF_FILE_BYTES.
+            zp = tmp_dir / "bomb.zip"
+            with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("huge.xml", b"<roms>" + b" " * (rom_defs.MAX_DEF_FILE_BYTES + 128) + b"</roms>")
+            with self.assertRaisesRegex(ValueError, "exceeds.*limit"):
+                prov.load(zp)
+
+            # Deep reverse-ordered inheritance chain raises controlled ValueError (not RecursionError).
+            n_chain = MAX_INHERITANCE_DEPTH + 10
+            parts = ["<roms>"]
+            for i in range(n_chain, 0, -1):
+                parts.append(f'<rom base="R{i - 1}"><romid><xmlid>R{i}</xmlid></romid></rom>')
+            parts.append(
+                "<rom><romid><xmlid>R0</xmlid><internalidaddress>0</internalidaddress>"
+                "<internalidstring>R0</internalidstring></romid></rom></roms>"
+            )
+            with self.assertRaisesRegex(ValueError, "depth exceeds limit"):
+                parse_romraider_xml("".join(parts))
+
+            # JEP constant overflow and non-finite literals raise ValueError.
+            with self.assertRaises(ValueError):
+                eval_scaling_expr("9" * 400, 1.0)
+            with self.assertRaises(ValueError):
+                eval_scaling_expr("1e400", 1.0)
+
+    def test_romraider_xml_real_world_features_and_inheritance_hardening(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # Cross-file scalingbase-only file + child scalingbase precedence + <scaling base="...">
+            sc_only = tmp_dir / "scalings.xml"
+            sc_only.write_text(
+                '<roms><scalingbase name="DegC" units="degC" expression="x-40" to_byte="x+40" format="0.0"/>'
+                '<scalingbase name="SharedS" units="OLD" expression="x" to_byte="x" format="0"/></roms>',
+                encoding="utf-8",
+            )
+            base_xml = tmp_dir / "base.xml"
+            base_xml.write_text(
+                """<roms>
+                  <scalingbase name="SharedS" units="PARENT_FILE" expression="x*2" to_byte="x/2" format="0.0"/>
+                  <rom>
+                    <romid><xmlid>B1</xmlid><filesize>512k</filesize></romid>
+                    <table name="Temp" type="1D" storagetype="uint8" category="Fuel///Temp" userlevel="high">
+                      <scaling base="DegC"/>
+                      <scaling units="degF" expression="x*1.8-40" to_byte="(x+40)/1.8" format="0.0"/>
+                    </table>
+                    <table name="OverS" type="1D" storagetype="uint8">
+                      <scaling base="SharedS"/>
+                    </table>
+                    <table name="RoScale" type="1D" storagetype="uint8">
+                      <scaling units="deg" expression="x*0.5" format="0.0"/>
+                    </table>
+                    <table name="Sw" type="Switch" storagetype="uint16">
+                      <state name="On" data="123"/>
+                      <state name="Off" data="0000"/>
+                    </table>
+                    <table name="Map2D" type="2D" storagetype="uint8" sizex="3" flipx="true" flipy="true">
+                      <table type="Static X Axis" sizex="3"><data>10</data><data>20</data><data>30</data></table>
+                    </table>
+                  </rom>
+                </roms>""",
+                encoding="utf-8",
+            )
+            child_dir = tmp_dir / "subdir"
+            child_dir.mkdir()
+            (child_dir / "fake.xml").mkdir()  # subdir named *.xml must not crash!
+            (child_dir / "broken.xml").write_text("<roms><unclosed>", encoding="utf-8")
+            child_xml = child_dir / "child.xml"
+            child_xml.write_text(
+                """<roms>
+                  <scalingbase name="SharedS" units="CHILD_FILE" expression="x*3" to_byte="x/3" format="0.0"/>
+                  <rom base="B1">
+                    <romid>
+                      <xmlid>C1</xmlid>
+                      <internalidaddress>10000</internalidaddress>
+                      <internalidhex>DE AD BE EF</internalidhex>
+                      <offset>10000</offset>
+                      <filesize>64</filesize>
+                    </romid>
+                    <table name="Temp" storageaddress="0x10010">
+                      <scaling units="degC" format="0.00"/>
+                    </table>
+                    <table name="OverS" storageaddress="0x10011"/>
+                    <table name="RoScale" storageaddress="0x10012"/>
+                    <table name="Sw" storageaddress="0x10014">
+                      <state name="On" data="01 23"/>
+                    </table>
+                    <table name="Map2D" storageaddress="0x10020"/>
+                  </rom>
+                  <rom base="C1">
+                    <romid>
+                      <xmlid>C1</xmlid>
+                      <internalidaddress>10000</internalidaddress>
+                      <internalidhex>DE AD BE EF</internalidhex>
+                      <offset>10000</offset>
+                      <filesize>64</filesize>
+                    </romid>
+                  </rom>
+                </roms>""",
+                encoding="utf-8",
+            )
+
+            mgr = DefinitionManager([DefinitionSourceEntry(str(tmp_dir), enabled=True)])
+            pack, statuses = mgr.load_all()
+            self.assertTrue(statuses[0].loaded)
+            c1 = pack.by_id("C1")
+            self.assertIsNotNone(c1)
+            assert c1 is not None
+
+            # Offset 0x10000 applied to internalidaddress and table addresses, matching internalidhex.
+            img = bytearray(64)
+            img[0:4] = bytes.fromhex("DEADBEEF")
+            img[0x10] = 100
+            img[0x12] = 20
+            img[0x14:0x16] = b"\x01\x23"
+            img[0x20:0x23] = bytes([1, 2, 3])
+            self.assertTrue(c1.match_image(img))
+            self.assertEqual(c1.rom_id.offset, 0x10000)
+
+            temp = c1.table_by_name("Temp")
+            assert temp is not None
+            self.assertEqual(temp.address, 0x10)
+            self.assertEqual(temp.category, "Fuel / Temp")
+            self.assertEqual(temp.userlevel, 1)
+            # Partial scaling override preserved expression/to_byte AND sibling degF scaling!
+            self.assertEqual(temp.scaling.units, "degC")  # type: ignore[union-attr]
+            self.assertEqual(temp.scaling.expression, "x-40")  # type: ignore[union-attr]
+            self.assertEqual(temp.scaling.format, "0.00")  # type: ignore[union-attr]
+            self.assertEqual(len(temp.available_scalings), 2)
+
+            # Child file <roms><scalingbase> wins over parent file <roms><scalingbase>.
+            overs = c1.table_by_name("OverS")
+            assert overs is not None and overs.scaling is not None
+            self.assertEqual(overs.scaling.units, "CHILD_FILE")
+
+            # Missing to_byte on non-identity expression blocks silent corrupt write.
+            ro = c1.table_by_name("RoScale")
+            assert ro is not None
+            sess = RomSession(c1, bytes(img))
+            self.assertAlmostEqual(sess.read_cell(ro.id, 0, 0), 10.0)
+            with self.assertRaisesRegex(ValueError, "read-only"):
+                sess.write_table_cells(ro.id, {(0, 0): 10.0})
+
+            # Partial <state> override preserved sibling Off state.
+            sw = c1.table_by_name("Sw")
+            assert sw is not None and sw.states is not None
+            self.assertEqual([s.name for s in sw.states], ["On", "Off"])
+            self.assertEqual(sess.read_switch_state(sw.id)[0], "On")
+
+            # 2D flipx+flipy did NOT cancel via XOR, and Static X Axis was NOT reversed by tbl.flip_x.
+            m2d = c1.table_by_name("Map2D")
+            assert m2d is not None
+            self.assertTrue(m2d.flip_x)
+            self.assertEqual(sess.read_table_matrix(m2d.id), [[3.0, 2.0, 1.0]])
+            self.assertEqual(sess.read_axis_values(m2d.id, "x"), [10.0, 20.0, 30.0])
+
+            # Wildcard file_size == 0 must not steal exact file_size match; non-latin-1 ID must not crash.
+            wild_pack = parse_romraider_xml(
+                """<roms>
+                  <rom><romid><xmlid>BAD_UTF</xmlid><internalidaddress>0</internalidaddress><internalidstring>Ω</internalidstring></romid></rom>
+                  <rom><romid><xmlid>WILD</xmlid><internalidaddress>0</internalidaddress><internalidstring>ABCD</internalidstring></romid></rom>
+                  <rom><romid><xmlid>EXACT</xmlid><internalidaddress>0</internalidaddress><internalidstring>ABCD</internalidstring><filesize>64</filesize></romid></rom>
+                </roms>"""
+            )
+            sample = bytearray(64)
+            sample[0:4] = b"ABCD"
+            matched = wild_pack.match_image(sample)
+            self.assertIsNotNone(matched)
+            assert matched is not None
+            self.assertEqual(matched.rom_id.xmlid, "EXACT")
+
+            # Out-of-range BitwiseSwitch position rejected at parse time.
+            with self.assertRaisesRegex(ValueError, "out of range"):
+                parse_romraider_xml(
+                    """<roms><rom><romid><xmlid>BWBAD</xmlid><internalidaddress>0</internalidaddress><internalidstring>B</internalidstring></romid>
+                    <table name="BW" type="BitwiseSwitch" storageaddress="0x10" storagetype="uint8">
+                      <bit name="TooHigh" position="8"/>
+                    </table></rom></roms>"""
+                )
+
+    def test_signed_bitwise_bitmask_revert_undo_mirrors_and_nan_ops(self) -> None:
+        from tools.can_dashboard.rom import ops
+        from tools.can_dashboard.rom.defs import BitDef, RomDefinition, RomIdDef, SwitchStateDef, TableDef
+        from tools.can_dashboard.rom.tracker import interpolate_map_output
+
+        # Signed int8 BitwiseSwitch MSB + shared bit_mask (0x7F / 0x80) with mirror + 4B bloblist Switch + NaN float 2D.
+        t_bw = TableDef(
+            id="bw_i8", type="BitwiseSwitch", name="BW i8", category="G", description="",
+            address=0x10, storage_type="int8", endian="big", size_x=1, size_y=1,
+            bits=(BitDef("LSB", 0), BitDef("MSB", 7)),
+        )
+        t_lo = TableDef(
+            id="m_lo", type="1D", name="Mask Lo", category="G", description="",
+            address=0x20, storage_type="int8", endian="big", size_x=1, size_y=1,
+            bit_mask=0x7F, scaling=ScalingDef(), mirrors=(0x30,),
+        )
+        t_hi = TableDef(
+            id="m_hi", type="1D", name="Mask Hi", category="G", description="",
+            address=0x20, storage_type="int8", endian="big", size_x=1, size_y=1,
+            bit_mask=0x80, scaling=ScalingDef(), mirrors=(0x30,),
+        )
+        t_sw = TableDef(
+            id="sw_blob", type="Switch", name="BlobSw", category="G", description="",
+            address=0x40, storage_type="bloblist", endian="big", size_x=4, size_y=1,
+            states=(SwitchStateDef("A", b"\x01\x02\x03\x04"), SwitchStateDef("B", b"\xAA\xBB\xCC\xDD")),
+        )
+        t_fl = TableDef(
+            id="fl_2d", type="2D", name="Float2D", category="G", description="",
+            address=0x50, storage_type="float", endian="big", size_x=4, size_y=1,
+            scaling=ScalingDef(units="raw", expression="x*2", to_raw="x/2", format="0.00"),
+        )
+        rdef = RomDefinition(
+            rom_id=RomIdDef(xmlid="HARD", internal_id_address=0, internal_id_string="HARD", file_size=128),
+            checksum_layout=None,
+            tables=(t_bw, t_lo, t_hi, t_sw, t_fl),
+        )
+        buf = bytearray(128)
+        buf[0:4] = b"HARD"
+        buf[0x10] = 0x00
+        buf[0x20] = 0x85  # lo=5, hi=0x80
+        buf[0x30] = 0x01  # diverged mirror (lo=1, hi=0)
+        buf[0x40:0x44] = b"\x01\x02\x03\x04"
+        struct.pack_into(">4f", buf, 0x50, 1.0, float("nan"), 3.0, 5.0)
+
+        sess = RomSession(rdef, bytes(buf))
+
+        # Signed int8 BitwiseSwitch MSB toggle ON and OFF preserves bits 0..6.
+        self.assertTrue(sess.write_bitwise_bit("bw_i8", "MSB", True))
+        self.assertEqual(sess.working[0x10], 0x80)
+        self.assertEqual(sess.read_bitwise_state("bw_i8"), {"LSB": False, "MSB": True})
+        self.assertTrue(sess.write_bitwise_bit("bw_i8", "MSB", False))
+        self.assertEqual(sess.working[0x10], 0x00)
+
+        # resync_mirrors synchronizes BOTH shared bit_mask tables on the same mirror address.
+        synced = sess.resync_mirrors()
+        self.assertEqual(synced, 2)
+        self.assertEqual(sess.working[0x30], 0x85)
+        # compute_diff_summary sees mirror-only change.
+        diff_ids = {d.table_id for d in ops.compute_diff_summary(sess)}
+        self.assertIn("m_lo", diff_ids)
+        self.assertIn("m_hi", diff_ids)
+
+        # undo_short_term on m_lo preserves concurrent edits to m_hi.
+        sess.capture_short_term_baseline("m_lo")
+        self.assertTrue(sess.write_table_cells("m_lo", {(0, 0): 12.0}))
+        self.assertTrue(sess.write_table_cells("m_hi", {(0, 0): 0.0}))
+        self.assertEqual(sess.working[0x20], 12)
+        self.assertTrue(sess.undo_short_term("m_lo"))
+        self.assertEqual(sess.working[0x20], 5)  # m_lo restored to 5, m_hi stayed 0!
+
+        # revert_selection on 4-byte bloblist Switch reverts all 4 bytes cleanly.
+        self.assertTrue(sess.write_switch_state("sw_blob", "B"))
+        self.assertTrue(sess.revert_selection("sw_blob", {(0, 0)}))
+        self.assertEqual(sess.read_switch_state("sw_blob"), ("A", b"\x01\x02\x03\x04"))
+
+        # Numeric write on Switch is rejected.
+        with self.assertRaises(ValueError):
+            sess.write_table_cells("sw_blob", {(0, 0): 1.0})
+
+        # Smooth, nudge, copy->paste TSV, and pct_diff survive NaN cells cleanly.
+        self.assertTrue(ops.smooth_selection(sess, "fl_2d", [(0, 0), (0, 1), (0, 2)]))
+        self.assertTrue(math.isnan(sess.read_cell("fl_2d", 0, 1)))
+        tsv = ops.copy_selection_tsv(sess, "fl_2d", [(0, 0), (0, 1), (0, 2)])
+        self.assertIn("--", tsv)
+        ops.paste_selection_tsv(sess, "fl_2d", (0, 0), tsv)
+        pct = ops.compute_view_matrix(sess, "fl_2d", "pct_diff")
+        self.assertIsNone(pct[0][1])
+
+        # ScalingDef printf/hex/-0.0/inf-step formatting + parse_pclink_expr edge cases.
+        self.assertEqual(ScalingDef(format="%.0f").format_value(12.0), "12")
+        self.assertEqual(ScalingDef(format="%.1f").format_value(12.34), "12.3")
+        self.assertEqual(ScalingDef(format="%.3f").format_value(1.2345), "1.234")
+        self.assertEqual(ScalingDef(format="0x00").format_value(255), "0xFF")
+        self.assertEqual(ScalingDef(format="%02X").format_value(15), "0x0F")
+        self.assertEqual(ScalingDef(format="hex").format_value(-1.0), "-0x01")
+        self.assertEqual(ScalingDef(format="0.00").format_value(-0.0), "0.00")
+        self.assertEqual(ScalingDef(fine=float("inf")).fine_step(), 1.0)
+        self.assertAlmostEqual(ops.parse_pclink_expr("1.5e-2").value, 0.015)
+        for bad_expr in ("--5%", "%-5%", "0x" + "F" * 300, "9" * 400):
+            with self.assertRaises(ValueError):
+                ops.parse_pclink_expr(bad_expr)
+
+        # set_table_scaling("raw") returns identity even when primary units="raw" has x*2,
+        # and rejects invalid ScalingDef or invalid axis name.
+        raw_sc = sess.set_table_scaling("fl_2d", "raw")
+        self.assertEqual(raw_sc.expression, "x")
+        with self.assertRaises(ValueError):
+            sess.set_table_scaling("fl_2d", ScalingDef(expression="1 +"))
+        with self.assertRaises(ValueError):
+            sess.active_axis_scaling("fl_2d", "z")  # type: ignore[arg-type]
+
+        # interpolate_map_output returns None (not NaN) on NaN cells.
+        self.assertIsNone(interpolate_map_output([[1.0, float("nan")], [2.0, 3.0]], 0.5, 0.5))
+
 
 if __name__ == "__main__":
     unittest.main()

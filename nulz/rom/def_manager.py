@@ -9,6 +9,7 @@ auto-matching order follows the user's priority list.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -24,9 +25,8 @@ from tools.can_dashboard.rom.providers import (
 )
 from tools.can_dashboard.rom.romraider_xml import (
     RomRaiderXmlProvider,
-    _collect_xml_texts_from_path,
-    _parse_raw_roms_from_xml_text,
     _RawRom,
+    _parse_source_xml_documents,
 )
 
 
@@ -39,7 +39,7 @@ class DefinitionSourceEntry:
 
     @property
     def path_obj(self) -> Path:
-        return Path(self.path)
+        return Path(self.path).expanduser()
 
 
 @dataclass(frozen=True)
@@ -59,9 +59,9 @@ def _norm_path_key(path: Path | str) -> str:
     if not raw:
         return ""
     try:
-        return str(Path(raw).expanduser().resolve())
+        return os.path.normcase(str(Path(raw).expanduser().resolve()))
     except OSError:
-        return raw
+        return os.path.normcase(raw)
 
 
 class DefinitionManager:
@@ -154,14 +154,29 @@ class DefinitionManager:
         self._entries[index] = DefinitionSourceEntry(path=cur.path, enabled=bool(enabled))
         return True
 
-    def _collect_shared_xml_bases(self) -> dict[str, _RawRom]:
-        """Collect raw ``<rom>`` nodes across enabled XML sources for cross-file inheritance."""
-        shared: dict[str, _RawRom] = {}
+    def _collect_shared_xml_pool(
+        self,
+    ) -> tuple[
+        dict[str, _RawRom],
+        dict[str, dict[str, str]],
+        dict[int, list[tuple[Path, list[_RawRom], dict[str, dict[str, str]]]]],
+        dict[int, Exception],
+    ]:
+        """Parse enabled XML sources once to collect cross-file ROM and scaling bases."""
+        shared_roms: dict[str, _RawRom] = {}
+        shared_scalings: dict[str, dict[str, str]] = {}
+        preparsed: dict[
+            int, list[tuple[Path, list[_RawRom], dict[str, dict[str, str]]]]
+        ] = {}
+        parse_errors: dict[int, Exception] = {}
+
         xml_provider = self._registry.get("romraider-xml")
         if not isinstance(xml_provider, RomRaiderXmlProvider):
-            return shared
-        # Populate in reverse priority so higher-priority entries win on xmlid collisions.
-        for entry in reversed(self._entries):
+            return shared_roms, shared_scalings, preparsed, parse_errors
+
+        # Parse in reverse priority so higher-priority entries win on xmlid/scalingbase collisions.
+        for idx in range(len(self._entries) - 1, -1, -1):
+            entry = self._entries[idx]
             if not entry.enabled:
                 continue
             src = Path(entry.path).expanduser()
@@ -170,26 +185,30 @@ class DefinitionManager:
             if not xml_provider.can_load(src):
                 continue
             try:
-                for sub_path, xml_text in _collect_xml_texts_from_path(src):
-                    for raw in _parse_raw_roms_from_xml_text(
-                        xml_text, source_path=sub_path
-                    ):
-                        shared[raw.xmlid.strip().upper()] = raw
-            except Exception:
-                # Per-source errors are reported during load_all().
-                continue
-        return shared
+                docs, _errs = _parse_source_xml_documents(src)
+                preparsed[idx] = docs
+                for _sub_path, raw_roms, top_bases in docs:
+                    for sb_k, sb_v in top_bases.items():
+                        shared_scalings[sb_k] = dict(sb_v)
+                    for raw in raw_roms:
+                        shared_roms[raw.xmlid.strip().upper()] = raw
+            except Exception as exc:
+                parse_errors[idx] = exc
+        return shared_roms, shared_scalings, preparsed, parse_errors
 
     def load_all(
         self,
     ) -> tuple[RomDefinitionPack, tuple[DefinitionSourceStatus, ...]]:
         """Load all enabled sources in priority order and build the merged pack."""
-        shared_xml_bases = self._collect_shared_xml_bases()
+        shared_xml_bases, shared_scaling_bases, preparsed_xml, xml_parse_errors = (
+            self._collect_shared_xml_pool()
+        )
         merged_roms: list[RomDefinition] = []
+        seen_rom_keys: set[str] = set()
         statuses: list[DefinitionSourceStatus] = []
         first_loaded_path: Path | None = None
 
-        for entry in self._entries:
+        for idx, entry in enumerate(self._entries):
             src = Path(entry.path).expanduser()
             if not entry.enabled:
                 fmt = self._registry.detect_format(src) if src.exists() else ""
@@ -232,7 +251,14 @@ class DefinitionManager:
                     matching_providers = matching_providers[:1]
                 for provider in matching_providers:
                     if isinstance(provider, RomRaiderXmlProvider):
-                        sub_pack = provider.load(src, extra_base_roms=shared_xml_bases)
+                        if idx in xml_parse_errors:
+                            raise xml_parse_errors[idx]
+                        sub_pack = provider.load(
+                            src,
+                            extra_base_roms=shared_xml_bases,
+                            extra_scaling_bases=shared_scaling_bases,
+                            preparsed_docs=preparsed_xml.get(idx),
+                        )
                     else:
                         sub_pack = provider.load(src)
                     source_roms.extend(sub_pack.roms)
@@ -240,7 +266,11 @@ class DefinitionManager:
 
                 if first_loaded_path is None:
                     first_loaded_path = src
-                merged_roms.extend(source_roms)
+                for rom in source_roms:
+                    rkey = rom.rom_id.xmlid.strip().upper()
+                    if rkey not in seen_rom_keys:
+                        seen_rom_keys.add(rkey)
+                        merged_roms.append(rom)
                 fmt_label = fmt_ids[0] if len(fmt_ids) == 1 else "mixed"
                 statuses.append(
                     DefinitionSourceStatus(

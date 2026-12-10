@@ -16,15 +16,22 @@ Scope = Literal["cell", "row", "table"]
 TableViewMode = Literal["current", "compare", "delta", "pct_diff"]
 
 _PCLINK_RE = re.compile(
-    r"^\s*(?P<op>[=+\-*/%])?\s*(?P<val>[+-]?(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d*)?|\.\d+))\s*(?P<pct>%)?\s*(?P<scope>[crtCRT])?\s*$"
+    r"^\s*(?P<op>[=+\-*/%])?\s*(?P<val>[+-]?(?:0[xX][0-9a-fA-F]+|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?))\s*(?P<pct>%)?\s*(?P<scope>[crtCRT])?\s*$"
 )
 
 
 def _parse_numeric_token(token: str) -> float:
     tok = token.strip()
-    if tok.startswith(("0x", "0X", "+0x", "+0X", "-0x", "-0X")):
-        return float(int(tok, 16))
-    return float(tok)
+    try:
+        if tok.startswith(("0x", "0X", "+0x", "+0X", "-0x", "-0X")):
+            val = float(int(tok, 16))
+        else:
+            val = float(tok)
+    except OverflowError as exc:
+        raise ValueError(f"numeric literal out of range: {token!r}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite numeric literal: {token!r}")
+    return val
 
 
 @dataclass(frozen=True)
@@ -71,15 +78,20 @@ def parse_pclink_expr(text: str) -> PclinkExpr:
             "expected [=+-*/%]<number>[%][c|r|t]"
         )
     op = match.group("op")
-    val = _parse_numeric_token(match.group("val"))
+    raw_val_tok = match.group("val")
+    val = _parse_numeric_token(raw_val_tok)
     has_pct = bool(match.group("pct"))
     scope_char = (match.group("scope") or "c").lower()
     scope: Scope = {"c": "cell", "r": "row", "t": "table"}[scope_char]
 
     if has_pct:
+        if op == "%":
+            raise ValueError(f"duplicate '%' operator in {text!r}")
         if op == "-":
-            val = -abs(val)
-        elif op in ("+", None, "%"):
+            if raw_val_tok.startswith(("-", "+")):
+                raise ValueError(f"ambiguous sign with '%' in {text!r}")
+            val = -val
+        elif op in ("+", None):
             pass
         else:
             raise ValueError(f"percent suffix is incompatible with operator {op!r}")
@@ -168,10 +180,13 @@ def nudge_selection(
     scaling = session.active_scaling(table_id)
     step = scaling.coarse_step() if coarse else scaling.fine_step()
     delta = step * float(steps)
-    updates = {
-        (r, c): session.read_cell(table_id, r, c) + delta
-        for r, c in set(cells)
-    }
+    updates: dict[tuple[int, int], float] = {}
+    for r, c in set(cells):
+        cur = session.read_cell(table_id, r, c)
+        if math.isfinite(cur):
+            nxt = cur + delta
+            if math.isfinite(nxt):
+                updates[(r, c)] = nxt
     if not updates:
         return False
     return session.write_table_cells(
@@ -212,6 +227,8 @@ def interpolate_horizontal(
         c0, c1 = cols_sorted[0], cols_sorted[-1]
         v0 = session.read_cell(table_id, r, c0)
         v1 = session.read_cell(table_id, r, c1)
+        if not (math.isfinite(v0) and math.isfinite(v1)):
+            continue
         span = x_coords[c1] - x_coords[c0]
         for c in cols_sorted[1:-1]:
             t = (
@@ -245,6 +262,8 @@ def interpolate_vertical(
         r0, r1 = rows_sorted[0], rows_sorted[-1]
         v0 = session.read_cell(table_id, r0, c)
         v1 = session.read_cell(table_id, r1, c)
+        if not (math.isfinite(v0) and math.isfinite(v1)):
+            continue
         span = y_coords[r1] - y_coords[r0]
         for r in rows_sorted[1:-1]:
             t = (
@@ -284,6 +303,8 @@ def interpolate_2d(
     v01 = session.read_cell(table_id, r0, c1)
     v10 = session.read_cell(table_id, r1, c0)
     v11 = session.read_cell(table_id, r1, c1)
+    if not all(math.isfinite(v) for v in (v00, v01, v10, v11)):
+        return False
     x_coords = _numeric_coords(session, table_id, "x")
     y_coords = _numeric_coords(session, table_id, "y")
     x_span = x_coords[c1] - x_coords[c0]
@@ -331,6 +352,8 @@ def extrapolate_horizontal(
         c0, c1 = cols_sorted[0], cols_sorted[1]
         v0 = session.read_cell(table_id, r, c0)
         v1 = session.read_cell(table_id, r, c1)
+        if not (math.isfinite(v0) and math.isfinite(v1)):
+            continue
         dx = x_coords[c1] - x_coords[c0]
         slope = (v1 - v0) / dx if abs(dx) > 1e-12 else (v1 - v0) / (c1 - c0)
         for c in cols_sorted[2:]:
@@ -361,6 +384,8 @@ def extrapolate_vertical(
         r0, r1 = rows_sorted[0], rows_sorted[1]
         v0 = session.read_cell(table_id, r0, c)
         v1 = session.read_cell(table_id, r1, c)
+        if not (math.isfinite(v0) and math.isfinite(v1)):
+            continue
         dy = y_coords[r1] - y_coords[r0]
         slope = (v1 - v0) / dy if abs(dy) > 1e-12 else (v1 - v0) / (r1 - r0)
         for r in rows_sorted[2:]:
@@ -391,13 +416,17 @@ def smooth_selection(
     )
     updates: dict[tuple[int, int], float] = {}
     for r, c in cell_set:
+        if not math.isfinite(matrix[r][c]):
+            continue
         w_sum = 0.0
         v_sum = 0.0
         for dr, dc, weight in kernel:
             nr, nc = r + dr, c + dc
             if 0 <= nr < tbl.rows and 0 <= nc < tbl.cols:
-                v_sum += matrix[nr][nc] * weight
-                w_sum += weight
+                nb_val = matrix[nr][nc]
+                if math.isfinite(nb_val):
+                    v_sum += nb_val * weight
+                    w_sum += weight
         if w_sum > 0:
             updates[(r, c)] = v_sum / w_sum
     if not updates:
@@ -467,7 +496,7 @@ def paste_selection_tsv(
         tokens = line.split("\t") if "\t" in line else re.split(r"[,\s]+", line.strip())
         for dc, token in enumerate(tokens):
             tok = token.strip()
-            if not tok:
+            if not tok or tok == "--":
                 continue
             r, c = base_r + dr, base_c + dc
             if 0 <= r < tbl.rows and 0 <= c < tbl.cols:
@@ -518,7 +547,10 @@ def compute_view_matrix(
     if mode == "current":
         return [[val for val in row] for row in current]
     if session.compare_bytes is not None:
-        baseline = session.read_table_matrix(table_id, source="compare")
+        try:
+            baseline = session.read_table_matrix(table_id, source="compare")
+        except (IndexError, ValueError):
+            return [[None for _ in row] for row in current]
     elif compare_fallback_stock:
         baseline = session.read_table_matrix(table_id, source="stock")
     else:
@@ -530,14 +562,19 @@ def compute_view_matrix(
     for cur_row, base_row in zip(current, baseline):
         row_out: list[float | None] = []
         for cur_v, base_v in zip(cur_row, base_row):
-            delta = cur_v - base_v
             if mode == "delta":
-                row_out.append(delta)
+                delta = cur_v - base_v
+                row_out.append(delta if math.isfinite(delta) else None)
             elif mode == "pct_diff":
-                if abs(base_v) < 1e-12:
-                    row_out.append(0.0 if abs(delta) < 1e-12 else None)
+                if not (math.isfinite(cur_v) and math.isfinite(base_v)):
+                    row_out.append(None)
                 else:
-                    row_out.append((delta / abs(base_v)) * 100.0)
+                    delta = cur_v - base_v
+                    if abs(base_v) < 1e-12:
+                        row_out.append(0.0 if abs(delta) < 1e-12 else None)
+                    else:
+                        pct = (delta / abs(base_v)) * 100.0
+                        row_out.append(pct if math.isfinite(pct) else None)
             else:
                 raise ValueError(f"unsupported view mode: {mode!r}")
         out.append(row_out)
@@ -565,16 +602,26 @@ def compute_diff_summary(
     """Summarize every table whose current bytes differ from ``stock`` or ``compare``."""
     if against == "compare" and session.compare_bytes is None:
         return []
+    base_buf = session.stock_bytes if against == "stock" else session.compare_bytes
+    assert base_buf is not None
+    cur_len = len(session.working)
+    base_len = len(base_buf)
     summaries: list[TableDiffSummary] = []
     for tbl in session.definition.tables:
-        if tbl.is_switch or tbl.is_bitwise:
-            cur_raw = bytes(
-                session.working[tbl.address : tbl.address + tbl.byte_length]
-            )
-            base_buf = session.stock_bytes if against == "stock" else session.compare_bytes
-            assert base_buf is not None
-            base_raw = bytes(base_buf[tbl.address : tbl.address + tbl.byte_length])
-            if cur_raw != base_raw:
+        byte_len = tbl.byte_length
+        valid_addrs = [
+            addr
+            for addr in tbl.all_addresses
+            if 0 <= addr and addr + byte_len <= cur_len and addr + byte_len <= base_len
+        ]
+        if not valid_addrs:
+            continue
+        if tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist":
+            if any(
+                session.working[addr : addr + byte_len]
+                != base_buf[addr : addr + byte_len]
+                for addr in valid_addrs
+            ):
                 summaries.append(
                     TableDiffSummary(
                         table_id=tbl.id,
@@ -590,34 +637,52 @@ def compute_diff_summary(
                 )
             continue
 
+        if all(
+            session.working[addr : addr + byte_len]
+            == base_buf[addr : addr + byte_len]
+            for addr in valid_addrs
+        ):
+            continue
+
         cur_mat = session.read_table_matrix(tbl.id, source="current")
         base_mat = session.read_table_matrix(tbl.id, source=against)
         deltas: list[float] = []
-        changed_count = 0
+        changed_coords: set[tuple[int, int]] = set()
         total = tbl.rows * tbl.cols
+        width = tbl.element_width
         for r in range(tbl.rows):
             for c in range(tbl.cols):
-                if tbl.bit_mask is not None:
-                    differs = session.read_cell_raw(
-                        tbl.id, r, c, source="current"
-                    ) != session.read_cell_raw(tbl.id, r, c, source=against)
-                else:
-                    differs = session.read_cell_bytes(
-                        tbl.id, r, c, source="current"
-                    ) != session.read_cell_bytes(tbl.id, r, c, source=against)
+                idx = tbl.storage_index(r, c)
+                differs = False
+                for addr in valid_addrs:
+                    off = addr + idx * width
+                    if tbl.bit_mask is not None:
+                        from tools.can_dashboard.rom.engine import _unpack_scalar
+
+                        if _unpack_scalar(
+                            session.working, off, tbl.storage_type, tbl.endian, tbl.bit_mask
+                        ) != _unpack_scalar(
+                            base_buf, off, tbl.storage_type, tbl.endian, tbl.bit_mask
+                        ):
+                            differs = True
+                            break
+                    else:
+                        if session.working[off : off + width] != base_buf[off : off + width]:
+                            differs = True
+                            break
                 if differs:
-                    changed_count += 1
+                    changed_coords.add((r, c))
                     d = cur_mat[r][c] - base_mat[r][c]
                     if math.isfinite(d):
                         deltas.append(d)
-        if changed_count:
+        if changed_coords:
             summaries.append(
                 TableDiffSummary(
                     table_id=tbl.id,
                     name=tbl.name,
                     category=tbl.category,
                     type=tbl.type,
-                    changed_cells=changed_count,
+                    changed_cells=len(changed_coords),
                     total_cells=total,
                     min_delta=min(deltas) if deltas else None,
                     max_delta=max(deltas) if deltas else None,
