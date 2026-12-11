@@ -1,0 +1,337 @@
+"""RoadDynoWidgetCard: pure QPainter virtual chassis dyno (HP & Torque vs RPM)."""
+
+from __future__ import annotations
+
+import math
+
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (
+    QComboBox,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from tools.can_dashboard.qt_ui.card_base import WidgetCardBase, WidgetRenderContext
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px as ui_px
+from tools.can_dashboard.road_dyno import (
+    VEHICLE_DYNO_PRESETS,
+    DynoPullResult,
+    VehicleDynoProfile,
+    compute_road_dyno_pull,
+)
+from tools.can_dashboard.workspace import WidgetSpec
+
+
+def _mono_font(px: int, *, bold: bool = False) -> QFont:
+    font = QFont("Menlo")
+    font.setStyleHint(QFont.StyleHint.Monospace)
+    font.setPixelSize(max(8, int(px)))
+    font.setBold(bold)
+    return font
+
+
+class _RoadDynoCanvas(QWidget):
+    """Dual-axis QPainter HP/kW & Torque vs RPM curve plot with optional baseline overlay."""
+
+    def __init__(self, theme: ThemeTokens = DARK_THEME, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme = theme
+        self._result: DynoPullResult | None = None
+        self._baseline: DynoPullResult | None = None
+        self._imperial: bool = False
+        self.setMinimumHeight(ui_px(120))
+
+    def set_theme(self, theme: ThemeTokens) -> None:
+        self._theme = theme
+        self.update()
+
+    def set_results(
+        self,
+        result: DynoPullResult | None,
+        *,
+        baseline: DynoPullResult | None = None,
+        imperial: bool = False,
+    ) -> None:
+        self._result = result
+        self._baseline = baseline
+        self._imperial = bool(imperial)
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            t = self._theme
+            w, h = self.width(), self.height()
+            painter.fillRect(self.rect(), QColor(t.cell))
+            if w < 40 or h < 40:
+                return
+
+            if self._result is None or not self._result.points:
+                painter.setPen(QColor(t.muted))
+                painter.setFont(_mono_font(ui_px(11)))
+                painter.drawText(
+                    self.rect(),
+                    Qt.AlignmentFlag.AlignCenter,
+                    "No WOT pull detected (needs RPM + Speed/Gear across >= 300 RPM)",
+                )
+                return
+
+            pad_l = ui_px(44)
+            pad_r = ui_px(44)
+            pad_t = ui_px(14)
+            pad_b = ui_px(24)
+            plot = QRectF(pad_l, pad_t, max(20.0, w - pad_l - pad_r), max(20.0, h - pad_t - pad_b))
+
+            curves: list[DynoPullResult] = [self._result]
+            if self._baseline is not None and self._baseline.points:
+                curves.append(self._baseline)
+
+            all_rpms = [p.rpm for c in curves for p in c.points]
+            rpm_lo = min(all_rpms)
+            rpm_hi = max(all_rpms)
+            if rpm_hi <= rpm_lo:
+                rpm_hi = rpm_lo + 1000.0
+
+            def _pwr(pt) -> float:
+                return pt.hp if self._imperial else pt.kw
+
+            def _trq(pt) -> float:
+                return pt.torque_lbft if self._imperial else pt.torque_nm
+
+            max_pwr = max(10.0, max(_pwr(p) for c in curves for p in c.points) * 1.12)
+            max_trq = max(10.0, max(_trq(p) for c in curves for p in c.points) * 1.12)
+
+            # Grid lines
+            painter.setPen(QPen(QColor(t.line), 1.0))
+            painter.drawRect(plot)
+            painter.setFont(_mono_font(ui_px(9)))
+            for i in range(1, 4):
+                y = plot.bottom() - (plot.height() * i / 4.0)
+                painter.setPen(QPen(QColor(t.plot_rule), 1.0, Qt.PenStyle.DotLine))
+                painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+                painter.setPen(QColor(t.cyan))
+                painter.drawText(
+                    QRectF(2, y - 7, pad_l - 6, 14),
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                    f"{max_pwr * i / 4.0:.0f}",
+                )
+                painter.setPen(QColor(t.amber))
+                painter.drawText(
+                    QRectF(plot.right() + 4, y - 7, pad_r - 6, 14),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    f"{max_trq * i / 4.0:.0f}",
+                )
+
+            # Axis unit captions
+            pwr_unit = "hp" if self._imperial else "kW"
+            trq_unit = "lb-ft" if self._imperial else "Nm"
+            painter.setPen(QColor(t.cyan))
+            painter.drawText(QRectF(2, 1, pad_l, 12), Qt.AlignmentFlag.AlignRight, pwr_unit)
+            painter.setPen(QColor(t.amber))
+            painter.drawText(QRectF(plot.right() + 4, 1, pad_r - 4, 12), Qt.AlignmentFlag.AlignLeft, trq_unit)
+
+            # RPM X ticks
+            painter.setPen(QColor(t.muted))
+            for i in range(5):
+                frac = i / 4.0
+                x = plot.left() + plot.width() * frac
+                r_val = rpm_lo + (rpm_hi - rpm_lo) * frac
+                painter.drawText(
+                    QRectF(x - 24, plot.bottom() + 4, 48, 16),
+                    Qt.AlignmentFlag.AlignCenter,
+                    f"{r_val:.0f}",
+                )
+
+            def _xy(rpm_v: float, y_val: float, y_max: float) -> QPointF:
+                nx = (rpm_v - rpm_lo) / (rpm_hi - rpm_lo)
+                ny = max(0.0, min(1.0, y_val / y_max))
+                return QPointF(plot.left() + nx * plot.width(), plot.bottom() - ny * plot.height())
+
+            def _draw_curve(res: DynoPullResult, *, dashed: bool) -> None:
+                pts = res.points
+                p_path = QPainterPath()
+                t_path = QPainterPath()
+                for idx, pt in enumerate(pts):
+                    pp = _xy(pt.rpm, _pwr(pt), max_pwr)
+                    tp = _xy(pt.rpm, _trq(pt), max_trq)
+                    if idx == 0:
+                        p_path.moveTo(pp)
+                        t_path.moveTo(tp)
+                    else:
+                        p_path.lineTo(pp)
+                        t_path.lineTo(tp)
+                style = Qt.PenStyle.DashLine if dashed else Qt.PenStyle.SolidLine
+                width = 1.3 if dashed else 2.1
+                alpha = 140 if dashed else 255
+                p_col = QColor(t.cyan)
+                p_col.setAlpha(alpha)
+                t_col = QColor(t.amber)
+                t_col.setAlpha(alpha)
+                painter.setPen(QPen(p_col, width, style))
+                painter.drawPath(p_path)
+                painter.setPen(QPen(t_col, width, style))
+                painter.drawPath(t_path)
+
+            if self._baseline is not None and self._baseline.points:
+                _draw_curve(self._baseline, dashed=True)
+            _draw_curve(self._result, dashed=False)
+        finally:
+            painter.end()
+
+
+class RoadDynoWidgetCard(WidgetCardBase):
+    """Virtual Road Dyno widget plotting smoothed HP/kW and Torque vs RPM."""
+
+    def __init__(
+        self,
+        spec: WidgetSpec,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(spec, parent)
+        self._theme: ThemeTokens = DARK_THEME
+        self._profile = VehicleDynoProfile.from_dict(spec.options)
+        self._last_result: DynoPullResult | None = None
+        self._baseline: DynoPullResult | None = None
+        self._last_sig: tuple | None = None
+
+        lay = QVBoxLayout(self.body)
+        lay.setContentsMargins(6, 4, 6, 4)
+        lay.setSpacing(4)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        self.summary_label = QLabel("Peak: --", self.body)
+        self.summary_label.setFont(_mono_font(ui_px(10), bold=True))
+        bar.addWidget(self.summary_label, 1)
+
+        self.preset_combo = QComboBox(self.body)
+        self.preset_combo.setMaximumWidth(ui_px(190))
+        for key, prof in VEHICLE_DYNO_PRESETS.items():
+            self.preset_combo.addItem(prof.name, key)
+        preset_key = str(spec.options.get("preset", "") or "").strip().lower()
+        idx = self.preset_combo.findData(preset_key)
+        if idx >= 0:
+            self.preset_combo.setCurrentIndex(idx)
+        self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
+        bar.addWidget(self.preset_combo)
+
+        self.pin_btn = QPushButton("Pin Base", self.body)
+        self.pin_btn.setFixedHeight(ui_px(22))
+        self.pin_btn.clicked.connect(self._on_pin_baseline)
+        bar.addWidget(self.pin_btn)
+
+        self.clear_btn = QPushButton("Clear", self.body)
+        self.clear_btn.setFixedHeight(ui_px(22))
+        self.clear_btn.clicked.connect(self._on_clear_baseline)
+        bar.addWidget(self.clear_btn)
+
+        lay.addLayout(bar)
+        self._canvas = _RoadDynoCanvas(theme=self._theme, parent=self.body)
+        lay.addWidget(self._canvas, 1)
+
+    def update_spec(self, spec: WidgetSpec) -> None:
+        super().update_spec(spec)
+        self._profile = VehicleDynoProfile.from_dict(spec.options)
+        self._last_sig = None
+
+    @property
+    def last_result(self) -> DynoPullResult | None:
+        return self._last_result
+
+    @property
+    def baseline_result(self) -> DynoPullResult | None:
+        return self._baseline
+
+    def _on_preset_changed(self) -> None:
+        key = str(self.preset_combo.currentData() or "")
+        if key in VEHICLE_DYNO_PRESETS:
+            self._profile = VEHICLE_DYNO_PRESETS[key]
+            self._last_sig = None
+
+    def _on_pin_baseline(self) -> None:
+        if self._last_result is not None:
+            self._baseline = self._last_result
+            self._last_sig = None
+
+    def _on_clear_baseline(self) -> None:
+        self._baseline = None
+        self._last_sig = None
+
+    def set_theme(self, theme: ThemeTokens) -> None:
+        self._theme = theme
+        super().set_theme(theme)
+        self._canvas.set_theme(theme)
+
+    def _pick_channel_key(self, ctx: WidgetRenderContext, candidates: tuple[str, ...]) -> str:
+        cat = ctx.catalog
+        for cand in candidates:
+            if cat is not None and cat.get(cand) is not None:
+                return cand
+        return candidates[0]
+
+    def refresh(self, ctx: WidgetRenderContext) -> None:
+        ctrl = ctx.controller
+        player = getattr(ctrl, "player", None)
+        imperial = getattr(ctrl.settings, "unit_system", "metric") == "imperial"
+        if ctx.replay_active and player is not None:
+            t0, t1 = player.region()
+            src_sig = ("replay", id(player.timeline), round(t0, 3), round(t1, 3))
+        else:
+            hist_ver = getattr(ctrl.history, "version", 0)
+            latest = getattr(ctrl.history, "latest_time", None)
+            t1 = 0.0 if latest is None else float(latest)
+            t0 = max(0.0, t1 - 60.0)
+            src_sig = ("live", hist_ver, round(t1, 1))
+
+        sig = (src_sig, self._profile, id(self._baseline), imperial, ctx.controller.data_epoch)
+        if sig == self._last_sig:
+            return
+        self._last_sig = sig
+
+        rpm_key = self._pick_channel_key(ctx, ("rpm", "stock_rpm", "obd:rpm", "ssm:P8", "P8"))
+        spd_key = self._pick_channel_key(ctx, ("vehicle_speed_kmh", "obd:vss", "ssm:P9", "P9"))
+        tps_key = self._pick_channel_key(ctx, ("tps", "throttle_pct", "obd:tps", "ssm:P13", "P13"))
+
+        win = ctrl.series_window(
+            [rpm_key, spd_key, tps_key],
+            t_start=t0,
+            t_end=t1,
+            max_points=2048,
+            convert_units=False,
+        )
+        res = compute_road_dyno_pull(
+            win.times,
+            win.series.get(rpm_key, ()),
+            speeds_kmh=win.series.get(spd_key),
+            throttle_pct=win.series.get(tps_key),
+            profile=self._profile,
+        )
+        self._last_result = res
+        self._canvas.set_results(res, baseline=self._baseline, imperial=imperial)
+        if res is None:
+            self.summary_label.setText("Peak: -- (waiting for pull)")
+            return
+        if imperial:
+            txt = (
+                f"Peak: {res.peak_hp:.1f} hp @ {res.peak_hp_rpm:.0f}  |  "
+                f"{res.peak_torque_lbft:.1f} lb-ft @ {res.peak_torque_rpm:.0f}"
+            )
+            if self._baseline is not None:
+                dhp = res.peak_hp - self._baseline.peak_hp
+                dtq = res.peak_torque_lbft - self._baseline.peak_torque_lbft
+                txt += f"  ({dhp:+.1f} hp / {dtq:+.1f} lb-ft)"
+        else:
+            txt = (
+                f"Peak: {res.peak_kw:.1f} kW ({res.peak_hp:.1f} hp) @ {res.peak_hp_rpm:.0f}  |  "
+                f"{res.peak_torque_nm:.1f} Nm @ {res.peak_torque_rpm:.0f}"
+            )
+            if self._baseline is not None:
+                dkw = res.peak_kw - self._baseline.peak_kw
+                dtq = res.peak_torque_nm - self._baseline.peak_torque_nm
+                txt += f"  ({dkw:+.1f} kW / {dtq:+.1f} Nm)"
+        self.summary_label.setText(txt)

@@ -213,11 +213,12 @@ class FrameRecord:
 
 @dataclass(frozen=True)
 class SnapshotRecord:
-    """One snapshot of a dashboard MLG recording, raw values by source."""
+    """One snapshot of a dashboard MLG or CSV recording."""
 
     timestamp: float
     values: dict
     received_monotonic: float | None = None
+    logparam_values: dict | None = None
 
 
 FRAME_CLOCK_TOLERANCE_SECONDS = 1.0
@@ -590,8 +591,42 @@ class DashboardModel:
         self._numeric_cache = None
         self.drive.record(record.timestamp, values)
         self._record_stock_context(values, event_time=record.timestamp)
+        # Synchronize canonical RPM / coolant aliases when replaying CSV or protocol-only records.
+        if "stock_rpm" not in values and "rpm" in values and _finite(values["rpm"]):
+            self.stock_rpm = float(values["rpm"])
+        if "coolant_551_c" not in values and "coolant" in values and _finite(values["coolant"]):
+            self.coolant_551_c = float(values["coolant"])
+
         seq = values.get("seq8")
-        if not _finite(seq):
+        has_seq = _finite(seq)
+        ext_updates: dict[str, float] = {}
+        proto_updates: dict[str, float] = {}
+        known_stock_or_meta = (
+            set(self._field_names)
+            | set(_STOCK_FIELD_KEYS)
+            | {"seq8", "schema_verified", "date", "elapsed", "stock_rpm", "vehicle_speed_kmh", "gear_raw", "tcm_gear", "ascd_button_raw", "dashboard_state_raw"}
+        )
+        for k, v in values.items():
+            if not isinstance(k, str) or isinstance(v, bool):
+                continue
+            if k.startswith("ext:"):
+                if _finite(v) or (isinstance(v, float) and math.isnan(v)):
+                    ext_updates[k] = float(v)
+            elif k.startswith(("obd:", "uds:", "ncs:", "ssm:", "csv:", "mlg:")) or (
+                not has_seq and k not in known_stock_or_meta
+            ):
+                if _finite(v) or (isinstance(v, float) and math.isnan(v)):
+                    proto_updates[k] = float(v)
+        if ext_updates:
+            self.update_external_values(ext_updates, now=now)
+        if proto_updates or record.logparam_values:
+            self.update_protocol_values(
+                proto_updates,
+                logparam_values=record.logparam_values,
+                now=now,
+            )
+
+        if not has_seq:
             return None
         seq8 = int(seq) & 0xFF
         if self._record_seq8 is None:

@@ -112,6 +112,7 @@ def build_menubar(window: DashboardMainWindow) -> None:
     # Recording
     rec_menu = mb.addMenu("&Recording")
     _act(rec_menu, "rec.toggle", "Start Recording", window.toggle_record, shortcut="F9")
+    _act(rec_menu, "rec.csv", "Record CSV Log...", window.start_csv_recording_dialog)
     _act(rec_menu, "rec.mark", "Set Manual Marker (M)", window.mark_now)
     _act(rec_menu, "rec.trc", "Pair Raw CAN Trace (TRC)", window.toggle_record_trc, checkable=True)
     rec_menu.addSeparator()
@@ -149,6 +150,9 @@ def build_menubar(window: DashboardMainWindow) -> None:
 
     # Tools
     tools_menu = mb.addMenu("&Tools")
+    _act(tools_menu, "tools.dtc_manager", "DTC Manager...", window.open_dtc_manager_dialog)
+    _act(tools_menu, "tools.ecu_tools", "ECU Tools && Learning Table View...", window.open_ecu_tools_dialog)
+    tools_menu.addSeparator()
     _act(tools_menu, "tools.feed", "RomRaider Live Feed...", window.open_live_feed_dialog, checkable=True)
     _act(tools_menu, "tools.events", "Recorded Events...", window.open_events_dialog)
     tools_menu.addSeparator()

@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 from typing import Callable
 
+from tools.can_dashboard import csv_log as dashboard_csv
 from tools.can_dashboard import events as dashboard_events
 from tools.can_dashboard.controller_types import RecordingPreflight
 from tools.can_dashboard.events import ChannelStats, EventRecord, SeriesWindow
@@ -40,10 +41,63 @@ class _ControllerRecordingMixin:
             return "confirm_overwrite"
         return "ready"
 
+    def start_csv_recording(
+        self,
+        output: Path,
+        *,
+        delimiter: str = ",",
+        unit_system: str | None = None,
+        channels: tuple[str, ...] | list[str] | None = None,
+        force: bool = False,
+    ) -> bool:
+        """Start streaming live telemetry into a CSV log file."""
+        if self.recorder is not None:
+            return False
+        target = Path(output)
+        eff_units = (
+            self.settings.unit_system if unit_system is None else str(unit_system)
+        )
+        try:
+            recorder = dashboard_csv.CsvLogRecorder(
+                target,
+                catalog=self.base_catalog(),
+                channels=channels,
+                delimiter=delimiter,
+                unit_system=eff_units,
+                channel_units=self.settings.channel_units,
+                force=force,
+            )
+        except (OSError, ValueError) as error:
+            self._set_record_status(f"CSV error: {error}")
+            return False
+        self._next_recording_id += 1
+        recording_id = self._next_recording_id
+        started_mono = self.clock.monotonic()
+        self.recorder = recorder
+        self._active_recording_id = recording_id
+        self._active_recording_start_epoch = self.clock.wall_time()
+        self._last_recording_elapsed = 0.0
+        self._deferred_mlg_row = None
+        self._live_mlg_path = target
+        self._live_trc_path = None
+        self._live_event_detector.reset()
+        self.live_events = []
+        self._live_manual_markers = []
+        self._live_marker_renames = {}
+        self.recording_clock = FrameClock(started_mono)
+        self._set_raw_record_status("TRC: off")
+        self._notify_record_state()
+        self._set_record_status(f"CSV: recording {target.name}")
+        self.log.info("recording CSV to %s", target)
+        return True
+
     def start_recording(self, output: Path, *, force: bool = False) -> bool:
         if self.recorder is not None:
             return False
         target = Path(output)
+        if target.suffix.lower() in (".csv", ".tsv"):
+            delim = "\t" if target.suffix.lower() == ".tsv" else ","
+            return self.start_csv_recording(target, delimiter=delim, force=force)
         record_trc = self.settings.record_trc
         raw_output = target.with_suffix(".trc")
         if record_trc and (raw_output == target or raw_output.exists()):
@@ -159,6 +213,16 @@ class _ControllerRecordingMixin:
             summary = recorder.close()
         except (OSError, ValueError) as error:
             self.recording_failed(recorder, error)
+            return
+        if isinstance(summary, dashboard_csv.CsvRecordingSummary):
+            self._set_record_status(
+                f"CSV: saved {summary.output.name}, {summary.records} rows"
+            )
+            self.log.info(
+                "CSV recording saved: %s, %d rows",
+                summary.output,
+                summary.records,
+            )
             return
         if summary.event_records:
             self._set_record_status(

@@ -451,6 +451,61 @@ class Obd2Session(ProtocolSession):
                         raise
             return entries
 
+    def read_freeze_frame(
+        self,
+        *,
+        frame_number: int = 0,
+        pids: Sequence[int] | None = None,
+        timeout_s: float = 1.0,
+    ) -> tuple[str | None, dict[str, tuple[float, str]]]:
+        """Query SAE J1979 Mode 02 freeze-frame DTC (PID 0x02) and snapshot PIDs."""
+        with self._lock:
+            if getattr(self.connection.config, "listen_only", False):
+                raise ProtocolError("cannot read OBD-II freeze frame in listen-only mode")
+            if not getattr(self.connection, "is_open", True):
+                raise ProtocolError("OBD-II transport connection is not open")
+            frame_idx = int(frame_number)
+            if frame_idx < 0 or frame_idx > 0xFF:
+                raise ProtocolError(f"freeze frame number {frame_idx} out of 8-bit range")
+            ff_dtc: str | None = None
+            values: dict[str, tuple[float, str]] = {}
+
+            # Mode 02 PID 0x02: DTC that caused freeze frame storage.
+            try:
+                resp = self._obd_request(bytes([0x02, 0x02, frame_idx]), timeout_s=timeout_s)
+                if len(resp) >= 5 and resp[0] == 0x42 and resp[1] == 0x02:
+                    raw16 = (resp[3] << 8) | resp[4]
+                    ff_dtc = decode_j2012_dtc(raw16)
+            except NegativeResponseError:
+                pass
+            except ProtocolError as exc:
+                if not isinstance(exc.__cause__, IsoTpTimeoutError):
+                    raise
+
+            query_pids = (
+                tuple(int(p) for p in pids)
+                if pids is not None
+                else (0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11)
+            )
+            for pid in query_pids:
+                spec = OBD2_MODE01_PIDS.get(pid)
+                if spec is None:
+                    continue
+                try:
+                    resp = self._obd_request(
+                        bytes([0x02, pid & 0xFF, frame_idx]), timeout_s=timeout_s
+                    )
+                    if len(resp) >= 3 + spec.length and resp[0] == 0x42 and resp[1] == pid:
+                        raw_bytes = resp[3 : 3 + spec.length]
+                        values[spec.label] = (float(spec.decoder(raw_bytes)), spec.unit)
+                except NegativeResponseError:
+                    continue
+                except ProtocolError as exc:
+                    if not isinstance(exc.__cause__, IsoTpTimeoutError):
+                        raise
+                    continue
+            return ff_dtc, values
+
     def clear_dtcs(self, *, timeout_s: float = 1.0) -> bool:
         """Issue SAE J1979 Mode 04 clear diagnostic trouble codes and freeze frames."""
         with self._lock:

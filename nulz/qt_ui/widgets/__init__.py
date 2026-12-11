@@ -10,6 +10,7 @@ from tools.can_dashboard.qt_ui.widgets.number_scale import (
     NumberWidgetCard,
     ScaleWidgetCard,
 )
+from tools.can_dashboard.qt_ui.widgets.road_dyno import RoadDynoWidgetCard
 from tools.can_dashboard.qt_ui.widgets.time_plot import TimePlotWidgetCard
 from tools.can_dashboard.qt_ui.widgets.timers import AccelTimersWidgetCard
 
@@ -22,6 +23,7 @@ def register_telemetry_widgets(registry: WidgetFactoryRegistry) -> WidgetFactory
     registry.register("table", ChannelTableWidgetCard)
     registry.register("bars", CombinedBarsWidgetCard)
     registry.register("timers", AccelTimersWidgetCard)
+    registry.register("road_dyno", RoadDynoWidgetCard)
     registry.register("note", NoteWidgetCard)
     return registry
 
@@ -32,6 +34,7 @@ __all__ = [
     "CombinedBarsWidgetCard",
     "NoteWidgetCard",
     "NumberWidgetCard",
+    "RoadDynoWidgetCard",
     "ScaleWidgetCard",
     "TimePlotWidgetCard",
     "register_telemetry_widgets",

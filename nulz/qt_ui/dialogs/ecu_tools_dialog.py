@@ -1,0 +1,264 @@
+"""EcuToolsDialog: ECU identification, Learning Table Values (LTV) grid, and confirmed ECU Reset."""
+
+from __future__ import annotations
+
+from typing import Callable
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from tools.can_dashboard.diagnostics import (
+    EcuToolsProvider,
+    LearningTableSnapshot,
+    SsmLtvProfile,
+)
+from tools.can_dashboard.protocols.base import ProtocolSession
+
+
+class EcuToolsDialog(QDialog):
+    """ECU Identification, Learning Table Values (LTV) viewer, and confirmed ECU Reset dialog."""
+
+    def __init__(
+        self,
+        controller,
+        *,
+        session: ProtocolSession | None = None,
+        ssm_profile: SsmLtvProfile | None = None,
+        confirm_fn: Callable[[str, str], bool] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.controller = controller
+        self._explicit_session = session
+        self._ssm_profile = ssm_profile
+        self._confirm_fn = confirm_fn
+        self._last_ltv: LearningTableSnapshot | None = None
+
+        self.setWindowTitle("ECU Tools & Learning Table View (LTV)")
+        self.setMinimumSize(720, 560)
+
+        root = QVBoxLayout(self)
+        root.setSpacing(8)
+
+        # Session picker
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Protocol Session:"))
+        self.session_combo = QComboBox(self)
+        self._populate_sessions()
+        top.addWidget(self.session_combo, 1)
+
+        self.info_btn = QPushButton("Read ECU Info", self)
+        self.info_btn.clicked.connect(self.read_ecu_info)
+        top.addWidget(self.info_btn)
+
+        self.ltv_btn = QPushButton("Refresh LTV", self)
+        self.ltv_btn.clicked.connect(self.refresh_ltv)
+        top.addWidget(self.ltv_btn)
+        root.addLayout(top)
+
+        # ECU Identity summary
+        id_box = QGroupBox("ECU Identification", self)
+        id_form = QFormLayout(id_box)
+        self.vin_label = QLabel("--", self)
+        self.cal_label = QLabel("--", self)
+        self.ecu_id_label = QLabel("--", self)
+        self.part_label = QLabel("--", self)
+        id_form.addRow("VIN:", self.vin_label)
+        id_form.addRow("Calibration ID / CVN:", self.cal_label)
+        id_form.addRow("ECU ID:", self.ecu_id_label)
+        id_form.addRow("Part Number:", self.part_label)
+        root.addWidget(id_box)
+
+        # LTV Trims / A/F Bands
+        ltv_box = QGroupBox("Learning Table Values (A/F Learning & Trims)", self)
+        ltv_lay = QVBoxLayout(ltv_box)
+        self.trims_table = QTableWidget(0, 3, self)
+        self.trims_table.setHorizontalHeaderLabels(["Parameter / Band", "Range / Scope", "Value"])
+        self.trims_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        th = self.trims_table.horizontalHeader()
+        th.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        th.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        th.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        ltv_lay.addWidget(self.trims_table)
+        root.addWidget(ltv_box, 1)
+
+        # 2D Knock Learning / FLKC Grid
+        grid_box = QGroupBox("Fine Learning Knock Correction Grid", self)
+        grid_lay = QVBoxLayout(grid_box)
+        self.grid_table = QTableWidget(0, 0, self)
+        self.grid_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        grid_lay.addWidget(self.grid_table)
+        root.addWidget(grid_box, 1)
+
+        # ECU Reset / Clear Learned Values
+        reset_box = QGroupBox("ECU Reset / Learned Value Reset", self)
+        reset_lay = QHBoxLayout(reset_box)
+        self.reset_mode_combo = QComboBox(self)
+        self.reset_mode_combo.addItem("Clear Learned Values / IAM / Fuel Trims", "learned")
+        self.reset_mode_combo.addItem("ECU Hard Reset (UDS 0x11 0x01)", "hard")
+        self.reset_mode_combo.addItem("ECU Soft Reset (UDS 0x11 0x03)", "soft")
+        reset_lay.addWidget(self.reset_mode_combo, 1)
+
+        self.reset_btn = QPushButton("Execute Reset...", self)
+        self.reset_btn.clicked.connect(self.execute_reset)
+        reset_lay.addWidget(self.reset_btn)
+        root.addWidget(reset_box)
+
+        self.status_label = QLabel("Ready.", self)
+        root.addWidget(self.status_label)
+
+        close_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
+        close_box.rejected.connect(self.reject)
+        root.addWidget(close_box)
+
+        self._sync_controls()
+
+    def _populate_sessions(self) -> None:
+        self.session_combo.clear()
+        if self._explicit_session is not None:
+            self.session_combo.addItem(
+                f"{self._explicit_session.protocol_id} (active)",
+                self._explicit_session,
+            )
+        sessions = getattr(self.controller, "_protocol_sessions", {})
+        for sid, entry in sessions.items():
+            sess = entry[0]
+            if sess is self._explicit_session:
+                continue
+            self.session_combo.addItem(f"{sid} ({sess.protocol_id})", sess)
+        if self.session_combo.count() == 0:
+            self.session_combo.addItem("Live / Replay Telemetry Model (read-only LTV)", None)
+
+    def current_session(self) -> ProtocolSession | None:
+        return self.session_combo.currentData()
+
+    def _provider(self) -> EcuToolsProvider:
+        return EcuToolsProvider(self.current_session())
+
+    def _sync_controls(self) -> None:
+        sess = self.current_session()
+        has_sess = sess is not None
+        listen_only = bool(
+            has_sess and getattr(sess.connection.config, "listen_only", False)
+        )
+        self.info_btn.setEnabled(has_sess and not listen_only)
+        self.reset_btn.setEnabled(has_sess and not listen_only)
+        self.ltv_btn.setEnabled(True)
+
+    def _ask_confirmation(self, title: str, message: str) -> bool:
+        if self._confirm_fn is not None:
+            return bool(self._confirm_fn(title, message))
+        ans = QMessageBox.warning(
+            self,
+            title,
+            message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return ans == QMessageBox.StandardButton.Yes
+
+    def read_ecu_info(self) -> None:
+        prov = self._provider()
+        try:
+            info = prov.read_ecu_info()
+        except Exception as exc:
+            self.status_label.setText(f"Read ECU Info failed: {exc}")
+            return
+        self.vin_label.setText(info.vin or "--")
+        cal_txt = info.cal_id or "--"
+        if info.cvn:
+            cal_txt = f"{cal_txt}  (CVN: {info.cvn})"
+        self.cal_label.setText(cal_txt)
+        self.ecu_id_label.setText(info.ecu_id or "--")
+        self.part_label.setText(info.part_number or "--")
+        self.status_label.setText(f"ECU identification loaded ({info.protocol_id}).")
+
+    def refresh_ltv(self) -> LearningTableSnapshot | None:
+        prov = self._provider()
+        try:
+            snap = prov.read_learning_table_values(
+                ssm_profile=self._ssm_profile,
+                model=getattr(self.controller, "model", None),
+            )
+        except Exception as exc:
+            self.status_label.setText(f"Refresh LTV failed: {exc}")
+            return None
+        self._last_ltv = snap
+
+        rows: list[tuple[str, str, str]] = []
+        for band in snap.af_bands:
+            rows.append((band.band_label, band.range_label, f"{band.value:+.2f} {band.unit}".strip()))
+        for fld in snap.summary_fields:
+            fmt = f"{fld.value:.{max(0, fld.digits)}f}"
+            rows.append((fld.label, snap.protocol_id, f"{fmt} {fld.unit}".strip()))
+
+        self.trims_table.setRowCount(len(rows))
+        for idx, (col0, col1, col2) in enumerate(rows):
+            self.trims_table.setItem(idx, 0, QTableWidgetItem(col0))
+            self.trims_table.setItem(idx, 1, QTableWidgetItem(col1))
+            self.trims_table.setItem(idx, 2, QTableWidgetItem(col2))
+
+        grid = snap.knock_grid
+        if grid is not None and grid.values:
+            n_rows = len(grid.values)
+            n_cols = len(grid.values[0])
+            self.grid_table.setRowCount(n_rows)
+            self.grid_table.setColumnCount(n_cols)
+            self.grid_table.setHorizontalHeaderLabels([f"{x:g}" for x in grid.x_breakpoints])
+            self.grid_table.setVerticalHeaderLabels([f"{y:g}" for y in grid.y_breakpoints])
+            for r in range(n_rows):
+                for c in range(n_cols):
+                    v = grid.values[r][c]
+                    item = QTableWidgetItem(f"{v:+.2f}")
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if v < -0.5:
+                        item.setBackground(QColor(180, 40, 40, 120))
+                    elif v > 0.5:
+                        item.setBackground(QColor(34, 150, 70, 110))
+                    self.grid_table.setItem(r, c, item)
+        else:
+            self.grid_table.setRowCount(0)
+            self.grid_table.setColumnCount(0)
+
+        self.status_label.setText(snap.note or f"LTV updated ({snap.protocol_id}).")
+        return snap
+
+    def execute_reset(self) -> bool:
+        prov = self._provider()
+        if prov.session is None:
+            self.status_label.setText("No active diagnostic session.")
+            return False
+        mode = str(self.reset_mode_combo.currentData() or "learned")
+        mode_label = self.reset_mode_combo.currentText()
+        ok = self._ask_confirmation(
+            "Confirm ECU Reset",
+            f"Execute '{mode_label}' on ECU ({prov.session.protocol_id})?\n\n"
+            "WARNING: Ensure ignition is ON with engine OFF. Learned fuel trims, IAM, "
+            "and diagnostic readiness monitors may be erased.",
+        )
+        if not ok:
+            self.status_label.setText("ECU Reset cancelled by operator.")
+            return False
+        try:
+            detail = prov.reset_ecu(mode=mode, confirmed=True)
+        except Exception as exc:
+            self.status_label.setText(f"ECU Reset failed: {exc}")
+            return False
+        self.status_label.setText(detail)
+        return True

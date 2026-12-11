@@ -184,6 +184,14 @@ def sanitize_widget_options(
         opts["ranges"] = [
             item.to_dict() for item in sanitize_timer_ranges(opts.get("ranges"))
         ]
+    elif widget_type == "road_dyno":
+        from tools.can_dashboard.road_dyno import VehicleDynoProfile
+
+        preset = str(opts.get("preset", "") or "").strip().lower()
+        clean = VehicleDynoProfile.from_dict(opts).to_dict()
+        if preset:
+            clean["preset"] = preset
+        opts.update(clean)
     elif widget_type == "table":
         for flag in ("paired", "extrema", "mean", "history"):
             if flag in opts:

@@ -21,6 +21,7 @@ import struct
 import time
 import warnings
 
+from tools.can_dashboard import csv_log
 from tools.can_dashboard import events as dashboard_events
 from tools.can_dashboard import recording
 from tools.can_dashboard.acceleration import DEFAULT_RANGES
@@ -842,9 +843,10 @@ class RecordTimeline(Timeline):
 
     kind = "MLG"
 
-    def __init__(self, path, times, columns, can_id):
+    def __init__(self, path, times, columns, can_id, *, channel_defs=()):
         super().__init__(path, times, can_id)
         self.columns = columns
+        self.channel_defs = tuple(channel_defs)
         self._drive_columns = tuple(
             (name, columns[name]) for name in DRIVE_SOURCES if name in columns
         )
@@ -861,6 +863,57 @@ class RecordTimeline(Timeline):
             self.times[index],
             {name: column[index] for name, column in self._drive_columns},
         )
+
+
+class CsvTimeline(Timeline):
+    """Seekable decoded timeline loaded from a native or RomRaider Logger CSV file."""
+
+    kind = "CSV"
+
+    def __init__(
+        self,
+        path,
+        times,
+        columns,
+        can_id,
+        *,
+        channel_defs=(),
+        logparam_to_key: dict[str, str] | None = None,
+        mappings=(),
+        delimiter: str = ",",
+    ):
+        super().__init__(path, times, can_id)
+        self.columns = columns
+        self.channel_defs = tuple(channel_defs)
+        self.logparam_to_key = dict(logparam_to_key or {})
+        self.mappings = tuple(mappings)
+        self.delimiter = delimiter
+        self._drive_columns = tuple(
+            (name, columns[name]) for name in DRIVE_SOURCES if name in columns
+        )
+
+    def item(self, index, received=None):
+        row = {name: column[index] for name, column in self.columns.items()}
+        lp_vals = None
+        if self.logparam_to_key:
+            lp_vals = {
+                lp: self.columns[key][index]
+                for lp, key in self.logparam_to_key.items()
+                if key in self.columns
+            }
+        return SnapshotRecord(
+            self.times[index],
+            row,
+            received,
+            logparam_values=lp_vals,
+        )
+
+    def observe(self, drive, index):
+        if self._drive_columns:
+            drive.record(
+                self.times[index],
+                {name: column[index] for name, column in self._drive_columns},
+            )
 
 
 class _FrameColumns:
@@ -1152,7 +1205,37 @@ def _load_mlg(
         _channel_key(binding.spec.name): binding.source
         for binding in recording.build_bindings(schema_path, watch_session=watch_session)
     }
-    sources = [sources_by_name.get(_channel_key(field.name)) for field in fields]
+    sources: list[str | None] = []
+    extra_channel_defs = []
+    used_extra_keys: set[str] = set()
+    for field in fields:
+        src = sources_by_name.get(_channel_key(field.name))
+        if src is None:
+            raw_name = (field.name or "").strip()
+            if raw_name:
+                slug = csv_log._slugify(raw_name)
+                cat_low = (field.category or "").strip().lower()
+                prefix = "ext:" if "external" in cat_low else "mlg:"
+                cand = f"{prefix}{slug}"
+                suffix = 2
+                while cand in used_extra_keys:
+                    cand = f"{prefix}{slug}_{suffix}"
+                    suffix += 1
+                used_extra_keys.add(cand)
+                src = cand
+                extra_channel_defs.append(
+                    csv_log.ProtocolParameter(
+                        key=cand,
+                        param_id=slug,
+                        label=raw_name,
+                        group=field.category or "MLG Extra",
+                        unit=field.units or "",
+                        digits=max(0, int(field.digits)),
+                        numeric=True,
+                        description=f"MLG recorded channel {raw_name!r}",
+                    )
+                )
+        sources.append(src)
     if "elapsed" not in sources or "seq8" not in sources:
         raise ReplayError(
             f"{path.name} is not a v3 dashboard MLG recording: it has no "
@@ -1281,10 +1364,44 @@ def _load_mlg(
             append_fn(values[position])
     if data_records == 0:
         raise mlvlg.MlvlgError(f"{path}: MLVLG contains no data records")
-    timeline = RecordTimeline(path, times, columns, can_id)
+    timeline = RecordTimeline(path, times, columns, can_id, channel_defs=extra_channel_defs)
     timeline.watch_session = watch_session
     timeline.mlg_markers = tuple(mlg_markers)
     return timeline
+
+
+def _load_csv(
+    path,
+    can_id,
+    schema_path,
+    *,
+    catalog=None,
+    progress: _ProgressReporter | None = None,
+    progress_range: tuple[float, float] = (0.0, 1.0),
+) -> CsvTimeline:
+    eff_catalog = catalog
+    if eff_catalog is None and schema_path is not None and Path(schema_path).is_file():
+        from tools.can_dashboard import channels as dashboard_channels
+
+        eff_catalog = dashboard_channels.ChannelCatalog.from_schema(
+            can_telemetry.load_schema(schema_path)
+        )
+    parsed = csv_log.parse_csv_log(
+        path,
+        catalog=eff_catalog,
+        progress=progress,
+        progress_range=progress_range,
+    )
+    return CsvTimeline(
+        parsed.path,
+        parsed.times,
+        parsed.columns,
+        can_id,
+        channel_defs=parsed.channel_defs,
+        logparam_to_key=parsed.logparam_to_key,
+        mappings=parsed.mappings,
+        delimiter=parsed.delimiter,
+    )
 
 
 def build_analysis(
@@ -1375,6 +1492,14 @@ def build_analysis(
                 for slot in group
                 if f"watch:{slot.name}" in tl_cols or slot.name in tl_cols
             )
+        extra_ext_cols = tuple(
+            (k, col) for k, col in tl_cols.items() if k.startswith("ext:")
+        )
+        extra_proto_cols = tuple(
+            (k, col)
+            for k, col in tl_cols.items()
+            if k.startswith(("obd:", "uds:", "ncs:", "ssm:", "csv:", "mlg:"))
+        )
         proc_cols = replay_model.process_record_columns
         det_obs = detector.observe
         for index in range(total):
@@ -1382,6 +1507,14 @@ def build_analysis(
                 frac = p_lo + (p_span * index / total if total else 0.0)
                 progress.report("analyzing", frac, f"Analyzing {index:,} / {total:,} records...")
             t = times[index]
+            if extra_ext_cols:
+                replay_model.update_external_values(
+                    {k: col[index] for k, col in extra_ext_cols}, now=t
+                )
+            if extra_proto_cols:
+                replay_model.update_protocol_values(
+                    {k: col[index] for k, col in extra_proto_cols}, now=t
+                )
             snap = proc_cols(
                 t,
                 index,
@@ -1412,6 +1545,18 @@ def build_analysis(
                     if ev:
                         auto_events.extend(ev)
                     _record_row(t)
+    elif isinstance(timeline, CsvTimeline):
+        det_obs = detector.observe
+        for index in range(total):
+            if progress is not None and (index & 0x07FF) == 0:
+                frac = p_lo + (p_span * index / total if total else 0.0)
+                progress.report("analyzing", frac, f"Analyzing {index:,} / {total:,} CSV rows...")
+            t = times[index]
+            replay_model.process_record(timeline.item(index, t), t)
+            ev = det_obs(t, replay_model)
+            if ev:
+                auto_events.extend(ev)
+            _record_row(t)
     elif isinstance(timeline, FrameTimeline):
         ids_arr = timeline.ids
         flags_arr = timeline.flags
@@ -1478,9 +1623,10 @@ def load_timeline(
     can_id,
     schema_path=can_telemetry.DEFAULT_SCHEMA,
     *,
+    catalog=None,
     progress: _ProgressReporter | None = None,
 ):
-    """Load one replay file; the suffix selects TRC, MLG, or candump."""
+    """Load one replay file; the suffix selects TRC, MLG, CSV, or candump."""
     path = Path(path)
     suffix = path.suffix.lower()
     if suffix == ".mlg":
@@ -1498,6 +1644,15 @@ def load_timeline(
             timeline = _load_mlg(
                 path, can_id, schema_path, progress=progress, progress_range=read_range
             )
+        elif suffix in (".csv", ".tsv"):
+            timeline = _load_csv(
+                path,
+                can_id,
+                schema_path,
+                catalog=catalog,
+                progress=progress,
+                progress_range=read_range,
+            )
         else:
             timeline = _load_candump(path, can_id, progress=progress, progress_range=read_range)
     except (
@@ -1506,6 +1661,7 @@ def load_timeline(
         struct.error,
         peak_trc_audit.TraceError,
         mlvlg.MlvlgError,
+        csv_log.LogFormatError,
     ) as error:
         raise ReplayError(str(error)) from error
     if not len(timeline):
@@ -1534,6 +1690,7 @@ def load_replay(
     emit,
     stop_event=None,
     *,
+    catalog=None,
     emit_progress: bool = False,
 ):
     """Load one replay file on a worker thread and emit its outcome.
@@ -1553,9 +1710,11 @@ def load_replay(
     )
     try:
         if reporter is not None:
-            timeline = load_timeline(path, can_id, schema_path, progress=reporter)
+            timeline = load_timeline(
+                path, can_id, schema_path, catalog=catalog, progress=reporter
+            )
         else:
-            timeline = load_timeline(path, can_id, schema_path)
+            timeline = load_timeline(path, can_id, schema_path, catalog=catalog)
     except _ReplayCancelled:
         emit(SourceStatus("stopped", f"cancelled loading {replay_path.name}"))
         return

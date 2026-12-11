@@ -1017,6 +1017,131 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win.deleteLater()
                 self.app.processEvents()
 
+    def test_step_0b3_dtc_manager_ecu_tools_and_road_dyno_widget(self) -> None:
+        from tools.can_dashboard.protocols import Obd2Protocol
+        from tools.can_dashboard.qt_ui.dialogs.dtc_manager_dialog import DtcManagerDialog
+        from tools.can_dashboard.qt_ui.dialogs.ecu_tools_dialog import EcuToolsDialog
+        from tools.can_dashboard.qt_ui.grid import WidgetRenderContext
+        from tools.can_dashboard.qt_ui.widgets.road_dyno import RoadDynoWidgetCard
+        from tools.can_dashboard.tests.test_protocols import _IsoTpLoopbackEcuConnection
+        from tools.can_dashboard.workspace import WidgetSpec
+
+        cleared = [False]
+
+        def mock_obd(req: bytes):
+            if req == b"\x03":
+                return b"\x43\x01\x03\x00"
+            if req == b"\x07":
+                return b"\x47\x00"
+            if req == b"\x02\x02\x00":
+                return b"\x42\x02\x00\x03\x00"
+            if req == b"\x02\x05\x00":
+                return b"\x42\x05\x00\x82"
+            if req == b"\x04":
+                cleared[0] = True
+                return b"\x44"
+            if req == b"\x09\x02":
+                return b"\x49\x02\x01" + b"JN1CV61E08M123456"
+            if req == b"\x01\x06":
+                return b"\x41\x06\x80"
+            return bytes([0x7F, req[0], 0x12])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            win = DashboardMainWindow(_make_plan(settings_path))
+            try:
+                # Menu actions for Step 0B-3 tools are mounted.
+                self.assertIn("tools.dtc_manager", win._menu_actions)
+                self.assertIn("tools.ecu_tools", win._menu_actions)
+                self.assertIn("rec.csv", win._menu_actions)
+
+                conn = _IsoTpLoopbackEcuConnection(mock_obd)
+                sess = Obd2Protocol().create_session(conn)
+                with sess:
+                    # 1) DTC Manager: read DTCs, read Freeze Frame, cancel Clear, then confirm Clear.
+                    allow = [False]
+                    dtc_dlg = DtcManagerDialog(
+                        win.controller,
+                        session=sess,
+                        confirm_fn=lambda _t, _m: allow[0],
+                        parent=win,
+                    )
+                    entries = dtc_dlg.read_dtcs()
+                    self.assertEqual([e.code for e in entries], ["P0300"])
+                    self.assertEqual(dtc_dlg.dtc_table.rowCount(), 1)
+                    dtc_dlg.read_freeze_frame()
+                    self.assertGreaterEqual(dtc_dlg.ff_table.rowCount(), 1)
+                    self.assertFalse(dtc_dlg.clear_dtcs())
+                    self.assertFalse(cleared[0])
+                    allow[0] = True
+                    self.assertTrue(dtc_dlg.clear_dtcs())
+                    self.assertTrue(cleared[0])
+                    dtc_dlg.deleteLater()
+
+                    # 2) ECU Tools: ECU Info, LTV refresh, cancel Reset, then confirm Reset.
+                    cleared[0] = False
+                    allow[0] = False
+                    ecu_dlg = EcuToolsDialog(
+                        win.controller,
+                        session=sess,
+                        confirm_fn=lambda _t, _m: allow[0],
+                        parent=win,
+                    )
+                    ecu_dlg.read_ecu_info()
+                    self.assertEqual(ecu_dlg.vin_label.text(), "JN1CV61E08M123456")
+                    ltv = ecu_dlg.refresh_ltv()
+                    self.assertIsNotNone(ltv)
+                    self.assertFalse(ecu_dlg.execute_reset())
+                    self.assertFalse(cleared[0])
+                    allow[0] = True
+                    self.assertTrue(ecu_dlg.execute_reset())
+                    self.assertTrue(cleared[0])
+                    ecu_dlg.deleteLater()
+
+                # 3) Road Dyno widget computes and renders a pull from live history + pins baseline.
+                for i in range(15):
+                    t_s = i * 0.15
+                    rpm = 2500.0 + i * 300.0
+                    spd = 45.0 + i * 6.5
+                    win.controller.history.append(
+                        t_s,
+                        {"rpm": rpm, "vehicle_speed_kmh": spd, "tps": 100.0},
+                    )
+                spec = WidgetSpec(
+                    id="w-dyno",
+                    type="road_dyno",
+                    title="Road Dyno",
+                    x=0,
+                    y=0,
+                    w=14,
+                    h=9,
+                    ids=(),
+                    options={"preset": "vq25hr_v36_5at"},
+                )
+                card = RoadDynoWidgetCard(spec, parent=win)
+                card.set_theme(win._theme)
+                card.resize(520, 320)
+                ctx = WidgetRenderContext(
+                    controller=win.controller,
+                    catalog=win.controller.catalog,
+                    theme=win._theme,
+                    colors={},
+                    active_page_id=None,
+                    replay_active=False,
+                )
+                card.refresh(ctx)
+                self.assertIsNotNone(card.last_result)
+                assert card.last_result is not None
+                self.assertGreater(card.last_result.peak_hp, 50.0)
+                card._on_pin_baseline()
+                self.assertIs(card.baseline_result, card.last_result)
+                card.grab()
+                card.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

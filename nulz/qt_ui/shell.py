@@ -54,7 +54,9 @@ from tools.can_dashboard.qt_ui.chrome import FpsOverlay, ProtocolFooter, ToastSt
 from tools.can_dashboard.qt_ui.dialogs import (
     ColorPickerDialog,
     ColorsDialog,
+    DtcManagerDialog,
     DynamicPageDialog,
+    EcuToolsDialog,
     EventsDialog,
     ExportLoopDialog,
     LiveFeedDialog,
@@ -1573,12 +1575,35 @@ class DashboardMainWindow(QMainWindow):
             return
         self.open_replay_file_dialog()
 
+    def start_csv_recording_dialog(self) -> None:
+        if self.controller.recorder is not None:
+            self.toasts.push("Recording already active; stop it before starting CSV")
+            return
+        start_dir = self.dialog_dir("replay") or str(self.controller.logs_dir)
+        initial = str(Path(start_dir) / f"{default_recording_name(self.controller.clock)}.csv")
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "Record CSV Log",
+            initial,
+            "CSV Logs (*.csv);;TSV Logs (*.tsv);;All files (*)",
+        )
+        if not chosen:
+            return
+        path = Path(chosen)
+        if path.suffix.lower() not in (".csv", ".tsv"):
+            path = path.with_suffix(".csv")
+        self.remember_dialog_dir("replay", path)
+        self._last_recording_path = path
+        if self.controller.start_recording(path, force=True):
+            self.audio.play("rec_start")
+            self.toasts.push(f"CSV recording started \u00b7 {path.name}")
+
     def open_replay_file_dialog(self) -> None:
         chosen, _ = QFileDialog.getOpenFileName(
             self,
             "Open Recording for Replay",
             self.dialog_dir("replay"),
-            "Recordings (*.mlg *.trc *.log);;All files (*)",
+            "Recordings (*.mlg *.trc *.csv *.tsv *.log);;All files (*)",
         )
         if chosen:
             path = Path(chosen)
@@ -2281,6 +2306,20 @@ class DashboardMainWindow(QMainWindow):
         self._sync_workspace_ui()
         if self.dock_host.is_dock_visible("channels"):
             self.channel_dock.refresh_values(self.controller)
+
+    def open_dtc_manager_dialog(self) -> None:
+        rom_plugin = getattr(self, "rom_plugin", None)
+        rom_session = getattr(rom_plugin, "session", None)
+        dlg = DtcManagerDialog(
+            self.controller,
+            rom_session=rom_session,
+            parent=self,
+        )
+        dlg.exec()
+
+    def open_ecu_tools_dialog(self) -> None:
+        dlg = EcuToolsDialog(self.controller, parent=self)
+        dlg.exec()
 
     def open_live_feed_dialog(self) -> None:
         dlg = LiveFeedDialog(self.controller, parent=self)

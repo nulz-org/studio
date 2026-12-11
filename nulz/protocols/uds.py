@@ -779,6 +779,58 @@ class UdsSession(ProtocolSession):
             self.uds_request(0x14, req, timeout_s=timeout_s)
             return True
 
+    def ecu_reset(
+        self,
+        reset_type: int = 0x01,
+        *,
+        timeout_s: float = 2.0,
+    ) -> bytes:
+        """Service 0x11 ECUReset (0x01 hardReset, 0x02 keyOffOnReset, 0x03 softReset)."""
+        with self._lock:
+            if getattr(self.connection.config, "listen_only", False):
+                raise ProtocolError("cannot issue UDS ECUReset in listen-only mode")
+            rt = int(reset_type)
+            if rt < 0 or rt > 0x7F:
+                raise ProtocolError(f"UDS ECUReset subfunction 0x{rt:X} out of 7-bit range")
+            body = self.uds_request(0x11, bytes([rt]), timeout_s=timeout_s)
+            # After reset, ECU returns to default diagnostic session and drops dynamic definitions.
+            self._active_session = (
+                NISSAN_NCS_SESSION_DEFAULT
+                if self.profile == "nissan_ncs"
+                else UDS_SESSION_DEFAULT
+            )
+            self._dddi_configured_sig = ()
+            self._nissan_lid_configured_sig = ()
+            return body
+
+    def read_dtc_freeze_frame(
+        self,
+        dtc_raw: int,
+        *,
+        record_number: int = 0xFF,
+        timeout_s: float = 1.0,
+    ) -> bytes:
+        """Read DTC snapshot / freeze frame (KWP2000 0x12 for Nissan NCS, UDS 0x19 0x04 otherwise)."""
+        with self._lock:
+            rec = int(record_number)
+            if rec < 0 or rec > 0xFF:
+                raise ProtocolError(f"freeze frame record_number {rec} out of 8-bit range")
+            raw_val = int(dtc_raw)
+            if self.profile == "nissan_ncs":
+                if raw_val < 0 or raw_val > 0xFFFF:
+                    raw_val = (raw_val >> 8) & 0xFFFF
+                # KWP2000 0x12 ReadFreezeFrameData: [frame_num, 0x02 (by DTC), dtc_hi, dtc_lo]
+                req = bytes([0x00 if rec == 0xFF else rec, 0x02]) + raw_val.to_bytes(2, "big")
+                try:
+                    return self.uds_request(0x12, req, timeout_s=timeout_s)
+                except NegativeResponseError as exc:
+                    if exc.nrc != 0x11:
+                        raise
+            if raw_val < 0 or raw_val > 0xFFFFFF:
+                raise ProtocolError(f"UDS DTC raw value 0x{raw_val:X} out of 24-bit range")
+            req = bytes([0x04]) + raw_val.to_bytes(3, "big") + bytes([rec])
+            return self.uds_request(0x19, req, timeout_s=timeout_s)
+
     def read_ecu_info(self, *, timeout_s: float = 1.0) -> EcuInfo:
         """Query UDS 0xF1xx identification DIDs and (for Nissan NCS) 0x21 0x10 ECU ID."""
         with self._lock:

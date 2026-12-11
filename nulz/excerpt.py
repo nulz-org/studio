@@ -140,7 +140,9 @@ def with_source_suffix(path, source):
 
 def _reader_kind(path):
     suffix = Path(path).suffix.lower()
-    return {".trc": "TRC", ".mlg": "MLG"}.get(suffix, "candump")
+    return {".trc": "TRC", ".mlg": "MLG", ".csv": "CSV", ".tsv": "CSV"}.get(
+        suffix, "candump"
+    )
 
 
 def _trace_start_text(days):
@@ -398,6 +400,9 @@ def _write_csv(
         schema,
         watch_session=watch_session,
     )
+    extra_defs = getattr(timeline, "channel_defs", ())
+    if extra_defs:
+        base_catalog = base_catalog.with_protocol_channels(extra_defs)
     engine = (
         dashboard_virtuals.VirtualEngine(base_catalog, virtuals)
         if base_catalog is not None and virtuals
@@ -424,12 +429,15 @@ def _write_csv(
         spec = catalog.get(key) if catalog is not None else None
         digits_by_key[key] = spec.digits if spec is not None else 3
         label = spec.label if spec is not None else key
+        if spec is not None and spec.unit and getattr(timeline, "kind", "") == "CSV":
+            label = f"{label} ({spec.unit})"
         if label in used_names:
             label = key
         used_names.add(label)
         headers.append(label)
 
-    writer = csv.writer(stream, lineterminator="\n")
+    delim = getattr(timeline, "delimiter", ",") if getattr(timeline, "kind", "") == "CSV" else ","
+    writer = csv.writer(stream, delimiter=delim, lineterminator="\n")
     writer.writerow(headers)
     for row_index, t in enumerate(window.times):
         row = [f"{max(0.0, t - base):.4f}"]
@@ -503,7 +511,7 @@ def save_excerpt(
     source = timeline.path
     if output.resolve() == source.resolve():
         raise ExcerptError("an excerpt cannot replace its source")
-    is_csv = output.suffix.lower() == ".csv"
+    is_csv = output.suffix.lower() in (".csv", ".tsv")
     if not is_csv and _reader_kind(output) != timeline.kind:
         raise ExcerptError(
             f"{output.name} would not be read as {timeline.kind}; "

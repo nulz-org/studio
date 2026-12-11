@@ -348,6 +348,7 @@ class DashboardController(
         self._protocol_keys: dict[str, set[str]] = {}
         self._protocol_logparams: dict[str, set[str]] = {}
         self._logger_xml_channel_defs: dict[str, ProtocolParameter] = {}
+        self._replay_channel_defs: dict[str, ProtocolParameter] = {}
         self._protocol_channel_defs: dict[str, ProtocolParameter] = {}
         self._logger_xml_def: LoggerXmlDefinition | None = None
         self._protocol_seq = 0
@@ -904,6 +905,10 @@ class DashboardController(
             self.stop_recording()
         self.player = None
         self.replay_loading = None
+        if self._replay_channel_defs:
+            self._replay_channel_defs.clear()
+            self._rebuild_protocol_channel_defs()
+            self._rebuild_external_runtime()
         self.raw_bus_monitor.clear()
         self._pending_seek = None
         self._loop_start_cache = None
@@ -1349,6 +1354,7 @@ class DashboardController(
 
     def _rebuild_protocol_channel_defs(self) -> None:
         merged: dict[str, ProtocolParameter] = dict(self._logger_xml_channel_defs)
+        merged.update(self._replay_channel_defs)
         for other_sid, (other_sess, _ev, _th, _p, _orig) in self._protocol_sessions.items():
             for ch in other_sess.channel_defs():
                 merged[ch.key] = ch

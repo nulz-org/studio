@@ -6,7 +6,9 @@ from tools.can_dashboard.qt_ui.dialogs.colors_dialog import (
     ColorPickerDialog,
     ColorsDialog,
 )
+from tools.can_dashboard.qt_ui.dialogs.dtc_manager_dialog import DtcManagerDialog
 from tools.can_dashboard.qt_ui.dialogs.dynamic_page_dialog import DynamicPageDialog
+from tools.can_dashboard.qt_ui.dialogs.ecu_tools_dialog import EcuToolsDialog
 from tools.can_dashboard.qt_ui.dialogs.events_dialog import EventsDialog
 from tools.can_dashboard.qt_ui.dialogs.export_loop_dialog import ExportLoopDialog
 from tools.can_dashboard.qt_ui.dialogs.live_feed_dialog import LiveFeedDialog
@@ -19,7 +21,9 @@ from tools.can_dashboard.qt_ui.dialogs.widget_editor import WidgetEditorDialog
 __all__ = [
     "ColorPickerDialog",
     "ColorsDialog",
+    "DtcManagerDialog",
     "DynamicPageDialog",
+    "EcuToolsDialog",
     "EventsDialog",
     "ExportLoopDialog",
     "LiveFeedDialog",

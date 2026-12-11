@@ -28,13 +28,14 @@ from tools.can_dashboard.replay import (
 )
 
 
-def _run_replay_loader(path, can_id, schema_path, emit, stop_event):
+def _run_replay_loader(path, can_id, schema_path, emit, stop_event, catalog=None):
     load_replay(
         path,
         can_id,
         schema_path,
         emit,
         stop_event,
+        catalog=catalog,
         emit_progress=True,
     )
 from tools.can_dashboard.runtime import start_excerpt_worker
@@ -82,6 +83,7 @@ class _ControllerReplayMixin:
                 self.schema,
                 port,
                 self.stop_event,
+                self.base_catalog(),
             ),
             port=port,
             name="replay-loader",
@@ -153,6 +155,10 @@ class _ControllerReplayMixin:
         self.replay_loading = None
         self._pending_seek = None
         self._loop_start_cache = None
+        extra_defs = tuple(getattr(timeline, "channel_defs", ()) or ())
+        self._replay_channel_defs = {ch.key: ch for ch in extra_defs}
+        self._rebuild_protocol_channel_defs()
+        self._rebuild_external_runtime()
         timeline.ensure_timer_ranges(self._timer_ranges)
         self.history.clear()
         self.player = ReplayPlayer(
