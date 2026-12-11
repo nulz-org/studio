@@ -16,6 +16,7 @@ from typing import Any, Iterable, Mapping
 
 from tools.can_dashboard import descriptions
 from tools.can_dashboard import stock
+from tools.can_dashboard import units as dashboard_units
 from tools.logs import can_telemetry
 
 
@@ -181,6 +182,9 @@ class ChannelSpec:
     is_virtual: bool = False
     formula: str = ""
     depends_on: tuple[str, ...] = ()
+    base_unit: str = ""
+    logparam: str | None = None
+    unit_choices: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -484,6 +488,7 @@ class ChannelCatalog:
         by_key: dict[str, ChannelSpec] = {}
         by_alias: dict[str, str] = {}
         by_label: dict[str, str] = {}
+        by_logparam: dict[str, str] = {}
 
         def _claim_alias(preferred: str) -> str:
             alias = sanitize_alias(preferred)
@@ -500,10 +505,21 @@ class ChannelCatalog:
                 continue
             preferred = item.alias or EXPLICIT_ALIASES.get(item.key) or item.key
             alias = _claim_alias(preferred)
-            spec = replace(item, alias=alias)
+            eff_base = item.base_unit or item.unit
+            eff_choices = item.unit_choices or (
+                dashboard_units.unit_choices_for(eff_base) if eff_base else ()
+            )
+            spec = replace(
+                item,
+                alias=alias,
+                base_unit=eff_base,
+                unit_choices=eff_choices,
+            )
             by_key[spec.key] = spec
             by_alias[alias.lower()] = spec.key
             by_label.setdefault(spec.label.lower(), spec.key)
+            if spec.logparam:
+                by_logparam.setdefault(spec.logparam.strip().lower(), spec.key)
             assigned.append(spec)
 
         for item in virtual_items:
@@ -511,16 +527,28 @@ class ChannelCatalog:
                 continue
             preferred = item.alias or item.key.removeprefix("fx:")
             alias = _claim_alias(preferred)
-            spec = replace(item, alias=alias)
+            eff_base = item.base_unit or item.unit
+            eff_choices = item.unit_choices or (
+                dashboard_units.unit_choices_for(eff_base) if eff_base else ()
+            )
+            spec = replace(
+                item,
+                alias=alias,
+                base_unit=eff_base,
+                unit_choices=eff_choices,
+            )
             by_key[spec.key] = spec
             by_alias[alias.lower()] = spec.key
             by_label.setdefault(spec.label.lower(), spec.key)
+            if spec.logparam:
+                by_logparam.setdefault(spec.logparam.strip().lower(), spec.key)
             assigned.append(spec)
 
         self._ordered: tuple[ChannelSpec, ...] = tuple(assigned)
         self._by_key: dict[str, ChannelSpec] = by_key
         self._by_alias: dict[str, str] = by_alias
         self._by_label: dict[str, str] = by_label
+        self._by_logparam: dict[str, str] = by_logparam
 
     @classmethod
     def from_schema(
@@ -650,6 +678,88 @@ class ChannelCatalog:
             config_labels=self._config_labels,
         )
 
+    def with_protocol_channels(
+        self, protocol_channels: Iterable[Any]
+    ) -> ChannelCatalog:
+        """Return a new catalog replacing any diagnostic protocol (OBD/UDS/SSM) channels."""
+        base = [
+            spec
+            for spec in self._ordered
+            if not spec.is_virtual and spec.source != "protocol"
+        ]
+        virtuals = [spec for spec in self._ordered if spec.is_virtual]
+        proto_specs: list[ChannelSpec] = []
+        seen: set[str] = {spec.key for spec in base} | {spec.key for spec in virtuals}
+        for ch in protocol_channels:
+            key = str(getattr(ch, "key", "")).strip()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            base_u = str(getattr(ch, "unit", "") or "")
+            extra_u = (
+                ch.extra_units()
+                if hasattr(ch, "extra_units") and callable(ch.extra_units)
+                else ()
+            )
+            logparam = getattr(ch, "logparam", None)
+            proto_specs.append(
+                ChannelSpec(
+                    key=key,
+                    label=str(getattr(ch, "label", key) or key),
+                    group=str(getattr(ch, "group", "Diagnostics") or "Diagnostics"),
+                    unit=base_u,
+                    base_unit=base_u,
+                    digits=int(getattr(ch, "digits", 2)),
+                    numeric=bool(getattr(ch, "numeric", True)),
+                    description=str(getattr(ch, "description", "") or ""),
+                    source="protocol",
+                    raw_name=str(getattr(ch, "param_id", key) or key),
+                    logparam=str(logparam).strip() if logparam else None,
+                    unit_choices=dashboard_units.unit_choices_for(base_u, extra_u),
+                )
+            )
+        return ChannelCatalog(
+            (*base, *proto_specs, *virtuals),
+            config_labels=self._config_labels,
+        )
+
+    def with_unit_preferences(
+        self,
+        unit_system: str = dashboard_units.DEFAULT_UNIT_SYSTEM,
+        channel_units: Mapping[str, str] | None = None,
+    ) -> ChannelCatalog:
+        """Return a new catalog with display units projected for Metric/Imperial & overrides."""
+        norm_sys = dashboard_units.normalize_unit_system(unit_system)
+        overrides = dict(channel_units or {})
+        updated: list[ChannelSpec] = []
+        for spec in self._ordered:
+            base_u = spec.base_unit or spec.unit
+            if not base_u or not spec.numeric:
+                updated.append(spec)
+                continue
+            override = overrides.get(spec.key)
+            if override is None and spec.logparam:
+                override = overrides.get(spec.logparam)
+            disp_u, conv = dashboard_units.resolve_display_unit(
+                base_u,
+                unit_system=norm_sys,
+                override_unit=override,
+            )
+            new_digits = (
+                conv.digits
+                if (conv is not None and conv.digits is not None and disp_u != base_u)
+                else spec.digits
+            )
+            updated.append(
+                replace(
+                    spec,
+                    unit=disp_u,
+                    base_unit=base_u,
+                    digits=new_digits,
+                )
+            )
+        return ChannelCatalog(updated, config_labels=self._config_labels)
+
     def with_virtuals(self, virtual_specs: Iterable[ChannelSpec]) -> ChannelCatalog:
         """Return a new catalog replacing any existing virtual channels."""
         base = [spec for spec in self._ordered if not spec.is_virtual]
@@ -698,14 +808,28 @@ class ChannelCatalog:
         spec = self._by_key.get(key)
         return spec.unit if spec is not None else ""
 
+    def base_unit_for(self, key: str) -> str:
+        spec = self._by_key.get(key)
+        if spec is None:
+            return ""
+        return spec.base_unit or spec.unit
+
+    def resolve_logparam(self, logparam: str) -> str | None:
+        cleaned = str(logparam or "").strip().lower()
+        if not cleaned:
+            return None
+        return self._by_logparam.get(cleaned)
+
     def resolve_key(self, token: str, *, prefer_exact: bool = False) -> str | None:
-        """Resolve a canonical key, short alias, or display label to a channel key."""
+        """Resolve a canonical key, logparam ID, short alias, or display label to a channel key."""
         cleaned = token.strip()
         if not cleaned:
             return None
         if cleaned in self._by_key:
             return cleaned
         low = cleaned.lower()
+        if low in self._by_logparam:
+            return self._by_logparam[low]
         if prefer_exact:
             for key in self._by_key:
                 if key.lower() == low:

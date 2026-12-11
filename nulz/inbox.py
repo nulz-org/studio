@@ -10,11 +10,12 @@ import time
 from typing import Callable, Literal
 
 from tools.can_dashboard.model import FrameRecord
+from tools.can_dashboard.protocols.base import ProtocolSample
 from tools.can_dashboard.replay import ReplayLoaded, ReplayProgress
 from tools.can_dashboard.sources import ControlStatus, EcuIdentity, SourceStatus
 from tools.can_dashboard.transport.external_sensors import ExternalSensorSample
 
-Resource = Literal["source", "mlg", "trc", "feed", "excerpt", "settings", "external"]
+Resource = Literal["source", "mlg", "trc", "feed", "excerpt", "settings", "external", "protocol"]
 Offer = Literal["accepted", "frame_limit", "sealed"]
 PullKind = Literal["item", "empty", "busy"]
 WriterStage = Literal["open", "append", "backlog", "finalize", "publish", "close", "send"]
@@ -66,6 +67,7 @@ class FeedProgress:
 InboxEvent = (
     FrameRecord
     | ExternalSensorSample
+    | ProtocolSample
     | SourceStatus
     | ControlStatus
     | EcuIdentity
@@ -205,7 +207,7 @@ class Inbox:
         *,
         recording_id: int | None = None,
     ) -> Offer:
-        is_frame = isinstance(event, (FrameRecord, ExternalSensorSample))
+        is_frame = isinstance(event, (FrameRecord, ExternalSensorSample, ProtocolSample))
         if is_frame and port._sealed:
             with self._lock:
                 port._sealed_frame_drops += 1
@@ -292,7 +294,7 @@ class Inbox:
             if not self._queue:
                 return Pull("empty", None, self._monotonic())
             envelope = self._queue.popleft()
-            if isinstance(envelope.event, (FrameRecord, ExternalSensorSample)):
+            if isinstance(envelope.event, (FrameRecord, ExternalSensorSample, ProtocolSample)):
                 self._pending_frames -= 1
             else:
                 self._pending_reliable -= 1

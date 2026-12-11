@@ -192,6 +192,7 @@ def build_bindings(
     *,
     watch_session: can_telemetry.WatchSession | None = None,
     external_channels: tuple = (),
+    protocol_channels: tuple = (),
 ) -> tuple[FieldBinding, ...]:
     schema = can_telemetry.load_schema(schema_path)
     calibrations = can_telemetry.calibrations(schema)
@@ -362,6 +363,44 @@ def build_bindings(
                 "external",
             )
         )
+    seen_proto_keys: set[str] = set()
+    for ch in protocol_channels:
+        p_key = str(getattr(ch, "key", "")).strip()
+        if not p_key or p_key in seen_proto_keys:
+            continue
+        seen_proto_keys.add(p_key)
+
+        def _fit_proto(text: str, max_bytes: int) -> str:
+            ascii_val = mlvlg._ascii_text(str(text or ""))
+            if len(ascii_val) <= max_bytes:
+                return ascii_val
+            return ascii_val[:max_bytes].rstrip()
+
+        base_name = _fit_proto(getattr(ch, "label", "") or p_key, mlvlg.MLG_FIELD_NAME_SIZE - 1) or _fit_proto(
+            p_key, mlvlg.MLG_FIELD_NAME_SIZE - 1
+        )
+        name = base_name
+        suffix = 2
+        while name in seen_ext_names:
+            tag = f" {suffix}"
+            name = _fit_proto(base_name, mlvlg.MLG_FIELD_NAME_SIZE - 1 - len(tag)) + tag
+            suffix += 1
+        seen_ext_names.add(name)
+        unit = _fit_proto(getattr(ch, "unit", "") or "", mlvlg.MLG_FIELD_UNITS_SIZE - 1)
+        group = _fit_proto(getattr(ch, "group", "") or "Diagnostics", mlvlg.MLG_FIELD_CATEGORY_SIZE - 1) or "Diagnostics"
+        bindings.append(
+            FieldBinding(
+                mlvlg.FieldSpec(
+                    name,
+                    unit,
+                    group,
+                    mlvlg.MLG_F32,
+                    digits=int(getattr(ch, "digits", 2)),
+                ),
+                p_key,
+                "protocol",
+            )
+        )
     return tuple(bindings)
 
 
@@ -392,6 +431,9 @@ def capture_row_values(
         elif binding.source_kind == "external":
             ext_vals = getattr(model, "external_values", None)
             value = ext_vals.get(binding.source, math.nan) if ext_vals is not None else math.nan
+        elif binding.source_kind == "protocol":
+            proto_vals = getattr(model, "protocol_values", None)
+            value = proto_vals.get(binding.source, math.nan) if proto_vals is not None else math.nan
         else:
             value = model.raw.get(binding.source, math.nan)
         values.append(value)
@@ -410,6 +452,7 @@ class TelemetryMlgRecorder:
         schema_path: Path = DEFAULT_SCHEMA,
         watch_session: can_telemetry.WatchSession | None = None,
         external_channels: tuple = (),
+        protocol_channels: tuple = (),
     ):
         if not math.isfinite(start_epoch) or start_epoch < 0:
             raise ValueError(f"invalid recording start time: {start_epoch!r}")
@@ -418,10 +461,12 @@ class TelemetryMlgRecorder:
         self.force = force
         self.watch_session = watch_session
         self.external_channels = tuple(external_channels)
+        self.protocol_channels = tuple(protocol_channels)
         self.bindings = build_bindings(
             schema_path,
             watch_session=watch_session,
             external_channels=self.external_channels,
+            protocol_channels=self.protocol_channels,
         )
         self.fields = tuple(binding.spec for binding in self.bindings)
         self.output_existed = self.output.exists()

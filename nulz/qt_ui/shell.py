@@ -913,6 +913,8 @@ class DashboardMainWindow(QMainWindow):
             self._workspace.active_tab_id,
             self._theme.name,
             round(current_ui_scale(), 2),
+            self.controller.settings.unit_system,
+            tuple(sorted(self.controller.settings.channel_units.items())),
             id(self._workspace),
             id(rom_session) if rom_session is not None else 0,
             rom_session.revision if rom_session is not None else -1,
@@ -1170,7 +1172,12 @@ class DashboardMainWindow(QMainWindow):
         self._cached_colors_key = None
         self.workspace_area.sync_workspace(self._workspace)
         cat = self.controller.catalog
-        cat_sig = (id(cat) if cat is not None else 0, self.controller.model.watch_session)
+        cat_sig = (
+            id(cat) if cat is not None else 0,
+            self.controller.model.watch_session,
+            self.controller.settings.unit_system,
+            tuple(sorted(self.controller.settings.channel_units.items())),
+        )
         if cat_sig != getattr(self, "_last_dock_catalog_sig", None):
             self._last_dock_catalog_sig = cat_sig
             self.channel_dock.set_catalog(
@@ -2083,6 +2090,16 @@ class DashboardMainWindow(QMainWindow):
     def _on_dock_width_changed(self, _dock_id: str, _width: int) -> None:
         self.controller.store_settings(dock_widths=self.dock_host.dock_widths())
 
+    def set_unit_system(self, unit_system: str) -> None:
+        """Switch global display unit system ('metric' | 'imperial') across catalog and widgets."""
+        self.controller.set_unit_system(unit_system)
+        self._sync_workspace_ui()
+        self._last_widget_paint_sig = None
+        self._paint_active_widgets()
+        self._sync_menu_states(force=True)
+        label = "Imperial" if self.controller.settings.unit_system == "imperial" else "Metric"
+        self.toasts.push(f"Display units \u00b7 {label}")
+
     def toggle_theme(self) -> None:
         name, _ = self.controller.toggle_theme()
         self.apply_theme_name(name)
@@ -2132,6 +2149,7 @@ class DashboardMainWindow(QMainWindow):
             transport_registry=self.controller.transport_registry,
             ui_rate=self.controller.settings.ui_rate,
             ui_scale=prev_ui_scale,
+            unit_system=self.controller.settings.unit_system,
             sound_effects=self.controller.settings.sound_effects,
             sound_scheme=self.controller.settings.sound_scheme,
             sound_overrides=dict(self.controller.settings.sound_overrides),
@@ -2167,10 +2185,14 @@ class DashboardMainWindow(QMainWindow):
             record_trc=res.record_trc,
             ui_rate=res.ui_rate,
             ui_scale=res.ui_scale,
+            unit_system=res.unit_system,
             sound_effects=res.sound_effects,
             sound_scheme=res.sound_scheme,
             sound_overrides=dict(res.sound_overrides),
         )
+        self.controller.sync_workspace_runtime()
+        self._sync_workspace_ui()
+        self._last_widget_paint_sig = None
         self.audio.configure(
             enabled=bool(res.sound_effects),
             scheme=res.sound_scheme,

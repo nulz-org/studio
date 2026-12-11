@@ -8,6 +8,7 @@ import math
 from typing import Literal, Mapping, Sequence
 
 from tools.can_dashboard.rom.engine import RomSession
+from tools.can_dashboard import units as dashboard_units
 
 TRAIL_LENGTH_CHOICES: tuple[int, ...] = (12, 24, 48)
 DEFAULT_TRAIL_LENGTH = 24
@@ -151,6 +152,9 @@ def _infer_axis_binding(axis, scaling=None) -> tuple[str | None, float]:
         return None, 1.0
     if axis.channel_key:
         return axis.channel_key, 1.0
+    logparam = getattr(axis, "logparam", None)
+    if logparam and str(logparam).strip():
+        return str(logparam).strip(), 1.0
     base_scaling = getattr(axis, "scaling", None)
     eff_scaling = base_scaling if base_scaling is not None else scaling
     base_units = (eff_scaling.units if eff_scaling is not None else "").lower()
@@ -505,6 +509,46 @@ class RomLiveTracker:
         self._bp_cache[key] = nums
         return nums
 
+    def _resolve_live_value(
+        self,
+        ch_key: str | None,
+        values: Mapping[str, float],
+        *,
+        target_unit: str = "",
+        channel_units: Mapping[str, str] | None = None,
+    ) -> float | None:
+        if not ch_key:
+            return None
+        resolved_key = ch_key
+        raw = values.get(resolved_key)
+        if raw is None:
+            cat = getattr(self._controller, "catalog", None) if self._controller is not None else None
+            if cat is not None:
+                mapped = cat.resolve_logparam(ch_key)
+                if mapped is not None and mapped in values:
+                    resolved_key = mapped
+                    raw = values.get(mapped)
+        if raw is None:
+            return None
+        val = float(raw)
+        if not math.isfinite(val):
+            return None
+        if target_unit:
+            src_unit = ""
+            if channel_units is not None:
+                src_unit = channel_units.get(resolved_key, "") or channel_units.get(ch_key, "")
+            if not src_unit and self._controller is not None:
+                cat = getattr(self._controller, "catalog", None)
+                if cat is not None:
+                    src_unit = cat.base_unit_for(resolved_key)
+                    if not src_unit:
+                        mapped = cat.resolve_logparam(ch_key)
+                        if mapped is not None:
+                            src_unit = cat.base_unit_for(mapped)
+            if src_unit:
+                val = dashboard_units.convert_value(val, src_unit, target_unit)
+        return val if math.isfinite(val) else None
+
     def observe(
         self,
         values: Mapping[str, float],
@@ -512,6 +556,7 @@ class RomLiveTracker:
         *,
         is_seek: bool = False,
         table_ids: Sequence[str] | None = None,
+        channel_units: Mapping[str, str] | None = None,
     ) -> None:
         """Update operating point, trail, hit counts, and overlay averages."""
         if self._session is None or not math.isfinite(float(timestamp)):
@@ -532,10 +577,20 @@ class RomLiveTracker:
                 state._last_hit_time = None
                 state._last_hit_cell = None
             binding = self.binding_for(table_id)
-            x_ch = binding.x_channel
-            if not x_ch or x_ch not in values:
+            x_target_u = (
+                (tbl.x_axis.scaling.units or "")
+                if (tbl.x_axis is not None and tbl.x_axis.scaling is not None and binding.x_scale == 1.0)
+                else ""
+            )
+            x_raw = self._resolve_live_value(
+                binding.x_channel,
+                values,
+                target_unit=x_target_u,
+                channel_units=channel_units,
+            )
+            if x_raw is None:
                 continue
-            x_val = float(values[x_ch]) * binding.x_scale
+            x_val = x_raw * binding.x_scale
             if not math.isfinite(x_val):
                 continue
             x_bp = self._numeric_breakpoints(table_id, "x")
@@ -546,10 +601,20 @@ class RomLiveTracker:
             active_c = max(0, min(state.cols - 1, active_c))
 
             if tbl.is_3d:
-                y_ch = binding.y_channel
-                if not y_ch or y_ch not in values:
+                y_target_u = (
+                    (tbl.y_axis.scaling.units or "")
+                    if (tbl.y_axis is not None and tbl.y_axis.scaling is not None and binding.y_scale == 1.0)
+                    else ""
+                )
+                y_raw = self._resolve_live_value(
+                    binding.y_channel,
+                    values,
+                    target_unit=y_target_u,
+                    channel_units=channel_units,
+                )
+                if y_raw is None:
                     continue
-                y_val = float(values[y_ch]) * binding.y_scale
+                y_val = y_raw * binding.y_scale
                 if not math.isfinite(y_val):
                     continue
                 y_bp = self._numeric_breakpoints(table_id, "y")
@@ -599,12 +664,14 @@ class RomLiveTracker:
                 state.hits[active_r][active_c] += 1
                 state._last_hit_time = ts
                 state._last_hit_cell = cell
-                ov_ch = binding.overlay_channel
-                if ov_ch and ov_ch in values:
-                    ov_val = float(values[ov_ch])
-                    if math.isfinite(ov_val):
-                        state.overlay_sum[active_r][active_c] += ov_val
-                        state.overlay_count[active_r][active_c] += 1
+                ov_val = self._resolve_live_value(
+                    binding.overlay_channel,
+                    values,
+                    channel_units=channel_units,
+                )
+                if ov_val is not None:
+                    state.overlay_sum[active_r][active_c] += ov_val
+                    state.overlay_count[active_r][active_c] += 1
 
     def reset(
         self,

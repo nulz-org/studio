@@ -141,6 +141,9 @@ def build_menubar(window: DashboardMainWindow) -> None:
     _act(view_menu, "view.new_tab", "New Tab...", window.new_tab, shortcut="Alt+T")
     view_menu.addSeparator()
     _act(view_menu, "view.theme", "Toggle Dark / Daylight Theme", window.toggle_theme)
+    units_menu = view_menu.addMenu("Display Units")
+    _act(units_menu, "view.units.metric", "Metric (degC, km/h, kPa, g/s)", lambda: window.set_unit_system("metric"), checkable=True)
+    _act(units_menu, "view.units.imperial", "Imperial (degF, mph, psi, lb/min)", lambda: window.set_unit_system("imperial"), checkable=True)
     _act(view_menu, "view.health", "Protocol Health Details", window.toggle_health_footer, checkable=True)
     _act(view_menu, "view.fps_overlay", "Show FPS Overlay", window.toggle_fps_overlay, checkable=True)
 
@@ -231,6 +234,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         ch_vis,
         window.footer.expanded,
         bool(window.controller.settings.show_fps_overlay),
+        window.controller.settings.unit_system,
         rom_sig,
     )
     if not force and getattr(window, "_last_menu_sync_sig", None) == sig:
@@ -291,6 +295,9 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
 
     _set_chk("view.health", window.footer.expanded)
     _set_chk("view.fps_overlay", bool(window.controller.settings.show_fps_overlay))
+    cur_units = window.controller.settings.unit_system
+    _set_chk("view.units.metric", cur_units == "metric")
+    _set_chk("view.units.imperial", cur_units == "imperial")
     _set_chk("tools.feed", feed_on)
     _set_txt(
         "tools.feed",

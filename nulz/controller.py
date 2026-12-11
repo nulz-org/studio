@@ -19,8 +19,18 @@ from tools.can_dashboard import excerpt as replay_excerpt
 from tools.can_dashboard import logfile as dashboard_log
 from tools.can_dashboard import presentation as dashboard_presentation
 from tools.can_dashboard import settings as dashboard_settings
+from tools.can_dashboard import units as dashboard_units
 from tools.can_dashboard import virtuals as dashboard_virtuals
 from tools.can_dashboard import workspace as dashboard_workspace
+from tools.can_dashboard.protocols import (
+    LoggerXmlDefinition,
+    ProtocolParameter,
+    ProtocolRegistry,
+    ProtocolSample,
+    ProtocolSession,
+    RomRaiderLoggerXmlProvider,
+    default_protocol_registry,
+)
 from tools.can_dashboard.acceleration import DEFAULT_RANGES
 from tools.can_dashboard.controller_pages import _ControllerPageControlMixin
 from tools.can_dashboard.controller_recording import _ControllerRecordingMixin
@@ -323,6 +333,23 @@ class DashboardController(
         self._external_sensor_keys: dict[str, set[str]] = {}
         self._external_channel_defs: dict[str, ExternalChannelDef] = {}
         self._external_sensor_seq = 0
+        self.protocol_registry: ProtocolRegistry = default_protocol_registry()
+        self._protocol_sessions: dict[
+            str,
+            tuple[
+                ProtocolSession,
+                threading.Event,
+                threading.Thread | None,
+                ProducerPort | None,
+                Origin | None,
+            ],
+        ] = {}
+        self._protocol_by_origin: dict[Origin, str] = {}
+        self._protocol_keys: dict[str, set[str]] = {}
+        self._protocol_logparams: dict[str, set[str]] = {}
+        self._protocol_channel_defs: dict[str, ProtocolParameter] = {}
+        self._logger_xml_def: LoggerXmlDefinition | None = None
+        self._protocol_seq = 0
 
         self.player: ReplayPlayer | None = None
         self.replay_loading: ReplayProgress | None = None
@@ -412,11 +439,20 @@ class DashboardController(
         workspace = dashboard_settings.effective_workspace(self.settings)
         virtuals = workspace.virtuals if workspace is not None else ()
         ext_channels = tuple(self._external_channel_defs.values())
+        proto_channels = tuple(self._protocol_channel_defs.values())
+        unit_system = dashboard_units.normalize_unit_system(
+            getattr(self.settings, "unit_system", dashboard_units.DEFAULT_UNIT_SYSTEM)
+        )
+        channel_units = dict(getattr(self.settings, "channel_units", {}) or {})
+        channel_units_sig = tuple(sorted(channel_units.items()))
         catalog_sig = (
             id(decoder_schema) if decoder_schema is not None else 0,
             watch_session,
             virtuals,
             ext_channels,
+            proto_channels,
+            unit_system,
+            channel_units_sig,
         )
         if catalog_sig != getattr(self, "_workspace_catalog_sig", None):
             self._workspace_catalog_sig = catalog_sig
@@ -427,11 +463,16 @@ class DashboardController(
                 )
                 if ext_channels:
                     base_catalog = base_catalog.with_external_channels(ext_channels)
+                if proto_channels:
+                    base_catalog = base_catalog.with_protocol_channels(proto_channels)
                 self.virtual_engine = dashboard_virtuals.VirtualEngine(
                     base_catalog,
                     virtuals,
                 )
-                self.catalog = self.virtual_engine.catalog
+                self.catalog = self.virtual_engine.catalog.with_unit_preferences(
+                    unit_system=unit_system,
+                    channel_units=channel_units,
+                )
             else:
                 self.catalog = None
                 self.virtual_engine = None
@@ -597,6 +638,37 @@ class DashboardController(
         error = self.store_settings(theme=name)
         return name, error
 
+    def set_unit_system(self, unit_system: str) -> OSError | None:
+        """Switch global display unit system ('metric' | 'imperial') and refresh catalog."""
+        norm = dashboard_units.normalize_unit_system(unit_system)
+        if norm == self.settings.unit_system:
+            return None
+        error = self.store_settings(unit_system=norm)
+        self.data_epoch += 1
+        self.sync_workspace_runtime()
+        return error
+
+    def set_channel_unit(self, key: str, unit: str | None) -> OSError | None:
+        """Override display unit for a single channel (or clear override when unit is None/empty)."""
+        cleaned_key = str(key or "").strip()
+        if not cleaned_key:
+            return None
+        updated = dict(self.settings.channel_units)
+        cleaned_unit = str(unit or "").strip()
+        if not cleaned_unit:
+            if cleaned_key not in updated:
+                return None
+            del updated[cleaned_key]
+        else:
+            disp = dashboard_units.display_unit_label(cleaned_unit)
+            if updated.get(cleaned_key) == disp:
+                return None
+            updated[cleaned_key] = disp
+        error = self.store_settings(channel_units=updated)
+        self.data_epoch += 1
+        self.sync_workspace_runtime()
+        return error
+
     def toggle_timer(self) -> OSError | None:
         return self.store_settings(timer=not self.settings.timer)
 
@@ -619,6 +691,21 @@ class DashboardController(
             if self._external_sensors
             else {}
         )
+        prev_proto = (
+            dict(getattr(self.model, "protocol_values", {}))
+            if self._protocol_sessions
+            else {}
+        )
+        prev_proto_at = (
+            dict(getattr(self.model, "protocol_updated_at", {}))
+            if self._protocol_sessions
+            else {}
+        )
+        prev_lp = (
+            dict(getattr(self.model, "logparam_values", {}))
+            if self._protocol_sessions
+            else {}
+        )
         self.model = DashboardModel(
             can_id,
             self.tick_divisor,
@@ -628,6 +715,10 @@ class DashboardController(
         if prev_ext:
             self.model.external_values.update(prev_ext)
             self.model.external_updated_at.update(prev_ext_at)
+        if prev_proto:
+            self.model.protocol_values.update(prev_proto)
+            self.model.protocol_updated_at.update(prev_proto_at)
+            self.model.logparam_values.update(prev_lp)
         self.history.clear()
         self.live_events.clear()
         self._live_manual_markers.clear()
@@ -644,6 +735,7 @@ class DashboardController(
                 self.schema,
                 watch_session=None,
                 external_channels=tuple(self._external_channel_defs.values()),
+                protocol_channels=tuple(self._protocol_channel_defs.values()),
             )
         self._publish_source_gate()
 
@@ -1051,6 +1143,7 @@ class DashboardController(
                 self.schema,
                 watch_session=self.model.watch_session,
                 external_channels=tuple(self._external_channel_defs.values()),
+                protocol_channels=tuple(self._protocol_channel_defs.values()),
             )
         self.sync_workspace_runtime()
 
@@ -1206,6 +1299,222 @@ class DashboardController(
         for sid in list(self._external_sensors.keys()):
             self.detach_external_sensor(sid)
 
+    def protocol_channels(self) -> tuple[ProtocolParameter, ...]:
+        """Return currently registered diagnostic protocol channel definitions."""
+        return tuple(self._protocol_channel_defs.values())
+
+    def active_protocol_sessions(self) -> tuple[str, ...]:
+        """Return IDs of currently attached diagnostic protocol polling sessions."""
+        return tuple(self._protocol_sessions.keys())
+
+    @property
+    def logger_xml_definition(self) -> LoggerXmlDefinition | None:
+        return self._logger_xml_def
+
+    def _register_protocol_channel_defs(
+        self,
+        channels: tuple[ProtocolParameter, ...] | list[ProtocolParameter],
+        *,
+        session_id: str | None = None,
+    ) -> bool:
+        changed = False
+        for ch in channels:
+            if session_id is not None:
+                self._protocol_keys.setdefault(session_id, set()).add(ch.key)
+                if ch.logparam:
+                    self._protocol_logparams.setdefault(session_id, set()).add(ch.logparam)
+            if self._protocol_channel_defs.get(ch.key) != ch:
+                self._protocol_channel_defs[ch.key] = ch
+                changed = True
+        if changed:
+            self._rebuild_external_runtime()
+        return changed
+
+    def load_logger_xml(
+        self,
+        source: str | Path | LoggerXmlDefinition,
+        *,
+        ecu_id: str | None = None,
+        protocol_id: str = "SSM",
+        protocol_prefix: str = "ssm",
+    ) -> LoggerXmlDefinition:
+        """Load a RomRaider ``logger_*.xml`` definition and expose P*/E*/S* in ChannelCatalog."""
+        if isinstance(source, LoggerXmlDefinition):
+            defn = source
+        else:
+            defn = RomRaiderLoggerXmlProvider().load_file(source, protocol_id=protocol_id)
+        self._logger_xml_def = defn
+        params = defn.parameters_for_ecu(
+            ecu_id=ecu_id,
+            protocol_prefix=protocol_prefix,
+            unit_system="metric",
+        )
+        self._register_protocol_channel_defs(params)
+        return defn
+
+    def attach_protocol_session(
+        self,
+        session: ProtocolSession,
+        *,
+        session_id: str | None = None,
+        start_thread: bool = True,
+        poll_interval_s: float = 0.05,
+    ) -> str:
+        """Attach an OBD-II / UDS / Nissan NCS / SSM protocol session onto the live timeline."""
+        if session_id is not None:
+            sid = session_id.strip()
+            if not sid:
+                raise ValueError("session_id cannot be empty")
+        else:
+            sid = f"proto-{self._protocol_seq + 1}"
+
+        if sid in self._protocol_sessions:
+            self.detach_protocol_session(sid)
+
+        if not session.is_open:
+            session.open()
+
+        self._protocol_seq += 1
+        seq = self._protocol_seq
+        stop_ev = threading.Event()
+        worker: threading.Thread | None = None
+        port: ProducerPort | None = None
+        origin: Origin | None = None
+        interval = max(0.005, float(poll_interval_s))
+        try:
+            self._protocol_keys[sid] = set()
+            self._protocol_logparams[sid] = set()
+            if start_thread:
+                origin = Origin("protocol", seq, self.generation)
+                port = self.inbox.producer(origin)
+                self._protocol_by_origin[origin] = sid
+
+                def _poll_loop() -> None:
+                    try:
+                        while not stop_ev.is_set():
+                            sample = session.poll_once(timeout_s=1.0)
+                            if sample.values:
+                                port.post(sample)
+                            stop_ev.wait(interval)
+                    except Exception as exc:
+                        if not stop_ev.is_set():
+                            self.log.warning("protocol session %s failed: %s", sid, exc)
+                            try:
+                                session.close()
+                            except Exception:
+                                pass
+                            port.post(
+                                WorkerExited(
+                                    at=self.clock.monotonic(),
+                                    detail=str(exc),
+                                )
+                            )
+
+                worker = self.thread_factory(
+                    target=_poll_loop,
+                    daemon=True,
+                    name=f"proto-{sid}",
+                )
+                worker.start()
+            self._register_protocol_channel_defs(session.channel_defs(), session_id=sid)
+        except Exception:
+            if worker is not None:
+                stop_ev.set()
+            if origin is not None:
+                self._protocol_by_origin.pop(origin, None)
+            self._protocol_keys.pop(sid, None)
+            self._protocol_logparams.pop(sid, None)
+            try:
+                session.close()
+            except Exception:
+                pass
+            raise
+
+        self._protocol_sessions[sid] = (session, stop_ev, worker, port, origin)
+        return sid
+
+    def detach_protocol_session(self, session_id: str) -> bool:
+        entry = self._protocol_sessions.pop(session_id, None)
+        if entry is None:
+            return False
+        session, stop_ev, worker, port, origin = entry
+        stop_ev.set()
+        if port is not None:
+            port.seal_frames()
+        if origin is not None:
+            self._protocol_by_origin.pop(origin, None)
+        try:
+            session.close()
+        except Exception:
+            pass
+        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=0.5)
+
+        removed_keys = self._protocol_keys.pop(session_id, set())
+        removed_lps = self._protocol_logparams.pop(session_id, set())
+        for ch in session.channel_defs():
+            removed_keys.add(ch.key)
+            if ch.logparam:
+                removed_lps.add(ch.logparam)
+
+        still_keys: set[str] = set()
+        still_lps: set[str] = set()
+        rebuilt: dict[str, ProtocolParameter] = {}
+        for other_sid, (other_sess, _ev, _th, _p, _orig) in self._protocol_sessions.items():
+            for ch in other_sess.channel_defs():
+                rebuilt[ch.key] = ch
+                still_keys.add(ch.key)
+                if ch.logparam:
+                    still_lps.add(ch.logparam)
+            for k in self._protocol_keys.get(other_sid, ()):
+                still_keys.add(k)
+                if k not in rebuilt and k in self._protocol_channel_defs:
+                    rebuilt[k] = self._protocol_channel_defs[k]
+            still_lps.update(self._protocol_logparams.get(other_sid, ()))
+
+        stale_keys = removed_keys - still_keys
+        stale_lps = removed_lps - still_lps
+        if stale_keys or stale_lps:
+            self.model.clear_protocol_values(stale_keys, logparams=stale_lps)
+        if not self._protocol_sessions and self._logger_xml_def is None:
+            self._protocol_channel_defs.clear()
+            self.model.clear_protocol_values()
+        elif not self._protocol_sessions and self._logger_xml_def is not None:
+            for k in stale_keys:
+                self._protocol_channel_defs.pop(k, None)
+        else:
+            self._protocol_channel_defs = rebuilt
+        self._rebuild_external_runtime()
+        return True
+
+    def stop_all_protocol_sessions(self) -> None:
+        for sid in list(self._protocol_sessions.keys()):
+            self.detach_protocol_session(sid)
+
+    def ingest_protocol_sample(
+        self,
+        sample: ProtocolSample,
+        *,
+        channels: tuple[ProtocolParameter, ...] = (),
+        session_id: str | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Merge one diagnostic protocol sample onto the live model, timeline, and tracker."""
+        ts = self.clock.monotonic() if now is None else float(now)
+        if not sample.values and not sample.logparam_values:
+            return False
+        if channels:
+            self._register_protocol_channel_defs(channels, session_id=session_id)
+        updated = self.model.update_protocol_values(
+            sample.values,
+            logparam_values=sample.logparam_values,
+            now=ts,
+        )
+        if updated:
+            self._record_live_sample(ts)
+            self.data_epoch += 1
+        return updated
+
     def ingest_external_sample(
         self,
         sample: ExternalSensorSample,
@@ -1336,35 +1645,41 @@ class DashboardController(
     def metric_value(self, key: str, now: float | None = None):
         if key.startswith("fx:") and self.virtual_engine is not None:
             numeric = self.model.numeric_values()
-            return self.virtual_engine.evaluate(
+            val = self.virtual_engine.evaluate(
                 key,
                 numeric.get,
                 check_dynamic_page=False,
             )
-        if key == "selected_map":
-            return self.model.selected_map
-        if key in WATCH_METRICS:
-            return self.watch_metric(key, now=now)
-        if key in RUN_METRICS:
+        elif key == "selected_map":
+            val = self.model.selected_map
+        elif key in WATCH_METRICS:
+            val = self.watch_metric(key, now=now)
+        elif key in RUN_METRICS:
             run = self.model.drive.acceleration.run(RUN_METRICS[key])
-            return None if run.last is None else run.last.seconds
-        if key == "rpm":
-            return self.model.stock_rpm
-        if key == "stock_rpm":
-            return self.model.stock_rpm
-        if key == "vehicle_speed_kmh":
-            return self.model.vehicle_speed_kmh
-        if key == "gear":
-            return self.model.gear
-        if key == "tcm_gear":
-            return self.model.tcm_gear
-        if key == "ascd_button":
-            return self.model.ascd_button
-        if key == "dashboard_state":
-            return self.model.dashboard_state
-        if key in {"gps_lat", "gps_lon", "gps_status"}:
-            return getattr(self.model, key)
-        return self.model.value(key)
+            val = None if run.last is None else run.last.seconds
+        elif key == "rpm":
+            val = self.model.stock_rpm
+        elif key == "stock_rpm":
+            val = self.model.stock_rpm
+        elif key == "vehicle_speed_kmh":
+            val = self.model.vehicle_speed_kmh
+        elif key == "gear":
+            val = self.model.gear
+        elif key == "tcm_gear":
+            val = self.model.tcm_gear
+        elif key == "ascd_button":
+            val = self.model.ascd_button
+        elif key == "dashboard_state":
+            val = self.model.dashboard_state
+        elif key in {"gps_lat", "gps_lon", "gps_status"}:
+            val = getattr(self.model, key)
+        else:
+            val = self.model.value(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+            conv = self._display_unit_conversion(key)
+            if conv is not None:
+                return conv.apply(float(val))
+        return val
 
     def describe_metric(self, key: str) -> str:
         """What a metric means; the selected map adds its source."""
@@ -1808,6 +2123,27 @@ class DashboardController(
                         new_snapshot = True
                 self._last_watermark = envelope.accepted_at
                 continue
+            if envelope.origin.resource == "protocol":
+                sid = self._protocol_by_origin.get(envelope.origin)
+                if sid is None:
+                    self._last_watermark = envelope.accepted_at
+                    continue
+                if isinstance(envelope.event, WorkerExited):
+                    self.detach_protocol_session(sid)
+                    self._last_watermark = envelope.accepted_at
+                    continue
+                if isinstance(envelope.event, ProtocolSample):
+                    entry = self._protocol_sessions.get(sid)
+                    extra_defs = entry[0].channel_defs() if entry is not None else ()
+                    if self.ingest_protocol_sample(
+                        envelope.event,
+                        channels=extra_defs,
+                        session_id=sid,
+                        now=envelope.accepted_at,
+                    ):
+                        new_snapshot = True
+                self._last_watermark = envelope.accepted_at
+                continue
             if envelope.origin.resource != "source":
                 self._handle_worker_event(envelope)
                 self._last_watermark = envelope.accepted_at
@@ -2006,6 +2342,7 @@ class DashboardController(
         if self.closing:
             return
         self.closing = True
+        self.stop_all_protocol_sessions()
         self.stop_all_external_sensors()
         self.stop_source()
         self._stop_current_feed()

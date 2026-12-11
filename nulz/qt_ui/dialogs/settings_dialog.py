@@ -68,6 +68,11 @@ SOUND_SCHEME_OPTIONS: tuple[tuple[str, str], ...] = (
     ("Synthesized tones", "synth"),
 )
 
+UNIT_SYSTEM_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("Metric (degC, km/h, kPa, g/s)", "metric"),
+    ("Imperial (degF, mph, psi, lb/min)", "imperial"),
+)
+
 
 @dataclass(frozen=True)
 class SettingsDialogResult:
@@ -88,6 +93,7 @@ class SettingsDialogResult:
     provider_id: str = "python-can"
     interface: str = "pcan"
     bitrate: int = DEFAULT_BITRATE
+    unit_system: str = "metric"
 
 
 class SoundOverridesDialog(QDialog):
@@ -216,6 +222,7 @@ class SettingsDialog(QDialog):
         transport_registry: TransportRegistry | None = None,
         ui_rate: int = DEFAULT_UI_RATE,
         ui_scale: float = 1.0,
+        unit_system: str = "metric",
         sound_effects: bool = True,
         sound_scheme: str = "system",
         sound_overrides: dict[str, str] | None = None,
@@ -281,6 +288,22 @@ class SettingsDialog(QDialog):
         scale_row.addWidget(self.ui_scale_combo)
         scale_row.addStretch(1)
         app_layout.addLayout(scale_row)
+
+        unit_row = QHBoxLayout()
+        unit_row.setSpacing(8)
+        unit_lbl = QLabel("Display Units:", appearance_box)
+        self.unit_system_combo = QComboBox(appearance_box)
+        norm_units = "imperial" if str(unit_system or "").strip().lower() == "imperial" else "metric"
+        unit_idx = 0
+        for idx, (lbl, val) in enumerate(UNIT_SYSTEM_OPTIONS):
+            self.unit_system_combo.addItem(lbl, val)
+            if val == norm_units:
+                unit_idx = idx
+        self.unit_system_combo.setCurrentIndex(unit_idx)
+        unit_row.addWidget(unit_lbl)
+        unit_row.addWidget(self.unit_system_combo)
+        unit_row.addStretch(1)
+        app_layout.addLayout(unit_row)
 
         self.sound_check = QCheckBox("Enable sound effects (connect, stream, record, marker, AI agent)")
         self.sound_check.setChecked(bool(sound_effects))
@@ -649,6 +672,7 @@ class SettingsDialog(QDialog):
             provider_id=provider_id,
             interface=interface,
             bitrate=bitrate,
+            unit_system=str(self.unit_system_combo.currentData() or "metric"),
         )
         self._committed = True
         self.accept()

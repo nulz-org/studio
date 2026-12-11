@@ -411,6 +411,9 @@ class DashboardModel:
         self.watch_updated_at: dict[str, float] = {}
         self.external_values: dict[str, float] = {}
         self.external_updated_at: dict[str, float] = {}
+        self.protocol_values: dict[str, float] = {}
+        self.protocol_updated_at: dict[str, float] = {}
+        self.logparam_values: dict[str, float] = {}
         self._watch_calibrations: dict[str, can_telemetry.Calibration] = {}
         self._numeric_cache: dict[str, float] | None = None
         self.schema_verified = False
@@ -950,6 +953,8 @@ class DashboardModel:
             updated = self.watch_updated_at.get(name)
         if updated is None:
             updated = self.external_updated_at.get(name)
+        if updated is None:
+            updated = self.protocol_updated_at.get(name)
         return None if updated is None else max(0.0, now - updated)
 
     # Derived engineering properties -----------------------------------------
@@ -1167,6 +1172,91 @@ class DashboardModel:
             self._numeric_cache = None
         return changed
 
+    def update_protocol_values(
+        self,
+        values: Mapping[str, float],
+        *,
+        logparam_values: Mapping[str, float] | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Merge finite diagnostic protocol readings (OBD-II / UDS / SSM) into model state."""
+        ts = time.monotonic() if now is None else float(now)
+        changed = False
+        for raw_key, raw_val in values.items():
+            if isinstance(raw_val, bool):
+                continue
+            try:
+                num = float(raw_val)
+            except (TypeError, ValueError):
+                continue
+            key = str(raw_key).strip()
+            if not key:
+                continue
+            if math.isnan(num):
+                if key in self.protocol_values:
+                    del self.protocol_values[key]
+                    self.protocol_updated_at[key] = ts
+                    changed = True
+                continue
+            if not math.isfinite(num):
+                continue
+            self.protocol_values[key] = num
+            self.protocol_updated_at[key] = ts
+            changed = True
+        if logparam_values:
+            for lp_key, lp_val in logparam_values.items():
+                if isinstance(lp_val, bool):
+                    continue
+                try:
+                    num = float(lp_val)
+                except (TypeError, ValueError):
+                    continue
+                lp = str(lp_key).strip()
+                if not lp:
+                    continue
+                if math.isnan(num):
+                    if lp in self.logparam_values:
+                        del self.logparam_values[lp]
+                        changed = True
+                    continue
+                if math.isfinite(num):
+                    self.logparam_values[lp] = num
+                    changed = True
+        if changed:
+            self._numeric_cache = None
+        return changed
+
+    def clear_protocol_values(
+        self,
+        keys: Iterable[str] | None = None,
+        *,
+        logparams: Iterable[str] | None = None,
+    ) -> bool:
+        """Remove stale diagnostic protocol values (all or a specific subset)."""
+        changed = False
+        if keys is None:
+            if self.protocol_values or self.protocol_updated_at or self.logparam_values:
+                self.protocol_values.clear()
+                self.protocol_updated_at.clear()
+                self.logparam_values.clear()
+                changed = True
+        else:
+            for key in keys:
+                if key in self.protocol_values:
+                    del self.protocol_values[key]
+                    changed = True
+                if key in self.protocol_updated_at:
+                    del self.protocol_updated_at[key]
+                    changed = True
+            if logparams is not None:
+                for lp in logparams:
+                    if lp in self.logparam_values:
+                        del self.logparam_values[lp]
+                        changed = True
+        if changed:
+            self._numeric_cache = None
+        return changed
+
     def value(self, key, default=None):
         """Return shown value of any metric key (core, watch, derived, or stock)."""
         if key == "coolant":
@@ -1183,6 +1273,10 @@ class DashboardModel:
             return self.watch_raw.get(wname, default)
         if key.startswith("ext:"):
             return self.external_values.get(key, default)
+        if key in self.protocol_values:
+            return self.protocol_values[key]
+        if key in self.logparam_values:
+            return self.logparam_values[key]
         if key in _STOCK_FIELD_KEYS:
             val = getattr(self, key, None)
             return default if val is None else val
@@ -1261,6 +1355,12 @@ class DashboardModel:
         for ext_key, ext_val in self.external_values.items():
             if isfinite(ext_val):
                 out[ext_key] = ext_val
+        for proto_key, proto_val in self.protocol_values.items():
+            if isfinite(proto_val):
+                out[proto_key] = proto_val
+        for lp_key, lp_val in self.logparam_values.items():
+            if isfinite(lp_val) and lp_key not in out:
+                out[lp_key] = lp_val
         if self.rear_wheel_slip_pct is not None and isfinite(self.rear_wheel_slip_pct):
             out["rear_wheel_slip_pct"] = float(self.rear_wheel_slip_pct)
         self._numeric_cache = out

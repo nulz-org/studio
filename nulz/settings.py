@@ -18,6 +18,7 @@ from typing import Any, Mapping
 
 from tools.can_dashboard import PRODUCT_NAME, PRODUCT_SLUG, live_feed
 from tools.can_dashboard import presets as dashboard_presets
+from tools.can_dashboard import units as dashboard_units
 from tools.can_dashboard.extensions import (
     DockRegistry,
     WidgetRegistry,
@@ -243,6 +244,9 @@ class Settings:
     last_dirs: dict[str, str] = field(default_factory=dict)
     # Optional HUD showing live FPS and frame-time sparkline.
     show_fps_overlay: bool = False
+    # Global display unit system ("metric" | "imperial") and per-channel unit overrides.
+    unit_system: str = dashboard_units.DEFAULT_UNIT_SYSTEM
+    channel_units: dict[str, str] = field(default_factory=dict)
     # Local MCP server and embedded chat-agent configuration (never holds auth tokens).
     agent: AgentSettings = field(default_factory=AgentSettings)
 
@@ -690,6 +694,8 @@ def normalize(
         last_rom_path=normalize_path_str(document.get("last_rom_path")),
         last_dirs=normalize_last_dirs(document.get("last_dirs")),
         show_fps_overlay=document.get("show_fps_overlay") is True,
+        unit_system=dashboard_units.normalize_unit_system(document.get("unit_system")),
+        channel_units=dashboard_units.sanitize_channel_units(document.get("channel_units")),
         agent=normalize_agent(document.get("agent")),
     )
 
@@ -759,6 +765,8 @@ def to_document(settings: Settings) -> dict[str, Any]:
         "last_rom_path": normalize_path_str(settings.last_rom_path),
         "last_dirs": normalize_last_dirs(settings.last_dirs),
         "show_fps_overlay": bool(settings.show_fps_overlay),
+        "unit_system": dashboard_units.normalize_unit_system(settings.unit_system),
+        "channel_units": dashboard_units.sanitize_channel_units(settings.channel_units),
         "agent": {
             "mcp_auto_start": bool(settings.agent.mcp_auto_start),
             "mcp_port": int(settings.agent.mcp_port),

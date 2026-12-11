@@ -1361,7 +1361,11 @@ class TimePlotWidgetCard(WidgetCardBase):
         player = ctx.controller.player
         replay_pos = player.position if player is not None else None
         replay_playing = bool(player is not None and player.playing)
-        win_key = (all_keys, window_s, hist_ver, replay_pos, ctx.replay_active)
+        unit_sig = (
+            ctx.controller.settings.unit_system,
+            tuple(sorted(ctx.controller.settings.channel_units.items())),
+        )
+        win_key = (all_keys, window_s, hist_ver, replay_pos, ctx.replay_active, unit_sig)
         if hist_ver is None or win_key != self._last_win_key or self._cached_window is None:
             # Avoid pre-decimation stride aliasing in SeriesStore; let the canvas run one
             # world-time-anchored min/max decimation pass. Cap only huge multi-hour windows.

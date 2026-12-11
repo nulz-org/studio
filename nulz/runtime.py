@@ -72,6 +72,7 @@ class AsyncMlgWriter:
         port: ProducerPort,
         watch_session=None,
         external_channels: tuple = (),
+        protocol_channels: tuple = (),
         backlog: int = DEFAULT_MLG_BACKLOG,
         recorder_factory=TelemetryMlgRecorder,
     ) -> None:
@@ -84,6 +85,7 @@ class AsyncMlgWriter:
         self.port = port
         self.watch_session = watch_session
         self.external_channels = tuple(external_channels)
+        self.protocol_channels = tuple(protocol_channels)
         self._backlog = backlog
         self._recorder_factory = recorder_factory
 
@@ -141,6 +143,8 @@ class AsyncMlgWriter:
             }
             if self.external_channels:
                 rec_kwargs["external_channels"] = self.external_channels
+            if self.protocol_channels:
+                rec_kwargs["protocol_channels"] = self.protocol_channels
             recorder = self._recorder_factory(
                 self.output,
                 self.start_epoch,

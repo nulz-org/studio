@@ -969,6 +969,19 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 for forbidden in dashboard_settings.FORBIDDEN_PERSISTED_KEYS:
                     self.assertNotIn(forbidden, saved_doc)
 
+                # Metric / Imperial display unit switching updates catalog, readouts, and menu state.
+                self.assertEqual(win.controller.settings.unit_system, "metric")
+                win.set_unit_system("imperial")
+                self.assertEqual(win.controller.settings.unit_system, "imperial")
+                assert win.controller.catalog is not None
+                self.assertEqual(win.controller.catalog.unit_for("coolant"), "degF")
+                self.assertEqual(win.controller.catalog.unit_for("vehicle_speed_kmh"), "mph")
+                self.assertTrue(win._menu_actions["view.units.imperial"].isChecked())
+                self.assertFalse(win._menu_actions["view.units.metric"].isChecked())
+                win.set_unit_system("metric")
+                self.assertEqual(win.controller.catalog.unit_for("coolant"), "degC")
+                self.assertTrue(win._menu_actions["view.units.metric"].isChecked())
+
                 # Invalid bitrate is rejected cleanly without accepting the dialog.
                 dlg_bad = SettingsDialog(
                     theme="dark",

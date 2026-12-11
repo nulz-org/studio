@@ -161,11 +161,12 @@ class AccelTimersWidgetCard(WidgetCardBase):
         self._last_speed_html = ""
         self._set_speed_html(None)
 
-    def _set_speed_html(self, spd: float | None) -> None:
+    def _set_speed_html(self, spd: float | None, *, unit: str = "km/h") -> None:
         t = self._theme
         lbl_fs = scaled_px(10)
         val_fs = scaled_px(12)
-        val_txt = f"{spd:.1f} km/h" if isinstance(spd, (int, float)) else "-- km/h"
+        u_txt = unit or "km/h"
+        val_txt = f"{spd:.1f} {u_txt}" if isinstance(spd, (int, float)) else f"-- {u_txt}"
         html_txt = (
             f'<span style="color:{t.muted};font-size:{lbl_fs}px;font-weight:600;">VEHICLE SPEED</span>'
             f'&nbsp;&nbsp;<span style="color:{t.text};font-family:{MONO_CSS};'
@@ -194,7 +195,15 @@ class AccelTimersWidgetCard(WidgetCardBase):
         ctx.controller.ensure_timer_ranges([(tr.from_kph, tr.to_kph) for tr in ranges])
 
         spd = ctx.controller.metric_value("vehicle_speed_kmh")
-        self._set_speed_html(spd if isinstance(spd, (int, float)) else None)
+        spd_unit = (
+            ctx.catalog.unit_for("vehicle_speed_kmh")
+            if ctx.catalog is not None
+            else ""
+        ) or "km/h"
+        self._set_speed_html(
+            spd if isinstance(spd, (int, float)) else None,
+            unit=spd_unit,
+        )
 
         accel = ctx.controller.model.drive.acceleration
         t = ctx.theme

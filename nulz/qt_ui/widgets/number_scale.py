@@ -492,7 +492,11 @@ class NumberWidgetCard(WidgetCardBase):
         if show_spark and key and inactive is None:
             hist_ver = getattr(ctx.controller.history, "version", None)
             replay_pos = player.position if (ctx.replay_active and player is not None) else None
-            spark_key = (key, hist_ver, replay_pos, ctx.replay_active)
+            unit_sig = (
+                ctx.controller.settings.unit_system,
+                ctx.controller.settings.channel_units.get(key, ""),
+            )
+            spark_key = (key, hist_ver, replay_pos, ctx.replay_active, unit_sig)
             if hist_ver is None or spark_key != self._last_spark_key:
                 self._cached_series = ctx.controller.sparkline_windows(
                     (key,), window_seconds=30.0, max_points=128

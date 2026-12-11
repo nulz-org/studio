@@ -56,17 +56,19 @@ class _ControllerRecordingMixin:
         start_epoch = self.clock.wall_time()
         started_mono = self.clock.monotonic()
         ext_channels = tuple(getattr(self, "_external_channel_defs", {}).values())
+        proto_channels = tuple(getattr(self, "_protocol_channel_defs", {}).values())
         cached_has_ext = bool(
             self._mlg_bindings
-            and any(b.source_kind == "external" for b in self._mlg_bindings)
+            and any(b.source_kind in ("external", "protocol") for b in self._mlg_bindings)
         )
         bindings = (
             build_bindings(
                 self.schema,
                 watch_session=self.model.watch_session,
                 external_channels=ext_channels,
+                protocol_channels=proto_channels,
             )
-            if (ext_channels or cached_has_ext or not self._mlg_bindings)
+            if (ext_channels or proto_channels or cached_has_ext or not self._mlg_bindings)
             else self._mlg_bindings
         )
         self._mlg_bindings = bindings
@@ -84,6 +86,7 @@ class _ControllerRecordingMixin:
             port=mlg_port,
             watch_session=self.model.watch_session,
             external_channels=ext_channels,
+            protocol_channels=proto_channels,
             recorder_factory=self.recorder_factory,
         )
         self._active_recording_id = recording_id
@@ -400,10 +403,14 @@ class _ControllerRecordingMixin:
             return {}
         base = self.model.numeric_values()
         if self.virtual_engine is not None and self.virtual_engine.keys:
-            cache_key = (id(self.model), id(base), id(self.virtual_engine))
             cached = getattr(self, "_eval_numeric_cache", None)
-            if cached is not None and cached[0] == cache_key:
-                return cached[1]
+            if (
+                cached is not None
+                and cached[0] is self.model
+                and cached[1] is base
+                and cached[2] is self.virtual_engine
+            ):
+                return cached[3]
             numeric = dict(base)
             evaluated = self.virtual_engine.evaluate_all(
                 base.get,
@@ -412,7 +419,7 @@ class _ControllerRecordingMixin:
             for vkey, val in evaluated.items():
                 if val is not None and math.isfinite(val):
                     numeric[vkey] = val
-            self._eval_numeric_cache = (cache_key, numeric)
+            self._eval_numeric_cache = (self.model, base, self.virtual_engine, numeric)
             return numeric
         return base
 
@@ -444,6 +451,46 @@ class _ControllerRecordingMixin:
         if self._snapshot_listeners:
             self._notify_snapshot_listeners(numeric, sample_time, is_seek=False)
 
+    def _display_unit_conversion(self, key: str):
+        from tools.can_dashboard import units as dashboard_units
+
+        cat = getattr(self, "catalog", None)
+        if cat is None:
+            return None
+        spec = cat.get(key)
+        if spec is None or not spec.numeric:
+            return None
+        base_u = spec.base_unit or spec.unit
+        disp_u = spec.unit
+        if not base_u or not disp_u or base_u == disp_u:
+            return None
+        return dashboard_units.conversion_between(base_u, disp_u)
+
+    def _convert_series_window(self, win: SeriesWindow) -> SeriesWindow:
+        convs = {
+            key: conv
+            for key in win.series
+            if (conv := self._display_unit_conversion(key)) is not None
+        }
+        if not convs:
+            return win
+        converted_series = {}
+        for key, vals in win.series.items():
+            conv = convs.get(key)
+            if conv is None:
+                converted_series[key] = vals
+            else:
+                converted_series[key] = tuple(
+                    None if v is None else conv.apply(v) for v in vals
+                )
+        return SeriesWindow(
+            times=win.times,
+            series=converted_series,
+            gaps=win.gaps,
+            t_start=win.t_start,
+            t_end=win.t_end,
+        )
+
     def series_window(
         self,
         channel_keys,
@@ -467,17 +514,19 @@ class _ControllerRecordingMixin:
                     t_start=lo,
                     t_end=hi,
                 )
-            return series.query(
+            win = series.query(
                 keys,
                 lo,
                 hi,
                 virtual_engine=self.virtual_engine,
                 max_points=max_points,
             )
+            return self._convert_series_window(win)
         latest = self.history.latest_time
         hi = (0.0 if latest is None else latest) if t_end is None else float(t_end)
         lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
-        return self.history.query(keys, lo, hi, max_points=max_points)
+        win = self.history.query(keys, lo, hi, max_points=max_points)
+        return self._convert_series_window(win)
 
     def sparkline_series(
         self,
@@ -496,17 +545,26 @@ class _ControllerRecordingMixin:
             lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
             if series is None:
                 return {key: () for key in keys}
-            return series.sparklines(
+            raw = series.sparklines(
                 keys,
                 lo,
                 hi,
                 virtual_engine=self.virtual_engine,
                 max_points=max_points,
             )
-        latest = self.history.latest_time
-        hi = (0.0 if latest is None else latest) if t_end is None else float(t_end)
-        lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
-        return self.history.sparklines(keys, lo, hi, max_points=max_points)
+        else:
+            latest = self.history.latest_time
+            hi = (0.0 if latest is None else latest) if t_end is None else float(t_end)
+            lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
+            raw = self.history.sparklines(keys, lo, hi, max_points=max_points)
+        out: dict[str, tuple[float | None, ...]] = {}
+        for key, vals in raw.items():
+            conv = self._display_unit_conversion(key)
+            if conv is None:
+                out[key] = vals
+            else:
+                out[key] = tuple(None if v is None else conv.apply(v) for v in vals)
+        return out
 
     def sparkline_windows(
         self,
@@ -528,17 +586,31 @@ class _ControllerRecordingMixin:
             if series is None:
                 empty = SparklineData((), (), lo, hi)
                 return {key: empty for key in keys}
-            return series.sparkline_windows(
+            raw = series.sparkline_windows(
                 keys,
                 lo,
                 hi,
                 virtual_engine=self.virtual_engine,
                 max_points=max_points,
             )
-        latest = self.history.latest_time
-        hi = (0.0 if latest is None else latest) if t_end is None else float(t_end)
-        lo = (hi - window_seconds) if t_start is None else float(t_start)
-        return self.history.sparkline_windows(keys, lo, hi, max_points=max_points)
+        else:
+            latest = self.history.latest_time
+            hi = (0.0 if latest is None else latest) if t_end is None else float(t_end)
+            lo = (hi - window_seconds) if t_start is None else float(t_start)
+            raw = self.history.sparkline_windows(keys, lo, hi, max_points=max_points)
+        out = {}
+        for key, data in raw.items():
+            conv = self._display_unit_conversion(key)
+            if conv is None or not data.values:
+                out[key] = data
+            else:
+                out[key] = SparklineData(
+                    times=data.times,
+                    values=tuple(None if v is None else conv.apply(v) for v in data.values),
+                    t_start=data.t_start,
+                    t_end=data.t_end,
+                )
+        return out
 
     def range_stats(
         self,
@@ -556,8 +628,22 @@ class _ControllerRecordingMixin:
             lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
             if series is None:
                 return {key: ChannelStats(None, None, None, 0) for key in keys}
-            return series.stats(keys, lo, hi, virtual_engine=self.virtual_engine)
-        latest = self.history.latest_time
-        hi = (0.0 if latest is None else latest) if t_end is None else float(t_end)
-        lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
-        return self.history.stats(keys, lo, hi)
+            raw = series.stats(keys, lo, hi, virtual_engine=self.virtual_engine)
+        else:
+            latest = self.history.latest_time
+            hi = (0.0 if latest is None else latest) if t_end is None else float(t_end)
+            lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
+            raw = self.history.stats(keys, lo, hi)
+        out: dict[str, ChannelStats] = {}
+        for key, st in raw.items():
+            conv = self._display_unit_conversion(key)
+            if conv is None or st.count <= 0:
+                out[key] = st
+            else:
+                c_min = None if st.minimum is None else conv.apply(st.minimum)
+                c_max = None if st.maximum is None else conv.apply(st.maximum)
+                if c_min is not None and c_max is not None and c_min > c_max:
+                    c_min, c_max = c_max, c_min
+                c_mean = None if st.mean is None else conv.apply(st.mean)
+                out[key] = ChannelStats(c_min, c_max, c_mean, st.count)
+        return out
