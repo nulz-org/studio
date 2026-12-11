@@ -127,7 +127,11 @@ def register_correlate_tools(
                     if explicit_x
                     else (
                         (binding.x_channel if binding is not None else None)
-                        or (tbl.x_axis.channel_key if tbl.x_axis is not None else None)
+                        or (
+                            (tbl.x_axis.channel_key or tbl.x_axis.logparam)
+                            if tbl.x_axis is not None
+                            else None
+                        )
                     )
                 )
                 y_ch = (
@@ -136,7 +140,7 @@ def register_correlate_tools(
                     else (
                         (binding.y_channel if binding is not None else None)
                         or (
-                            tbl.y_axis.channel_key
+                            (tbl.y_axis.channel_key or tbl.y_axis.logparam)
                             if tbl.is_3d and tbl.y_axis is not None
                             else None
                         )
@@ -161,7 +165,17 @@ def register_correlate_tools(
                         f"3D table {tbl.name!r} has no Y-axis channel binding; pass y_channel."
                     )
 
-                x_bp_raw = session.read_axis_values_cached(table_id, "x", source="current")
+                x_axis_scaling = tbl.x_axis.scaling if tbl.x_axis is not None else None
+                y_axis_scaling = (
+                    tbl.y_axis.scaling if (tbl.is_3d and tbl.y_axis is not None) else None
+                )
+                x_bp_raw = (
+                    session.read_axis_values(
+                        table_id, "x", source="current", scaling=x_axis_scaling
+                    )
+                    if x_axis_scaling is not None
+                    else session.read_axis_values_cached(table_id, "x", source="current")
+                )
                 try:
                     x_bp = tuple(float(v) for v in x_bp_raw)
                 except (TypeError, ValueError) as error:
@@ -170,7 +184,13 @@ def register_correlate_tools(
                     raise McpToolError("X axis breakpoints contain non-finite values.")
                 y_bp: tuple[float, ...] = ()
                 if tbl.is_3d:
-                    y_bp_raw = session.read_axis_values_cached(table_id, "y", source="current")
+                    y_bp_raw = (
+                        session.read_axis_values(
+                            table_id, "y", source="current", scaling=y_axis_scaling
+                        )
+                        if y_axis_scaling is not None
+                        else session.read_axis_values_cached(table_id, "y", source="current")
+                    )
                     try:
                         y_bp = tuple(float(v) for v in y_bp_raw)
                     except (TypeError, ValueError) as error:
@@ -203,20 +223,25 @@ def register_correlate_tools(
                     source_kind = "live_history"
 
                 cat = getattr(ctrl, "catalog", None)
-                if cat is not None:
-                    if x_ch and cat.get(x_ch) is None:
-                        mapped_x = cat.resolve_logparam(x_ch)
-                        if mapped_x is not None:
-                            x_ch = mapped_x
-                    if y_ch and cat.get(y_ch) is None:
-                        mapped_y = cat.resolve_logparam(y_ch)
-                        if mapped_y is not None:
-                            y_ch = mapped_y
+
+                def _resolve_ch(ch_name: str) -> str:
+                    if cat is not None and ch_name and cat.get(ch_name) is None:
+                        mapped = cat.resolve_logparam(ch_name)
+                        if mapped is not None:
+                            return mapped
+                    return ch_name
+
+                if x_ch:
+                    x_ch = _resolve_ch(x_ch)
+                if y_ch:
+                    y_ch = _resolve_ch(y_ch)
+                target_series_keys = {ch: _resolve_ch(ch) for ch in target_channels}
+                resolved_where_preds = [
+                    (_resolve_ch(p_ch), p_op, p_thr) for p_ch, p_op, p_thr in where_preds
+                ]
 
                 x_src_unit = cat.base_unit_for(x_ch) if (cat is not None and x_ch) else ""
                 y_src_unit = cat.base_unit_for(y_ch) if (cat is not None and y_ch) else ""
-                x_axis_scaling = session.active_axis_scaling(table_id, "x")
-                y_axis_scaling = session.active_axis_scaling(table_id, "y") if tbl.is_3d else None
                 x_target_unit = (
                     (x_axis_scaling.units or "")
                     if (x_axis_scaling is not None and x_scale == 1.0)
@@ -232,8 +257,8 @@ def register_correlate_tools(
                     dict.fromkeys(
                         [x_ch]
                         + ([y_ch] if y_ch else [])
-                        + target_channels
-                        + [pred[0] for pred in where_preds]
+                        + list(target_series_keys.values())
+                        + [pred[0] for pred in resolved_where_preds]
                     )
                 )
                 window = ctrl.series_window(
@@ -270,6 +295,8 @@ def register_correlate_tools(
                     lo,
                     hi,
                     event_intervals,
+                    target_series_keys,
+                    resolved_where_preds,
                 )
 
             (
@@ -291,6 +318,8 @@ def register_correlate_tools(
                 lo,
                 hi,
                 event_intervals,
+                target_series_keys,
+                resolved_where_preds,
             ) = bridge.invoke(_gather)
 
             rows, cols = tbl.rows, tbl.cols
@@ -333,7 +362,7 @@ def register_correlate_tools(
                     y_val = 0.0
 
                 pred_ok = True
-                for p_ch, p_op, p_thr in where_preds:
+                for p_ch, p_op, p_thr in resolved_where_preds:
                     p_series = window.series.get(p_ch, ())
                     p_val = p_series[idx] if idx < len(p_series) else None
                     if not _match_predicate(p_val, p_op, p_thr):
@@ -360,7 +389,7 @@ def register_correlate_tools(
                 matched_samples += 1
 
                 for ch in target_channels:
-                    t_series = window.series.get(ch, ())
+                    t_series = window.series.get(target_series_keys.get(ch, ch), ())
                     val = t_series[idx] if idx < len(t_series) else None
                     if val is None or not math.isfinite(val):
                         continue

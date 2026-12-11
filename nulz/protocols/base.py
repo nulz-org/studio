@@ -272,16 +272,21 @@ class IsoTpRequestClient:
             return payload
         return self._channel.receive(timeout_s=timeout_s)
 
+    def reset_hw_filters(self) -> None:
+        """Clear cached hardware ISO-TP filter state (e.g. when a connection closes)."""
+        with self._lock:
+            self._hw_fc_installed.clear()
+
     def _ensure_hw_isotp_filter(self, tx_id: int) -> None:
         if not self.use_hardware_isotp:
             return
         key = (int(tx_id), self.rx_id, self.is_extended_id)
-        if key in self._hw_fc_installed:
-            return
         ensure_fn = getattr(self.connection, "ensure_isotp_flow_control_filter", None)
         if callable(ensure_fn):
+            # Delegate directly: connection tracks installed filters across close()/open().
             ensure_fn(key[0], key[1], is_extended_id=key[2])
-            self._hw_fc_installed.add(key)
+            return
+        if key in self._hw_fc_installed:
             return
         add_fn = getattr(self.connection, "add_isotp_flow_control_filter", None)
         if callable(add_fn):

@@ -122,7 +122,7 @@ class LiveFeedDialog(QDialog):
         ]
         self.table.setRowCount(len(channels))
         for row, ch in enumerate(channels):
-            val = self.controller.metric_value(ch.source)
+            val = self.controller.metric_value(ch.source, convert_units=False)
             if isinstance(val, (int, float)) and math.isfinite(val):
                 text = f"{val:.3f}"
             elif val is not None:

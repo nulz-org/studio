@@ -1162,6 +1162,7 @@ class DashboardController(
                 protocol_channels=tuple(self._protocol_channel_defs.values()),
             )
         self.sync_workspace_runtime()
+        self.data_epoch += 1
 
     def _register_external_channel_defs(
         self,
@@ -1537,7 +1538,7 @@ class DashboardController(
         )
         if updated:
             self._record_live_sample(ts)
-            if self.recorder is not None and self.source_state != "live":
+            if self.recorder is not None and self.source_state != "connected":
                 self.record_snapshot(None, ts)
             self.data_epoch += 1
         return updated
@@ -2172,7 +2173,13 @@ class DashboardController(
                     detail = str(getattr(envelope.event, "detail", "") or "").strip()
                     self.detach_protocol_session(sid)
                     if detail:
-                        self._emit_notice("warning", f"Protocol session {sid} stopped: {detail}")
+                        self._emit_notice(
+                            origin_sequence=envelope.sequence,
+                            origin=envelope.origin,
+                            kind="protocol",
+                            severity="warning",
+                            detail=f"Protocol session {sid} stopped: {detail}",
+                        )
                     self._last_watermark = envelope.accepted_at
                     continue
                 if isinstance(envelope.event, ProtocolSample):

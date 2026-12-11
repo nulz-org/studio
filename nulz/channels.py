@@ -641,7 +641,10 @@ class ChannelCatalog:
                         raw_name=slot.name,
                     )
                 )
-        return ChannelCatalog((*base, *watch_specs, *virtuals))
+        return ChannelCatalog(
+            (*base, *watch_specs, *virtuals),
+            config_labels=self._config_labels,
+        )
 
     def with_external_channels(
         self, external_channels: Iterable[Any]
@@ -731,6 +734,7 @@ class ChannelCatalog:
         """Return a new catalog with display units projected for Metric/Imperial & overrides."""
         norm_sys = dashboard_units.normalize_unit_system(unit_system)
         overrides = dict(channel_units or {})
+        overrides_lower = {k.strip().lower(): v for k, v in overrides.items()}
         updated: list[ChannelSpec] = []
         for spec in self._ordered:
             base_u = spec.base_unit or spec.unit
@@ -740,6 +744,8 @@ class ChannelCatalog:
             override = overrides.get(spec.key)
             if override is None and spec.logparam:
                 override = overrides.get(spec.logparam)
+                if override is None:
+                    override = overrides_lower.get(spec.logparam.strip().lower())
             disp_u, conv = dashboard_units.resolve_display_unit(
                 base_u,
                 unit_system=norm_sys,

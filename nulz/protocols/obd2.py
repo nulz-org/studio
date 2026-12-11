@@ -104,7 +104,7 @@ OBD2_MODE01_PIDS: dict[int, Obd2PidSpec] = {
         Obd2PidSpec(0x07, "ltft_b1", "Long Term Fuel Trim B1", "Fuel", "%", 1, _trim_pct, 2, "P4"),
         Obd2PidSpec(0x08, "stft_b2", "Short Term Fuel Trim B2", "Fuel", "%", 1, _trim_pct, 2, "P5"),
         Obd2PidSpec(0x09, "ltft_b2", "Long Term Fuel Trim B2", "Fuel", "%", 1, _trim_pct, 2, "P6"),
-        Obd2PidSpec(0x0A, "fuel_pressure", "Fuel Pressure", "Fuel", "kPa", 1, lambda b: float(b[0]) * 3.0, 1),
+        Obd2PidSpec(0x0A, "fuel_pressure", "Fuel Pressure", "Fuel", "kPa(g)", 1, lambda b: float(b[0]) * 3.0, 1),
         Obd2PidSpec(0x0B, "map", "Intake Manifold Pressure", "Airflow", "kPa", 1, _u8, 1, "P7"),
         Obd2PidSpec(0x0C, "rpm", "Engine Speed", "Engine", "RPM", 2, lambda b: _u16(b) / 4.0, 0, "P8"),
         Obd2PidSpec(0x0D, "vss", "Vehicle Speed", "Vehicle", "km/h", 1, _u8, 1, "P9"),
@@ -119,7 +119,7 @@ OBD2_MODE01_PIDS: dict[int, Obd2PidSpec] = {
         Obd2PidSpec(0x1F, "run_time", "Engine Run Time", "Engine", "s", 2, _u16, 0),
         Obd2PidSpec(0x21, "mil_distance", "Distance With MIL On", "Diagnostics", "km", 2, _u16, 0),
         Obd2PidSpec(0x22, "frp_rel", "Fuel Rail Pressure (Rel)", "Fuel", "kPa", 2, lambda b: _u16(b) * 0.079, 1),
-        Obd2PidSpec(0x23, "frp_gauge", "Fuel Rail Gauge Pressure", "Fuel", "kPa", 2, lambda b: _u16(b) * 10.0, 0),
+        Obd2PidSpec(0x23, "frp_gauge", "Fuel Rail Gauge Pressure", "Fuel", "kPa(g)", 2, lambda b: _u16(b) * 10.0, 0),
         Obd2PidSpec(0x24, "wb_lambda_1", "Wideband O2 Lambda 1", "O2", "lambda", 4, _wideband_lambda_v, 3),
         Obd2PidSpec(0x25, "wb_lambda_2", "Wideband O2 Lambda 2", "O2", "lambda", 4, _wideband_lambda_v, 3),
         Obd2PidSpec(0x2C, "cmd_egr", "Commanded EGR", "Emissions", "%", 1, _pct_255, 1),
@@ -351,6 +351,7 @@ class Obd2Session(ProtocolSession):
 
             values: dict[str, float] = {}
             logparam_values: dict[str, float] = {}
+            last_nrc_error: NegativeResponseError | None = None
 
             idx = 0
             while idx < len(specs):
@@ -360,6 +361,7 @@ class Obd2Session(ProtocolSession):
                 req = bytes([0x01, *(sp.pid for _k, sp in chunk)])
                 parsed: dict[int, bytes] = {}
                 fallback_specs: list[Obd2PidSpec] = []
+                partial_batch = False
                 try:
                     resp = self._obd_request(req, timeout_s=timeout_s)
                     parsed = parse_mode01_response(resp)
@@ -370,25 +372,35 @@ class Obd2Session(ProtocolSession):
                             if sp.pid not in parsed or len(parsed[sp.pid]) < sp.length
                         ]
                         if missing:
-                            # ECU answered only a subset of batched PIDs -> degrade to single-PID.
-                            self.multi_pid = False
+                            partial_batch = True
                             fallback_specs = missing
-                except NegativeResponseError:
+                except NegativeResponseError as exc:
                     if len(chunk) > 1:
                         # ECU rejected multi-PID Mode 01 frame; degrade gracefully to single-PID.
                         self.multi_pid = False
                         fallback_specs = [sp for _k, sp in chunk]
-                    else:
+                    elif len(specs) == 1:
                         raise
+                    else:
+                        last_nrc_error = exc
                 if fallback_specs:
+                    recovered_any = False
                     for sp in fallback_specs:
                         try:
                             single_resp = self._obd_request(
                                 bytes([0x01, sp.pid]), timeout_s=timeout_s
                             )
-                            parsed.update(parse_mode01_response(single_resp))
-                        except NegativeResponseError:
+                            single_parsed = parse_mode01_response(single_resp)
+                            parsed.update(single_parsed)
+                            raw_sp = single_parsed.get(sp.pid)
+                            if raw_sp is not None and len(raw_sp) >= sp.length:
+                                recovered_any = True
+                        except NegativeResponseError as exc:
+                            last_nrc_error = exc
                             continue
+                    if partial_batch and recovered_any:
+                        # At least one missing PID succeeded individually -> ECU lacks full multi-PID.
+                        self.multi_pid = False
                 for key, sp in chunk:
                     raw = parsed.get(sp.pid)
                     if raw is None or len(raw) < sp.length:
@@ -397,6 +409,9 @@ class Obd2Session(ProtocolSession):
                     values[key] = val
                     if sp.logparam:
                         logparam_values[sp.logparam] = val
+
+            if not values and last_nrc_error is not None:
+                raise last_nrc_error
 
             return ProtocolSample(
                 protocol_id=self.protocol_id,
@@ -439,27 +454,47 @@ class Obd2Session(ProtocolSession):
                 raise ProtocolError(f"unexpected OBD-II Mode 04 response: {resp.hex(' ')}")
             return True
 
+    def close(self) -> None:
+        with self._lock:
+            self._client.reset_hw_filters()
+            super().close()
+
     def read_ecu_info(self, *, timeout_s: float = 1.0) -> EcuInfo:
         """Query Mode 09 VIN (0x02), CALID (0x04), and CVN (0x06)."""
         with self._lock:
+            if getattr(self.connection.config, "listen_only", False):
+                raise ProtocolError("cannot read OBD-II ECU info in listen-only mode")
+            if not getattr(self.connection, "is_open", True):
+                raise ProtocolError("OBD-II transport connection is not open")
             vin = ""
             cal_id = ""
             cvn = ""
             extra: dict[str, str] = {}
+            saw_ecu_reply = False
 
             # Mode 09 PID 0x02: VIN
             try:
                 resp = self._obd_request(b"\x09\x02", timeout_s=timeout_s)
+                saw_ecu_reply = True
                 if len(resp) >= 3 and resp[0] == 0x49 and resp[1] == 0x02:
                     # Byte 2 is NODI (number of data items, typically 1), followed by 17 ASCII bytes.
                     raw_vin = resp[3:] if len(resp) >= 20 else resp[2:]
                     vin = _clean_ascii_strings(raw_vin)[:17]
+            except NegativeResponseError:
+                saw_ecu_reply = True
             except ProtocolError:
-                pass
+                if (
+                    getattr(self.connection.config, "listen_only", False)
+                    or not getattr(self.connection, "is_open", True)
+                ):
+                    raise
+                if not saw_ecu_reply:
+                    raise
 
             # Mode 09 PID 0x04: Calibration ID(s)
             try:
                 resp = self._obd_request(b"\x09\x04", timeout_s=timeout_s)
+                saw_ecu_reply = True
                 if len(resp) >= 4 and resp[0] == 0x49 and resp[1] == 0x04:
                     nodi = resp[2]
                     body = resp[3:]
@@ -472,12 +507,19 @@ class Obd2Session(ProtocolSession):
                         cal_id = ", ".join(cals)
                     else:
                         cal_id = _clean_ascii_strings(body)
+            except NegativeResponseError:
+                saw_ecu_reply = True
             except ProtocolError:
-                pass
+                if (
+                    getattr(self.connection.config, "listen_only", False)
+                    or not getattr(self.connection, "is_open", True)
+                ):
+                    raise
 
             # Mode 09 PID 0x06: Calibration Verification Number(s)
             try:
                 resp = self._obd_request(b"\x09\x06", timeout_s=timeout_s)
+                saw_ecu_reply = True
                 if len(resp) >= 7 and resp[0] == 0x49 and resp[1] == 0x06:
                     nodi = resp[2]
                     body = resp[3:]
@@ -486,8 +528,14 @@ class Obd2Session(ProtocolSession):
                         body[i * 4 : (i + 1) * 4].hex().upper() for i in range(count)
                     ]
                     cvn = ", ".join(cvns)
+            except NegativeResponseError:
+                saw_ecu_reply = True
             except ProtocolError:
-                pass
+                if (
+                    getattr(self.connection.config, "listen_only", False)
+                    or not getattr(self.connection, "is_open", True)
+                ):
+                    raise
 
             return EcuInfo(
                 protocol_id=self.protocol_id,

@@ -103,6 +103,7 @@ class _NumberScaleCanvas(QWidget):
             self._seen_min = None
             self._seen_max = None
             self._held_spark_bounds = None
+            self._spark_key = None
         if numeric is not None and math.isfinite(numeric):
             if self._seen_min is None or numeric < self._seen_min:
                 self._seen_min = numeric
@@ -307,6 +308,7 @@ class _NumberScaleCanvas(QWidget):
             ah,
             round(dpr, 2),
             t.name,
+            self._unit,
             self._alert_active,
             self._color.rgba(),
             s_sig,
@@ -497,7 +499,8 @@ class NumberWidgetCard(WidgetCardBase):
             replay_pos = player.position if (ctx.replay_active and player is not None) else None
             unit_sig = (
                 ctx.controller.settings.unit_system,
-                ctx.controller.settings.channel_units.get(key, ""),
+                spec.unit if spec is not None else "",
+                ctx.controller.data_epoch,
             )
             spark_key = (key, hist_ver, replay_pos, ctx.replay_active, unit_sig)
             if hist_ver is None or spark_key != self._last_spark_key:

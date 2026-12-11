@@ -38,6 +38,7 @@ from tools.can_dashboard.protocols.base import (
     ProtocolProvider,
     ProtocolSample,
     ProtocolSession,
+    decode_j2012_dtc,
     decode_uds_dtc,
 )
 from tools.can_dashboard.transport.base import TransportConnection
@@ -164,6 +165,15 @@ def _decode_dtc_status_label(status_byte: int) -> str:
     return "stored"
 
 
+def _decode_kwp_dtc_status_label(status_byte: int) -> str:
+    """Decode KWP2000 0x17 / Nissan CAN status byte (0x40 confirmed, 0x80/0x20 pending)."""
+    if status_byte & 0x40:
+        return "confirmed"
+    if status_byte & 0xA0:
+        return "pending"
+    return "stored"
+
+
 def _clean_ascii(raw: bytes) -> str:
     return bytes(b for b in raw if 0x20 <= b <= 0x7E).decode("ascii", errors="ignore").strip()
 
@@ -245,6 +255,7 @@ class UdsSession(ProtocolSession):
             self._dddi_supported = None
             self._nissan_lid_supported = None
             self._multi_did_supported = True
+            self._client.reset_hw_filters()
             super().close()
 
     def register_parameter(self, spec: UdsDidSpec) -> ProtocolParameter:
@@ -648,36 +659,89 @@ class UdsSession(ProtocolSession):
                 raise ProtocolError(f"unexpected 0x3B response for LID 0x{lid_byte:02X}: {body.hex(' ')}")
             return bytes(body[1:])
 
-    def read_dtcs(
+    def _read_dtcs_kwp2000(
+        self,
+        *,
+        group_of_dtc: int = 0xFF00,
+        timeout_s: float = 1.0,
+    ) -> list[DtcEntry]:
+        """KWP2000 Service 0x17 ReadStatusOfDiagnosticTroubleCodes (Nissan CAN KWP)."""
+        grp = int(group_of_dtc)
+        if grp < 0 or grp > 0xFFFF:
+            raise ProtocolError(f"KWP2000 group_of_dtc 0x{grp:X} out of 16-bit range")
+        body = self.uds_request(0x17, grp.to_bytes(2, "big"), timeout_s=timeout_s)
+        if not body:
+            return []
+        declared = body[0]
+        records = body[1:]
+        available = len(records) // 3
+        count = min(declared, available)
+        out: list[DtcEntry] = []
+        for idx in range(count):
+            off = idx * 3
+            raw16 = (records[off] << 8) | records[off + 1]
+            code = decode_j2012_dtc(raw16)
+            if code is None:
+                continue
+            st = records[off + 2]
+            out.append(
+                DtcEntry(
+                    code=code,
+                    raw_code=raw16,
+                    status=_decode_kwp_dtc_status_label(st),
+                    status_byte=st,
+                )
+            )
+        return out
+
+    def _read_dtcs_uds19(
         self,
         *,
         status_mask: int = 0xFF,
         timeout_s: float = 1.0,
     ) -> list[DtcEntry]:
-        """Service 0x19 subfunction 0x02 reportDTCByStatusMask."""
-        with self._lock:
-            body = self.uds_request(
-                0x19,
-                bytes([0x02, int(status_mask) & 0xFF]),
-                timeout_s=timeout_s,
-            )
-            if len(body) < 2 or body[0] != 0x02:
-                raise ProtocolError(f"unexpected 0x19 0x02 response: {body.hex(' ')}")
-            # body[1] is DTCStatusAvailabilityMask, followed by 4-byte records [b0, b1, b2, status]
-            records = body[2:]
-            out: list[DtcEntry] = []
-            for idx in range(0, len(records) - (len(records) % 4), 4):
-                code, raw24 = decode_uds_dtc(records[idx], records[idx + 1], records[idx + 2])
-                st = records[idx + 3]
-                out.append(
-                    DtcEntry(
-                        code=code,
-                        raw_code=raw24,
-                        status=_decode_dtc_status_label(st),
-                        status_byte=st,
-                    )
+        body = self.uds_request(
+            0x19,
+            bytes([0x02, int(status_mask) & 0xFF]),
+            timeout_s=timeout_s,
+        )
+        if len(body) < 2 or body[0] != 0x02:
+            raise ProtocolError(f"unexpected 0x19 0x02 response: {body.hex(' ')}")
+        # body[1] is DTCStatusAvailabilityMask, followed by 4-byte records [b0, b1, b2, status]
+        records = body[2:]
+        out: list[DtcEntry] = []
+        for idx in range(0, len(records) - (len(records) % 4), 4):
+            code, raw24 = decode_uds_dtc(records[idx], records[idx + 1], records[idx + 2])
+            st = records[idx + 3]
+            out.append(
+                DtcEntry(
+                    code=code,
+                    raw_code=raw24,
+                    status=_decode_dtc_status_label(st),
+                    status_byte=st,
                 )
-            return out
+            )
+        return out
+
+    def read_dtcs(
+        self,
+        *,
+        status_mask: int = 0xFF,
+        group_of_dtc: int = 0xFF00,
+        timeout_s: float = 1.0,
+    ) -> list[DtcEntry]:
+        """Read DTCs via KWP2000 0x17 (Nissan NCS, with 0x19 fallback) or UDS 0x19 0x02."""
+        with self._lock:
+            if self.profile == "nissan_ncs":
+                try:
+                    return self._read_dtcs_kwp2000(
+                        group_of_dtc=group_of_dtc,
+                        timeout_s=timeout_s,
+                    )
+                except NegativeResponseError as exc:
+                    if exc.nrc not in (0x11, 0x12):
+                        raise
+            return self._read_dtcs_uds19(status_mask=status_mask, timeout_s=timeout_s)
 
     def clear_dtcs(
         self,
@@ -717,24 +781,39 @@ class UdsSession(ProtocolSession):
     def read_ecu_info(self, *, timeout_s: float = 1.0) -> EcuInfo:
         """Query UDS 0xF1xx identification DIDs and (for Nissan NCS) 0x21 0x10 ECU ID."""
         with self._lock:
+            if getattr(self.connection.config, "listen_only", False):
+                raise ProtocolError("cannot read UDS ECU info in listen-only mode")
+            if not getattr(self.connection, "is_open", True):
+                raise ProtocolError("UDS transport connection is not open")
             vin = ""
             cal_id = ""
             part_number = ""
             ecu_id = ""
             extra: dict[str, str] = {}
+            saw_ecu_reply = False
 
             if self.profile == "nissan_ncs":
                 try:
                     raw_id = self.read_data_by_local_identifier(0x10, timeout_s=timeout_s)
+                    saw_ecu_reply = True
                     txt = _clean_ascii(raw_id)
                     part_number = txt or raw_id.hex().upper()
                     ecu_id = part_number
+                except NegativeResponseError:
+                    saw_ecu_reply = True
                 except ProtocolError:
-                    pass
+                    if (
+                        getattr(self.connection.config, "listen_only", False)
+                        or not getattr(self.connection, "is_open", True)
+                    ):
+                        raise
+                    if not saw_ecu_reply:
+                        raise
 
             for field_name, did in UDS_STANDARD_INFO_DIDS.items():
                 try:
                     body = self.read_data_by_identifier([did], timeout_s=timeout_s)
+                    saw_ecu_reply = True
                     if len(body) >= 2 and struct.unpack(">H", body[:2])[0] == did:
                         val = _clean_ascii(body[2:])
                         if val:
@@ -746,7 +825,17 @@ class UdsSession(ProtocolSession):
                                 part_number = val
                             else:
                                 extra[field_name] = val
+                except NegativeResponseError:
+                    saw_ecu_reply = True
+                    continue
                 except ProtocolError:
+                    if (
+                        getattr(self.connection.config, "listen_only", False)
+                        or not getattr(self.connection, "is_open", True)
+                    ):
+                        raise
+                    if not saw_ecu_reply:
+                        raise
                     continue
 
             return EcuInfo(

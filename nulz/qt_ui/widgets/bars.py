@@ -570,13 +570,16 @@ class CombinedBarsWidgetCard(WidgetCardBase):
                 if (r0.channel == "*" and self.spec.ids)
                 else r0.channel
             )
+            ref_spec = ctx.catalog.get(ref_key) if ref_key else None
             r0_num = parse_numeric(r0.value)
             if r0_num is not None and ref_key:
                 disp_thr = display_threshold_value(ctx.controller, ref_key, r0_num)
-                thr_txt = f"{disp_thr:.1f}".rstrip("0").rstrip(".")
+                ref_digits = max(1, ref_spec.digits if ref_spec is not None else 1)
+                thr_txt = f"{disp_thr:.{ref_digits}f}".rstrip("0").rstrip(".")
             else:
                 thr_txt = str(r0.value)
-            u_sfx = f" {first_unit}" if first_unit else ""
+            ref_unit = ref_spec.unit if ref_spec is not None else first_unit
+            u_sfx = f" {ref_unit}" if ref_unit else ""
             badge = f"{r0.op} {thr_txt}{u_sfx}"
 
         opts = self.spec.options

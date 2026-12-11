@@ -389,9 +389,13 @@ class LoggerDtcDef:
 
     @property
     def dtc_code(self) -> str:
-        first = self.name.strip().split(" ", 1)[0].strip()
-        if len(first) == 5 and first[0] in ("P", "C", "B", "U"):
-            return first.upper()
+        first = self.name.strip().split(" ", 1)[0].strip().upper()
+        if (
+            len(first) == 5
+            and first[0] in ("P", "C", "B", "U")
+            and all(ch in "0123456789ABCDEF" for ch in first[1:])
+        ):
+            return first
         return self.id
 
 
@@ -407,7 +411,7 @@ class LoggerXmlDefinition:
     switches: tuple[LoggerSwitchDef, ...] = ()
     dtcodes: tuple[LoggerDtcDef, ...] = ()
 
-    def parameters_for_ecu(
+    def resolve_parameters_for_ecu(
         self,
         *,
         ecu_id: str | None = None,
@@ -417,9 +421,9 @@ class LoggerXmlDefinition:
         include_switches: bool = True,
         target_mask: int | None = None,
         include_computed: bool = False,
-    ) -> tuple[ProtocolParameter, ...]:
-        """Resolve active ``P*``, ECU-matched ``E*``, and ``S*`` parameters."""
-        out: list[ProtocolParameter] = []
+    ) -> tuple[tuple[ProtocolParameter, LoggerParamDef | LoggerEcuParamDef | LoggerSwitchDef], ...]:
+        """Resolve active ``(ProtocolParameter, defn)`` pairs matching ECU/target/capabilities."""
+        out: list[tuple[ProtocolParameter, LoggerParamDef | LoggerEcuParamDef | LoggerSwitchDef]] = []
         seen_keys: set[str] = set()
         for p in self.parameters:
             if target_mask is not None and not (p.target & target_mask):
@@ -434,7 +438,7 @@ class LoggerXmlDefinition:
             )
             if pp.key not in seen_keys:
                 seen_keys.add(pp.key)
-                out.append(pp)
+                out.append((pp, p))
         if ecu_id:
             for ep in self.ecu_params:
                 if target_mask is not None and not (ep.target & target_mask):
@@ -446,7 +450,7 @@ class LoggerXmlDefinition:
                 )
                 if resolved is not None and resolved.key not in seen_keys:
                     seen_keys.add(resolved.key)
-                    out.append(resolved)
+                    out.append((resolved, ep))
         if include_switches:
             for sw in self.switches:
                 if target_mask is not None and not (sw.target & target_mask):
@@ -456,8 +460,33 @@ class LoggerXmlDefinition:
                 sp = sw.to_protocol_parameter(protocol_prefix=protocol_prefix)
                 if sp.key not in seen_keys:
                     seen_keys.add(sp.key)
-                    out.append(sp)
+                    out.append((sp, sw))
         return tuple(out)
+
+    def parameters_for_ecu(
+        self,
+        *,
+        ecu_id: str | None = None,
+        capability_bytes: bytes | None = None,
+        protocol_prefix: str = "ssm",
+        unit_system: str = "metric",
+        include_switches: bool = True,
+        target_mask: int | None = None,
+        include_computed: bool = False,
+    ) -> tuple[ProtocolParameter, ...]:
+        """Resolve active ``P*``, ECU-matched ``E*``, and ``S*`` parameters."""
+        return tuple(
+            pp
+            for pp, _defn in self.resolve_parameters_for_ecu(
+                ecu_id=ecu_id,
+                capability_bytes=capability_bytes,
+                protocol_prefix=protocol_prefix,
+                unit_system=unit_system,
+                include_switches=include_switches,
+                target_mask=target_mask,
+                include_computed=include_computed,
+            )
+        )
 
     def param_by_id(
         self,
@@ -494,6 +523,15 @@ def _capability_matches(
     return bool(capability_bytes[byte_index] & (1 << bit_index))
 
 
+def _normalize_logger_storage_type(raw_st: str) -> str:
+    st = (raw_st or "").strip().lower()
+    if not st:
+        return ""
+    if st in _STORAGE_WIDTHS:
+        return st
+    return normalize_storage_type(st)
+
+
 def decode_logger_raw_bytes(
     raw: bytes,
     *,
@@ -515,8 +553,8 @@ def decode_logger_raw_bytes(
     st = (storage_type or "").strip().lower()
     if not st:
         st = _storage_type_for_length(len(raw))
-    elif st not in _STORAGE_WIDTHS and not (st.startswith(("uint", "int")) and st.lstrip("ui")[3:].isdigit()):
-        st = normalize_storage_type(st)
+    else:
+        st = _normalize_logger_storage_type(st)
     prefix = ">" if be else "<"
     if st == "float":
         if len(raw) < 4:
@@ -534,6 +572,14 @@ def decode_logger_raw_bytes(
         if len(raw) < 2:
             raise ValueError(f"int16 storage_type requires 2 bytes, got {len(raw)}")
         return float(struct.unpack(prefix + "h", raw[:2])[0])
+    if st == "uint24":
+        if len(raw) < 3:
+            raise ValueError(f"uint24 storage_type requires 3 bytes, got {len(raw)}")
+        return float(int.from_bytes(raw[:3], byteorder=byteorder, signed=False))
+    if st == "int24":
+        if len(raw) < 3:
+            raise ValueError(f"int24 storage_type requires 3 bytes, got {len(raw)}")
+        return float(int.from_bytes(raw[:3], byteorder=byteorder, signed=True))
     if st == "uint32":
         if len(raw) < 4:
             raise ValueError(f"uint32 storage_type requires 4 bytes, got {len(raw)}")
@@ -559,7 +605,7 @@ def _parse_conversions(elem: ET.Element) -> tuple[LoggerConversionDef, ...]:
                 st: str | None = None
                 if raw_st:
                     try:
-                        st = normalize_storage_type(raw_st)
+                        st = _normalize_logger_storage_type(raw_st)
                     except ValueError:
                         st = None
                 endian_txt = normalize_endian(c_el.attrib.get("endian"), default="big")

@@ -29,17 +29,21 @@ from tools.can_dashboard.protocols import (
     NISSAN_WORK_SUPPORT_APPLY,
     NISSAN_WORK_SUPPORT_FINISH,
     NISSAN_WORK_SUPPORT_STORE,
+    OBD2_MODE01_PIDS,
     NegativeResponseError,
     NissanNcsProtocol,
     Obd2Protocol,
     ProtocolError,
     RomRaiderLoggerXmlProvider,
     SsmProtocol,
+    SsmSession,
     UdsDidSpec,
     UdsProtocol,
+    decode_logger_raw_bytes,
     decode_ssm_kline_packet,
     default_protocol_registry,
     encode_ssm_kline_packet,
+    parse_logger_xml_bytes,
 )
 from tools.can_dashboard.rom.defs import (
     AxisDef,
@@ -53,6 +57,7 @@ from tools.can_dashboard.rom.tracker import RomLiveTracker
 from tools.can_dashboard.transport.base import (
     TransportConfig,
     TransportConnection,
+    TransportError,
 )
 from tools.can_dashboard.transport.isotp import (
     ISOTP_FS_CTS,
@@ -1229,6 +1234,430 @@ class ProtocolAndUnitsHardeningTests(unittest.TestCase):
                 self.assertGreaterEqual(summary.data_records, 1)
             finally:
                 ctrl.close(timeout=2.0)
+
+    def test_round2_worker_exit_notice_and_connected_source_mlg(self) -> None:
+        from tools.can_dashboard.protocols import ProtocolSample
+
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = DashboardController(settings_path=Path(td) / "settings.json")
+            try:
+                def failing_ecu(_req: bytes):
+                    raise TransportError("adapter unplugged")
+
+                conn = _IsoTpLoopbackEcuConnection(failing_ecu)
+                sess = Obd2Protocol().create_session(conn)
+                sid = ctrl.attach_protocol_session(sess, start_thread=True, poll_interval_s=0.01)
+                collected_notices = []
+                deadline = time.monotonic() + 2.0
+                while sid in ctrl.active_protocol_sessions() and time.monotonic() < deadline:
+                    collected_notices.extend(ctrl.pump_step().notices)
+                    time.sleep(0.01)
+                collected_notices.extend(ctrl.pump_step().notices)
+                self.assertNotIn(sid, ctrl.active_protocol_sessions())
+                proto_notices = [n for n in collected_notices if n.kind == "protocol"]
+                self.assertTrue(proto_notices)
+                self.assertEqual(proto_notices[-1].severity, "warning")
+                self.assertIn("adapter unplugged", proto_notices[-1].detail)
+
+                # When live CAN source is connected, ingest_protocol_sample must NOT emit
+                # extra out-of-band MLG rows via record_snapshot(None, ts).
+                ctrl.source_state = "connected"
+                calls: list[tuple[object, float]] = []
+                ctrl.recorder = object()  # type: ignore[assignment]
+                orig_record_snapshot = ctrl.record_snapshot
+                ctrl.record_snapshot = lambda item, now: calls.append((item, now))  # type: ignore[method-assign]
+                try:
+                    t0 = ctrl.clock.monotonic()
+                    ctrl.ingest_protocol_sample(
+                        ProtocolSample(
+                            protocol_id="obd2",
+                            timestamp=t0,
+                            values={"obd:ect": 91.0},
+                        ),
+                        now=t0,
+                    )
+                    self.assertEqual(calls, [])
+                finally:
+                    ctrl.record_snapshot = orig_record_snapshot  # type: ignore[method-assign]
+                    ctrl.recorder = None
+                    ctrl.source_state = "stopped"
+            finally:
+                ctrl.close(timeout=2.0)
+
+    def test_round2_nissan_ncs_kwp2000_dtc_and_read_ecu_info_guards(self) -> None:
+        # 1) Nissan CAN KWP2000 uses SID 0x17 FF 00 -> 57 <count> (<hi> <lo> <status>)*
+        seen_reqs: list[bytes] = []
+
+        def kwp_ecu(req: bytes):
+            seen_reqs.append(bytes(req))
+            if req == b"\x17\xFF\x00":
+                # 2 DTCs: P0300 (0x0300, status 0xC0 confirmed) and P0171 (0x0171, status 0x80 pending)
+                return b"\x57\x02\x03\x00\xC0\x01\x71\x80"
+            return bytes([0x7F, req[0], 0x11])
+
+        conn = _IsoTpLoopbackEcuConnection(kwp_ecu)
+        ncs = NissanNcsProtocol().create_session(conn)
+        with ncs:
+            dtcs = ncs.read_dtcs()
+            self.assertEqual(seen_reqs, [b"\x17\xFF\x00"])
+            self.assertEqual([(d.code, d.status) for d in dtcs], [
+                ("P0300", "confirmed"),
+                ("P0171", "pending"),
+            ])
+
+        # 2) If a newer Nissan ECU rejects 0x17 with NRC 0x11, fall back to UDS 0x19 0x02.
+        uds_only_reqs: list[bytes] = []
+
+        def uds_fallback_ecu(req: bytes):
+            uds_only_reqs.append(bytes(req))
+            if req[0] == 0x17:
+                return b"\x7F\x17\x11"
+            if req[:2] == b"\x19\x02":
+                return b"\x59\x02\xFF\x03\x00\x00\x08"
+            return bytes([0x7F, req[0], 0x11])
+
+        conn_fb = _IsoTpLoopbackEcuConnection(uds_fallback_ecu)
+        ncs_fb = NissanNcsProtocol().create_session(conn_fb)
+        with ncs_fb:
+            dtcs_fb = ncs_fb.read_dtcs()
+            self.assertEqual([r[0] for r in uds_only_reqs], [0x17, 0x19])
+            self.assertEqual([(d.code, d.status) for d in dtcs_fb], [("P0300", "confirmed")])
+
+        # 3) read_ecu_info() must raise ProtocolError in listen-only mode or on closed transport.
+        ro_conn = _IsoTpLoopbackEcuConnection(lambda _r: b"\x49\x02\x01", listen_only=True)
+        ro_conn.open()
+        with self.assertRaises(ProtocolError):
+            Obd2Protocol().create_session(ro_conn).read_ecu_info()
+        with self.assertRaises(ProtocolError):
+            NissanNcsProtocol().create_session(ro_conn).read_ecu_info()
+        ro_conn.close()
+
+        closed_conn = _IsoTpLoopbackEcuConnection(lambda _r: b"\x49\x02\x01")
+        closed_conn.close()
+        with self.assertRaises(ProtocolError):
+            Obd2Protocol().create_session(closed_conn).read_ecu_info()
+        with self.assertRaises(ProtocolError):
+            UdsProtocol().create_session(closed_conn).read_ecu_info()
+
+    def test_round2_obd2_multi_pid_unsupported_pid_and_gauge_fuel_pressure(self) -> None:
+        # Verify SAE J1979 gauge pressure units on PIDs 0x0A and 0x23.
+        self.assertEqual(OBD2_MODE01_PIDS[0x0A].unit, "kPa(g)")
+        self.assertEqual(OBD2_MODE01_PIDS[0x23].unit, "kPa(g)")
+        self.assertAlmostEqual(
+            dashboard_units.convert_value(300.0, OBD2_MODE01_PIDS[0x0A].unit, "psig"),
+            300.0 / 6.894757293,
+            places=3,
+        )
+
+        # Single-bank ECU supports multi-PID, omits unsupported Bank 2 trims 0x08/0x09 (NRC 0x12).
+        def single_bank_ecu(req: bytes):
+            if req[0] != 0x01:
+                return bytes([0x7F, req[0], 0x11])
+            pids = list(req[1:])
+            out = bytearray([0x41])
+            for p in pids:
+                if p == 0x04:
+                    out.extend([0x04, 128])
+                elif p == 0x05:
+                    out.extend([0x05, 130])
+                elif p == 0x06:
+                    out.extend([0x06, 128])
+                elif p == 0x07:
+                    out.extend([0x07, 128])
+            if len(out) == 1:
+                return b"\x7F\x01\x12"
+            return bytes(out)
+
+        conn = _IsoTpLoopbackEcuConnection(single_bank_ecu)
+        sess = Obd2Protocol().create_session(conn)
+        with sess:
+            # Default selection picks first 6 PIDs including 0x08/0x09.
+            s1 = sess.poll_once()
+            self.assertTrue(sess.multi_pid)
+            self.assertAlmostEqual(s1.values["obd:ect"], 90.0, places=2)
+            # Second poll must NOT crash with NegativeResponseError.
+            s2 = sess.poll_once()
+            self.assertTrue(sess.multi_pid)
+            self.assertAlmostEqual(s2.values["obd:ect"], 90.0, places=2)
+
+            # Single-PID mode with mixed supported + unsupported PIDs also succeeds cleanly.
+            sess.multi_pid = False
+            sess.select_parameters(["obd:ect", "obd:stft_b2"])
+            s3 = sess.poll_once()
+            self.assertAlmostEqual(s3.values["obd:ect"], 90.0, places=2)
+            self.assertNotIn("obd:stft_b2", s3.values)
+
+    def test_round2_isotp_client_reinstalls_hw_fc_filter_after_reopen(self) -> None:
+        from tools.can_dashboard.protocols.base import IsoTpRequestClient
+
+        class _HwFcConn(TransportConnection):
+            def __init__(self) -> None:
+                super().__init__(
+                    TransportConfig(
+                        provider_id="j2534",
+                        interface="iso15765",
+                        channel="mock.dll",
+                        protocol="iso15765",
+                    )
+                )
+                self.installed: set[tuple[int, int, bool]] = set()
+                self.install_calls = 0
+
+            def open(self) -> None:
+                self._open = True
+                self.installed = {(0x7E0, 0x7E8, False)}
+
+            def close(self) -> None:
+                self._open = False
+                self.installed.clear()
+
+            def ensure_isotp_flow_control_filter(
+                self, tx_id: int, rx_id: int, *, is_extended_id: bool = False
+            ) -> None:
+                key = (int(tx_id), int(rx_id), bool(is_extended_id))
+                if key not in self.installed:
+                    self.installed.add(key)
+                    self.install_calls += 1
+
+            def send_isotp(self, tx_id: int, payload: bytes, *, is_extended_id: bool = False) -> None:
+                return None
+
+        conn = _HwFcConn()
+        client = IsoTpRequestClient(conn, tx_id=0x7E1, rx_id=0x7E9, use_hardware_isotp=True)
+        conn.open()
+        client.send_only(b"\x3E\x00")
+        self.assertIn((0x7E1, 0x7E9, False), conn.installed)
+        self.assertEqual(conn.install_calls, 1)
+
+        conn.close()
+        conn.open()
+        self.assertNotIn((0x7E1, 0x7E9, False), conn.installed)
+        client.send_only(b"\x3E\x00")
+        self.assertIn((0x7E1, 0x7E9, False), conn.installed)
+        self.assertEqual(conn.install_calls, 2)
+
+    def test_round2_ssm_kline_deadline_bounds_close_bit_conv_and_nan(self) -> None:
+        # 1) K-Line deadline starts AFTER write_bytes() finishes (slow 4800 baud TX).
+        now_t = [100.0]
+
+        class _SlowTxKline(TransportConnection):
+            def __init__(self) -> None:
+                super().__init__(TransportConfig(provider_id="serial-kline", interface="ssm", channel="/dev/null"))
+                self._rx = bytearray()
+
+            def open(self) -> None:
+                self._open = True
+
+            def close(self) -> None:
+                self._open = False
+
+            def flush(self) -> None:
+                self._rx.clear()
+
+            def write_bytes(self, data: bytes, *, strip_echo: bool = True) -> int:
+                # Simulate 0.40s wire TX + echo (> 0.35s timeout_s).
+                now_t[0] += 0.40
+                _, _, payload = decode_ssm_kline_packet(data)
+                if payload == b"\xBF":
+                    init_payload = b"\xFF" + bytes([0xA2, 0x10, 0x11]) + bytes.fromhex("4B12784007") + b"\xFF"
+                    self._rx.extend(encode_ssm_kline_packet(init_payload, dst=0xF0, src=0x10))
+                return len(data)
+
+            def read_bytes(self, size: int, timeout_s: float = 0.2) -> bytes:
+                out = bytes(self._rx[:size])
+                del self._rx[:size]
+                return out
+
+        kconn = _SlowTxKline()
+        ssm = SsmSession(kconn, transport_mode="kline", clock=lambda: now_t[0])
+        with ssm:
+            info = ssm.ecu_init(timeout_s=0.35)
+            self.assertEqual(info.ecu_id, "4B12784007")
+            # Out-of-range SSM2 addresses and values must raise ProtocolError instead of bitmasking.
+            with self.assertRaises(ProtocolError):
+                ssm.read_addresses([-1])
+            with self.assertRaises(ProtocolError):
+                ssm.read_addresses([0x1000000])
+            with self.assertRaises(ProtocolError):
+                ssm.read_block(0xFFFFF0, 32)
+            with self.assertRaises(ProtocolError):
+                ssm.write_address(0xFF000060, 0x40)
+            with self.assertRaises(ProtocolError):
+                ssm.write_address(0x000060, 0x140)
+        # close() clears cached init_info.
+        self.assertIsNone(ssm.init_info)
+        self.assertEqual(ssm.ecu_id, "")
+
+        # 2) Duplicate ID (computed before address-backed), bit conversion, and NaN filtering.
+        dup_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<logger>
+  <protocols>
+    <protocol id="SSM">
+      <parameters>
+        <parameter id="P50" name="Dup Computed" target="1">
+          <depends><ref parameter="P51"/></depends>
+          <conversions>
+            <conversion units="X" expr="x*999" format="0.0"/>
+          </conversions>
+        </parameter>
+        <parameter id="P50" name="Dup Real" target="1">
+          <address>0x000010</address>
+          <conversions>
+            <conversion units="X" expr="x*2" format="0.0"/>
+          </conversions>
+        </parameter>
+        <parameter id="P51" name="Bit Inverted" target="1">
+          <address bit="2">0x000011</address>
+          <conversions>
+            <conversion units="flag" expr="1-x" format="0"/>
+          </conversions>
+        </parameter>
+        <parameter id="P52" name="Float NaN" target="1">
+          <address length="4">0x000020</address>
+          <conversions>
+            <conversion units="V" expr="x" format="0.00" storagetype="float"/>
+          </conversions>
+        </parameter>
+      </parameters>
+    </protocol>
+  </protocols>
+</logger>
+"""
+        dup_def = parse_logger_xml_bytes(dup_xml)
+        mem = {
+            0x000010: 10,
+            0x000011: 0x04,  # bit 2 = 1 -> inverted (1 - 1) = 0.0
+            0x000020: 0x7F,  # IEEE-754 quiet NaN
+            0x000021: 0xC0,
+            0x000022: 0x00,
+            0x000023: 0x00,
+        }
+
+        def mem_handler(req: bytes):
+            if req[0] == 0xA8:
+                addrs = [int.from_bytes(req[i : i + 3], "big") for i in range(2, len(req), 3)]
+                return b"\xE8" + bytes(mem.get(a, 0) for a in addrs)
+            return b"\x7F"
+
+        can_conn = _IsoTpLoopbackEcuConnection(mem_handler)
+        ssm_dup = SsmProtocol().create_session(can_conn, logger_def=dup_def, transport_mode="can")
+        with ssm_dup:
+            sample = ssm_dup.poll_once()
+            self.assertAlmostEqual(sample.values["ssm:P50"], 20.0, places=2)
+            self.assertAlmostEqual(sample.values["ssm:P51"], 0.0, places=2)
+            self.assertNotIn("ssm:P52", sample.values)
+
+    def test_round2_logger_xml_int24_dtc_code_serial_kline_and_catalog(self) -> None:
+        from tools.can_dashboard.channels import ChannelCatalog, ChannelSpec
+        from tools.can_dashboard.protocols.logger_xml import LoggerDtcDef
+        from tools.can_dashboard.transport.serial_kline import SerialKlineConnection
+
+        # 1) int24/uint24 XML parsing + decode_logger_raw_bytes bounds & validation.
+        xml24 = b"""<?xml version="1.0" encoding="UTF-8"?>
+<logger>
+  <protocols>
+    <protocol id="SSM">
+      <parameters>
+        <parameter id="P90" name="Signed 24" target="1">
+          <address>0x000030</address>
+          <conversions>
+            <conversion units="cnt" expr="x" format="0" storagetype="int24"/>
+          </conversions>
+        </parameter>
+      </parameters>
+    </protocol>
+  </protocols>
+</logger>
+"""
+        defn24 = parse_logger_xml_bytes(xml24)
+        pp90 = defn24.parameters_for_ecu()[0]
+        self.assertEqual(pp90.storage_type, "int24")
+        self.assertEqual(pp90.length, 3)
+        self.assertEqual(decode_logger_raw_bytes(b"\xFF\xFF\xFE\x99", storage_type="int24"), -2.0)
+        self.assertEqual(decode_logger_raw_bytes(b"\x01\x02\x03\x99", storage_type="uint24"), 66051.0)
+        with self.assertRaises(ValueError):
+            decode_logger_raw_bytes(b"\xFF\xFE", storage_type="int24")
+        with self.assertRaises(ValueError):
+            decode_logger_raw_bytes(b"\x01", storage_type="intA8")
+
+        # 2) LoggerDtcDef.dtc_code strict J2012 hex check + lowercase support.
+        self.assertEqual(LoggerDtcDef(id="D10", name="Power Steering Switch").dtc_code, "D10")
+        self.assertEqual(LoggerDtcDef(id="D11", name="Boost Control Solenoid").dtc_code, "D11")
+        self.assertEqual(LoggerDtcDef(id="D12", name="p0300 Random Misfire").dtc_code, "P0300")
+
+        # 3) SerialKlineConnection wraps OSError -> TransportError, rejects short write, sleeps on empty read.
+        sleeps: list[float] = []
+
+        class _FlakySerial:
+            def __init__(self) -> None:
+                self.timeout = 0.2
+                self.baudrate = 4800
+                self.fail_flush = False
+                self.short_write = False
+
+            def reset_input_buffer(self) -> None:
+                if self.fail_flush:
+                    raise OSError("usb unplugged")
+
+            def reset_output_buffer(self) -> None:
+                return None
+
+            def write(self, data: bytes) -> int:
+                return 1 if self.short_write else len(data)
+
+            def flush(self) -> None:
+                return None
+
+            def read(self, _n: int) -> bytes:
+                return b""
+
+            def close(self) -> None:
+                return None
+
+        flaky = _FlakySerial()
+        sconn = SerialKlineConnection(
+            TransportConfig(provider_id="serial-kline", interface="ssm", channel="COM9"),
+            serial_factory=lambda _p, _b, _t: flaky,
+            sleep=lambda dt: sleeps.append(dt),
+        )
+        sconn.open()
+        flaky.fail_flush = True
+        with self.assertRaises(TransportError):
+            sconn.flush()
+        flaky.fail_flush = False
+        flaky.short_write = True
+        with self.assertRaises(TransportError):
+            sconn.write_bytes(b"\x80\x10\xF0\x01\xBF\x40", strip_echo=False)
+        self.assertEqual(sconn.read_bytes(4, timeout_s=0.015), b"")
+        self.assertTrue(sleeps)
+        sconn.close()
+
+        # 4) units lb/hr preferred digits + case-insensitive logparam override + config_labels in with_watch_session.
+        disp_inj, conv_inj = dashboard_units.resolve_display_unit("cc/min", unit_system="imperial")
+        self.assertEqual(disp_inj, "lb/hr")
+        self.assertIsNotNone(conv_inj)
+        assert conv_inj is not None
+        self.assertEqual(conv_inj.digits, 2)
+
+        cat = ChannelCatalog(
+            (
+                ChannelSpec(
+                    key="ssm:P2",
+                    label="Coolant",
+                    group="Temps",
+                    unit="degC",
+                    base_unit="degC",
+                    digits=1,
+                    numeric=True,
+                    logparam="P2",
+                ),
+            ),
+            config_labels={0: "Map 1"},
+        )
+        cat_w = cat.with_watch_session(None)
+        self.assertEqual(cat_w._config_labels, {0: "Map 1"})
+        cat_u = cat.with_unit_preferences("metric", {"p2": "degF"})
+        self.assertEqual(cat_u.unit_for("ssm:P2"), "degF")
 
 
 if __name__ == "__main__":

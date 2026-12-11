@@ -915,6 +915,7 @@ class DashboardMainWindow(QMainWindow):
             round(current_ui_scale(), 2),
             self.controller.settings.unit_system,
             tuple(sorted(self.controller.settings.channel_units.items())),
+            id(self.controller.catalog),
             id(self._workspace),
             id(rom_session) if rom_session is not None else 0,
             rom_session.revision if rom_session is not None else -1,

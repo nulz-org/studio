@@ -274,6 +274,8 @@ _PREFERRED_DIGITS: dict[str, int] = {
     "lambda": 3,
     "l/h": 2,
     "gal/h": 2,
+    "cc/min": 0,
+    "lb/hr": 2,
 }
 
 

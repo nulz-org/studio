@@ -214,10 +214,20 @@ class _ControllerRecordingMixin:
     def record_snapshot(self, item, now: float) -> None:
         if self.recorder is None or self.recording_clock is None:
             return
-        if item is None and isinstance(self.recording_clock, FrameClock):
-            if not math.isfinite(now) or now < self.recording_clock.started:
-                return
-            elapsed = float(now) - self.recording_clock.started
+        if item is None:
+            if isinstance(self.recording_clock, FrameClock):
+                if not math.isfinite(now) or now < self.recording_clock.started:
+                    return
+                elapsed = float(now) - self.recording_clock.started
+            else:
+                elapsed_fn = getattr(self.recording_clock, "elapsed", None)
+                if callable(elapsed_fn):
+                    elapsed = elapsed_fn(None, now)
+                else:
+                    started = getattr(self.recording_clock, "started", None)
+                    if started is None or not math.isfinite(now) or now < float(started):
+                        return
+                    elapsed = float(now) - float(started)
         elif (
             isinstance(item, FrameRecord)
             and item.recording_started == self.recording_clock.started
