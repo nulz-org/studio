@@ -207,11 +207,13 @@ class SerialKlineConnection(TransportConnection):
                 try:
                     ser.break_condition = True
                     self._sleep(0.025)
-                finally:
+                except BaseException:
                     try:
                         ser.break_condition = False
                     except Exception:
                         pass
+                    raise
+                ser.break_condition = False
             except TransportError:
                 raise
             except Exception as exc:
@@ -245,12 +247,14 @@ class SerialKlineConnection(TransportConnection):
                     for bit in range(8):
                         ser.break_condition = not bool((addr >> bit) & 1)
                         self._sleep(bit_time)
-                finally:
-                    # Stop bit (high / break=False)
+                except BaseException:
                     try:
                         ser.break_condition = False
                     except Exception:
                         pass
+                    raise
+                # Stop bit (high / break=False)
+                ser.break_condition = False
             except TransportError:
                 raise
             except Exception as exc:

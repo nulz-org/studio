@@ -42,6 +42,7 @@ from tools.can_dashboard.protocols.base import (
     decode_uds_dtc,
 )
 from tools.can_dashboard.transport.base import TransportConnection
+from tools.can_dashboard.transport.isotp import IsoTpTimeoutError
 
 UDS_DEFAULT_TX_ID = 0x7E0
 UDS_DEFAULT_RX_ID = 0x7E8
@@ -791,6 +792,7 @@ class UdsSession(ProtocolSession):
             ecu_id = ""
             extra: dict[str, str] = {}
             saw_ecu_reply = False
+            first_timeout: ProtocolError | None = None
 
             if self.profile == "nissan_ncs":
                 try:
@@ -801,14 +803,15 @@ class UdsSession(ProtocolSession):
                     ecu_id = part_number
                 except NegativeResponseError:
                     saw_ecu_reply = True
-                except ProtocolError:
+                except ProtocolError as exc:
                     if (
                         getattr(self.connection.config, "listen_only", False)
                         or not getattr(self.connection, "is_open", True)
+                        or not isinstance(exc.__cause__, IsoTpTimeoutError)
                     ):
                         raise
-                    if not saw_ecu_reply:
-                        raise
+                    if first_timeout is None:
+                        first_timeout = exc
 
             for field_name, did in UDS_STANDARD_INFO_DIDS.items():
                 try:
@@ -828,15 +831,19 @@ class UdsSession(ProtocolSession):
                 except NegativeResponseError:
                     saw_ecu_reply = True
                     continue
-                except ProtocolError:
+                except ProtocolError as exc:
                     if (
                         getattr(self.connection.config, "listen_only", False)
                         or not getattr(self.connection, "is_open", True)
+                        or not isinstance(exc.__cause__, IsoTpTimeoutError)
                     ):
                         raise
-                    if not saw_ecu_reply:
-                        raise
+                    if first_timeout is None:
+                        first_timeout = exc
                     continue
+
+            if not saw_ecu_reply and first_timeout is not None:
+                raise first_timeout
 
             return EcuInfo(
                 protocol_id=self.protocol_id,

@@ -500,7 +500,6 @@ class NumberWidgetCard(WidgetCardBase):
             unit_sig = (
                 ctx.controller.settings.unit_system,
                 spec.unit if spec is not None else "",
-                ctx.controller.data_epoch,
             )
             spark_key = (key, hist_ver, replay_pos, ctx.replay_active, unit_sig)
             if hist_ver is None or spark_key != self._last_spark_key:

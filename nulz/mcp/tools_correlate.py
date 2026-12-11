@@ -224,24 +224,79 @@ def register_correlate_tools(
 
                 cat = getattr(ctrl, "catalog", None)
 
-                def _resolve_ch(ch_name: str) -> str:
+                def _mapped_logparam(ch_name: str) -> str | None:
                     if cat is not None and ch_name and cat.get(ch_name) is None:
                         mapped = cat.resolve_logparam(ch_name)
-                        if mapped is not None:
+                        if mapped is not None and mapped != ch_name:
                             return mapped
-                    return ch_name
+                    return None
 
-                if x_ch:
-                    x_ch = _resolve_ch(x_ch)
-                if y_ch:
-                    y_ch = _resolve_ch(y_ch)
-                target_series_keys = {ch: _resolve_ch(ch) for ch in target_channels}
-                resolved_where_preds = [
-                    (_resolve_ch(p_ch), p_op, p_thr) for p_ch, p_op, p_thr in where_preds
+                x_orig = x_ch
+                y_orig = y_ch
+                x_mapped = _mapped_logparam(x_orig) if x_orig else None
+                y_mapped = _mapped_logparam(y_orig) if y_orig else None
+                target_mapped = {ch: _mapped_logparam(ch) for ch in target_channels}
+                where_mapped = [
+                    (p_ch, _mapped_logparam(p_ch), p_op, p_thr)
+                    for p_ch, p_op, p_thr in where_preds
                 ]
 
-                x_src_unit = cat.base_unit_for(x_ch) if (cat is not None and x_ch) else ""
-                y_src_unit = cat.base_unit_for(y_ch) if (cat is not None and y_ch) else ""
+                needed_candidates: list[str] = []
+                for cand in (x_orig, x_mapped, y_orig, y_mapped):
+                    if cand:
+                        needed_candidates.append(cand)
+                for ch, mapped in target_mapped.items():
+                    needed_candidates.append(ch)
+                    if mapped:
+                        needed_candidates.append(mapped)
+                for p_ch, mapped, _op, _thr in where_mapped:
+                    needed_candidates.append(p_ch)
+                    if mapped:
+                        needed_candidates.append(mapped)
+                needed_keys = list(dict.fromkeys(needed_candidates))
+                window = ctrl.series_window(
+                    needed_keys,
+                    t_start=lo,
+                    t_end=hi,
+                    max_points=None,
+                    convert_units=False,
+                )
+
+                def _has_finite(vals: Any) -> bool:
+                    return any(v is not None and math.isfinite(v) for v in vals)
+
+                def _pick_key(orig: str, mapped: str | None) -> str:
+                    if not mapped or mapped == orig:
+                        return orig
+                    if _has_finite(window.series.get(orig, ())):
+                        return orig
+                    if _has_finite(window.series.get(mapped, ())):
+                        return mapped
+                    return mapped
+
+                x_ch = _pick_key(x_orig, x_mapped) if x_orig else x_orig
+                y_ch = _pick_key(y_orig, y_mapped) if y_orig else y_orig
+                target_series_keys = {
+                    ch: _pick_key(ch, mapped) for ch, mapped in target_mapped.items()
+                }
+                resolved_where_preds = [
+                    (_pick_key(p_ch, mapped), p_op, p_thr)
+                    for p_ch, mapped, p_op, p_thr in where_mapped
+                ]
+
+                def _unit_for(primary: str | None, alt: str | None) -> str:
+                    if cat is None:
+                        return ""
+                    if primary:
+                        u = cat.base_unit_for(primary)
+                        if u:
+                            return u
+                    if alt:
+                        return cat.base_unit_for(alt)
+                    return ""
+
+                x_src_unit = _unit_for(x_ch, x_mapped)
+                y_src_unit = _unit_for(y_ch, y_mapped)
                 x_target_unit = (
                     (x_axis_scaling.units or "")
                     if (x_axis_scaling is not None and x_scale == 1.0)
@@ -251,22 +306,6 @@ def register_correlate_tools(
                     (y_axis_scaling.units or "")
                     if (y_axis_scaling is not None and y_scale == 1.0)
                     else ""
-                )
-
-                needed_keys = list(
-                    dict.fromkeys(
-                        [x_ch]
-                        + ([y_ch] if y_ch else [])
-                        + list(target_series_keys.values())
-                        + [pred[0] for pred in resolved_where_preds]
-                    )
-                )
-                window = ctrl.series_window(
-                    needed_keys,
-                    t_start=lo,
-                    t_end=hi,
-                    max_points=None,
-                    convert_units=False,
                 )
                 event_intervals: list[tuple[float, float]] = []
                 if event_kind is not None:

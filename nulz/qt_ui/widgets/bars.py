@@ -570,7 +570,7 @@ class CombinedBarsWidgetCard(WidgetCardBase):
                 if (r0.channel == "*" and self.spec.ids)
                 else r0.channel
             )
-            ref_spec = ctx.catalog.get(ref_key) if ref_key else None
+            ref_spec = ctx.catalog.get(ref_key) if (ctx.catalog is not None and ref_key) else None
             r0_num = parse_numeric(r0.value)
             if r0_num is not None and ref_key:
                 disp_thr = display_threshold_value(ctx.controller, ref_key, r0_num)

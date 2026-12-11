@@ -771,6 +771,8 @@ class J2534Connection(TransportConnection):
             )
             if status == J2534_ERR_TIMEOUT:
                 return None
+            if status != J2534_ERR_BUFFER_EMPTY:
+                self._check("PassThruReadMsgs", status)
             if status == J2534_ERR_BUFFER_EMPTY or num.value == 0:
                 if timeout_val == 0.0:
                     return None
@@ -779,7 +781,6 @@ class J2534Connection(TransportConnection):
                     return None
                 time.sleep(min(0.005, rem_after))
                 continue
-            self._check("PassThruReadMsgs", status)
             if msg.RxStatus & J2534_RX_IGNORE_MASK:
                 skipped += 1
                 if timeout_val > 0.0:
@@ -895,13 +896,14 @@ class J2534Connection(TransportConnection):
             )
             if status == J2534_ERR_TIMEOUT:
                 return None
+            if status != J2534_ERR_BUFFER_EMPTY:
+                self._check("PassThruReadMsgs(ISO15765)", status)
             if status == J2534_ERR_BUFFER_EMPTY or num.value == 0:
                 rem_after = deadline - time.monotonic()
                 if rem_after <= 0.0:
                     return None
                 time.sleep(min(0.005, rem_after))
                 continue
-            self._check("PassThruReadMsgs(ISO15765)", status)
             # Ignore TX echoes, TX indications, and First-Frame / START_OF_MESSAGE indications.
             if msg.RxStatus & J2534_RX_IGNORE_MASK:
                 continue
@@ -956,13 +958,14 @@ class J2534Connection(TransportConnection):
             )
             if status == J2534_ERR_TIMEOUT:
                 break
+            if status != J2534_ERR_BUFFER_EMPTY:
+                self._check("PassThruReadMsgs(K-Line)", status)
             if status == J2534_ERR_BUFFER_EMPTY or num.value == 0:
                 rem_after = deadline - time.monotonic()
                 if rem_after <= 0.0:
                     break
                 time.sleep(min(0.005, rem_after))
                 continue
-            self._check("PassThruReadMsgs(K-Line)", status)
             if msg.RxStatus & J2534_RX_IGNORE_MASK:
                 continue
             chunk = _extract_msg_bytes(msg)

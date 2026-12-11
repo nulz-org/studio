@@ -1540,7 +1540,6 @@ class DashboardController(
             self._record_live_sample(ts)
             if self.recorder is not None and self.source_state != "connected":
                 self.record_snapshot(None, ts)
-            self.data_epoch += 1
         return updated
 
     def ingest_external_sample(

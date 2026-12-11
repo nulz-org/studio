@@ -310,7 +310,7 @@ class ChannelCatalogDock(QFrame):
     def refresh_values(self, controller) -> None:
         """Update live value column for visible catalog rows without rebuilding the tree."""
         if controller.catalog is not self._catalog:
-            self.set_catalog(controller.catalog)
+            self.set_catalog(controller.catalog, active_page_id=self._active_page_id)
         if not self._channel_items:
             return
         for key, (item, spec) in self._channel_items.items():

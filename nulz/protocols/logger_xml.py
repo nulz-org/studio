@@ -523,12 +523,20 @@ def _capability_matches(
     return bool(capability_bytes[byte_index] & (1 << bit_index))
 
 
+_INT_STORAGE_RE = re.compile(r"(u?int)(\d+)")
+
+
 def _normalize_logger_storage_type(raw_st: str) -> str:
     st = (raw_st or "").strip().lower()
     if not st:
         return ""
     if st in _STORAGE_WIDTHS:
         return st
+    m = _INT_STORAGE_RE.fullmatch(st)
+    if m is not None:
+        bits = int(m.group(2))
+        if bits >= 8 and bits % 8 == 0:
+            return st
     return normalize_storage_type(st)
 
 
@@ -588,6 +596,12 @@ def decode_logger_raw_bytes(
         if len(raw) < 4:
             raise ValueError(f"int32 storage_type requires 4 bytes, got {len(raw)}")
         return float(struct.unpack(prefix + "i", raw[:4])[0])
+    m = _INT_STORAGE_RE.fullmatch(st)
+    if m is not None:
+        width = int(m.group(2)) // 8
+        if len(raw) < width:
+            raise ValueError(f"{st} storage_type requires {width} bytes, got {len(raw)}")
+        return float(int.from_bytes(raw[:width], byteorder=byteorder, signed=st.startswith("int")))
     return float(int.from_bytes(raw, byteorder=byteorder, signed=st.startswith("int")))
 
 

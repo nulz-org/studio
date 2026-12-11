@@ -984,10 +984,13 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertAlmostEqual(win.controller.convert_display_value("coolant", 100.0), 212.0, places=1)
                 self.assertTrue(win._menu_actions["view.units.imperial"].isChecked())
                 self.assertFalse(win._menu_actions["view.units.metric"].isChecked())
-                # Direct controller unit change resyncs ChannelCatalogDock on refresh_values().
+                # Direct controller unit change resyncs ChannelCatalogDock on refresh_values()
+                # without resetting active_page_id back to 0.
+                win.channel_dock.set_active_page(None)
                 win.controller.set_channel_unit("coolant", "degC")
                 win.channel_dock.refresh_values(win.controller)
                 self.assertIs(win.channel_dock._catalog, win.controller.catalog)
+                self.assertIsNone(win.channel_dock._active_page_id)
                 self.assertEqual(win.controller.catalog.unit_for("coolant"), "degC")
                 win.set_unit_system("metric")
                 self.assertEqual(win.controller.catalog.unit_for("coolant"), "degC")

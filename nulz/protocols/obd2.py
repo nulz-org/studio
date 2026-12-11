@@ -28,6 +28,7 @@ from tools.can_dashboard.protocols.base import (
     decode_j2012_dtc,
 )
 from tools.can_dashboard.transport.base import TransportConnection
+from tools.can_dashboard.transport.isotp import IsoTpTimeoutError
 
 OBD2_FUNCTIONAL_TX_ID = 0x7DF
 OBD2_PHYSICAL_TX_ID = 0x7E0
@@ -362,6 +363,7 @@ class Obd2Session(ProtocolSession):
                 parsed: dict[int, bytes] = {}
                 fallback_specs: list[Obd2PidSpec] = []
                 partial_batch = False
+                batch_nrc: int | None = None
                 try:
                     resp = self._obd_request(req, timeout_s=timeout_s)
                     parsed = parse_mode01_response(resp)
@@ -376,8 +378,7 @@ class Obd2Session(ProtocolSession):
                             fallback_specs = missing
                 except NegativeResponseError as exc:
                     if len(chunk) > 1:
-                        # ECU rejected multi-PID Mode 01 frame; degrade gracefully to single-PID.
-                        self.multi_pid = False
+                        batch_nrc = exc.nrc
                         fallback_specs = [sp for _k, sp in chunk]
                     elif len(specs) == 1:
                         raise
@@ -398,8 +399,14 @@ class Obd2Session(ProtocolSession):
                         except NegativeResponseError as exc:
                             last_nrc_error = exc
                             continue
-                    if partial_batch and recovered_any:
-                        # At least one missing PID succeeded individually -> ECU lacks full multi-PID.
+                        except ProtocolError as exc:
+                            if partial_batch and isinstance(exc.__cause__, IsoTpTimeoutError):
+                                continue
+                            raise
+                    if (partial_batch and recovered_any) or (
+                        batch_nrc is not None and (batch_nrc == 0x13 or recovered_any)
+                    ):
+                        # ECU rejected multi-PID framing or answered omitted PIDs individually.
                         self.multi_pid = False
                 for key, sp in chunk:
                     raw = parsed.get(sp.pid)
@@ -471,6 +478,7 @@ class Obd2Session(ProtocolSession):
             cvn = ""
             extra: dict[str, str] = {}
             saw_ecu_reply = False
+            first_timeout: ProtocolError | None = None
 
             # Mode 09 PID 0x02: VIN
             try:
@@ -482,14 +490,15 @@ class Obd2Session(ProtocolSession):
                     vin = _clean_ascii_strings(raw_vin)[:17]
             except NegativeResponseError:
                 saw_ecu_reply = True
-            except ProtocolError:
+            except ProtocolError as exc:
                 if (
                     getattr(self.connection.config, "listen_only", False)
                     or not getattr(self.connection, "is_open", True)
+                    or not isinstance(exc.__cause__, IsoTpTimeoutError)
                 ):
                     raise
-                if not saw_ecu_reply:
-                    raise
+                if first_timeout is None:
+                    first_timeout = exc
 
             # Mode 09 PID 0x04: Calibration ID(s)
             try:
@@ -509,12 +518,15 @@ class Obd2Session(ProtocolSession):
                         cal_id = _clean_ascii_strings(body)
             except NegativeResponseError:
                 saw_ecu_reply = True
-            except ProtocolError:
+            except ProtocolError as exc:
                 if (
                     getattr(self.connection.config, "listen_only", False)
                     or not getattr(self.connection, "is_open", True)
+                    or not isinstance(exc.__cause__, IsoTpTimeoutError)
                 ):
                     raise
+                if first_timeout is None:
+                    first_timeout = exc
 
             # Mode 09 PID 0x06: Calibration Verification Number(s)
             try:
@@ -530,12 +542,18 @@ class Obd2Session(ProtocolSession):
                     cvn = ", ".join(cvns)
             except NegativeResponseError:
                 saw_ecu_reply = True
-            except ProtocolError:
+            except ProtocolError as exc:
                 if (
                     getattr(self.connection.config, "listen_only", False)
                     or not getattr(self.connection, "is_open", True)
+                    or not isinstance(exc.__cause__, IsoTpTimeoutError)
                 ):
                     raise
+                if first_timeout is None:
+                    first_timeout = exc
+
+            if not saw_ecu_reply and first_timeout is not None:
+                raise first_timeout
 
             return EcuInfo(
                 protocol_id=self.protocol_id,

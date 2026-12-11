@@ -1659,6 +1659,330 @@ class ProtocolAndUnitsHardeningTests(unittest.TestCase):
         cat_u = cat.with_unit_preferences("metric", {"p2": "degF"})
         self.assertEqual(cat_u.unit_for("ssm:P2"), "degF")
 
+    def test_round3_j2534_read_msgs_fatal_error_with_num_zero(self) -> None:
+        from tools.can_dashboard.tests.test_transport import _MockJ2534Dll
+        from tools.can_dashboard.transport.j2534 import (
+            J2534Connection,
+            J2534Error,
+            J2534_ERR_DEVICE_NOT_CONNECTED,
+        )
+
+        class _FailingReadDll(_MockJ2534Dll):
+            def PassThruReadMsgs(self, ch_id, msgs_ptr, num_ptr, timeout_ms):
+                num_ptr._obj.value = 0
+                return J2534_ERR_DEVICE_NOT_CONNECTED
+
+        for proto, call_fn in (
+            ("can", lambda c: c.recv_frame(timeout_s=0.05)),
+            ("iso15765", lambda c: c.recv_isotp(0x7E8, timeout_s=0.05)),
+            ("iso9141", lambda c: c.read_bytes(4, timeout_s=0.05)),
+        ):
+            dll = _FailingReadDll()
+            conn = J2534Connection(
+                TransportConfig(
+                    provider_id="j2534",
+                    interface=proto,
+                    channel="mock.dll",
+                    protocol=proto,
+                ),
+                dll_loader=lambda _p, _d=dll: _d,
+            )
+            conn.open()
+            try:
+                with self.assertRaises(J2534Error):
+                    call_fn(conn)
+            finally:
+                conn.close()
+
+    def test_round3_read_ecu_info_timeout_fallback_and_transport_error(self) -> None:
+        # 1) OBD-II: silent timeout on 0x09 0x02 (VIN) must still query 0x09 0x04 (CALID).
+        def no_vin_ecu(req: bytes):
+            if req == b"\x09\x02":
+                return None
+            if req == b"\x09\x04":
+                return b"\x49\x04\x01" + b"23710JK08A      "
+            return b"\x7F\x09\x12"
+
+        conn1 = _IsoTpLoopbackEcuConnection(no_vin_ecu)
+        obd1 = Obd2Protocol().create_session(conn1)
+        with obd1:
+            info1 = obd1.read_ecu_info(timeout_s=0.02)
+            self.assertEqual(info1.vin, "")
+            self.assertEqual(info1.cal_id, "23710JK08A")
+
+        # 2) OBD-II: TransportError after a successful reply must propagate, not return partial info.
+        def drop_after_vin(req: bytes):
+            if req == b"\x09\x02":
+                return b"\x49\x02\x01" + b"JN1CV61E08M123456"
+            raise TransportError("adapter disconnected")
+
+        conn2 = _IsoTpLoopbackEcuConnection(drop_after_vin)
+        obd2 = Obd2Protocol().create_session(conn2)
+        with obd2:
+            with self.assertRaises(ProtocolError):
+                obd2.read_ecu_info(timeout_s=0.02)
+
+        # 3) Nissan NCS: silent timeout on 0x21 0x10 must still query 0x22 0xF190 (VIN).
+        def uds_only_nissan(req: bytes):
+            if req == b"\x21\x10":
+                return None
+            if req == b"\x22\xF1\x90":
+                return b"\x62\xF1\x90" + b"JN1CV61E08M654321"
+            return bytes([0x7F, req[0], 0x31])
+
+        conn3 = _IsoTpLoopbackEcuConnection(uds_only_nissan)
+        ncs3 = NissanNcsProtocol().create_session(conn3)
+        with ncs3:
+            info3 = ncs3.read_ecu_info(timeout_s=0.02)
+            self.assertEqual(info3.vin, "JN1CV61E08M654321")
+
+        # 4) Nissan NCS: TransportError after 0x21 0x10 must propagate.
+        def ncs_drop_after_id(req: bytes):
+            if req == b"\x21\x10":
+                return b"\x61\x10" + b"23710-JK08A"
+            raise TransportError("bus failure")
+
+        conn4 = _IsoTpLoopbackEcuConnection(ncs_drop_after_id)
+        ncs4 = NissanNcsProtocol().create_session(conn4)
+        with ncs4:
+            with self.assertRaises(ProtocolError):
+                ncs4.read_ecu_info(timeout_s=0.02)
+
+    def test_round3_obd2_poll_silent_fallback_and_unsupported_chunk(self) -> None:
+        # 1) Partial batch where single-PID probe for unsupported PID silently times out.
+        def silent_missing_ecu(req: bytes):
+            if req == b"\x01\x05\x08":
+                return b"\x41\x05\x82"
+            if req == b"\x01\x08":
+                return None
+            return bytes([0x7F, req[0], 0x12])
+
+        conn1 = _IsoTpLoopbackEcuConnection(silent_missing_ecu)
+        sess1 = Obd2Protocol().create_session(conn1)
+        with sess1:
+            sess1.select_parameters(["obd:ect", "obd:stft_b2"])
+            s1 = sess1.poll_once(timeout_s=0.02)
+            self.assertTrue(sess1.multi_pid)
+            self.assertAlmostEqual(s1.values["obd:ect"], 90.0, places=2)
+
+        # 2) Chunk made entirely of unsupported PIDs returning NRC 0x12 preserves multi_pid=True.
+        def unsupported_tail_ecu(req: bytes):
+            if req[0] != 0x01:
+                return bytes([0x7F, req[0], 0x11])
+            pids = list(req[1:])
+            out = bytearray([0x41])
+            for p in pids:
+                if p in (0x04, 0x05, 0x06, 0x07, 0x0B, 0x0C):
+                    if p == 0x0C:
+                        out.extend([0x0C, 0x1F, 0x40])
+                    else:
+                        out.extend([p, 128])
+            if len(out) == 1:
+                return b"\x7F\x01\x12"
+            return bytes(out)
+
+        conn2 = _IsoTpLoopbackEcuConnection(unsupported_tail_ecu)
+        sess2 = Obd2Protocol().create_session(conn2)
+        with sess2:
+            sess2.select_parameters([
+                "obd:calc_load",
+                "obd:ect",
+                "obd:stft_b1",
+                "obd:ltft_b1",
+                "obd:map",
+                "obd:rpm",
+                "obd:stft_b2",
+                "obd:ltft_b2",
+            ])
+            s2 = sess2.poll_once(timeout_s=0.02)
+            self.assertTrue(sess2.multi_pid)
+            self.assertAlmostEqual(s2.values["obd:rpm"], 2000.0, places=1)
+            self.assertNotIn("obd:stft_b2", s2.values)
+
+    def test_round3_logger_xml_uint64_and_kline_break_release_error(self) -> None:
+        from tools.can_dashboard.transport.serial_kline import SerialKlineConnection
+
+        # 1) 8-byte uint64 (default from length="8") and explicit int64 decode cleanly.
+        xml64 = b"""<?xml version="1.0" encoding="UTF-8"?>
+<logger>
+  <protocols>
+    <protocol id="SSM">
+      <parameters>
+        <parameter id="P95" name="Wide Counter" target="1">
+          <address length="8">0x000100</address>
+          <conversions>
+            <conversion units="cnt" expr="x" format="0"/>
+          </conversions>
+        </parameter>
+        <parameter id="P96" name="Signed 64" target="1">
+          <address length="8">0x000108</address>
+          <conversions>
+            <conversion units="cnt" expr="x" format="0" storagetype="int64"/>
+          </conversions>
+        </parameter>
+      </parameters>
+    </protocol>
+  </protocols>
+</logger>
+"""
+        defn64 = parse_logger_xml_bytes(xml64)
+        params64 = {p.param_id: p for p in defn64.parameters_for_ecu()}
+        self.assertEqual(params64["P95"].storage_type, "uint64")
+        self.assertEqual(params64["P96"].storage_type, "int64")
+        self.assertEqual(
+            decode_logger_raw_bytes(b"\x00\x00\x00\x00\x00\x00\x01\x02", storage_type="uint64"),
+            258.0,
+        )
+        self.assertEqual(
+            decode_logger_raw_bytes(b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFE", storage_type="int64"),
+            -2.0,
+        )
+        with self.assertRaises(ValueError):
+            decode_logger_raw_bytes(b"\x01\x02\x03\x04", storage_type="uint64")
+
+        # 2) SerialKlineConnection fast_init & five_baud_init raise TransportError if break release fails.
+        class _FailBreakReleaseSerial:
+            def __init__(self) -> None:
+                self.timeout = 0.2
+                self.baudrate = 10400
+                self._brk = False
+
+            @property
+            def break_condition(self) -> bool:
+                return self._brk
+
+            @break_condition.setter
+            def break_condition(self, value: bool) -> None:
+                if not value and self._brk:
+                    raise OSError("TIOCCBRK failed")
+                self._brk = bool(value)
+
+            def reset_input_buffer(self) -> None:
+                return None
+
+            def reset_output_buffer(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        sconn = SerialKlineConnection(
+            TransportConfig(provider_id="serial-kline", interface="kwp2000", channel="COM9"),
+            serial_factory=lambda _p, _b, _t: _FailBreakReleaseSerial(),
+            sleep=lambda _dt: None,
+        )
+        sconn.open()
+        try:
+            with self.assertRaises(TransportError):
+                sconn.fast_init()
+            with self.assertRaises(TransportError):
+                sconn.five_baud_init(0x33)
+        finally:
+            sconn.close()
+
+    def test_round3_correlate_logparam_fallback_with_logger_xml_and_obd2(self) -> None:
+        import json
+        from tools.can_dashboard.mcp.bridge import HeadlessWorkbenchBridge
+        from tools.can_dashboard.mcp.grants import AuthStore
+        from tools.can_dashboard.mcp.server import DashboardMcpServer
+        from tools.can_dashboard.protocols import ProtocolSample
+
+        u8_rpm = ScalingDef(units="RPM", expression="x*100", to_raw="x/100", format="0")
+        u8_raw = ScalingDef(units="deg", expression="x", to_raw="x", format="0")
+        tbl = TableDef(
+            id="t_lp_2d",
+            type="2D",
+            name="Logparam 2D",
+            category="Fuel",
+            description="Logparam 2D test table",
+            address=0x10,
+            storage_type="uint8",
+            endian="big",
+            size_x=3,
+            size_y=1,
+            scaling=u8_raw,
+            x_axis=AxisDef(
+                kind="rom",
+                name="RPM",
+                address=0x00,
+                storage_type="uint8",
+                endian="big",
+                length=3,
+                scaling=u8_rpm,
+                static_values=None,
+                logparam="P8",
+            ),
+        )
+        rom_def = RomDefinition(
+            rom_id=RomIdDef(
+                xmlid="LP2D",
+                internal_id_address=0,
+                internal_id_string="LP2D",
+                ecu_id="4B12784007",
+            ),
+            checksum_layout=None,
+            tables=(tbl,),
+        )
+        raw = bytearray(64)
+        raw[0:3] = bytes([10, 20, 30])  # 1000, 2000, 3000 RPM
+        raw[0x10:0x13] = bytes([15, 20, 25])
+        session = RomSession(rom_def, bytes(raw), source_path=Path("lp2d.bin"))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            ctrl = DashboardController(settings_path=td_path / "settings.json")
+            try:
+                defn = RomRaiderLoggerXmlProvider().load_bytes(SAMPLE_LOGGER_XML)
+                ctrl.load_logger_xml(defn, ecu_id="4B12784007")
+                # logger.xml registers P8 -> ssm:P8, P2 -> ssm:P2; now ingest OBD-II samples
+                # which populate logparam_values "P8"/"P2" (and obd:rpm/obd:ect, NOT ssm:P8/ssm:P2).
+                t0 = ctrl.clock.monotonic()
+                ctrl.ingest_protocol_sample(
+                    ProtocolSample(
+                        protocol_id="obd2",
+                        timestamp=t0,
+                        values={"obd:rpm": 3000.0, "obd:ect": 92.0},
+                        logparam_values={"P8": 3000.0, "P2": 92.0},
+                    ),
+                    now=t0,
+                )
+                bridge = HeadlessWorkbenchBridge(
+                    ctrl,
+                    rom_session=session,
+                    artifacts_dir=td_path / "artifacts",
+                )
+                server = DashboardMcpServer(
+                    bridge,
+                    auth=AuthStore(config_dir=td_path / "cfg"),
+                    port=0,
+                    write_runtime_file=False,
+                    auto_register_repo_proxies=False,
+                )
+                resp = server.protocol.handle_payload(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "correlate_replay_with_rom_table",
+                            "arguments": {
+                                "table_id": "t_lp_2d",
+                                "target_channels": ["P2"],
+                                "where": {"channel": "P8", "op": ">=", "value": 2500.0},
+                            },
+                        },
+                    }
+                )
+                assert resp is not None
+                result = resp["result"]
+                self.assertFalse(result.get("isError"), result)
+                payload = json.loads(result["content"][0]["text"])
+                self.assertEqual(payload["samples_matched"], 1)
+                self.assertEqual(payload["hits"][0][2], 1)
+                self.assertAlmostEqual(payload["channels"]["P2"]["mean"][0][2], 92.0, places=2)
+            finally:
+                ctrl.close(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()
