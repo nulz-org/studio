@@ -284,6 +284,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
 
     _set_txt("rec.toggle", "Stop Recording" if recording else "Start Recording")
     _set_en("rec.toggle", not in_replay)
+    _set_en("rec.csv", not in_replay and not recording)
     _set_en("rec.mark", recording and not in_replay)
     _set_chk("rec.trc", window.controller.settings.record_trc)
     _set_txt("rec.replay", "Switch to Live Mode" if in_replay else "Switch to Replay Mode")

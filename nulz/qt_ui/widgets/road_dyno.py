@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tools.can_dashboard import units as dashboard_units
 from tools.can_dashboard.qt_ui.card_base import WidgetCardBase, WidgetRenderContext
 from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px as ui_px
 from tools.can_dashboard.road_dyno import (
@@ -110,19 +111,22 @@ class _RoadDynoCanvas(QWidget):
             painter.setPen(QPen(QColor(t.line), 1.0))
             painter.drawRect(plot)
             painter.setFont(_mono_font(ui_px(9)))
+            lbl_h = ui_px(14)
+            lbl_half = lbl_h / 2.0
+            tick_pad = ui_px(4)
             for i in range(1, 4):
                 y = plot.bottom() - (plot.height() * i / 4.0)
                 painter.setPen(QPen(QColor(t.plot_rule), 1.0, Qt.PenStyle.DotLine))
                 painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
                 painter.setPen(QColor(t.cyan))
                 painter.drawText(
-                    QRectF(2, y - 7, pad_l - 6, 14),
+                    QRectF(2, y - lbl_half, max(8.0, pad_l - ui_px(6)), lbl_h),
                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                     f"{max_pwr * i / 4.0:.0f}",
                 )
                 painter.setPen(QColor(t.amber))
                 painter.drawText(
-                    QRectF(plot.right() + 4, y - 7, pad_r - 6, 14),
+                    QRectF(plot.right() + tick_pad, y - lbl_half, max(8.0, pad_r - ui_px(6)), lbl_h),
                     Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                     f"{max_trq * i / 4.0:.0f}",
                 )
@@ -130,19 +134,26 @@ class _RoadDynoCanvas(QWidget):
             # Axis unit captions
             pwr_unit = "hp" if self._imperial else "kW"
             trq_unit = "lb-ft" if self._imperial else "Nm"
+            cap_h = ui_px(12)
             painter.setPen(QColor(t.cyan))
-            painter.drawText(QRectF(2, 1, pad_l, 12), Qt.AlignmentFlag.AlignRight, pwr_unit)
+            painter.drawText(QRectF(2, 1, pad_l, cap_h), Qt.AlignmentFlag.AlignRight, pwr_unit)
             painter.setPen(QColor(t.amber))
-            painter.drawText(QRectF(plot.right() + 4, 1, pad_r - 4, 12), Qt.AlignmentFlag.AlignLeft, trq_unit)
+            painter.drawText(
+                QRectF(plot.right() + tick_pad, 1, max(8.0, pad_r - tick_pad), cap_h),
+                Qt.AlignmentFlag.AlignLeft,
+                trq_unit,
+            )
 
             # RPM X ticks
             painter.setPen(QColor(t.muted))
+            x_lbl_w = ui_px(48)
+            x_lbl_h = ui_px(16)
             for i in range(5):
                 frac = i / 4.0
                 x = plot.left() + plot.width() * frac
                 r_val = rpm_lo + (rpm_hi - rpm_lo) * frac
                 painter.drawText(
-                    QRectF(x - 24, plot.bottom() + 4, 48, 16),
+                    QRectF(x - x_lbl_w / 2.0, plot.bottom() + tick_pad, x_lbl_w, x_lbl_h),
                     Qt.AlignmentFlag.AlignCenter,
                     f"{r_val:.0f}",
                 )
@@ -198,6 +209,8 @@ class RoadDynoWidgetCard(WidgetCardBase):
         self._last_result: DynoPullResult | None = None
         self._baseline: DynoPullResult | None = None
         self._last_sig: tuple | None = None
+        self._last_ctx: WidgetRenderContext | None = None
+        self._last_imperial: bool = False
 
         lay = QVBoxLayout(self.body)
         lay.setContentsMargins(6, 4, 6, 4)
@@ -237,6 +250,14 @@ class RoadDynoWidgetCard(WidgetCardBase):
     def update_spec(self, spec: WidgetSpec) -> None:
         super().update_spec(spec)
         self._profile = VehicleDynoProfile.from_dict(spec.options)
+        preset_key = str(spec.options.get("preset", "") or "").strip().lower()
+        idx = self.preset_combo.findData(preset_key)
+        if idx >= 0 and idx != self.preset_combo.currentIndex():
+            self.preset_combo.blockSignals(True)
+            try:
+                self.preset_combo.setCurrentIndex(idx)
+            finally:
+                self.preset_combo.blockSignals(False)
         self._last_sig = None
 
     @property
@@ -247,71 +268,7 @@ class RoadDynoWidgetCard(WidgetCardBase):
     def baseline_result(self) -> DynoPullResult | None:
         return self._baseline
 
-    def _on_preset_changed(self) -> None:
-        key = str(self.preset_combo.currentData() or "")
-        if key in VEHICLE_DYNO_PRESETS:
-            self._profile = VEHICLE_DYNO_PRESETS[key]
-            self._last_sig = None
-
-    def _on_pin_baseline(self) -> None:
-        if self._last_result is not None:
-            self._baseline = self._last_result
-            self._last_sig = None
-
-    def _on_clear_baseline(self) -> None:
-        self._baseline = None
-        self._last_sig = None
-
-    def set_theme(self, theme: ThemeTokens) -> None:
-        self._theme = theme
-        super().set_theme(theme)
-        self._canvas.set_theme(theme)
-
-    def _pick_channel_key(self, ctx: WidgetRenderContext, candidates: tuple[str, ...]) -> str:
-        cat = ctx.catalog
-        for cand in candidates:
-            if cat is not None and cat.get(cand) is not None:
-                return cand
-        return candidates[0]
-
-    def refresh(self, ctx: WidgetRenderContext) -> None:
-        ctrl = ctx.controller
-        player = getattr(ctrl, "player", None)
-        imperial = getattr(ctrl.settings, "unit_system", "metric") == "imperial"
-        if ctx.replay_active and player is not None:
-            t0, t1 = player.region()
-            src_sig = ("replay", id(player.timeline), round(t0, 3), round(t1, 3))
-        else:
-            hist_ver = getattr(ctrl.history, "version", 0)
-            latest = getattr(ctrl.history, "latest_time", None)
-            t1 = 0.0 if latest is None else float(latest)
-            t0 = max(0.0, t1 - 60.0)
-            src_sig = ("live", hist_ver, round(t1, 1))
-
-        sig = (src_sig, self._profile, id(self._baseline), imperial, ctx.controller.data_epoch)
-        if sig == self._last_sig:
-            return
-        self._last_sig = sig
-
-        rpm_key = self._pick_channel_key(ctx, ("rpm", "stock_rpm", "obd:rpm", "ssm:P8", "P8"))
-        spd_key = self._pick_channel_key(ctx, ("vehicle_speed_kmh", "obd:vss", "ssm:P9", "P9"))
-        tps_key = self._pick_channel_key(ctx, ("tps", "throttle_pct", "obd:tps", "ssm:P13", "P13"))
-
-        win = ctrl.series_window(
-            [rpm_key, spd_key, tps_key],
-            t_start=t0,
-            t_end=t1,
-            max_points=2048,
-            convert_units=False,
-        )
-        res = compute_road_dyno_pull(
-            win.times,
-            win.series.get(rpm_key, ()),
-            speeds_kmh=win.series.get(spd_key),
-            throttle_pct=win.series.get(tps_key),
-            profile=self._profile,
-        )
-        self._last_result = res
+    def _render_result(self, res: DynoPullResult | None, *, imperial: bool) -> None:
         self._canvas.set_results(res, baseline=self._baseline, imperial=imperial)
         if res is None:
             self.summary_label.setText("Peak: -- (waiting for pull)")
@@ -335,3 +292,128 @@ class RoadDynoWidgetCard(WidgetCardBase):
                 dtq = res.peak_torque_nm - self._baseline.peak_torque_nm
                 txt += f"  ({dkw:+.1f} kW / {dtq:+.1f} Nm)"
         self.summary_label.setText(txt)
+
+    def _on_preset_changed(self) -> None:
+        key = str(self.preset_combo.currentData() or "")
+        if key in VEHICLE_DYNO_PRESETS:
+            self._profile = VEHICLE_DYNO_PRESETS[key]
+            self._last_sig = None
+            opts = dict(self._profile.to_dict())
+            opts["preset"] = key
+            self.options_updated.emit(self.spec.id, opts)
+            if self._last_ctx is not None:
+                self.refresh(self._last_ctx)
+
+    def _on_pin_baseline(self) -> None:
+        if self._last_result is not None:
+            self._baseline = self._last_result
+            self._last_sig = None
+            self._render_result(self._last_result, imperial=self._last_imperial)
+
+    def _on_clear_baseline(self) -> None:
+        self._baseline = None
+        self._last_sig = None
+        self._render_result(self._last_result, imperial=self._last_imperial)
+
+    def set_theme(self, theme: ThemeTokens) -> None:
+        self._theme = theme
+        super().set_theme(theme)
+        self.summary_label.setFont(_mono_font(ui_px(10), bold=True))
+        self.preset_combo.setMaximumWidth(ui_px(190))
+        self.pin_btn.setFixedHeight(ui_px(22))
+        self.clear_btn.setFixedHeight(ui_px(22))
+        self._canvas.setMinimumHeight(ui_px(120))
+        self._canvas.set_theme(theme)
+
+    @staticmethod
+    def _first_populated_key(
+        series_map: dict,
+        candidates: tuple[str, ...],
+        *,
+        min_samples: int = 5,
+    ) -> str | None:
+        for cand in candidates:
+            vals = series_map.get(cand)
+            if not vals:
+                continue
+            cnt = 0
+            for v in vals:
+                if v is not None and math.isfinite(float(v)):
+                    cnt += 1
+                    if cnt >= min_samples:
+                        return cand
+        return None
+
+    def refresh(self, ctx: WidgetRenderContext) -> None:
+        self._last_ctx = ctx
+        ctrl = ctx.controller
+        player = getattr(ctrl, "player", None)
+        imperial = getattr(ctrl.settings, "unit_system", "metric") == "imperial"
+        self._last_imperial = imperial
+        if ctx.replay_active and player is not None:
+            t0, t1 = player.region()
+            src_sig = ("replay", id(player.timeline), round(t0, 3), round(t1, 3))
+            max_pts: int | None = None
+        else:
+            hist_ver = getattr(ctrl.history, "version", 0)
+            latest = getattr(ctrl.history, "latest_time", None)
+            t1 = 0.0 if latest is None else float(latest)
+            t0 = max(0.0, t1 - 60.0)
+            src_sig = ("live", hist_ver, round(t1, 1))
+            max_pts = 4096
+
+        sig = (src_sig, self._profile, id(self._baseline), imperial, ctx.controller.data_epoch)
+        if sig == self._last_sig:
+            return
+        self._last_sig = sig
+
+        rpm_cands = ("rpm", "stock_rpm", "obd:rpm", "ncs:rpm", "ssm:P8", "P8")
+        spd_cands = ("vehicle_speed_kmh", "obd:vss", "ncs:vss", "ssm:P9", "P9")
+        tps_cands = (
+            "absolute_throttle",
+            "tps",
+            "throttle_pct",
+            "obd:tps",
+            "ncs:tps",
+            "ssm:P13",
+            "P13",
+        )
+        cat = ctx.catalog
+        req_keys: list[str] = []
+        for group in (rpm_cands, spd_cands, tps_cands):
+            for cand in group:
+                if cand not in req_keys and (cat is None or cat.get(cand) is not None):
+                    req_keys.append(cand)
+        if not req_keys:
+            req_keys = [rpm_cands[0], spd_cands[0], tps_cands[0]]
+
+        win = ctrl.series_window(
+            req_keys,
+            t_start=t0,
+            t_end=t1,
+            max_points=max_pts,
+            convert_units=False,
+        )
+        rpm_key = self._first_populated_key(win.series, rpm_cands) or rpm_cands[0]
+        spd_key = self._first_populated_key(win.series, spd_cands)
+        tps_key = self._first_populated_key(win.series, tps_cands)
+
+        speeds_raw = win.series.get(spd_key) if spd_key is not None else None
+        speeds_kmh = speeds_raw
+        if speeds_raw is not None and spd_key is not None and cat is not None:
+            base_u = dashboard_units.normalize_unit_key(cat.base_unit_for(spd_key))
+            if base_u == "mph":
+                speeds_kmh = [
+                    (float(v) * 1.609344 if v is not None and math.isfinite(float(v)) else None)
+                    for v in speeds_raw
+                ]
+
+        res = compute_road_dyno_pull(
+            win.times,
+            win.series.get(rpm_key, ()),
+            speeds_kmh=speeds_kmh,
+            throttle_pct=win.series.get(tps_key) if tps_key is not None else None,
+            profile=self._profile,
+        )
+        self._last_result = res
+        self._render_result(res, imperial=imperial)

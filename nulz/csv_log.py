@@ -246,11 +246,58 @@ def _detect_time_column(headers: Sequence[str]) -> tuple[int, float] | None:
     return None
 
 
-def detect_csv_delimiter(sample_line: str) -> str:
-    """Detect ``,``, ``;``, or ``\\t`` from the header row."""
-    counts = {delim: sample_line.count(delim) for delim in SUPPORTED_CSV_DELIMITERS}
-    best = max(SUPPORTED_CSV_DELIMITERS, key=lambda d: counts[d])
-    return best if counts[best] > 0 else ","
+def detect_csv_delimiter(sample_line: str, *, next_line: str | None = None) -> str:
+    """Detect ``,``, ``;``, or ``\\t`` from the header row (respecting CSV quotes)."""
+    best_delim = ","
+    best_score: tuple[int, int] = (0, 0)
+    for delim in SUPPORTED_CSV_DELIMITERS:
+        try:
+            hdr_cols = next(csv.reader([sample_line], delimiter=delim), [])
+        except csv.Error:
+            hdr_cols = []
+        n_hdr = len(hdr_cols)
+        if n_hdr < 2:
+            continue
+        match_bonus = 0
+        if next_line is not None:
+            try:
+                data_cols = next(csv.reader([next_line], delimiter=delim), [])
+            except csv.Error:
+                data_cols = []
+            if len(data_cols) == n_hdr:
+                match_bonus = 2
+            elif len(data_cols) >= 2:
+                match_bonus = 1
+        score = (match_bonus, n_hdr)
+        if score > best_score:
+            best_score = score
+            best_delim = delim
+    return best_delim
+
+
+def _units_compatible(src_unit: str, target_unit: str) -> bool:
+    """Return True if ``src_unit`` can be mapped or converted into ``target_unit``."""
+    if not src_unit or not target_unit:
+        return True
+    s_norm = dashboard_units.normalize_unit_key(src_unit) or src_unit.strip().lower()
+    t_norm = dashboard_units.normalize_unit_key(target_unit) or target_unit.strip().lower()
+    if s_norm == t_norm:
+        return True
+    return dashboard_units.conversion_between(src_unit, target_unit) is not None
+
+
+def _parse_csv_float(cell: str, *, allow_comma_decimal: bool = False) -> float | None:
+    try:
+        val = float(cell)
+    except ValueError:
+        if allow_comma_decimal and cell.count(",") == 1 and "." not in cell:
+            try:
+                val = float(cell.replace(",", "."))
+            except ValueError:
+                return None
+        else:
+            return None
+    return val if math.isfinite(val) else None
 
 
 def map_csv_columns_to_catalog(
@@ -263,6 +310,8 @@ def map_csv_columns_to_catalog(
     label_index: dict[str, str] = {}
     if catalog is not None:
         for spec in catalog:
+            if not spec.numeric:
+                continue
             clean_lbl = recording.current_channel_name(spec.label).lower()
             if clean_lbl and clean_lbl not in label_index:
                 label_index[clean_lbl] = spec.key
@@ -285,29 +334,45 @@ def map_csv_columns_to_catalog(
         base_low = base_name.strip().lower()
         clean_low = recording.current_channel_name(base_name).lower()
         raw_low = raw_text.lower()
+        # Allow native stock headers exported as "<Label> (raw)" to round-trip to label_index.
+        no_raw_low = (
+            raw_text[:-5].strip().lower()
+            if raw_low.endswith("(raw)")
+            else ""
+        )
 
         matched_key: str | None = None
         matched_lp: str | None = None
 
         if catalog is not None:
-            # 1. Exact channel key
-            if catalog.get(raw_text) is not None:
-                matched_key = raw_text
-            elif catalog.get(base_name) is not None:
-                matched_key = base_name
-            # 2. Label match
-            elif raw_low in label_index:
-                matched_key = label_index[raw_low]
-            elif clean_low in label_index:
-                matched_key = label_index[clean_low]
-            elif base_low in label_index:
-                matched_key = label_index[base_low]
+            def _accept_catalog_key(cand: str | None) -> str | None:
+                if not cand:
+                    return None
+                c_spec = catalog.get(cand)
+                if c_spec is None or not c_spec.numeric:
+                    return None
+                c_unit = c_spec.base_unit or c_spec.unit
+                if not _units_compatible(src_unit, c_unit):
+                    return None
+                return cand
+
+            # 1. Exact numeric channel key
+            matched_key = _accept_catalog_key(raw_text) or _accept_catalog_key(base_name)
+            # 2. Label match (including stripping trailing "(raw)" qualifier)
+            if matched_key is None:
+                for lbl_cand in (raw_low, clean_low, base_low, no_raw_low):
+                    if lbl_cand and lbl_cand in label_index:
+                        matched_key = _accept_catalog_key(label_index[lbl_cand])
+                        if matched_key is not None:
+                            break
             # 3. Direct logparam header (e.g. "P8" or "P2")
-            else:
+            if matched_key is None:
                 lp_direct = catalog.resolve_logparam(base_name)
                 if lp_direct is not None:
-                    matched_key = lp_direct
-                    matched_lp = base_name.strip().upper()
+                    accepted = _accept_catalog_key(lp_direct)
+                    if accepted is not None:
+                        matched_key = accepted
+                        matched_lp = base_name.strip().upper()
 
         # 4. Canonical RomRaider alias lookup
         alias = ROMRAIDER_CSV_ALIASES.get(base_low) or ROMRAIDER_CSV_ALIASES.get(raw_low)
@@ -316,16 +381,27 @@ def map_csv_columns_to_catalog(
             if matched_lp is None and alias_lp is not None:
                 matched_lp = alias_lp
             if matched_key is None:
+                unit_conflict = False
                 if catalog is not None:
                     for ck in cand_keys:
-                        if catalog.get(ck) is not None:
+                        c_spec = catalog.get(ck)
+                        if c_spec is None:
+                            continue
+                        if c_spec.numeric and _units_compatible(
+                            src_unit, c_spec.base_unit or c_spec.unit
+                        ):
                             matched_key = ck
                             break
+                        unit_conflict = True
                     if matched_key is None and alias_lp is not None:
                         lp_resolved = catalog.resolve_logparam(alias_lp)
                         if lp_resolved is not None:
-                            matched_key = lp_resolved
-                if matched_key is None:
+                            c_spec = catalog.get(lp_resolved)
+                            if c_spec is not None and c_spec.numeric and _units_compatible(
+                                src_unit, c_spec.base_unit or c_spec.unit
+                            ):
+                                matched_key = lp_resolved
+                if matched_key is None and not unit_conflict:
                     matched_key = cand_keys[0]
 
         # Avoid duplicate target keys across two CSV columns.
@@ -424,19 +500,43 @@ def parse_csv_log(
     if progress is not None:
         progress.report("reading", p_lo, f"Reading CSV {file_path.name}...", force=True)
 
-    # Read header row (skipping leading empty or '#' comment lines).
-    with file_path.open("r", encoding="utf-8-sig", newline="") as handle:
-        header_line = ""
-        for raw_line in handle:
-            stripped = raw_line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            header_line = raw_line
+    # Read header row + first data line (UTF-8-SIG with CP1252 fallback for degree signs).
+    text_encoding = "utf-8-sig"
+    header_line = ""
+    first_data_line: str | None = None
+    for enc in ("utf-8-sig", "cp1252"):
+        try:
+            with file_path.open("r", encoding=enc, newline="") as handle:
+                header_line = ""
+                first_data_line = None
+                for raw_line in handle:
+                    stripped = raw_line.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    if not header_line:
+                        header_line = raw_line
+                    else:
+                        first_data_line = raw_line
+                        break
+                # Validate full file decodability under utf-8-sig before committing to it.
+                if enc == "utf-8-sig":
+                    for _ in handle:
+                        pass
+            text_encoding = enc
             break
-        if not header_line:
-            raise LogFormatError(f"{file_path.name} contains no CSV header row")
+        except UnicodeDecodeError:
+            if enc == "cp1252":
+                raise LogFormatError(f"{file_path.name} is not valid UTF-8 or CP1252 text")
+            continue
+    if not header_line:
+        raise LogFormatError(f"{file_path.name} contains no CSV header row")
 
-    eff_delim = delimiter if delimiter in SUPPORTED_CSV_DELIMITERS else detect_csv_delimiter(header_line)
+    eff_delim = (
+        delimiter
+        if delimiter in SUPPORTED_CSV_DELIMITERS
+        else detect_csv_delimiter(header_line, next_line=first_data_line)
+    )
+    allow_comma_decimal = eff_delim in (";", "\t")
 
     times = array("d")
     columns: dict[str, array] = {}
@@ -444,7 +544,7 @@ def parse_csv_log(
     first_raw_time: float | None = None
     last_time = -math.inf
 
-    with file_path.open("r", encoding="utf-8-sig", newline="") as handle:
+    with file_path.open("r", encoding=text_encoding, newline="") as handle:
         reader = csv.reader(handle, delimiter=eff_delim)
         headers: list[str] = []
         for row in reader:
@@ -496,12 +596,8 @@ def parse_csv_log(
                 skipped_rows += 1
                 continue
             t_txt = row[time_col_idx].strip()
-            try:
-                t_raw = float(t_txt)
-            except ValueError:
-                skipped_rows += 1
-                continue
-            if not math.isfinite(t_raw):
+            t_raw = _parse_csv_float(t_txt, allow_comma_decimal=allow_comma_decimal)
+            if t_raw is None:
                 skipped_rows += 1
                 continue
             t_sec = t_raw * time_scale
@@ -527,16 +623,12 @@ def parse_csv_log(
                     continue
                 low_c = cell.lower()
                 if low_c in ("on", "true", "yes"):
-                    val = 1.0
+                    val: float | None = 1.0
                 elif low_c in ("off", "false", "no"):
                     val = 0.0
                 else:
-                    try:
-                        val = float(cell)
-                    except ValueError:
-                        arr.append(nan)
-                        continue
-                if not math.isfinite(val):
+                    val = _parse_csv_float(cell, allow_comma_decimal=allow_comma_decimal)
+                if val is None:
                     arr.append(nan)
                     continue
                 if conv is not None:
@@ -632,6 +724,7 @@ class CsvLogRecorder:
             headers.append(hdr)
             self._columns.append((key, hdr, digits, conv))
 
+        self._markers: list[tuple[float, str]] = []
         self.output.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(
             prefix=f".{self.output.name}.",
@@ -639,12 +732,23 @@ class CsvLogRecorder:
             dir=self.output.parent,
         )
         self._tmp_path = Path(tmp_name)
+        self._fh = None
         try:
             self._fh = os.fdopen(fd, "w", encoding="utf-8", newline="")
             self._writer = csv.writer(self._fh, delimiter=self.delimiter, lineterminator="\n")
             self._writer.writerow(headers)
             self._fh.flush()
         except Exception:
+            if self._fh is not None:
+                try:
+                    self._fh.close()
+                except OSError:
+                    pass
+            else:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
                 self._tmp_path.unlink(missing_ok=True)
             except OSError:
@@ -685,8 +789,21 @@ class CsvLogRecorder:
         """Controller-compatible hook: append one snapshot from ``DashboardModel``."""
         self.write_row(elapsed, model.numeric_values())
 
+    def append_marker(self, label: str, elapsed: float) -> None:
+        """Record a manual marker timestamp to be saved in the companion sidecar."""
+        with self._lock:
+            if self._closed:
+                raise LogFormatError("cannot append marker to a closed CsvLogRecorder")
+            t_val = max(0.0, float(elapsed)) if math.isfinite(elapsed) else self._last_elapsed
+            self._markers.append((t_val, str(label or "").strip() or "Marker"))
+
+    @property
+    def markers(self) -> tuple[tuple[float, str], ...]:
+        with self._lock:
+            return tuple(self._markers)
+
     def close(self) -> CsvRecordingSummary:
-        """Flush, fsync, and atomically publish the CSV file."""
+        """Flush, fsync, and atomically publish the CSV file (discards 0-row captures)."""
         with self._lock:
             if self._closed:
                 return CsvRecordingSummary(
@@ -701,20 +818,45 @@ class CsvLogRecorder:
             try:
                 self._fh.flush()
                 os.fsync(self._fh.fileno())
-            finally:
-                self._fh.close()
-            try:
-                if self.force:
-                    os.replace(self._tmp_path, self.output)
-                else:
-                    os.link(self._tmp_path, self.output)
-                    self._tmp_path.unlink()
-            except Exception:
+            except Exception as exc:
+                self.close_error = exc
+                try:
+                    self._fh.close()
+                except OSError:
+                    pass
                 try:
                     self._tmp_path.unlink(missing_ok=True)
                 except OSError:
                     pass
                 raise
+            self._fh.close()
+            if self._records == 0:
+                try:
+                    self._tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return CsvRecordingSummary(
+                    output=self.output,
+                    records=0,
+                    columns=len(self._columns),
+                    duration_s=0.0,
+                    delimiter=self.delimiter,
+                    unit_system=self.unit_system,
+                )
+            if self.force:
+                os.replace(self._tmp_path, self.output)
+            else:
+                try:
+                    os.link(self._tmp_path, self.output)
+                    self._tmp_path.unlink(missing_ok=True)
+                except FileExistsError:
+                    # Keep the recorded temporary file on disk rather than destroying user data.
+                    raise
+                except OSError:
+                    # Filesystems without hardlink support (FAT32/exFAT/SMB): fall back safely.
+                    if self.output.exists():
+                        raise FileExistsError(f"CSV recording already exists: {self.output}")
+                    os.replace(self._tmp_path, self.output)
             return CsvRecordingSummary(
                 output=self.output,
                 records=self._records,

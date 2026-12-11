@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import math
 from typing import Callable
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -127,6 +130,7 @@ class EcuToolsDialog(QDialog):
         close_box.rejected.connect(self.reject)
         root.addWidget(close_box)
 
+        self.session_combo.currentIndexChanged.connect(self._on_session_changed)
         self._sync_controls()
 
     def _populate_sessions(self) -> None:
@@ -151,15 +155,47 @@ class EcuToolsDialog(QDialog):
     def _provider(self) -> EcuToolsProvider:
         return EcuToolsProvider(self.current_session())
 
+    @contextmanager
+    def _busy(self):
+        self.info_btn.setEnabled(False)
+        self.ltv_btn.setEnabled(False)
+        self.reset_btn.setEnabled(False)
+        app = QApplication.instance()
+        if app is not None:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            yield
+        finally:
+            if app is not None:
+                QApplication.restoreOverrideCursor()
+            self._sync_controls()
+
+    def _on_session_changed(self) -> None:
+        self.vin_label.setText("--")
+        self.cal_label.setText("--")
+        self.ecu_id_label.setText("--")
+        self.part_label.setText("--")
+        self._sync_controls()
+
     def _sync_controls(self) -> None:
         sess = self.current_session()
         has_sess = sess is not None
-        listen_only = bool(
-            has_sess and getattr(sess.connection.config, "listen_only", False)
-        )
-        self.info_btn.setEnabled(has_sess and not listen_only)
-        self.reset_btn.setEnabled(has_sess and not listen_only)
+        conn = getattr(sess, "connection", None) if has_sess else None
+        cfg = getattr(conn, "config", None) if conn is not None else None
+        listen_only = bool(getattr(cfg, "listen_only", True)) if has_sess else True
+        is_open = bool(getattr(sess, "is_open", False) and getattr(conn, "is_open", False)) if has_sess else False
+        can_tx = has_sess and is_open and not listen_only
+        self.info_btn.setEnabled(can_tx)
+        self.reset_btn.setEnabled(can_tx)
         self.ltv_btn.setEnabled(True)
+        if has_sess and not is_open:
+            self.status_label.setText("Selected diagnostic session is closed.")
+        elif has_sess and listen_only:
+            self.status_label.setText("Session is in listen-only mode; active ECU Info / Reset disabled (LTV reads live model).")
+        elif has_sess:
+            self.status_label.setText(f"Ready ({sess.protocol_id}).")
+        else:
+            self.status_label.setText("Ready (telemetry model read-only LTV).")
 
     def _ask_confirmation(self, title: str, message: str) -> bool:
         if self._confirm_fn is not None:
@@ -176,7 +212,8 @@ class EcuToolsDialog(QDialog):
     def read_ecu_info(self) -> None:
         prov = self._provider()
         try:
-            info = prov.read_ecu_info()
+            with self._busy():
+                info = prov.read_ecu_info()
         except Exception as exc:
             self.status_label.setText(f"Read ECU Info failed: {exc}")
             return
@@ -192,10 +229,11 @@ class EcuToolsDialog(QDialog):
     def refresh_ltv(self) -> LearningTableSnapshot | None:
         prov = self._provider()
         try:
-            snap = prov.read_learning_table_values(
-                ssm_profile=self._ssm_profile,
-                model=getattr(self.controller, "model", None),
-            )
+            with self._busy():
+                snap = prov.read_learning_table_values(
+                    ssm_profile=self._ssm_profile,
+                    model=getattr(self.controller, "model", None),
+                )
         except Exception as exc:
             self.status_label.setText(f"Refresh LTV failed: {exc}")
             return None
@@ -225,12 +263,16 @@ class EcuToolsDialog(QDialog):
             for r in range(n_rows):
                 for c in range(n_cols):
                     v = grid.values[r][c]
-                    item = QTableWidgetItem(f"{v:+.2f}")
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    if v < -0.5:
-                        item.setBackground(QColor(180, 40, 40, 120))
-                    elif v > 0.5:
-                        item.setBackground(QColor(34, 150, 70, 110))
+                    if not math.isfinite(v):
+                        item = QTableWidgetItem("--")
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    else:
+                        item = QTableWidgetItem(f"{v:+.2f}")
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                        if v < -0.5:
+                            item.setBackground(QColor(180, 40, 40, 120))
+                        elif v > 0.5:
+                            item.setBackground(QColor(34, 150, 70, 110))
                     self.grid_table.setItem(r, c, item)
         else:
             self.grid_table.setRowCount(0)
@@ -256,7 +298,8 @@ class EcuToolsDialog(QDialog):
             self.status_label.setText("ECU Reset cancelled by operator.")
             return False
         try:
-            detail = prov.reset_ecu(mode=mode, confirmed=True)
+            with self._busy():
+                detail = prov.reset_ecu(mode=mode, confirmed=True)
         except Exception as exc:
             self.status_label.setText(f"ECU Reset failed: {exc}")
             return False

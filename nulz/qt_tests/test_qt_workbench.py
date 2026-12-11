@@ -1018,12 +1018,14 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.app.processEvents()
 
     def test_step_0b3_dtc_manager_ecu_tools_and_road_dyno_widget(self) -> None:
+        from PySide6.QtWidgets import QFileDialog
         from tools.can_dashboard.protocols import Obd2Protocol
         from tools.can_dashboard.qt_ui.dialogs.dtc_manager_dialog import DtcManagerDialog
         from tools.can_dashboard.qt_ui.dialogs.ecu_tools_dialog import EcuToolsDialog
         from tools.can_dashboard.qt_ui.grid import WidgetRenderContext
         from tools.can_dashboard.qt_ui.widgets.road_dyno import RoadDynoWidgetCard
         from tools.can_dashboard.tests.test_protocols import _IsoTpLoopbackEcuConnection
+        from tools.can_dashboard.transport.base import TransportConfig
         from tools.can_dashboard.workspace import WidgetSpec
 
         cleared = [False]
@@ -1078,7 +1080,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertTrue(cleared[0])
                     dtc_dlg.deleteLater()
 
-                    # 2) ECU Tools: ECU Info, LTV refresh, cancel Reset, then confirm Reset.
+                    # 2) ECU Tools: ECU Info, LTV refresh (no duplicate trim rows), cancel/confirm Reset.
                     cleared[0] = False
                     allow[0] = False
                     ecu_dlg = EcuToolsDialog(
@@ -1091,6 +1093,11 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertEqual(ecu_dlg.vin_label.text(), "JN1CV61E08M123456")
                     ltv = ecu_dlg.refresh_ltv()
                     self.assertIsNotNone(ltv)
+                    trim_labels = [
+                        ecu_dlg.trims_table.item(r, 0).text()
+                        for r in range(ecu_dlg.trims_table.rowCount())
+                    ]
+                    self.assertEqual(len(trim_labels), len(set(trim_labels)))
                     self.assertFalse(ecu_dlg.execute_reset())
                     self.assertFalse(cleared[0])
                     allow[0] = True
@@ -1098,14 +1105,43 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertTrue(cleared[0])
                     ecu_dlg.deleteLater()
 
-                # 3) Road Dyno widget computes and renders a pull from live history + pins baseline.
+                # 2b) Switching session_combo updates button states and clears stale DTCs.
+                lo_conn = _IsoTpLoopbackEcuConnection(mock_obd)
+                lo_conn.config = TransportConfig(provider_id="mock", channel="loop0", listen_only=True)
+                lo_sess = Obd2Protocol().create_session(lo_conn)
+                tx_conn = _IsoTpLoopbackEcuConnection(mock_obd)
+                tx_sess = Obd2Protocol().create_session(tx_conn)
+                with lo_sess, tx_sess:
+                    win.controller.attach_protocol_session(lo_sess, session_id="lo", start_thread=False)
+                    win.controller.attach_protocol_session(tx_sess, session_id="tx", start_thread=False)
+                    sw_dlg = DtcManagerDialog(win.controller, parent=win)
+                    lo_idx = sw_dlg.session_combo.findData(lo_sess)
+                    tx_idx = sw_dlg.session_combo.findData(tx_sess)
+                    self.assertGreaterEqual(lo_idx, 0)
+                    self.assertGreaterEqual(tx_idx, 0)
+                    sw_dlg.session_combo.setCurrentIndex(lo_idx)
+                    self.assertFalse(sw_dlg.read_btn.isEnabled())
+                    self.assertFalse(sw_dlg.clear_btn.isEnabled())
+                    sw_dlg.session_combo.setCurrentIndex(tx_idx)
+                    self.assertTrue(sw_dlg.read_btn.isEnabled())
+                    sw_dlg.read_dtcs()
+                    self.assertEqual(sw_dlg.dtc_table.rowCount(), 1)
+                    sw_dlg.session_combo.setCurrentIndex(lo_idx)
+                    self.assertEqual(sw_dlg.dtc_table.rowCount(), 0)
+                    self.assertFalse(sw_dlg.clear_btn.isEnabled())
+                    sw_dlg.deleteLater()
+                    win.controller.detach_protocol_session("lo")
+                    win.controller.detach_protocol_session("tx")
+
+                # 3) Road Dyno widget computes and renders a pull, immediately redraws on Pin/Clear/Preset,
+                # and works when WidgetEditorDialog edits it without wiping options.
                 for i in range(15):
                     t_s = i * 0.15
                     rpm = 2500.0 + i * 300.0
                     spd = 45.0 + i * 6.5
                     win.controller.history.append(
                         t_s,
-                        {"rpm": rpm, "vehicle_speed_kmh": spd, "tps": 100.0},
+                        {"rpm": rpm, "vehicle_speed_kmh": spd, "absolute_throttle": 99.0},
                     )
                 spec = WidgetSpec(
                     id="w-dyno",
@@ -1119,6 +1155,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     options={"preset": "vq25hr_v36_5at"},
                 )
                 card = RoadDynoWidgetCard(spec, parent=win)
+                emitted_opts: list[dict] = []
+                card.options_updated.connect(lambda _wid, opts: emitted_opts.append(dict(opts)))
                 card.set_theme(win._theme)
                 card.resize(520, 320)
                 ctx = WidgetRenderContext(
@@ -1135,8 +1173,48 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertGreater(card.last_result.peak_hp, 50.0)
                 card._on_pin_baseline()
                 self.assertIs(card.baseline_result, card.last_result)
+                self.assertIs(card._canvas._baseline, card.last_result)
+                self.assertIn("(+0.0", card.summary_label.text())
+                z_idx = card.preset_combo.findData("vq37vhr_370z_6mt")
+                card.preset_combo.setCurrentIndex(z_idx)
+                self.assertTrue(emitted_opts and emitted_opts[-1].get("preset") == "vq37vhr_370z_6mt")
+                card._on_clear_baseline()
+                self.assertIsNone(card._canvas._baseline)
                 card.grab()
                 card.deleteLater()
+
+                # 4) WidgetEditorDialog preserves road_dyno options and clears ids.
+                from tools.can_dashboard.extensions import default_widget_registry
+                from tools.can_dashboard.qt_ui.dialogs.widget_editor import WidgetEditorDialog
+
+                ed = WidgetEditorDialog(
+                    widget=spec,
+                    catalog=win.controller.catalog,
+                    widget_registry=default_widget_registry(),
+                    colors={},
+                    theme=win._theme,
+                    parent=win,
+                )
+                self.assertEqual(ed.options_stack.currentIndex(), 7)
+                ed._on_save()
+                self.assertIsNotNone(ed.result_spec)
+                assert ed.result_spec is not None
+                self.assertEqual(ed.result_spec.type, "road_dyno")
+                self.assertEqual(ed.result_spec.ids, ())
+                self.assertEqual(ed.result_spec.options.get("preset"), "vq25hr_v36_5at")
+                ed.deleteLater()
+
+                # 5) Record CSV Log dialog resolves logs dir cleanly and mark_now works without crashing.
+                csv_target = Path(tmp) / "menu_rec.csv"
+                orig_get_save = QFileDialog.getSaveFileName
+                try:
+                    QFileDialog.getSaveFileName = staticmethod(lambda *a, **kw: (str(csv_target), "CSV Logs (*.csv)"))
+                    win.start_csv_recording_dialog()
+                finally:
+                    QFileDialog.getSaveFileName = orig_get_save
+                self.assertIsNotNone(win.controller.recorder)
+                win.mark_now()
+                win.controller.stop_recording()
             finally:
                 win.shutdown()
                 win.deleteLater()

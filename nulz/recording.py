@@ -398,7 +398,7 @@ def build_bindings(
                     digits=int(getattr(ch, "digits", 2)),
                 ),
                 p_key,
-                "protocol",
+                "external" if p_key.startswith("ext:") else "protocol",
             )
         )
     return tuple(bindings)

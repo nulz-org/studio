@@ -906,6 +906,7 @@ class CsvTimeline(Timeline):
             row,
             received,
             logparam_values=lp_vals,
+            decoded=True,
         )
 
     def observe(self, drive, index):
@@ -1249,7 +1250,15 @@ def _load_mlg(
         if source is None or source in {"date", "elapsed"}:
             continue
         column = columns.setdefault(source, array("f"))
-        kept_appends.append((position, column.append))
+        fld = fields[position]
+        scale = float(getattr(fld, "scale", 1.0))
+        transform = float(getattr(fld, "transform", 0.0))
+        is_extra = source in used_extra_keys
+        needs_scale = is_extra and (
+            (math.isfinite(scale) and scale != 1.0)
+            or (math.isfinite(transform) and transform != 0.0)
+        )
+        kept_appends.append((position, column.append, needs_scale, scale, transform))
     record = struct.Struct(
         ">" + "".join(mlvlg.FIELD_STRUCTS[field.field_type][1:] for field in fields)
     )
@@ -1360,8 +1369,12 @@ def _load_mlg(
         if times and t_val < times[-1]:
             t_val = times[-1]
         times_append(t_val)
-        for position, append_fn in kept_appends:
-            append_fn(values[position])
+        for position, append_fn, needs_scale, scale, transform in kept_appends:
+            raw_v = values[position]
+            if needs_scale and math.isfinite(raw_v):
+                append_fn((float(raw_v) + transform) * scale)
+            else:
+                append_fn(raw_v)
     if data_records == 0:
         raise mlvlg.MlvlgError(f"{path}: MLVLG contains no data records")
     timeline = RecordTimeline(path, times, columns, can_id, channel_defs=extra_channel_defs)

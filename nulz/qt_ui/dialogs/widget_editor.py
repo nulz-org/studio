@@ -443,6 +443,42 @@ class WidgetEditorDialog(QDialog):
         self.options_stack.addWidget(note_page)
         self._rebuild_note_images()
 
+        # Page 7: Road Dyno vehicle preset
+        from tools.can_dashboard.road_dyno import VEHICLE_DYNO_PRESETS
+
+        dyno_page = QWidget()
+        dbox = QVBoxLayout(dyno_page)
+        dbox.setContentsMargins(0, 4, 0, 4)
+        dbox.setSpacing(6)
+        drow = QHBoxLayout()
+        drow.addWidget(QLabel("Vehicle Preset"))
+        self.dyno_preset_combo = QComboBox(dyno_page)
+        self._dyno_initial_preset = (
+            str(widget.options.get("preset", "") or "").strip().lower()
+            if (widget is not None and widget.type == "road_dyno")
+            else ""
+        )
+        self._dyno_initial_options = (
+            dict(widget.options)
+            if (widget is not None and widget.type == "road_dyno")
+            else {}
+        )
+        for pkey, prof in VEHICLE_DYNO_PRESETS.items():
+            self.dyno_preset_combo.addItem(prof.name, pkey)
+        if self._dyno_initial_preset:
+            d_idx = self.dyno_preset_combo.findData(self._dyno_initial_preset)
+            if d_idx >= 0:
+                self.dyno_preset_combo.setCurrentIndex(d_idx)
+        drow.addWidget(self.dyno_preset_combo, 1)
+        dbox.addLayout(drow)
+        dyno_hint = QLabel(
+            "Computes smoothed wheel HP/kW and Torque vs RPM from WOT pulls (live or replay)."
+        )
+        dyno_hint.setProperty("role", "muted")
+        dyno_hint.setWordWrap(True)
+        dbox.addWidget(dyno_hint)
+        self.options_stack.addWidget(dyno_page)
+
     def _rebuild_note_images(self) -> None:
         self.note_images_list.clear()
         for entry in self._note_images:
@@ -575,6 +611,7 @@ class WidgetEditorDialog(QDialog):
             "rom2d": 5,
             "romparams": 5,
             "note": 6,
+            "road_dyno": 7,
         }
         page_idx = page_map.get(wtype, 0)
         self.options_stack.setCurrentIndex(page_idx)
@@ -868,6 +905,22 @@ class WidgetEditorDialog(QDialog):
                 "markdown": self.note_markdown_edit.toPlainText(),
                 "images": [dict(im) for im in self._note_images],
             }
+        elif wtype == "road_dyno":
+            from tools.can_dashboard.road_dyno import VEHICLE_DYNO_PRESETS
+
+            chosen_preset = str(self.dyno_preset_combo.currentData() or "").strip().lower()
+            if (
+                self._editing is not None
+                and self._editing.type == "road_dyno"
+                and chosen_preset == self._dyno_initial_preset
+                and self._dyno_initial_options
+            ):
+                options = dict(self._dyno_initial_options)
+            elif chosen_preset in VEHICLE_DYNO_PRESETS:
+                options = dict(VEHICLE_DYNO_PRESETS[chosen_preset].to_dict())
+                options["preset"] = chosen_preset
+            elif self._dyno_initial_options:
+                options = dict(self._dyno_initial_options)
 
         self.action_taken = "save"
 
@@ -884,7 +937,7 @@ class WidgetEditorDialog(QDialog):
             id=wid,
             type=wtype,
             title=title,
-            ids=() if wtype in ("timers", "note") else tuple(self._selected_ids),
+            ids=() if wtype in ("timers", "note", "road_dyno") else tuple(self._selected_ids),
             x=x,
             y=y,
             w=w,

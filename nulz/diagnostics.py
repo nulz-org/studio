@@ -11,7 +11,7 @@ Provides:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import math
 from typing import Any, Mapping, Sequence
 
@@ -25,11 +25,7 @@ from tools.can_dashboard.protocols.base import (
 from tools.can_dashboard.protocols.logger_xml import LoggerXmlDefinition
 from tools.can_dashboard.protocols.obd2 import Obd2Session
 from tools.can_dashboard.protocols.ssm import SsmSession
-from tools.can_dashboard.protocols.uds import (
-    NISSAN_WORK_SUPPORT_APPLY,
-    NISSAN_WORK_SUPPORT_FINISH,
-    UdsSession,
-)
+from tools.can_dashboard.protocols.uds import UdsSession
 
 
 class ConfirmationRequiredError(ProtocolError):
@@ -148,8 +144,15 @@ class DtcDescriptionCatalog:
         if logger_def is not None:
             for dtc in logger_def.dtcodes:
                 code = dtc.dtc_code.strip().upper()
-                desc = dtc.description.strip() or dtc.name.strip()
-                if code and desc:
+                if not code:
+                    continue
+                desc = dtc.description.strip()
+                if not desc:
+                    name_text = dtc.name.strip()
+                    if name_text.upper().startswith(code):
+                        name_text = name_text[len(code) :].strip(" -:")
+                    desc = name_text
+                if desc:
                     self._table[code] = desc
         if rom_session is not None:
             try:
@@ -179,18 +182,27 @@ class DtcDescriptionCatalog:
             return fallback
         if norm in self._table:
             return self._table[norm]
-        base = norm.split("-", 1)[0]
+        base, sep, raw_ftb = norm.partition("-")
+        ftb = raw_ftb if (sep and len(raw_ftb) == 2 and all(c in "0123456789ABCDEF" for c in raw_ftb)) else ""
+        ftb_suffix = f" (FTB 0x{ftb})" if ftb else ""
         if base in self._table:
-            ftb = norm.split("-", 1)[1] if "-" in norm else ""
-            return f"{self._table[base]} (FTB 0x{ftb})" if ftb else self._table[base]
+            return f"{self._table[base]}{ftb_suffix}"
         if fallback.strip():
-            return fallback.strip()
-        if len(base) == 5 and base[0] in _SYSTEM_PREFIX:
+            return f"{fallback.strip()}{ftb_suffix}"
+        if (
+            len(base) == 5
+            and base[0] in _SYSTEM_PREFIX
+            and base[1] in "0123"
+            and all(c in "0123456789ABCDEF" for c in base[2:])
+        ):
             sys_name = _SYSTEM_PREFIX[base[0]]
-            scope = "SAE Standard" if base[1] in ("0", "2") else "Manufacturer Specific"
+            if base[0] == "P":
+                scope = "SAE Standard" if base[1] in ("0", "2") else "Manufacturer Specific"
+            else:
+                scope = "SAE Standard" if base[1] in ("0", "3") else "Manufacturer Specific"
             if base[0] == "P" and base[2] in _POWERTRAIN_SUBSYSTEM:
-                return f"{sys_name} ({scope}) - {_POWERTRAIN_SUBSYSTEM[base[2]]}"
-            return f"{sys_name} ({scope})"
+                return f"{sys_name} ({scope}) - {_POWERTRAIN_SUBSYSTEM[base[2]]}{ftb_suffix}"
+            return f"{sys_name} ({scope}){ftb_suffix}"
         return "Diagnostic Trouble Code"
 
 
@@ -214,6 +226,31 @@ class FreezeFrameSnapshot:
     note: str = ""
 
 
+def _session_is_listen_only(session: Any) -> bool:
+    """Fail-closed listen-only check for diagnostic protocol sessions."""
+    if session is None:
+        return True
+    conn = getattr(session, "connection", None)
+    if conn is None:
+        return True
+    cfg = getattr(conn, "config", None)
+    if cfg is None:
+        return True
+    return bool(getattr(cfg, "listen_only", True))
+
+
+def _require_open_tx_session(session: Any, action: str) -> None:
+    if session is None:
+        raise ProtocolError(f"No active diagnostic protocol session for {action}")
+    if not getattr(session, "is_open", False):
+        raise ProtocolError(f"Cannot {action}: protocol session is closed")
+    conn = getattr(session, "connection", None)
+    if conn is None or not getattr(conn, "is_open", False):
+        raise ProtocolError(f"Cannot {action}: transport connection is not open")
+    if _session_is_listen_only(session):
+        raise ProtocolError(f"Cannot {action} while transport is in listen-only mode")
+
+
 class DiagnosticsProvider:
     """Protocol-agnostic DTC read, Freeze Frame read, and operator-confirmed Clear DTC."""
 
@@ -234,7 +271,7 @@ class DiagnosticsProvider:
 
     @property
     def is_listen_only(self) -> bool:
-        return bool(getattr(self.session.connection.config, "listen_only", False))
+        return _session_is_listen_only(self.session)
 
     def read_dtcs(
         self,
@@ -270,13 +307,14 @@ class DiagnosticsProvider:
         self,
         *,
         dtc_entry: DtcEntry | None = None,
-        frame_number: int = 0,
+        frame_number: int | None = None,
         timeout_s: float = 1.0,
     ) -> FreezeFrameSnapshot:
         """Read Freeze Frame data for supported protocols (OBD-II Mode 02 / UDS 0x19 0x04 / KWP 0x12)."""
         if isinstance(self.session, Obd2Session):
+            eff_frame = 0 if frame_number is None else int(frame_number)
             ff_dtc, data = self.session.read_freeze_frame(
-                frame_number=frame_number,
+                frame_number=eff_frame,
                 timeout_s=timeout_s,
             )
             fields = tuple(
@@ -295,10 +333,17 @@ class DiagnosticsProvider:
                     protocol_id=self.protocol_id,
                     note="Select a DTC row to query UDS / KWP freeze frame data",
                 )
+            rec_num = 0xFF if frame_number is None else int(frame_number)
+            is_16bit = (
+                self.session.profile == "nissan_ncs"
+                and "-" not in (dtc_entry.code or "")
+                and 0 <= int(dtc_entry.raw_code) <= 0xFFFF
+            )
             try:
                 raw = self.session.read_dtc_freeze_frame(
                     dtc_entry.raw_code,
-                    record_number=0xFF if frame_number == 0 else frame_number,
+                    record_number=rec_num,
+                    is_16bit_dtc=is_16bit,
                     timeout_s=timeout_s,
                 )
             except NegativeResponseError as exc:
@@ -326,12 +371,11 @@ class DiagnosticsProvider:
         timeout_s: float = 2.0,
     ) -> bool:
         """Clear ECU DTCs. Requires explicit ``confirmed=True`` and active TX (not listen-only)."""
-        if not confirmed:
+        if confirmed is not True:
             raise ConfirmationRequiredError(
                 "Clearing DTCs requires explicit operator confirmation (confirmed=True)"
             )
-        if self.is_listen_only:
-            raise ProtocolError("Cannot clear DTCs while transport is in listen-only mode")
+        _require_open_tx_session(self.session, "clear DTCs")
         return self.session.clear_dtcs(timeout_s=timeout_s)
 
 
@@ -405,9 +449,7 @@ class EcuToolsProvider:
 
     @property
     def is_listen_only(self) -> bool:
-        if self.session is None:
-            return True
-        return bool(getattr(self.session.connection.config, "listen_only", False))
+        return _session_is_listen_only(self.session)
 
     def read_ecu_info(self, *, timeout_s: float = 1.0) -> EcuInfo:
         if self.session is None:
@@ -425,18 +467,15 @@ class EcuToolsProvider:
 
         Supported ``mode`` values:
         - ``"learned"``: Reset learned fuel trims / IAM / DTCs (SSM 0xB8 0x60=0x40,
-          OBD-II Mode 04, UDS 0x14 + soft reset, Nissan NCS Work Support / 0x14).
+          OBD-II Mode 04, UDS/NCS 0x14).
         - ``"hard"``: UDS 0x11 0x01 Hard Reset (or SSM 0xB8 reset).
         - ``"soft"``: UDS 0x11 0x03 Soft Reset (or SSM 0xB8 reset).
         """
-        if not confirmed:
+        if confirmed is not True:
             raise ConfirmationRequiredError(
                 "ECU Reset / Learned Value Reset requires explicit operator confirmation (confirmed=True)"
             )
-        if self.session is None:
-            raise ProtocolError("No active diagnostic protocol session")
-        if self.is_listen_only:
-            raise ProtocolError("Cannot reset ECU while transport is in listen-only mode")
+        _require_open_tx_session(self.session, "reset ECU")
 
         norm_mode = (mode or "learned").strip().lower()
         if norm_mode not in ("learned", "hard", "soft"):
@@ -453,16 +492,9 @@ class EcuToolsProvider:
             if norm_mode == "soft":
                 self.session.ecu_reset(0x03, timeout_s=timeout_s)
                 return "UDS Soft Reset (0x11 0x03) completed"
-            # Learned value reset: Nissan NCS uses Work Support 0x3B (or falls back to 0x14).
-            if self.session.profile == "nissan_ncs":
-                try:
-                    self.session.nissan_work_support(NISSAN_WORK_SUPPORT_APPLY, timeout_s=timeout_s)
-                    self.session.nissan_work_support(NISSAN_WORK_SUPPORT_FINISH, timeout_s=timeout_s)
-                    return "Nissan NCS Self-Learning Reset (0x3B) completed"
-                except NegativeResponseError:
-                    self.session.clear_dtcs(timeout_s=timeout_s)
-                    return "Nissan NCS Clear Diagnostics / Learned Reset (0x14) completed"
             self.session.clear_dtcs(timeout_s=timeout_s)
+            if self.session.profile == "nissan_ncs":
+                return "Nissan NCS Clear Diagnostics / Learned Reset (0x14) completed"
             return "UDS Clear Diagnostic / Learned Values (0x14) completed"
 
         if isinstance(self.session, Obd2Session):
@@ -473,6 +505,10 @@ class EcuToolsProvider:
             self.session.clear_dtcs(timeout_s=timeout_s)
             return "OBD-II Mode 04 Learned Fuel Trim & DTC Reset completed"
 
+        if norm_mode in ("hard", "soft"):
+            raise ProtocolError(
+                f"Protocol {self.session.protocol_id!r} does not support {norm_mode!r} ECU reset"
+            )
         self.session.clear_dtcs(timeout_s=timeout_s)
         return f"{self.session.protocol_id} learned reset completed"
 
@@ -484,6 +520,8 @@ class EcuToolsProvider:
         timeout_s: float = 1.0,
     ) -> LearningTableSnapshot:
         """Read Learning Table Values (A/F trims & knock learning grid) from session or model."""
+        if self.session is not None and self.is_listen_only and model is not None:
+            return self.from_model(model)
         if isinstance(self.session, SsmSession):
             return self._read_ssm_ltv(self.session, ssm_profile=ssm_profile, timeout_s=timeout_s)
         if isinstance(self.session, UdsSession):
@@ -504,118 +542,162 @@ class EcuToolsProvider:
         ssm_profile: SsmLtvProfile | None = None,
         timeout_s: float = 1.0,
     ) -> LearningTableSnapshot:
+        from tools.can_dashboard.protocols.logger_xml import (
+            _STORAGE_WIDTHS,
+            decode_logger_raw_bytes,
+        )
+
         ecu_id = session.ecu_id
         summary: list[LtvField] = []
         af_bands: list[LtvBand] = []
         knock_grid: LtvGrid | None = None
+        notes: list[str] = []
 
-        if ssm_profile is not None:
-            if ssm_profile.af_band_addresses:
-                addrs = [addr for _lbl, _rng, addr in ssm_profile.af_band_addresses]
-                raw = session.read_addresses(addrs, timeout_s=timeout_s)
-                for idx, (lbl, rng, _addr) in enumerate(ssm_profile.af_band_addresses):
-                    val = float(raw[idx]) * ssm_profile.af_scale + ssm_profile.af_offset
-                    af_bands.append(LtvBand(band_label=lbl, range_label=rng, value=val, unit="%"))
-            if (
-                ssm_profile.flkc_address is not None
-                and ssm_profile.flkc_rows > 0
-                and ssm_profile.flkc_cols > 0
-            ):
-                elem_bytes = 4 if ssm_profile.flkc_storage_type == "float" else (
-                    2 if "16" in ssm_profile.flkc_storage_type else 1
-                )
-                total_cells = ssm_profile.flkc_rows * ssm_profile.flkc_cols
-                raw_block = session.read_block(
-                    ssm_profile.flkc_address,
-                    total_cells * elem_bytes,
-                    timeout_s=timeout_s,
-                )
-                from tools.can_dashboard.protocols.logger_xml import decode_logger_raw_bytes
-
-                matrix: list[tuple[float, ...]] = []
-                for r in range(ssm_profile.flkc_rows):
-                    row_vals: list[float] = []
-                    for c in range(ssm_profile.flkc_cols):
-                        off = (r * ssm_profile.flkc_cols + c) * elem_bytes
-                        chunk = raw_block[off : off + elem_bytes]
-                        raw_v = decode_logger_raw_bytes(
-                            chunk,
-                            storage_type=ssm_profile.flkc_storage_type,
-                            endian="big",
+        with session._lock:
+            if ssm_profile is not None:
+                if ssm_profile.af_band_addresses:
+                    addrs = [addr for _lbl, _rng, addr in ssm_profile.af_band_addresses]
+                    raw = session.read_addresses(addrs, timeout_s=timeout_s)
+                    for idx, (lbl, rng, _addr) in enumerate(ssm_profile.af_band_addresses):
+                        val = float(raw[idx]) * ssm_profile.af_scale + ssm_profile.af_offset
+                        if math.isfinite(val):
+                            af_bands.append(LtvBand(band_label=lbl, range_label=rng, value=val, unit="%"))
+                if (
+                    ssm_profile.flkc_address is not None
+                    and ssm_profile.flkc_rows > 0
+                    and ssm_profile.flkc_cols > 0
+                ):
+                    st = (ssm_profile.flkc_storage_type or "int8").strip().lower()
+                    if st != "float":
+                        if ssm_profile.flkc_signed and st.startswith("uint"):
+                            st = "int" + st[4:]
+                        elif not ssm_profile.flkc_signed and st.startswith("int"):
+                            st = "u" + st
+                    if st not in _STORAGE_WIDTHS:
+                        raise ValueError(f"unsupported SSM FLKC storage_type {ssm_profile.flkc_storage_type!r}")
+                    if (
+                        ssm_profile.flkc_x_breakpoints
+                        and len(ssm_profile.flkc_x_breakpoints) != ssm_profile.flkc_cols
+                    ):
+                        raise ValueError(
+                            f"flkc_x_breakpoints length ({len(ssm_profile.flkc_x_breakpoints)}) "
+                            f"does not match flkc_cols ({ssm_profile.flkc_cols})"
                         )
-                        row_vals.append(raw_v * ssm_profile.flkc_scale)
-                    matrix.append(tuple(row_vals))
-                x_bp = ssm_profile.flkc_x_breakpoints or tuple(float(i) for i in range(ssm_profile.flkc_cols))
-                y_bp = ssm_profile.flkc_y_breakpoints or tuple(float(i) for i in range(ssm_profile.flkc_rows))
-                knock_grid = LtvGrid(
-                    title="Fine Learning Knock Correction (FLKC)",
-                    unit="deg",
-                    x_label="Engine Load",
-                    y_label="Engine Speed (RPM)",
-                    x_breakpoints=tuple(x_bp),
-                    y_breakpoints=tuple(y_bp),
-                    values=tuple(matrix),
-                )
+                    if (
+                        ssm_profile.flkc_y_breakpoints
+                        and len(ssm_profile.flkc_y_breakpoints) != ssm_profile.flkc_rows
+                    ):
+                        raise ValueError(
+                            f"flkc_y_breakpoints length ({len(ssm_profile.flkc_y_breakpoints)}) "
+                            f"does not match flkc_rows ({ssm_profile.flkc_rows})"
+                        )
+                    elem_bytes = _STORAGE_WIDTHS[st]
+                    total_cells = ssm_profile.flkc_rows * ssm_profile.flkc_cols
+                    raw_block = session.read_block(
+                        ssm_profile.flkc_address,
+                        total_cells * elem_bytes,
+                        timeout_s=timeout_s,
+                    )
 
-        # Also include live-polled A/F trim & IAM parameters if defined in logger.xml.
-        if session.logger_def is not None:
-            avail = session.available_parameters()
-            interesting = [
-                p for p in avail
-                if p.logparam in ("P3", "P4", "P5", "P6", "P10", "P17")
-                or any(tok in p.label.lower() for tok in ("learning", "correction", "iam", "knock", "trim"))
-            ][:8]
-            if interesting:
-                prev_sel = list(session._selected_keys)
-                try:
-                    session.select_parameters([p.key for p in interesting])
-                    sample = session.poll_once(timeout_s=timeout_s)
-                    for p in interesting:
-                        if p.key in sample.values:
-                            summary.append(
-                                LtvField(label=p.label, value=sample.values[p.key], unit=p.unit, digits=p.digits)
+                    matrix: list[tuple[float, ...]] = []
+                    for r in range(ssm_profile.flkc_rows):
+                        row_vals: list[float] = []
+                        for c in range(ssm_profile.flkc_cols):
+                            off = (r * ssm_profile.flkc_cols + c) * elem_bytes
+                            chunk = raw_block[off : off + elem_bytes]
+                            raw_v = decode_logger_raw_bytes(
+                                chunk,
+                                storage_type=st,
+                                endian="big",
                             )
-                finally:
-                    session.select_parameters(prev_sel)
+                            scaled = float(raw_v) * ssm_profile.flkc_scale
+                            row_vals.append(scaled if math.isfinite(scaled) else math.nan)
+                        matrix.append(tuple(row_vals))
+                    x_bp = ssm_profile.flkc_x_breakpoints or tuple(float(i) for i in range(ssm_profile.flkc_cols))
+                    y_bp = ssm_profile.flkc_y_breakpoints or tuple(float(i) for i in range(ssm_profile.flkc_rows))
+                    knock_grid = LtvGrid(
+                        title="Fine Learning Knock Correction (FLKC)",
+                        unit="deg",
+                        x_label="Engine Load",
+                        y_label="Engine Speed (RPM)",
+                        x_breakpoints=tuple(x_bp),
+                        y_breakpoints=tuple(y_bp),
+                        values=tuple(matrix),
+                    )
 
+            # Also include live-polled A/F trim & IAM parameters if defined in logger.xml.
+            if session.logger_def is not None:
+                avail = session.available_parameters()
+                interesting = [
+                    p for p in avail
+                    if p.logparam in ("P3", "P4", "P5", "P6", "P10", "P17")
+                    or any(tok in p.label.lower() for tok in ("learning", "correction", "iam", "knock", "trim"))
+                ][:8]
+                if interesting:
+                    prev_sel = list(session._selected_keys)
+                    try:
+                        session.select_parameters([p.key for p in interesting])
+                        sample = session.poll_once(timeout_s=timeout_s)
+                        for p in interesting:
+                            v = sample.values.get(p.key)
+                            if v is not None and math.isfinite(v):
+                                summary.append(
+                                    LtvField(label=p.label, value=float(v), unit=p.unit, digits=p.digits)
+                                )
+                    except ProtocolError as exc:
+                        if af_bands or knock_grid is not None:
+                            notes.append(f"Optional live trim poll failed: {exc}")
+                        else:
+                            raise
+                    finally:
+                        session._selected_keys = prev_sel
+
+        note = "; ".join(notes)
+        if not note and not (summary or af_bands or knock_grid):
+            note = "No LTV parameters configured for this SSM2 ECU"
         return LearningTableSnapshot(
             protocol_id=session.protocol_id,
             ecu_id=ecu_id,
             summary_fields=tuple(summary),
             af_bands=tuple(af_bands),
             knock_grid=knock_grid,
-            note="" if (summary or af_bands or knock_grid) else "No LTV parameters configured for this SSM2 ECU",
+            note=note,
         )
 
     def _read_uds_ltv(self, session: UdsSession, *, timeout_s: float = 1.0) -> LearningTableSnapshot:
         avail = session.available_parameters()
-        target_keys = [
+        target_params = [
             p for p in avail
             if p.logparam in ("P2", "P3", "P4", "P5", "P6", "P8", "P10", "P17")
             or any(tok in p.label.lower() for tok in ("trim", "stft", "ltft", "alpha", "knock", "timing"))
         ]
         summary: list[LtvField] = []
-        af_bands: list[LtvBand] = []
-        if target_keys:
-            prev_sel = list(session._selected_keys)
-            try:
-                session.select_parameters([p.key for p in target_keys])
-                sample = session.poll_once(timeout_s=timeout_s)
-                for p in target_keys:
-                    if p.key not in sample.values:
+        with session._lock:
+            specs_map = getattr(session, "_specs_by_key", {})
+            for p in target_params:
+                pair = specs_map.get(p.key)
+                if pair is None:
+                    continue
+                sp = pair[0]
+                try:
+                    if sp.did is not None:
+                        body = session.read_data_by_identifier([sp.did], timeout_s=timeout_s)
+                        if len(body) < 2 + sp.length or int.from_bytes(body[:2], "big") != sp.did:
+                            continue
+                        val = float(sp.decode(body[2 : 2 + sp.length]))
+                    elif sp.ram_address is not None:
+                        raw = session.read_memory_by_address(sp.ram_address, sp.length, timeout_s=timeout_s)
+                        val = float(sp.decode(raw))
+                    else:
                         continue
-                    v = sample.values[p.key]
-                    summary.append(LtvField(label=p.label, value=v, unit=p.unit, digits=p.digits))
-                    if p.logparam in ("P3", "P4", "P5", "P6"):
-                        af_bands.append(
-                            LtvBand(band_label=p.logparam, range_label=p.label, value=v, unit=p.unit or "%")
-                        )
-            finally:
-                session.select_parameters(prev_sel)
+                except NegativeResponseError:
+                    continue
+                if math.isfinite(val):
+                    summary.append(LtvField(label=p.label, value=val, unit=p.unit, digits=p.digits))
         return LearningTableSnapshot(
             protocol_id=session.protocol_id,
             summary_fields=tuple(summary),
-            af_bands=tuple(af_bands),
+            af_bands=(),
             note="" if summary else "No fuel-trim or knock DIDs available on this UDS/NCS session",
         )
 
@@ -633,28 +715,23 @@ class EcuToolsProvider:
         avail = {p.key: p for p in session.available_parameters()}
         keys = [k for k in want if k in avail]
         summary: list[LtvField] = []
-        af_bands: list[LtvBand] = []
-        if keys:
-            prev_sel = list(session._selected_keys)
-            try:
-                session.select_parameters(keys)
-                sample = session.poll_once(timeout_s=timeout_s)
-                for k in keys:
-                    if k not in sample.values:
-                        continue
-                    p = avail[k]
-                    v = sample.values[k]
-                    summary.append(LtvField(label=p.label, value=v, unit=p.unit, digits=p.digits))
-                    if k in ("obd:stft_b1", "obd:ltft_b1", "obd:stft_b2", "obd:ltft_b2"):
-                        af_bands.append(
-                            LtvBand(band_label=p.logparam or k, range_label=p.label, value=v, unit="%")
-                        )
-            finally:
-                session.select_parameters(prev_sel)
+        with session._lock:
+            params_map = getattr(session, "_params_by_key", {})
+            for k in keys:
+                pair = params_map.get(k)
+                if pair is None:
+                    continue
+                sp, p = pair
+                try:
+                    val = float(session.read_pid(sp.pid, timeout_s=timeout_s))
+                except NegativeResponseError:
+                    continue
+                if math.isfinite(val):
+                    summary.append(LtvField(label=p.label, value=val, unit=p.unit, digits=p.digits))
         return LearningTableSnapshot(
             protocol_id=session.protocol_id,
             summary_fields=tuple(summary),
-            af_bands=tuple(af_bands),
+            af_bands=(),
             note="" if summary else "ECU returned no OBD-II trim parameters",
         )
 
@@ -675,16 +752,13 @@ class EcuToolsProvider:
             ("iat", "Intake Air Temperature", "degC", 1),
         )
         summary: list[LtvField] = []
-        af_bands: list[LtvBand] = []
         for key, label, unit, digits in candidates:
             val = nums.get(key)
             if val is not None and math.isfinite(val):
                 summary.append(LtvField(label=label, value=float(val), unit=unit, digits=digits))
-                if key in ("stft_b1", "ltft_b1", "stft_b2", "ltft_b2"):
-                    af_bands.append(LtvBand(band_label=key.upper(), range_label=label, value=float(val), unit=unit))
         return LearningTableSnapshot(
             protocol_id="live_model",
             summary_fields=tuple(summary),
-            af_bands=tuple(af_bands),
+            af_bands=(),
             note="Read from active live/replay telemetry model" if summary else "No learned trim values in telemetry",
         )

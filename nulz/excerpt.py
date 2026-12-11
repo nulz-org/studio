@@ -47,8 +47,10 @@ import sys
 import tempfile
 
 from tools.can_dashboard import channels as dashboard_channels
+from tools.can_dashboard import csv_log
 from tools.can_dashboard import events as dashboard_events
 from tools.can_dashboard import virtuals as dashboard_virtuals
+from tools.can_dashboard.replay import ReplayError
 from tools.logs import can_telemetry, mlvlg, peak_trc_audit
 
 
@@ -377,30 +379,33 @@ def _write_csv(
     *,
     virtuals=(),
     schema_path=None,
+    output_suffix: str = ".csv",
 ):
     effective_schema = (
         can_telemetry.DEFAULT_SCHEMA if schema_path is None else Path(schema_path)
     )
-    series = getattr(timeline, "series", None)
+    source_tl = timeline
+    series = getattr(source_tl, "series", None)
     if series is None:
         from tools.can_dashboard import replay as dashboard_replay
 
         loaded = dashboard_replay.load_timeline(
-            timeline.path,
-            getattr(timeline, "can_id", 0x6F0),
+            source_tl.path,
+            getattr(source_tl, "can_id", 0x6F0),
             schema_path=effective_schema,
         )
+        source_tl = loaded
         series = loaded.series
     if series is None or not len(series):
         return 0, 0.0, 0.0
 
     schema = can_telemetry.load_schema(effective_schema)
-    watch_session = getattr(timeline, "watch_session", None)
+    watch_session = getattr(source_tl, "watch_session", None)
     base_catalog = dashboard_channels.ChannelCatalog.from_schema(
         schema,
         watch_session=watch_session,
     )
-    extra_defs = getattr(timeline, "channel_defs", ())
+    extra_defs = getattr(source_tl, "channel_defs", ())
     if extra_defs:
         base_catalog = base_catalog.with_protocol_channels(extra_defs)
     engine = (
@@ -422,6 +427,7 @@ def _write_csv(
         return 0, 0.0, 0.0
 
     base = window.times[0] if origin is None else float(origin)
+    source_is_csv = getattr(source_tl, "kind", "") == "CSV"
     headers = ["time_s"]
     used_names = {"time_s"}
     digits_by_key: dict[str, int] = {}
@@ -429,14 +435,20 @@ def _write_csv(
         spec = catalog.get(key) if catalog is not None else None
         digits_by_key[key] = spec.digits if spec is not None else 3
         label = spec.label if spec is not None else key
-        if spec is not None and spec.unit and getattr(timeline, "kind", "") == "CSV":
+        if spec is not None and spec.unit and source_is_csv:
             label = f"{label} ({spec.unit})"
         if label in used_names:
             label = key
         used_names.add(label)
         headers.append(label)
 
-    delim = getattr(timeline, "delimiter", ",") if getattr(timeline, "kind", "") == "CSV" else ","
+    out_ext = (output_suffix or ".csv").lower()
+    if out_ext == ".tsv":
+        delim = "\t"
+    elif source_is_csv and getattr(source_tl, "delimiter", ",") in (",", ";"):
+        delim = getattr(source_tl, "delimiter", ",")
+    else:
+        delim = ","
     writer = csv.writer(stream, delimiter=delim, lineterminator="\n")
     writer.writerow(headers)
     for row_index, t in enumerate(window.times):
@@ -549,6 +561,7 @@ def save_excerpt(
                     origin,
                     virtuals=virtuals,
                     schema_path=schema_path,
+                    output_suffix=output.suffix.lower(),
                 )
             elif timeline.kind == "MLG":
                 records, duration, base_shift = _write_mlg(
@@ -567,14 +580,15 @@ def save_excerpt(
         if not is_csv:
             _validate(timeline.kind, temporary)
         os.replace(temporary, output)
-        if not is_csv:
-            _export_sidecar_if_present(timeline, start, stop, base_shift, output)
+        _export_sidecar_if_present(timeline, start, stop, base_shift, output)
     except (
         OSError,
         UnicodeError,
         struct.error,
         peak_trc_audit.TraceError,
         mlvlg.MlvlgError,
+        csv_log.LogFormatError,
+        ReplayError,
     ) as error:
         temporary.unlink(missing_ok=True)
         raise ExcerptError(str(error)) from error

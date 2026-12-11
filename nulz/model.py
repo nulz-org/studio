@@ -219,6 +219,7 @@ class SnapshotRecord:
     values: dict
     received_monotonic: float | None = None
     logparam_values: dict | None = None
+    decoded: bool = False
 
 
 FRAME_CLOCK_TOLERANCE_SECONDS = 1.0
@@ -455,6 +456,28 @@ class DashboardModel:
 
         fields = can_telemetry.schema_fields(self.decoder.schema)
         self._field_names = tuple(field["name"] for field in fields)
+        self._csv_meta_keys: frozenset[str] = frozenset(
+            set(_STOCK_FIELD_KEYS)
+            | {
+                "seq8",
+                "schema_verified",
+                "date",
+                "elapsed",
+                "stock_rpm",
+                "rpm",
+                "coolant",
+                "coolant_551_c",
+                "selected_map",
+                "vehicle_speed_kmh",
+                "gear_raw",
+                "tcm_gear",
+                "ascd_button_raw",
+                "dashboard_state_raw",
+            }
+        )
+        self._known_stock_or_meta: frozenset[str] = self._csv_meta_keys | frozenset(
+            self._field_names
+        )
         self._displays: dict[str, tuple[str, object]] = {}
         self._displays_by_raw: dict[str, tuple[str, object]] = {}
         self._raw_keys: dict[str, str] = {}
@@ -601,11 +624,30 @@ class DashboardModel:
         has_seq = _finite(seq)
         ext_updates: dict[str, float] = {}
         proto_updates: dict[str, float] = {}
-        known_stock_or_meta = (
-            set(self._field_names)
-            | set(_STOCK_FIELD_KEYS)
-            | {"seq8", "schema_verified", "date", "elapsed", "stock_rpm", "vehicle_speed_kmh", "gear_raw", "tcm_gear", "ascd_button_raw", "dashboard_state_raw"}
-        )
+        if record.decoded:
+            for k, v in values.items():
+                if not isinstance(k, str) or isinstance(v, bool):
+                    continue
+                if k.startswith("ext:"):
+                    if _finite(v) or (isinstance(v, float) and math.isnan(v)):
+                        ext_updates[k] = float(v)
+                elif k not in self._csv_meta_keys:
+                    if _finite(v) or (isinstance(v, float) and math.isnan(v)):
+                        proto_updates[k] = float(v)
+            if ext_updates:
+                self.update_external_values(ext_updates, now=now)
+            if proto_updates or record.logparam_values:
+                self.update_protocol_values(
+                    proto_updates,
+                    logparam_values=record.logparam_values,
+                    now=now,
+                )
+            self.recorded_groups += 1
+            self.last_snapshot_monotonic = now
+            self._snapshot_times.append(now)
+            _trim_window(self._snapshot_times, now)
+            return record
+
         for k, v in values.items():
             if not isinstance(k, str) or isinstance(v, bool):
                 continue
@@ -613,7 +655,7 @@ class DashboardModel:
                 if _finite(v) or (isinstance(v, float) and math.isnan(v)):
                     ext_updates[k] = float(v)
             elif k.startswith(("obd:", "uds:", "ncs:", "ssm:", "csv:", "mlg:")) or (
-                not has_seq and k not in known_stock_or_meta
+                not has_seq and k not in self._known_stock_or_meta
             ):
                 if _finite(v) or (isinstance(v, float) and math.isnan(v)):
                     proto_updates[k] = float(v)
@@ -1298,7 +1340,9 @@ class DashboardModel:
             return self.coolant_551_c if self.coolant_551_c is not None else default
         if key in DERIVED_KEYS:
             val = getattr(self, key, None)
-            return default if val is None else val
+            if val is not None:
+                return val
+            return self.protocol_values.get(key, default)
         if key.startswith("watch:"):
             wname = key[6:]
             if not self.schema_verified:

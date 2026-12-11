@@ -157,6 +157,7 @@ class _ControllerReplayMixin:
         self._loop_start_cache = None
         extra_defs = tuple(getattr(timeline, "channel_defs", ()) or ())
         self._replay_channel_defs = {ch.key: ch for ch in extra_defs}
+        self._replay_logparam_aliases = dict(getattr(timeline, "logparam_to_key", {}) or {})
         self._rebuild_protocol_channel_defs()
         self._rebuild_external_runtime()
         timeline.ensure_timer_ranges(self._timer_ranges)

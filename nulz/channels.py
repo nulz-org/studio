@@ -476,6 +476,7 @@ class ChannelCatalog:
         channels: Iterable[ChannelSpec],
         *,
         config_labels: Mapping[int, str] | None = None,
+        extra_logparams: Mapping[str, str] | None = None,
     ) -> None:
         self._config_labels: dict[int, str] = dict(config_labels or {})
         raw_list = list(channels)
@@ -548,6 +549,14 @@ class ChannelCatalog:
         self._by_key: dict[str, ChannelSpec] = by_key
         self._by_alias: dict[str, str] = by_alias
         self._by_label: dict[str, str] = by_label
+        self._extra_logparams: dict[str, str] = {}
+        if extra_logparams:
+            for lp, target_key in extra_logparams.items():
+                lp_low = str(lp or "").strip().lower()
+                tk = str(target_key or "").strip()
+                if lp_low and tk in by_key:
+                    self._extra_logparams[lp_low] = tk
+                    by_logparam.setdefault(lp_low, tk)
         self._by_logparam: dict[str, str] = by_logparam
 
     @classmethod
@@ -644,6 +653,7 @@ class ChannelCatalog:
         return ChannelCatalog(
             (*base, *watch_specs, *virtuals),
             config_labels=self._config_labels,
+            extra_logparams=self._extra_logparams,
         )
 
     def with_external_channels(
@@ -679,6 +689,7 @@ class ChannelCatalog:
         return ChannelCatalog(
             (*base, *ext_specs, *virtuals),
             config_labels=self._config_labels,
+            extra_logparams=self._extra_logparams,
         )
 
     def with_protocol_channels(
@@ -724,6 +735,23 @@ class ChannelCatalog:
         return ChannelCatalog(
             (*base, *proto_specs, *virtuals),
             config_labels=self._config_labels,
+            extra_logparams=self._extra_logparams,
+        )
+
+    def with_logparam_aliases(
+        self, logparam_to_key: Mapping[str, str]
+    ) -> ChannelCatalog:
+        """Return a new catalog exposing extra RomRaider logparam aliases (e.g. P2 -> coolant)."""
+        merged = dict(self._extra_logparams)
+        for lp, key in (logparam_to_key or {}).items():
+            lp_low = str(lp or "").strip().lower()
+            tk = str(key or "").strip()
+            if lp_low and tk in self._by_key:
+                merged[lp_low] = tk
+        return ChannelCatalog(
+            self._ordered,
+            config_labels=self._config_labels,
+            extra_logparams=merged,
         )
 
     def with_unit_preferences(
@@ -764,7 +792,11 @@ class ChannelCatalog:
                     digits=new_digits,
                 )
             )
-        return ChannelCatalog(updated, config_labels=self._config_labels)
+        return ChannelCatalog(
+            updated,
+            config_labels=self._config_labels,
+            extra_logparams=self._extra_logparams,
+        )
 
     def with_virtuals(self, virtual_specs: Iterable[ChannelSpec]) -> ChannelCatalog:
         """Return a new catalog replacing any existing virtual channels."""
@@ -773,6 +805,7 @@ class ChannelCatalog:
         return ChannelCatalog(
             (*base, *virtuals),
             config_labels=self._config_labels,
+            extra_logparams=self._extra_logparams,
         )
 
     @property
@@ -816,6 +849,10 @@ class ChannelCatalog:
 
     def base_unit_for(self, key: str) -> str:
         spec = self._by_key.get(key)
+        if spec is None:
+            resolved = self._by_logparam.get(str(key or "").strip().lower())
+            if resolved is not None:
+                spec = self._by_key.get(resolved)
         if spec is None:
             return ""
         return spec.base_unit or spec.unit

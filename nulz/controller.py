@@ -349,6 +349,7 @@ class DashboardController(
         self._protocol_logparams: dict[str, set[str]] = {}
         self._logger_xml_channel_defs: dict[str, ProtocolParameter] = {}
         self._replay_channel_defs: dict[str, ProtocolParameter] = {}
+        self._replay_logparam_aliases: dict[str, str] = {}
         self._protocol_channel_defs: dict[str, ProtocolParameter] = {}
         self._logger_xml_def: LoggerXmlDefinition | None = None
         self._protocol_seq = 0
@@ -459,6 +460,8 @@ class DashboardController(
             base_cat = base_cat.with_external_channels(ext_channels)
         if proto_channels:
             base_cat = base_cat.with_protocol_channels(proto_channels)
+        if self._replay_logparam_aliases:
+            base_cat = base_cat.with_logparam_aliases(self._replay_logparam_aliases)
         return base_cat
 
     def sync_workspace_runtime(self) -> None:
@@ -475,12 +478,14 @@ class DashboardController(
         )
         channel_units = dict(getattr(self.settings, "channel_units", {}) or {})
         channel_units_sig = tuple(sorted(channel_units.items()))
+        replay_lp_sig = tuple(sorted(self._replay_logparam_aliases.items()))
         catalog_sig = (
             id(decoder_schema) if decoder_schema is not None else 0,
             watch_session,
             virtuals,
             ext_channels,
             proto_channels,
+            replay_lp_sig,
             unit_system,
             channel_units_sig,
         )
@@ -905,8 +910,9 @@ class DashboardController(
             self.stop_recording()
         self.player = None
         self.replay_loading = None
-        if self._replay_channel_defs:
+        if self._replay_channel_defs or self._replay_logparam_aliases:
             self._replay_channel_defs.clear()
+            self._replay_logparam_aliases.clear()
             self._rebuild_protocol_channel_defs()
             self._rebuild_external_runtime()
         self.raw_bus_monitor.clear()
@@ -1783,6 +1789,11 @@ class DashboardController(
             status = StatusBadge(f"WAITING FOR 0x{self.model.can_id:03X}", "amber")
         elif age > 0.5:
             status = StatusBadge(f"STALE {age:.1f}s", "red")
+        elif (
+            self.player is not None
+            and getattr(self.player.timeline, "kind", "") == "CSV"
+        ):
+            status = StatusBadge("CSV REPLAY", "green")
         elif not self.model.schema_verified:
             status = StatusBadge("WAITING FOR HEALTH FRAME", "amber")
         else:

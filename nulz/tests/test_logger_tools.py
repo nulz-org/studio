@@ -20,10 +20,12 @@ import struct
 import tempfile
 import unittest
 
+from tools.can_dashboard import channels
 from tools.can_dashboard import csv_log
 from tools.can_dashboard import excerpt
 from tools.can_dashboard import replay
 from tools.can_dashboard.controller import DashboardController
+from tools.can_dashboard.csv_log import CsvLogRecorder, parse_csv_log
 from tools.can_dashboard.diagnostics import (
     ConfirmationRequiredError,
     DiagnosticsProvider,
@@ -32,6 +34,7 @@ from tools.can_dashboard.diagnostics import (
     SsmLtvProfile,
 )
 from tools.can_dashboard.protocols import (
+    DtcEntry,
     NissanNcsProtocol,
     Obd2Protocol,
     ProtocolError,
@@ -40,6 +43,7 @@ from tools.can_dashboard.protocols import (
     SsmProtocol,
     UdsProtocol,
 )
+from tools.logs import can_telemetry
 from tools.can_dashboard.road_dyno import (
     GRAVITY_MPS2,
     VEHICLE_DYNO_PRESETS,
@@ -472,6 +476,268 @@ class RoadDynoPhysicsTests(unittest.TestCase):
             assert res is not None
             self.assertGreater(res.peak_hp, 100.0)
             self.assertGreater(res.peak_torque_nm, 150.0)
+
+    def test_road_dyno_hardening_quantized_vss_duplicates_din_and_identities(self) -> None:
+        prof = VehicleDynoProfile(
+            mass_kg=1600.0,
+            cd=0.29,
+            frontal_area_m2=2.22,
+            crr=0.013,
+            gear_ratio=1.531,
+            final_drive=3.692,
+            tire_diameter_mm=679.3,
+            correction_std="none",
+            smoothing_window=7,
+            rpm_step=250.0,
+        )
+        target_kw = 150.0
+        times, rpms, speeds_kmh = self._simulate_constant_power_pull(prof, target_kw * 1000.0)
+
+        # 1) 2 km/h quantized VSS must not produce huge +100% edge spikes.
+        quant_vss = [round(s / 2.0) * 2.0 for s in speeds_kmh]
+        res_q = compute_road_dyno_pull(times, rpms, speeds_kmh=quant_vss, profile=prof)
+        assert res_q is not None
+        self.assertLess(res_q.peak_kw, 175.0)
+        self.assertGreater(res_q.peak_kw, 125.0)
+        for pt in res_q.points:
+            expected_tq = (pt.kw * 1000.0) / (2.0 * math.pi * pt.rpm / 60.0)
+            self.assertAlmostEqual(pt.torque_nm, expected_tq, places=4)
+
+        # 2) Duplicate timestamps (dt == 0) and a 4-point spike must not break segmentation.
+        dup_t = [times[0], times[0], *times[1:]]
+        dup_r = [rpms[0], rpms[0], *rpms[1:]]
+        dup_s = [speeds_kmh[0], speeds_kmh[0], *speeds_kmh[1:]]
+        spike_t = [-5.0, -4.9, -4.8, -4.7, *dup_t]
+        spike_r = [1500.0, 3500.0, 5500.0, 7400.0, *dup_r]
+        spike_s = [30.0, 60.0, 90.0, 120.0, *dup_s]
+        res_dup = compute_road_dyno_pull(spike_t, spike_r, speeds_kmh=spike_s, profile=prof)
+        assert res_dup is not None
+        self.assertAlmostEqual(res_dup.peak_kw, target_kw, delta=5.0)
+
+        # 3) Shorter speeds_kmh tail must not silently switch to rpm_gear and spike.
+        short_vss = speeds_kmh[: len(speeds_kmh) // 2]
+        res_short = compute_road_dyno_pull(times, rpms, speeds_kmh=short_vss, profile=prof)
+        assert res_short is not None
+        self.assertLess(res_short.peak_kw, 170.0)
+
+        # 4) DIN 70020 depends on total baro_kpa, not humidity.
+        din_dry = VehicleDynoProfile(ambient_temp_c=30.0, baro_kpa=101.325, humidity_pct=0.0, correction_std="din_70020")
+        din_wet = VehicleDynoProfile(ambient_temp_c=30.0, baro_kpa=101.325, humidity_pct=80.0, correction_std="din_70020")
+        self.assertAlmostEqual(
+            din_dry.atmospheric_correction_factor(),
+            din_wet.atmospheric_correction_factor(),
+            places=6,
+        )
+
+        # 5) Non-finite smoothing_window in workspace JSON must not raise OverflowError.
+        sanitized = VehicleDynoProfile.from_dict({"smoothing_window": "inf"})
+        self.assertEqual(sanitized.smoothing_window, VehicleDynoProfile().smoothing_window)
+
+
+class Step0B3HardeningTests(unittest.TestCase):
+    def test_native_csv_with_seq8_roundtrip_playback_markers_and_edge_cases(self) -> None:
+        schema = can_telemetry.load_schema(can_telemetry.DEFAULT_SCHEMA)
+        catalog = channels.ChannelCatalog.from_schema(schema)
+        with tempfile.TemporaryDirectory() as td:
+            csv_path = Path(td) / "native_seq.csv"
+            rec = CsvLogRecorder(
+                csv_path,
+                catalog=catalog,
+                channels=["seq8", "rpm", "coolant", "iat", "target_afr", "steering_rate_raw"],
+                delimiter=",",
+                force=True,
+            )
+            for i in range(6):
+                rec.write_row(
+                    i * 0.2,
+                    {
+                        "seq8": float(i),
+                        "rpm": 2000.0 + i * 300.0,
+                        "coolant": 85.0 + i,
+                        "iat": 30.0 + i,
+                        "target_afr": 14.2 - i * 0.2,
+                        "steering_rate_raw": 10.0 + i,
+                    },
+                )
+            rec.close()
+
+            tl = replay.load_timeline(csv_path, 0x6F0, catalog=catalog)
+            self.assertIn("iat", tl.series.columns)
+            self.assertIn("target_afr", tl.series.columns)
+            self.assertIn("steering_rate_raw", tl.series.columns)
+
+            ctrl = DashboardController(schema=can_telemetry.DEFAULT_SCHEMA)
+            seen_snaps: list[tuple[float, dict]] = []
+            ctrl.add_snapshot_listener(lambda vals, t, is_seek=False: seen_snaps.append((t, dict(vals))))
+            ctrl.open_replay(tl)
+            ctrl.player.play(0.0)
+            ctrl.advance_replay(0.65)
+            # Mid-replay status is CSV REPLAY (not WAITING FOR 0x6F0 / WAITING FOR HEALTH FRAME).
+            view_mid = ctrl.snapshot(now=0.65)
+            self.assertEqual(view_mid.status.label, "CSV REPLAY")
+            ctrl.advance_replay(1.5)
+            # Playback notifies listeners and keeps engineering + derived + rpm fresh (not frozen).
+            self.assertGreater(len(seen_snaps), 1)
+            self.assertAlmostEqual(ctrl.metric_value("rpm"), 3500.0, delta=1.0)
+            self.assertAlmostEqual(ctrl.metric_value("iat"), 35.0, delta=0.2)
+            self.assertAlmostEqual(ctrl.metric_value("target_afr"), 13.2, delta=0.2)
+
+            # Live CSV recording + manual marker writes sidecar; 0-row CSV does not overwrite file.
+            ctrl.stop_source()
+            live_csv = Path(td) / "live_marked.csv"
+            self.assertTrue(ctrl.start_csv_recording(live_csv, force=True))
+            ev = ctrl.mark_now("Pull 1", now=ctrl.clock.monotonic() + 0.5)
+            self.assertIsNotNone(ev)
+            self.assertTrue(live_csv.with_suffix(".events.json").is_file())
+            # 0-row capture discards temp file on close instead of writing empty CSV.
+            ctrl.stop_recording()
+            self.assertFalse(live_csv.exists())
+
+            # CP1252 degree sign + European semicolon decimals + quoted comma header + incompatible unit.
+            euro_csv = Path(td) / "euro.csv"
+            euro_csv.write_bytes(
+                (
+                    '"Time (s)";"Engine Speed, raw (RPM)";"Coolant (\xb0C)";"Engine Load (g/rev)";"gear"\n'
+                    "0,0;2500,5;90,5;1,85;3\n"
+                    "0,5;3000,0;91,0;2,10;3\n"
+                ).encode("cp1252")
+            )
+            parsed = parse_csv_log(euro_csv, catalog=catalog)
+            self.assertEqual(parsed.delimiter, ";")
+            self.assertIn("tcm_gear", parsed.columns)
+            # Engine Load (g/rev) must not be mislabeled onto % normalized_load.
+            self.assertNotIn("normalized_load", parsed.columns)
+            self.assertAlmostEqual(parsed.columns["csv:engine_speed_raw"][0], 2500.5, places=1)
+
+            # CLI SourceFile excerpt preserves delimiter and wraps broken CSV in ExcerptError.
+            tsv_out = Path(td) / "cut.tsv"
+            src_stub = excerpt.SourceFile(euro_csv, "CSV", 0x6F0)
+            ex = excerpt.save_excerpt(src_stub, 0.0, 0.5, tsv_out, force=True)
+            self.assertEqual(ex.records, 2)
+            self.assertIn("\t", tsv_out.read_text(encoding="utf-8").splitlines()[0])
+
+            bad_csv = Path(td) / "bad.csv"
+            bad_csv.write_text("colA,colB\n1,2\n", encoding="utf-8")
+            with self.assertRaises(excerpt.ExcerptError):
+                excerpt.save_excerpt(excerpt.SourceFile(bad_csv, "CSV", 0x6F0), 0.0, 1.0, Path(td) / "o.csv")
+
+    def test_diagnostics_protocols_and_confirmation_hardening(self) -> None:
+        # 1) DtcDescriptionCatalog: no overwrite by empty logger.xml, hex validation, SAE B/C/U scope, FTB.
+        from tools.can_dashboard.protocols.logger_xml import LoggerDtcDef, LoggerXmlDefinition
+
+        ldef = LoggerXmlDefinition(
+            protocol_id="SSM",
+            dtcodes=(LoggerDtcDef(id="D1", name="P0300", description=""),),
+        )
+        cat = DtcDescriptionCatalog(logger_def=ldef)
+        self.assertIn("Misfire", cat.describe("P0300"))
+        self.assertEqual(cat.describe("PANIC"), "Diagnostic Trouble Code")
+        self.assertIn("Manufacturer Specific", cat.describe("B2001"))
+        self.assertIn("SAE Standard", cat.describe("B3001"))
+        self.assertIn("(FTB 0x12)", cat.describe("P2999-12"))
+
+        # 2) Truthy non-bool confirmation bypass rejected; Nissan NCS learned reset uses 0x14 directly.
+        tx_log: list[bytes] = []
+
+        def ncs_ecu(req: bytes):
+            tx_log.append(bytes(req))
+            if req[0] == 0x14:
+                return b"\x54"
+            if req[0] == 0x12:
+                return bytes([0x7F, 0x12, 0x12])
+            if req[:2] == b"\x19\x04":
+                return b"\x59\x04" + req[2:5] + b"\x08\x01\x01\x11\x02\x20"
+            if req[0] == 0x11:
+                return bytes([0x51, req[1]])
+            return bytes([0x7F, req[0], 0x11])
+
+        uconn = _IsoTpLoopbackEcuConnection(ncs_ecu)
+        uds = UdsProtocol().create_session(uconn, profile="nissan_ncs")
+        with uds:
+            diag = DiagnosticsProvider(uds)
+            tools = EcuToolsProvider(uds)
+            for bad_confirm in ("false", "yes", 1, [True]):
+                with self.assertRaises(ConfirmationRequiredError):
+                    diag.clear_dtcs(confirmed=bad_confirm)  # type: ignore[arg-type]
+                with self.assertRaises(ConfirmationRequiredError):
+                    tools.reset_ecu(mode="learned", confirmed=bad_confirm)  # type: ignore[arg-type]
+            self.assertEqual(tx_log, [])
+
+            # Nissan NCS learned reset sends 0x14 directly (never 0x3B).
+            msg = tools.reset_ecu(mode="learned", confirmed=True)
+            self.assertIn("0x14", msg)
+            self.assertTrue(all(frame[0] != 0x3B for frame in tx_log))
+
+            # UDS 24-bit DTC fallback preserves 0x030012 and explicit record 0x00.
+            tx_log.clear()
+            ff = diag.read_freeze_frame(
+                dtc_entry=DtcEntry(code="P0300-12", raw_code=0x030012, status="confirmed"),
+                frame_number=0,
+            )
+            self.assertTrue(ff.raw_hex)
+            self.assertEqual(tx_log[-1], bytes([0x19, 0x04, 0x03, 0x00, 0x12, 0x00]))
+
+            # ECUReset rejects subfunction 0x00.
+            with self.assertRaises(ProtocolError):
+                uds.ecu_reset(0x00)
+
+        # Closed session must reject clear/reset; None session is fail-closed listen_only.
+        with self.assertRaises(ProtocolError):
+            diag.clear_dtcs(confirmed=True)
+        self.assertTrue(EcuToolsProvider(None).is_listen_only)
+
+        # 3) OBD-II freeze frame checks resp[2] == frame_idx and stops immediately on 00 00.
+        obd_tx: list[bytes] = []
+
+        def obd_empty_ff(req: bytes):
+            obd_tx.append(bytes(req))
+            if req == b"\x02\x02\x00":
+                return b"\x42\x02\x00\x00\x00"
+            return bytes([0x7F, req[0], 0x12])
+
+        oconn = _IsoTpLoopbackEcuConnection(obd_empty_ff)
+        obd = Obd2Protocol().create_session(oconn)
+        with obd:
+            dtc, vals = obd.read_freeze_frame(frame_number=0)
+            self.assertIsNone(dtc)
+            self.assertEqual(vals, {})
+            self.assertEqual(obd_tx, [b"\x02\x02\x00"])
+
+        # 4) SSM FLKC validates storage_type/flkc_signed/axis lengths and handles float NaN.
+        nan_mem = {0x020100 + i: 0xFF for i in range(8)}
+
+        def ssm_nan_ecu(req: bytes):
+            if req[0] == 0xBF:
+                return b"\xFF\x00\x00\x00\x2F\x12\x78\x52\x06"
+            if req[0] == 0xA0:
+                base = int.from_bytes(req[2:5], "big")
+                cnt = req[5] + 1
+                return b"\xE0" + bytes(nan_mem.get(base + i, 0) for i in range(cnt))
+            return b"\x7F"
+
+        sconn = _IsoTpLoopbackEcuConnection(ssm_nan_ecu)
+        ssm = SsmProtocol().create_session(sconn, transport_mode="can")
+        with ssm:
+            stools = EcuToolsProvider(ssm)
+            ltv = stools.read_learning_table_values(
+                ssm_profile=SsmLtvProfile(
+                    flkc_address=0x020100,
+                    flkc_rows=1,
+                    flkc_cols=2,
+                    flkc_storage_type="Float",
+                )
+            )
+            assert ltv.knock_grid is not None
+            self.assertTrue(math.isnan(ltv.knock_grid.values[0][0]))
+            with self.assertRaises(ValueError):
+                stools.read_learning_table_values(
+                    ssm_profile=SsmLtvProfile(
+                        flkc_address=0x020100,
+                        flkc_rows=1,
+                        flkc_cols=2,
+                        flkc_x_breakpoints=(1.0,),
+                    )
+                )
 
 
 if __name__ == "__main__":

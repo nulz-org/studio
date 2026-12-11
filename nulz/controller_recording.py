@@ -215,14 +215,29 @@ class _ControllerRecordingMixin:
             self.recording_failed(recorder, error)
             return
         if isinstance(summary, dashboard_csv.CsvRecordingSummary):
-            self._set_record_status(
-                f"CSV: saved {summary.output.name}, {summary.records} rows"
-            )
-            self.log.info(
-                "CSV recording saved: %s, %d rows",
-                summary.output,
-                summary.records,
-            )
+            if summary.records:
+                if self._live_manual_markers and self._live_mlg_path is not None:
+                    try:
+                        dashboard_events.save_sidecar(
+                            self._live_mlg_path,
+                            self._live_manual_markers,
+                            self._live_marker_renames,
+                        )
+                    except OSError:
+                        self.log.exception("failed to save CSV event sidecar")
+                self._set_record_status(
+                    f"CSV: saved {summary.output.name}, {summary.records} rows"
+                )
+                self.log.info(
+                    "CSV recording saved: %s, %d rows",
+                    summary.output,
+                    summary.records,
+                )
+            else:
+                self._set_record_status(
+                    f"CSV: no rows captured, {summary.output.name} not written"
+                )
+                self.log.info("CSV recording discarded (0 rows): %s", summary.output)
             return
         if summary.event_records:
             self._set_record_status(
@@ -349,11 +364,12 @@ class _ControllerRecordingMixin:
         self._last_recording_elapsed = elapsed
         manual_index = 1 + len(self._live_manual_markers)
         text = (str(label).strip() if label is not None else "") or f"Marker {manual_index}"
+        is_csv_rec = isinstance(self.recorder, dashboard_csv.CsvLogRecorder)
         record = EventRecord(
             time=elapsed,
             kind="Manual",
             label=text,
-            source="mlg",
+            source="sidecar" if is_csv_rec else "mlg",
             original_label=text,
         )
         if isinstance(self.recorder, AsyncMlgWriter):
@@ -363,6 +379,17 @@ class _ControllerRecordingMixin:
                 message=text,
             )
             self._submit_mlg_row(marker)
+        elif is_csv_rec:
+            try:
+                self.recorder.append_marker(text, elapsed)
+            except (OSError, ValueError, dashboard_csv.LogFormatError) as error:
+                recorder = self.recorder
+                self.recorder = None
+                self.recording_clock = None
+                self.bus_recording.stop()
+                self._notify_record_state()
+                self.recording_failed(recorder, error)
+                return None
         else:
             try:
                 self.recorder.append_marker(text, elapsed)
@@ -376,6 +403,15 @@ class _ControllerRecordingMixin:
                 return None
         self._live_manual_markers.append(record)
         self.live_events.append(record)
+        if is_csv_rec and self._live_mlg_path is not None:
+            try:
+                dashboard_events.save_sidecar(
+                    self._live_mlg_path,
+                    self._live_manual_markers,
+                    self._live_marker_renames,
+                )
+            except OSError:
+                self.log.exception("failed to update CSV event sidecar")
         return record
 
     def events(self) -> tuple[EventRecord, ...]:

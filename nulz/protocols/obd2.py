@@ -460,6 +460,8 @@ class Obd2Session(ProtocolSession):
     ) -> tuple[str | None, dict[str, tuple[float, str]]]:
         """Query SAE J1979 Mode 02 freeze-frame DTC (PID 0x02) and snapshot PIDs."""
         with self._lock:
+            if not self.is_open:
+                raise ProtocolError("OBD-II session is closed")
             if getattr(self.connection.config, "listen_only", False):
                 raise ProtocolError("cannot read OBD-II freeze frame in listen-only mode")
             if not getattr(self.connection, "is_open", True):
@@ -469,24 +471,40 @@ class Obd2Session(ProtocolSession):
                 raise ProtocolError(f"freeze frame number {frame_idx} out of 8-bit range")
             ff_dtc: str | None = None
             values: dict[str, tuple[float, str]] = {}
+            saw_ecu_reply = False
+            first_timeout: ProtocolError | None = None
 
             # Mode 02 PID 0x02: DTC that caused freeze frame storage.
             try:
                 resp = self._obd_request(bytes([0x02, 0x02, frame_idx]), timeout_s=timeout_s)
-                if len(resp) >= 5 and resp[0] == 0x42 and resp[1] == 0x02:
+                saw_ecu_reply = True
+                if (
+                    len(resp) >= 5
+                    and resp[0] == 0x42
+                    and resp[1] == 0x02
+                    and resp[2] == frame_idx
+                ):
                     raw16 = (resp[3] << 8) | resp[4]
+                    if raw16 == 0x0000 and pids is None:
+                        return None, {}
                     ff_dtc = decode_j2012_dtc(raw16)
             except NegativeResponseError:
-                pass
+                saw_ecu_reply = True
             except ProtocolError as exc:
-                if not isinstance(exc.__cause__, IsoTpTimeoutError):
+                if (
+                    getattr(self.connection.config, "listen_only", False)
+                    or not getattr(self.connection, "is_open", True)
+                    or not isinstance(exc.__cause__, IsoTpTimeoutError)
+                ):
                     raise
+                first_timeout = exc
 
             query_pids = (
                 tuple(int(p) for p in pids)
                 if pids is not None
-                else (0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11)
+                else (0x0C, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0D, 0x0E, 0x0F, 0x10, 0x11)
             )
+            consecutive_timeouts = 0
             for pid in query_pids:
                 spec = OBD2_MODE01_PIDS.get(pid)
                 if spec is None:
@@ -495,22 +513,47 @@ class Obd2Session(ProtocolSession):
                     resp = self._obd_request(
                         bytes([0x02, pid & 0xFF, frame_idx]), timeout_s=timeout_s
                     )
-                    if len(resp) >= 3 + spec.length and resp[0] == 0x42 and resp[1] == pid:
+                    saw_ecu_reply = True
+                    consecutive_timeouts = 0
+                    if (
+                        len(resp) >= 3 + spec.length
+                        and resp[0] == 0x42
+                        and resp[1] == pid
+                        and resp[2] == frame_idx
+                    ):
                         raw_bytes = resp[3 : 3 + spec.length]
                         values[spec.label] = (float(spec.decoder(raw_bytes)), spec.unit)
                 except NegativeResponseError:
+                    saw_ecu_reply = True
+                    consecutive_timeouts = 0
                     continue
                 except ProtocolError as exc:
-                    if not isinstance(exc.__cause__, IsoTpTimeoutError):
+                    if (
+                        getattr(self.connection.config, "listen_only", False)
+                        or not getattr(self.connection, "is_open", True)
+                        or not isinstance(exc.__cause__, IsoTpTimeoutError)
+                    ):
                         raise
+                    if first_timeout is None:
+                        first_timeout = exc
+                    consecutive_timeouts += 1
+                    # Avoid 14x sequential timeout stalls when ECU is offline or ignores Mode 02.
+                    if not saw_ecu_reply and pids is None and consecutive_timeouts >= 1:
+                        break
                     continue
+            if not saw_ecu_reply and first_timeout is not None:
+                raise first_timeout
             return ff_dtc, values
 
     def clear_dtcs(self, *, timeout_s: float = 1.0) -> bool:
         """Issue SAE J1979 Mode 04 clear diagnostic trouble codes and freeze frames."""
         with self._lock:
-            if self.connection.config.listen_only:
+            if not self.is_open:
+                raise ProtocolError("OBD-II session is closed")
+            if getattr(self.connection.config, "listen_only", False):
                 raise ProtocolError("cannot clear OBD-II DTCs in listen-only mode")
+            if not getattr(self.connection, "is_open", True):
+                raise ProtocolError("OBD-II transport connection is not open")
             resp = self._obd_request(b"\x04", timeout_s=timeout_s)
             if not resp or resp[0] != 0x44:
                 raise ProtocolError(f"unexpected OBD-II Mode 04 response: {resp.hex(' ')}")

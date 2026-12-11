@@ -912,6 +912,7 @@ class DashboardMainWindow(QMainWindow):
             getattr(self.controller.history, "version", 0),
             self.controller.model.watch_active_generation,
             self.controller.player.position if in_replay else None,
+            self.controller.player.region() if in_replay else None,
             self._workspace.active_tab_id,
             self._theme.name,
             round(current_ui_scale(), 2),
@@ -1057,7 +1058,7 @@ class DashboardMainWindow(QMainWindow):
                 f'SCHEMA MISMATCH</span>'
             )
 
-        show_trc = recording and self.controller.settings.record_trc
+        show_trc = recording and self.controller._live_trc_path is not None
         self.trc_badge.setVisible(show_trc)
 
         if loading_replay is not None:
@@ -1530,7 +1531,7 @@ class DashboardMainWindow(QMainWindow):
             self,
             "Save Recording As",
             initial,
-            "Recordings (*.mlg *.trc);;All files (*)",
+            "Recordings (*.mlg *.trc *.csv *.tsv);;All files (*)",
         )
         if not chosen:
             return
@@ -1556,7 +1557,7 @@ class DashboardMainWindow(QMainWindow):
 
     def _flash_mark_button(self) -> None:
         t = self._theme
-        self.mark_btn.setIcon(render_icon("marker", t.cyan, 15))
+        self.mark_btn.setIcon(render_icon("mark", t.cyan, 15))
         self._set_btn_prop(self.mark_btn, "active", "true")
 
         def _clear() -> None:
@@ -1576,10 +1577,18 @@ class DashboardMainWindow(QMainWindow):
         self.open_replay_file_dialog()
 
     def start_csv_recording_dialog(self) -> None:
+        if self.controller.player is not None:
+            self.toasts.push("Stop replay before starting CSV recording")
+            return
         if self.controller.recorder is not None:
             self.toasts.push("Recording already active; stop it before starting CSV")
             return
-        start_dir = self.dialog_dir("replay") or str(self.controller.logs_dir)
+        logs_dir = self.resolved_logs_dir()
+        try:
+            logs_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        start_dir = self.dialog_dir("logs") or str(logs_dir)
         initial = str(Path(start_dir) / f"{default_recording_name(self.controller.clock)}.csv")
         chosen, _ = QFileDialog.getSaveFileName(
             self,
@@ -1592,11 +1601,13 @@ class DashboardMainWindow(QMainWindow):
         path = Path(chosen)
         if path.suffix.lower() not in (".csv", ".tsv"):
             path = path.with_suffix(".csv")
-        self.remember_dialog_dir("replay", path)
-        self._last_recording_path = path
+        self.remember_dialog_dir("logs", path)
         if self.controller.start_recording(path, force=True):
+            self._last_recording_path = path
             self.audio.play("rec_start")
             self.toasts.push(f"CSV recording started \u00b7 {path.name}")
+        else:
+            self.toasts.push(self.controller.record_status or f"CSV recording failed \u00b7 {path.name}")
 
     def open_replay_file_dialog(self) -> None:
         chosen, _ = QFileDialog.getOpenFileName(
@@ -2315,11 +2326,17 @@ class DashboardMainWindow(QMainWindow):
             rom_session=rom_session,
             parent=self,
         )
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def open_ecu_tools_dialog(self) -> None:
         dlg = EcuToolsDialog(self.controller, parent=self)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def open_live_feed_dialog(self) -> None:
         dlg = LiveFeedDialog(self.controller, parent=self)

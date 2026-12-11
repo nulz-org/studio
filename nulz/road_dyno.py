@@ -111,7 +111,8 @@ class VehicleDynoProfile:
         pv_kpa = (self.humidity_pct / 100.0) * p_sat_kpa
         pd_kpa = max(50.0, self.baro_kpa - pv_kpa)
         if self.correction_std == "din_70020":
-            cf = (101.325 / pd_kpa) * math.sqrt(temp_k / 293.15)
+            # DIN 70020 uses total barometric pressure (101.325 kPa / 293.15 K reference).
+            cf = (101.325 / max(50.0, self.baro_kpa)) * math.sqrt(temp_k / 293.15)
         else:
             # SAE J1349 (298 K, 99 kPa dry air reference)
             cf = 1.180 * (99.0 / pd_kpa) * math.sqrt(temp_k / 298.0) - 0.180
@@ -161,8 +162,11 @@ class VehicleDynoProfile:
             if val is None or isinstance(val, bool):
                 return default
             try:
-                return int(round(float(val)))
-            except (TypeError, ValueError):
+                num = float(val)
+                if not math.isfinite(num):
+                    return default
+                return int(round(num))
+            except (TypeError, ValueError, OverflowError):
                 return default
 
         return replace(
@@ -303,6 +307,47 @@ def _derivative_nonuniform(times: Sequence[float], values: Sequence[float]) -> l
     return deriv
 
 
+def _local_linear_smooth_and_slope(
+    times: Sequence[float],
+    values: Sequence[float],
+    window: int,
+) -> tuple[list[float], list[float]]:
+    """Estimate smoothed values and local linear dv/dt over a moving window including edges."""
+    n = len(times)
+    if n == 0:
+        return [], []
+    if n == 1:
+        return [float(values[0])], [0.0]
+    win = max(3, min(n, int(window)))
+    if win % 2 == 0 and win < n:
+        win += 1
+    half = win // 2
+    smooth_vals: list[float] = []
+    slopes: list[float] = []
+    for i in range(n):
+        lo = i - half
+        hi = i + half
+        if lo < 0:
+            hi = min(n - 1, hi - lo)
+            lo = 0
+        if hi >= n:
+            lo = max(0, lo - (hi - (n - 1)))
+            hi = n - 1
+        cnt = hi - lo + 1
+        t_mean = sum(times[lo : hi + 1]) / cnt
+        v_mean = sum(values[lo : hi + 1]) / cnt
+        s_tt = 0.0
+        s_tv = 0.0
+        for k in range(lo, hi + 1):
+            dt_k = times[k] - t_mean
+            s_tt += dt_k * dt_k
+            s_tv += dt_k * (values[k] - v_mean)
+        slope = (s_tv / s_tt) if s_tt > 1e-12 else 0.0
+        slopes.append(slope)
+        smooth_vals.append(v_mean + slope * (times[i] - t_mean))
+    return smooth_vals, slopes
+
+
 def _extract_best_pull_segment(
     samples: Sequence[tuple[float, float, float]],
     *,
@@ -317,7 +362,7 @@ def _extract_best_pull_segment(
     peak_rpm = -math.inf
 
     def _score(seg: Sequence[tuple[float, float, float]]) -> float:
-        if len(seg) < 4:
+        if len(seg) < 5:
             return 0.0
         return max(0.0, seg[-1][1] - seg[0][1])
 
@@ -330,7 +375,15 @@ def _extract_best_pull_segment(
             continue
         if cur:
             dt = t - cur[-1][0]
-            if dt <= 1e-6 or dt > max_gap_s or rpm < (peak_rpm - rpm_drop_tol):
+            if abs(dt) <= 1e-6:
+                prev_t, prev_rpm, prev_v = cur[-1]
+                merged_rpm = 0.5 * (prev_rpm + rpm)
+                merged_v = 0.5 * (prev_v + v_mps)
+                cur[-1] = (prev_t, merged_rpm, merged_v)
+                if merged_rpm > peak_rpm:
+                    peak_rpm = merged_rpm
+                continue
+            if dt < -1e-6 or dt > max_gap_s or rpm < (peak_rpm - rpm_drop_tol):
                 if _score(cur) > _score(best):
                     best = cur
                 cur = [(t, rpm, v_mps)]
@@ -397,11 +450,15 @@ def compute_road_dyno_pull(
         rf = float(r)
         if not (math.isfinite(tf) and math.isfinite(rf)) or rf <= 0.0:
             continue
-        if use_tps and throttle_pct is not None and i < len(throttle_pct):
+        if use_tps:
+            if throttle_pct is None or i >= len(throttle_pct):
+                continue
             tv = throttle_pct[i]
             if tv is None or not math.isfinite(float(tv)) or float(tv) < prof.min_throttle_pct:
                 continue
-        if use_vss and speeds_kmh is not None and i < len(speeds_kmh):
+        if use_vss:
+            if speeds_kmh is None or i >= len(speeds_kmh):
+                continue
             sv = speeds_kmh[i]
             if sv is None or not math.isfinite(float(sv)):
                 continue
@@ -427,9 +484,8 @@ def compute_road_dyno_pull(
     seg_rpm_raw = [s[1] for s in seg]
     seg_v_raw = [s[2] for s in seg]
 
-    seg_rpm = _weighted_smooth(seg_rpm_raw, prof.smoothing_window)
-    seg_v = _weighted_smooth(seg_v_raw, prof.smoothing_window)
-    seg_a_raw = _derivative_nonuniform(seg_t, seg_v)
+    seg_rpm, _ = _local_linear_smooth_and_slope(seg_t, seg_rpm_raw, prof.smoothing_window)
+    seg_v, seg_a_raw = _local_linear_smooth_and_slope(seg_t, seg_v_raw, prof.smoothing_window)
     seg_a = _weighted_smooth(seg_a_raw, prof.smoothing_window)
 
     rho = prof.air_density_kg_m3()
@@ -489,9 +545,11 @@ def compute_road_dyno_pull(
         p1 = dedup[min(j + 1, len(dedup) - 1)]
         span = p1[0] - p0[0]
         frac = 0.0 if span <= 1e-9 else max(0.0, min(1.0, (r_target - p0[0]) / span))
-        hp = p0[1] + frac * (p1[1] - p0[1])
         kw = p0[2] + frac * (p1[2] - p0[2])
-        tq_nm = p0[3] + frac * (p1[3] - p0[3])
+        power_w = kw * 1000.0
+        hp = power_w / WATTS_PER_HP
+        omega = (2.0 * math.pi * r_target) / 60.0
+        tq_nm = (power_w / omega) if omega > 1e-6 else 0.0
         spd = p0[4] + frac * (p1[4] - p0[4])
         acc = p0[5] + frac * (p1[5] - p0[5])
         points.append(

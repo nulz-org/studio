@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Any, Callable
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -126,6 +128,7 @@ class DtcManagerDialog(QDialog):
         close_box.rejected.connect(self.reject)
         root.addWidget(close_box)
 
+        self.session_combo.currentIndexChanged.connect(self._on_session_changed)
         self._sync_controls()
 
     def _populate_sessions(self) -> None:
@@ -158,21 +161,49 @@ class DtcManagerDialog(QDialog):
         )
         return DiagnosticsProvider(sess, catalog=cat)
 
+    @contextmanager
+    def _busy(self):
+        self.read_btn.setEnabled(False)
+        self.freeze_btn.setEnabled(False)
+        self.clear_btn.setEnabled(False)
+        app = QApplication.instance()
+        if app is not None:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            yield
+        finally:
+            if app is not None:
+                QApplication.restoreOverrideCursor()
+            self._sync_controls()
+
+    def _on_session_changed(self) -> None:
+        self._entries.clear()
+        self.dtc_table.setRowCount(0)
+        self.ff_table.setRowCount(0)
+        self.ff_header_label.setText("No freeze frame loaded.")
+        self._sync_controls()
+
     def _sync_controls(self) -> None:
         sess = self.current_session()
         has_sess = sess is not None
-        listen_only = bool(
-            has_sess and getattr(sess.connection.config, "listen_only", False)
-        )
-        self.read_btn.setEnabled(has_sess and not listen_only)
-        self.freeze_btn.setEnabled(has_sess and not listen_only)
-        self.clear_btn.setEnabled(has_sess and not listen_only)
+        conn = getattr(sess, "connection", None) if has_sess else None
+        cfg = getattr(conn, "config", None) if conn is not None else None
+        listen_only = bool(getattr(cfg, "listen_only", True)) if has_sess else True
+        is_open = bool(getattr(sess, "is_open", False) and getattr(conn, "is_open", False)) if has_sess else False
+        can_tx = has_sess and is_open and not listen_only
+        self.read_btn.setEnabled(can_tx)
+        self.freeze_btn.setEnabled(can_tx)
+        self.clear_btn.setEnabled(can_tx)
         if not has_sess:
             self.status_label.setText(
                 "No diagnostic protocol session attached (OBD-II / UDS / Nissan NCS / SSM2)."
             )
+        elif not is_open:
+            self.status_label.setText("Selected diagnostic session is closed.")
         elif listen_only:
             self.status_label.setText("Session is in listen-only mode; active diagnostic requests disabled.")
+        else:
+            self.status_label.setText(f"Ready ({sess.protocol_id}).")
 
     def _ask_confirmation(self, title: str, message: str) -> bool:
         if self._confirm_fn is not None:
@@ -192,10 +223,11 @@ class DtcManagerDialog(QDialog):
             self.status_label.setText("No active diagnostic session.")
             return []
         try:
-            entries = prov.read_dtcs(
-                include_pending=self.pending_cb.isChecked(),
-                include_permanent=self.permanent_cb.isChecked(),
-            )
+            with self._busy():
+                entries = prov.read_dtcs(
+                    include_pending=self.pending_cb.isChecked(),
+                    include_permanent=self.permanent_cb.isChecked(),
+                )
         except Exception as exc:
             self.status_label.setText(f"Read DTCs failed: {exc}")
             return []
@@ -236,7 +268,8 @@ class DtcManagerDialog(QDialog):
         if 0 <= row < len(self._entries):
             selected = self._entries[row]
         try:
-            snap = prov.read_freeze_frame(dtc_entry=selected)
+            with self._busy():
+                snap = prov.read_freeze_frame(dtc_entry=selected)
         except Exception as exc:
             self.status_label.setText(f"Read Freeze Frame failed: {exc}")
             return
@@ -268,7 +301,8 @@ class DtcManagerDialog(QDialog):
             self.status_label.setText("Clear DTCs cancelled by operator.")
             return False
         try:
-            prov.clear_dtcs(confirmed=True)
+            with self._busy():
+                prov.clear_dtcs(confirmed=True)
         except Exception as exc:
             self.status_label.setText(f"Clear DTCs failed: {exc}")
             return False
