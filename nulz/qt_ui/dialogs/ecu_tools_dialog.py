@@ -160,6 +160,7 @@ class EcuToolsDialog(QDialog):
         self.info_btn.setEnabled(False)
         self.ltv_btn.setEnabled(False)
         self.reset_btn.setEnabled(False)
+        self.reset_mode_combo.setEnabled(False)
         app = QApplication.instance()
         if app is not None:
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
@@ -190,8 +191,33 @@ class EcuToolsDialog(QDialog):
         is_open = bool(getattr(sess, "is_open", False) and getattr(conn, "is_open", False)) if has_sess else False
         has_model = getattr(self.controller, "model", None) is not None
         can_tx = has_sess and is_open and not listen_only
+        supports_uds_reset = bool(
+            has_sess and getattr(sess, "protocol_id", "") in ("uds", "nissan_ncs")
+        )
+        prev_mode = str(self.reset_mode_combo.currentData() or "learned")
+        desired_modes: list[tuple[str, str]] = [
+            ("Clear Learned Values / IAM / Fuel Trims", "learned")
+        ]
+        if supports_uds_reset:
+            desired_modes.append(("ECU Hard Reset (UDS 0x11 0x01)", "hard"))
+            desired_modes.append(("ECU Soft Reset (UDS 0x11 0x03)", "soft"))
+        existing_modes = [
+            (self.reset_mode_combo.itemText(i), str(self.reset_mode_combo.itemData(i) or ""))
+            for i in range(self.reset_mode_combo.count())
+        ]
+        if existing_modes != desired_modes:
+            self.reset_mode_combo.blockSignals(True)
+            try:
+                self.reset_mode_combo.clear()
+                for lbl, key in desired_modes:
+                    self.reset_mode_combo.addItem(lbl, key)
+                idx = self.reset_mode_combo.findData(prev_mode)
+                self.reset_mode_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            finally:
+                self.reset_mode_combo.blockSignals(False)
         self.info_btn.setEnabled(can_tx)
         self.reset_btn.setEnabled(can_tx)
+        self.reset_mode_combo.setEnabled(can_tx)
         self.ltv_btn.setEnabled(can_tx or has_model)
         if has_sess and not is_open:
             if has_model:

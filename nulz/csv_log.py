@@ -66,8 +66,8 @@ ROMRAIDER_CSV_ALIASES: dict[str, tuple[tuple[str, ...], str | None]] = {
     "ignition base timing": (("ignition_timing", "timing_deg", "obd:timing"), "P10"),
     "ignition timing": (("ignition_timing", "timing_deg", "obd:timing"), "P10"),
     "ignition timing advance": (("ignition_timing", "timing_deg", "obd:timing"), "P10"),
-    "throttle opening angle": (("tps", "throttle_pct", "obd:tps"), "P13"),
-    "throttle position": (("tps", "throttle_pct", "obd:tps"), "P13"),
+    "throttle opening angle": (("absolute_throttle", "tps", "throttle_pct", "obd:tps"), "P13"),
+    "throttle position": (("absolute_throttle", "tps", "throttle_pct", "obd:tps"), "P13"),
     "accelerator pedal angle": (("accel_pedal_pct", "pedal_pct"), None),
     "engine load": (("calculated_load", "engine_load", "obd:calc_load"), "P1"),
     "engine load (calculated)": (("calculated_load", "engine_load", "obd:calc_load"), "P1"),
@@ -416,6 +416,7 @@ def map_csv_columns_to_catalog(
                             src_unit, c_spec.base_unit or c_spec.unit
                         ):
                             matched_key = ck
+                            unit_conflict = False
                             break
                         unit_conflict = True
                     if matched_key is None and alias_lp is not None:
@@ -426,6 +427,7 @@ def map_csv_columns_to_catalog(
                                 src_unit, c_spec.base_unit or c_spec.unit
                             ):
                                 matched_key = lp_resolved
+                                unit_conflict = False
                             elif c_spec is not None:
                                 unit_conflict = True
                 if matched_key is None and not unit_conflict:

@@ -475,12 +475,13 @@ class _ControllerRecordingMixin:
                 and abs(item.time - event.time) <= 1e-6
                 and item.rename_key == event.rename_key
             ):
+                is_sidecar = item.source == "sidecar"
                 updated = EventRecord(
                     time=item.time,
                     kind="Manual",
                     label=cleaned,
                     source=item.source,
-                    original_label=item.original_label,
+                    original_label=cleaned if is_sidecar else item.original_label,
                 )
                 self.live_events[idx] = updated
                 break
@@ -490,7 +491,10 @@ class _ControllerRecordingMixin:
             if abs(item.time - event.time) <= 1e-6 and item.rename_key == event.rename_key:
                 self._live_manual_markers[idx] = updated
                 break
-        self._live_marker_renames[event.rename_key] = cleaned
+        if updated.source == "sidecar":
+            self._live_marker_renames.pop(event.rename_key, None)
+        else:
+            self._live_marker_renames[event.rename_key] = cleaned
         target_path = self._live_mlg_path or self._live_trc_path
         if target_path is not None and target_path.parent.exists():
             is_empty_active_csv = (

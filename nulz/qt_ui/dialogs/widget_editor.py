@@ -444,7 +444,11 @@ class WidgetEditorDialog(QDialog):
         self._rebuild_note_images()
 
         # Page 7: Road Dyno vehicle preset
-        from tools.can_dashboard.road_dyno import VEHICLE_DYNO_PRESETS
+        from tools.can_dashboard.qt_ui.widgets.road_dyno import (
+            _DYNO_PROFILE_KEYS,
+            classify_dyno_options,
+        )
+        from tools.can_dashboard.road_dyno import VEHICLE_DYNO_PRESETS, VehicleDynoProfile
 
         dyno_page = QWidget()
         dbox = QVBoxLayout(dyno_page)
@@ -453,32 +457,31 @@ class WidgetEditorDialog(QDialog):
         drow = QHBoxLayout()
         drow.addWidget(QLabel("Vehicle Preset"))
         self.dyno_preset_combo = QComboBox(dyno_page)
-        self._dyno_initial_preset = (
-            str(widget.options.get("preset", "") or "").strip().lower()
-            if (widget is not None and widget.type == "road_dyno")
-            else ""
-        )
         self._dyno_initial_options = (
             dict(widget.options)
             if (widget is not None and widget.type == "road_dyno")
             else {}
         )
-        if (
+        self._dyno_initial_preset, self._dyno_initial_is_custom = classify_dyno_options(
             self._dyno_initial_options
-            and self._dyno_initial_preset not in VEHICLE_DYNO_PRESETS
-        ):
-            custom_name = str(self._dyno_initial_options.get("name") or "Profile").strip()
+        )
+        if self._dyno_initial_is_custom:
+            custom_prof = VehicleDynoProfile.from_dict(self._dyno_initial_options)
+            custom_name = str(
+                self._dyno_initial_options.get("name") or custom_prof.name or "Profile"
+            ).strip()
             self.dyno_preset_combo.addItem(f"Custom ({custom_name})", "__custom__")
         for pkey, prof in VEHICLE_DYNO_PRESETS.items():
             self.dyno_preset_combo.addItem(prof.name, pkey)
-        if self._dyno_initial_preset in VEHICLE_DYNO_PRESETS:
-            d_idx = self.dyno_preset_combo.findData(self._dyno_initial_preset)
-            if d_idx >= 0:
-                self.dyno_preset_combo.setCurrentIndex(d_idx)
-        elif self._dyno_initial_options:
+        if self._dyno_initial_is_custom:
             c_idx = self.dyno_preset_combo.findData("__custom__")
             if c_idx >= 0:
                 self.dyno_preset_combo.setCurrentIndex(c_idx)
+        elif self._dyno_initial_preset in VEHICLE_DYNO_PRESETS:
+            d_idx = self.dyno_preset_combo.findData(self._dyno_initial_preset)
+            if d_idx >= 0:
+                self.dyno_preset_combo.setCurrentIndex(d_idx)
+        self._dyno_profile_keys = _DYNO_PROFILE_KEYS
         drow.addWidget(self.dyno_preset_combo, 1)
         dbox.addLayout(drow)
         dyno_hint = QLabel(
@@ -923,15 +926,13 @@ class WidgetEditorDialog(QDialog):
             chosen_preset = str(self.dyno_preset_combo.currentData() or "").strip().lower()
             if chosen_preset == "__custom__" and self._dyno_initial_options:
                 options = dict(self._dyno_initial_options)
-            elif (
-                self._editing is not None
-                and self._editing.type == "road_dyno"
-                and chosen_preset == self._dyno_initial_preset
-                and self._dyno_initial_options
-            ):
-                options = dict(self._dyno_initial_options)
             elif chosen_preset in VEHICLE_DYNO_PRESETS:
-                options = dict(VEHICLE_DYNO_PRESETS[chosen_preset].to_dict())
+                options = {
+                    k: v
+                    for k, v in self._dyno_initial_options.items()
+                    if k not in self._dyno_profile_keys and k != "preset"
+                }
+                options.update(VEHICLE_DYNO_PRESETS[chosen_preset].to_dict())
                 options["preset"] = chosen_preset
             elif self._dyno_initial_options:
                 options = dict(self._dyno_initial_options)

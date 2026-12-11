@@ -225,8 +225,12 @@ class SsmSession(ProtocolSession):
 
     def _exchange(self, payload: bytes, *, timeout_s: float = 1.0) -> bytes:
         with self._lock:
+            if not self.is_open:
+                raise ProtocolError("SSM2 session is closed")
             if getattr(self.connection.config, "listen_only", False):
                 raise ProtocolError("cannot transmit SSM2 request in listen-only mode")
+            if not getattr(self.connection, "is_open", True):
+                raise ProtocolError("SSM2 transport connection is not open")
             if self.transport_mode == "can":
                 assert self._isotp is not None
                 return self._isotp.request(payload, timeout_s=timeout_s, handle_nrc78=False)
@@ -399,6 +403,12 @@ class SsmSession(ProtocolSession):
 
     def read_ecu_info(self, *, timeout_s: float = 1.0) -> EcuInfo:
         with self._lock:
+            if not self.is_open:
+                raise ProtocolError("SSM2 session is closed")
+            if getattr(self.connection.config, "listen_only", False):
+                raise ProtocolError("cannot read SSM2 ECU info in listen-only mode")
+            if not getattr(self.connection, "is_open", True):
+                raise ProtocolError("SSM2 transport connection is not open")
             info = self._init_info or self.ecu_init(timeout_s=timeout_s)
             return EcuInfo(
                 protocol_id=self.protocol_id,
@@ -413,6 +423,12 @@ class SsmSession(ProtocolSession):
     def read_dtcs(self, *, timeout_s: float = 1.0) -> list[DtcEntry]:
         """Read Subaru SSM stored and temporary DTC flags defined in ``logger_*.xml``."""
         with self._lock:
+            if not self.is_open:
+                raise ProtocolError("SSM2 session is closed")
+            if getattr(self.connection.config, "listen_only", False):
+                raise ProtocolError("cannot read SSM2 DTCs in listen-only mode")
+            if not getattr(self.connection, "is_open", True):
+                raise ProtocolError("SSM2 transport connection is not open")
             if self.logger_def is None or not self.logger_def.dtcodes:
                 return []
             unique_addrs: list[int] = []

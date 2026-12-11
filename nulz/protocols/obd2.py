@@ -287,6 +287,10 @@ class Obd2Session(ProtocolSession):
         timeout_s: float = 1.0,
         use_functional: bool = False,
     ) -> bytes:
+        if not self.is_open:
+            raise ProtocolError("OBD-II session is closed")
+        if not getattr(self.connection, "is_open", True):
+            raise ProtocolError("OBD-II transport connection is not open")
         tx = self.functional_tx_id if (use_functional and self.functional_tx_id is not None) else self.tx_id
         resp = self._client.request(payload, timeout_s=timeout_s, tx_id=tx)
         if len(resp) >= 3 and resp[0] == 0x7F:
@@ -436,6 +440,12 @@ class Obd2Session(ProtocolSession):
     ) -> list[DtcEntry]:
         """Read Mode 03 (confirmed), optionally Mode 07 (pending) and Mode 0A (permanent) DTCs."""
         with self._lock:
+            if not self.is_open:
+                raise ProtocolError("OBD-II session is closed")
+            if getattr(self.connection.config, "listen_only", False):
+                raise ProtocolError("cannot read OBD-II DTCs in listen-only mode")
+            if not getattr(self.connection, "is_open", True):
+                raise ProtocolError("OBD-II transport connection is not open")
             entries: list[DtcEntry] = []
             modes: list[tuple[int, int, str]] = [(0x03, 0x43, "confirmed")]
             if include_pending:
@@ -446,8 +456,16 @@ class Obd2Session(ProtocolSession):
                 try:
                     resp = self._obd_request(bytes([req_mode]), timeout_s=timeout_s)
                     entries.extend(parse_obd2_dtc_response(resp, resp_sid, status))
-                except ProtocolError:
-                    if req_mode == 0x03 or getattr(self.connection.config, "listen_only", False):
+                except NegativeResponseError:
+                    if req_mode == 0x03:
+                        raise
+                except ProtocolError as exc:
+                    if (
+                        req_mode == 0x03
+                        or getattr(self.connection.config, "listen_only", False)
+                        or not getattr(self.connection, "is_open", True)
+                        or not isinstance(exc.__cause__, IsoTpTimeoutError)
+                    ):
                         raise
             return entries
 
@@ -499,12 +517,46 @@ class Obd2Session(ProtocolSession):
                     raise
                 first_timeout = exc
 
-            query_pids = (
-                tuple(int(p) for p in pids)
-                if pids is not None
-                else (0x0C, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0D, 0x0E, 0x0F, 0x10, 0x11)
+            # Put universally supported PIDs before optional sensors (MAP 0x0B, Bank 2 0x08/0x09)
+            # so single-bank MAF-only ECUs cannot hit consecutive silent timeouts mid-list.
+            default_pids = (
+                0x0C, 0x04, 0x05, 0x0D, 0x0E, 0x0F, 0x11, 0x06, 0x07, 0x10, 0x0B, 0x08, 0x09
             )
+            query_pids = tuple(int(p) for p in pids) if pids is not None else default_pids
             consecutive_timeouts = 0
+
+            # When querying default freeze-frame PIDs on a responsive ECU, probe Mode 02 PID 0x00
+            # (supported PIDs 0x01..0x20 bitmask) to skip unsupported optional PIDs cleanly.
+            if pids is None and saw_ecu_reply:
+                try:
+                    sup_resp = self._obd_request(
+                        bytes([0x02, 0x00, frame_idx]), timeout_s=timeout_s
+                    )
+                    consecutive_timeouts = 0
+                    if (
+                        len(sup_resp) >= 7
+                        and sup_resp[0] == 0x42
+                        and sup_resp[1] == 0x00
+                        and sup_resp[2] == frame_idx
+                    ):
+                        mask = int.from_bytes(sup_resp[3:7], "big")
+                        supported_ff = {
+                            p for p in range(1, 0x21) if mask & (1 << (32 - p))
+                        }
+                        if supported_ff:
+                            query_pids = tuple(p for p in query_pids if p in supported_ff)
+                except NegativeResponseError:
+                    consecutive_timeouts = 0
+                except ProtocolError as exc:
+                    if (
+                        getattr(self.connection.config, "listen_only", False)
+                        or not getattr(self.connection, "is_open", True)
+                        or not isinstance(exc.__cause__, IsoTpTimeoutError)
+                    ):
+                        raise
+                    if first_timeout is None:
+                        first_timeout = exc
+                    consecutive_timeouts += 1
             for pid in query_pids:
                 spec = OBD2_MODE01_PIDS.get(pid)
                 if spec is None:
@@ -571,6 +623,8 @@ class Obd2Session(ProtocolSession):
     def read_ecu_info(self, *, timeout_s: float = 1.0) -> EcuInfo:
         """Query Mode 09 VIN (0x02), CALID (0x04), and CVN (0x06)."""
         with self._lock:
+            if not self.is_open:
+                raise ProtocolError("OBD-II session is closed")
             if getattr(self.connection.config, "listen_only", False):
                 raise ProtocolError("cannot read OBD-II ECU info in listen-only mode")
             if not getattr(self.connection, "is_open", True):

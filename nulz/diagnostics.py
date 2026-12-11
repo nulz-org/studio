@@ -291,8 +291,7 @@ class DiagnosticsProvider:
         timeout_s: float = 1.0,
     ) -> list[DtcEntry]:
         """Read DTCs from the active session and enrich each entry with descriptions."""
-        if not getattr(self.session, "is_open", False):
-            raise ProtocolError("Cannot read DTCs: protocol session is closed")
+        _require_open_tx_session(self.session, "read DTCs")
         if isinstance(self.session, Obd2Session):
             raw_list = self.session.read_dtcs(
                 timeout_s=timeout_s,
@@ -323,6 +322,7 @@ class DiagnosticsProvider:
         timeout_s: float = 1.0,
     ) -> FreezeFrameSnapshot:
         """Read Freeze Frame data for supported protocols (OBD-II Mode 02 / UDS 0x19 0x04 / KWP 0x12)."""
+        _require_open_tx_session(self.session, "read freeze frame")
         if isinstance(self.session, Obd2Session):
             eff_frame = 0 if frame_number is None else int(frame_number)
             ff_dtc, data = self.session.read_freeze_frame(
@@ -466,10 +466,7 @@ class EcuToolsProvider:
         return _session_is_listen_only(self.session)
 
     def read_ecu_info(self, *, timeout_s: float = 1.0) -> EcuInfo:
-        if self.session is None:
-            raise ProtocolError("No active diagnostic protocol session")
-        if not getattr(self.session, "is_open", False):
-            raise ProtocolError("Cannot read ECU info: protocol session is closed")
+        _require_open_tx_session(self.session, "read ECU info")
         return self.session.read_ecu_info(timeout_s=timeout_s)
 
     def reset_ecu(
@@ -543,6 +540,9 @@ class EcuToolsProvider:
                 return self.from_model(model)
             if not _session_is_open(self.session):
                 raise ProtocolError("Cannot read Learning Table Values: protocol session is closed")
+            raise ProtocolError(
+                "Cannot read Learning Table Values while transport is in listen-only mode"
+            )
         if isinstance(self.session, SsmSession):
             return self._read_ssm_ltv(self.session, ssm_profile=ssm_profile, timeout_s=timeout_s)
         if isinstance(self.session, UdsSession):
@@ -750,14 +750,14 @@ class EcuToolsProvider:
 
     def _read_obd2_ltv(self, session: Obd2Session, *, timeout_s: float = 1.0) -> LearningTableSnapshot:
         want = [
+            "obd:ect",
+            "obd:calc_load",
+            "obd:iat",
+            "obd:timing",
             "obd:stft_b1",
             "obd:ltft_b1",
             "obd:stft_b2",
             "obd:ltft_b2",
-            "obd:timing",
-            "obd:ect",
-            "obd:iat",
-            "obd:calc_load",
         ]
         avail = {p.key: p for p in session.available_parameters()}
         keys = [k for k in want if k in avail]

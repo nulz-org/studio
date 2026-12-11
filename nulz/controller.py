@@ -444,30 +444,38 @@ class DashboardController(
         return writer.wait_idle(timeout=timeout)
 
     def base_catalog(
-        self, *, include_replay: bool = True
+        self,
+        *,
+        include_replay: bool = True,
+        include_live_sessions: bool = True,
     ) -> dashboard_channels.ChannelCatalog | None:
         """Build the non-virtual base catalog including external and protocol channels."""
         decoder = getattr(self.model, "decoder", None)
         decoder_schema = getattr(decoder, "schema", None)
         if decoder_schema is None:
             return None
-        watch_session = getattr(self.model, "watch_session", None)
+        watch_session = (
+            getattr(self.model, "watch_session", None) if include_live_sessions else None
+        )
         base_cat = dashboard_channels.ChannelCatalog.from_schema(
             decoder_schema,
             watch_session=watch_session,
         )
         ext_channels = tuple(self._external_channel_defs.values())
-        if include_replay:
+        if include_replay and include_live_sessions:
             proto_channels = tuple(self._protocol_channel_defs.values())
         else:
-            non_replay: dict[str, ProtocolParameter] = dict(self._logger_xml_channel_defs)
-            for other_sid, (other_sess, _ev, _th, _p, _orig) in self._protocol_sessions.items():
-                for ch in other_sess.channel_defs():
-                    non_replay[ch.key] = ch
-                for k in self._protocol_keys.get(other_sid, ()):
-                    if k not in non_replay and k in self._protocol_channel_defs:
-                        non_replay[k] = self._protocol_channel_defs[k]
-            proto_channels = tuple(non_replay.values())
+            merged: dict[str, ProtocolParameter] = dict(self._logger_xml_channel_defs)
+            if include_replay:
+                merged.update(self._replay_channel_defs)
+            if include_live_sessions:
+                for other_sid, (other_sess, _ev, _th, _p, _orig) in self._protocol_sessions.items():
+                    for ch in other_sess.channel_defs():
+                        merged[ch.key] = ch
+                    for k in self._protocol_keys.get(other_sid, ()):
+                        if k not in merged and k in self._protocol_channel_defs:
+                            merged[k] = self._protocol_channel_defs[k]
+            proto_channels = tuple(merged.values())
         if ext_channels:
             base_cat = base_cat.with_external_channels(ext_channels)
         if proto_channels:

@@ -283,6 +283,10 @@ class UdsSession(ProtocolSession):
     ) -> bytes:
         """Send a raw UDS/KWP2000 service request and return the positive response body."""
         with self._lock:
+            if not self.is_open:
+                raise ProtocolError("UDS session is closed")
+            if not getattr(self.connection, "is_open", True):
+                raise ProtocolError("UDS transport connection is not open")
             req_sid = int(sid) & 0xFF
             payload = bytes([req_sid]) + bytes(data)
             resp = self._client.request(
@@ -586,8 +590,12 @@ class UdsSession(ProtocolSession):
     ) -> bytes:
         """Nissan NCS SID 0x30 InputOutputControlByLocalIdentifier (Active Test)."""
         with self._lock:
-            if self.connection.config.listen_only:
+            if not self.is_open:
+                raise ProtocolError("UDS session is closed")
+            if getattr(self.connection.config, "listen_only", False):
                 raise ProtocolError("cannot run Active Test (0x30) in listen-only mode")
+            if not getattr(self.connection, "is_open", True):
+                raise ProtocolError("UDS transport connection is not open")
             lid_i, opt_i = int(lid), int(control_option)
             if not (0 <= lid_i <= 0xFF) or not (0 <= opt_i <= 0xFF):
                 raise ProtocolError(f"0x30 lid/control_option out of range: lid={lid}, opt={control_option}")
@@ -604,8 +612,12 @@ class UdsSession(ProtocolSession):
     ) -> bytes:
         """Service 0x31 RoutineControl (0x01 start, 0x02 stop, 0x03 requestResults)."""
         with self._lock:
-            if self.connection.config.listen_only:
+            if not self.is_open:
+                raise ProtocolError("UDS session is closed")
+            if getattr(self.connection.config, "listen_only", False):
                 raise ProtocolError("cannot run RoutineControl (0x31) in listen-only mode")
+            if not getattr(self.connection, "is_open", True):
+                raise ProtocolError("UDS transport connection is not open")
             sub_i, rid_i = int(subfunction), int(routine_id)
             if not (0 <= sub_i <= 0xFF) or not (0 <= rid_i <= 0xFFFF):
                 raise ProtocolError(f"0x31 subfunction/routine_id out of range: {subfunction}, {routine_id}")
@@ -631,8 +643,12 @@ class UdsSession(ProtocolSession):
         - LID 1..20 sends ``3B LID VALUE CONTROL`` (0x00=apply, 0x55=store, 0xFF=finish).
         """
         with self._lock:
-            if self.connection.config.listen_only:
+            if not self.is_open:
+                raise ProtocolError("UDS session is closed")
+            if getattr(self.connection.config, "listen_only", False):
                 raise ProtocolError("cannot access Work Support (0x3B) in listen-only mode")
+            if not getattr(self.connection, "is_open", True):
+                raise ProtocolError("UDS transport connection is not open")
             lid_byte = int(lid)
             if not (0 <= lid_byte <= 0xFF):
                 raise ProtocolError(f"Work Support LID out of range (0..0xFF): {lid}")
@@ -882,6 +898,8 @@ class UdsSession(ProtocolSession):
     def read_ecu_info(self, *, timeout_s: float = 1.0) -> EcuInfo:
         """Query UDS 0xF1xx identification DIDs and (for Nissan NCS) 0x21 0x10 ECU ID."""
         with self._lock:
+            if not self.is_open:
+                raise ProtocolError("UDS session is closed")
             if getattr(self.connection.config, "listen_only", False):
                 raise ProtocolError("cannot read UDS ECU info in listen-only mode")
             if not getattr(self.connection, "is_open", True):

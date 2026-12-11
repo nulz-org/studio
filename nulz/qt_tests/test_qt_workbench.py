@@ -1294,6 +1294,113 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win._replace_active_tab_widgets((custom_spec,))
                 win._on_channel_dropped_on_widget(custom_spec.id, "rpm", QPoint(10, 10))
                 self.assertEqual(win._workspace.active_tab.widgets[0].ids, ())
+
+                # 8) Round-3 UI regressions: TSV filter overrides .csv initial, dotted filename
+                # preserved, preset overrides vs UI-only keys, OBD-II reset_mode_combo filtering,
+                # and volt TPS ignored by RoadDynoWidgetCard.
+                csv_to_tsv = Path(tmp) / "switch_filter.csv"
+                try:
+                    QFileDialog.getSaveFileName = staticmethod(
+                        lambda *a, **kw: (str(csv_to_tsv), "TSV Logs (*.tsv)")
+                    )
+                    win.start_csv_recording_dialog()
+                finally:
+                    QFileDialog.getSaveFileName = orig_get_save
+                self.assertEqual(win._last_recording_path, csv_to_tsv.with_suffix(".tsv"))
+                win.controller.stop_recording()
+
+                dotted_base = Path(tmp) / "pull.2026.12"
+                try:
+                    QFileDialog.getSaveFileName = staticmethod(
+                        lambda *a, **kw: (str(dotted_base), "CSV Logs (*.csv)")
+                    )
+                    win.start_csv_recording_dialog()
+                finally:
+                    QFileDialog.getSaveFileName = orig_get_save
+                self.assertEqual(win._last_recording_path, Path(tmp) / "pull.2026.12.csv")
+                win.controller.stop_recording()
+
+                override_spec = WidgetSpec(
+                    id="w-dyno-ovr",
+                    type="road_dyno",
+                    title="Overridden V36",
+                    x=0,
+                    y=0,
+                    w=14,
+                    h=9,
+                    ids=(),
+                    options={"preset": "vq25hr_v36_5at", "mass_kg": 1700.0},
+                )
+                ovr_card = RoadDynoWidgetCard(override_spec, parent=win)
+                self.assertEqual(ovr_card.preset_combo.currentData(), "__custom__")
+                ovr_card.deleteLater()
+
+                ui_only_spec = WidgetSpec(
+                    id="w-dyno-ui",
+                    type="road_dyno",
+                    title="Collapsed Dyno",
+                    x=0,
+                    y=0,
+                    w=14,
+                    h=9,
+                    ids=(),
+                    options={"collapsed": False, "expanded_h": 9},
+                )
+                ui_card = RoadDynoWidgetCard(ui_only_spec, parent=win)
+                self.assertNotEqual(ui_card.preset_combo.currentData(), "__custom__")
+                ui_card.deleteLater()
+
+                ed_ovr = WidgetEditorDialog(
+                    widget=override_spec,
+                    catalog=win.controller.catalog,
+                    widget_registry=default_widget_registry(),
+                    colors={},
+                    theme=win._theme,
+                    parent=win,
+                )
+                self.assertEqual(ed_ovr.dyno_preset_combo.currentData(), "__custom__")
+                v36_idx = ed_ovr.dyno_preset_combo.findData("vq25hr_v36_5at")
+                ed_ovr.dyno_preset_combo.setCurrentIndex(v36_idx)
+                ed_ovr._on_save()
+                assert ed_ovr.result_spec is not None
+                self.assertAlmostEqual(ed_ovr.result_spec.options.get("mass_kg"), 1620.0, places=1)
+                ed_ovr.deleteLater()
+
+                # OBD-II EcuToolsDialog exposes only 'learned' reset mode (not UDS hard/soft).
+                ecu_obd_dlg = EcuToolsDialog(win.controller, session=tx_sess, parent=win)
+                obd_modes = [
+                    ecu_obd_dlg.reset_mode_combo.itemData(i)
+                    for i in range(ecu_obd_dlg.reset_mode_combo.count())
+                ]
+                self.assertEqual(obd_modes, ["learned"])
+                ecu_obd_dlg.deleteLater()
+
+                # Volt TPS column in CSV does not suppress RoadDynoWidgetCard WOT pull detection.
+                from tools.can_dashboard import replay as dashboard_replay
+
+                volt_csv = Path(tmp) / "volt_tps_pull.csv"
+                volt_lines = ["Time (s),Engine Speed (RPM),Vehicle Speed (km/h),Throttle Position (V)"]
+                for idx in range(25):
+                    volt_lines.append(f"{idx * 0.15:.2f},{2500.0 + idx * 190.0:.1f},{45.0 + idx * 4.2:.1f},4.35")
+                volt_csv.write_text("\n".join(volt_lines) + "\n", encoding="utf-8")
+                volt_tl = dashboard_replay.load_timeline(
+                    volt_csv, 0x6F0, catalog=win.controller.base_catalog(include_replay=False)
+                )
+                win.controller.open_replay(volt_tl)
+                volt_card = RoadDynoWidgetCard(spec, parent=win)
+                volt_card.set_theme(win._theme)
+                volt_ctx = WidgetRenderContext(
+                    controller=win.controller,
+                    catalog=win.controller.catalog,
+                    theme=win._theme,
+                    colors={},
+                    active_page_id=None,
+                    replay_active=True,
+                )
+                volt_card.refresh(volt_ctx)
+                self.assertIsNotNone(volt_card.last_result)
+                volt_card.deleteLater()
+                win.controller.stop_source()
             finally:
                 win.shutdown()
                 win.deleteLater()

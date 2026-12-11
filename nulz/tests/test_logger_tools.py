@@ -1016,6 +1016,217 @@ class Step0B3HardeningTests(unittest.TestCase):
             self.assertIsNone(ff_obd.dtc_code)
             self.assertEqual(obd_ff_calls, 3)
 
+    def test_round3_regressions(self) -> None:
+        """Cover Round-3 review fixes across CSV/excerpt/model/MCP and diagnostic protocols."""
+        from tools.can_dashboard import channels as dashboard_channels
+        from tools.can_dashboard import events as dashboard_events
+        from tools.can_dashboard import excerpt as dashboard_excerpt
+        from tools.can_dashboard import replay as dashboard_replay
+        from tools.can_dashboard import virtuals as dashboard_virtuals
+        from tools.can_dashboard.controller import DashboardController
+        from tools.can_dashboard.model import DashboardModel, SnapshotRecord
+        from tools.can_dashboard.protocols.base import ProtocolError, ProtocolParameter
+        from tools.can_dashboard.protocols.obd2 import Obd2Protocol
+        from tools.can_dashboard.protocols.ssm import SsmProtocol
+        from tools.can_dashboard.protocols.uds import UdsProtocol
+        from tools.can_dashboard.transport.base import TransportConfig, TransportError
+
+        # 1) base_catalog(include_live_sessions=False) excludes active protocol sessions.
+        ctrl = DashboardController(schema=can_telemetry.DEFAULT_SCHEMA)
+        obd_conn_live = _IsoTpLoopbackEcuConnection(lambda req: None)
+        obd_live = Obd2Protocol().create_session(obd_conn_live)
+        ctrl._protocol_sessions["obd_live"] = (obd_live, None, None, None, None)
+        ctrl._rebuild_protocol_channel_defs()
+        self.assertIsNotNone(ctrl.base_catalog(include_replay=False).get("obd:maf"))
+        self.assertIsNone(
+            ctrl.base_catalog(include_replay=False, include_live_sessions=False).get("obd:maf")
+        )
+        ctrl._protocol_sessions.clear()
+        ctrl._rebuild_protocol_channel_defs()
+
+        # 2) CSV rename_marker writes no orphan renames, so renaming back after reload works.
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            live_csv = tdir / "rename_roundtrip.csv"
+            self.assertTrue(ctrl.start_recording(live_csv, force=True))
+            ctrl.model.stock_rpm = 3000.0
+            ctrl.record_snapshot(None, ctrl.clock.monotonic() + 0.1)
+            ev = ctrl.mark_now("Marker 1")
+            assert ev is not None
+            ctrl.stop_recording()
+            self.assertIsNotNone(ctrl.rename_marker(ev, "Pull 1"))
+            _markers, renames = dashboard_events.load_sidecar(live_csv)
+            self.assertEqual(renames, {})
+            reloaded = dashboard_replay.load_timeline(live_csv, 0x6F0, catalog=ctrl.base_catalog())
+            self.assertEqual(reloaded.sidecar_markers[0].label, "Pull 1")
+            reverted = reloaded.rename_marker(reloaded.sidecar_markers[0], "Marker 1")
+            self.assertIsNotNone(reverted)
+            assert reverted is not None
+            self.assertEqual(reverted.label, "Marker 1")
+
+            # 3) excerpt._write_csv propagates logparam_to_key for fx:* and aligns sidecar markers
+            # when origin < window.times[0].
+            src_csv = tdir / "lp_excerpt_src.csv"
+            src_csv.write_text(
+                "time_s,Engine Speed (RPM)\n0.0,1000\n11.5,3000\n12.0,4500\n14.0,6000\n",
+                encoding="utf-8",
+            )
+            tl_src = dashboard_replay.load_timeline(src_csv, 0x6F0, catalog=ctrl.base_catalog())
+            tl_src.add_marker(12.0, "Peak")
+            vp = dashboard_virtuals.VirtualParam(
+                id="vp-krpm",
+                name="KRPM",
+                formula="P8 / 1000",
+                unit="krpm",
+                digits=2,
+            )
+            out_csv = tdir / "lp_excerpt_out.csv"
+            dashboard_excerpt.save_excerpt(
+                tl_src,
+                10.0,
+                15.0,
+                out_csv,
+                force=True,
+                origin=10.0,
+                virtuals=(vp,),
+            )
+            re_tl = dashboard_replay.load_timeline(out_csv, 0x6F0, catalog=ctrl.base_catalog())
+            self.assertAlmostEqual(re_tl.sidecar_markers[0].time, 0.5, places=3)
+            out_text = out_csv.read_text(encoding="utf-8")
+            self.assertIn("3.00", out_text)
+            self.assertIn("4.50", out_text)
+
+        # 4) unit_conflict resets when a later ROMRAIDER_CSV_ALIASES candidate matches;
+        # Throttle Position (V) does not claim absolute_throttle or P13.
+        base_cat = dashboard_channels.ChannelCatalog.from_schema()
+        cat_loads = base_cat.with_protocol_channels(
+            (
+                ProtocolParameter(key="calculated_load", param_id="cl", label="Calculated Load", group="T", unit="%"),
+                ProtocolParameter(key="engine_load", param_id="el", label="Engine Load", group="T", unit="g/rev"),
+            )
+        )
+        mappings, _defs, lp_map = csv_log.map_csv_columns_to_catalog(
+            ["Time (s)", "Engine Load (g/rev)", "Throttle Position (V)"],
+            time_col_index=0,
+            catalog=cat_loads,
+        )
+        self.assertEqual(lp_map.get("P1"), "engine_load")
+        self.assertNotIn("P13", lp_map)
+        tps_map = next(m for m in mappings if "Throttle" in m.raw_header)
+        self.assertTrue(tps_map.channel_key.startswith("csv:"))
+
+        # 5) DashboardModel.value() consistency for selected_map/rpm/speed/tcm_gear & longitudinal_g.
+        dm = DashboardModel(0x6F0)
+        dm.process_record(
+            SnapshotRecord(
+                timestamp=0.0,
+                values={"selected_map": 2.0, "rpm": 3000.0, "vehicle_speed_kmh": 0.0, "tcm_gear": 3.0, "longitudinal_g": 0.1},
+                decoded=True,
+            ),
+            now=1.0,
+        )
+        dm.process_record(
+            SnapshotRecord(
+                timestamp=0.1,
+                values={"selected_map": 2.0, "rpm": 3500.0, "vehicle_speed_kmh": 10.0, "tcm_gear": 3.0, "longitudinal_g": 0.5},
+                decoded=True,
+            ),
+            now=1.1,
+        )
+        self.assertEqual(dm.value("selected_map"), 2)
+        self.assertEqual(dm.value("rpm"), 3500.0)
+        self.assertEqual(dm.value("vehicle_speed_kmh"), 10.0)
+        self.assertEqual(dm.value("tcm_gear"), 3)
+        self.assertAlmostEqual(dm.value("longitudinal_g"), dm.numeric_values()["longitudinal_g"], places=4)
+        dm.process_record(
+            SnapshotRecord(
+                timestamp=0.2,
+                values={"vehicle_speed_kmh": float("nan"), "longitudinal_g": float("nan")},
+                decoded=True,
+            ),
+            now=1.2,
+        )
+        self.assertIsNone(dm.longitudinal_g)
+        self.assertIsNone(dm.value("longitudinal_g"))
+
+        # 6) MAF-only single-bank OBD-II freeze frame without MAP/B2 still reads VSS/Timing/IAT/MAF/TPS;
+        # open-loop OBD-II LTV without 0x06/0x07 still reads ECT/Timing; Mode 07 TransportError propagates.
+        def obd_maf_only_ecu(req: bytes):
+            if req == b"\x02\x02\x00":
+                return b"\x42\x02\x00\x03\x00"
+            if req == b"\x02\x00\x00":
+                return bytes([0x7F, 0x02, 0x12])
+            if req == b"\x02\x0C\x00":
+                return b"\x42\x0C\x00\x1F\x40"
+            if req == b"\x02\x0D\x00":
+                return b"\x42\x0D\x00\x50"
+            if req == b"\x02\x10\x00":
+                return b"\x42\x10\x00\x04\xE2"
+            if req == b"\x02\x11\x00":
+                return b"\x42\x11\x00\xD0"
+            if req[0] == 0x02 and req[1] in (0x08, 0x09, 0x0B):
+                return None  # 3 optional sensors absent & silent
+            if req[0] == 0x02:
+                return bytes([0x7F, 0x02, 0x12])
+            if req == b"\x01\x05":
+                return b"\x41\x05\x82"
+            if req == b"\x01\x0E":
+                return b"\x41\x0E\x90"
+            if req[0] == 0x01:
+                return None  # open-loop ECU ignores trims silently
+            if req == b"\x03":
+                return b"\x43\x00\x00"
+            if req == b"\x07":
+                raise TransportError("adapter disconnected")
+            return None
+
+        mconn = _IsoTpLoopbackEcuConnection(obd_maf_only_ecu)
+        mobd = Obd2Protocol().create_session(mconn)
+        with mobd:
+            ff_dtc, ff_vals = mobd.read_freeze_frame(frame_number=0, timeout_s=0.05)
+            self.assertEqual(ff_dtc, "P0300")
+            self.assertIn("Vehicle Speed", ff_vals)
+            self.assertIn("Mass Air Flow", ff_vals)
+            self.assertIn("Throttle Position", ff_vals)
+            ltv_open = EcuToolsProvider(mobd).read_learning_table_values(timeout_s=0.05)
+            self.assertTrue(any(f.label == "Coolant Temperature" for f in ltv_open.summary_fields))
+            with self.assertRaises(ProtocolError):
+                mobd.read_dtcs(include_pending=True, timeout_s=0.05)
+
+        # 7) listen_only LTV with model=None raises ProtocolError; closed UDS/SSM sessions block TX.
+        lo_conn = _IsoTpLoopbackEcuConnection(lambda req: b"\x54")
+        lo_conn.config = TransportConfig(provider_id="mock", channel="loop0", listen_only=True)
+        lo_obd = Obd2Protocol().create_session(lo_conn)
+        with lo_obd:
+            with self.assertRaises(ProtocolError):
+                EcuToolsProvider(lo_obd).read_learning_table_values(model=None)
+
+        shared_uconn = _IsoTpLoopbackEcuConnection(lambda req: b"\x70\x01\x00")
+        shared_uconn.open()
+        try:
+            uds_s = UdsProtocol().create_session(shared_uconn, profile="nissan_ncs")
+            with uds_s:
+                pass
+            with self.assertRaises(ProtocolError):
+                uds_s.nissan_io_control(0x01, 0x01)
+            with self.assertRaises(ProtocolError):
+                uds_s.routine_control(0x01, 0x0201)
+            with self.assertRaises(ProtocolError):
+                uds_s.nissan_work_support(0x00)
+            with self.assertRaises(ProtocolError):
+                uds_s.read_ecu_info()
+            ssm_s = SsmProtocol().create_session(shared_uconn, transport_mode="can")
+            with ssm_s:
+                pass
+            with self.assertRaises(ProtocolError):
+                ssm_s.ecu_init()
+            with self.assertRaises(ProtocolError):
+                ssm_s.read_addresses([0x000008])
+            with self.assertRaises(ProtocolError):
+                ssm_s.read_dtcs()
+        finally:
+            shared_uconn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

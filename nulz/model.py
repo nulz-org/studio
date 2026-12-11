@@ -996,6 +996,7 @@ class DashboardModel:
                 self.vehicle_speed_raw = None
                 self.vehicle_speed_kmh = None
                 self._last_speed_sample = None
+                self.longitudinal_g = None
         for name, label_attr, setter in (
             ("gear_raw", "gear", self._set_gear),
             ("ascd_button_raw", "ascd_button", self._set_ascd_button),
@@ -1355,6 +1356,18 @@ class DashboardModel:
         """Return shown value of any metric key (core, watch, derived, or stock)."""
         if key == "coolant":
             return self.coolant_551_c if self.coolant_551_c is not None else default
+        if key == "selected_map":
+            val = self.selected_map
+            if val is not None:
+                return val
+        if key in ("rpm", "stock_rpm") and self.stock_rpm is not None:
+            return self.stock_rpm
+        if key == "vehicle_speed_kmh" and self.vehicle_speed_kmh is not None:
+            return self.vehicle_speed_kmh
+        if key == "tcm_gear" and self.tcm_gear is not None:
+            return self.tcm_gear
+        if key == "longitudinal_g" and key in self.protocol_values:
+            return self.protocol_values[key]
         if key in DERIVED_KEYS:
             val = getattr(self, key, None)
             if val is not None:

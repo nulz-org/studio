@@ -408,6 +408,9 @@ def _write_csv(
     extra_defs = getattr(source_tl, "channel_defs", ())
     if extra_defs:
         base_catalog = base_catalog.with_protocol_channels(extra_defs)
+    lp_aliases = getattr(source_tl, "logparam_to_key", None)
+    if lp_aliases:
+        base_catalog = base_catalog.with_logparam_aliases(lp_aliases)
     engine = (
         dashboard_virtuals.VirtualEngine(base_catalog, virtuals)
         if base_catalog is not None and virtuals
@@ -426,7 +429,9 @@ def _write_csv(
     if not window.times:
         return 0, 0.0, 0.0, source_tl
 
-    base = window.times[0] if origin is None else float(origin)
+    # CSV replay always shifts time_s so row 0 starts at 0.0s; anchor both CSV
+    # rows and exported sidecar markers to window.times[0] so they stay aligned.
+    base = float(window.times[0])
     source_is_csv = getattr(source_tl, "kind", "") == "CSV"
     headers = ["time_s"]
     used_names = {"time_s"}
@@ -477,17 +482,23 @@ def _export_sidecar_if_present(
     source_renames = getattr(timeline, "sidecar_renames", None)
     if source_markers is None and source_renames is None:
         source_markers, source_renames = dashboard_events.load_sidecar(timeline.path)
-    kept_markers = [
-        dashboard_events.EventRecord(
-            time=max(0.0, item.time - base),
-            kind="Manual",
-            label=item.label,
-            source="sidecar",
-            original_label=item.label,
-        )
-        for item in (source_markers or ())
-        if start <= item.time <= stop
-    ]
+    kept_markers = []
+    for item in (source_markers or ()):
+        if start <= item.time <= stop:
+            label = (
+                source_renames.get(item.rename_key, item.label)
+                if source_renames
+                else item.label
+            )
+            kept_markers.append(
+                dashboard_events.EventRecord(
+                    time=max(0.0, item.time - base),
+                    kind="Manual",
+                    label=label,
+                    source="sidecar",
+                    original_label=label,
+                )
+            )
     kept_renames: dict[str, str] = {}
     mlg_markers = getattr(timeline, "mlg_markers", ())
     if target_is_csv:

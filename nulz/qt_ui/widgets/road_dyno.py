@@ -35,6 +35,25 @@ def _mono_font(px: int, *, bold: bool = False) -> QFont:
     return font
 
 
+_DYNO_PROFILE_KEYS: frozenset[str] = frozenset(VehicleDynoProfile().to_dict().keys())
+
+
+def classify_dyno_options(options: dict | None) -> tuple[str, bool]:
+    """Return ``(preset_key, is_custom)`` ignoring non-profile UI keys (e.g. ``collapsed``)."""
+    opts = options or {}
+    preset_key = str(opts.get("preset", "") or "").strip().lower()
+    has_profile_keys = any(k in _DYNO_PROFILE_KEYS for k in opts)
+    if preset_key in VEHICLE_DYNO_PRESETS:
+        if not has_profile_keys:
+            return preset_key, False
+        eff = VehicleDynoProfile.from_dict(opts).validated()
+        stock = VEHICLE_DYNO_PRESETS[preset_key].validated()
+        return preset_key, (eff != stock)
+    if has_profile_keys:
+        return "", True
+    return "", False
+
+
 class _RoadDynoCanvas(QWidget):
     """Dual-axis QPainter HP/kW & Torque vs RPM curve plot with optional baseline overlay."""
 
@@ -245,17 +264,11 @@ class RoadDynoWidgetCard(WidgetCardBase):
         lay.addWidget(self._canvas, 1)
 
     def _sync_preset_combo(self, options: dict) -> None:
-        preset_key = str((options or {}).get("preset", "") or "").strip().lower()
+        preset_key, is_custom = classify_dyno_options(options)
         self.preset_combo.blockSignals(True)
         try:
             custom_idx = self.preset_combo.findData("__custom__")
-            if preset_key in VEHICLE_DYNO_PRESETS:
-                if custom_idx >= 0:
-                    self.preset_combo.removeItem(custom_idx)
-                idx = self.preset_combo.findData(preset_key)
-                if idx >= 0:
-                    self.preset_combo.setCurrentIndex(idx)
-            elif options:
+            if is_custom:
                 label = f"Custom ({self._profile.name})"
                 if custom_idx >= 0:
                     self.preset_combo.setItemText(custom_idx, label)
@@ -266,7 +279,11 @@ class RoadDynoWidgetCard(WidgetCardBase):
             else:
                 if custom_idx >= 0:
                     self.preset_combo.removeItem(custom_idx)
-                if self.preset_combo.count() > 0:
+                if preset_key in VEHICLE_DYNO_PRESETS:
+                    idx = self.preset_combo.findData(preset_key)
+                    if idx >= 0:
+                        self.preset_combo.setCurrentIndex(idx)
+                elif self.preset_combo.count() > 0:
                     self.preset_combo.setCurrentIndex(0)
         finally:
             self.preset_combo.blockSignals(False)
@@ -325,7 +342,12 @@ class RoadDynoWidgetCard(WidgetCardBase):
                     self.preset_combo.blockSignals(False)
             self._profile = VEHICLE_DYNO_PRESETS[key]
             self._last_sig = None
-            opts = dict(self._profile.to_dict())
+            opts = {
+                k: v
+                for k, v in (self.spec.options or {}).items()
+                if k not in _DYNO_PROFILE_KEYS and k != "preset"
+            }
+            opts.update(self._profile.to_dict())
             opts["preset"] = key
             self.options_updated.emit(self.spec.id, opts)
             if self._last_ctx is not None:
@@ -431,8 +453,16 @@ class RoadDynoWidgetCard(WidgetCardBase):
             ),
             ("P13",),
         ) or ("absolute_throttle",)
+        if cat is not None:
+            tps_pct_cands = tuple(
+                cand
+                for cand in tps_cands
+                if (cat.base_unit_for(cand) or "").strip().lower() in ("", "%", "pct", "percent")
+            )
+        else:
+            tps_pct_cands = tps_cands
         req_keys: list[str] = []
-        for group in (rpm_cands, spd_cands, tps_cands):
+        for group in (rpm_cands, spd_cands, tps_pct_cands):
             for cand in group:
                 if cand not in req_keys:
                     req_keys.append(cand)
@@ -446,7 +476,7 @@ class RoadDynoWidgetCard(WidgetCardBase):
         )
         rpm_key = self._first_populated_key(win.series, rpm_cands) or rpm_cands[0]
         spd_key = self._first_populated_key(win.series, spd_cands)
-        tps_key = self._first_populated_key(win.series, tps_cands)
+        tps_key = self._first_populated_key(win.series, tps_pct_cands)
 
         speeds_raw = win.series.get(spd_key) if spd_key is not None else None
         speeds_kmh = speeds_raw

@@ -184,7 +184,10 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 cid = int(ctrl.model.can_id) if can_id_val is None else int(
                     int(str(can_id_val), 0) if isinstance(can_id_val, str) else can_id_val
                 )
-                return cid, ctrl.schema, ctrl.base_catalog(include_replay=False)
+                return cid, ctrl.schema, ctrl.base_catalog(
+                    include_replay=False,
+                    include_live_sessions=False,
+                )
 
             can_id, schema, base_cat = bridge.invoke(_get_load_params)
             # Load timeline off the UI thread so large logs do not block Qt.

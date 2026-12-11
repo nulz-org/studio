@@ -1599,9 +1599,17 @@ class DashboardMainWindow(QMainWindow):
         if not chosen:
             return
         path = Path(chosen)
-        if path.suffix.lower() not in (".csv", ".tsv"):
-            default_ext = ".tsv" if "tsv" in (selected_filter or "").lower() else ".csv"
-            path = path.with_suffix(default_ext)
+        filt_low = (selected_filter or "").lower()
+        wants_tsv = "tsv" in filt_low
+        wants_csv = "csv" in filt_low
+        suffix_low = path.suffix.lower()
+        if wants_tsv and suffix_low == ".csv":
+            path = path.with_suffix(".tsv")
+        elif wants_csv and suffix_low == ".tsv":
+            path = path.with_suffix(".csv")
+        elif suffix_low not in (".csv", ".tsv"):
+            default_ext = ".tsv" if wants_tsv else ".csv"
+            path = path.with_name(f"{path.name}{default_ext}")
         self.remember_dialog_dir("logs", path)
         if self.controller.start_recording(path, force=True):
             self._last_recording_path = path
