@@ -128,7 +128,8 @@ def _build_python_can_kwargs(config: TransportConfig, can_module: Any) -> dict[s
             kwargs["address"] = int(addr_idx)
     elif iface == "kvaser":
         kwargs["bitrate"] = int(config.bitrate)
-        kwargs["listen_only"] = bool(config.listen_only)
+        # python-can KvaserBus uses driver_mode (False=DRIVER_MODE_SILENT, True=DRIVER_MODE_NORMAL).
+        kwargs["driver_mode"] = not bool(config.listen_only)
     elif iface == "vector":
         kwargs["bitrate"] = int(config.bitrate)
         kwargs["listen_only"] = bool(config.listen_only)
@@ -222,21 +223,36 @@ class PythonCanConnection(TransportConnection):
         bus = self._bus
         if bus is None:
             raise TransportError("CAN bus is not open")
-        msg = bus.recv(timeout=max(0.0, float(timeout_s)))
-        if msg is None:
-            return None
-        raw_data = msg.data
-        data = raw_data if type(raw_data) is bytes else bytes(raw_data)
-        return FrameRecord(
-            arbitration_id=int(msg.arbitration_id),
-            data=data,
-            timestamp=float(getattr(msg, "timestamp", 0.0) or 0.0),
-            received_monotonic=time.monotonic(),
-            is_extended_id=bool(getattr(msg, "is_extended_id", False)),
-            is_remote_frame=bool(getattr(msg, "is_remote_frame", False)),
-            is_error_frame=bool(getattr(msg, "is_error_frame", False)),
-            dlc=getattr(msg, "dlc", len(data)),
-        )
+        timeout_val = max(0.0, float(timeout_s))
+        deadline = time.monotonic() + timeout_val
+        skipped = 0
+        while True:
+            rem = 0.0 if timeout_val == 0.0 else max(0.0, deadline - time.monotonic())
+            msg = bus.recv(timeout=rem)
+            if msg is None:
+                return None
+            # Some backends (notably gs_usb) emit hardware TX echoes with is_rx=False
+            # even when receive_own_messages=False.
+            if getattr(msg, "is_rx", True) is False:
+                skipped += 1
+                if timeout_val > 0.0:
+                    if time.monotonic() >= deadline:
+                        return None
+                elif skipped >= 64:
+                    return None
+                continue
+            raw_data = msg.data
+            data = raw_data if type(raw_data) is bytes else bytes(raw_data)
+            return FrameRecord(
+                arbitration_id=int(msg.arbitration_id),
+                data=data,
+                timestamp=float(getattr(msg, "timestamp", 0.0) or 0.0),
+                received_monotonic=time.monotonic(),
+                is_extended_id=bool(getattr(msg, "is_extended_id", False)),
+                is_remote_frame=bool(getattr(msg, "is_remote_frame", False)),
+                is_error_frame=bool(getattr(msg, "is_error_frame", False)),
+                dlc=getattr(msg, "dlc", len(data)),
+            )
 
     def send_frame(
         self,

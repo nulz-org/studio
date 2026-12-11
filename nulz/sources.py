@@ -933,8 +933,17 @@ def _run_transport(
         emit(SourceStatus("error", f"{prov_id}/{iface} initialization failed: {error}", at=time.monotonic()))
         return
     live_ifaces = prov.live_can_interfaces()
-    if not prov.capabilities.can_frames or (live_ifaces and iface.lower() not in live_ifaces and prov.provider_id != "python-can"):
+    iface_low = iface.strip().lower()
+    proto_low = proto.strip().lower()
+    if not prov.capabilities.can_frames or not live_ifaces:
         msg = f"{prov_id}/{iface} does not support live raw CAN streaming"
+        _cancel_queued_on_exit(control_requests, emit, msg)
+        emit(SourceStatus("error", msg, at=time.monotonic()))
+        return
+    if prov.provider_id != "python-can" and (
+        iface_low not in live_ifaces or (proto_low and proto_low not in live_ifaces)
+    ):
+        msg = f"{prov_id}/{iface} (protocol={proto_low or iface_low}) does not support live raw CAN streaming"
         _cancel_queued_on_exit(control_requests, emit, msg)
         emit(SourceStatus("error", msg, at=time.monotonic()))
         return

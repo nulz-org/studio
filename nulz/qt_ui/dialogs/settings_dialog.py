@@ -469,8 +469,10 @@ class SettingsDialog(QDialog):
 
     def _populate_interfaces_for_provider(self, *, preferred_interface: str = "") -> None:
         pid = self._selected_provider_id()
-        prev_text = (preferred_interface or self.interface_combo.currentText()).strip().lower()
+        pref = preferred_interface.strip().lower()
+        prev_text = (pref or self.interface_combo.currentText()).strip().lower()
         self.interface_combo.blockSignals(True)
+        self.interface_combo.setEditable(pid == "python-can")
         self.interface_combo.clear()
         try:
             prov = self._transport_registry.get(pid)
@@ -481,30 +483,28 @@ class SettingsDialog(QDialog):
             self.interface_combo.addItem(name, name)
         if prev_text and prev_text in ifaces:
             self.interface_combo.setCurrentText(prev_text)
-        elif prev_text and pid == "python-can":
-            # Preserve custom python-can backend names (e.g. ixxat, canalystii) across reopen.
-            self.interface_combo.addItem(prev_text, prev_text)
-            self.interface_combo.setCurrentText(prev_text)
+        elif pref and pid == "python-can":
+            # Preserve custom python-can backend names (e.g. ixxat, canalystii) across reopen,
+            # without carrying another provider's interface (such as j2534 "can") across switches.
+            self.interface_combo.addItem(pref, pref)
+            self.interface_combo.setCurrentText(pref)
         elif ifaces:
             self.interface_combo.setCurrentIndex(0)
         self.interface_combo.blockSignals(False)
 
     def _on_provider_changed(self) -> None:
         pid = self._selected_provider_id()
+        self._discovered_devices = []
         self._populate_interfaces_for_provider()
-        cur_ch = self.channel_combo.currentText().strip()
-        if pid != "python-can" and cur_ch.upper().startswith("PCAN_USBBUS"):
-            self.channel_combo.blockSignals(True)
-            self.channel_combo.clear()
-            self.channel_combo.setCurrentText("")
-            self.channel_combo.blockSignals(False)
-        elif pid == "python-can" and not cur_ch:
-            self.channel_combo.blockSignals(True)
-            self.channel_combo.clear()
+        self.channel_combo.blockSignals(True)
+        self.channel_combo.clear()
+        if pid == "python-can":
             for ch in ("PCAN_USBBUS1", "PCAN_USBBUS2", "PCAN_USBBUS3", "PCAN_USBBUS4"):
                 self.channel_combo.addItem(ch)
             self.channel_combo.setCurrentIndex(0)
-            self.channel_combo.blockSignals(False)
+        else:
+            self.channel_combo.setCurrentText("")
+        self.channel_combo.blockSignals(False)
         self.scan_status_label.hide()
 
     def scan_adapters(self) -> list[DiscoveredDevice]:
@@ -560,6 +560,8 @@ class SettingsDialog(QDialog):
         dev = self.channel_combo.itemData(idx)
         if isinstance(dev, DiscoveredDevice) and dev.interface:
             pid = self._selected_provider_id()
+            if dev.provider_id != pid:
+                return
             try:
                 prov = self._transport_registry.get(pid)
                 live_ifaces = prov.live_can_interfaces()
@@ -603,6 +605,20 @@ class SettingsDialog(QDialog):
         interface = self.interface_combo.currentText().strip().lower() or (
             "pcan" if provider_id == "python-can" else "can"
         )
+        if provider_id != "python-can":
+            try:
+                prov = self._transport_registry.get(provider_id)
+                live_ifaces = prov.live_can_interfaces()
+            except KeyError:
+                live_ifaces = ()
+            if live_ifaces and interface not in live_ifaces:
+                allowed = ", ".join(live_ifaces)
+                self.error_label.setText(
+                    f"Interface {interface!r} is not supported for live CAN on {provider_id} (supported: {allowed})"
+                )
+                self.error_label.show()
+                self.interface_combo.setFocus()
+                return
         channel = self.channel_combo.currentText().strip()
         if not channel:
             if provider_id == "python-can" and interface == "pcan":

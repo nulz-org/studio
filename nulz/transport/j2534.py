@@ -275,7 +275,7 @@ def _resolve_j2534_protocol(interface: str | None, protocol: str | None) -> str:
         return proto_raw
     if iface_key in J2534_PROTOCOL_NAMES:
         return iface_key
-    if proto_raw in J2534_PROTOCOL_NAMES:
+    if not iface_key and proto_raw in J2534_PROTOCOL_NAMES:
         return proto_raw
     return iface_key or proto_raw or "can"
 
@@ -716,8 +716,9 @@ class J2534Connection(TransportConnection):
             raise TransportError("recv_frame requires J2534 CAN protocol")
         timeout_val = max(0.0, float(timeout_s))
         deadline = time.monotonic() + timeout_val
+        skipped = 0
         while True:
-            rem_ms = max(0, int(round((deadline - time.monotonic()) * 1000.0)))
+            rem_ms = 0 if timeout_val == 0.0 else max(0, int(round((deadline - time.monotonic()) * 1000.0)))
             msg = PASSTHRU_MSG()
             num = ctypes.c_uint32(1)
             status = api.PassThruReadMsgs(
@@ -727,12 +728,20 @@ class J2534Connection(TransportConnection):
                 return None
             self._check("PassThruReadMsgs", status)
             if msg.RxStatus & J2534_RX_IGNORE_MASK:
-                if time.monotonic() >= deadline:
+                skipped += 1
+                if timeout_val > 0.0:
+                    if time.monotonic() >= deadline:
+                        return None
+                elif skipped >= 64:
                     return None
                 continue
             raw = _extract_msg_bytes(msg)
             if len(raw) < 4:
-                if time.monotonic() >= deadline:
+                skipped += 1
+                if timeout_val > 0.0:
+                    if time.monotonic() >= deadline:
+                        return None
+                elif skipped >= 64:
                     return None
                 continue
             arb_id = struct.unpack(">I", raw[:4])[0]

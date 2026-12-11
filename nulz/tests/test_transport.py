@@ -411,9 +411,15 @@ class PythonCanTransportTests(unittest.TestCase):
         with prov.open(
             TransportConfig(provider_id="python-can", interface="kvaser", channel="0", listen_only=True)
         ) as kv_conn:
-            self.assertTrue(kv_conn.bus.kwargs.get("listen_only"))
+            self.assertIs(kv_conn.bus.kwargs.get("driver_mode"), False)
+            self.assertNotIn("listen_only", kv_conn.bus.kwargs)
             self.assertNotIn("state", kv_conn.bus.kwargs)
             self.assertTrue(kv_conn.bus.kwargs.get("ignore_config"))
+        with prov.open(
+            TransportConfig(provider_id="python-can", interface="kvaser", channel="0", listen_only=False)
+        ) as kv_active:
+            self.assertIs(kv_active.bus.kwargs.get("driver_mode"), True)
+            self.assertNotIn("listen_only", kv_active.bus.kwargs)
         with prov.open(
             TransportConfig(
                 provider_id="python-can",
@@ -876,9 +882,16 @@ class SerialKlineTransportTests(unittest.TestCase):
 
         def _fake_sleep(dt: float) -> None:
             sleep_calls.append(dt)
+
+        orig_reset_input = sp.reset_input_buffer
+
+        def _reset_and_reply() -> None:
+            orig_reset_input()
             if sp.on_break_count_reply is not None and len(sp.break_history) == sp.on_break_count_reply[0]:
                 sp.rx_buf.extend(sp.on_break_count_reply[1])
                 sp.on_break_count_reply = None
+
+        sp.reset_input_buffer = _reset_and_reply  # type: ignore[method-assign]
 
         conn._sleep = _fake_sleep
         try:
@@ -1290,6 +1303,436 @@ class ExternalSensorsAndTimelineMergeTests(unittest.TestCase):
                 # NaN clears the stale external key.
                 self.assertTrue(ctrl.model.update_external_values({"ext:rpm": float("nan")}, now=12.0))
                 self.assertNotIn("ext:rpm", ctrl.model.external_values)
+            finally:
+                ctrl.close(timeout=2.0)
+
+    def test_python_can_skips_tx_echo_is_rx_false(self) -> None:
+        prov = PythonCanTransport(can_module=_FakeCanModule)
+        with prov.open(
+            TransportConfig(provider_id="python-can", interface="gs_usb", channel="0", listen_only=False)
+        ) as conn:
+            echo = _FakeCanModule.Message(arbitration_id=0x7E0, data=b"\x02\x3E\x00\x00\x00\x00\x00\x00")
+            echo.is_rx = False
+            reply = _FakeCanModule.Message(arbitration_id=0x7E8, data=b"\x02\x7E\x00\x00\x00\x00\x00\x00")
+            reply.is_rx = True
+            conn.bus._rx.extend([echo, reply])
+            frame = conn.recv_frame(timeout_s=0.0)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            self.assertEqual(frame.arbitration_id, 0x7E8)
+
+    def test_isotp_invalid_sf_ff_preserves_active_rx_and_ncr_timeout_type(self) -> None:
+        rx = IsoTpReceiver(require_exact_dlc=False, n_cr_timeout=0.5)
+        r_ff = rx.feed(bytes([0x10, 0x0A, 1, 2, 3, 4, 5, 6]), arbitration_id=0x7E8, now=1.0)
+        self.assertTrue(r_ff.accepted and r_ff.need_flow_control)
+        # Invalid SF (len=0) and invalid FF (len=5 / truncated) from same peer must NOT reset active RX.
+        r_bad_sf = rx.feed(bytes([0x00, 0, 0, 0, 0, 0, 0, 0]), arbitration_id=0x7E8, now=1.05)
+        self.assertFalse(r_bad_sf.accepted)
+        self.assertEqual(rx.expected_len, 10)
+        r_bad_ff = rx.feed(bytes([0x10, 0x05, 0, 0, 0, 0, 0, 0]), arbitration_id=0x7E8, now=1.06)
+        self.assertFalse(r_bad_ff.accepted)
+        self.assertEqual(rx.expected_len, 10)
+        r_short_ff = rx.feed(bytes([0x10, 0x10, 1, 2]), arbitration_id=0x7E8, now=1.07)
+        self.assertFalse(r_short_ff.accepted)
+        self.assertEqual(rx.expected_len, 10)
+        # Valid CF completes the original transfer intact.
+        r_cf = rx.feed(bytes([0x21, 7, 8, 9, 10, 0x55, 0x55, 0x55]), arbitration_id=0x7E8, now=1.1)
+        self.assertTrue(r_cf.complete)
+        self.assertEqual(r_cf.payload, bytes(range(1, 11)))
+
+        # IsoTpChannel.receive() must raise IsoTpTimeoutError (not base IsoTpError) if N_Cr expires during _recv_frame().
+        t = [0.0]
+        frames = [
+            (0x7E8, bytes([0x10, 0x0A, 1, 2, 3, 4, 5, 6]), False),
+            (0x7E8, bytes([0x21, 7, 8, 9, 10, 0x55, 0x55, 0x55]), False),
+        ]
+        idx = [0]
+
+        def _recv(_timeout: float):
+            if idx[0] >= len(frames):
+                return None
+            item = frames[idx[0]]
+            idx[0] += 1
+            if idx[0] == 2:
+                t[0] += 0.6  # Exceeds n_cr_timeout=0.5 while waiting inside _recv_frame
+            return item
+
+        ch = IsoTpChannel(
+            send_frame=lambda _cid, _d, _ext: None,
+            recv_frame=_recv,
+            config=IsoTpConfig(tx_id=0x7E0, rx_id=0x7E8, n_cr_timeout=0.5),
+            clock=lambda: t[0],
+        )
+        with self.assertRaises(IsoTpTimeoutError):
+            ch.receive(timeout_s=2.0)
+
+    def test_j2534_nonblocking_recv_skips_status_frames_and_rejects_typo_interface(self) -> None:
+        api = _MockJ2534Dll()
+        prov = J2534Transport(dll_loader=lambda _path: api)
+        with self.assertRaises(TransportError):
+            prov.open(TransportConfig(provider_id="j2534", interface="j1850vpw", channel="fake.dll"))
+        with prov.open(
+            TransportConfig(provider_id="j2534", interface="can", channel="fake.dll", listen_only=False)
+        ) as conn:
+            m_tx = PASSTHRU_MSG(ProtocolID=J2534_PROTOCOL_CAN, RxStatus=J2534_TX_INDICATION)
+            raw_tx = struct.pack(">I", 0x7E0) + b"\x02\x3E\x00"
+            m_tx.DataSize = len(raw_tx)
+            for i, b in enumerate(raw_tx):
+                m_tx.Data[i] = b
+            m_rx = PASSTHRU_MSG(ProtocolID=J2534_PROTOCOL_CAN, RxStatus=0)
+            raw_rx = struct.pack(">I", 0x7E8) + b"\x02\x7E\x00"
+            m_rx.DataSize = len(raw_rx)
+            for i, b in enumerate(raw_rx):
+                m_rx.Data[i] = b
+            api.rx_queue.extend([m_tx, m_rx])
+            frame = conn.recv_frame(timeout_s=0.0)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            self.assertEqual(frame.arbitration_id, 0x7E8)
+
+    def test_kline_flush_runs_after_post_break_sleep(self) -> None:
+        events: list[str] = []
+
+        class _OrderSerial(_MockSerialPort):
+            def reset_input_buffer(self) -> None:
+                events.append("flush")
+                super().reset_input_buffer()
+
+        ser = _OrderSerial("COM4", 10400, 0.1, echo=True)
+
+        def _sleep(sec: float) -> None:
+            events.append(f"sleep:{sec:.3f}")
+            # Simulate USB-UART 0x00 framing noise arriving during post-break T_iniH / stop-bit.
+            if sec in (0.025, 0.200) and not ser.break_condition:
+                ser.rx_buf.extend(b"\x00")
+
+        prov = SerialKlineTransport(serial_factory=lambda *_a, **_kw: ser)
+        with prov.open(TransportConfig(provider_id="serial-kline", interface="kwp2000", channel="COM4")) as conn:
+            conn._sleep = _sleep
+            conn.fast_init()
+            # Expect flush AFTER the second 0.025s sleep (T_iniH).
+            self.assertEqual(events[-2:], ["sleep:0.025", "flush"])
+            self.assertEqual(bytes(ser.rx_buf), b"")
+
+        events.clear()
+        ser2 = _OrderSerial("COM4", 10400, 0.1, echo=True)
+
+        def _sleep2(sec: float) -> None:
+            events.append(f"sleep:{sec:.3f}")
+            if sec == 0.200 and not ser2.break_condition:
+                ser2.rx_buf.extend(b"\x00")
+
+        orig_reset = ser2.reset_input_buffer
+
+        def _reset_and_seed() -> None:
+            orig_reset()
+            # After post-stop-bit flush, ECU replies with 0x55 + KB1 + KB2 + ~addr.
+            if events.count("sleep:0.200") >= 10:
+                ser2.rx_buf.extend(b"\x55\x08\x08\xCC")
+
+        ser2.reset_input_buffer = _reset_and_seed  # type: ignore[method-assign]
+        prov2 = SerialKlineTransport(serial_factory=lambda *_a, **_kw: ser2)
+        with prov2.open(TransportConfig(provider_id="serial-kline", interface="iso9141", channel="COM4")) as conn2:
+            conn2._sleep = _sleep2
+            kbs = conn2.five_baud_init(0x33)
+            self.assertEqual(kbs, b"\x08\x08")
+
+    def test_inbox_external_worker_exited_and_poll_crash_and_rollback(self) -> None:
+        from tools.can_dashboard.inbox import Inbox, Origin, WorkerExited
+        from tools.can_dashboard.transport.external_sensors import ExternalChannelDef
+
+        inbox = Inbox(frame_limit=1)
+        port = inbox.producer(Origin("external", 1, 0))
+        self.assertEqual(
+            port.post(ExternalSensorSample("s1", 1.0, {"ext:wb_afr": 14.7})),
+            "accepted",
+        )
+        self.assertEqual(port.post(WorkerExited(at=1.1, detail="eof")), "accepted")
+
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = DashboardController(settings_path=Path(td) / "s_crash.json")
+            try:
+                # 1. thread_factory failure must not leak channel defs / catalog / MLG bindings.
+                c_fail = ExternalSensorTransport(
+                    serial_factory=lambda port, baud, timeout: _MockSerialPort(port, baud, timeout, echo=False)
+                ).open(
+                    TransportConfig(provider_id="external-sensor", interface="nmea_gps", channel="COM9")
+                )
+                orig_tf = ctrl.thread_factory
+                ctrl.thread_factory = lambda **_kw: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[assignment]
+                with self.assertRaises(RuntimeError):
+                    ctrl.attach_external_sensor(c_fail.config, sensor_id="gps-fail", connection=c_fail, start_thread=True)
+                ctrl.thread_factory = orig_tf
+                self.assertEqual(ctrl.active_external_sensors(), ())
+                self.assertEqual(ctrl.external_sensor_channels(), ())
+                self.assertIsNone(ctrl.catalog.get("ext:gps_lat"))
+
+                # 2. poll_samples() failure posts WorkerExited(at=...) and pump_step() auto-detaches cleanly.
+                class _FailingConn(ExternalSensorConnection):
+                    def __init__(self) -> None:
+                        super().__init__(
+                            TransportConfig(provider_id="external-sensor", interface="udp_json", channel="127.0.0.1:0")
+                        )
+                        self._open = True
+                        self._calls = 0
+
+                    def open(self) -> None:
+                        self._open = True
+
+                    def close(self) -> None:
+                        self._open = False
+
+                    def channel_defs(self) -> tuple[ExternalChannelDef, ...]:
+                        return (ExternalChannelDef("ext:wb_afr", "Wideband AFR", "AFR", 2),)
+
+                    def poll_samples(self, timeout_s: float = 0.05) -> list[ExternalSensorSample]:
+                        self._calls += 1
+                        if self._calls == 1:
+                            return [ExternalSensorSample("wb", time.monotonic(), {"ext:wb_afr": 14.2})]
+                        raise TransportError("usb disconnected")
+
+                fconn = _FailingConn()
+                sid = ctrl.attach_external_sensor(fconn.config, sensor_id="wb-crash", connection=fconn, start_thread=True)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and sid in ctrl.active_external_sensors():
+                    ctrl.pump_step()
+                    time.sleep(0.01)
+                self.assertNotIn(sid, ctrl.active_external_sensors())
+                self.assertNotIn("ext:wb_afr", ctrl.model.external_values)
+            finally:
+                ctrl.close(timeout=2.0)
+
+    def test_mlg_fit_ascii_expansion_and_protocol_validation_preserves_active_source(self) -> None:
+        from tools.can_dashboard import recording
+        from tools.can_dashboard.transport.external_sensors import ExternalChannelDef
+        from tools.logs import mlvlg
+
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = DashboardController(settings_path=Path(td) / "s_proto.json")
+            try:
+                assert ctrl.schema is not None
+                ext_ch = ExternalChannelDef(
+                    key="ext:egt_1",
+                    label="Exhaust Gas Temp Sensor 1 (°C) X",
+                    unit="123456°C",
+                    digits=1,
+                    group="External Exhaust Sensors (°C) Extra",
+                )
+                bindings = recording.build_bindings(ctrl.schema, external_channels=(ext_ch,))
+                ext_b = [b for b in bindings if b.source_kind == "external"]
+                self.assertEqual(len(ext_b), 1)
+                # Must encode cleanly without raising MlvlgError after ° -> deg expansion.
+                encoded = mlvlg.encode_field(ext_b[0].spec)
+                self.assertEqual(len(encoded), mlvlg.MLG_FIELD_SIZE)
+
+                self.assertTrue(ctrl.start_demo(0x6F0))
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and ctrl.source_state != "connected":
+                    ctrl.pump_step()
+                    time.sleep(0.01)
+                self.assertEqual(ctrl.source_state, "connected")
+                # J2534 with protocol="iso15765" must be rejected without stopping or clobbering active source_state.
+                ok = ctrl.start_transport(
+                    TransportConfig(provider_id="j2534", interface="can", protocol="iso15765", channel="m.dll"),
+                    0x6F0,
+                )
+                self.assertFalse(ok)
+                self.assertTrue(ctrl.source_is_active())
+                self.assertEqual(ctrl.source_state, "connected")
+                notices = ctrl.drain_notices()
+                self.assertTrue(any(n.severity == "error" and "iso15765" in n.detail for n in notices))
+            finally:
+                ctrl.close(timeout=2.0)
+
+    def test_can_tx_gate_bus_scope_flow_control_and_mcp_validation(self) -> None:
+        from tools.can_dashboard.mcp.grants import AuthStore
+        from tools.can_dashboard.mcp.bridge import (
+            CanTxApprovalDecision,
+            CanTxConfirmationRequest,
+            HeadlessWorkbenchBridge,
+        )
+        from tools.can_dashboard.mcp.server import DashboardMcpServer
+        from tools.can_dashboard.mcp.tools_can import _collect_responses
+
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = DashboardController(settings_path=Path(td) / "s_gate.json")
+            try:
+                bridge = HeadlessWorkbenchBridge(ctrl, artifacts_dir=Path(td) / "art")
+                server = DashboardMcpServer(
+                    bridge,
+                    auth=AuthStore(config_dir=Path(td) / "cfg"),
+                    port=0,
+                    write_runtime_file=False,
+                    auto_register_repo_proxies=False,
+                )
+                # 1. CanTxGate scopes session grants to (interface, bitrate, source_generation).
+                gate = bridge.can_tx_gate()
+                req_vcan = CanTxConfirmationRequest(
+                    kind="send_frames",
+                    action="send_can_frames",
+                    rationale="grant on virtual",
+                    interface="python-can:virtual:vcan0",
+                    bitrate=500_000,
+                    ack_mode=True,
+                    tx_ids=(0x7E0,),
+                    source_generation=1,
+                )
+                ok1, _, used1 = gate.evaluate(req_vcan, lambda _r: CanTxApprovalDecision("approve_session_ids"))
+                self.assertTrue(ok1 and not used1)
+                # Switching interface to live PCAN must NOT auto-approve with virtual grant.
+                req_pcan = CanTxConfirmationRequest(
+                    kind="send_frames",
+                    action="send_can_frames",
+                    rationale="attempt on live pcan",
+                    interface="python-can:pcan:PCAN_USBBUS1",
+                    bitrate=500_000,
+                    ack_mode=True,
+                    tx_ids=(0x7E0,),
+                    source_generation=1,
+                )
+                ok2, _, used2 = gate.evaluate(req_pcan, None)
+                self.assertFalse(ok2)
+                self.assertFalse(used2)
+                self.assertEqual(gate.granted_tx_ids(), ())
+
+                # Re-grant and verify controller.stop_source() immediately revokes session grants.
+                gate.evaluate(req_vcan, lambda _r: CanTxApprovalDecision("approve_session_ids"))
+                self.assertEqual(gate.granted_tx_ids(), (0x7E0,))
+                ctrl.stop_source()
+                self.assertEqual(gate.granted_tx_ids(), ())
+
+                # 2. control_can_connection(connect) rejects can_id > 0x6F0 without stopping active demo,
+                # and denies j2534 listen_only=True with rationale when no confirmer is present.
+                self.assertTrue(ctrl.start_demo(0x6F0))
+                resp_cid = server.protocol.handle_payload(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "control_can_connection",
+                            "arguments": {
+                                "action": "connect",
+                                "provider": "python-can",
+                                "interface": "virtual",
+                                "channel": "vcan0",
+                                "can_id": "0x7E0",
+                                "listen_only": True,
+                            },
+                        },
+                    },
+                    read_only=False,
+                )
+                assert resp_cid is not None
+                self.assertTrue(resp_cid["result"].get("isError", False))
+                self.assertTrue(ctrl.source_is_active())
+
+                resp_j2534_deny = server.protocol.handle_payload(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "control_can_connection",
+                            "arguments": {
+                                "action": "connect",
+                                "provider": "j2534",
+                                "interface": "can",
+                                "channel": "m.dll",
+                                "listen_only": True,
+                                "rationale": "passive listen attempt",
+                            },
+                        },
+                    },
+                    read_only=False,
+                )
+                assert resp_j2534_deny is not None
+                self.assertFalse(resp_j2534_deny["result"].get("isError", False))
+                deny_body = json.loads(resp_j2534_deny["result"]["content"][0]["text"])
+                self.assertFalse(deny_body["approved"])
+                self.assertFalse(deny_body["connected"])
+                self.assertFalse(deny_body["hardware_listen_only"])
+                self.assertTrue(ctrl.source_is_active())
+
+                # 3. send_can_frames includes distinct flow_control_tx_id in CanTxConfirmationRequest.tx_ids
+                # and rejects transmit if ctrl.generation changes during confirmation.
+                ctrl.transport_registry.register(PythonCanTransport(can_module=_FakeCanModule))
+                self.assertTrue(
+                    ctrl.start_pcan("vcan_fc", 0x6F0, listen_only=False, provider_id="python-can", interface="virtual")
+                )
+                seen_reqs: list[CanTxConfirmationRequest] = []
+
+                def _confirm_switch(req: CanTxConfirmationRequest) -> CanTxApprovalDecision:
+                    seen_reqs.append(req)
+                    # Simulate operator switching bus while confirmation prompt is open.
+                    ctrl.stop_source()
+                    return CanTxApprovalDecision("approve_once")
+
+                bridge.set_can_tx_confirmer(_confirm_switch)
+                resp_fc = server.protocol.handle_payload(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 12,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "send_can_frames",
+                            "arguments": {
+                                "frames": [{"can_id": "0x7E0", "data_hex": "02 22 F1 90 00 00 00 00"}],
+                                "rationale": "read VIN with custom FC ID",
+                                "expect_response": {
+                                    "can_ids": ["0x7E8"],
+                                    "isotp_reassemble": True,
+                                    "flow_control_tx_id": "0x123",
+                                },
+                            },
+                        },
+                    },
+                    read_only=False,
+                )
+                assert resp_fc is not None
+                fc_body = json.loads(resp_fc["result"]["content"][0]["text"])
+                self.assertEqual(len(seen_reqs), 1)
+                self.assertEqual(seen_reqs[0].tx_ids, (0x123, 0x7E0))
+                self.assertFalse(fc_body["transmitted"])
+                self.assertIn("changed", fc_body["reason"].lower())
+
+                # 4. _collect_responses() transmits a second FC on Table 21 FF restart.
+                sent_fcs: list[bytes] = []
+                orig_submit = ctrl.submit_raw_can_frames
+
+                def _capture_submit(items):
+                    for _cid, payload, *_rest in items:
+                        sent_fcs.append(bytes(payload))
+                    return True, "ok", 1
+
+                ctrl.submit_raw_can_frames = _capture_submit  # type: ignore[method-assign]
+                try:
+                    seq0 = ctrl.raw_bus_monitor.latest_seq()
+                    ctrl.raw_bus_monitor.record_frame(
+                        FrameRecord(0x7E8, bytes([0x10, 0x0A, 1, 2, 3, 4, 5, 6]), 1.0, 1.0, dlc=8)
+                    )
+                    # Second FF from same peer restarts reception per Table 21.
+                    ctrl.raw_bus_monitor.record_frame(
+                        FrameRecord(0x7E8, bytes([0x10, 0x08, 0xA, 0xB, 0xC, 0xD, 0xE, 0xF]), 1.1, 1.1, dlc=8)
+                    )
+                    ctrl.raw_bus_monitor.record_frame(
+                        FrameRecord(0x7E8, bytes([0x21, 0x10, 0x11, 0x55, 0x55, 0x55, 0x55, 0x55]), 1.2, 1.2, dlc=8)
+                    )
+                    col = _collect_responses(
+                        bridge,
+                        since_seq=seq0,
+                        can_ids={0x7E8},
+                        timeout_ms=200,
+                        max_frames=8,
+                        isotp_reassemble=True,
+                        flow_control_tx_id=0x7E0,
+                        flow_control_extended=False,
+                    )
+                    self.assertTrue(col["isotp"]["complete"])
+                    self.assertTrue(col["isotp"]["flow_control_sent"])
+                    self.assertEqual(len(sent_fcs), 2)
+                finally:
+                    ctrl.submit_raw_can_frames = orig_submit  # type: ignore[method-assign]
             finally:
                 ctrl.close(timeout=2.0)
 

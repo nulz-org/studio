@@ -282,10 +282,9 @@ def _collect_responses(
             collected.append(frame)
             if isotp is not None:
                 need_fc = isotp.feed(frame)
-                if need_fc and not fc_sent and flow_control_tx_id is not None:
-                    fc_sent = True
+                if need_fc and flow_control_tx_id is not None:
                     fc_bytes = isotp.last_flow_control_frame or ISOTP_FLOW_CONTROL
-                    bridge.invoke(
+                    ok, _detail, _req_id = bridge.invoke(
                         lambda payload=fc_bytes: bridge.controller().submit_raw_can_frames(
                             [
                                 (
@@ -298,6 +297,10 @@ def _collect_responses(
                             ]
                         )
                     )
+                    if ok:
+                        fc_sent = True
+                if isotp.complete or isotp.error is not None:
+                    break
         if isotp is not None and (isotp.complete or isotp.error is not None):
             break
         if len(collected) >= max_frames:
@@ -363,7 +366,7 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                 flow_control_tx_id = frames[0].can_id
                 flow_control_ext = frames[0].is_extended_id
 
-        def _preflight() -> tuple[str, int, bool, int]:
+        def _preflight() -> tuple[str, int, bool, int, int]:
             ctrl = bridge.controller()
             if ctrl.player is not None:
                 raise McpToolError("CAN transmit is unavailable while replay is active.")
@@ -390,11 +393,24 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                 int(ctrl.bitrate),
                 bool(ctrl.control_active),
                 ctrl.raw_bus_monitor.latest_seq(),
+                int(ctrl.generation),
             )
 
-        interface, bitrate, ack_mode, _seq_pre = bridge.invoke(_preflight)
+        interface, bitrate, ack_mode, _seq_pre, gen_pre = bridge.invoke(_preflight)
         dangerous = detect_dangerous_sids(frames)
-        unique_tx_ids = tuple(sorted({f.can_id for f in frames}))
+        tx_ids_set = {f.can_id for f in frames}
+        confirm_frames: list[CanTxFrameSpec] = list(frames)
+        if isotp_reassemble and flow_control_tx_id is not None:
+            if flow_control_tx_id not in tx_ids_set:
+                confirm_frames.append(
+                    CanTxFrameSpec(
+                        can_id=flow_control_tx_id,
+                        data=ISOTP_FLOW_CONTROL,
+                        is_extended_id=flow_control_ext,
+                    )
+                )
+            tx_ids_set.add(flow_control_tx_id)
+        unique_tx_ids = tuple(sorted(tx_ids_set))
         confirm_req = CanTxConfirmationRequest(
             kind="send_frames",
             action="send_can_frames",
@@ -402,10 +418,11 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
             interface=interface,
             bitrate=bitrate,
             ack_mode=ack_mode,
-            frames=frames,
+            frames=tuple(confirm_frames),
             tx_ids=unique_tx_ids,
             dangerous_sids=dangerous,
             allow_session_grant=not bool(dangerous),
+            source_generation=gen_pre,
         )
         approved, decision_detail, used_grant = _confirm_tx(bridge, confirm_req)
         if not approved:
@@ -416,7 +433,28 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                 "dangerous_sids": confirm_req.to_dict()["dangerous_sids"],
             }
 
-        since_seq = bridge.raw_bus_monitor().latest_seq()
+        def _reverify_bus() -> tuple[bool, int]:
+            ctrl = bridge.controller()
+            still_same = (
+                int(ctrl.generation) == gen_pre
+                and ctrl.player is None
+                and not ctrl.demo_source
+                and bool(ctrl.control_active)
+                and ctrl.control_requests is not None
+                and ctrl.worker is not None
+                and ctrl.worker.is_alive()
+            )
+            return still_same, ctrl.raw_bus_monitor.latest_seq()
+
+        still_valid, since_seq = bridge.invoke(_reverify_bus)
+        if not still_valid:
+            return {
+                "transmitted": False,
+                "approved": False,
+                "reason": "CAN connection changed while awaiting operator confirmation; transmit cancelled.",
+                "dangerous_sids": confirm_req.to_dict()["dangerous_sids"],
+            }
+
         request_ids, queued_count = _submit_frames_chunked(bridge, frames)
         out: dict[str, Any] = {
             "transmitted": True,
@@ -538,6 +576,10 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                     if can_id_val is None
                     else parse_can_id(can_id_val, extended=False)
                 )
+                if not (1 <= cid <= can_telemetry_schema.MAX_BASE_CAN_ID):
+                    raise McpToolError(
+                        f"can_id must be in 0x001..0x{can_telemetry_schema.MAX_BASE_CAN_ID:03X}, got 0x{cid:X}"
+                    )
                 cur_br = bitrate_val or int(ctrl.bitrate)
                 return norm_prov, norm_iface, ch, hw_listen_only, cid, cur_br
 
@@ -613,7 +655,7 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
         # All remaining actions transmit frames onto the CAN bus and require confirmation.
         rationale = _require_rationale(args)
 
-        def _prepare_control() -> tuple[str, int, bool, tuple[CanTxFrameSpec, ...]]:
+        def _prepare_control() -> tuple[str, int, bool, tuple[CanTxFrameSpec, ...], int]:
             ctrl = bridge.controller()
             if not ctrl.control_ready():
                 raise McpToolError(ctrl.control_status)
@@ -658,9 +700,17 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                 )
                 for _cmd, payload in frames:
                     preview.append(CanTxFrameSpec(can_id=cid, data=bytes(payload)))
-            return interface, bitrate, bool(ctrl.control_active), tuple(preview)
+            return (
+                interface,
+                bitrate,
+                bool(ctrl.control_active),
+                tuple(preview),
+                int(ctrl.generation),
+            )
 
-        interface, bitrate, ack_mode, preview_frames = bridge.invoke(_prepare_control)
+        interface, bitrate, ack_mode, preview_frames, gen_pre = bridge.invoke(
+            _prepare_control
+        )
         req = CanTxConfirmationRequest(
             kind="control_connection",
             action=action,
@@ -672,6 +722,7 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
             tx_ids=tuple(sorted({f.can_id for f in preview_frames})),
             dangerous_sids=detect_dangerous_sids(preview_frames),
             allow_session_grant=False,
+            source_generation=gen_pre,
         )
         approved, detail, _used = _confirm_tx(bridge, req)
         if not approved:
@@ -684,6 +735,13 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
 
         def _execute() -> dict[str, Any]:
             ctrl = bridge.controller()
+            if int(ctrl.generation) != gen_pre or not ctrl.control_ready():
+                return {
+                    "action": action,
+                    "approved": False,
+                    "ok": False,
+                    "reason": "CAN connection changed while awaiting operator confirmation; command cancelled.",
+                }
             if action == "stream_start":
                 ok = ctrl.send_stream_command("start")
             elif action == "stream_stop":

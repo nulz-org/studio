@@ -863,6 +863,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertEqual(dlg.channel_combo.currentText(), "")
                 self.assertEqual(dlg.interface_combo.count(), 1)
                 self.assertEqual(dlg.interface_combo.currentText(), "can")
+                self.assertFalse(dlg.interface_combo.isEditable())
                 # Empty J2534 channel is rejected cleanly without silently substituting PCAN_USBBUS1.
                 dlg._on_apply()
                 self.assertIsNone(dlg.result_value)
@@ -872,6 +873,18 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 found = dlg.scan_adapters()
                 self.assertEqual(len(found), 1)
                 self.assertEqual(dlg.channel_combo.currentText(), r"C:\Windows\System32\op20pt64.dll")
+
+                # Switching back j2534 -> python-can must NOT carry over "can" or the J2534 DLL path.
+                py_idx = dlg.provider_combo.findData("python-can")
+                self.assertGreaterEqual(py_idx, 0)
+                dlg.provider_combo.setCurrentIndex(py_idx)
+                self.assertTrue(dlg.interface_combo.isEditable())
+                self.assertEqual(dlg.interface_combo.currentText(), "pcan")
+                self.assertEqual(dlg.channel_combo.currentText(), "PCAN_USBBUS1")
+
+                # Switch back to J2534, scan, and apply cleanly.
+                dlg.provider_combo.setCurrentIndex(j_idx)
+                dlg.scan_adapters()
                 dlg.bitrate_combo.setCurrentText("250000")
                 dlg._on_apply()
                 self.assertIsNotNone(dlg.result_value)
@@ -880,6 +893,47 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertEqual(dlg.result_value.interface, "can")
                 self.assertEqual(dlg.result_value.channel, r"C:\Windows\System32\op20pt64.dll")
                 self.assertEqual(dlg.result_value.bitrate, 250_000)
+
+                # QtWorkbenchBridge.sync_source_mode updates window transport fields and stop_source revokes TX grants.
+                from tools.can_dashboard.mcp.bridge import (
+                    CanTxApprovalDecision,
+                    CanTxConfirmationRequest,
+                )
+                from tools.can_dashboard.qt_ui.agent.qt_bridge import QtWorkbenchBridge
+
+                qt_bridge = QtWorkbenchBridge(win)
+                try:
+                    qt_bridge.sync_source_mode(
+                        provider_id="python-can",
+                        interface="virtual",
+                        channel="vcan_qt_sync",
+                        bitrate=250_000,
+                        can_id=0x6F0,
+                        ack=True,
+                        demo=False,
+                    )
+                    self.assertEqual(win._transport_provider, "python-can")
+                    self.assertEqual(win._transport_interface, "virtual")
+                    self.assertEqual(win._channel, "vcan_qt_sync")
+                    self.assertEqual(win._bitrate, 250_000)
+                    qt_bridge.can_tx_gate().evaluate(
+                        CanTxConfirmationRequest(
+                            kind="send_frames",
+                            action="send_can_frames",
+                            rationale="seed qt grant",
+                            interface="python-can:virtual:vcan_qt_sync",
+                            bitrate=250_000,
+                            ack_mode=True,
+                            tx_ids=(0x7E0,),
+                            source_generation=win.controller.generation,
+                        ),
+                        lambda _r: CanTxApprovalDecision("approve_session_ids"),
+                    )
+                    self.assertEqual(qt_bridge.can_tx_gate().granted_tx_ids(), (0x7E0,))
+                    win.controller.stop_source()
+                    self.assertEqual(qt_bridge.can_tx_gate().granted_tx_ids(), ())
+                finally:
+                    qt_bridge.close()
 
                 # Custom python-can backend is preserved when reopening SettingsDialog.
                 dlg_custom = SettingsDialog(

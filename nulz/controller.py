@@ -226,6 +226,7 @@ class DashboardController(
         self._notices: list[Notice] = []
         self._last_watermark: float | None = None
         self._pending_resources: set[Origin] = set()
+        self._source_stop_callbacks: list[Callable[[], None]] = []
         self.closing = False
         self.model = (
             DashboardModel(can_id, tick_divisor, schema)
@@ -829,6 +830,21 @@ class DashboardController(
             self._on_autostart_reset()
         if self.source_state not in {"stopped", "error"}:
             self.set_source_status("stopped", "source stopped")
+        for cb in tuple(self._source_stop_callbacks):
+            try:
+                cb()
+            except Exception:
+                self.log.exception("source stop listener failed")
+
+    def add_source_stop_listener(self, callback: Callable[[], None]) -> None:
+        if callback not in self._source_stop_callbacks:
+            self._source_stop_callbacks.append(callback)
+
+    def remove_source_stop_listener(self, callback: Callable[[], None]) -> None:
+        try:
+            self._source_stop_callbacks.remove(callback)
+        except ValueError:
+            pass
 
     def _spawn_source_worker(self, *, target, args: tuple, port: ProducerPort, name: str):
         if isinstance(self.thread_factory, type) and issubclass(
@@ -852,8 +868,9 @@ class DashboardController(
         self,
         provider_id: str = "python-can",
         interface: str = "pcan",
+        protocol: str = "",
     ) -> tuple[bool, str, str, str]:
-        """Validate that (provider_id, interface) supports live raw CAN streaming."""
+        """Validate that (provider_id, interface, protocol) supports live raw CAN streaming."""
         norm_provider = (provider_id or "python-can").strip().lower() or "python-can"
         try:
             prov = self.transport_registry.get(norm_provider)
@@ -862,6 +879,7 @@ class DashboardController(
         live_ifaces = prov.live_can_interfaces()
         default_iface = live_ifaces[0] if live_ifaces else ("pcan" if norm_provider == "python-can" else "can")
         norm_iface = (interface or default_iface).strip().lower() or default_iface
+        norm_proto = (protocol or "").strip().lower()
         if not prov.capabilities.can_frames or not live_ifaces:
             return (
                 False,
@@ -874,6 +892,14 @@ class DashboardController(
             return (
                 False,
                 f"Interface {norm_iface!r} on provider {norm_provider!r} does not support live CAN streaming (supported: {allowed})",
+                norm_provider,
+                norm_iface,
+            )
+        if norm_provider != "python-can" and norm_proto and norm_proto not in live_ifaces:
+            allowed = ", ".join(live_ifaces)
+            return (
+                False,
+                f"Protocol {norm_proto!r} on provider {norm_provider!r} does not support live CAN streaming (supported: {allowed})",
                 norm_provider,
                 norm_iface,
             )
@@ -897,10 +923,18 @@ class DashboardController(
         on_new_model: Callable[[int], None] | None = None,
     ) -> bool:
         ok_transport, err_transport, norm_provider, norm_iface = (
-            self.validate_live_can_transport(provider_id, interface)
+            self.validate_live_can_transport(provider_id, interface, protocol=protocol)
         )
         if not ok_transport:
-            self.set_source_status("error", err_transport)
+            if self.source_is_active():
+                self.log.error("rejected transport switch: %s", err_transport)
+                self._emit_notice(
+                    kind="source",
+                    severity="error",
+                    detail=err_transport,
+                )
+            else:
+                self.set_source_status("error", err_transport)
             return False
         self.stop_source(
             on_stop_recording=on_stop_recording,
@@ -1074,7 +1108,6 @@ class DashboardController(
         eff_iface = (conn.config.interface or config.interface or "").strip().lower()
         try:
             self._external_sensor_keys[sid] = set()
-            self._register_external_channel_defs(conn.channel_defs(), sensor_id=sid)
             if start_thread and eff_iface != "aem_xseries_can":
                 origin = Origin("external", seq, self.generation)
                 port = self.inbox.producer(origin)
@@ -1093,7 +1126,12 @@ class DashboardController(
                                 conn.close()
                             except Exception:
                                 pass
-                            port.post(WorkerExited())
+                            port.post(
+                                WorkerExited(
+                                    at=self.clock.monotonic(),
+                                    detail=str(exc),
+                                )
+                            )
 
                 worker = self.thread_factory(
                     target=_poll_loop,
@@ -1101,7 +1139,10 @@ class DashboardController(
                     name=f"ext-sensor-{sid}",
                 )
                 worker.start()
+            self._register_external_channel_defs(conn.channel_defs(), sensor_id=sid)
         except Exception:
+            if worker is not None:
+                stop_ev.set()
             if origin is not None:
                 self._external_sensor_by_origin.pop(origin, None)
             self._external_sensor_keys.pop(sid, None)

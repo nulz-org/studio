@@ -332,10 +332,10 @@ def build_bindings(
         seen_ext_keys.add(ext_key)
 
         def _fit_mlg(text: str, max_bytes: int) -> str:
-            raw = str(text or "").encode("utf-8")
-            if len(raw) <= max_bytes:
-                return str(text or "")
-            return raw[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+            ascii_val = mlvlg._ascii_text(str(text or ""))
+            if len(ascii_val) <= max_bytes:
+                return ascii_val
+            return ascii_val[:max_bytes].rstrip()
 
         base_name = _fit_mlg(ch.label or ext_key, mlvlg.MLG_FIELD_NAME_SIZE - 1) or _fit_mlg(
             ext_key, mlvlg.MLG_FIELD_NAME_SIZE - 1
@@ -348,7 +348,7 @@ def build_bindings(
             suffix += 1
         seen_ext_names.add(name)
         unit = _fit_mlg(ch.unit or "", mlvlg.MLG_FIELD_UNITS_SIZE - 1)
-        group = _fit_mlg(ch.group or "External Sensors", mlvlg.MLG_FIELD_NAME_SIZE - 1) or "External"
+        group = _fit_mlg(ch.group or "External Sensors", mlvlg.MLG_FIELD_CATEGORY_SIZE - 1) or "External"
         bindings.append(
             FieldBinding(
                 mlvlg.FieldSpec(

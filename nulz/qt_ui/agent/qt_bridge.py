@@ -48,6 +48,10 @@ class QtWorkbenchBridge(QObject):
         self.window = window
         self._closed = False
         self._can_tx_gate = CanTxGate()
+        if hasattr(window.controller, "add_source_stop_listener"):
+            window.controller.add_source_stop_listener(
+                self._can_tx_gate.revoke_session_grants
+            )
         self._can_tx_confirmer_override: Callable[
             [CanTxConfirmationRequest], CanTxApprovalDecision
         ] | None = None
@@ -76,6 +80,10 @@ class QtWorkbenchBridge(QObject):
 
     def close(self) -> None:
         self._closed = True
+        if hasattr(self.window.controller, "remove_source_stop_listener"):
+            self.window.controller.remove_source_stop_listener(
+                self._can_tx_gate.revoke_session_grants
+            )
         if self._temp_artifacts is not None:
             try:
                 self._temp_artifacts.cleanup()

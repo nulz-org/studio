@@ -111,6 +111,7 @@ class CanTxConfirmationRequest:
     tx_ids: tuple[int, ...] = ()
     dangerous_sids: tuple[tuple[int, int, str], ...] = ()
     allow_session_grant: bool = True
+    source_generation: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -127,6 +128,7 @@ class CanTxConfirmationRequest:
                 for cid, sid, name in self.dangerous_sids
             ],
             "allow_session_grant": self.allow_session_grant,
+            "source_generation": self.source_generation,
         }
 
 
@@ -156,6 +158,7 @@ class CanTxGate:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._session_tx_ids: set[int] = set()
+        self._grant_scope: tuple[str, int, int | None] | None = None
 
     def granted_tx_ids(self) -> tuple[int, ...]:
         with self._lock:
@@ -165,7 +168,16 @@ class CanTxGate:
         with self._lock:
             revoked = sorted(self._session_tx_ids)
             self._session_tx_ids.clear()
+            self._grant_scope = None
             return revoked
+
+    @staticmethod
+    def _scope_for(request: CanTxConfirmationRequest) -> tuple[str, int, int | None]:
+        return (
+            str(request.interface or ""),
+            int(request.bitrate or 0),
+            request.source_generation,
+        )
 
     def evaluate(
         self,
@@ -175,17 +187,25 @@ class CanTxGate:
         """Return ``(approved, detail, used_session_grant)``.
 
         Fail-closed when ``confirmer`` is missing or returns ``deny``.
+        Session TX ID grants are strictly scoped to ``(interface, bitrate, source_generation)``.
         """
+        req_scope = self._scope_for(request)
         can_auto = (
             request.kind == "send_frames"
             and request.allow_session_grant
             and not request.dangerous_sids
             and bool(request.tx_ids)
         )
-        if can_auto:
-            with self._lock:
-                if all(cid in self._session_tx_ids for cid in request.tx_ids):
-                    return True, "approved via active session TX ID grant", True
+        with self._lock:
+            if self._grant_scope is not None and self._grant_scope != req_scope:
+                self._session_tx_ids.clear()
+                self._grant_scope = None
+            if (
+                can_auto
+                and self._grant_scope == req_scope
+                and all(cid in self._session_tx_ids for cid in request.tx_ids)
+            ):
+                return True, "approved via active session TX ID grant", True
 
         if confirmer is None:
             return (
@@ -200,6 +220,9 @@ class CanTxGate:
         if decision.decision == "approve_session_ids":
             if can_auto:
                 with self._lock:
+                    if self._grant_scope != req_scope:
+                        self._session_tx_ids.clear()
+                        self._grant_scope = req_scope
                     self._session_tx_ids.update(request.tx_ids)
                 return (
                     True,
@@ -391,6 +414,8 @@ class HeadlessWorkbenchBridge:
         self._rom_tracker = rom_tracker
         self._ui_focus = ui_focus or UiFocusSnapshot(theme=controller.settings.theme)
         self._can_tx_gate = CanTxGate()
+        if hasattr(controller, "add_source_stop_listener"):
+            controller.add_source_stop_listener(self._can_tx_gate.revoke_session_grants)
         self._can_tx_confirmer = can_tx_confirmer
         self._rom_edit_confirmer = rom_edit_confirmer
         self._image_capturer = image_capturer
@@ -428,6 +453,10 @@ class HeadlessWorkbenchBridge:
 
     def close(self) -> None:
         self._closed = True
+        if hasattr(self._controller, "remove_source_stop_listener"):
+            self._controller.remove_source_stop_listener(
+                self._can_tx_gate.revoke_session_grants
+            )
         if self._temp_artifacts is not None:
             try:
                 self._temp_artifacts.cleanup()
