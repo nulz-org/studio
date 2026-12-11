@@ -65,6 +65,7 @@ from tools.can_dashboard.protocols.ssm import (
 from tools.can_dashboard.protocols.uds import (
     NISSAN_DYNAMIC_LID,
     NISSAN_DYNAMIC_LID_MAX_BYTES,
+    NISSAN_NCS_SESSION_DEFAULT,
     NISSAN_NCS_SESSION_EXTENDED,
     NISSAN_NCS_STANDARD_DIDS,
     NISSAN_WORK_SUPPORT_APPLY,
@@ -107,6 +108,7 @@ __all__ = [
     "LoggerXmlDefinition",
     "NISSAN_DYNAMIC_LID",
     "NISSAN_DYNAMIC_LID_MAX_BYTES",
+    "NISSAN_NCS_SESSION_DEFAULT",
     "NISSAN_NCS_SESSION_EXTENDED",
     "NISSAN_NCS_STANDARD_DIDS",
     "NISSAN_WORK_SUPPORT_APPLY",

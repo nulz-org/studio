@@ -31,6 +31,8 @@ class UnitConversion:
         return float(value) * self.scale + self.offset
 
 
+ATM_KPA = 101.325
+
 # Canonical lowercase unit aliases -> normalized unit key for lookup.
 _UNIT_ALIASES: dict[str, str] = {
     "degc": "degc",
@@ -50,11 +52,37 @@ _UNIT_ALIASES: dict[str, str] = {
     "kpa": "kpa",
     "kpa abs": "kpa",
     "kpa(abs)": "kpa",
+    "kpa (abs)": "kpa",
+    "kpa absolute": "kpa",
+    "kpag": "kpag",
+    "kpa(g)": "kpag",
+    "kpa (g)": "kpag",
+    "kpa gauge": "kpag",
+    "kpa relative": "kpag",
+    "kpa relative sea level": "kpag",
     "psi": "psi",
     "psi abs": "psi",
+    "psi(abs)": "psi",
+    "psi (abs)": "psi",
+    "psi absolute": "psi",
     "psia": "psi",
-    "psig": "psi",
+    "psig": "psig",
+    "psi(g)": "psig",
+    "psi (g)": "psig",
+    "psi gauge": "psig",
+    "psi relative": "psig",
+    "psi relative sea level": "psig",
     "bar": "bar",
+    "bar abs": "bar",
+    "bar(abs)": "bar",
+    "bar (abs)": "bar",
+    "bar absolute": "bar",
+    "barg": "barg",
+    "bar(g)": "barg",
+    "bar (g)": "barg",
+    "bar gauge": "barg",
+    "bar relative": "barg",
+    "bar relative sea level": "barg",
     "mbar": "mbar",
     "hpa": "mbar",
     "mmhg": "mmhg",
@@ -96,8 +124,11 @@ _DISPLAY_LABEL: dict[str, str] = {
     "km/h": "km/h",
     "mph": "mph",
     "kpa": "kPa",
+    "kpag": "kPa(g)",
     "psi": "psi",
+    "psig": "psig",
     "bar": "bar",
+    "barg": "bar(g)",
     "mbar": "mbar",
     "mmhg": "mmHg",
     "inhg": "inHg",
@@ -125,7 +156,9 @@ _IMPERIAL_FOR_METRIC: dict[str, str] = {
     "degc": "degf",
     "km/h": "mph",
     "kpa": "psi",
+    "kpag": "psig",
     "bar": "psi",
+    "barg": "psig",
     "mbar": "psi",
     "mmhg": "inhg",
     "g/s": "lb/min",
@@ -142,6 +175,7 @@ _METRIC_FOR_IMPERIAL: dict[str, str] = {
     "degf": "degc",
     "mph": "km/h",
     "psi": "kpa",
+    "psig": "kpag",
     "inhg": "mmhg",
     "lb/min": "g/s",
     "mi": "km",
@@ -162,11 +196,14 @@ _FAMILY_BASE: dict[str, tuple[str, float, float]] = {
     # Speed (base: km/h)
     "km/h": ("speed", 1.0, 0.0),
     "mph": ("speed", 1.609344, 0.0),
-    # Pressure (base: kPa)
+    # Pressure (base: kPa absolute; gauge units include sea-level atmospheric offset ATM_KPA)
     "kpa": ("pressure", 1.0, 0.0),
+    "kpag": ("pressure", 1.0, ATM_KPA),
     "bar": ("pressure", 100.0, 0.0),
+    "barg": ("pressure", 100.0, ATM_KPA),
     "mbar": ("pressure", 0.1, 0.0),
     "psi": ("pressure", 6.894757293168361, 0.0),
+    "psig": ("pressure", 6.894757293168361, ATM_KPA),
     "mmhg": ("pressure", 0.13332236842105263, 0.0),
     "inhg": ("pressure", 3.3863886666666667, 0.0),
     # Mass airflow (base: g/s)
@@ -198,7 +235,7 @@ _FAMILY_BASE: dict[str, tuple[str, float, float]] = {
 _FAMILY_CHOICES: dict[str, tuple[str, ...]] = {
     "temp": ("degC", "degF"),
     "speed": ("km/h", "mph"),
-    "pressure": ("kPa", "psi", "bar", "inHg"),
+    "pressure": ("kPa", "psi", "bar", "inHg", "psig", "kPa(g)", "bar(g)"),
     "airflow": ("g/s", "lb/min", "kg/h"),
     "distance": ("km", "mi", "m", "ft"),
     "torque": ("Nm", "lb-ft"),
@@ -214,8 +251,11 @@ _PREFERRED_DIGITS: dict[str, int] = {
     "km/h": 1,
     "mph": 1,
     "kpa": 1,
+    "kpag": 1,
     "psi": 2,
+    "psig": 2,
     "bar": 3,
+    "barg": 3,
     "mbar": 0,
     "inhg": 2,
     "mmhg": 1,
@@ -246,19 +286,10 @@ def normalize_unit_system(value: object) -> UnitSystem:
 
 def normalize_unit_key(unit: str | None) -> str:
     """Normalize a display unit string (e.g. ``'°C'``, ``'KPH'``) to a lookup key."""
-    raw = str(unit or "").strip().lower()
+    raw = " ".join(str(unit or "").strip().lower().split())
     if not raw:
         return ""
-    if raw in _UNIT_ALIASES:
-        return _UNIT_ALIASES[raw]
-    # Strip trailing parenthetical qualifiers like "psi relative sea level" / "kPa (abs)"
-    compact = raw.split("(", 1)[0].strip()
-    if compact in _UNIT_ALIASES:
-        return _UNIT_ALIASES[compact]
-    first_word = compact.split(" ", 1)[0].strip()
-    if first_word in _UNIT_ALIASES:
-        return _UNIT_ALIASES[first_word]
-    return ""
+    return _UNIT_ALIASES.get(raw, "")
 
 
 def display_unit_label(unit: str | None) -> str:

@@ -48,6 +48,7 @@ UDS_DEFAULT_RX_ID = 0x7E8
 UDS_SESSION_DEFAULT = 0x01
 UDS_SESSION_PROGRAMMING = 0x02
 UDS_SESSION_EXTENDED = 0x03
+NISSAN_NCS_SESSION_DEFAULT = 0x81
 NISSAN_NCS_SESSION_EXTENDED = 0xC0
 
 UDS_DDDI_DEFAULT_ID = 0xF200
@@ -123,24 +124,24 @@ class UdsDidSpec:
         )
 
 
-# Verified Nissan NCS / VQ HR starter DID catalog (grounded in JK08A service-0x22 inventory).
+# Verified Nissan NCS / VQ HR starter DID catalog (grounded in JK08A service-0x22 inventory & C3P EV_147).
 NISSAN_NCS_STANDARD_DIDS: tuple[UdsDidSpec, ...] = (
     UdsDidSpec("rpm", "Engine Speed", "Nissan NCS / Engine", "RPM", 0, did=0x1201, length=2, scale=12.5, logparam="P8"),
     UdsDidSpec("coolant", "Coolant Temperature", "Nissan NCS / Temperatures", "degC", 1, did=0x1101, length=1, scale=1.0, offset=-50.0, logparam="P2"),
     UdsDidSpec("vss", "Vehicle Speed", "Nissan NCS / Vehicle", "km/h", 1, did=0x1102, length=1, scale=2.0, logparam="P9"),
-    UdsDidSpec("battery_voltage", "Battery Voltage", "Nissan NCS / Electrical", "V", 2, did=0x1108, length=1, scale=0.08, logparam="P17"),
-    UdsDidSpec("iat", "Intake Air Temperature", "Nissan NCS / Temperatures", "degC", 1, did=0x1107, length=1, scale=1.0, offset=-50.0, logparam="P11"),
-    UdsDidSpec("ignition_timing", "Ignition Timing", "Nissan NCS / Ignition", "degBTDC", 1, did=0x1115, length=1, decoder=lambda b: 110.0 - float(b[0]), logparam="P10"),
+    UdsDidSpec("battery_voltage", "Battery Voltage", "Nissan NCS / Electrical", "V", 2, did=0x1103, length=1, scale=0.08, logparam="P17"),
+    UdsDidSpec("iat", "Intake Air Temperature", "Nissan NCS / Temperatures", "degC", 1, did=0x1106, length=1, scale=1.0, offset=-50.0, logparam="P11"),
+    UdsDidSpec("ignition_timing", "Ignition Timing", "Nissan NCS / Ignition", "degBTDC", 1, did=0x110A, length=1, decoder=lambda b: 110.0 - float(b[0]), logparam="P10"),
     UdsDidSpec("stft_b1", "STFT Bank 1", "Nissan NCS / Fuel", "%", 1, did=0x1123, length=1, scale=1.0, offset=-100.0, logparam="P3"),
-    UdsDidSpec("ltft_b1", "LTFT Bank 1", "Nissan NCS / Fuel", "%", 1, did=0x1124, length=1, scale=1.0, offset=-100.0, logparam="P4"),
-    UdsDidSpec("stft_b2", "STFT Bank 2", "Nissan NCS / Fuel", "%", 1, did=0x1125, length=1, scale=1.0, offset=-100.0, logparam="P5"),
+    UdsDidSpec("stft_b2", "STFT Bank 2", "Nissan NCS / Fuel", "%", 1, did=0x1124, length=1, scale=1.0, offset=-100.0, logparam="P5"),
+    UdsDidSpec("ltft_b1", "LTFT Bank 1", "Nissan NCS / Fuel", "%", 1, did=0x1125, length=1, scale=1.0, offset=-100.0, logparam="P4"),
     UdsDidSpec("ltft_b2", "LTFT Bank 2", "Nissan NCS / Fuel", "%", 1, did=0x1126, length=1, scale=1.0, offset=-100.0, logparam="P6"),
     UdsDidSpec("exhaust_cvtc_b1", "Exhaust CVTC B1", "Nissan NCS / Valve Timing", "degCA", 1, did=0x1164, length=1, scale=0.5, offset=-64.0),
     UdsDidSpec("exhaust_cvtc_b2", "Exhaust CVTC B2", "Nissan NCS / Valve Timing", "degCA", 1, did=0x1165, length=1, scale=0.5, offset=-64.0),
     UdsDidSpec("exhaust_cvtc_target", "Exhaust CVTC Target", "Nissan NCS / Valve Timing", "degCA", 1, did=0x1166, length=1, scale=0.5, offset=-64.0),
     UdsDidSpec("maf_total", "Mass Air Flow", "Nissan NCS / Airflow", "g/s", 2, did=0x1209, length=2, scale=0.01, logparam="P12"),
-    UdsDidSpec("exhaust_vtc_duty_b1", "Exhaust VTC Duty B1", "Nissan NCS / Valve Timing", "%", 1, did=0x122F, length=2, scale=100.0 / 65535.0),
-    UdsDidSpec("exhaust_vtc_duty_b2", "Exhaust VTC Duty B2", "Nissan NCS / Valve Timing", "%", 1, did=0x1230, length=2, scale=100.0 / 65535.0),
+    UdsDidSpec("exhaust_vtc_duty_b1", "Exhaust VTC Duty B1", "Nissan NCS / Valve Timing", "%", 1, did=0x122F, length=2, scale=100.0 / 1024.0),
+    UdsDidSpec("exhaust_vtc_duty_b2", "Exhaust VTC Duty B2", "Nissan NCS / Valve Timing", "%", 1, did=0x1230, length=2, scale=100.0 / 1024.0),
 )
 
 # Standard ISO 14229-1 identification DIDs (0xF1xx).
@@ -198,9 +199,13 @@ class UdsSession(ProtocolSession):
         self.tester_present_interval_s = max(0.2, float(tester_present_interval_s))
         self._clock = clock
         self._last_tester_present_at: float | None = None
-        self._active_session: int = UDS_SESSION_DEFAULT
-        self._dddi_configured_keys: tuple[str, ...] = ()
-        self._nissan_lid_configured_keys: tuple[str, ...] = ()
+        self._active_session: int = (
+            NISSAN_NCS_SESSION_DEFAULT
+            if self.profile == "nissan_ncs"
+            else UDS_SESSION_DEFAULT
+        )
+        self._dddi_configured_sig: tuple[tuple[str, int | None, int | None, int], ...] = ()
+        self._nissan_lid_configured_sig: tuple[tuple[str, int | None, int | None, int], ...] = ()
         self._dddi_supported: bool | None = None
         self._nissan_lid_supported: bool | None = None
         self._multi_did_supported: bool = True
@@ -227,15 +232,34 @@ class UdsSession(ProtocolSession):
             param = spec.to_parameter(prefix=prefix)
             self._specs_by_key[param.key] = (spec, param)
 
+    def close(self) -> None:
+        with self._lock:
+            self._active_session = (
+                NISSAN_NCS_SESSION_DEFAULT
+                if self.profile == "nissan_ncs"
+                else UDS_SESSION_DEFAULT
+            )
+            self._last_tester_present_at = None
+            self._dddi_configured_sig = ()
+            self._nissan_lid_configured_sig = ()
+            self._dddi_supported = None
+            self._nissan_lid_supported = None
+            self._multi_did_supported = True
+            super().close()
+
     def register_parameter(self, spec: UdsDidSpec) -> ProtocolParameter:
         """Register an additional DID or RAM parameter on this session."""
-        prefix = "ncs" if self.profile == "nissan_ncs" else "uds"
-        param = spec.to_parameter(prefix=prefix)
-        self._specs_by_key[param.key] = (spec, param)
-        return param
+        with self._lock:
+            prefix = "ncs" if self.profile == "nissan_ncs" else "uds"
+            param = spec.to_parameter(prefix=prefix)
+            self._specs_by_key[param.key] = (spec, param)
+            self._dddi_configured_sig = ()
+            self._nissan_lid_configured_sig = ()
+            return param
 
     def available_parameters(self) -> tuple[ProtocolParameter, ...]:
-        return tuple(pair[1] for pair in self._specs_by_key.values())
+        with self._lock:
+            return tuple(pair[1] for pair in self._specs_by_key.values())
 
     def uds_request(
         self,
@@ -246,26 +270,27 @@ class UdsSession(ProtocolSession):
         pending_timeout_s: float = 5.0,
     ) -> bytes:
         """Send a raw UDS/KWP2000 service request and return the positive response body."""
-        req_sid = int(sid) & 0xFF
-        payload = bytes([req_sid]) + bytes(data)
-        resp = self._client.request(
-            payload,
-            timeout_s=timeout_s,
-            pending_timeout_s=pending_timeout_s,
-            handle_nrc78=True,
-        )
-        if not resp:
-            raise ProtocolError(f"empty UDS response for SID 0x{req_sid:02X}")
-        if resp[0] == 0x7F:
-            if len(resp) >= 3:
-                raise NegativeResponseError(resp[1], resp[2])
-            raise ProtocolError(f"truncated UDS negative response: {resp.hex(' ')}")
-        expected_pos = (req_sid + 0x40) & 0xFF
-        if resp[0] != expected_pos:
-            raise ProtocolError(
-                f"unexpected UDS response SID 0x{resp[0]:02X} (expected 0x{expected_pos:02X})"
+        with self._lock:
+            req_sid = int(sid) & 0xFF
+            payload = bytes([req_sid]) + bytes(data)
+            resp = self._client.request(
+                payload,
+                timeout_s=timeout_s,
+                pending_timeout_s=pending_timeout_s,
+                handle_nrc78=True,
             )
-        return bytes(resp[1:])
+            if not resp:
+                raise ProtocolError(f"empty UDS response for SID 0x{req_sid:02X}")
+            if resp[0] == 0x7F:
+                if len(resp) >= 3:
+                    raise NegativeResponseError(resp[1], resp[2])
+                raise ProtocolError(f"truncated UDS negative response: {resp.hex(' ')}")
+            expected_pos = (req_sid + 0x40) & 0xFF
+            if resp[0] != expected_pos:
+                raise ProtocolError(
+                    f"unexpected UDS response SID 0x{resp[0]:02X} (expected 0x{expected_pos:02X})"
+                )
+            return bytes(resp[1:])
 
     def start_diagnostic_session(
         self,
@@ -274,22 +299,28 @@ class UdsSession(ProtocolSession):
         timeout_s: float = 1.0,
     ) -> bytes:
         """Service 0x10 DiagnosticSessionControl (default: 0xC0 for Nissan NCS, 0x03 for UDS)."""
-        sess = (
-            NISSAN_NCS_SESSION_EXTENDED
-            if (session_type is None and self.profile == "nissan_ncs")
-            else (UDS_SESSION_EXTENDED if session_type is None else int(session_type) & 0xFF)
-        )
-        body = self.uds_request(0x10, bytes([sess]), timeout_s=timeout_s)
-        if not body or body[0] != sess:
-            raise ProtocolError(
-                f"unexpected 0x10 response body for session 0x{sess:02X}: {body.hex(' ')}"
+        with self._lock:
+            sess = (
+                NISSAN_NCS_SESSION_EXTENDED
+                if (session_type is None and self.profile == "nissan_ncs")
+                else (UDS_SESSION_EXTENDED if session_type is None else int(session_type))
             )
-        self._active_session = sess
-        self._last_tester_present_at = self._clock()
-        # Session change clears volatile dynamic definitions on the ECU.
-        self._dddi_configured_keys = ()
-        self._nissan_lid_configured_keys = ()
-        return body
+            if not (0 <= sess <= 0xFF):
+                raise ProtocolError(f"session_type out of range: {sess}")
+            body = self.uds_request(0x10, bytes([sess]), timeout_s=timeout_s)
+            if not body or body[0] != sess:
+                raise ProtocolError(
+                    f"unexpected 0x10 response body for session 0x{sess:02X}: {body.hex(' ')}"
+                )
+            self._active_session = sess
+            self._last_tester_present_at = self._clock()
+            # Session change clears volatile dynamic definitions and may unlock services.
+            self._dddi_configured_sig = ()
+            self._nissan_lid_configured_sig = ()
+            self._dddi_supported = None
+            self._nissan_lid_supported = None
+            self._multi_did_supported = True
+            return body
 
     def tester_present(
         self,
@@ -297,26 +328,31 @@ class UdsSession(ProtocolSession):
         suppress_response: bool = False,
         timeout_s: float = 0.5,
     ) -> None:
-        """Service 0x3E TesterPresent keep-alive."""
-        sub = 0x80 if suppress_response else 0x00
-        if suppress_response:
-            self._client.send_only(bytes([0x3E, sub]))
-        else:
-            self.uds_request(0x3E, bytes([sub]), timeout_s=timeout_s)
-        self._last_tester_present_at = self._clock()
+        """Service 0x3E TesterPresent keep-alive (KWP2000 0x01/0x02 for Nissan NCS, UDS 0x00/0x80)."""
+        with self._lock:
+            if self.profile == "nissan_ncs":
+                sub = 0x02 if suppress_response else 0x01
+            else:
+                sub = 0x80 if suppress_response else 0x00
+            if suppress_response:
+                self._client.send_only(bytes([0x3E, sub]))
+            else:
+                self.uds_request(0x3E, bytes([sub]), timeout_s=timeout_s)
+            self._last_tester_present_at = self._clock()
 
     def maybe_send_tester_present(self, *, timeout_s: float = 0.5) -> bool:
         """Send TesterPresent when in a non-default session and interval has elapsed."""
-        if self._active_session == UDS_SESSION_DEFAULT:
-            return False
-        now = self._clock()
-        if (
-            self._last_tester_present_at is not None
-            and (now - self._last_tester_present_at) < self.tester_present_interval_s
-        ):
-            return False
-        self.tester_present(suppress_response=False, timeout_s=timeout_s)
-        return True
+        with self._lock:
+            if self._active_session in (UDS_SESSION_DEFAULT, NISSAN_NCS_SESSION_DEFAULT):
+                return False
+            now = self._clock()
+            if (
+                self._last_tester_present_at is not None
+                and (now - self._last_tester_present_at) < self.tester_present_interval_s
+            ):
+                return False
+            self.tester_present(suppress_response=False, timeout_s=timeout_s)
+            return True
 
     def read_data_by_identifier(
         self,
@@ -325,12 +361,16 @@ class UdsSession(ProtocolSession):
         timeout_s: float = 1.0,
     ) -> bytes:
         """Service 0x22 ReadDataByIdentifier returning raw response body after 0x62."""
-        if not dids:
-            raise ProtocolError("read_data_by_identifier requires at least one DID")
-        req = bytearray()
-        for did in dids:
-            req.extend(struct.pack(">H", int(did) & 0xFFFF))
-        return self.uds_request(0x22, bytes(req), timeout_s=timeout_s)
+        with self._lock:
+            if not dids:
+                raise ProtocolError("read_data_by_identifier requires at least one DID")
+            req = bytearray()
+            for did in dids:
+                did_i = int(did)
+                if not (0 <= did_i <= 0xFFFF):
+                    raise ProtocolError(f"DID out of range (0..0xFFFF): {did}")
+                req.extend(struct.pack(">H", did_i))
+            return self.uds_request(0x22, bytes(req), timeout_s=timeout_s)
 
     def read_data_by_local_identifier(
         self,
@@ -340,13 +380,16 @@ class UdsSession(ProtocolSession):
         timeout_s: float = 1.0,
     ) -> bytes:
         """Service 0x21 ReadDataByLocalIdentifier (Nissan NCS / KWP2000)."""
-        lid_byte = int(lid) & 0xFF
-        body = self.uds_request(0x21, bytes([lid_byte]) + bytes(params), timeout_s=timeout_s)
-        if not body or body[0] != lid_byte:
-            raise ProtocolError(
-                f"unexpected 0x21 response for LID 0x{lid_byte:02X}: {body.hex(' ')}"
-            )
-        return bytes(body[1:])
+        with self._lock:
+            lid_byte = int(lid)
+            if not (0 <= lid_byte <= 0xFF):
+                raise ProtocolError(f"LID out of range (0..0xFF): {lid}")
+            body = self.uds_request(0x21, bytes([lid_byte]) + bytes(params), timeout_s=timeout_s)
+            if not body or body[0] != lid_byte:
+                raise ProtocolError(
+                    f"unexpected 0x21 response for LID 0x{lid_byte:02X}: {body.hex(' ')}"
+                )
+            return bytes(body[1:])
 
     def read_memory_by_address(
         self,
@@ -354,27 +397,43 @@ class UdsSession(ProtocolSession):
         size: int,
         *,
         addr_bytes: int = 4,
-        size_bytes: int = 1,
+        size_bytes: int | None = None,
+        use_alfid: bool | None = None,
         timeout_s: float = 1.0,
     ) -> bytes:
-        """Service 0x23 ReadMemoryByAddress (ISO 14229-1)."""
-        if not (1 <= addr_bytes <= 4) or not (1 <= size_bytes <= 4):
-            raise ProtocolError("addr_bytes and size_bytes must be in 1..4")
-        if size <= 0 or size >= (1 << (8 * size_bytes)):
-            raise ProtocolError(f"size {size} out of range for {size_bytes}-byte length")
-        alfid = ((size_bytes & 0x0F) << 4) | (addr_bytes & 0x0F)
-        req = (
-            bytes([alfid])
-            + int(address).to_bytes(addr_bytes, "big")
-            + int(size).to_bytes(size_bytes, "big")
-        )
-        return self.uds_request(0x23, req, timeout_s=timeout_s)
+        """Service 0x23 ReadMemoryByAddress (ISO 14229-1 ALFID or Nissan NCS CAN 6-byte KWP)."""
+        with self._lock:
+            eff_alfid = (self.profile != "nissan_ncs") if use_alfid is None else bool(use_alfid)
+            eff_size_bytes = (
+                (2 if (self.profile == "nissan_ncs" and not eff_alfid) else 1)
+                if size_bytes is None
+                else int(size_bytes)
+            )
+            addr_i = int(address)
+            size_i = int(size)
+            if not (1 <= addr_bytes <= 4) or not (1 <= eff_size_bytes <= 4):
+                raise ProtocolError("addr_bytes and size_bytes must be in 1..4")
+            if addr_i < 0 or addr_i >= (1 << (8 * addr_bytes)):
+                raise ProtocolError(f"address 0x{addr_i:X} out of range for {addr_bytes}-byte address")
+            if size_i <= 0 or size_i >= (1 << (8 * eff_size_bytes)):
+                raise ProtocolError(f"size {size_i} out of range for {eff_size_bytes}-byte length")
+            addr_raw = addr_i.to_bytes(addr_bytes, "big")
+            size_raw = size_i.to_bytes(eff_size_bytes, "big")
+            if eff_alfid:
+                alfid = ((eff_size_bytes & 0x0F) << 4) | (addr_bytes & 0x0F)
+                req = bytes([alfid]) + addr_raw + size_raw
+            else:
+                req = addr_raw + size_raw
+            return self.uds_request(0x23, req, timeout_s=timeout_s)
 
     def clear_dddi(self, dddi: int | None = None, *, timeout_s: float = 1.0) -> None:
         """Service 0x2C subfunction 0x03 clearDynamicallyDefinedDataIdentifier."""
-        target = self.dddi_id if dddi is None else (int(dddi) & 0xFFFF)
-        self.uds_request(0x2C, bytes([0x03]) + struct.pack(">H", target), timeout_s=timeout_s)
-        self._dddi_configured_keys = ()
+        with self._lock:
+            target = self.dddi_id if dddi is None else int(dddi)
+            if not (0 <= target <= 0xFFFF):
+                raise ProtocolError(f"DDDI out of range (0..0xFFFF): {target}")
+            self.uds_request(0x2C, bytes([0x03]) + struct.pack(">H", target), timeout_s=timeout_s)
+            self._dddi_configured_sig = ()
 
     def define_dddi_by_identifiers(
         self,
@@ -388,18 +447,31 @@ class UdsSession(ProtocolSession):
 
         Each entry is ``(source_did, position_in_source_1based, memory_size)``.
         """
-        target = self.dddi_id if dddi is None else (int(dddi) & 0xFFFF)
-        if clear_first:
-            try:
-                self.clear_dddi(target, timeout_s=timeout_s)
-            except NegativeResponseError:
-                pass
-        req = bytearray([0x01])
-        req.extend(struct.pack(">H", target))
-        for src_did, pos, mem_size in entries:
-            req.extend(struct.pack(">HBB", int(src_did) & 0xFFFF, int(pos) & 0xFF, int(mem_size) & 0xFF))
-        self.uds_request(0x2C, bytes(req), timeout_s=timeout_s)
-        return target
+        with self._lock:
+            if not entries:
+                raise ProtocolError("define_dddi_by_identifiers requires at least one entry")
+            target = self.dddi_id if dddi is None else int(dddi)
+            if not (0 <= target <= 0xFFFF):
+                raise ProtocolError(f"DDDI out of range (0..0xFFFF): {target}")
+            req = bytearray([0x01])
+            req.extend(struct.pack(">H", target))
+            for src_did, pos, mem_size in entries:
+                d_i, p_i, s_i = int(src_did), int(pos), int(mem_size)
+                if not (0 <= d_i <= 0xFFFF):
+                    raise ProtocolError(f"source DID out of range (0..0xFFFF): {src_did}")
+                if not (1 <= p_i <= 0xFF):
+                    raise ProtocolError(f"position_in_source must be 1..255, got {pos}")
+                if not (1 <= s_i <= 0xFF):
+                    raise ProtocolError(f"memory_size must be 1..255, got {mem_size}")
+                req.extend(struct.pack(">HBB", d_i, p_i, s_i))
+            if clear_first:
+                try:
+                    self.clear_dddi(target, timeout_s=timeout_s)
+                except NegativeResponseError:
+                    pass
+            self._dddi_configured_sig = ()
+            self.uds_request(0x2C, bytes(req), timeout_s=timeout_s)
+            return target
 
     def define_dddi_by_memory_addresses(
         self,
@@ -412,21 +484,36 @@ class UdsSession(ProtocolSession):
         timeout_s: float = 1.0,
     ) -> int:
         """Service 0x2C subfunction 0x02 defineByMemoryAddress."""
-        target = self.dddi_id if dddi is None else (int(dddi) & 0xFFFF)
-        if clear_first:
-            try:
-                self.clear_dddi(target, timeout_s=timeout_s)
-            except NegativeResponseError:
-                pass
-        alfid = ((size_bytes & 0x0F) << 4) | (addr_bytes & 0x0F)
-        req = bytearray([0x02])
-        req.extend(struct.pack(">H", target))
-        req.append(alfid)
-        for addr, length in entries:
-            req.extend(int(addr).to_bytes(addr_bytes, "big"))
-            req.extend(int(length).to_bytes(size_bytes, "big"))
-        self.uds_request(0x2C, bytes(req), timeout_s=timeout_s)
-        return target
+        with self._lock:
+            if not entries:
+                raise ProtocolError("define_dddi_by_memory_addresses requires at least one entry")
+            if not (1 <= addr_bytes <= 4) or not (1 <= size_bytes <= 4):
+                raise ProtocolError("addr_bytes and size_bytes must be in 1..4")
+            target = self.dddi_id if dddi is None else int(dddi)
+            if not (0 <= target <= 0xFFFF):
+                raise ProtocolError(f"DDDI out of range (0..0xFFFF): {target}")
+            alfid = ((size_bytes & 0x0F) << 4) | (addr_bytes & 0x0F)
+            req = bytearray([0x02])
+            req.extend(struct.pack(">H", target))
+            req.append(alfid)
+            max_addr = 1 << (8 * addr_bytes)
+            max_size = 1 << (8 * size_bytes)
+            for addr, length in entries:
+                a_i, l_i = int(addr), int(length)
+                if a_i < 0 or a_i >= max_addr:
+                    raise ProtocolError(f"address 0x{a_i:X} out of range for {addr_bytes}-byte address")
+                if l_i <= 0 or l_i >= max_size:
+                    raise ProtocolError(f"length {l_i} out of range for {size_bytes}-byte size")
+                req.extend(a_i.to_bytes(addr_bytes, "big"))
+                req.extend(l_i.to_bytes(size_bytes, "big"))
+            if clear_first:
+                try:
+                    self.clear_dddi(target, timeout_s=timeout_s)
+                except NegativeResponseError:
+                    pass
+            self._dddi_configured_sig = ()
+            self.uds_request(0x2C, bytes(req), timeout_s=timeout_s)
+            return target
 
     def nissan_define_dynamic_lid(
         self,
@@ -435,21 +522,28 @@ class UdsSession(ProtocolSession):
         lid: int = NISSAN_DYNAMIC_LID,
         timeout_s: float = 1.0,
     ) -> None:
-        """Nissan NCS SID 0xAC DynamicallyDefineLocalIdentifier (AC 81 (83 A3 A2 A1 A0)+)."""
-        if not addresses:
-            raise ProtocolError("nissan_define_dynamic_lid requires at least one byte address")
-        if len(addresses) > NISSAN_DYNAMIC_LID_MAX_BYTES:
-            raise ProtocolError(
-                f"Nissan dynamic LID supports at most {NISSAN_DYNAMIC_LID_MAX_BYTES} bytes, got {len(addresses)}"
-            )
-        lid_byte = int(lid) & 0xFF
-        req = bytearray([lid_byte])
-        for addr in addresses:
-            req.append(0x83)
-            req.extend(struct.pack(">I", int(addr) & 0xFFFFFFFF))
-        body = self.uds_request(0xAC, bytes(req), timeout_s=timeout_s)
-        if not body or body[0] != lid_byte:
-            raise ProtocolError(f"unexpected 0xAC response: {body.hex(' ')}")
+        """Nissan NCS K-Line/SCI SID 0xAC DynamicallyDefineLocalIdentifier (AC 81 (83 A3 A2 A1 A0)+)."""
+        with self._lock:
+            if not addresses:
+                raise ProtocolError("nissan_define_dynamic_lid requires at least one byte address")
+            if len(addresses) > NISSAN_DYNAMIC_LID_MAX_BYTES:
+                raise ProtocolError(
+                    f"Nissan dynamic LID supports at most {NISSAN_DYNAMIC_LID_MAX_BYTES} bytes, got {len(addresses)}"
+                )
+            lid_byte = int(lid)
+            if not (0 <= lid_byte <= 0xFF):
+                raise ProtocolError(f"LID out of range (0..0xFF): {lid}")
+            req = bytearray([lid_byte])
+            for addr in addresses:
+                a_i = int(addr)
+                if not (0 <= a_i <= 0xFFFFFFFF):
+                    raise ProtocolError(f"RAM address out of 32-bit range: {addr}")
+                req.append(0x83)
+                req.extend(struct.pack(">I", a_i))
+            self._nissan_lid_configured_sig = ()
+            body = self.uds_request(0xAC, bytes(req), timeout_s=timeout_s)
+            if not body or body[0] != lid_byte:
+                raise ProtocolError(f"unexpected 0xAC response: {body.hex(' ')}")
 
     def nissan_read_dynamic_lid(
         self,
@@ -460,11 +554,15 @@ class UdsSession(ProtocolSession):
         timeout_s: float = 1.0,
     ) -> bytes:
         """Nissan NCS SID 0x21 0x81 <TXM> <NRS> read of active dynamic LID."""
-        return self.read_data_by_local_identifier(
-            lid,
-            bytes([int(txm) & 0xFF, int(nrs) & 0xFF]),
-            timeout_s=timeout_s,
-        )
+        with self._lock:
+            txm_i, nrs_i = int(txm), int(nrs)
+            if not (0 <= txm_i <= 0xFF) or not (1 <= nrs_i <= 0xFF):
+                raise ProtocolError(f"invalid dynamic LID txm/nrs: txm={txm}, nrs={nrs}")
+            return self.read_data_by_local_identifier(
+                lid,
+                bytes([txm_i, nrs_i]),
+                timeout_s=timeout_s,
+            )
 
     def nissan_io_control(
         self,
@@ -475,10 +573,14 @@ class UdsSession(ProtocolSession):
         timeout_s: float = 1.0,
     ) -> bytes:
         """Nissan NCS SID 0x30 InputOutputControlByLocalIdentifier (Active Test)."""
-        if self.connection.config.listen_only:
-            raise ProtocolError("cannot run Active Test (0x30) in listen-only mode")
-        req = bytes([int(lid) & 0xFF, int(control_option) & 0xFF]) + bytes(state)
-        return self.uds_request(0x30, req, timeout_s=timeout_s)
+        with self._lock:
+            if self.connection.config.listen_only:
+                raise ProtocolError("cannot run Active Test (0x30) in listen-only mode")
+            lid_i, opt_i = int(lid), int(control_option)
+            if not (0 <= lid_i <= 0xFF) or not (0 <= opt_i <= 0xFF):
+                raise ProtocolError(f"0x30 lid/control_option out of range: lid={lid}, opt={control_option}")
+            req = bytes([lid_i, opt_i]) + bytes(state)
+            return self.uds_request(0x30, req, timeout_s=timeout_s)
 
     def routine_control(
         self,
@@ -489,14 +591,18 @@ class UdsSession(ProtocolSession):
         timeout_s: float = 2.0,
     ) -> bytes:
         """Service 0x31 RoutineControl (0x01 start, 0x02 stop, 0x03 requestResults)."""
-        if self.connection.config.listen_only:
-            raise ProtocolError("cannot run RoutineControl (0x31) in listen-only mode")
-        req = (
-            bytes([int(subfunction) & 0xFF])
-            + struct.pack(">H", int(routine_id) & 0xFFFF)
-            + bytes(option_record)
-        )
-        return self.uds_request(0x31, req, timeout_s=timeout_s)
+        with self._lock:
+            if self.connection.config.listen_only:
+                raise ProtocolError("cannot run RoutineControl (0x31) in listen-only mode")
+            sub_i, rid_i = int(subfunction), int(routine_id)
+            if not (0 <= sub_i <= 0xFF) or not (0 <= rid_i <= 0xFFFF):
+                raise ProtocolError(f"0x31 subfunction/routine_id out of range: {subfunction}, {routine_id}")
+            req = (
+                bytes([sub_i])
+                + struct.pack(">H", rid_i)
+                + bytes(option_record)
+            )
+            return self.uds_request(0x31, req, timeout_s=timeout_s)
 
     def nissan_work_support(
         self,
@@ -512,19 +618,35 @@ class UdsSession(ProtocolSession):
         - LID 0x00 queries the 4-byte supported LID bitmap (returns 4 bytes after 7B 00).
         - LID 1..20 sends ``3B LID VALUE CONTROL`` (0x00=apply, 0x55=store, 0xFF=finish).
         """
-        lid_byte = int(lid) & 0xFF
-        if lid_byte == 0x00:
-            body = self.uds_request(0x3B, b"\x00", timeout_s=timeout_s)
-            if not body or body[0] != 0x00:
-                raise ProtocolError(f"unexpected 0x3B 0x00 response: {body.hex(' ')}")
+        with self._lock:
+            if self.connection.config.listen_only:
+                raise ProtocolError("cannot access Work Support (0x3B) in listen-only mode")
+            lid_byte = int(lid)
+            if not (0 <= lid_byte <= 0xFF):
+                raise ProtocolError(f"Work Support LID out of range (0..0xFF): {lid}")
+            if lid_byte == 0x00:
+                body = self.uds_request(0x3B, b"\x00", timeout_s=timeout_s)
+                if not body or body[0] != 0x00:
+                    raise ProtocolError(f"unexpected 0x3B 0x00 response: {body.hex(' ')}")
+                return bytes(body[1:])
+            val_byte = int(value)
+            ctrl_byte = int(control)
+            if not (0 <= val_byte <= 0xFF):
+                raise ProtocolError(f"Work Support value out of range (0..0xFF): {value}")
+            if ctrl_byte not in (
+                NISSAN_WORK_SUPPORT_APPLY,
+                NISSAN_WORK_SUPPORT_STORE,
+                NISSAN_WORK_SUPPORT_FINISH,
+            ):
+                raise ProtocolError(
+                    f"invalid Work Support control byte 0x{ctrl_byte:X} "
+                    "(expected 0x00 apply, 0x55 store, or 0xFF finish)"
+                )
+            req = bytes([lid_byte, val_byte, ctrl_byte])
+            body = self.uds_request(0x3B, req, timeout_s=timeout_s)
+            if not body or body[0] != lid_byte:
+                raise ProtocolError(f"unexpected 0x3B response for LID 0x{lid_byte:02X}: {body.hex(' ')}")
             return bytes(body[1:])
-        if self.connection.config.listen_only:
-            raise ProtocolError("cannot write Work Support (0x3B) in listen-only mode")
-        req = bytes([lid_byte, int(value) & 0xFF, int(control) & 0xFF])
-        body = self.uds_request(0x3B, req, timeout_s=timeout_s)
-        if not body or body[0] != lid_byte:
-            raise ProtocolError(f"unexpected 0x3B response for LID 0x{lid_byte:02X}: {body.hex(' ')}")
-        return bytes(body[1:])
 
     def read_dtcs(
         self,
@@ -533,84 +655,108 @@ class UdsSession(ProtocolSession):
         timeout_s: float = 1.0,
     ) -> list[DtcEntry]:
         """Service 0x19 subfunction 0x02 reportDTCByStatusMask."""
-        body = self.uds_request(
-            0x19,
-            bytes([0x02, int(status_mask) & 0xFF]),
-            timeout_s=timeout_s,
-        )
-        if len(body) < 2 or body[0] != 0x02:
-            raise ProtocolError(f"unexpected 0x19 0x02 response: {body.hex(' ')}")
-        # body[1] is DTCStatusAvailabilityMask, followed by 4-byte records [b0, b1, b2, status]
-        records = body[2:]
-        out: list[DtcEntry] = []
-        for idx in range(0, len(records) - (len(records) % 4), 4):
-            code, raw24 = decode_uds_dtc(records[idx], records[idx + 1], records[idx + 2])
-            st = records[idx + 3]
-            out.append(
-                DtcEntry(
-                    code=code,
-                    raw_code=raw24,
-                    status=_decode_dtc_status_label(st),
-                    status_byte=st,
-                )
+        with self._lock:
+            body = self.uds_request(
+                0x19,
+                bytes([0x02, int(status_mask) & 0xFF]),
+                timeout_s=timeout_s,
             )
-        return out
+            if len(body) < 2 or body[0] != 0x02:
+                raise ProtocolError(f"unexpected 0x19 0x02 response: {body.hex(' ')}")
+            # body[1] is DTCStatusAvailabilityMask, followed by 4-byte records [b0, b1, b2, status]
+            records = body[2:]
+            out: list[DtcEntry] = []
+            for idx in range(0, len(records) - (len(records) % 4), 4):
+                code, raw24 = decode_uds_dtc(records[idx], records[idx + 1], records[idx + 2])
+                st = records[idx + 3]
+                out.append(
+                    DtcEntry(
+                        code=code,
+                        raw_code=raw24,
+                        status=_decode_dtc_status_label(st),
+                        status_byte=st,
+                    )
+                )
+            return out
 
     def clear_dtcs(
         self,
         *,
-        group_of_dtc: int = 0xFFFFFF,
+        group_of_dtc: int | None = None,
+        group_bytes: int | None = None,
         timeout_s: float = 2.0,
     ) -> bool:
-        """Service 0x14 ClearDiagnosticInformation (default group 0xFFFFFF = all)."""
-        if self.connection.config.listen_only:
-            raise ProtocolError("cannot clear UDS DTCs in listen-only mode")
-        req = int(group_of_dtc).to_bytes(3, "big")
-        self.uds_request(0x14, req, timeout_s=timeout_s)
-        return True
+        """Service 0x14 ClearDiagnosticInformation (0xFFFFFF for UDS, 0xFF00 for Nissan NCS CAN KWP)."""
+        with self._lock:
+            if self.connection.config.listen_only:
+                raise ProtocolError("cannot clear UDS DTCs in listen-only mode")
+            if group_bytes is None:
+                eff_bytes = (
+                    2
+                    if (
+                        self.profile == "nissan_ncs"
+                        and (group_of_dtc is None or int(group_of_dtc) <= 0xFFFF)
+                    )
+                    else 3
+                )
+            else:
+                eff_bytes = int(group_bytes)
+            if eff_bytes not in (2, 3):
+                raise ProtocolError(f"group_bytes must be 2 or 3, got {eff_bytes}")
+            eff_group = (
+                (0xFF00 if eff_bytes == 2 else 0xFFFFFF)
+                if group_of_dtc is None
+                else int(group_of_dtc)
+            )
+            if eff_group < 0 or eff_group >= (1 << (8 * eff_bytes)):
+                raise ProtocolError(f"group_of_dtc 0x{eff_group:X} out of range for {eff_bytes} bytes")
+            req = eff_group.to_bytes(eff_bytes, "big")
+            self.uds_request(0x14, req, timeout_s=timeout_s)
+            return True
 
     def read_ecu_info(self, *, timeout_s: float = 1.0) -> EcuInfo:
         """Query UDS 0xF1xx identification DIDs and (for Nissan NCS) 0x21 0x10 ECU ID."""
-        vin = ""
-        cal_id = ""
-        part_number = ""
-        ecu_id = ""
-        extra: dict[str, str] = {}
+        with self._lock:
+            vin = ""
+            cal_id = ""
+            part_number = ""
+            ecu_id = ""
+            extra: dict[str, str] = {}
 
-        if self.profile == "nissan_ncs":
-            try:
-                raw_id = self.read_data_by_local_identifier(0x10, timeout_s=timeout_s)
-                txt = _clean_ascii(raw_id)
-                part_number = txt or raw_id.hex().upper()
-                ecu_id = part_number
-            except ProtocolError:
-                pass
+            if self.profile == "nissan_ncs":
+                try:
+                    raw_id = self.read_data_by_local_identifier(0x10, timeout_s=timeout_s)
+                    txt = _clean_ascii(raw_id)
+                    part_number = txt or raw_id.hex().upper()
+                    ecu_id = part_number
+                except ProtocolError:
+                    pass
 
-        for field_name, did in UDS_STANDARD_INFO_DIDS.items():
-            try:
-                body = self.read_data_by_identifier([did], timeout_s=timeout_s)
-                if len(body) >= 2 and struct.unpack(">H", body[:2])[0] == did:
-                    val = _clean_ascii(body[2:])
-                    if val:
-                        if field_name == "vin":
-                            vin = val[:17]
-                        elif field_name == "cal_id":
-                            cal_id = val
-                        elif field_name == "part_number" and not part_number:
-                            part_number = val
-                        else:
-                            extra[field_name] = val
-            except ProtocolError:
-                continue
+            for field_name, did in UDS_STANDARD_INFO_DIDS.items():
+                try:
+                    body = self.read_data_by_identifier([did], timeout_s=timeout_s)
+                    if len(body) >= 2 and struct.unpack(">H", body[:2])[0] == did:
+                        val = _clean_ascii(body[2:])
+                        if val:
+                            if field_name == "vin":
+                                vin = val[:17]
+                            elif field_name == "cal_id":
+                                cal_id = val
+                            elif field_name == "part_number" and not part_number:
+                                part_number = val
+                            else:
+                                extra[field_name] = val
+                except ProtocolError:
+                    continue
 
-        return EcuInfo(
-            protocol_id=self.protocol_id,
-            vin=vin,
-            cal_id=cal_id,
-            ecu_id=ecu_id,
-            part_number=part_number,
-            extra=extra,
-        )
+            return EcuInfo(
+                protocol_id=self.protocol_id,
+                vin=vin,
+                cal_id=cal_id,
+                ecu_id=ecu_id,
+                part_number=part_number,
+                extra=extra,
+            )
 
     def _poll_via_nissan_dynamic_lid(
         self,
@@ -623,20 +769,36 @@ class UdsSession(ProtocolSession):
         total_bytes = sum(sp.length for _k, sp in specs)
         if total_bytes <= 0 or total_bytes > NISSAN_DYNAMIC_LID_MAX_BYTES:
             return None
-        key_tuple = tuple(k for k, _sp in specs)
-        if self._nissan_lid_configured_keys != key_tuple:
+        spec_sig = tuple((k, sp.did, sp.ram_address, sp.length) for k, sp in specs)
+        def _configure() -> None:
             addrs: list[int] = []
             for _k, sp in specs:
                 assert sp.ram_address is not None
                 for off in range(sp.length):
                     addrs.append(sp.ram_address + off)
             self.nissan_define_dynamic_lid(addrs, timeout_s=timeout_s)
-            self._nissan_lid_configured_keys = key_tuple
-        raw = self.nissan_read_dynamic_lid(
-            txm=NISSAN_DYNAMIC_TXM_SINGLE,
-            nrs=1,
-            timeout_s=timeout_s,
-        )
+            self._nissan_lid_configured_sig = spec_sig
+
+        was_cached = self._nissan_lid_configured_sig == spec_sig
+        if not was_cached:
+            _configure()
+        try:
+            raw = self.nissan_read_dynamic_lid(
+                txm=NISSAN_DYNAMIC_TXM_SINGLE,
+                nrs=1,
+                timeout_s=timeout_s,
+            )
+        except NegativeResponseError:
+            if not was_cached:
+                raise
+            # ECU may have reset / timed out S3; reconfigure dynamic LID once.
+            self._nissan_lid_configured_sig = ()
+            _configure()
+            raw = self.nissan_read_dynamic_lid(
+                txm=NISSAN_DYNAMIC_TXM_SINGLE,
+                nrs=1,
+                timeout_s=timeout_s,
+            )
         if len(raw) < total_bytes:
             raise ProtocolError(
                 f"Nissan dynamic LID returned {len(raw)} bytes (expected {total_bytes})"
@@ -654,9 +816,10 @@ class UdsSession(ProtocolSession):
         *,
         timeout_s: float,
     ) -> dict[str, float] | None:
-        key_tuple = tuple(k for k, _sp in specs)
+        spec_sig = tuple((k, sp.did, sp.ram_address, sp.length) for k, sp in specs)
         total_bytes = sum(sp.length for _k, sp in specs)
-        if self._dddi_configured_keys != key_tuple:
+
+        def _configure() -> bool:
             if all(sp.did is not None for _k, sp in specs):
                 entries = [(int(sp.did), 1, sp.length) for _k, sp in specs]  # type: ignore[arg-type]
                 self.define_dddi_by_identifiers(entries, timeout_s=timeout_s)
@@ -664,9 +827,24 @@ class UdsSession(ProtocolSession):
                 entries_mem = [(int(sp.ram_address), sp.length) for _k, sp in specs]  # type: ignore[arg-type]
                 self.define_dddi_by_memory_addresses(entries_mem, timeout_s=timeout_s)
             else:
+                return False
+            self._dddi_configured_sig = spec_sig
+            return True
+
+        was_cached = self._dddi_configured_sig == spec_sig
+        if not was_cached:
+            if not _configure():
                 return None
-            self._dddi_configured_keys = key_tuple
-        body = self.read_data_by_identifier([self.dddi_id], timeout_s=timeout_s)
+        try:
+            body = self.read_data_by_identifier([self.dddi_id], timeout_s=timeout_s)
+        except NegativeResponseError:
+            if not was_cached:
+                raise
+            # ECU may have reset / timed out S3; reconfigure DDDI once.
+            self._dddi_configured_sig = ()
+            if not _configure():
+                return None
+            body = self.read_data_by_identifier([self.dddi_id], timeout_s=timeout_s)
         if len(body) < 2 or struct.unpack(">H", body[:2])[0] != self.dddi_id:
             raise ProtocolError(
                 f"unexpected DDDI 0x{self.dddi_id:04X} response: {body.hex(' ')}"
@@ -715,10 +893,12 @@ class UdsSession(ProtocolSession):
                     did_specs = []
                 else:
                     self._multi_did_supported = False
-            except ProtocolError:
+            except NegativeResponseError:
                 self._multi_did_supported = False
 
         for key, sp in did_specs:
+            if key in out:
+                continue
             assert sp.did is not None
             body = self.read_data_by_identifier([sp.did], timeout_s=timeout_s)
             if len(body) < 2 + sp.length or struct.unpack(">H", body[:2])[0] != sp.did:
@@ -734,66 +914,67 @@ class UdsSession(ProtocolSession):
 
     def poll_once(self, *, timeout_s: float = 1.0) -> ProtocolSample:
         """Poll selected parameters using fast-poll (0x2C / 0xAC+0x21) or direct 0x22/0x23."""
-        self.maybe_send_tester_present(timeout_s=min(0.5, timeout_s))
-        selected = (
-            list(self._selected_keys)
-            if self._selected_keys
-            else list(self._specs_by_key.keys())[:8]
-        )
-        specs: list[tuple[str, UdsDidSpec]] = [
-            (k, self._specs_by_key[k][0]) for k in selected if k in self._specs_by_key
-        ]
-        if not specs:
-            return ProtocolSample(protocol_id=self.protocol_id, timestamp=self._clock(), values={})
+        with self._lock:
+            self.maybe_send_tester_present(timeout_s=min(0.5, timeout_s))
+            selected = (
+                list(self._selected_keys)
+                if self._selected_keys
+                else list(self._specs_by_key.keys())[:8]
+            )
+            specs: list[tuple[str, UdsDidSpec]] = [
+                (k, self._specs_by_key[k][0]) for k in selected if k in self._specs_by_key
+            ]
+            if not specs:
+                return ProtocolSample(protocol_id=self.protocol_id, timestamp=self._clock(), values={})
 
-        values: dict[str, float] | None = None
-        mode = self.fast_poll_mode
+            values: dict[str, float] | None = None
+            mode = self.fast_poll_mode
 
-        if (
-            values is None
-            and mode in ("auto", "nissan_lid")
-            and self.profile == "nissan_ncs"
-            and self._nissan_lid_supported is not False
-            and all(sp.ram_address is not None for _k, sp in specs)
-        ):
-            try:
-                values = self._poll_via_nissan_dynamic_lid(specs, timeout_s=timeout_s)
-                if values is not None:
-                    self._nissan_lid_supported = True
-            except NegativeResponseError:
-                self._nissan_lid_supported = False
-                if mode == "nissan_lid":
-                    raise
+            if (
+                values is None
+                and mode in ("auto", "nissan_lid")
+                and self.profile == "nissan_ncs"
+                and (mode == "nissan_lid" or self._nissan_lid_supported is not False)
+                and all(sp.ram_address is not None for _k, sp in specs)
+            ):
+                try:
+                    values = self._poll_via_nissan_dynamic_lid(specs, timeout_s=timeout_s)
+                    if values is not None:
+                        self._nissan_lid_supported = True
+                except NegativeResponseError:
+                    if mode == "nissan_lid":
+                        raise
+                    self._nissan_lid_supported = False
 
-        if (
-            values is None
-            and mode in ("auto", "dddi")
-            and self._dddi_supported is not False
-            and len(specs) >= 2
-        ):
-            try:
-                values = self._poll_via_dddi(specs, timeout_s=timeout_s)
-                if values is not None:
-                    self._dddi_supported = True
-            except NegativeResponseError:
-                self._dddi_supported = False
-                if mode == "dddi":
-                    raise
+            if (
+                values is None
+                and mode in ("auto", "dddi")
+                and (mode == "dddi" or self._dddi_supported is not False)
+                and len(specs) >= 2
+            ):
+                try:
+                    values = self._poll_via_dddi(specs, timeout_s=timeout_s)
+                    if values is not None:
+                        self._dddi_supported = True
+                except NegativeResponseError:
+                    if mode == "dddi":
+                        raise
+                    self._dddi_supported = False
 
-        if values is None:
-            values = self._poll_via_direct_reads(specs, timeout_s=timeout_s)
+            if values is None:
+                values = self._poll_via_direct_reads(specs, timeout_s=timeout_s)
 
-        logparam_values: dict[str, float] = {}
-        for key, sp in specs:
-            if sp.logparam and key in values:
-                logparam_values[sp.logparam] = values[key]
+            logparam_values: dict[str, float] = {}
+            for key, sp in specs:
+                if sp.logparam and key in values:
+                    logparam_values[sp.logparam] = values[key]
 
-        return ProtocolSample(
-            protocol_id=self.protocol_id,
-            timestamp=self._clock(),
-            values=values,
-            logparam_values=logparam_values,
-        )
+            return ProtocolSample(
+                protocol_id=self.protocol_id,
+                timestamp=self._clock(),
+                values=values,
+                logparam_values=logparam_values,
+            )
 
 
 class UdsProtocol(ProtocolProvider):

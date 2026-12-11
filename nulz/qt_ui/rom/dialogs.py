@@ -368,7 +368,12 @@ class AxisSetupDialog(QDialog):
                 if spec.numeric:
                     combo.addItem(f"{spec.label} ({spec.key})", spec.key)
         if selected_key:
-            idx = combo.findData(selected_key)
+            eff_key = selected_key
+            if self._catalog is not None and self._catalog.get(eff_key) is None:
+                mapped = self._catalog.resolve_logparam(eff_key)
+                if mapped is not None:
+                    eff_key = mapped
+            idx = combo.findData(eff_key)
             if idx < 0:
                 combo.addItem(selected_key, selected_key)
                 idx = combo.count() - 1

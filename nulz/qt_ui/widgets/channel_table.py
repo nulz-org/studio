@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 
 from tools.can_dashboard.channels import bank_part, eval_alert_rule
 from tools.can_dashboard.events import ChannelStats, SparklineData
+from tools.can_dashboard.qt_ui.card_base import base_metric_value
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from tools.can_dashboard.qt_ui.theme import (
     DARK_THEME,
@@ -563,6 +564,8 @@ class ChannelTableWidgetCard(WidgetCardBase):
         player = getattr(ctx.controller, "player", None)
         replay_playing = bool(ctx.replay_active and player is not None and player.playing)
         streaming = (not ctx.replay_active) or replay_playing
+        unit_system = getattr(getattr(ctx.controller, "settings", None), "unit_system", "metric")
+        cat_id = id(ctx.catalog)
         cfg_sig = (
             self.spec.ids,
             paired,
@@ -573,6 +576,8 @@ class ChannelTableWidgetCard(WidgetCardBase):
             ctx.theme.name,
             round(current_ui_scale(), 2),
             data_epoch,
+            unit_system,
+            cat_id,
             self.body.height(),
             player.position if (ctx.replay_active and player is not None and not replay_playing) else None,
         )
@@ -616,11 +621,19 @@ class ChannelTableWidgetCard(WidgetCardBase):
             player = getattr(ctx.controller, "player", None)
             replay_pos = player.position if (ctx.replay_active and player is not None) else None
             replay_playing = bool(ctx.replay_active and player is not None and player.playing)
-            sp_sig_key = (self.spec.ids, data_epoch, hist_ver, replay_pos, ctx.replay_active)
+            sp_sig_key = (
+                self.spec.ids,
+                data_epoch,
+                unit_system,
+                cat_id,
+                hist_ver,
+                replay_pos,
+                ctx.replay_active,
+            )
             spark_due = (
                 self._last_spark_at < 0
                 or self._last_spark_sig is None
-                or self._last_spark_sig[:2] != sp_sig_key[:2]
+                or self._last_spark_sig[:4] != sp_sig_key[:4]
                 or (ctx.replay_active and not replay_playing and sp_sig_key != self._last_spark_sig)
                 or (now - self._last_spark_at) >= SPARK_CACHE_SECONDS
             )
@@ -669,14 +682,16 @@ class ChannelTableWidgetCard(WidgetCardBase):
                 u1 = spec1.unit if spec1 is not None else ""
                 inact1 = ctx.catalog.inactive_dynamic_page(k1, ctx.active_page_id) if ctx.catalog else None
                 v1 = None if inact1 else ctx.controller.metric_value(k1)
-                row_alert = inact1 is None and self._row_alert(k1, v1)
+                v1_base = None if inact1 else base_metric_value(ctx.controller, k1)
+                row_alert = inact1 is None and self._row_alert(k1, v1_base)
 
                 inact2 = None
                 v2 = None
                 if k2 is not None:
                     inact2 = ctx.catalog.inactive_dynamic_page(k2, ctx.active_page_id) if ctx.catalog else None
                     v2 = None if inact2 else ctx.controller.metric_value(k2)
-                    row_alert = row_alert or (inact2 is None and self._row_alert(k2, v2))
+                    v2_base = None if inact2 else base_metric_value(ctx.controller, k2)
+                    row_alert = row_alert or (inact2 is None and self._row_alert(k2, v2_base))
 
                 c1_spec = ctx.colors.get(k1)
                 has_color1 = bool(c1_spec and c1_spec not in ("neutral", "white"))

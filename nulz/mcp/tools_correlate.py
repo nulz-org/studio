@@ -6,6 +6,7 @@ import math
 from typing import Any
 
 from tools.can_dashboard.mcp.bridge import WorkbenchBridge
+from tools.can_dashboard import units as dashboard_units
 from tools.can_dashboard.mcp.errors import McpToolError, ValidationError
 from tools.can_dashboard.mcp.protocol import ToolRegistry, ToolSpec
 from tools.can_dashboard.mcp.read_result import (
@@ -201,6 +202,32 @@ def register_correlate_tools(
                     lo = 0.0 if t_start is None else float(t_start)
                     source_kind = "live_history"
 
+                cat = getattr(ctrl, "catalog", None)
+                if cat is not None:
+                    if x_ch and cat.get(x_ch) is None:
+                        mapped_x = cat.resolve_logparam(x_ch)
+                        if mapped_x is not None:
+                            x_ch = mapped_x
+                    if y_ch and cat.get(y_ch) is None:
+                        mapped_y = cat.resolve_logparam(y_ch)
+                        if mapped_y is not None:
+                            y_ch = mapped_y
+
+                x_src_unit = cat.base_unit_for(x_ch) if (cat is not None and x_ch) else ""
+                y_src_unit = cat.base_unit_for(y_ch) if (cat is not None and y_ch) else ""
+                x_axis_scaling = session.active_axis_scaling(table_id, "x")
+                y_axis_scaling = session.active_axis_scaling(table_id, "y") if tbl.is_3d else None
+                x_target_unit = (
+                    (x_axis_scaling.units or "")
+                    if (x_axis_scaling is not None and x_scale == 1.0)
+                    else ""
+                )
+                y_target_unit = (
+                    (y_axis_scaling.units or "")
+                    if (y_axis_scaling is not None and y_scale == 1.0)
+                    else ""
+                )
+
                 needed_keys = list(
                     dict.fromkeys(
                         [x_ch]
@@ -214,6 +241,7 @@ def register_correlate_tools(
                     t_start=lo,
                     t_end=hi,
                     max_points=None,
+                    convert_units=False,
                 )
                 event_intervals: list[tuple[float, float]] = []
                 if event_kind is not None:
@@ -230,6 +258,10 @@ def register_correlate_tools(
                     y_ch,
                     x_scale,
                     y_scale,
+                    x_src_unit,
+                    x_target_unit,
+                    y_src_unit,
+                    y_target_unit,
                     x_bp,
                     y_bp,
                     rom_matrix,
@@ -247,6 +279,10 @@ def register_correlate_tools(
                 y_ch,
                 x_scale,
                 y_scale,
+                x_src_unit,
+                x_target_unit,
+                y_src_unit,
+                y_target_unit,
                 x_bp,
                 y_bp,
                 rom_matrix,
@@ -306,10 +342,16 @@ def register_correlate_tools(
                 if not pred_ok:
                     continue
 
-                _fx, c_idx = project_axis(float(x_val) * x_scale, x_bp)
+                x_proj = float(x_val)
+                if x_src_unit and x_target_unit:
+                    x_proj = dashboard_units.convert_value(x_proj, x_src_unit, x_target_unit)
+                _fx, c_idx = project_axis(x_proj * x_scale, x_bp)
                 c_idx = max(0, min(cols - 1, c_idx))
                 if tbl.is_3d:
-                    _fy, r_idx = project_axis(float(y_val) * y_scale, y_bp)
+                    y_proj = float(y_val)
+                    if y_src_unit and y_target_unit:
+                        y_proj = dashboard_units.convert_value(y_proj, y_src_unit, y_target_unit)
+                    _fy, r_idx = project_axis(y_proj * y_scale, y_bp)
                     r_idx = max(0, min(rows - 1, r_idx))
                 else:
                     r_idx = 0

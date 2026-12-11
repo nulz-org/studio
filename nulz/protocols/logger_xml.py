@@ -69,9 +69,31 @@ def _parse_hex_addr(raw: str | None) -> int | None:
     text = raw.strip()
     if not text:
         return None
+    if text.startswith("-"):
+        raise ValueError(f"negative logger XML address is not allowed: {raw!r}")
     if text.lower().startswith("0x"):
         text = text[2:]
+    if not text or text.startswith(("+", "-")):
+        raise ValueError(f"invalid logger XML hex address: {raw!r}")
     return int(text, 16)
+
+
+_STORAGE_WIDTHS: dict[str, int] = {
+    "uint8": 1,
+    "int8": 1,
+    "uint16": 2,
+    "int16": 2,
+    "uint24": 3,
+    "int24": 3,
+    "uint32": 4,
+    "int32": 4,
+    "float": 4,
+}
+
+
+def _storage_type_for_length(length: int) -> str:
+    n = max(1, int(length))
+    return {1: "uint8", 2: "uint16", 3: "uint24", 4: "uint32"}.get(n, f"uint{n * 8}")
 
 
 def _parse_float_opt(raw: str | None) -> float | None:
@@ -127,7 +149,7 @@ class LoggerConversionDef:
     units: str
     expr: str = "x"
     format: str = "0.00"
-    storage_type: str = "uint8"
+    storage_type: str | None = None
     endian: str = "big"
     gauge_min: float | None = None
     gauge_max: float | None = None
@@ -136,12 +158,24 @@ class LoggerConversionDef:
     def digits(self) -> int:
         return _digits_from_format(self.format, default=2)
 
-    def to_spec(self) -> ConversionSpec:
+    def resolved_storage_type(self, byte_length: int = 1) -> str:
+        if self.storage_type:
+            return self.storage_type
+        return _storage_type_for_length(byte_length)
+
+    def resolved_length(self, declared_length: int, *, length_explicit: bool = True) -> int:
+        if length_explicit:
+            return max(1, int(declared_length))
+        if self.storage_type and self.storage_type in _STORAGE_WIDTHS:
+            return _STORAGE_WIDTHS[self.storage_type]
+        return max(1, int(declared_length))
+
+    def to_spec(self, byte_length: int = 1) -> ConversionSpec:
         return ConversionSpec(
             units=self.units,
             expr=self.expr,
             digits=self.digits,
-            storage_type=self.storage_type,
+            storage_type=self.resolved_storage_type(byte_length),
             gauge_min=self.gauge_min,
             gauge_max=self.gauge_max,
         )
@@ -159,6 +193,7 @@ class LoggerParamDef:
     description: str = ""
     address: int | None = None
     length: int = 1
+    length_explicit: bool = False
     bit: int | None = None
     ecu_byte_index: int | None = None
     ecu_bit: int | None = None
@@ -195,6 +230,8 @@ class LoggerParamDef:
         unit_system: str = "metric",
     ) -> ProtocolParameter:
         conv = self.select_conversion(unit_system=unit_system)
+        eff_len = conv.resolved_length(self.length, length_explicit=self.length_explicit)
+        eff_st = conv.resolved_storage_type(eff_len)
         return ProtocolParameter(
             key=f"{protocol_prefix}:{self.id}",
             param_id=self.id,
@@ -206,11 +243,11 @@ class LoggerParamDef:
             description=self.description or f"{self.id}: {self.name}",
             logparam=self.id,
             address=self.address,
-            length=self.length,
+            length=eff_len,
             bit=self.bit,
-            storage_type=conv.storage_type,
+            storage_type=eff_st,
             endian=conv.endian,
-            conversions=tuple(c.to_spec() for c in self.conversions),
+            conversions=tuple(c.to_spec(eff_len) for c in self.conversions),
             ecu_byte_index=self.ecu_byte_index,
             ecu_bit=self.ecu_bit,
         )
@@ -223,6 +260,7 @@ class LoggerEcuAddressDef:
     ecu_ids: tuple[str, ...]
     address: int
     length: int = 1
+    length_explicit: bool = False
     bit: int | None = None
 
 
@@ -281,6 +319,11 @@ class LoggerEcuParamDef:
         if binding is None:
             return None
         conv = self.select_conversion(unit_system=unit_system)
+        eff_len = conv.resolved_length(
+            binding.length,
+            length_explicit=binding.length_explicit,
+        )
+        eff_st = conv.resolved_storage_type(eff_len)
         return ProtocolParameter(
             key=f"{protocol_prefix}:{self.id}",
             param_id=self.id,
@@ -292,11 +335,11 @@ class LoggerEcuParamDef:
             description=self.description or f"{self.id}: {self.name} (RAM 0x{binding.address:06X})",
             logparam=self.id,
             address=binding.address,
-            length=binding.length,
+            length=eff_len,
             bit=binding.bit,
-            storage_type=conv.storage_type,
+            storage_type=eff_st,
             endian=conv.endian,
-            conversions=tuple(c.to_spec() for c in self.conversions),
+            conversions=tuple(c.to_spec(eff_len) for c in self.conversions),
         )
 
 
@@ -372,44 +415,65 @@ class LoggerXmlDefinition:
         protocol_prefix: str = "ssm",
         unit_system: str = "metric",
         include_switches: bool = True,
+        target_mask: int | None = None,
+        include_computed: bool = False,
     ) -> tuple[ProtocolParameter, ...]:
         """Resolve active ``P*``, ECU-matched ``E*``, and ``S*`` parameters."""
         out: list[ProtocolParameter] = []
+        seen_keys: set[str] = set()
         for p in self.parameters:
+            if target_mask is not None and not (p.target & target_mask):
+                continue
+            if not include_computed and p.address is None:
+                continue
             if not _capability_matches(capability_bytes, p.ecu_byte_index, p.ecu_bit):
                 continue
-            out.append(
-                p.to_protocol_parameter(
-                    protocol_prefix=protocol_prefix,
-                    unit_system=unit_system,
-                )
+            pp = p.to_protocol_parameter(
+                protocol_prefix=protocol_prefix,
+                unit_system=unit_system,
             )
+            if pp.key not in seen_keys:
+                seen_keys.add(pp.key)
+                out.append(pp)
         if ecu_id:
             for ep in self.ecu_params:
+                if target_mask is not None and not (ep.target & target_mask):
+                    continue
                 resolved = ep.to_protocol_parameter(
                     ecu_id,
                     protocol_prefix=protocol_prefix,
                     unit_system=unit_system,
                 )
-                if resolved is not None:
+                if resolved is not None and resolved.key not in seen_keys:
+                    seen_keys.add(resolved.key)
                     out.append(resolved)
         if include_switches:
             for sw in self.switches:
+                if target_mask is not None and not (sw.target & target_mask):
+                    continue
                 if not _capability_matches(capability_bytes, sw.ecu_byte_index, sw.ecu_bit):
                     continue
-                out.append(sw.to_protocol_parameter(protocol_prefix=protocol_prefix))
+                sp = sw.to_protocol_parameter(protocol_prefix=protocol_prefix)
+                if sp.key not in seen_keys:
+                    seen_keys.add(sp.key)
+                    out.append(sp)
         return tuple(out)
 
-    def param_by_id(self, param_id: str) -> LoggerParamDef | LoggerEcuParamDef | LoggerSwitchDef | None:
+    def param_by_id(
+        self,
+        param_id: str,
+        *,
+        target_mask: int | None = None,
+    ) -> LoggerParamDef | LoggerEcuParamDef | LoggerSwitchDef | None:
         want = param_id.strip()
         for p in self.parameters:
-            if p.id == want:
+            if p.id == want and (target_mask is None or (p.target & target_mask)):
                 return p
         for ep in self.ecu_params:
-            if ep.id == want:
+            if ep.id == want and (target_mask is None or (ep.target & target_mask)):
                 return ep
         for sw in self.switches:
-            if sw.id == want:
+            if sw.id == want and (target_mask is None or (sw.target & target_mask)):
                 return sw
         return None
 
@@ -421,55 +485,68 @@ def _capability_matches(
 ) -> bool:
     if capability_bytes is None or byte_index is None or bit_index is None:
         return True
-    # RomRaider ecubyteindex is the offset into the SSM 0xBF Init capability block
-    # (starting at byte 0 of the capability bytes, or offset-adjusted by caller).
+    # RomRaider ecubyteindex indexes into ecuInitBytes (SSM 0xBF response payload[1:]
+    # after 0xFF, where bytes 0..2 are SSM ID, 3..7 are ECU ID, and 8+ are capability bytes).
     if byte_index < 0 or byte_index >= len(capability_bytes):
         return False
-    return bool(capability_bytes[byte_index] & (1 << (bit_index & 7)))
+    if bit_index < 0 or bit_index > 7:
+        return False
+    return bool(capability_bytes[byte_index] & (1 << bit_index))
 
 
 def decode_logger_raw_bytes(
     raw: bytes,
     *,
-    storage_type: str = "uint8",
+    storage_type: str = "",
     endian: str = "big",
     bit: int | None = None,
 ) -> float:
     """Decode raw ECU bytes into a scalar numeric value before JEP conversion."""
     if not raw:
         raise ValueError("cannot decode empty logger raw bytes")
+    be = normalize_endian(endian, default="big") == "big"
+    byteorder: str = "big" if be else "little"
     if bit is not None:
-        return 1.0 if (raw[0] & (1 << (int(bit) & 7))) else 0.0
+        bit_i = int(bit)
+        if bit_i < 0 or bit_i >= len(raw) * 8:
+            raise ValueError(f"bit index {bit_i} out of range for {len(raw)}-byte value")
+        val_int = int.from_bytes(raw, byteorder=byteorder, signed=False)
+        return 1.0 if (val_int & (1 << bit_i)) else 0.0
     st = (storage_type or "").strip().lower()
     if not st:
-        st = {1: "uint8", 2: "uint16", 4: "uint32"}.get(len(raw), "uint8")
-    else:
-        try:
-            st = normalize_storage_type(st)
-        except ValueError:
-            st = {1: "uint8", 2: "uint16", 4: "uint32"}.get(len(raw), "uint8")
-    be = normalize_endian(endian, default="big") == "big"
+        st = _storage_type_for_length(len(raw))
+    elif st not in _STORAGE_WIDTHS and not (st.startswith(("uint", "int")) and st.lstrip("ui")[3:].isdigit()):
+        st = normalize_storage_type(st)
     prefix = ">" if be else "<"
-    if st == "float" and len(raw) >= 4:
+    if st == "float":
+        if len(raw) < 4:
+            raise ValueError(f"float storage_type requires 4 bytes, got {len(raw)}")
         return float(struct.unpack(prefix + "f", raw[:4])[0])
     if st == "uint8":
         return float(raw[0])
     if st == "int8":
         return float(struct.unpack(">b", raw[:1])[0])
-    if st == "uint16" and len(raw) >= 2:
+    if st == "uint16":
+        if len(raw) < 2:
+            raise ValueError(f"uint16 storage_type requires 2 bytes, got {len(raw)}")
         return float(struct.unpack(prefix + "H", raw[:2])[0])
-    if st == "int16" and len(raw) >= 2:
+    if st == "int16":
+        if len(raw) < 2:
+            raise ValueError(f"int16 storage_type requires 2 bytes, got {len(raw)}")
         return float(struct.unpack(prefix + "h", raw[:2])[0])
-    if st == "uint32" and len(raw) >= 4:
+    if st == "uint32":
+        if len(raw) < 4:
+            raise ValueError(f"uint32 storage_type requires 4 bytes, got {len(raw)}")
         return float(struct.unpack(prefix + "I", raw[:4])[0])
-    if st == "int32" and len(raw) >= 4:
+    if st == "int32":
+        if len(raw) < 4:
+            raise ValueError(f"int32 storage_type requires 4 bytes, got {len(raw)}")
         return float(struct.unpack(prefix + "i", raw[:4])[0])
-    return float(int.from_bytes(raw, byteorder="big" if be else "little", signed=st.startswith("int")))
+    return float(int.from_bytes(raw, byteorder=byteorder, signed=st.startswith("int")))
 
 
-def _parse_conversions(elem: ET.Element, default_length: int) -> tuple[LoggerConversionDef, ...]:
+def _parse_conversions(elem: ET.Element) -> tuple[LoggerConversionDef, ...]:
     out: list[LoggerConversionDef] = []
-    default_storage = {1: "uint8", 2: "uint16", 4: "uint32"}.get(default_length, "uint8")
     for child in elem:
         if _strip_ns(child.tag) == "conversions":
             for c_el in child:
@@ -479,13 +556,12 @@ def _parse_conversions(elem: ET.Element, default_length: int) -> tuple[LoggerCon
                 expr_txt = (c_el.attrib.get("expr") or "x").strip() or "x"
                 fmt_txt = (c_el.attrib.get("format") or "0.00").strip()
                 raw_st = (c_el.attrib.get("storagetype") or "").strip().lower()
+                st: str | None = None
                 if raw_st:
                     try:
                         st = normalize_storage_type(raw_st)
                     except ValueError:
-                        st = default_storage
-                else:
-                    st = default_storage
+                        st = None
                 endian_txt = normalize_endian(c_el.attrib.get("endian"), default="big")
                 out.append(
                     LoggerConversionDef(
@@ -514,7 +590,7 @@ def parse_logger_xml_bytes(
         )
     root = _safe_parse_xml(raw_bytes, source_name=source_name)
     version = (root.attrib.get("version") or "").strip()
-    want_proto = (protocol_id or "SSM").strip().upper()
+    want_proto = str(protocol_id or "").strip().upper()
 
     protocols_el = None
     for child in root:
@@ -529,15 +605,15 @@ def parse_logger_xml_bytes(
         for child in protocols_el:
             if _strip_ns(child.tag) == "protocol":
                 pid = (child.attrib.get("id") or "").strip().upper()
-                if pid == want_proto or (proto_el is None and not want_proto):
+                if (want_proto and pid == want_proto) or (not want_proto and proto_el is None):
                     proto_el = child
                     break
-        if proto_el is None:
-            for child in protocols_el:
-                if _strip_ns(child.tag) == "protocol":
-                    proto_el = child
-                    break
+        if proto_el is None and want_proto:
+            raise ValueError(f"protocol {want_proto!r} not found in {source_name}")
     elif _strip_ns(root.tag) == "protocol":
+        pid = (root.attrib.get("id") or "").strip().upper()
+        if want_proto and pid and pid != want_proto:
+            raise ValueError(f"protocol {want_proto!r} not found in {source_name} (found {pid!r})")
         proto_el = root
 
     if proto_el is None:
@@ -561,13 +637,17 @@ def parse_logger_xml_bytes(
                     continue
                 addr: int | None = None
                 length = 1
+                length_explicit = False
                 bit: int | None = None
                 depends: list[str] = []
                 for sub in p_el:
                     stag = _strip_ns(sub.tag)
                     if stag == "address":
                         addr = _parse_hex_addr(sub.text)
-                        length = int(sub.attrib.get("length") or 1)
+                        parsed_len = _parse_hex_or_int(sub.attrib.get("length"))
+                        if parsed_len is not None:
+                            length = max(1, parsed_len)
+                            length_explicit = True
                         bit = _parse_hex_or_int(sub.attrib.get("bit"))
                     elif stag == "depends":
                         for ref in sub:
@@ -575,7 +655,7 @@ def parse_logger_xml_bytes(
                                 r_id = (ref.attrib.get("parameter") or "").strip()
                                 if r_id:
                                     depends.append(r_id)
-                convs = _parse_conversions(p_el, default_length=length)
+                convs = _parse_conversions(p_el)
                 params.append(
                     LoggerParamDef(
                         id=pid,
@@ -583,6 +663,7 @@ def parse_logger_xml_bytes(
                         description=(p_el.attrib.get("desc") or "").strip(),
                         address=addr,
                         length=max(1, length),
+                        length_explicit=length_explicit,
                         bit=bit,
                         ecu_byte_index=_parse_hex_or_int(p_el.attrib.get("ecubyteindex")),
                         ecu_bit=_parse_hex_or_int(p_el.attrib.get("ecubit")),
@@ -600,7 +681,6 @@ def parse_logger_xml_bytes(
                 if not epid:
                     continue
                 bindings: list[LoggerEcuAddressDef] = []
-                default_len = 1
                 for sub in ep_el:
                     if _strip_ns(sub.tag) == "ecu":
                         raw_ids = (sub.attrib.get("id") or "").strip()
@@ -617,18 +697,19 @@ def parse_logger_xml_bytes(
                         if ecu_ids and addr_el is not None:
                             a_val = _parse_hex_addr(addr_el.text)
                             if a_val is not None:
-                                a_len = max(1, int(addr_el.attrib.get("length") or 1))
+                                parsed_len = _parse_hex_or_int(addr_el.attrib.get("length"))
+                                a_len = max(1, parsed_len) if parsed_len is not None else 1
                                 a_bit = _parse_hex_or_int(addr_el.attrib.get("bit"))
-                                default_len = a_len
                                 bindings.append(
                                     LoggerEcuAddressDef(
                                         ecu_ids=ecu_ids,
                                         address=a_val,
                                         length=a_len,
+                                        length_explicit=parsed_len is not None,
                                         bit=a_bit,
                                     )
                                 )
-                convs = _parse_conversions(ep_el, default_length=default_len)
+                convs = _parse_conversions(ep_el)
                 ecu_params.append(
                     LoggerEcuParamDef(
                         id=epid,

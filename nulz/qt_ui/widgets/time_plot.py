@@ -18,6 +18,7 @@ from tools.can_dashboard.events import (
     SeriesWindow,
     decimate_minmax_anchored,
 )
+from tools.can_dashboard.qt_ui.card_base import display_threshold_value
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from tools.can_dashboard.qt_ui.theme import (
     DARK_THEME,
@@ -253,6 +254,7 @@ class _TimePlotCanvas(QWidget):
         norm_y = y_mode if y_mode in ("auto", "dual", "normalized") else "auto"
         latest_dict = dict(latest or {})
         marker_sig = tuple((round(m.time, 3), m.label) for m in markers)
+        units_sig = tuple((k, units.get(k, "")) for p in panes for k in p)
         state_sig = (
             win_id,
             panes,
@@ -263,6 +265,7 @@ class _TimePlotCanvas(QWidget):
             None if loop_out is None else round(float(loop_out), 3),
             bool(loop_enabled),
             marker_sig,
+            units_sig,
             tuple((k, latest_dict.get(k, "")) for p in panes for k in p),
             tuple((k, inactive.get(k, "")) for p in panes for k in p),
             tuple((k, colors[k].rgba() if k in colors else 0) for p in panes for k in p),
@@ -271,7 +274,12 @@ class _TimePlotCanvas(QWidget):
         if state_sig == self._last_state_sig:
             return
         self._last_state_sig = state_sig
-        if panes != self._panes or norm_y != self._y_mode or bool(replay_active) != self._replay_active:
+        if (
+            panes != self._panes
+            or norm_y != self._y_mode
+            or bool(replay_active) != self._replay_active
+            or units != self._units
+        ):
             self._held_bounds.clear()
             self._pad_layout_sig = None
         if win_id != self._dec_cache_win_id:
@@ -733,6 +741,7 @@ class _TimePlotCanvas(QWidget):
             round(p_left, 2),
             round(p_w, 2),
             bounds_sig,
+            tuple((k, self._units.get(k, "")) for p in self._panes for k in p),
             tuple((k, self._inactive.get(k, "")) for p in self._panes for k in p),
             tuple((k, self._colors[k].rgba() if k in self._colors else 0) for p in self._panes for k in p),
             round(window_span, 6),
@@ -1399,7 +1408,7 @@ class TimePlotWidgetCard(WidgetCardBase):
                 if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
                     latest[key] = f"{val:.0f}" if d <= 0 else f"{val:.{d}f}"
             thresholds[key] = tuple(
-                num
+                display_threshold_value(ctx.controller, key, num)
                 for rule in alerts
                 if rule.channel in ("*", key) and (num := parse_numeric(rule.value)) is not None
             )

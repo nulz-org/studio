@@ -662,13 +662,17 @@ class IsoTpChannel:
             if res.complete and res.payload is not None:
                 return res.payload
 
-    def drain_rx(self, *, max_frames: int = 64) -> int:
+    def drain_rx(self, *, max_frames: int = 4096, max_time_s: float = 0.025) -> int:
         """Discard stale queued frames prior to issuing a fresh request."""
         drained = 0
-        for _ in range(max(0, int(max_frames))):
+        limit = max(0, int(max_frames))
+        deadline = self._clock() + max(0.0, float(max_time_s)) if max_time_s > 0.0 else None
+        for _ in range(limit):
             if self._recv_frame(0.0) is None:
                 break
             drained += 1
+            if deadline is not None and self._clock() >= deadline:
+                break
         return drained
 
     def request(self, payload: bytes, *, timeout_s: float = 1.0) -> bytes:

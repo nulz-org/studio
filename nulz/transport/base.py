@@ -115,6 +115,10 @@ class TransportConnection(ABC):
         """Return True if a receive error is recoverable without tearing down the link."""
         return False
 
+    def flush(self) -> None:
+        """Clear buffered RX/TX frames or bytes when supported by the transport."""
+        return None
+
     # -- CAN frame operations --------------------------------------------------
 
     def recv_frame(self, timeout_s: float = 0.1) -> FrameRecord | None:

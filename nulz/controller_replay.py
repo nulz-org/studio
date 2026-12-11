@@ -56,6 +56,7 @@ class _ControllerReplayMixin:
             on_stop_recording=on_stop_recording,
             on_clear_player=on_clear_player,
         )
+        self.stop_all_protocol_sessions()
         can_id = self._parse_can_id(can_id_value)
         if can_id is None:
             return False

@@ -190,20 +190,28 @@ def parse_mode01_response(payload: bytes) -> dict[int, bytes]:
     return out
 
 
-def parse_obd2_dtc_response(payload: bytes, expected_sid: int, status: str) -> list[DtcEntry]:
+def parse_obd2_dtc_response(
+    payload: bytes,
+    expected_sid: int,
+    status: str,
+    *,
+    has_count_byte: bool | None = None,
+) -> list[DtcEntry]:
     """Decode Mode 03 (0x43), Mode 07 (0x47), or Mode 0A (0x4A) DTC payloads."""
     if not payload or payload[0] != expected_sid:
         raise ProtocolError(
             f"unexpected OBD-II DTC response (expected 0x{expected_sid:02X}): {payload.hex(' ')}"
         )
-    # ISO 15031-5 CAN format: [resp_sid, dtc_count, hi, lo, ...]
-    # Legacy/no-count fallback if remaining bytes are even and byte[1] doesn't match count.
+    # ISO 15765-4 CAN format: [resp_sid, dtc_count, hi, lo, ...] (odd body length).
+    # Legacy ISO 9141 / KWP2000 format: [resp_sid, hi, lo, ...] (even body length, no count byte).
     body = payload[1:]
     if not body:
         return []
-    count = body[0]
-    if len(body) >= 1 + count * 2 and (len(body) - 1) >= count * 2:
-        raw_pairs = body[1 : 1 + count * 2]
+    use_count = (len(body) % 2 == 1) if has_count_byte is None else bool(has_count_byte)
+    if use_count:
+        count = body[0]
+        avail_bytes = ((len(body) - 1) // 2) * 2
+        raw_pairs = body[1 : 1 + min(count * 2, avail_bytes)]
     else:
         raw_pairs = body[: (len(body) // 2) * 2]
     entries: list[DtcEntry] = []
@@ -286,25 +294,26 @@ class Obd2Session(ProtocolSession):
 
     def discover_supported_pids(self, *, timeout_s: float = 1.0) -> set[int]:
         """Walk Mode 01 support bitmasks (0x00, 0x20, 0x40, ...) to discover ECU PIDs."""
-        supported: set[int] = set()
-        for base_pid in _SUPPORT_BITMAP_PIDS:
-            try:
-                resp = self._obd_request(bytes([0x01, base_pid]), timeout_s=timeout_s)
-            except ProtocolError:
-                if base_pid == 0x00:
-                    raise
-                break
-            parsed = parse_mode01_response(resp)
-            raw_mask = parsed.get(base_pid)
-            if not raw_mask or len(raw_mask) < 4:
-                break
-            page_pids = parse_supported_pid_bitmap(base_pid, raw_mask)
-            supported.update(page_pids)
-            next_base = base_pid + 0x20
-            if next_base not in page_pids:
-                break
-        self._supported_pids = supported
-        return set(supported)
+        with self._lock:
+            supported: set[int] = set()
+            for base_pid in _SUPPORT_BITMAP_PIDS:
+                try:
+                    resp = self._obd_request(bytes([0x01, base_pid]), timeout_s=timeout_s)
+                except ProtocolError:
+                    if base_pid == 0x00:
+                        raise
+                    break
+                parsed = parse_mode01_response(resp)
+                raw_mask = parsed.get(base_pid)
+                if not raw_mask or len(raw_mask) < 4:
+                    break
+                page_pids = parse_supported_pid_bitmap(base_pid, raw_mask)
+                supported.update(page_pids)
+                next_base = base_pid + 0x20
+                if next_base not in page_pids:
+                    break
+            self._supported_pids = supported
+            return set(supported)
 
     def discover_parameters(self) -> tuple[ProtocolParameter, ...]:
         self.discover_supported_pids()
@@ -312,75 +321,89 @@ class Obd2Session(ProtocolSession):
 
     def read_pid(self, pid: int, *, timeout_s: float = 1.0) -> float:
         """Query a single Mode 01 PID and return its decoded engineering value."""
-        spec = OBD2_MODE01_PIDS.get(int(pid))
-        if spec is None:
-            raise ProtocolError(f"unsupported OBD-II Mode 01 PID 0x{int(pid):02X}")
-        resp = self._obd_request(bytes([0x01, spec.pid]), timeout_s=timeout_s)
-        parsed = parse_mode01_response(resp)
-        raw = parsed.get(spec.pid)
-        if raw is None or len(raw) < spec.length:
-            raise ProtocolError(f"OBD-II response missing PID 0x{spec.pid:02X}")
-        return float(spec.decoder(raw))
+        with self._lock:
+            spec = OBD2_MODE01_PIDS.get(int(pid))
+            if spec is None:
+                raise ProtocolError(f"unsupported OBD-II Mode 01 PID 0x{int(pid):02X}")
+            resp = self._obd_request(bytes([0x01, spec.pid]), timeout_s=timeout_s)
+            parsed = parse_mode01_response(resp)
+            raw = parsed.get(spec.pid)
+            if raw is None or len(raw) < spec.length:
+                raise ProtocolError(f"OBD-II response missing PID 0x{spec.pid:02X}")
+            return float(spec.decoder(raw))
 
     def poll_once(self, *, timeout_s: float = 1.0) -> ProtocolSample:
         """Poll all selected Mode 01 PIDs (batched up to 6 PIDs/request with fallback)."""
-        if not self._selected_keys:
-            default_keys = [
-                p.key for p in self.available_parameters()[:OBD2_MAX_PIDS_PER_REQUEST]
-            ]
-            selected = default_keys
-        else:
-            selected = list(self._selected_keys)
+        with self._lock:
+            if not self._selected_keys:
+                default_keys = [
+                    p.key for p in self.available_parameters()[:OBD2_MAX_PIDS_PER_REQUEST]
+                ]
+                selected = default_keys
+            else:
+                selected = list(self._selected_keys)
 
-        specs: list[tuple[str, Obd2PidSpec]] = []
-        for key in selected:
-            pair = self._params_by_key.get(key)
-            if pair is not None:
-                specs.append((key, pair[0]))
+            specs: list[tuple[str, Obd2PidSpec]] = []
+            for key in selected:
+                pair = self._params_by_key.get(key)
+                if pair is not None:
+                    specs.append((key, pair[0]))
 
-        values: dict[str, float] = {}
-        logparam_values: dict[str, float] = {}
-        batch_size = OBD2_MAX_PIDS_PER_REQUEST if self.multi_pid else 1
+            values: dict[str, float] = {}
+            logparam_values: dict[str, float] = {}
 
-        idx = 0
-        while idx < len(specs):
-            chunk = specs[idx : idx + batch_size]
-            idx += len(chunk)
-            req = bytes([0x01, *(sp.pid for _k, sp in chunk)])
-            parsed: dict[int, bytes] | None = None
-            try:
-                resp = self._obd_request(req, timeout_s=timeout_s)
-                parsed = parse_mode01_response(resp)
-            except ProtocolError:
-                if len(chunk) > 1:
-                    # ECU rejected multi-PID Mode 01 frame; degrade gracefully to single-PID.
-                    self.multi_pid = False
-                    parsed = {}
-                    for _k, sp in chunk:
+            idx = 0
+            while idx < len(specs):
+                batch_size = OBD2_MAX_PIDS_PER_REQUEST if self.multi_pid else 1
+                chunk = specs[idx : idx + batch_size]
+                idx += len(chunk)
+                req = bytes([0x01, *(sp.pid for _k, sp in chunk)])
+                parsed: dict[int, bytes] = {}
+                fallback_specs: list[Obd2PidSpec] = []
+                try:
+                    resp = self._obd_request(req, timeout_s=timeout_s)
+                    parsed = parse_mode01_response(resp)
+                    if len(chunk) > 1:
+                        missing = [
+                            sp
+                            for _k, sp in chunk
+                            if sp.pid not in parsed or len(parsed[sp.pid]) < sp.length
+                        ]
+                        if missing:
+                            # ECU answered only a subset of batched PIDs -> degrade to single-PID.
+                            self.multi_pid = False
+                            fallback_specs = missing
+                except NegativeResponseError:
+                    if len(chunk) > 1:
+                        # ECU rejected multi-PID Mode 01 frame; degrade gracefully to single-PID.
+                        self.multi_pid = False
+                        fallback_specs = [sp for _k, sp in chunk]
+                    else:
+                        raise
+                if fallback_specs:
+                    for sp in fallback_specs:
                         try:
                             single_resp = self._obd_request(
                                 bytes([0x01, sp.pid]), timeout_s=timeout_s
                             )
                             parsed.update(parse_mode01_response(single_resp))
-                        except ProtocolError:
+                        except NegativeResponseError:
                             continue
-                else:
-                    raise
-            for key, sp in chunk:
-                raw = parsed.get(sp.pid) if parsed is not None else None
-                if raw is None or len(raw) < sp.length:
-                    continue
-                val = float(sp.decoder(raw))
-                values[key] = val
-                if sp.logparam:
-                    logparam_values[sp.logparam] = val
+                for key, sp in chunk:
+                    raw = parsed.get(sp.pid)
+                    if raw is None or len(raw) < sp.length:
+                        continue
+                    val = float(sp.decoder(raw))
+                    values[key] = val
+                    if sp.logparam:
+                        logparam_values[sp.logparam] = val
 
-        return ProtocolSample(
-            protocol_id=self.protocol_id,
-            timestamp=self._clock(),
-            values=values,
-            logparam_values=logparam_values,
-        )
+            return ProtocolSample(
+                protocol_id=self.protocol_id,
+                timestamp=self._clock(),
+                values=values,
+                logparam_values=logparam_values,
+            )
 
     def read_dtcs(
         self,
@@ -390,86 +413,89 @@ class Obd2Session(ProtocolSession):
         include_permanent: bool = False,
     ) -> list[DtcEntry]:
         """Read Mode 03 (confirmed), optionally Mode 07 (pending) and Mode 0A (permanent) DTCs."""
-        entries: list[DtcEntry] = []
-        modes: list[tuple[int, int, str]] = [(0x03, 0x43, "confirmed")]
-        if include_pending:
-            modes.append((0x07, 0x47, "pending"))
-        if include_permanent:
-            modes.append((0x0A, 0x4A, "permanent"))
-        for req_mode, resp_sid, status in modes:
-            try:
-                resp = self._obd_request(bytes([req_mode]), timeout_s=timeout_s)
-                entries.extend(parse_obd2_dtc_response(resp, resp_sid, status))
-            except NegativeResponseError:
-                if req_mode == 0x03:
-                    raise
-        return entries
+        with self._lock:
+            entries: list[DtcEntry] = []
+            modes: list[tuple[int, int, str]] = [(0x03, 0x43, "confirmed")]
+            if include_pending:
+                modes.append((0x07, 0x47, "pending"))
+            if include_permanent:
+                modes.append((0x0A, 0x4A, "permanent"))
+            for req_mode, resp_sid, status in modes:
+                try:
+                    resp = self._obd_request(bytes([req_mode]), timeout_s=timeout_s)
+                    entries.extend(parse_obd2_dtc_response(resp, resp_sid, status))
+                except ProtocolError:
+                    if req_mode == 0x03 or getattr(self.connection.config, "listen_only", False):
+                        raise
+            return entries
 
     def clear_dtcs(self, *, timeout_s: float = 1.0) -> bool:
         """Issue SAE J1979 Mode 04 clear diagnostic trouble codes and freeze frames."""
-        if self.connection.config.listen_only:
-            raise ProtocolError("cannot clear OBD-II DTCs in listen-only mode")
-        resp = self._obd_request(b"\x04", timeout_s=timeout_s)
-        if not resp or resp[0] != 0x44:
-            raise ProtocolError(f"unexpected OBD-II Mode 04 response: {resp.hex(' ')}")
-        return True
+        with self._lock:
+            if self.connection.config.listen_only:
+                raise ProtocolError("cannot clear OBD-II DTCs in listen-only mode")
+            resp = self._obd_request(b"\x04", timeout_s=timeout_s)
+            if not resp or resp[0] != 0x44:
+                raise ProtocolError(f"unexpected OBD-II Mode 04 response: {resp.hex(' ')}")
+            return True
 
     def read_ecu_info(self, *, timeout_s: float = 1.0) -> EcuInfo:
         """Query Mode 09 VIN (0x02), CALID (0x04), and CVN (0x06)."""
-        vin = ""
-        cal_id = ""
-        cvn = ""
-        extra: dict[str, str] = {}
+        with self._lock:
+            vin = ""
+            cal_id = ""
+            cvn = ""
+            extra: dict[str, str] = {}
 
-        # Mode 09 PID 0x02: VIN
-        try:
-            resp = self._obd_request(b"\x09\x02", timeout_s=timeout_s)
-            if len(resp) >= 3 and resp[0] == 0x49 and resp[1] == 0x02:
-                # Byte 2 is NODI (number of data items, typically 1), followed by 17 ASCII bytes.
-                raw_vin = resp[3:] if len(resp) >= 20 else resp[2:]
-                vin = _clean_ascii_strings(raw_vin)[:17]
-        except ProtocolError:
-            pass
+            # Mode 09 PID 0x02: VIN
+            try:
+                resp = self._obd_request(b"\x09\x02", timeout_s=timeout_s)
+                if len(resp) >= 3 and resp[0] == 0x49 and resp[1] == 0x02:
+                    # Byte 2 is NODI (number of data items, typically 1), followed by 17 ASCII bytes.
+                    raw_vin = resp[3:] if len(resp) >= 20 else resp[2:]
+                    vin = _clean_ascii_strings(raw_vin)[:17]
+            except ProtocolError:
+                pass
 
-        # Mode 09 PID 0x04: Calibration ID(s)
-        try:
-            resp = self._obd_request(b"\x09\x04", timeout_s=timeout_s)
-            if len(resp) >= 4 and resp[0] == 0x49 and resp[1] == 0x04:
-                nodi = resp[2]
-                body = resp[3:]
-                if nodi > 0 and len(body) >= nodi * 16:
-                    cals = [
-                        _clean_ascii_strings(body[i * 16 : (i + 1) * 16])
-                        for i in range(nodi)
+            # Mode 09 PID 0x04: Calibration ID(s)
+            try:
+                resp = self._obd_request(b"\x09\x04", timeout_s=timeout_s)
+                if len(resp) >= 4 and resp[0] == 0x49 and resp[1] == 0x04:
+                    nodi = resp[2]
+                    body = resp[3:]
+                    if nodi > 0 and len(body) >= nodi * 16:
+                        cals = [
+                            _clean_ascii_strings(body[i * 16 : (i + 1) * 16])
+                            for i in range(nodi)
+                        ]
+                        cals = [c for c in cals if c]
+                        cal_id = ", ".join(cals)
+                    else:
+                        cal_id = _clean_ascii_strings(body)
+            except ProtocolError:
+                pass
+
+            # Mode 09 PID 0x06: Calibration Verification Number(s)
+            try:
+                resp = self._obd_request(b"\x09\x06", timeout_s=timeout_s)
+                if len(resp) >= 7 and resp[0] == 0x49 and resp[1] == 0x06:
+                    nodi = resp[2]
+                    body = resp[3:]
+                    count = min(nodi, len(body) // 4) if nodi > 0 else (len(body) // 4)
+                    cvns = [
+                        body[i * 4 : (i + 1) * 4].hex().upper() for i in range(count)
                     ]
-                    cals = [c for c in cals if c]
-                    cal_id = ", ".join(cals)
-                else:
-                    cal_id = _clean_ascii_strings(body)
-        except ProtocolError:
-            pass
+                    cvn = ", ".join(cvns)
+            except ProtocolError:
+                pass
 
-        # Mode 09 PID 0x06: Calibration Verification Number(s)
-        try:
-            resp = self._obd_request(b"\x09\x06", timeout_s=timeout_s)
-            if len(resp) >= 7 and resp[0] == 0x49 and resp[1] == 0x06:
-                nodi = resp[2]
-                body = resp[3:]
-                count = min(nodi, len(body) // 4) if nodi > 0 else (len(body) // 4)
-                cvns = [
-                    body[i * 4 : (i + 1) * 4].hex().upper() for i in range(count)
-                ]
-                cvn = ", ".join(cvns)
-        except ProtocolError:
-            pass
-
-        return EcuInfo(
-            protocol_id=self.protocol_id,
-            vin=vin,
-            cal_id=cal_id,
-            cvn=cvn,
-            extra=extra,
-        )
+            return EcuInfo(
+                protocol_id=self.protocol_id,
+                vin=vin,
+                cal_id=cal_id,
+                cvn=cvn,
+                extra=extra,
+            )
 
 
 class Obd2Protocol(ProtocolProvider):

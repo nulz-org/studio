@@ -503,6 +503,7 @@ class J2534Connection(TransportConnection):
         self._channel_id: int | None = None
         self._protocol_id: int = J2534_PROTOCOL_CAN
         self._filter_ids: list[int] = []
+        self._isotp_fc_pairs: set[tuple[int, int, bool]] = set()
         self._kline_rx_buf = bytearray()
 
     @property
@@ -675,7 +676,38 @@ class J2534Connection(TransportConnection):
         )
         filter_id = int(fid.value)
         self._filter_ids.append(filter_id)
+        self._isotp_fc_pairs.add((int(tx_id), int(rx_id), bool(is_extended_id)))
         return filter_id
+
+    def ensure_isotp_flow_control_filter(
+        self,
+        tx_id: int,
+        rx_id: int,
+        *,
+        is_extended_id: bool = False,
+    ) -> int | None:
+        """Install an ISO-TP FLOW_CONTROL_FILTER if not already active on this channel."""
+        key = (int(tx_id), int(rx_id), bool(is_extended_id))
+        if key in self._isotp_fc_pairs:
+            return None
+        return self.add_isotp_flow_control_filter(
+            key[0],
+            key[1],
+            is_extended_id=key[2],
+        )
+
+    def flush(self) -> None:
+        """Clear local K-Line buffer and hardware J2534 RX/TX queues."""
+        self._kline_rx_buf.clear()
+        api = self._api
+        ch_id = self._channel_id
+        if api is None or ch_id is None:
+            return
+        for ioctl_id in (J2534_IOCTL_CLEAR_RX_BUFFER, J2534_IOCTL_CLEAR_TX_BUFFER):
+            try:
+                api.PassThruIoctl(ch_id, ioctl_id, None, None)
+            except Exception:
+                pass
 
     def read_battery_voltage(self) -> float:
         """Query J2534 pin-16 battery voltage in Volts via READ_VBATT IOCTL."""
@@ -697,6 +729,7 @@ class J2534Connection(TransportConnection):
         self._channel_id = None
         self._device_id = None
         self._filter_ids.clear()
+        self._isotp_fc_pairs.clear()
         self._kline_rx_buf.clear()
         self._open = False
         if api is None:

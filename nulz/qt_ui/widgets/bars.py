@@ -13,6 +13,10 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
 from tools.can_dashboard.channels import eval_alert_rule, parse_numeric
+from tools.can_dashboard.qt_ui.card_base import (
+    base_metric_value,
+    display_threshold_value,
+)
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from tools.can_dashboard.qt_ui.theme import (
     DARK_THEME,
@@ -69,6 +73,7 @@ class _BarsCanvas(QWidget):
         self._threshold_badge: str = ""
         self._any_alerted: bool = False
         self._seen: dict[str, tuple[float, float]] = {}
+        self._seen_units: dict[str, str] = {}
         self._last_sig: tuple | None = None
 
     def set_theme(self, theme: ThemeTokens) -> None:
@@ -92,6 +97,9 @@ class _BarsCanvas(QWidget):
             scale_mode if scale_mode in ("auto", "fixed") else "auto"
         )
         for item in items:
+            if self._seen_units.get(item.key) != item.unit:
+                self._seen_units[item.key] = item.unit
+                self._seen.pop(item.key, None)
             if item.value is not None and math.isfinite(item.value):
                 lo, hi = self._seen.get(item.key, (item.value, item.value))
                 self._seen[item.key] = (min(lo, item.value), max(hi, item.value))
@@ -521,20 +529,21 @@ class CombinedBarsWidgetCard(WidgetCardBase):
                 else None
             )
             val = None if inactive else ctx.controller.metric_value(key)
+            val_base = None if inactive else base_metric_value(ctx.controller, key)
             numeric = (
                 float(val)
                 if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
                 else None
             )
             thresholds = tuple(
-                num
+                display_threshold_value(ctx.controller, key, num)
                 for rule in alerts
                 if rule.channel in ("*", key) and (num := parse_numeric(rule.value)) is not None
             )
             item_alerted = (
                 inactive is None
                 and any(
-                    rule.channel in ("*", key) and eval_alert_rule(rule, val)
+                    rule.channel in ("*", key) and eval_alert_rule(rule, val_base)
                     for rule in alerts
                 )
             )
@@ -556,16 +565,33 @@ class CombinedBarsWidgetCard(WidgetCardBase):
         badge = ""
         if alerts:
             r0 = alerts[0]
+            ref_key = (
+                self.spec.ids[0]
+                if (r0.channel == "*" and self.spec.ids)
+                else r0.channel
+            )
+            r0_num = parse_numeric(r0.value)
+            if r0_num is not None and ref_key:
+                disp_thr = display_threshold_value(ctx.controller, ref_key, r0_num)
+                thr_txt = f"{disp_thr:.1f}".rstrip("0").rstrip(".")
+            else:
+                thr_txt = str(r0.value)
             u_sfx = f" {first_unit}" if first_unit else ""
-            badge = f"{r0.op} {r0.value}{u_sfx}"
+            badge = f"{r0.op} {thr_txt}{u_sfx}"
 
         opts = self.spec.options
+        fixed_min = float(opts.get("min", 0.0))
+        fixed_max = float(opts.get("max", 100.0))
+        if self.spec.ids:
+            ref_scale_key = self.spec.ids[0]
+            fixed_min = display_threshold_value(ctx.controller, ref_scale_key, fixed_min)
+            fixed_max = display_threshold_value(ctx.controller, ref_scale_key, fixed_max)
         self._canvas.set_state(
             items=tuple(items),
             orientation=str(opts.get("orientation", "vertical")),
             scale_mode=str(opts.get("scaleMode", opts.get("scale_mode", "auto"))),
-            fixed_min=float(opts.get("min", 0.0)),
-            fixed_max=float(opts.get("max", 100.0)),
+            fixed_min=fixed_min,
+            fixed_max=fixed_max,
             threshold_badge=badge,
             any_alerted=any_alerted,
         )

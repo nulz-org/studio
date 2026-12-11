@@ -60,8 +60,11 @@ SSM_RESP_ECU_INIT = 0xFF
 
 SSM_CAN_TX_ID = 0x7E0
 SSM_CAN_RX_ID = 0x7E8
+SSM_CAN_TCU_TX_ID = 0x7E1
 SSM_MAX_ADDRS_PER_KLINE_REQ = 48
 SSM_MAX_ADDRS_PER_CAN_REQ = 64
+SSM_MAX_BLOCK_KLINE = 128
+SSM_MAX_BLOCK_CAN = 256
 SSM_RESET_ADDR = 0x000060
 SSM_RESET_VALUE = 0x40
 
@@ -90,10 +93,12 @@ def decode_ssm_kline_packet(raw: bytes) -> tuple[int, int, bytes]:
     dst = raw[1]
     src = raw[2]
     plen = raw[3]
+    if plen < 1:
+        raise ProtocolError("SSM2 K-Line packet length must be >= 1")
     total = 4 + plen + 1
-    if len(raw) < total:
+    if len(raw) != total:
         raise ProtocolError(
-            f"truncated SSM2 K-Line packet: expected {total} bytes, got {len(raw)}"
+            f"SSM2 K-Line packet length mismatch: expected {total} bytes, got {len(raw)}"
         )
     expected_cs = sum(raw[: total - 1]) & 0xFF
     actual_cs = raw[total - 1]
@@ -151,6 +156,8 @@ class SsmSession(ProtocolSession):
     ) -> None:
         super().__init__(connection)
         self.logger_def = logger_def
+        self.tx_id = int(tx_id)
+        self.rx_id = int(rx_id)
         self.kline_dst = int(kline_dst) & 0xFF
         self.kline_src = int(kline_src) & 0xFF
         self.unit_system = unit_system
@@ -194,39 +201,65 @@ class SsmSession(ProtocolSession):
     def init_info(self) -> SsmInitResponse | None:
         return self._init_info
 
-    def _exchange(self, payload: bytes, *, timeout_s: float = 1.0) -> bytes:
-        if self.transport_mode == "can":
-            assert self._isotp is not None
-            return self._isotp.request(payload, timeout_s=timeout_s, handle_nrc78=False)
+    @property
+    def target_mask(self) -> int:
+        """RomRaider logger target bitmask (1=ECU, 2=TCU)."""
+        if self.transport_mode == "kline":
+            return 2 if self.kline_dst == SSM_TCU_DST else 1
+        return 2 if self.tx_id == SSM_CAN_TCU_TX_ID else 1
 
-        pkt = encode_ssm_kline_packet(payload, dst=self.kline_dst, src=self.kline_src)
-        try:
-            self.connection.flush()
-            self.connection.write_bytes(pkt, strip_echo=True)
-            hdr = self.connection.read_bytes(4, timeout_s=timeout_s)
-            if len(hdr) < 4:
-                raise ProtocolError(
-                    f"SSM2 K-Line header timeout (got {len(hdr)}/4 bytes: {hdr.hex(' ')})"
-                )
-            if hdr[0] != SSM_HEADER_BYTE:
-                raise ProtocolError(f"SSM2 K-Line invalid header byte 0x{hdr[0]:02X}")
-            plen = hdr[3]
-            rem = self.connection.read_bytes(plen + 1, timeout_s=timeout_s)
-            if len(rem) < plen + 1:
-                raise ProtocolError(
-                    f"SSM2 K-Line body timeout (expected {plen + 1} bytes, got {len(rem)})"
-                )
-            _dst, _src, resp_payload = decode_ssm_kline_packet(hdr + rem)
-            return resp_payload
-        except TransportError as exc:
-            raise ProtocolError(str(exc)) from exc
+    def _exchange(self, payload: bytes, *, timeout_s: float = 1.0) -> bytes:
+        with self._lock:
+            if getattr(self.connection.config, "listen_only", False):
+                raise ProtocolError("cannot transmit SSM2 request in listen-only mode")
+            if self.transport_mode == "can":
+                assert self._isotp is not None
+                return self._isotp.request(payload, timeout_s=timeout_s, handle_nrc78=False)
+
+            pkt = encode_ssm_kline_packet(payload, dst=self.kline_dst, src=self.kline_src)
+            deadline = self._clock() + max(0.05, float(timeout_s))
+            try:
+                self.connection.flush()
+                self.connection.write_bytes(pkt, strip_echo=True)
+                while True:
+                    rem_t = deadline - self._clock()
+                    if rem_t <= 0.0:
+                        raise ProtocolError("SSM2 K-Line response timeout")
+                    hdr = self.connection.read_bytes(4, timeout_s=rem_t)
+                    if len(hdr) < 4:
+                        raise ProtocolError(
+                            f"SSM2 K-Line header timeout (got {len(hdr)}/4 bytes: {hdr.hex(' ')})"
+                        )
+                    if hdr[0] != SSM_HEADER_BYTE:
+                        raise ProtocolError(f"SSM2 K-Line invalid header byte 0x{hdr[0]:02X}")
+                    plen = hdr[3]
+                    if plen < 1:
+                        raise ProtocolError("SSM2 K-Line response has zero payload length")
+                    rem_t = deadline - self._clock()
+                    if rem_t <= 0.0:
+                        raise ProtocolError("SSM2 K-Line body timeout")
+                    rem = self.connection.read_bytes(plen + 1, timeout_s=rem_t)
+                    if len(rem) < plen + 1:
+                        raise ProtocolError(
+                            f"SSM2 K-Line body timeout (expected {plen + 1} bytes, got {len(rem)})"
+                        )
+                    dst, src, resp_payload = decode_ssm_kline_packet(hdr + rem)
+                    # Skip unstripped TX echo (e.g. J2534 or strip_echo=False) or unrelated bus nodes.
+                    if dst == self.kline_dst and src == self.kline_src and resp_payload == payload:
+                        continue
+                    if dst != self.kline_src or src != self.kline_dst:
+                        continue
+                    return resp_payload
+            except TransportError as exc:
+                raise ProtocolError(str(exc)) from exc
 
     def ecu_init(self, *, timeout_s: float = 1.0) -> SsmInitResponse:
         """Issue SSM2 ``0xBF`` ECU Init and cache ECU ID & capability bitmap."""
-        resp = self._exchange(bytes([SSM_CMD_ECU_INIT]), timeout_s=timeout_s)
-        info = parse_ssm_init_payload(resp)
-        self._init_info = info
-        return info
+        with self._lock:
+            resp = self._exchange(bytes([SSM_CMD_ECU_INIT]), timeout_s=timeout_s)
+            info = parse_ssm_init_payload(resp)
+            self._init_info = info
+            return info
 
     def read_addresses(
         self,
@@ -235,29 +268,30 @@ class SsmSession(ProtocolSession):
         timeout_s: float = 1.0,
     ) -> bytes:
         """Issue SSM2 ``0xA8`` Read Addresses (chunking automatically if needed)."""
-        if not addresses:
-            return b""
-        max_chunk = (
-            SSM_MAX_ADDRS_PER_CAN_REQ
-            if self.transport_mode == "can"
-            else SSM_MAX_ADDRS_PER_KLINE_REQ
-        )
-        out = bytearray()
-        for start in range(0, len(addresses), max_chunk):
-            chunk = addresses[start : start + max_chunk]
-            req = bytearray([SSM_CMD_READ_ADDRS, 0x00])
-            for addr in chunk:
-                req.extend((int(addr) & 0xFFFFFF).to_bytes(3, "big"))
-            resp = self._exchange(bytes(req), timeout_s=timeout_s)
-            if not resp or resp[0] != SSM_RESP_READ_ADDRS:
-                raise ProtocolError(f"unexpected SSM2 0xA8 response: {resp.hex(' ')}")
-            data = resp[1:]
-            if len(data) < len(chunk):
-                raise ProtocolError(
-                    f"SSM2 0xA8 returned {len(data)} bytes for {len(chunk)} addresses"
-                )
-            out.extend(data[: len(chunk)])
-        return bytes(out)
+        with self._lock:
+            if not addresses:
+                return b""
+            max_chunk = (
+                SSM_MAX_ADDRS_PER_CAN_REQ
+                if self.transport_mode == "can"
+                else SSM_MAX_ADDRS_PER_KLINE_REQ
+            )
+            out = bytearray()
+            for start in range(0, len(addresses), max_chunk):
+                chunk = addresses[start : start + max_chunk]
+                req = bytearray([SSM_CMD_READ_ADDRS, 0x00])
+                for addr in chunk:
+                    req.extend((int(addr) & 0xFFFFFF).to_bytes(3, "big"))
+                resp = self._exchange(bytes(req), timeout_s=timeout_s)
+                if not resp or resp[0] != SSM_RESP_READ_ADDRS:
+                    raise ProtocolError(f"unexpected SSM2 0xA8 response: {resp.hex(' ')}")
+                data = resp[1:]
+                if len(data) < len(chunk):
+                    raise ProtocolError(
+                        f"SSM2 0xA8 returned {len(data)} bytes for {len(chunk)} addresses"
+                    )
+                out.extend(data[: len(chunk)])
+            return bytes(out)
 
     def read_block(
         self,
@@ -266,21 +300,35 @@ class SsmSession(ProtocolSession):
         *,
         timeout_s: float = 1.0,
     ) -> bytes:
-        """Issue SSM2 ``0xA0`` Read Block (1..256 contiguous bytes)."""
-        if not (1 <= length <= 256):
-            raise ProtocolError(f"SSM2 0xA0 length must be 1..256, got {length}")
-        req = (
-            bytes([SSM_CMD_READ_BLOCK, 0x00])
-            + (int(address) & 0xFFFFFF).to_bytes(3, "big")
-            + bytes([(length - 1) & 0xFF])
-        )
-        resp = self._exchange(req, timeout_s=timeout_s)
-        if not resp or resp[0] != SSM_RESP_READ_BLOCK:
-            raise ProtocolError(f"unexpected SSM2 0xA0 response: {resp.hex(' ')}")
-        data = resp[1:]
-        if len(data) < length:
-            raise ProtocolError(f"SSM2 0xA0 returned {len(data)}/{length} bytes")
-        return bytes(data[:length])
+        """Issue SSM2 ``0xA0`` Read Block (chunking cleanly to avoid K-Line plen overflow)."""
+        with self._lock:
+            if length < 1:
+                raise ProtocolError(f"SSM2 0xA0 length must be >= 1, got {length}")
+            max_chunk = (
+                SSM_MAX_BLOCK_CAN
+                if self.transport_mode == "can"
+                else SSM_MAX_BLOCK_KLINE
+            )
+            out = bytearray()
+            cur_addr = int(address) & 0xFFFFFF
+            remaining = int(length)
+            while remaining > 0:
+                chunk_len = min(remaining, max_chunk)
+                req = (
+                    bytes([SSM_CMD_READ_BLOCK, 0x00])
+                    + (cur_addr & 0xFFFFFF).to_bytes(3, "big")
+                    + bytes([(chunk_len - 1) & 0xFF])
+                )
+                resp = self._exchange(req, timeout_s=timeout_s)
+                if not resp or resp[0] != SSM_RESP_READ_BLOCK:
+                    raise ProtocolError(f"unexpected SSM2 0xA0 response: {resp.hex(' ')}")
+                data = resp[1:]
+                if len(data) < chunk_len:
+                    raise ProtocolError(f"SSM2 0xA0 returned {len(data)}/{chunk_len} bytes")
+                out.extend(data[:chunk_len])
+                cur_addr = (cur_addr + chunk_len) & 0xFFFFFF
+                remaining -= chunk_len
+            return bytes(out)
 
     def write_address(
         self,
@@ -290,157 +338,191 @@ class SsmSession(ProtocolSession):
         timeout_s: float = 1.0,
     ) -> int:
         """Issue SSM2 ``0xB8`` Write Single Address (guarded by listen_only)."""
-        if self.connection.config.listen_only:
-            raise ProtocolError("cannot write SSM2 address in listen-only mode")
-        req = (
-            bytes([SSM_CMD_WRITE_ADDR])
-            + (int(address) & 0xFFFFFF).to_bytes(3, "big")
-            + bytes([int(value) & 0xFF])
-        )
-        resp = self._exchange(req, timeout_s=timeout_s)
-        if len(resp) < 2 or resp[0] != SSM_RESP_WRITE_ADDR:
-            raise ProtocolError(f"unexpected SSM2 0xB8 response: {resp.hex(' ')}")
-        return resp[1]
+        with self._lock:
+            if self.connection.config.listen_only:
+                raise ProtocolError("cannot write SSM2 address in listen-only mode")
+            req = (
+                bytes([SSM_CMD_WRITE_ADDR])
+                + (int(address) & 0xFFFFFF).to_bytes(3, "big")
+                + bytes([int(value) & 0xFF])
+            )
+            resp = self._exchange(req, timeout_s=timeout_s)
+            if len(resp) < 2 or resp[0] != SSM_RESP_WRITE_ADDR:
+                raise ProtocolError(f"unexpected SSM2 0xB8 response: {resp.hex(' ')}")
+            return resp[1]
 
     def available_parameters(self) -> tuple[ProtocolParameter, ...]:
-        if self.logger_def is None:
-            return ()
-        return self.logger_def.parameters_for_ecu(
-            ecu_id=self.ecu_id or None,
-            capability_bytes=(
-                self._init_info.capability_bytes if self._init_info is not None else None
-            ),
-            protocol_prefix="ssm",
-            unit_system=self.unit_system,
-        )
+        with self._lock:
+            if self.logger_def is None:
+                return ()
+            # RomRaider ecubyteindex is relative to ecuInitBytes (payload[1:] after 0xFF).
+            init_bytes = (
+                self._init_info.raw[1:] if self._init_info is not None else None
+            )
+            return self.logger_def.parameters_for_ecu(
+                ecu_id=self.ecu_id or None,
+                capability_bytes=init_bytes,
+                protocol_prefix="ssm",
+                unit_system=self.unit_system,
+                target_mask=self.target_mask,
+            )
 
     def discover_parameters(self) -> tuple[ProtocolParameter, ...]:
         self.ecu_init()
         return self.available_parameters()
 
     def read_ecu_info(self, *, timeout_s: float = 1.0) -> EcuInfo:
-        info = self._init_info or self.ecu_init(timeout_s=timeout_s)
-        return EcuInfo(
-            protocol_id=self.protocol_id,
-            ecu_id=info.ecu_id,
-            extra={
-                "ssm_id": info.ssm_id,
-                "capability_len": str(len(info.capability_bytes)),
-                "transport_mode": self.transport_mode,
-            },
-        )
+        with self._lock:
+            info = self._init_info or self.ecu_init(timeout_s=timeout_s)
+            return EcuInfo(
+                protocol_id=self.protocol_id,
+                ecu_id=info.ecu_id,
+                extra={
+                    "ssm_id": info.ssm_id,
+                    "capability_len": str(len(info.capability_bytes)),
+                    "transport_mode": self.transport_mode,
+                },
+            )
 
     def read_dtcs(self, *, timeout_s: float = 1.0) -> list[DtcEntry]:
         """Read Subaru SSM stored and temporary DTC flags defined in ``logger_*.xml``."""
-        if self.logger_def is None or not self.logger_def.dtcodes:
-            return []
-        unique_addrs: list[int] = []
-        addr_index: dict[int, int] = {}
-        for dtc in self.logger_def.dtcodes:
-            for addr in (dtc.mem_addr, dtc.tmp_addr):
-                if addr is not None and addr not in addr_index:
-                    addr_index[addr] = len(unique_addrs)
-                    unique_addrs.append(addr)
-        if not unique_addrs:
-            return []
-        raw_vals = self.read_addresses(unique_addrs, timeout_s=timeout_s)
-        entries: list[DtcEntry] = []
-        for dtc in self.logger_def.dtcodes:
-            bit_mask = 1 << (dtc.bit & 7)
-            stored_set = (
-                dtc.mem_addr is not None
-                and bool(raw_vals[addr_index[dtc.mem_addr]] & bit_mask)
-            )
-            tmp_set = (
-                dtc.tmp_addr is not None
-                and bool(raw_vals[addr_index[dtc.tmp_addr]] & bit_mask)
-            )
-            if stored_set:
-                entries.append(
-                    DtcEntry(
-                        code=dtc.dtc_code,
-                        raw_code=dtc.mem_addr or 0,
-                        status="confirmed",
-                        description=dtc.name,
-                    )
+        with self._lock:
+            if self.logger_def is None or not self.logger_def.dtcodes:
+                return []
+            unique_addrs: list[int] = []
+            addr_index: dict[int, int] = {}
+            for dtc in self.logger_def.dtcodes:
+                for addr in (dtc.mem_addr, dtc.tmp_addr):
+                    if addr is not None and addr not in addr_index:
+                        addr_index[addr] = len(unique_addrs)
+                        unique_addrs.append(addr)
+            if not unique_addrs:
+                return []
+            raw_vals = self.read_addresses(unique_addrs, timeout_s=timeout_s)
+            entries: list[DtcEntry] = []
+            for dtc in self.logger_def.dtcodes:
+                bit_mask = 1 << (dtc.bit & 7)
+                stored_set = (
+                    dtc.mem_addr is not None
+                    and bool(raw_vals[addr_index[dtc.mem_addr]] & bit_mask)
                 )
-            elif tmp_set:
-                entries.append(
-                    DtcEntry(
-                        code=dtc.dtc_code,
-                        raw_code=dtc.tmp_addr or 0,
-                        status="pending",
-                        description=dtc.name,
-                    )
+                tmp_set = (
+                    dtc.tmp_addr is not None
+                    and bool(raw_vals[addr_index[dtc.tmp_addr]] & bit_mask)
                 )
-        return entries
+                if stored_set:
+                    entries.append(
+                        DtcEntry(
+                            code=dtc.dtc_code,
+                            raw_code=dtc.mem_addr or 0,
+                            status="confirmed",
+                            description=dtc.name,
+                        )
+                    )
+                elif tmp_set:
+                    entries.append(
+                        DtcEntry(
+                            code=dtc.dtc_code,
+                            raw_code=dtc.tmp_addr or 0,
+                            status="pending",
+                            description=dtc.name,
+                        )
+                    )
+            return entries
 
     def clear_dtcs(self, *, timeout_s: float = 1.0) -> bool:
         """Clear SSM2 DTCs / reset learned ECU state via ``0xB8 0x000060 0x40``."""
-        self.write_address(SSM_RESET_ADDR, SSM_RESET_VALUE, timeout_s=timeout_s)
-        return True
+        with self._lock:
+            self.write_address(SSM_RESET_ADDR, SSM_RESET_VALUE, timeout_s=timeout_s)
+            return True
 
     def poll_once(self, *, timeout_s: float = 1.0) -> ProtocolSample:
-        """Batch-poll selected ``P*``/``E*``/``S*`` parameters via deduplicated ``0xA8`` reads."""
-        avail = {p.key: p for p in self.available_parameters()}
-        selected = (
-            [k for k in self._selected_keys if k in avail]
-            if self._selected_keys
-            else list(avail.keys())[:16]
-        )
-        if not selected:
-            return ProtocolSample(protocol_id=self.protocol_id, timestamp=self._clock(), values={})
-
-        # Collect unique byte addresses across all selected parameters.
-        unique_addrs: list[int] = []
-        addr_pos: dict[int, int] = {}
-        param_slices: list[tuple[ProtocolParameter, list[int]]] = []
-        for key in selected:
-            param = avail[key]
-            if param.address is None:
-                continue
-            indices: list[int] = []
-            for off in range(max(1, param.length)):
-                a = param.address + off
-                if a not in addr_pos:
-                    addr_pos[a] = len(unique_addrs)
-                    unique_addrs.append(a)
-                indices.append(addr_pos[a])
-            param_slices.append((param, indices))
-
-        if not unique_addrs:
-            return ProtocolSample(protocol_id=self.protocol_id, timestamp=self._clock(), values={})
-
-        raw_bytes = self.read_addresses(unique_addrs, timeout_s=timeout_s)
-        values: dict[str, float] = {}
-        logparam_values: dict[str, float] = {}
-
-        for param, indices in param_slices:
-            chunk = bytes(raw_bytes[i] for i in indices)
-            raw_num = decode_logger_raw_bytes(
-                chunk,
-                storage_type=param.storage_type,
-                endian=param.endian,
-                bit=param.bit,
+        """Batch-poll selected ``P*``/``E*``/``S*`` parameters via parameter-aligned ``0xA8`` chunks."""
+        with self._lock:
+            avail_list = self.available_parameters()
+            avail = {p.key: p for p in avail_list}
+            selected = (
+                [k for k in self._selected_keys if k in avail]
+                if self._selected_keys
+                else [p.key for p in avail_list[:16]]
             )
-            val = raw_num
-            if self.logger_def is not None and param.bit is None:
-                defn = self.logger_def.param_by_id(param.param_id)
-                if isinstance(defn, (LoggerParamDef, LoggerEcuParamDef)):
-                    conv = defn.select_conversion(unit_system=self.unit_system)
-                    val = conv.evaluate(raw_num)
-                elif isinstance(defn, LoggerSwitchDef):
-                    val = raw_num
-            values[param.key] = float(val)
-            if param.logparam:
-                logparam_values[param.logparam] = float(val)
+            if not selected:
+                return ProtocolSample(protocol_id=self.protocol_id, timestamp=self._clock(), values={})
 
-        return ProtocolSample(
-            protocol_id=self.protocol_id,
-            timestamp=self._clock(),
-            values=values,
-            logparam_values=logparam_values,
-        )
+            max_chunk = (
+                SSM_MAX_ADDRS_PER_CAN_REQ
+                if self.transport_mode == "can"
+                else SSM_MAX_ADDRS_PER_KLINE_REQ
+            )
+
+            # Group parameters into 0xA8 chunks so multi-byte values are never torn across requests.
+            chunks: list[tuple[list[int], list[tuple[ProtocolParameter, list[int]]]]] = []
+            cur_addrs: list[int] = []
+            cur_addr_pos: dict[int, int] = {}
+            cur_params: list[tuple[ProtocolParameter, list[int]]] = []
+
+            for key in selected:
+                param = avail[key]
+                if param.address is None:
+                    continue
+                p_addrs = [param.address + off for off in range(max(1, param.length))]
+                new_needed = sum(1 for a in p_addrs if a not in cur_addr_pos)
+                if cur_params and (len(cur_addrs) + new_needed) > max_chunk:
+                    chunks.append((cur_addrs, cur_params))
+                    cur_addrs = []
+                    cur_addr_pos = {}
+                    cur_params = []
+                indices: list[int] = []
+                for a in p_addrs:
+                    if a not in cur_addr_pos:
+                        cur_addr_pos[a] = len(cur_addrs)
+                        cur_addrs.append(a)
+                    indices.append(cur_addr_pos[a])
+                cur_params.append((param, indices))
+            if cur_params:
+                chunks.append((cur_addrs, cur_params))
+
+            if not chunks:
+                return ProtocolSample(protocol_id=self.protocol_id, timestamp=self._clock(), values={})
+
+            values: dict[str, float] = {}
+            logparam_values: dict[str, float] = {}
+            tmask = self.target_mask
+
+            for chunk_addrs, chunk_params in chunks:
+                raw_bytes = self.read_addresses(chunk_addrs, timeout_s=timeout_s)
+                for param, indices in chunk_params:
+                    chunk = bytes(raw_bytes[i] for i in indices)
+                    try:
+                        raw_num = decode_logger_raw_bytes(
+                            chunk,
+                            storage_type=param.storage_type,
+                            endian=param.endian,
+                            bit=param.bit,
+                        )
+                        val = raw_num
+                        if self.logger_def is not None and param.bit is None:
+                            defn = self.logger_def.param_by_id(
+                                param.param_id,
+                                target_mask=tmask,
+                            )
+                            if isinstance(defn, (LoggerParamDef, LoggerEcuParamDef)):
+                                conv = defn.select_conversion(unit_system=self.unit_system)
+                                val = conv.evaluate(raw_num)
+                            elif isinstance(defn, LoggerSwitchDef):
+                                val = raw_num
+                    except (ZeroDivisionError, ValueError, OverflowError):
+                        continue
+                    values[param.key] = float(val)
+                    if param.logparam:
+                        logparam_values[param.logparam] = float(val)
+
+            return ProtocolSample(
+                protocol_id=self.protocol_id,
+                timestamp=self._clock(),
+                values=values,
+                logparam_values=logparam_values,
+            )
 
 
 class SsmProtocol(ProtocolProvider):

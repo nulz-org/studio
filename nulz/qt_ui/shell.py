@@ -2453,14 +2453,9 @@ class DashboardMainWindow(QMainWindow):
         if self._virtuals_dialog_opener is not None:
             self._virtuals_dialog_opener()
             return
-        decoder = getattr(self.controller.model, "decoder", None)
-        schema_doc = getattr(decoder, "schema", None)
-        if schema_doc is None:
+        base_catalog = self.controller.base_catalog()
+        if base_catalog is None:
             return
-        base_catalog = ChannelCatalog.from_schema(
-            schema_doc,
-            watch_session=self.controller.model.watch_session,
-        )
         dlg = VirtualsDialog(
             controller=self.controller,
             base_catalog=base_catalog,

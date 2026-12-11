@@ -969,13 +969,19 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 for forbidden in dashboard_settings.FORBIDDEN_PERSISTED_KEYS:
                     self.assertNotIn(forbidden, saved_doc)
 
-                # Metric / Imperial display unit switching updates catalog, readouts, and menu state.
+                # Metric / Imperial display unit switching updates catalog, readouts, and menu state,
+                # while alerts continue evaluating against canonical base units (90 degC = 194 degF < 100 degC).
                 self.assertEqual(win.controller.settings.unit_system, "metric")
+                win.controller.model.coolant_551_c = 90.0
+                win.controller.model._numeric_cache = None
                 win.set_unit_system("imperial")
                 self.assertEqual(win.controller.settings.unit_system, "imperial")
                 assert win.controller.catalog is not None
                 self.assertEqual(win.controller.catalog.unit_for("coolant"), "degF")
                 self.assertEqual(win.controller.catalog.unit_for("vehicle_speed_kmh"), "mph")
+                self.assertAlmostEqual(win.controller.metric_value("coolant"), 194.0, places=1)
+                self.assertAlmostEqual(win.controller.metric_value("coolant", convert_units=False), 90.0, places=1)
+                self.assertAlmostEqual(win.controller.convert_display_value("coolant", 100.0), 212.0, places=1)
                 self.assertTrue(win._menu_actions["view.units.imperial"].isChecked())
                 self.assertFalse(win._menu_actions["view.units.metric"].isChecked())
                 win.set_unit_system("metric")

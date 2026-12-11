@@ -104,6 +104,8 @@ class SerialKlineConnection(TransportConnection):
         ser = self._ser
         if ser is None:
             raise TransportError("serial K-Line port is not open")
+        if self.config.listen_only:
+            raise TransportError("cannot transmit in listen-only mode")
         payload = bytes(data)
         if not payload:
             return 0
@@ -162,6 +164,8 @@ class SerialKlineConnection(TransportConnection):
         ser = self._ser
         if ser is None:
             raise TransportError("serial K-Line port is not open")
+        if self.config.listen_only:
+            raise TransportError("cannot run K-Line fast_init in listen-only mode")
         if not hasattr(ser, "break_condition"):
             raise TransportError("serial backend does not support break_condition for fast_init")
         self.flush()
@@ -182,6 +186,8 @@ class SerialKlineConnection(TransportConnection):
         ser = self._ser
         if ser is None:
             raise TransportError("serial K-Line port is not open")
+        if self.config.listen_only:
+            raise TransportError("cannot run K-Line 5-baud init in listen-only mode")
         if not hasattr(ser, "break_condition"):
             raise TransportError("serial backend does not support break_condition for 5-baud init")
         self.flush()
@@ -350,7 +356,7 @@ class SerialKlineTransport(TransportProvider):
             interface=iface,
             channel=config.channel.strip(),
             bitrate=baud,
-            listen_only=False,
+            listen_only=bool(config.listen_only),
             reset_channel=False,
             protocol=config.protocol or "kline",
             options=dict(config.options),

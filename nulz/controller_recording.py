@@ -212,9 +212,13 @@ class _ControllerRecordingMixin:
         return True
 
     def record_snapshot(self, item, now: float) -> None:
-        if self.recorder is None:
+        if self.recorder is None or self.recording_clock is None:
             return
-        if (
+        if item is None and isinstance(self.recording_clock, FrameClock):
+            if not math.isfinite(now) or now < self.recording_clock.started:
+                return
+            elapsed = float(now) - self.recording_clock.started
+        elif (
             isinstance(item, FrameRecord)
             and item.recording_started == self.recording_clock.started
         ):
@@ -499,6 +503,7 @@ class _ControllerRecordingMixin:
         *,
         window_seconds: float = 30.0,
         max_points: int | None = None,
+        convert_units: bool = True,
     ) -> SeriesWindow:
         """Query a time-aligned window of channels from replay or live history."""
         keys = tuple(channel_keys)
@@ -521,12 +526,12 @@ class _ControllerRecordingMixin:
                 virtual_engine=self.virtual_engine,
                 max_points=max_points,
             )
-            return self._convert_series_window(win)
+            return self._convert_series_window(win) if convert_units else win
         latest = self.history.latest_time
         hi = (0.0 if latest is None else latest) if t_end is None else float(t_end)
         lo = max(0.0, hi - window_seconds) if t_start is None else float(t_start)
         win = self.history.query(keys, lo, hi, max_points=max_points)
-        return self._convert_series_window(win)
+        return self._convert_series_window(win) if convert_units else win
 
     def sparkline_series(
         self,

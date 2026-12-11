@@ -12,6 +12,7 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
 from tools.can_dashboard.events import SparklineData
+from tools.can_dashboard.qt_ui.card_base import display_threshold_value
 from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from tools.can_dashboard.qt_ui.theme import (
     DARK_THEME,
@@ -97,14 +98,16 @@ class _NumberScaleCanvas(QWidget):
         min_val: float | None = None,
         max_val: float | None = None,
     ) -> None:
+        if unit != self._last_spark_unit:
+            self._last_spark_unit = unit
+            self._seen_min = None
+            self._seen_max = None
+            self._held_spark_bounds = None
         if numeric is not None and math.isfinite(numeric):
             if self._seen_min is None or numeric < self._seen_min:
                 self._seen_min = numeric
             if self._seen_max is None or numeric > self._seen_max:
                 self._seen_max = numeric
-        if unit != self._last_spark_unit:
-            self._last_spark_unit = unit
-            self._held_spark_bounds = None
         if isinstance(series, SparklineData):
             series_sig = (
                 len(series.values),
@@ -594,6 +597,11 @@ class ScaleWidgetCard(WidgetCardBase):
         opt_max = self.spec.options.get("max")
         min_v = float(opt_min) if isinstance(opt_min, (int, float)) and math.isfinite(opt_min) else None
         max_v = float(opt_max) if isinstance(opt_max, (int, float)) and math.isfinite(opt_max) else None
+        if key:
+            if min_v is not None:
+                min_v = display_threshold_value(ctx.controller, key, min_v)
+            if max_v is not None:
+                max_v = display_threshold_value(ctx.controller, key, max_v)
         if min_v is None and max_v is None and key == "rpm":
             min_v, max_v = 0.0, 8000.0
         color = ctx.theme.trace_color(ctx.colors.get(key))

@@ -119,6 +119,22 @@ class WidgetRenderContext:
     replay_active: bool
 
 
+def base_metric_value(controller, key: str):
+    """Fetch canonical base-unit value for alert evaluation (fallback for test stubs)."""
+    try:
+        return controller.metric_value(key, convert_units=False)
+    except TypeError:
+        return controller.metric_value(key)
+
+
+def display_threshold_value(controller, key: str, base_value: float) -> float:
+    """Convert a base-unit threshold or axis limit into active display units."""
+    fn = getattr(controller, "convert_display_value", None)
+    if callable(fn):
+        return float(fn(key, base_value))
+    return float(base_value)
+
+
 class _ElidedTitleLabel(QLabel):
     """Single-line card header title that stays tight to its text and elides when constrained."""
 
@@ -427,7 +443,7 @@ class WidgetCardBase(QFrame):
                     key, ctx.active_page_id
                 ):
                     continue
-                val = ctx.controller.metric_value(key)
+                val = base_metric_value(ctx.controller, key)
                 if eval_alert_rule(rule, val):
                     return True
         return False

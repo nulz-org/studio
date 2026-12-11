@@ -11,6 +11,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 import math
+import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -228,6 +229,8 @@ class IsoTpRequestClient:
         self.max_pending = max(0, int(max_pending))
         self._clock = clock
         self._sleep = sleep
+        self._lock = threading.RLock()
+        self._hw_fc_installed: set[tuple[int, int, bool]] = set()
         if use_hardware_isotp is None:
             proto = (getattr(connection.config, "protocol", "") or "").strip().lower()
             iface = (getattr(connection.config, "interface", "") or "").strip().lower()
@@ -269,37 +272,59 @@ class IsoTpRequestClient:
             return payload
         return self._channel.receive(timeout_s=timeout_s)
 
+    def _ensure_hw_isotp_filter(self, tx_id: int) -> None:
+        if not self.use_hardware_isotp:
+            return
+        key = (int(tx_id), self.rx_id, self.is_extended_id)
+        if key in self._hw_fc_installed:
+            return
+        ensure_fn = getattr(self.connection, "ensure_isotp_flow_control_filter", None)
+        if callable(ensure_fn):
+            ensure_fn(key[0], key[1], is_extended_id=key[2])
+            self._hw_fc_installed.add(key)
+            return
+        add_fn = getattr(self.connection, "add_isotp_flow_control_filter", None)
+        if callable(add_fn):
+            # Avoid duplicating default (0x7E0, 0x7E8, False) installed on open by legacy mocks.
+            if key != (0x7E0, 0x7E8, False):
+                add_fn(key[0], key[1], is_extended_id=key[2])
+            self._hw_fc_installed.add(key)
+
     def send_only(self, payload: bytes, *, tx_id: int | None = None) -> None:
         """Transmit an ISO-TP payload without waiting for a response."""
-        eff_tx = self.tx_id if tx_id is None else int(tx_id)
-        try:
-            if self.use_hardware_isotp:
-                self.connection.send_isotp(
-                    eff_tx,
-                    payload,
-                    is_extended_id=self.is_extended_id,
-                )
-            else:
-                if eff_tx != self._channel.config.tx_id:
-                    ch = IsoTpChannel(
-                        IsoTpConfig(
-                            tx_id=eff_tx,
-                            rx_id=self.rx_id,
-                            is_extended_id=self.is_extended_id,
-                            pad_byte=self._channel.config.pad_byte,
-                            n_bs_timeout=self._channel.config.n_bs_timeout,
-                            n_cr_timeout=self._channel.config.n_cr_timeout,
-                        ),
-                        send_frame=self._send_can_frame,
-                        recv_frame=self._recv_can_frame,
-                        clock=self._clock,
-                        sleep=self._sleep,
+        with self._lock:
+            if getattr(self.connection.config, "listen_only", False):
+                raise ProtocolError("cannot transmit in listen-only mode")
+            eff_tx = self.tx_id if tx_id is None else int(tx_id)
+            try:
+                if self.use_hardware_isotp:
+                    self._ensure_hw_isotp_filter(eff_tx)
+                    self.connection.send_isotp(
+                        eff_tx,
+                        payload,
+                        is_extended_id=self.is_extended_id,
                     )
-                    ch.send(payload)
                 else:
-                    self._channel.send(payload)
-        except (TransportError, IsoTpError) as exc:
-            raise ProtocolError(str(exc)) from exc
+                    if eff_tx != self._channel.config.tx_id:
+                        ch = IsoTpChannel(
+                            IsoTpConfig(
+                                tx_id=eff_tx,
+                                rx_id=self.rx_id,
+                                is_extended_id=self.is_extended_id,
+                                pad_byte=self._channel.config.pad_byte,
+                                n_bs_timeout=self._channel.config.n_bs_timeout,
+                                n_cr_timeout=self._channel.config.n_cr_timeout,
+                            ),
+                            send_frame=self._send_can_frame,
+                            recv_frame=self._recv_can_frame,
+                            clock=self._clock,
+                            sleep=self._sleep,
+                        )
+                        ch.send(payload)
+                    else:
+                        self._channel.send(payload)
+            except (TransportError, IsoTpError) as exc:
+                raise ProtocolError(str(exc)) from exc
 
     def request(
         self,
@@ -314,35 +339,40 @@ class IsoTpRequestClient:
         if not payload:
             raise ProtocolError("protocol request payload cannot be empty")
         req_sid = payload[0]
-        try:
-            if not self.use_hardware_isotp:
-                self._channel.drain_rx()
-            self.send_only(payload, tx_id=tx_id)
-            pending_count = 0
-            cur_timeout = max(0.05, float(timeout_s))
-            while True:
-                resp = self._recv_one(cur_timeout)
-                if (
-                    handle_nrc78
-                    and len(resp) >= 3
-                    and resp[0] == 0x7F
-                    and resp[1] == req_sid
-                    and resp[2] == NRC_RESPONSE_PENDING
-                ):
-                    pending_count += 1
-                    if pending_count > self.max_pending:
-                        raise NegativeResponseError(
-                            req_sid,
-                            NRC_RESPONSE_PENDING,
-                            f"exceeded max NRC 0x78 pending limit ({self.max_pending})",
-                        )
-                    cur_timeout = max(cur_timeout, float(pending_timeout_s))
-                    continue
-                return resp
-        except NegativeResponseError:
-            raise
-        except (TransportError, IsoTpError) as exc:
-            raise ProtocolError(str(exc)) from exc
+        with self._lock:
+            if getattr(self.connection.config, "listen_only", False):
+                raise ProtocolError("cannot transmit in listen-only mode")
+            try:
+                if self.use_hardware_isotp:
+                    self.connection.flush()
+                else:
+                    self._channel.drain_rx()
+                self.send_only(payload, tx_id=tx_id)
+                pending_count = 0
+                cur_timeout = max(0.05, float(timeout_s))
+                while True:
+                    resp = self._recv_one(cur_timeout)
+                    if (
+                        handle_nrc78
+                        and len(resp) >= 3
+                        and resp[0] == 0x7F
+                        and resp[1] == req_sid
+                        and resp[2] == NRC_RESPONSE_PENDING
+                    ):
+                        pending_count += 1
+                        if pending_count > self.max_pending:
+                            raise NegativeResponseError(
+                                req_sid,
+                                NRC_RESPONSE_PENDING,
+                                f"exceeded max NRC 0x78 pending limit ({self.max_pending})",
+                            )
+                        cur_timeout = max(cur_timeout, float(pending_timeout_s))
+                        continue
+                    return resp
+            except NegativeResponseError:
+                raise
+            except (TransportError, IsoTpError) as exc:
+                raise ProtocolError(str(exc)) from exc
 
 
 class ProtocolSession(ABC):
@@ -353,6 +383,8 @@ class ProtocolSession(ABC):
     def __init__(self, connection: TransportConnection) -> None:
         self.connection = connection
         self._open = False
+        self._owns_connection = False
+        self._lock = threading.RLock()
         self._selected_keys: list[str] = []
 
     @property
@@ -360,12 +392,21 @@ class ProtocolSession(ABC):
         return self._open
 
     def open(self) -> None:
-        if not self.connection.is_open:
-            self.connection.open()
-        self._open = True
+        with self._lock:
+            if not self.connection.is_open:
+                self.connection.open()
+                self._owns_connection = True
+            self._open = True
 
     def close(self) -> None:
-        self._open = False
+        with self._lock:
+            self._open = False
+            if self._owns_connection:
+                self._owns_connection = False
+                try:
+                    self.connection.close()
+                except Exception:
+                    pass
 
     def __enter__(self) -> ProtocolSession:
         self.open()
@@ -384,24 +425,25 @@ class ProtocolSession(ABC):
 
     def select_parameters(self, keys: Sequence[str]) -> tuple[str, ...]:
         """Choose the active parameter subset polled by ``poll_once()``."""
-        known = {p.key for p in self.available_parameters()}
-        logparams = {
-            p.logparam: p.key for p in self.available_parameters() if p.logparam
-        }
-        chosen: list[str] = []
-        seen: set[str] = set()
-        for raw in keys:
-            k = str(raw or "").strip()
-            if k in logparams:
-                k = logparams[k]
-            if k in known and k not in seen:
-                chosen.append(k)
-                seen.add(k)
-        self._selected_keys = chosen
-        return tuple(chosen)
+        with self._lock:
+            avail = self.available_parameters()
+            known = {p.key for p in avail}
+            logparams = {p.logparam: p.key for p in avail if p.logparam}
+            chosen: list[str] = []
+            seen: set[str] = set()
+            for raw in keys:
+                k = str(raw or "").strip()
+                if k in logparams:
+                    k = logparams[k]
+                if k in known and k not in seen:
+                    chosen.append(k)
+                    seen.add(k)
+            self._selected_keys = chosen
+            return tuple(chosen)
 
     def selected_parameters(self) -> tuple[str, ...]:
-        return tuple(self._selected_keys)
+        with self._lock:
+            return tuple(self._selected_keys)
 
     @abstractmethod
     def poll_once(self, *, timeout_s: float = 1.0) -> ProtocolSample:
