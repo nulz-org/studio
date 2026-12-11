@@ -534,6 +534,9 @@ class IsoTpSender:
         if not self._waiting_fc:
             return parse_flow_control(data)
         ts = time.monotonic() if now is None else float(now)
+        err = self.check_timeout(now=ts)
+        if err is not None:
+            raise IsoTpTimeoutError(err)
         try:
             fc = parse_flow_control(data)
         except IsoTpError as exc:
@@ -613,7 +616,11 @@ class IsoTpChannel:
             if arb_id != cfg.rx_id or bool(is_ext) != cfg.is_extended_id:
                 continue
             if data and ((data[0] >> 4) & 0x0F) == ISOTP_PCI_FC:
-                sender.feed_flow_control(data, now=self._clock())
+                now_fc = self._clock()
+                err = sender.check_timeout(now=now_fc)
+                if err is not None:
+                    raise IsoTpTimeoutError(err)
+                sender.feed_flow_control(data, now=now_fc)
 
     def receive(self, *, timeout_s: float = 1.0) -> bytes:
         """Receive one complete ISO-TP message, sending Flow Control frames as required."""

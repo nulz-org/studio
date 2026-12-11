@@ -895,7 +895,11 @@ class DashboardController(
                 norm_provider,
                 norm_iface,
             )
-        if norm_provider != "python-can" and norm_proto and norm_proto not in live_ifaces:
+        if (
+            norm_provider != "python-can"
+            and norm_proto not in ("", "can")
+            and norm_proto not in live_ifaces
+        ):
             allowed = ", ".join(live_ifaces)
             return (
                 False,

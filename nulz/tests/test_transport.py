@@ -1736,6 +1736,184 @@ class ExternalSensorsAndTimelineMergeTests(unittest.TestCase):
             finally:
                 ctrl.close(timeout=2.0)
 
+    def test_round3_hardening_toctou_grants_j2534_isotp_and_custom_can_provider(self) -> None:
+        from tools.can_dashboard.mcp.bridge import (
+            CanTxApprovalDecision,
+            CanTxConfirmationRequest,
+            HeadlessWorkbenchBridge,
+        )
+        from tools.can_dashboard.mcp.tools_can import _collect_responses, _submit_frames_chunked
+        from tools.can_dashboard.mcp.bridge import CanTxFrameSpec
+        from tools.can_dashboard.transport.base import TransportCapabilities, TransportProvider
+
+        # 1. J2534 ISO15765 refuses listen_only=True (would install hardware TX Flow Control filter),
+        #    and recv_frame(timeout_s > 0) sleeps through ERR_BUFFER_EMPTY instead of busy-spinning.
+        dll = _MockJ2534Dll()
+        prov = J2534Transport(dll_loader=lambda _p: dll)
+        with self.assertRaises(TransportError):
+            prov.open(
+                TransportConfig(
+                    provider_id="j2534",
+                    interface="iso15765",
+                    channel="fake.dll",
+                    listen_only=True,
+                )
+            )
+        self.assertEqual(dll.filters, [])
+        with prov.open(
+            TransportConfig(provider_id="j2534", interface="can", channel="fake.dll", listen_only=True)
+        ) as conn:
+            t0 = time.monotonic()
+            self.assertIsNone(conn.recv_frame(timeout_s=0.02))
+            self.assertGreaterEqual(time.monotonic() - t0, 0.015)
+
+        # 2. IsoTpSender.feed_flow_control() and IsoTpChannel.send() enforce N_Bs expiry.
+        t = [0.0]
+
+        def _late_fc(_timeout: float):
+            t[0] += 0.6  # Exceeds n_bs_timeout=0.5 while inside _recv_frame
+            return (0x7E8, bytes([0x30, 0x00, 0x00, 0, 0, 0, 0, 0]), False)
+
+        ch = IsoTpChannel(
+            IsoTpConfig(tx_id=0x7E0, rx_id=0x7E8, n_bs_timeout=0.5),
+            send_frame=lambda *_a: None,
+            recv_frame=_late_fc,
+            clock=lambda: t[0],
+            sleep=lambda _s: None,
+        )
+        with self.assertRaises(IsoTpTimeoutError):
+            ch.send(bytes(range(1, 15)))
+
+        # 3. Custom non-python-can CAN provider with default protocol="can" passes live-CAN validation.
+        class _CustomCanProv(TransportProvider):
+            provider_id = "lawicel"
+            display_name = "Lawicel"
+            kind = "can"
+            capabilities = TransportCapabilities(can_frames=True)
+
+            def supported_interfaces(self) -> tuple[str, ...]:
+                return ("usbcan",)
+
+            def open(self, config: TransportConfig):
+                raise NotImplementedError
+
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = DashboardController(settings_path=Path(td) / "s_r3.json")
+            try:
+                ctrl.transport_registry.register(_CustomCanProv())
+                cfg_custom = ctrl.transport_registry.get("lawicel").default_config()
+                ok_v, err_v, _p, _i = ctrl.validate_live_can_transport(
+                    cfg_custom.provider_id, cfg_custom.interface, protocol=cfg_custom.protocol
+                )
+                self.assertTrue(ok_v, err_v)
+
+                # 4. CanTxGate: denied control_connection does NOT wipe active grants,
+                #    and stale approve_session_ids after stop_source() does NOT record dead grants.
+                bridge = HeadlessWorkbenchBridge(ctrl, artifacts_dir=Path(td) / "art")
+                gate = bridge.can_tx_gate()
+                req_send = CanTxConfirmationRequest(
+                    kind="send_frames",
+                    action="send_can_frames",
+                    rationale="seed grant",
+                    interface="python-can:virtual:vcan0",
+                    bitrate=500_000,
+                    ack_mode=True,
+                    tx_ids=(0x7E0,),
+                    source_generation=1,
+                )
+                gate.evaluate(req_send, lambda _r: CanTxApprovalDecision("approve_session_ids"))
+                self.assertEqual(gate.granted_tx_ids(), (0x7E0,))
+                req_conn_deny = CanTxConfirmationRequest(
+                    kind="control_connection",
+                    action="connect_ack",
+                    rationale="try j2534",
+                    interface="j2534:can:m.dll",
+                    bitrate=500_000,
+                    ack_mode=True,
+                    allow_session_grant=False,
+                )
+                ok_c, _, _ = gate.evaluate(req_conn_deny, lambda _r: CanTxApprovalDecision("deny"))
+                self.assertFalse(ok_c)
+                self.assertEqual(gate.granted_tx_ids(), (0x7E0,))
+
+                # Stale approve_session_ids when revoke happened during confirmer leaves grants empty.
+                def _confirm_after_revoke(_r: CanTxConfirmationRequest) -> CanTxApprovalDecision:
+                    ctrl.stop_source()
+                    return CanTxApprovalDecision("approve_session_ids")
+
+                req_send2 = CanTxConfirmationRequest(
+                    kind="send_frames",
+                    action="send_can_frames",
+                    rationale="stale grant attempt",
+                    interface="python-can:virtual:vcan0",
+                    bitrate=500_000,
+                    ack_mode=True,
+                    tx_ids=(0x7E1,),
+                    source_generation=1,
+                )
+                gate.evaluate(req_send2, _confirm_after_revoke)
+                self.assertEqual(gate.granted_tx_ids(), ())
+
+                # 5. _collect_responses() does not send FC if ctrl.generation changed.
+                sent_fcs: list[bytes] = []
+                orig_submit = ctrl.submit_raw_can_frames
+
+                def _cap(items):
+                    for _cid, payload, *_rest in items:
+                        sent_fcs.append(bytes(payload))
+                    return True, "ok", 1
+
+                ctrl.submit_raw_can_frames = _cap  # type: ignore[method-assign]
+                try:
+                    gen_old = int(ctrl.generation)
+                    ctrl.stop_source()  # Increments ctrl.generation
+                    seq0 = ctrl.raw_bus_monitor.latest_seq()
+                    ctrl.raw_bus_monitor.record_frame(
+                        FrameRecord(0x7E8, bytes([0x10, 0x0A, 1, 2, 3, 4, 5, 6]), 1.0, 1.0, dlc=8)
+                    )
+                    col = _collect_responses(
+                        bridge,
+                        since_seq=seq0,
+                        can_ids={0x7E8},
+                        timeout_ms=100,
+                        max_frames=4,
+                        isotp_reassemble=True,
+                        flow_control_tx_id=0x7E0,
+                        flow_control_extended=False,
+                        expected_generation=gen_old,
+                    )
+                    self.assertEqual(sent_fcs, [])
+                    self.assertFalse(col["isotp"]["flow_control_sent"])
+                finally:
+                    ctrl.submit_raw_can_frames = orig_submit  # type: ignore[method-assign]
+
+                # 6. _submit_frames_chunked() rejects mid-batch generation change before chunk 2.
+                from tools.can_dashboard.mcp.bridge import McpToolError
+
+                ctrl.transport_registry.register(PythonCanTransport(can_module=_FakeCanModule))
+                self.assertTrue(
+                    ctrl.start_pcan("vcan_chunk", 0x6F0, listen_only=False, provider_id="python-can", interface="virtual")
+                )
+                gen_chunk = int(ctrl.generation)
+                calls = [0]
+
+                def _switch_on_chunk1(items):
+                    calls[0] += 1
+                    if calls[0] == 1:
+                        ctrl.stop_source()  # Switch bus between chunk 1 and chunk 2
+                    return True, "ok", calls[0]
+
+                ctrl.submit_raw_can_frames = _switch_on_chunk1  # type: ignore[method-assign]
+                try:
+                    batch = [CanTxFrameSpec(can_id=0x7E0, data=b"\x02\x3E\x00\x00\x00\x00\x00\x00")] * 64
+                    with self.assertRaises(McpToolError):
+                        _submit_frames_chunked(bridge, batch, expected_generation=gen_chunk)
+                    self.assertEqual(calls[0], 1)
+                finally:
+                    ctrl.submit_raw_can_frames = orig_submit  # type: ignore[method-assign]
+            finally:
+                ctrl.close(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

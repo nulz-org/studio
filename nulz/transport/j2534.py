@@ -543,6 +543,10 @@ class J2534Connection(TransportConnection):
         if proto_key not in J2534_PROTOCOL_NAMES:
             raise TransportError(f"unsupported J2534 protocol: {proto_key!r}")
         self._protocol_id = J2534_PROTOCOL_NAMES[proto_key]
+        if self._protocol_id == J2534_PROTOCOL_ISO15765 and self.config.listen_only:
+            raise TransportError(
+                "J2534 ISO15765 cannot open in listen-only mode (hardware installs TX Flow Control filter)"
+            )
 
         try:
             self._api = self._dll_loader(dll_path)
@@ -642,6 +646,10 @@ class J2534Connection(TransportConnection):
         is_extended_id: bool = False,
     ) -> int:
         """Install a J2534 FLOW_CONTROL_FILTER for hardware ISO 15765-2 framing."""
+        if self.config.listen_only:
+            raise TransportError(
+                "cannot install ISO-TP flow-control filter in listen-only mode"
+            )
         api = self._api
         ch_id = self._channel_id
         if api is None or ch_id is None:
@@ -718,14 +726,26 @@ class J2534Connection(TransportConnection):
         deadline = time.monotonic() + timeout_val
         skipped = 0
         while True:
-            rem_ms = 0 if timeout_val == 0.0 else max(0, int(round((deadline - time.monotonic()) * 1000.0)))
+            rem_ms = (
+                0
+                if timeout_val == 0.0
+                else max(1, int(round((deadline - time.monotonic()) * 1000.0)))
+            )
             msg = PASSTHRU_MSG()
             num = ctypes.c_uint32(1)
             status = api.PassThruReadMsgs(
                 ch_id, ctypes.byref(msg), ctypes.byref(num), rem_ms
             )
-            if status in (J2534_ERR_TIMEOUT, J2534_ERR_BUFFER_EMPTY) or num.value == 0:
+            if status == J2534_ERR_TIMEOUT:
                 return None
+            if status == J2534_ERR_BUFFER_EMPTY or num.value == 0:
+                if timeout_val == 0.0:
+                    return None
+                rem_after = deadline - time.monotonic()
+                if rem_after <= 0.0:
+                    return None
+                time.sleep(min(0.005, rem_after))
+                continue
             self._check("PassThruReadMsgs", status)
             if msg.RxStatus & J2534_RX_IGNORE_MASK:
                 skipped += 1

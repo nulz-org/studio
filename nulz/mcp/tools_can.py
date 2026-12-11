@@ -162,13 +162,25 @@ def _confirm_tx(
     )
 
 
+class _BusChangedError(Exception):
+    """Internal signal when the active CAN connection changes before/during TX."""
+
+
 def _submit_frames_chunked(
     bridge: WorkbenchBridge,
     frames: Sequence[CanTxFrameSpec],
-) -> tuple[list[int], int]:
-    """Submit frames through DashboardController in queue-safe chunks."""
+    *,
+    expected_generation: int | None = None,
+) -> tuple[list[int], int, int]:
+    """Submit frames through DashboardController in queue-safe chunks.
+
+    Atomically verifies ``expected_generation`` inside each ``bridge.invoke``
+    call and captures ``since_seq`` immediately before queuing the first chunk.
+    """
     request_ids: list[int] = []
     sent_count = 0
+    since_seq = 0
+    captured_seq = False
     chunk_size = max(1, CONTROL_QUEUE_SIZE - 2)
     idx = 0
     while idx < len(frames):
@@ -185,10 +197,36 @@ def _submit_frames_chunked(
         ]
         deadline = time.monotonic() + 5.0
         while True:
-            ok, detail, req_id = bridge.invoke(
-                lambda t=tuples: bridge.controller().submit_raw_can_frames(t)
-            )
-            if ok:
+            def _submit_one(t=tuples, capture_seq=not captured_seq) -> tuple[str, str, int | None, int | None]:
+                ctrl = bridge.controller()
+                if expected_generation is not None and (
+                    int(ctrl.generation) != expected_generation
+                    or ctrl.player is not None
+                    or ctrl.demo_source
+                    or not ctrl.control_active
+                    or ctrl.control_requests is None
+                    or ctrl.worker is None
+                    or not ctrl.worker.is_alive()
+                ):
+                    return (
+                        "bus_changed",
+                        "CAN connection changed while awaiting operator confirmation; transmit cancelled.",
+                        None,
+                        None,
+                    )
+                seq_now = ctrl.raw_bus_monitor.latest_seq() if capture_seq else None
+                ok, detail, req_id = ctrl.submit_raw_can_frames(t)
+                return ("ok" if ok else "err", detail, req_id, seq_now)
+
+            status, detail, req_id, seq_now = bridge.invoke(_submit_one)
+            if status == "bus_changed":
+                if sent_count == 0:
+                    raise _BusChangedError(detail)
+                raise McpToolError(detail)
+            if status == "ok":
+                if not captured_seq and seq_now is not None:
+                    since_seq = seq_now
+                    captured_seq = True
                 if req_id is not None:
                     request_ids.append(req_id)
                 sent_count += len(chunk)
@@ -198,7 +236,7 @@ def _submit_frames_chunked(
                 continue
             raise McpToolError(detail)
         idx += len(chunk)
-    return request_ids, sent_count
+    return request_ids, sent_count, since_seq
 
 
 class _IsoTpCollector:
@@ -253,6 +291,7 @@ def _collect_responses(
     isotp_reassemble: bool,
     flow_control_tx_id: int | None,
     flow_control_extended: bool,
+    expected_generation: int | None = None,
 ) -> dict[str, Any]:
     monitor = bridge.raw_bus_monitor()
     deadline = time.monotonic() + (timeout_ms / 1000.0)
@@ -264,6 +303,7 @@ def _collect_responses(
         else None
     )
     fc_sent = False
+    bus_changed = False
 
     while len(collected) < max_frames:
         remaining_s = deadline - time.monotonic()
@@ -278,14 +318,28 @@ def _collect_responses(
         )
         if new_cursor > cursor:
             cursor = new_cursor
+        if expected_generation is not None and rows:
+            still_same = bridge.invoke(
+                lambda: int(bridge.controller().generation) == expected_generation
+            )
+            if not still_same:
+                bus_changed = True
+                break
         for frame in rows:
             collected.append(frame)
             if isotp is not None:
                 need_fc = isotp.feed(frame)
                 if need_fc and flow_control_tx_id is not None:
                     fc_bytes = isotp.last_flow_control_frame or ISOTP_FLOW_CONTROL
-                    ok, _detail, _req_id = bridge.invoke(
-                        lambda payload=fc_bytes: bridge.controller().submit_raw_can_frames(
+
+                    def _send_fc(payload=fc_bytes) -> tuple[bool, str, int | None]:
+                        ctrl = bridge.controller()
+                        if (
+                            expected_generation is not None
+                            and int(ctrl.generation) != expected_generation
+                        ):
+                            return False, "bus_changed", None
+                        return ctrl.submit_raw_can_frames(
                             [
                                 (
                                     flow_control_tx_id,
@@ -296,11 +350,17 @@ def _collect_responses(
                                 )
                             ]
                         )
-                    )
+
+                    ok, detail, _req_id = bridge.invoke(_send_fc)
+                    if detail == "bus_changed":
+                        bus_changed = True
+                        break
                     if ok:
                         fc_sent = True
                 if isotp.complete or isotp.error is not None:
                     break
+        if bus_changed:
+            break
         if isotp is not None and (isotp.complete or isotp.error is not None):
             break
         if len(collected) >= max_frames:
@@ -433,29 +493,19 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                 "dangerous_sids": confirm_req.to_dict()["dangerous_sids"],
             }
 
-        def _reverify_bus() -> tuple[bool, int]:
-            ctrl = bridge.controller()
-            still_same = (
-                int(ctrl.generation) == gen_pre
-                and ctrl.player is None
-                and not ctrl.demo_source
-                and bool(ctrl.control_active)
-                and ctrl.control_requests is not None
-                and ctrl.worker is not None
-                and ctrl.worker.is_alive()
+        try:
+            request_ids, queued_count, since_seq = _submit_frames_chunked(
+                bridge,
+                frames,
+                expected_generation=gen_pre,
             )
-            return still_same, ctrl.raw_bus_monitor.latest_seq()
-
-        still_valid, since_seq = bridge.invoke(_reverify_bus)
-        if not still_valid:
+        except _BusChangedError as exc:
             return {
                 "transmitted": False,
                 "approved": False,
-                "reason": "CAN connection changed while awaiting operator confirmation; transmit cancelled.",
+                "reason": str(exc),
                 "dangerous_sids": confirm_req.to_dict()["dangerous_sids"],
             }
-
-        request_ids, queued_count = _submit_frames_chunked(bridge, frames)
         out: dict[str, Any] = {
             "transmitted": True,
             "approved": True,
@@ -476,6 +526,7 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                 isotp_reassemble=isotp_reassemble,
                 flow_control_tx_id=flow_control_tx_id,
                 flow_control_extended=flow_control_ext,
+                expected_generation=gen_pre,
             )
         return out
 

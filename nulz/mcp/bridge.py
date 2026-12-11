@@ -159,6 +159,7 @@ class CanTxGate:
         self._lock = threading.Lock()
         self._session_tx_ids: set[int] = set()
         self._grant_scope: tuple[str, int, int | None] | None = None
+        self._revocation_epoch: int = 0
 
     def granted_tx_ids(self) -> tuple[int, ...]:
         with self._lock:
@@ -169,6 +170,7 @@ class CanTxGate:
             revoked = sorted(self._session_tx_ids)
             self._session_tx_ids.clear()
             self._grant_scope = None
+            self._revocation_epoch += 1
             return revoked
 
     @staticmethod
@@ -197,7 +199,11 @@ class CanTxGate:
             and bool(request.tx_ids)
         )
         with self._lock:
-            if self._grant_scope is not None and self._grant_scope != req_scope:
+            if (
+                request.kind == "send_frames"
+                and self._grant_scope is not None
+                and self._grant_scope != req_scope
+            ):
                 self._session_tx_ids.clear()
                 self._grant_scope = None
             if (
@@ -206,6 +212,7 @@ class CanTxGate:
                 and all(cid in self._session_tx_ids for cid in request.tx_ids)
             ):
                 return True, "approved via active session TX ID grant", True
+            epoch_before = self._revocation_epoch
 
         if confirmer is None:
             return (
@@ -220,10 +227,11 @@ class CanTxGate:
         if decision.decision == "approve_session_ids":
             if can_auto:
                 with self._lock:
-                    if self._grant_scope != req_scope:
-                        self._session_tx_ids.clear()
-                        self._grant_scope = req_scope
-                    self._session_tx_ids.update(request.tx_ids)
+                    if self._revocation_epoch == epoch_before:
+                        if self._grant_scope != req_scope:
+                            self._session_tx_ids.clear()
+                            self._grant_scope = req_scope
+                        self._session_tx_ids.update(request.tx_ids)
                 return (
                     True,
                     decision.note or "approved and granted TX IDs for this session",
