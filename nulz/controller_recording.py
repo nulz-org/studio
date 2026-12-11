@@ -403,7 +403,11 @@ class _ControllerRecordingMixin:
                 return None
         self._live_manual_markers.append(record)
         self.live_events.append(record)
-        if is_csv_rec and self._live_mlg_path is not None:
+        if (
+            is_csv_rec
+            and self._live_mlg_path is not None
+            and self.recorder.records > 0
+        ):
             try:
                 dashboard_events.save_sidecar(
                     self._live_mlg_path,
@@ -489,14 +493,24 @@ class _ControllerRecordingMixin:
         self._live_marker_renames[event.rename_key] = cleaned
         target_path = self._live_mlg_path or self._live_trc_path
         if target_path is not None and target_path.parent.exists():
-            try:
-                dashboard_events.save_sidecar(
-                    target_path,
-                    (),
-                    self._live_marker_renames,
-                )
-            except OSError as error:
-                self.log.warning("failed to persist renamed marker sidecar: %s", error)
+            is_empty_active_csv = (
+                isinstance(self.recorder, dashboard_csv.CsvLogRecorder)
+                and self.recorder.records == 0
+            )
+            sidecar_markers = tuple(
+                m for m in self._live_manual_markers if m.source == "sidecar"
+            )
+            if not is_empty_active_csv and (
+                self.recorder is not None or target_path.exists()
+            ):
+                try:
+                    dashboard_events.save_sidecar(
+                        target_path,
+                        sidecar_markers,
+                        self._live_marker_renames,
+                    )
+                except OSError as error:
+                    self.log.warning("failed to persist renamed marker sidecar: %s", error)
         return updated
 
     def add_snapshot_listener(

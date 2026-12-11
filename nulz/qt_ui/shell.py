@@ -1557,7 +1557,7 @@ class DashboardMainWindow(QMainWindow):
 
     def _flash_mark_button(self) -> None:
         t = self._theme
-        self.mark_btn.setIcon(render_icon("mark", t.cyan, 15))
+        self.mark_btn.setIcon(render_icon("mark", t.cyan, scaled_px(14)))
         self._set_btn_prop(self.mark_btn, "active", "true")
 
         def _clear() -> None:
@@ -1590,7 +1590,7 @@ class DashboardMainWindow(QMainWindow):
             pass
         start_dir = self.dialog_dir("logs") or str(logs_dir)
         initial = str(Path(start_dir) / f"{default_recording_name(self.controller.clock)}.csv")
-        chosen, _ = QFileDialog.getSaveFileName(
+        chosen, selected_filter = QFileDialog.getSaveFileName(
             self,
             "Record CSV Log",
             initial,
@@ -1600,7 +1600,8 @@ class DashboardMainWindow(QMainWindow):
             return
         path = Path(chosen)
         if path.suffix.lower() not in (".csv", ".tsv"):
-            path = path.with_suffix(".csv")
+            default_ext = ".tsv" if "tsv" in (selected_filter or "").lower() else ".csv"
+            path = path.with_suffix(default_ext)
         self.remember_dialog_dir("logs", path)
         if self.controller.start_recording(path, force=True):
             self._last_recording_path = path
@@ -1999,6 +2000,10 @@ class DashboardMainWindow(QMainWindow):
                 updated.append(w)
                 continue
             w_type = self.widget_registry.get(w.type)
+            if w_type is not None and (
+                not w_type.requires_channels or w_type.max_channels == 0
+            ):
+                return
             if w_type is not None and w_type.max_channels == 1:
                 new_ids = (channel_key,)
                 spec = self.controller.catalog.get(channel_key) if self.controller.catalog else None

@@ -1204,7 +1204,9 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertEqual(ed.result_spec.options.get("preset"), "vq25hr_v36_5at")
                 ed.deleteLater()
 
-                # 5) Record CSV Log dialog resolves logs dir cleanly and mark_now works without crashing.
+                # 5) Record CSV Log dialog resolves logs dir cleanly, honors TSV filter, and drops empty sidecar.
+                from tools.can_dashboard import events as dashboard_events
+
                 csv_target = Path(tmp) / "menu_rec.csv"
                 orig_get_save = QFileDialog.getSaveFileName
                 try:
@@ -1215,6 +1217,83 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertIsNotNone(win.controller.recorder)
                 win.mark_now()
                 win.controller.stop_recording()
+                self.assertFalse(csv_target.exists())
+                self.assertFalse(dashboard_events.sidecar_path(csv_target).exists())
+
+                tsv_base = Path(tmp) / "menu_rec_tsv"
+                try:
+                    QFileDialog.getSaveFileName = staticmethod(lambda *a, **kw: (str(tsv_base), "TSV Logs (*.tsv)"))
+                    win.start_csv_recording_dialog()
+                finally:
+                    QFileDialog.getSaveFileName = orig_get_save
+                self.assertEqual(win._last_recording_path, tsv_base.with_suffix(".tsv"))
+                win.controller.stop_recording()
+
+                # 6) Custom Road Dyno profile preserved in WidgetEditorDialog & RoadDynoWidgetCard;
+                # channel-less auto-title & drop guard enforced.
+                custom_spec = WidgetSpec(
+                    id="w-dyno-custom",
+                    type="road_dyno",
+                    title="My 350Z Dyno",
+                    x=0,
+                    y=0,
+                    w=14,
+                    h=9,
+                    ids=(),
+                    options={"name": "Custom 350Z", "mass_kg": 1480.0, "gear_ratio": 1.335},
+                )
+                custom_card = RoadDynoWidgetCard(custom_spec, parent=win)
+                self.assertEqual(custom_card.preset_combo.currentData(), "__custom__")
+                self.assertIn("Custom 350Z", custom_card.preset_combo.currentText())
+                custom_card.deleteLater()
+
+                ed_custom = WidgetEditorDialog(
+                    widget=custom_spec,
+                    catalog=win.controller.catalog,
+                    widget_registry=default_widget_registry(),
+                    colors={},
+                    theme=win._theme,
+                    parent=win,
+                )
+                self.assertEqual(ed_custom.dyno_preset_combo.currentData(), "__custom__")
+                ed_custom._on_save()
+                assert ed_custom.result_spec is not None
+                self.assertAlmostEqual(ed_custom.result_spec.options.get("mass_kg"), 1480.0, places=2)
+                self.assertNotIn("preset", ed_custom.result_spec.options)
+                ed_custom.deleteLater()
+
+                rpm_widget = WidgetSpec(
+                    id="w-rpm-conv",
+                    type="instrument",
+                    title="",
+                    x=0,
+                    y=0,
+                    w=6,
+                    h=4,
+                    ids=("rpm",),
+                )
+                ed_conv = WidgetEditorDialog(
+                    widget=rpm_widget,
+                    catalog=win.controller.catalog,
+                    widget_registry=default_widget_registry(),
+                    colors={},
+                    theme=win._theme,
+                    parent=win,
+                )
+                dyno_tidx = ed_conv.type_combo.findData("road_dyno")
+                ed_conv.type_combo.setCurrentIndex(dyno_tidx)
+                ed_conv._on_save()
+                assert ed_conv.result_spec is not None
+                self.assertEqual(ed_conv.result_spec.title, "Road Dyno")
+                self.assertEqual(ed_conv.result_spec.ids, ())
+                ed_conv.deleteLater()
+
+                # 7) EcuToolsDialog clears LTV tables on session switch.
+                from PySide6.QtCore import QPoint
+
+                win._replace_active_tab_widgets((custom_spec,))
+                win._on_channel_dropped_on_widget(custom_spec.id, "rpm", QPoint(10, 10))
+                self.assertEqual(win._workspace.active_tab.widgets[0].ids, ())
             finally:
                 win.shutdown()
                 win.deleteLater()

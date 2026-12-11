@@ -556,7 +556,7 @@ class ChannelCatalog:
                 tk = str(target_key or "").strip()
                 if lp_low and tk in by_key:
                     self._extra_logparams[lp_low] = tk
-                    by_logparam.setdefault(lp_low, tk)
+                    by_logparam[lp_low] = tk
         self._by_logparam: dict[str, str] = by_logparam
 
     @classmethod

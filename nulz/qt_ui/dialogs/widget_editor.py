@@ -463,12 +463,22 @@ class WidgetEditorDialog(QDialog):
             if (widget is not None and widget.type == "road_dyno")
             else {}
         )
+        if (
+            self._dyno_initial_options
+            and self._dyno_initial_preset not in VEHICLE_DYNO_PRESETS
+        ):
+            custom_name = str(self._dyno_initial_options.get("name") or "Profile").strip()
+            self.dyno_preset_combo.addItem(f"Custom ({custom_name})", "__custom__")
         for pkey, prof in VEHICLE_DYNO_PRESETS.items():
             self.dyno_preset_combo.addItem(prof.name, pkey)
-        if self._dyno_initial_preset:
+        if self._dyno_initial_preset in VEHICLE_DYNO_PRESETS:
             d_idx = self.dyno_preset_combo.findData(self._dyno_initial_preset)
             if d_idx >= 0:
                 self.dyno_preset_combo.setCurrentIndex(d_idx)
+        elif self._dyno_initial_options:
+            c_idx = self.dyno_preset_combo.findData("__custom__")
+            if c_idx >= 0:
+                self.dyno_preset_combo.setCurrentIndex(c_idx)
         drow.addWidget(self.dyno_preset_combo, 1)
         dbox.addLayout(drow)
         dyno_hint = QLabel(
@@ -550,7 +560,7 @@ class WidgetEditorDialog(QDialog):
             return "Acceleration Timers"
         if wtype in ("rom3d", "rom2d") and self.rom_table_combo.currentText():
             return self.rom_table_combo.currentText()
-        if self._selected_ids:
+        if self._selected_ids and (w_spec is None or w_spec.requires_channels):
             return self._catalog.label_for(self._selected_ids[0])
         return w_spec.label if w_spec is not None else wtype.title()
 
@@ -637,6 +647,8 @@ class WidgetEditorDialog(QDialog):
             self.scale_max_edit.show()
         if wtype in ("rom3d", "rom2d", "romparams"):
             self._populate_rom_tables(wtype)
+        else:
+            self._update_auto_title_placeholder()
         self._update_panes_summary()
         self._rebuild_alert_channel_combo()
         self.options_stack.updateGeometry()
@@ -909,7 +921,9 @@ class WidgetEditorDialog(QDialog):
             from tools.can_dashboard.road_dyno import VEHICLE_DYNO_PRESETS
 
             chosen_preset = str(self.dyno_preset_combo.currentData() or "").strip().lower()
-            if (
+            if chosen_preset == "__custom__" and self._dyno_initial_options:
+                options = dict(self._dyno_initial_options)
+            elif (
                 self._editing is not None
                 and self._editing.type == "road_dyno"
                 and chosen_preset == self._dyno_initial_preset

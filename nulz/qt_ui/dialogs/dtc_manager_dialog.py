@@ -239,13 +239,28 @@ class DtcManagerDialog(QDialog):
             "pending": QColor("#f59e0b"),
             "permanent": QColor("#f97316"),
         }
+        from tools.can_dashboard.protocols.base import decode_j2012_dtc
+
         for row, entry in enumerate(entries):
             code_item = QTableWidgetItem(entry.code)
             st_item = QTableWidgetItem(entry.status.upper())
             col = status_colors.get(entry.status.lower())
             if col is not None:
                 st_item.setForeground(col)
-            raw_item = QTableWidgetItem(f"0x{entry.raw_code:04X}")
+            raw_int = int(entry.raw_code)
+            is_24bit = (
+                raw_int > 0xFFFF
+                or prov.protocol_id in ("uds", "ssm")
+                or "-" in (entry.code or "")
+                or (
+                    prov.protocol_id == "nissan_ncs"
+                    and raw_int > 0
+                    and decode_j2012_dtc(raw_int) != (entry.code or "").strip().upper()
+                )
+            )
+            raw_item = QTableWidgetItem(
+                f"0x{raw_int:06X}" if is_24bit else f"0x{raw_int:04X}"
+            )
             desc_item = QTableWidgetItem(entry.description)
             self.dtc_table.setItem(row, 0, code_item)
             self.dtc_table.setItem(row, 1, st_item)

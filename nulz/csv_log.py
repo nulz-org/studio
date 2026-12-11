@@ -114,13 +114,17 @@ _CSV_UNIT_SYNONYMS: dict[str, str] = {
     "gm/s": "g/s",
     "lb/min": "lb/min",
     "psi": "psi",
+    "psi(abs)": "psi",
     "psi relative": "psig",
     "psi relative sea level": "psig",
+    "psi(g)": "psig",
     "psig": "psig",
     "kpa": "kPa",
+    "kpa(abs)": "kPa",
     "kpa relative": "kPa(g)",
     "kpa(g)": "kPa(g)",
     "bar": "bar",
+    "bar(abs)": "bar",
     "bar relative": "bar(g)",
     "bar(g)": "bar(g)",
     "v": "V",
@@ -210,15 +214,38 @@ def normalize_csv_unit(unit_text: str) -> str:
     return dashboard_units.display_unit_label(raw)
 
 
+def _split_trailing_parens(text: str) -> tuple[str, str] | None:
+    """Split a balanced trailing ``(...)`` group, handling nested units like ``bar(g)``."""
+    if not text.endswith(")"):
+        return None
+    depth = 0
+    open_idx = -1
+    for idx in range(len(text) - 1, -1, -1):
+        ch = text[idx]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            depth -= 1
+            if depth == 0:
+                open_idx = idx
+                break
+    if open_idx <= 0 or depth != 0:
+        return None
+    base = text[:open_idx].strip()
+    unit_raw = text[open_idx + 1 : -1].strip()
+    if not base or not unit_raw:
+        return None
+    return base, unit_raw
+
+
 def parse_csv_header_column(header: str) -> tuple[str, str]:
     """Split ``'Engine Coolant Temperature (F)'`` into ``('Engine Coolant Temperature', 'degF')``."""
     text = (header or "").strip()
     if not text:
         return "", ""
-    m = _HEADER_UNIT_RE.match(text)
-    if m is not None:
-        base = m.group("name").strip()
-        unit_raw = m.group("unit").strip()
+    split = _split_trailing_parens(text)
+    if split is not None:
+        base, unit_raw = split
         # Keep parenthetical qualifiers that are not units (e.g. "Engine Load (Calculated)", "Gear (Calculated)").
         if unit_raw.lower() in ("calculated", "4-byte", "2-byte", "1-byte", "raw", "estimated", "direct"):
             return text, ""
@@ -378,10 +405,8 @@ def map_csv_columns_to_catalog(
         alias = ROMRAIDER_CSV_ALIASES.get(base_low) or ROMRAIDER_CSV_ALIASES.get(raw_low)
         if alias is not None:
             cand_keys, alias_lp = alias
-            if matched_lp is None and alias_lp is not None:
-                matched_lp = alias_lp
+            unit_conflict = False
             if matched_key is None:
-                unit_conflict = False
                 if catalog is not None:
                     for ck in cand_keys:
                         c_spec = catalog.get(ck)
@@ -401,13 +426,24 @@ def map_csv_columns_to_catalog(
                                 src_unit, c_spec.base_unit or c_spec.unit
                             ):
                                 matched_key = lp_resolved
+                            elif c_spec is not None:
+                                unit_conflict = True
                 if matched_key is None and not unit_conflict:
                     matched_key = cand_keys[0]
+            if (
+                matched_key is not None
+                and not unit_conflict
+                and matched_lp is None
+                and alias_lp is not None
+            ):
+                matched_lp = alias_lp
 
         # Avoid duplicate target keys across two CSV columns.
         is_synth = False
         spec = catalog.get(matched_key) if (catalog is not None and matched_key is not None) else None
         if matched_key is None or matched_key in used_keys:
+            if matched_key is not None and matched_key in used_keys:
+                matched_lp = None
             slug = _slugify(base_name or raw_text)
             cand = f"csv:{slug}"
             suffix = 2

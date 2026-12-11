@@ -870,9 +870,10 @@ class UdsSession(ProtocolSession):
                     if exc.nrc not in (0x11, 0x12):
                         raise
             uds_dtc = (raw_val << 8) & 0xFFFFFF if (is_16bit_dtc and raw_val <= 0xFFFF) else raw_val
-            req = bytes([0x04]) + uds_dtc.to_bytes(3, "big") + bytes([rec])
+            expected_dtc = uds_dtc.to_bytes(3, "big")
+            req = bytes([0x04]) + expected_dtc + bytes([rec])
             body = self.uds_request(0x19, req, timeout_s=timeout_s)
-            if len(body) < 5 or body[0] != 0x04:
+            if len(body) < 5 or body[0] != 0x04 or body[1:4] != expected_dtc:
                 raise ProtocolError(
                     f"unexpected UDS 0x19 0x04 freeze frame response: {body.hex(' ')}"
                 )

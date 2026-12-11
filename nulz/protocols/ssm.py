@@ -361,8 +361,12 @@ class SsmSession(ProtocolSession):
     ) -> int:
         """Issue SSM2 ``0xB8`` Write Single Address (guarded by listen_only)."""
         with self._lock:
+            if not self.is_open:
+                raise ProtocolError("SSM2 session is closed")
             if self.connection.config.listen_only:
                 raise ProtocolError("cannot write SSM2 address in listen-only mode")
+            if not getattr(self.connection, "is_open", True):
+                raise ProtocolError("SSM2 transport connection is not open")
             addr = _validate_ssm_address(address)
             val = int(value)
             if val < 0 or val > 0xFF:

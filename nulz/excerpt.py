@@ -397,7 +397,7 @@ def _write_csv(
         source_tl = loaded
         series = loaded.series
     if series is None or not len(series):
-        return 0, 0.0, 0.0
+        return 0, 0.0, 0.0, source_tl
 
     schema = can_telemetry.load_schema(effective_schema)
     watch_session = getattr(source_tl, "watch_session", None)
@@ -424,7 +424,7 @@ def _write_csv(
     all_keys = [*base_keys, *virtual_keys]
     window = series.query(all_keys, start, stop, virtual_engine=engine)
     if not window.times:
-        return 0, 0.0, 0.0
+        return 0, 0.0, 0.0, source_tl
 
     base = window.times[0] if origin is None else float(origin)
     source_is_csv = getattr(source_tl, "kind", "") == "CSV"
@@ -461,10 +461,18 @@ def _write_csv(
                 digits = digits_by_key[key]
                 row.append(f"{val:.0f}" if digits == 0 else f"{val:.{digits}f}")
         writer.writerow(row)
-    return len(window.times), window.times[-1] - base, base
+    return len(window.times), window.times[-1] - base, base, source_tl
 
 
-def _export_sidecar_if_present(timeline, start, stop, base, output: Path) -> None:
+def _export_sidecar_if_present(
+    timeline,
+    start,
+    stop,
+    base,
+    output: Path,
+    *,
+    target_is_csv: bool = False,
+) -> None:
     source_markers = getattr(timeline, "sidecar_markers", None)
     source_renames = getattr(timeline, "sidecar_renames", None)
     if source_markers is None and source_renames is None:
@@ -482,7 +490,25 @@ def _export_sidecar_if_present(timeline, start, stop, base, output: Path) -> Non
     ]
     kept_renames: dict[str, str] = {}
     mlg_markers = getattr(timeline, "mlg_markers", ())
-    if source_renames and mlg_markers:
+    if target_is_csv:
+        for item in mlg_markers or ():
+            if start <= item.time <= stop:
+                label = (
+                    source_renames.get(item.rename_key, item.label)
+                    if source_renames
+                    else item.label
+                )
+                kept_markers.append(
+                    dashboard_events.EventRecord(
+                        time=max(0.0, item.time - base),
+                        kind="Manual",
+                        label=label,
+                        source="sidecar",
+                        original_label=label,
+                    )
+                )
+        kept_markers.sort(key=lambda item: item.time)
+    elif source_renames and mlg_markers:
         for item in mlg_markers:
             if start <= item.time <= stop and item.rename_key in source_renames:
                 orig = item.original_label if item.original_label is not None else item.label
@@ -541,6 +567,7 @@ def save_excerpt(
     )
     temporary = Path(temporary_name)
     base_shift = start if origin is None else float(origin)
+    sidecar_source = timeline
     try:
         if binary:
             stream = os.fdopen(descriptor, "wb")
@@ -553,7 +580,7 @@ def save_excerpt(
             stream = os.fdopen(descriptor, "w", encoding=encoding, newline="")
         with stream:
             if is_csv:
-                records, duration, base_shift = _write_csv(
+                records, duration, base_shift, sidecar_source = _write_csv(
                     timeline,
                     start,
                     stop,
@@ -580,7 +607,14 @@ def save_excerpt(
         if not is_csv:
             _validate(timeline.kind, temporary)
         os.replace(temporary, output)
-        _export_sidecar_if_present(timeline, start, stop, base_shift, output)
+        _export_sidecar_if_present(
+            sidecar_source,
+            start,
+            stop,
+            base_shift,
+            output,
+            target_is_csv=is_csv,
+        )
     except (
         OSError,
         UnicodeError,

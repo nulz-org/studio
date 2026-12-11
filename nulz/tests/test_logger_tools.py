@@ -582,16 +582,26 @@ class Step0B3HardeningTests(unittest.TestCase):
             self.assertAlmostEqual(ctrl.metric_value("iat"), 35.0, delta=0.2)
             self.assertAlmostEqual(ctrl.metric_value("target_afr"), 13.2, delta=0.2)
 
-            # Live CSV recording + manual marker writes sidecar; 0-row CSV does not overwrite file.
+            # Live CSV recording: 0-row capture discards temp file and leaves no orphan sidecar.
             ctrl.stop_source()
             live_csv = Path(td) / "live_marked.csv"
             self.assertTrue(ctrl.start_csv_recording(live_csv, force=True))
             ev = ctrl.mark_now("Pull 1", now=ctrl.clock.monotonic() + 0.5)
             self.assertIsNotNone(ev)
-            self.assertTrue(live_csv.with_suffix(".events.json").is_file())
-            # 0-row capture discards temp file on close instead of writing empty CSV.
+            self.assertFalse(live_csv.with_suffix(".events.json").is_file())
             ctrl.stop_recording()
             self.assertFalse(live_csv.exists())
+            self.assertFalse(live_csv.with_suffix(".events.json").is_file())
+
+            # Once at least one row is captured, manual markers persist to the sidecar.
+            self.assertTrue(ctrl.start_csv_recording(live_csv, force=True))
+            ctrl.model.stock_rpm = 2400.0
+            ctrl.record_snapshot(None, ctrl.clock.monotonic() + 0.1)
+            ev2 = ctrl.mark_now("Pull 2", now=ctrl.clock.monotonic() + 0.5)
+            self.assertIsNotNone(ev2)
+            self.assertTrue(live_csv.with_suffix(".events.json").is_file())
+            ctrl.stop_recording()
+            self.assertTrue(live_csv.is_file())
 
             # CP1252 degree sign + European semicolon decimals + quoted comma header + incompatible unit.
             euro_csv = Path(td) / "euro.csv"
@@ -738,6 +748,273 @@ class Step0B3HardeningTests(unittest.TestCase):
                         flkc_x_breakpoints=(1.0,),
                     )
                 )
+
+    def test_round2_regressions(self) -> None:
+        """Cover Round-2 review fixes across CSV, excerpt, replay, diagnostics, and protocols."""
+        from tools.can_dashboard import channels as dashboard_channels
+        from tools.can_dashboard import events as dashboard_events
+        from tools.can_dashboard import excerpt as dashboard_excerpt
+        from tools.can_dashboard import recording as dashboard_recording
+        from tools.can_dashboard import replay as dashboard_replay
+        from tools.can_dashboard.controller import DashboardController
+        from tools.can_dashboard.model import DashboardModel, SnapshotRecord
+        from tools.can_dashboard.protocols.base import DtcEntry, ProtocolError, ProtocolParameter
+        from tools.can_dashboard.protocols.obd2 import Obd2Protocol
+        from tools.can_dashboard.protocols.ssm import SsmProtocol
+        from tools.can_dashboard.protocols.uds import UdsProtocol
+
+        # 1) Nested parens in units (bar(g), kPa(g)) and logparam conflict / duplicate isolation.
+        self.assertEqual(
+            csv_log.parse_csv_header_column("Manifold Relative Pressure (bar(g))"),
+            ("Manifold Relative Pressure", "bar(g)"),
+        )
+        self.assertEqual(
+            csv_log.parse_csv_header_column("Intake Manifold Pressure (kPa(g))"),
+            ("Intake Manifold Pressure", "kPa(g)"),
+        )
+        obd_maf_param = ProtocolParameter(
+            key="obd:maf",
+            param_id="0x10",
+            label="Mass Airflow",
+            group="OBD",
+            unit="g/s",
+            logparam="P12",
+        )
+        cat = dashboard_channels.ChannelCatalog.from_schema().with_protocol_channels(
+            (obd_maf_param,)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            p_lp = tdir / "lp_conflict.csv"
+            p_lp.write_text(
+                "time_s,Mass Airflow (V),Mass Airflow (g/s),Engine Coolant Temperature (C),Coolant Temp (C)\n"
+                "0.0,1.5,12.3,88,89\n",
+                encoding="utf-8",
+            )
+            parsed = csv_log.parse_csv_log(p_lp, catalog=cat)
+            self.assertEqual(parsed.logparam_to_key.get("P12"), "obd:maf")
+            self.assertEqual(parsed.logparam_to_key.get("P2"), "coolant")
+            cat2 = cat.with_protocol_channels(
+                (obd_maf_param, *parsed.channel_defs)
+            ).with_logparam_aliases(parsed.logparam_to_key)
+            self.assertEqual(cat2.resolve_logparam("P12"), "obd:maf")
+            self.assertEqual(cat2.resolve_logparam("P2"), "coolant")
+
+            # 2) selected_map, watch:*, gps_lat/lon, and NaN clearing in CSV replay.
+            watch_param = ProtocolParameter(
+                key="watch:my_ram",
+                param_id="my_ram",
+                label="watch:my_ram",
+                group="Watch",
+                unit="",
+                numeric=True,
+            )
+            cat_watch = cat.with_protocol_channels((obd_maf_param, watch_param))
+            p_csv = tdir / "state.csv"
+            p_csv.write_text(
+                "time_s,Selected map,Engine Speed (RPM),Vehicle Speed (km/h),watch:my_ram,gps_lat,gps_lon\n"
+                "0.0,3,3000,80.0,123.5,35.6895,139.6917\n"
+                "0.5,4,,,,, \n",
+                encoding="utf-8",
+            )
+            tl = dashboard_replay.load_timeline(p_csv, 0x6F0, catalog=cat_watch)
+            ctrl = DashboardController(schema=can_telemetry.DEFAULT_SCHEMA)
+            ctrl.open_replay(tl)
+            ctrl.replay_seek(0.0, keep_recording=True)
+            self.assertEqual(ctrl.model.selected_map, 3)
+            self.assertAlmostEqual(ctrl.metric_value("watch:my_ram"), 123.5, places=3)
+            self.assertAlmostEqual(ctrl.metric_value("gps_lat"), 35.6895, places=4)
+            self.assertAlmostEqual(ctrl.metric_value("gps_lon"), 139.6917, places=4)
+            ctrl.replay_seek(0.5, keep_recording=True)
+            self.assertEqual(ctrl.model.selected_map, 4)
+            self.assertIsNone(ctrl.model.stock_rpm)
+            self.assertIsNone(ctrl.model.vehicle_speed_kmh)
+
+            # Empty stock_rpm / coolant_551_c must not block finite rpm / coolant fallback.
+            dm = DashboardModel(0x6F0)
+            dm.process_record(
+                SnapshotRecord(
+                    timestamp=0.0,
+                    values={
+                        "stock_rpm": float("nan"),
+                        "rpm": 3100.0,
+                        "coolant_551_c": float("nan"),
+                        "coolant": 87.0,
+                    },
+                    decoded=True,
+                ),
+                now=1.0,
+            )
+            self.assertEqual(dm.stock_rpm, 3100.0)
+            self.assertEqual(dm.coolant_551_c, 87.0)
+
+            # 3) base_catalog(include_replay=False) isolates synthetic csv:* between replays.
+            p_c1 = tdir / "c1.csv"
+            p_c2 = tdir / "c2.csv"
+            p_c1.write_text("time_s,Custom Sensor (psi)\n0.0,10.0\n", encoding="utf-8")
+            p_c2.write_text("time_s,Custom Sensor (psi)\n0.0,12.0\n", encoding="utf-8")
+            tl1 = dashboard_replay.load_timeline(p_c1, 0x6F0, catalog=ctrl.base_catalog(include_replay=False))
+            ctrl.open_replay(tl1)
+            self.assertIsNotNone(ctrl.catalog.get("csv:custom_sensor"))
+            tl2 = dashboard_replay.load_timeline(p_c2, 0x6F0, catalog=ctrl.base_catalog(include_replay=False))
+            ctrl.stop_source()
+            ctrl.new_model(0x6F0)
+            ctrl.open_replay(tl2)
+            self.assertIsNotNone(ctrl.catalog.get("csv:custom_sensor"))
+
+            # 4) CSV rename_marker preserves sidecar markers; 0-row CSV discards orphan sidecar.
+            ctrl.stop_source()
+            empty_csv = tdir / "empty_marked.csv"
+            self.assertTrue(ctrl.start_recording(empty_csv, force=True))
+            ev_empty = ctrl.mark_now("Ghost")
+            self.assertIsNotNone(ev_empty)
+            ctrl.stop_recording()
+            self.assertFalse(empty_csv.exists())
+            self.assertFalse(dashboard_events.sidecar_path(empty_csv).exists())
+
+            live_csv = tdir / "live_marked.csv"
+            self.assertTrue(ctrl.start_recording(live_csv, force=True))
+            ctrl.model.stock_rpm = 2500.0
+            ctrl.record_snapshot(None, ctrl.clock.monotonic() + 0.1)
+            ev_live = ctrl.mark_now("Marker 1")
+            self.assertIsNotNone(ev_live)
+            ctrl.stop_recording()
+            assert ev_live is not None
+            renamed = ctrl.rename_marker(ev_live, "3rd Gear Pull")
+            self.assertIsNotNone(renamed)
+            reloaded = dashboard_replay.load_timeline(live_csv, 0x6F0, catalog=cat)
+            self.assertEqual(len(reloaded.sidecar_markers), 1)
+            self.assertTrue(any(e.label == "3rd Gear Pull" for e in reloaded.events))
+
+            # 5) MLG -> CSV excerpt preserves embedded MLG markers (including CLI SourceFile).
+            mlg_path = tdir / "src_markers.mlg"
+            rec_model = DashboardModel(0x6F0)
+            rec_model.stock_rpm = 3200.0
+            rec = dashboard_recording.TelemetryMlgRecorder(
+                mlg_path, 1700000000.0, force=True
+            )
+            rec.append(rec_model, 0.0)
+            rec.append_marker("Launch Start", 0.25)
+            rec.append(rec_model, 1.0)
+            rec.close()
+            out_ex = tdir / "mlg_excerpt.csv"
+            src_file = dashboard_excerpt.SourceFile(mlg_path, "MLG", 0x6F0)
+            dashboard_excerpt.save_excerpt(src_file, 0.0, 1.0, out_ex, force=True)
+            ex_tl = dashboard_replay.load_timeline(out_ex, 0x6F0, catalog=cat)
+            self.assertTrue(any(e.label == "Launch Start" for e in ex_tl.events))
+
+        # 6) Nissan NCS 24-bit UDS P0011 (FTB=0x00) is not double-shifted; UDS DTC echo mismatch fails.
+        tx_ncs: list[bytes] = []
+        bad_echo = False
+
+        def ncs_p0011_ecu(req: bytes):
+            tx_ncs.append(bytes(req))
+            if req[0] == 0x12:
+                return bytes([0x7F, 0x12, 0x11])
+            if req[:2] == b"\x19\x04":
+                echo = b"\x99\x99\x99" if bad_echo else req[2:5]
+                return b"\x59\x04" + echo + b"\x08\x01\x01\x11\x02\x20"
+            return bytes([0x7F, req[0], 0x11])
+
+        uconn = _IsoTpLoopbackEcuConnection(ncs_p0011_ecu)
+        uds = UdsProtocol().create_session(uconn, profile="nissan_ncs")
+        with uds:
+            diag = DiagnosticsProvider(uds)
+            ff = diag.read_freeze_frame(
+                dtc_entry=DtcEntry(code="P0011", raw_code=0x001100, status="confirmed"),
+                frame_number=0xFF,
+            )
+            self.assertTrue(ff.raw_hex)
+            self.assertEqual(tx_ncs[-1], bytes([0x19, 0x04, 0x00, 0x11, 0x00, 0xFF]))
+            bad_echo = True
+            with self.assertRaises(ProtocolError):
+                diag.read_freeze_frame(
+                    dtc_entry=DtcEntry(code="P0011", raw_code=0x001100, status="confirmed"),
+                    frame_number=0xFF,
+                )
+
+        # 7) SSM uint8 FLKC stays unsigned unless flkc_signed=True is explicitly set;
+        # closed SSM session over an open shared connection rejects clear_dtcs.
+        u8_mem = {0x020100: 0xFE, 0x020101: 0x80}
+
+        def ssm_u8_ecu(req: bytes):
+            if req[0] == 0xBF:
+                return b"\xFF\x00\x00\x00\x2F\x12\x78\x52\x06"
+            if req[0] == 0xA0:
+                base = int.from_bytes(req[2:5], "big")
+                cnt = req[5] + 1
+                return b"\xE0" + bytes(u8_mem.get(base + i, 0) for i in range(cnt))
+            return b"\x7F"
+
+        shared_sconn = _IsoTpLoopbackEcuConnection(ssm_u8_ecu)
+        shared_sconn.open()
+        try:
+            ssm = SsmProtocol().create_session(shared_sconn, transport_mode="can")
+            with ssm:
+                stools = EcuToolsProvider(ssm)
+                ltv = stools.read_learning_table_values(
+                    ssm_profile=SsmLtvProfile(
+                        flkc_address=0x020100,
+                        flkc_rows=1,
+                        flkc_cols=2,
+                        flkc_scale=1.0,
+                        flkc_storage_type="uint8",
+                    )
+                )
+                assert ltv.knock_grid is not None
+                self.assertEqual(ltv.knock_grid.values, ((254.0, 128.0),))
+            # Session is now closed while shared_sconn remains open.
+            with self.assertRaises(ProtocolError):
+                ssm.clear_dtcs()
+            with self.assertRaises(ProtocolError):
+                DiagnosticsProvider(ssm).read_dtcs()
+            with self.assertRaises(ProtocolError):
+                EcuToolsProvider(ssm).read_ecu_info()
+            fallback_model = DashboardModel(0x6F0)
+            fallback_model.update_protocol_values({"stft_b1": 1.5})
+            ltv_fb = EcuToolsProvider(ssm).read_learning_table_values(model=fallback_model)
+            self.assertEqual(ltv_fb.protocol_id, "live_model")
+            self.assertTrue(ltv_fb.summary_fields)
+        finally:
+            shared_sconn.close()
+
+        # 8) Single-bank OBD-II silent timeout on Bank 2 PIDs preserves Bank 1 trims;
+        # Mode 02 freeze frame leaves dtc_code=None when ff_dtc is None and breaks after 3 timeouts.
+        obd_ff_calls = 0
+
+        def obd_single_bank(req: bytes):
+            nonlocal obd_ff_calls
+            if req == b"\x01\x06":
+                return b"\x41\x06\x88"
+            if req == b"\x01\x07":
+                return b"\x41\x07\x80"
+            if req in (b"\x01\x08", b"\x01\x09"):
+                return None  # silent timeout for unsupported Bank 2
+            if req == b"\x01\x0E":
+                return b"\x41\x0E\x90"
+            if req[0] == 0x01:
+                return bytes([0x7F, 0x01, 0x12])
+            if req == b"\x02\x02\x00":
+                return bytes([0x7F, 0x02, 0x12])
+            if req[0] == 0x02:
+                obd_ff_calls += 1
+                return None  # ECU stops responding mid-readout
+            return None
+
+        oconn = _IsoTpLoopbackEcuConnection(obd_single_bank)
+        obd = Obd2Protocol().create_session(oconn)
+        with obd:
+            ltv_obd = EcuToolsProvider(obd).read_learning_table_values(timeout_s=0.05)
+            labels = {f.label for f in ltv_obd.summary_fields}
+            self.assertIn("Short Term Fuel Trim B1", labels)
+            self.assertIn("Long Term Fuel Trim B1", labels)
+
+            ff_obd = DiagnosticsProvider(obd).read_freeze_frame(
+                dtc_entry=DtcEntry(code="P0300", raw_code=0x0300, status="confirmed"),
+                timeout_s=0.05,
+            )
+            self.assertIsNone(ff_obd.dtc_code)
+            self.assertEqual(obd_ff_calls, 3)
 
 
 if __name__ == "__main__":

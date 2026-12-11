@@ -537,8 +537,12 @@ class Obd2Session(ProtocolSession):
                     if first_timeout is None:
                         first_timeout = exc
                     consecutive_timeouts += 1
-                    # Avoid 14x sequential timeout stalls when ECU is offline or ignores Mode 02.
-                    if not saw_ecu_reply and pids is None and consecutive_timeouts >= 1:
+                    # Avoid 14x sequential timeout stalls when ECU is offline, ignores Mode 02,
+                    # or drops off the bus mid-readout.
+                    if pids is None and (
+                        (not saw_ecu_reply and consecutive_timeouts >= 1)
+                        or (saw_ecu_reply and consecutive_timeouts >= 3)
+                    ):
                         break
                     continue
             if not saw_ecu_reply and first_timeout is not None:

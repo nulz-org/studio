@@ -226,10 +226,7 @@ class RoadDynoWidgetCard(WidgetCardBase):
         self.preset_combo.setMaximumWidth(ui_px(190))
         for key, prof in VEHICLE_DYNO_PRESETS.items():
             self.preset_combo.addItem(prof.name, key)
-        preset_key = str(spec.options.get("preset", "") or "").strip().lower()
-        idx = self.preset_combo.findData(preset_key)
-        if idx >= 0:
-            self.preset_combo.setCurrentIndex(idx)
+        self._sync_preset_combo(spec.options)
         self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
         bar.addWidget(self.preset_combo)
 
@@ -247,17 +244,37 @@ class RoadDynoWidgetCard(WidgetCardBase):
         self._canvas = _RoadDynoCanvas(theme=self._theme, parent=self.body)
         lay.addWidget(self._canvas, 1)
 
+    def _sync_preset_combo(self, options: dict) -> None:
+        preset_key = str((options or {}).get("preset", "") or "").strip().lower()
+        self.preset_combo.blockSignals(True)
+        try:
+            custom_idx = self.preset_combo.findData("__custom__")
+            if preset_key in VEHICLE_DYNO_PRESETS:
+                if custom_idx >= 0:
+                    self.preset_combo.removeItem(custom_idx)
+                idx = self.preset_combo.findData(preset_key)
+                if idx >= 0:
+                    self.preset_combo.setCurrentIndex(idx)
+            elif options:
+                label = f"Custom ({self._profile.name})"
+                if custom_idx >= 0:
+                    self.preset_combo.setItemText(custom_idx, label)
+                    self.preset_combo.setCurrentIndex(custom_idx)
+                else:
+                    self.preset_combo.insertItem(0, label, "__custom__")
+                    self.preset_combo.setCurrentIndex(0)
+            else:
+                if custom_idx >= 0:
+                    self.preset_combo.removeItem(custom_idx)
+                if self.preset_combo.count() > 0:
+                    self.preset_combo.setCurrentIndex(0)
+        finally:
+            self.preset_combo.blockSignals(False)
+
     def update_spec(self, spec: WidgetSpec) -> None:
         super().update_spec(spec)
         self._profile = VehicleDynoProfile.from_dict(spec.options)
-        preset_key = str(spec.options.get("preset", "") or "").strip().lower()
-        idx = self.preset_combo.findData(preset_key)
-        if idx >= 0 and idx != self.preset_combo.currentIndex():
-            self.preset_combo.blockSignals(True)
-            try:
-                self.preset_combo.setCurrentIndex(idx)
-            finally:
-                self.preset_combo.blockSignals(False)
+        self._sync_preset_combo(spec.options)
         self._last_sig = None
 
     @property
@@ -296,6 +313,16 @@ class RoadDynoWidgetCard(WidgetCardBase):
     def _on_preset_changed(self) -> None:
         key = str(self.preset_combo.currentData() or "")
         if key in VEHICLE_DYNO_PRESETS:
+            custom_idx = self.preset_combo.findData("__custom__")
+            if custom_idx >= 0:
+                self.preset_combo.blockSignals(True)
+                try:
+                    self.preset_combo.removeItem(custom_idx)
+                    idx = self.preset_combo.findData(key)
+                    if idx >= 0:
+                        self.preset_combo.setCurrentIndex(idx)
+                finally:
+                    self.preset_combo.blockSignals(False)
             self._profile = VEHICLE_DYNO_PRESETS[key]
             self._last_sig = None
             opts = dict(self._profile.to_dict())
@@ -367,25 +394,48 @@ class RoadDynoWidgetCard(WidgetCardBase):
             return
         self._last_sig = sig
 
-        rpm_cands = ("rpm", "stock_rpm", "obd:rpm", "ncs:rpm", "ssm:P8", "P8")
-        spd_cands = ("vehicle_speed_kmh", "obd:vss", "ncs:vss", "ssm:P9", "P9")
-        tps_cands = (
-            "absolute_throttle",
-            "tps",
-            "throttle_pct",
-            "obd:tps",
-            "ncs:tps",
-            "ssm:P13",
-            "P13",
-        )
         cat = ctx.catalog
+
+        def _resolve_candidates(
+            raw_cands: tuple[str, ...],
+            logparams: tuple[str, ...],
+        ) -> tuple[str, ...]:
+            out: list[str] = []
+            for cand in raw_cands:
+                if cand not in out and (cat is None or cat.get(cand) is not None):
+                    out.append(cand)
+            if cat is not None:
+                for lp in logparams:
+                    resolved = cat.resolve_logparam(lp)
+                    if resolved is not None and resolved not in out:
+                        out.append(resolved)
+            return tuple(out)
+
+        rpm_cands = _resolve_candidates(
+            ("rpm", "stock_rpm", "obd:rpm", "ncs:rpm", "uds:rpm", "ssm:P8"),
+            ("P8",),
+        ) or ("rpm",)
+        spd_cands = _resolve_candidates(
+            ("vehicle_speed_kmh", "obd:vss", "ncs:vss", "uds:vss", "ssm:P9"),
+            ("P9",),
+        ) or ("vehicle_speed_kmh",)
+        tps_cands = _resolve_candidates(
+            (
+                "absolute_throttle",
+                "tps",
+                "throttle_pct",
+                "obd:tps",
+                "ncs:tps",
+                "uds:tps",
+                "ssm:P13",
+            ),
+            ("P13",),
+        ) or ("absolute_throttle",)
         req_keys: list[str] = []
         for group in (rpm_cands, spd_cands, tps_cands):
             for cand in group:
-                if cand not in req_keys and (cat is None or cat.get(cand) is not None):
+                if cand not in req_keys:
                     req_keys.append(cand)
-        if not req_keys:
-            req_keys = [rpm_cands[0], spd_cands[0], tps_cands[0]]
 
         win = ctrl.series_window(
             req_keys,

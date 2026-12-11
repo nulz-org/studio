@@ -175,6 +175,10 @@ class EcuToolsDialog(QDialog):
         self.cal_label.setText("--")
         self.ecu_id_label.setText("--")
         self.part_label.setText("--")
+        self._last_ltv = None
+        self.trims_table.setRowCount(0)
+        self.grid_table.setRowCount(0)
+        self.grid_table.setColumnCount(0)
         self._sync_controls()
 
     def _sync_controls(self) -> None:
@@ -184,12 +188,18 @@ class EcuToolsDialog(QDialog):
         cfg = getattr(conn, "config", None) if conn is not None else None
         listen_only = bool(getattr(cfg, "listen_only", True)) if has_sess else True
         is_open = bool(getattr(sess, "is_open", False) and getattr(conn, "is_open", False)) if has_sess else False
+        has_model = getattr(self.controller, "model", None) is not None
         can_tx = has_sess and is_open and not listen_only
         self.info_btn.setEnabled(can_tx)
         self.reset_btn.setEnabled(can_tx)
-        self.ltv_btn.setEnabled(True)
+        self.ltv_btn.setEnabled(can_tx or has_model)
         if has_sess and not is_open:
-            self.status_label.setText("Selected diagnostic session is closed.")
+            if has_model:
+                self.status_label.setText(
+                    "Selected diagnostic session is closed; active ECU Info / Reset disabled (LTV reads live model)."
+                )
+            else:
+                self.status_label.setText("Selected diagnostic session is closed.")
         elif has_sess and listen_only:
             self.status_label.setText("Session is in listen-only mode; active ECU Info / Reset disabled (LTV reads live model).")
         elif has_sess:

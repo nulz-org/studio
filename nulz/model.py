@@ -449,6 +449,7 @@ class DashboardModel:
         self.drive = DriveObserver(can_id, timer_ranges=timer_ranges)
         self.clock = None
         self.recorded_groups = 0
+        self._recorded_selected_map: int | None = None
         self._record_seq8: int | None = None
         self._record_time: float | None = None
         self._record_run = 0
@@ -615,10 +616,12 @@ class DashboardModel:
         self.drive.record(record.timestamp, values)
         self._record_stock_context(values, event_time=record.timestamp)
         # Synchronize canonical RPM / coolant aliases when replaying CSV or protocol-only records.
-        if "stock_rpm" not in values and "rpm" in values and _finite(values["rpm"]):
-            self.stock_rpm = float(values["rpm"])
-        if "coolant_551_c" not in values and "coolant" in values and _finite(values["coolant"]):
-            self.coolant_551_c = float(values["coolant"])
+        if not _finite(values.get("stock_rpm")) and "rpm" in values:
+            rpm_val = values["rpm"]
+            self.stock_rpm = float(rpm_val) if _finite(rpm_val) else None
+        if not _finite(values.get("coolant_551_c")) and "coolant" in values:
+            cool_val = values["coolant"]
+            self.coolant_551_c = float(cool_val) if _finite(cool_val) else None
 
         seq = values.get("seq8")
         has_seq = _finite(seq)
@@ -980,26 +983,40 @@ class DashboardModel:
         for field in stock.FIELDS:
             value = values.get(field.key)
             setattr(self, field.key, value if _finite(value) else None)
-        rpm = values.get("stock_rpm")
-        if _finite(rpm):
-            self.stock_rpm = rpm
-        speed = values.get("vehicle_speed_kmh")
-        if _finite(speed):
-            self.vehicle_speed_raw = int(round(speed * 100))
-            self.vehicle_speed_kmh = self.vehicle_speed_raw / 100.0
-            self._update_longitudinal_g(event_time, self.vehicle_speed_kmh)
-        for name, setter in (
-            ("gear_raw", self._set_gear),
-            ("ascd_button_raw", self._set_ascd_button),
-            ("dashboard_state_raw", self._set_dashboard_state),
+        if "stock_rpm" in values:
+            rpm = values["stock_rpm"]
+            self.stock_rpm = float(rpm) if _finite(rpm) else None
+        if "vehicle_speed_kmh" in values:
+            speed = values["vehicle_speed_kmh"]
+            if _finite(speed):
+                self.vehicle_speed_raw = int(round(speed * 100))
+                self.vehicle_speed_kmh = self.vehicle_speed_raw / 100.0
+                self._update_longitudinal_g(event_time, self.vehicle_speed_kmh)
+            else:
+                self.vehicle_speed_raw = None
+                self.vehicle_speed_kmh = None
+                self._last_speed_sample = None
+        for name, label_attr, setter in (
+            ("gear_raw", "gear", self._set_gear),
+            ("ascd_button_raw", "ascd_button", self._set_ascd_button),
+            ("dashboard_state_raw", "dashboard_state", self._set_dashboard_state),
         ):
-            code = values.get(name)
-            if _finite(code):
-                setter(int(code))
+            if name in values:
+                code = values[name]
+                if _finite(code):
+                    setter(int(code))
+                else:
+                    setattr(self, name, None)
+                    setattr(self, label_attr, "?")
         if "tcm_gear" in values:
             gear = values["tcm_gear"]
             self.tcm_gear = (
                 int(gear) if _finite(gear) and int(gear) in TCM_GEARS else None
+            )
+        if "selected_map" in values:
+            raw_map = values["selected_map"]
+            self._recorded_selected_map = (
+                int(round(raw_map)) if _finite(raw_map) else None
             )
 
     def stats(self, now=None):
@@ -1346,6 +1363,8 @@ class DashboardModel:
         if key.startswith("watch:"):
             wname = key[6:]
             if not self.schema_verified:
+                if key in self.protocol_values:
+                    return self.protocol_values[key]
                 return default
             if wname in self.watch_engineering:
                 return self.watch_engineering[wname]
@@ -1461,7 +1480,11 @@ class DashboardModel:
     @property
     def selected_map(self):
         number = self.telemetry_map
-        return self.drive.map.number if number is None else number
+        if number is not None:
+            return number
+        if self.drive.map.number is not None:
+            return self.drive.map.number
+        return self._recorded_selected_map
 
     @property
     def high_detonation_selected(self):

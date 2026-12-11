@@ -443,7 +443,9 @@ class DashboardController(
             return True
         return writer.wait_idle(timeout=timeout)
 
-    def base_catalog(self) -> dashboard_channels.ChannelCatalog | None:
+    def base_catalog(
+        self, *, include_replay: bool = True
+    ) -> dashboard_channels.ChannelCatalog | None:
         """Build the non-virtual base catalog including external and protocol channels."""
         decoder = getattr(self.model, "decoder", None)
         decoder_schema = getattr(decoder, "schema", None)
@@ -455,12 +457,22 @@ class DashboardController(
             watch_session=watch_session,
         )
         ext_channels = tuple(self._external_channel_defs.values())
-        proto_channels = tuple(self._protocol_channel_defs.values())
+        if include_replay:
+            proto_channels = tuple(self._protocol_channel_defs.values())
+        else:
+            non_replay: dict[str, ProtocolParameter] = dict(self._logger_xml_channel_defs)
+            for other_sid, (other_sess, _ev, _th, _p, _orig) in self._protocol_sessions.items():
+                for ch in other_sess.channel_defs():
+                    non_replay[ch.key] = ch
+                for k in self._protocol_keys.get(other_sid, ()):
+                    if k not in non_replay and k in self._protocol_channel_defs:
+                        non_replay[k] = self._protocol_channel_defs[k]
+            proto_channels = tuple(non_replay.values())
         if ext_channels:
             base_cat = base_cat.with_external_channels(ext_channels)
         if proto_channels:
             base_cat = base_cat.with_protocol_channels(proto_channels)
-        if self._replay_logparam_aliases:
+        if include_replay and self._replay_logparam_aliases:
             base_cat = base_cat.with_logparam_aliases(self._replay_logparam_aliases)
         return base_cat
 
@@ -1712,6 +1724,8 @@ class DashboardController(
             val = self.model.dashboard_state
         elif key in {"gps_lat", "gps_lon", "gps_status"}:
             val = getattr(self.model, key)
+            if val is None:
+                val = self.model.value(key)
         else:
             val = self.model.value(key)
         if (

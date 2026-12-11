@@ -21,7 +21,9 @@ from tools.can_dashboard.protocols.base import (
     NegativeResponseError,
     ProtocolError,
     ProtocolSession,
+    decode_j2012_dtc,
 )
+from tools.can_dashboard.transport.isotp import IsoTpTimeoutError
 from tools.can_dashboard.protocols.logger_xml import LoggerXmlDefinition
 from tools.can_dashboard.protocols.obd2 import Obd2Session
 from tools.can_dashboard.protocols.ssm import SsmSession
@@ -239,6 +241,14 @@ def _session_is_listen_only(session: Any) -> bool:
     return bool(getattr(cfg, "listen_only", True))
 
 
+def _session_is_open(session: Any) -> bool:
+    """Fail-closed open-state check for a diagnostic protocol session and its transport."""
+    if session is None or not getattr(session, "is_open", False):
+        return False
+    conn = getattr(session, "connection", None)
+    return conn is not None and bool(getattr(conn, "is_open", False))
+
+
 def _require_open_tx_session(session: Any, action: str) -> None:
     if session is None:
         raise ProtocolError(f"No active diagnostic protocol session for {action}")
@@ -281,6 +291,8 @@ class DiagnosticsProvider:
         timeout_s: float = 1.0,
     ) -> list[DtcEntry]:
         """Read DTCs from the active session and enrich each entry with descriptions."""
+        if not getattr(self.session, "is_open", False):
+            raise ProtocolError("Cannot read DTCs: protocol session is closed")
         if isinstance(self.session, Obd2Session):
             raw_list = self.session.read_dtcs(
                 timeout_s=timeout_s,
@@ -323,7 +335,7 @@ class DiagnosticsProvider:
             )
             return FreezeFrameSnapshot(
                 protocol_id=self.protocol_id,
-                dtc_code=ff_dtc or (dtc_entry.code if dtc_entry is not None else None),
+                dtc_code=ff_dtc,
                 fields=fields,
                 note="" if (fields or ff_dtc) else "No OBD-II Mode 02 freeze frame stored",
             )
@@ -334,10 +346,12 @@ class DiagnosticsProvider:
                     note="Select a DTC row to query UDS / KWP freeze frame data",
                 )
             rec_num = 0xFF if frame_number is None else int(frame_number)
+            raw_int = int(dtc_entry.raw_code)
             is_16bit = (
                 self.session.profile == "nissan_ncs"
                 and "-" not in (dtc_entry.code or "")
-                and 0 <= int(dtc_entry.raw_code) <= 0xFFFF
+                and 0 <= raw_int <= 0xFFFF
+                and decode_j2012_dtc(raw_int) == (dtc_entry.code or "").strip().upper()
             )
             try:
                 raw = self.session.read_dtc_freeze_frame(
@@ -425,7 +439,7 @@ class SsmLtvProfile:
     flkc_x_breakpoints: tuple[float, ...] = ()
     flkc_y_breakpoints: tuple[float, ...] = ()
     flkc_scale: float = 0.3515625
-    flkc_signed: bool = True
+    flkc_signed: bool | None = None
     flkc_storage_type: str = "int8"
 
 
@@ -454,6 +468,8 @@ class EcuToolsProvider:
     def read_ecu_info(self, *, timeout_s: float = 1.0) -> EcuInfo:
         if self.session is None:
             raise ProtocolError("No active diagnostic protocol session")
+        if not getattr(self.session, "is_open", False):
+            raise ProtocolError("Cannot read ECU info: protocol session is closed")
         return self.session.read_ecu_info(timeout_s=timeout_s)
 
     def reset_ecu(
@@ -520,8 +536,13 @@ class EcuToolsProvider:
         timeout_s: float = 1.0,
     ) -> LearningTableSnapshot:
         """Read Learning Table Values (A/F trims & knock learning grid) from session or model."""
-        if self.session is not None and self.is_listen_only and model is not None:
-            return self.from_model(model)
+        if self.session is not None and (
+            self.is_listen_only or not _session_is_open(self.session)
+        ):
+            if model is not None:
+                return self.from_model(model)
+            if not _session_is_open(self.session):
+                raise ProtocolError("Cannot read Learning Table Values: protocol session is closed")
         if isinstance(self.session, SsmSession):
             return self._read_ssm_ltv(self.session, ssm_profile=ssm_profile, timeout_s=timeout_s)
         if isinstance(self.session, UdsSession):
@@ -568,7 +589,7 @@ class EcuToolsProvider:
                     and ssm_profile.flkc_cols > 0
                 ):
                     st = (ssm_profile.flkc_storage_type or "int8").strip().lower()
-                    if st != "float":
+                    if st != "float" and ssm_profile.flkc_signed is not None:
                         if ssm_profile.flkc_signed and st.startswith("uint"):
                             st = "int" + st[4:]
                         elif not ssm_profile.flkc_signed and st.startswith("int"):
@@ -672,6 +693,9 @@ class EcuToolsProvider:
             or any(tok in p.label.lower() for tok in ("trim", "stft", "ltft", "alpha", "knock", "timing"))
         ]
         summary: list[LtvField] = []
+        saw_ecu_reply = False
+        first_timeout: ProtocolError | None = None
+        consecutive_timeouts = 0
         with session._lock:
             specs_map = getattr(session, "_specs_by_key", {})
             for p in target_params:
@@ -682,18 +706,41 @@ class EcuToolsProvider:
                 try:
                     if sp.did is not None:
                         body = session.read_data_by_identifier([sp.did], timeout_s=timeout_s)
+                        saw_ecu_reply = True
+                        consecutive_timeouts = 0
                         if len(body) < 2 + sp.length or int.from_bytes(body[:2], "big") != sp.did:
                             continue
                         val = float(sp.decode(body[2 : 2 + sp.length]))
                     elif sp.ram_address is not None:
                         raw = session.read_memory_by_address(sp.ram_address, sp.length, timeout_s=timeout_s)
+                        saw_ecu_reply = True
+                        consecutive_timeouts = 0
                         val = float(sp.decode(raw))
                     else:
                         continue
                 except NegativeResponseError:
+                    saw_ecu_reply = True
+                    consecutive_timeouts = 0
+                    continue
+                except ProtocolError as exc:
+                    if (
+                        _session_is_listen_only(session)
+                        or not _session_is_open(session)
+                        or not isinstance(exc.__cause__, IsoTpTimeoutError)
+                    ):
+                        raise
+                    if first_timeout is None:
+                        first_timeout = exc
+                    consecutive_timeouts += 1
+                    if (not saw_ecu_reply and consecutive_timeouts >= 2) or (
+                        saw_ecu_reply and consecutive_timeouts >= 3
+                    ):
+                        break
                     continue
                 if math.isfinite(val):
                     summary.append(LtvField(label=p.label, value=val, unit=p.unit, digits=p.digits))
+            if not saw_ecu_reply and first_timeout is not None:
+                raise first_timeout
         return LearningTableSnapshot(
             protocol_id=session.protocol_id,
             summary_fields=tuple(summary),
@@ -715,6 +762,9 @@ class EcuToolsProvider:
         avail = {p.key: p for p in session.available_parameters()}
         keys = [k for k in want if k in avail]
         summary: list[LtvField] = []
+        saw_ecu_reply = False
+        first_timeout: ProtocolError | None = None
+        consecutive_timeouts = 0
         with session._lock:
             params_map = getattr(session, "_params_by_key", {})
             for k in keys:
@@ -724,10 +774,31 @@ class EcuToolsProvider:
                 sp, p = pair
                 try:
                     val = float(session.read_pid(sp.pid, timeout_s=timeout_s))
+                    saw_ecu_reply = True
+                    consecutive_timeouts = 0
                 except NegativeResponseError:
+                    saw_ecu_reply = True
+                    consecutive_timeouts = 0
+                    continue
+                except ProtocolError as exc:
+                    if (
+                        _session_is_listen_only(session)
+                        or not _session_is_open(session)
+                        or not isinstance(exc.__cause__, IsoTpTimeoutError)
+                    ):
+                        raise
+                    if first_timeout is None:
+                        first_timeout = exc
+                    consecutive_timeouts += 1
+                    if (not saw_ecu_reply and consecutive_timeouts >= 2) or (
+                        saw_ecu_reply and consecutive_timeouts >= 3
+                    ):
+                        break
                     continue
                 if math.isfinite(val):
                     summary.append(LtvField(label=p.label, value=val, unit=p.unit, digits=p.digits))
+            if not saw_ecu_reply and first_timeout is not None:
+                raise first_timeout
         return LearningTableSnapshot(
             protocol_id=session.protocol_id,
             summary_fields=tuple(summary),
