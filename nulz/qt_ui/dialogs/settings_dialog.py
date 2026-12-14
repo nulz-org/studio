@@ -1,4 +1,4 @@
-"""Settings dialog: Appearance (live theme & UI scale), Sounds, Recording & Logs, and Connection."""
+"""Tabbed Settings dialog: Appearance, Connection, Recording, and Updates."""
 
 from __future__ import annotations
 
@@ -368,6 +368,10 @@ class SettingsDialog(QDialog):
         form.setSpacing(8)
 
         self.provider_combo = QComboBox(conn_tab)
+        self.provider_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.provider_combo.setMinimumContentsLength(32)
         init_prov = (provider_id or "python-can").strip().lower()
         matched_prov_idx = 0
         for prov in self._transport_registry.providers():
@@ -517,6 +521,7 @@ class SettingsDialog(QDialog):
 
         self.error_label = QLabel("")
         self.error_label.setProperty("role", "error")
+        self.error_label.setWordWrap(True)
         self.error_label.hide()
         root.addWidget(self.error_label)
 

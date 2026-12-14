@@ -18,7 +18,7 @@ from tools.can_dashboard.transport.external_sensors import ExternalSensorSample
 Resource = Literal["source", "mlg", "trc", "excerpt", "settings", "external", "protocol"]
 Offer = Literal["accepted", "frame_limit", "sealed"]
 PullKind = Literal["item", "empty", "busy"]
-WriterStage = Literal["open", "append", "backlog", "finalize", "publish", "close", "send"]
+WriterStage = Literal["open", "append", "backlog", "finalize", "publish", "close"]
 NoticeKind = Literal["source", "control", "recording", "export", "settings", "application"]
 NoticeSeverity = Literal["info", "warning", "error"]
 

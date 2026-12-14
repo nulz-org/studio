@@ -208,9 +208,24 @@ class WorkspaceTabBar(QFrame):
 
     def _update_scroll_buttons(self) -> None:
         hbar = self._tab_scroll.horizontalScrollBar()
-        overflow = hbar.maximum() > 1
+        content_w = self._tabs_container.minimumWidth()
+        scroll_w = self._tab_scroll.width()
+        if scroll_w > 0 and content_w > 0:
+            spacing = max(0, self._layout.spacing())
+            reclaimable = 0
+            if not self.scroll_left_btn.isHidden():
+                reclaimable += self.scroll_left_btn.width() + spacing
+            if not self.scroll_right_btn.isHidden():
+                reclaimable += self.scroll_right_btn.width() + spacing
+            overflow = content_w > (scroll_w + reclaimable + 1)
+        else:
+            overflow = hbar.maximum() > 1
+        was_visible = not self.scroll_right_btn.isHidden()
         self.scroll_left_btn.setVisible(overflow)
         self.scroll_right_btn.setVisible(overflow)
+        if was_visible != overflow:
+            self._layout.invalidate()
+            self._layout.activate()
         if overflow:
             self.scroll_left_btn.setEnabled(hbar.value() > 0)
             self.scroll_right_btn.setEnabled(hbar.value() < hbar.maximum())
@@ -342,6 +357,9 @@ class WorkspaceTabBar(QFrame):
         ordered = [self._buttons[t.id] for t in self._tabs if t.id in self._buttons]
         if not ordered:
             return 0, 10
+        scroll_geom = self._tab_scroll.geometry()
+        clamp_lo = scroll_geom.left() if scroll_geom.width() > 0 else 2
+        clamp_hi = scroll_geom.right() if scroll_geom.width() > 0 else max(2, self.width() - 3)
         container_x = self._tabs_container.mapFromGlobal(global_pos).x()
         for idx, btn in enumerate(ordered):
             mid = btn.x() + btn.width() // 2
@@ -349,12 +367,12 @@ class WorkspaceTabBar(QFrame):
                 bar_x = self.mapFromGlobal(
                     self._tabs_container.mapToGlobal(QPoint(btn.x() - 1, 0))
                 ).x()
-                return idx, bar_x
+                return idx, max(clamp_lo, min(clamp_hi, bar_x))
         last = ordered[-1]
         bar_x = self.mapFromGlobal(
             self._tabs_container.mapToGlobal(QPoint(last.x() + last.width() + 1, 0))
         ).x()
-        return len(ordered), bar_x
+        return len(ordered), max(clamp_lo, min(clamp_hi, bar_x))
 
     def eventFilter(self, obj, event) -> bool:
         tab_id = obj.property("tab_id") if isinstance(obj, QPushButton) else None

@@ -320,6 +320,9 @@ class ToastStack(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._interactive_count = 0
         self._keyed_removers: dict[str, Callable[[], None]] = {}
+        self._entries: list[
+            tuple[QFrame, QLabel, QPushButton | None, QToolButton | None]
+        ] = []
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(6)
@@ -347,6 +350,7 @@ class ToastStack(QWidget):
         on_action: Callable[[], None] | None = None,
         persistent: bool = False,
         toast_key: str | None = None,
+        dismiss_on_action: bool = True,
     ) -> None:
         if toast_key:
             self.dismiss(toast_key)
@@ -355,7 +359,6 @@ class ToastStack(QWidget):
         frame.setObjectName("ToastItem")
         if toast_key:
             frame.setProperty("toast_key", toast_key)
-        frame.setMinimumHeight(28)
         frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         box = QHBoxLayout(frame)
         box.setContentsMargins(10, 5, 8 if persistent else 10, 5)
@@ -369,6 +372,12 @@ class ToastStack(QWidget):
         has_action = bool(action_label and on_action is not None)
         interactive = has_action or bool(persistent)
         removed = False
+        action_btn: QPushButton | None = None
+        close_btn: QToolButton | None = None
+
+        entry_box: list[
+            tuple[QFrame, QLabel, QPushButton | None, QToolButton | None]
+        ] = []
 
         def _remove() -> None:
             nonlocal removed
@@ -377,6 +386,11 @@ class ToastStack(QWidget):
             removed = True
             if toast_key and self._keyed_removers.get(toast_key) is _remove:
                 self._keyed_removers.pop(toast_key, None)
+            if entry_box:
+                try:
+                    self._entries.remove(entry_box[0])
+                except ValueError:
+                    pass
             if interactive:
                 self._interactive_count = max(0, self._interactive_count - 1)
                 if self._interactive_count == 0:
@@ -397,52 +411,75 @@ class ToastStack(QWidget):
             self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
 
         if has_action and on_action is not None:
-            btn = QPushButton(action_label or "", frame)
-            btn.setObjectName("ToastActionBtn")
-            btn.setFixedHeight(22)
+            action_btn = QPushButton(action_label or "", frame)
+            action_btn.setObjectName("ToastActionBtn")
+            action_btn.setFixedHeight(scaled_px(22))
 
             def _trigger() -> None:
-                try:
+                if dismiss_on_action:
+                    try:
+                        on_action()
+                    finally:
+                        _remove()
+                else:
                     on_action()
-                finally:
-                    _remove()
 
-            btn.clicked.connect(_trigger)
-            box.addWidget(btn)
+            action_btn.clicked.connect(_trigger)
+            box.addWidget(action_btn)
 
         if persistent:
             close_btn = QToolButton(frame)
             close_btn.setObjectName("ToastCloseBtn")
             close_btn.setText("\u00d7")
             close_btn.setToolTip("Dismiss")
-            close_btn.setFixedSize(20, 20)
+            close_sz = scaled_px(20)
+            close_btn.setFixedSize(close_sz, close_sz)
             close_btn.clicked.connect(_remove)
             box.addWidget(close_btn)
 
+        entry = (frame, lbl, action_btn, close_btn)
+        entry_box.append(entry)
+        self._entries.append(entry)
         self._layout.addWidget(frame)
-        parent = self.parentWidget()
-        stack_w = min(380, max(260, parent.width() // 3)) if parent is not None else 360
-        extra_w = (96 if has_action else 0) + (28 if persistent else 0)
-        avail_w = max(140, stack_w - max(28, extra_w + 24))
-        text_h = lbl.heightForWidth(avail_w)
-        if text_h > 0:
-            frame.setMinimumHeight(max(30, text_h + 14))
+        frame.show()
         self.show()
         self.reposition()
         if not persistent:
-            QTimer.singleShot(max(duration_ms, 5000 if has_action else duration_ms), _remove)
+            delay = max(duration_ms, 5000 if has_action else duration_ms)
+            QTimer.singleShot(delay, self, _remove)
 
     def reposition(self) -> None:
         parent = self.parentWidget()
         if parent is None:
             return
-        width = min(380, max(260, parent.width() // 3))
+        min_w = scaled_px(260)
+        max_w = scaled_px(380)
+        width = min(max_w, max(min_w, parent.width() // 3))
+        btn_h = scaled_px(22)
+        close_sz = scaled_px(20)
+        for frame, lbl, action_btn, close_btn in self._entries:
+            if action_btn is not None:
+                action_btn.setFixedHeight(btn_h)
+            if close_btn is not None:
+                close_btn.setFixedSize(close_sz, close_sz)
+            extra_w = (action_btn.sizeHint().width() + 12 if action_btn is not None else 0) + (
+                close_sz + 8 if close_btn is not None else 0
+            )
+            avail_w = max(120, width - max(28, extra_w + 24))
+            text_h = lbl.heightForWidth(avail_w)
+            ctrl_h = max(
+                btn_h if action_btn is not None else 0,
+                close_sz if close_btn is not None else 0,
+            )
+            row_h = max(text_h, ctrl_h, scaled_px(18))
+            frame.setMinimumHeight(max(scaled_px(30), row_h + 12))
         self.setFixedWidth(width)
+        self._layout.invalidate()
         self._layout.activate()
         hint_h = self._layout.totalHeightForWidth(width)
         if hint_h <= 0:
             hint_h = self.sizeHint().height()
-        hint_h = max(32, hint_h)
+        hint_h = max(scaled_px(32), hint_h)
         self.resize(width, hint_h)
         x = max(12, parent.width() - self.width() - 16)
         y = max(48, parent.height() - self.height() - 36)

@@ -137,8 +137,6 @@ class _ControllerReplayMixin:
         self.data_epoch += 1
         self.last_ui_group = 0
         self.source_drops = 0
-        self._last_schema_verified = bool(getattr(self.model, "schema_verified", False))
-        self._verification_epoch += 1
         player.apply_seek(target, host_now)
         for history in self.hero_history.values():
             history.clear()
@@ -326,10 +324,6 @@ class _ControllerReplayMixin:
             self.data_epoch += 1
             self.last_ui_group = 0
             self.source_drops = 0
-            self._last_schema_verified = bool(
-                getattr(self.model, "schema_verified", False)
-            )
-            self._verification_epoch += 1
             player.apply_seek(pending.target, host_now)
             for history in self.hero_history.values():
                 history.clear()

@@ -129,7 +129,7 @@ class AgentWorkbenchPlugin:
         self.chat_toggle_btn.clicked.connect(self.toggle_chat_dock)
         window.add_tabbar_tool_button(self.chat_toggle_btn, prepend=True)
 
-        # Register top-level &Agent menu contribution
+        # Register AI Agent submenu contribution under Tools
         window.menu_registry.register(self._build_menu_contribution())
         window.register_menu_state_listener(self._sync_menu_states)
         window.rebuild_menubar()

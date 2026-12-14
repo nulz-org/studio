@@ -514,6 +514,8 @@ class DashboardMainWindow(QMainWindow):
 
     def _build_menubar(self) -> None:
         _build_window_menubar(self)
+        if hasattr(self, "footer") and hasattr(self, "dock_host"):
+            self._sync_menu_states(force=True)
 
     def _mount_menu_contribution(self, contrib: MenuContribution) -> None:
         _mount_window_menu_contribution(self, contrib)
@@ -762,6 +764,9 @@ class DashboardMainWindow(QMainWindow):
             bar.style().polish(bar)
             bar.updateGeometry()
             bar.update()
+        # Re-apply tab bar button sizes after QSS polish so NewTabBtn min-width/min-height:0 never shrinks it.
+        self.tab_bar.set_theme(self._theme)
+        self.toasts.reposition()
         # Immediately refresh active chrome & widgets so idle/paused screens never keep stale styling.
         if hasattr(self, "_paint_timer"):
             now = self.controller.clock.monotonic()
@@ -2303,16 +2308,20 @@ class DashboardMainWindow(QMainWindow):
                 except RuntimeError:
                     pass
 
-        threading.Thread(
-            target=_worker,
-            name="vq-bg-update-check",
-            daemon=True,
-        ).start()
+        try:
+            threading.Thread(
+                target=_worker,
+                name="vq-bg-update-check",
+                daemon=True,
+            ).start()
+        except Exception:
+            self._bg_update_in_flight = False
+            return False
         return True
 
     def _on_background_check_finished(self, result: object) -> None:
         self._bg_update_in_flight = False
-        if self.closed or not isinstance(result, UpdateCheckResult):
+        if self.closed or self._active_update_dialog is not None or not isinstance(result, UpdateCheckResult):
             return
         s = self.controller.settings
         if result.channel != s.update_channel:
@@ -2379,6 +2388,7 @@ class DashboardMainWindow(QMainWindow):
             toast_key=UPDATE_TOAST_KEY,
             action_label="Review...",
             on_action=self._on_update_notification_clicked,
+            dismiss_on_action=False,
         )
         menu_hint = (
             f"{PRODUCT_NAME} -> Update Available (v{ver})..."
@@ -2537,12 +2547,14 @@ class DashboardMainWindow(QMainWindow):
                     and not versions_equal(res.latest.version, self.controller.settings.skipped_version)
                 ):
                     self._available_update = res
+                    self._notified_update_key = (res.channel, res.latest.version)
                 elif (
                     res is not None
                     and res.channel == self.controller.settings.update_channel
                     and (not res.update_available or res.latest is None)
                 ):
                     self._available_update = None
+                    self._notified_update_key = None
                 self._sync_menu_states(force=True)
         finally:
             self._active_update_dialog = None

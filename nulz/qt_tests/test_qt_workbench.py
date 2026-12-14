@@ -1907,7 +1907,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
 
     def test_menubar_tabs_persistent_update_toast_and_new_tab_button_layout(self) -> None:
         from PySide6.QtGui import QAction
-        from PySide6.QtWidgets import QPushButton, QToolButton
+        from PySide6.QtWidgets import QFrame, QMenu, QPushButton, QToolButton
 
         from tools.can_dashboard import updater
         from tools.can_dashboard.qt_ui.shell import (
@@ -1944,7 +1944,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         QAction.MenuRole.NoRole,
                     )
 
-                # Nested MenuContribution (e.g. AI Agent) mounts inside Tools instead of top-level bar.
+                # Nested MenuContribution (e.g. AI Agent) mounts inside Tools instead of top-level bar,
+                # and rebuilding the menubar does not leak QMenu / QAction instances.
                 win.register_menu_contribution(
                     MenuContribution(
                         menu_id="agent",
@@ -1960,8 +1961,16 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 ]
                 self.assertEqual(top_titles_after, expected_core)
                 self.assertIn("agent.test", win._menu_actions)
+                self.app.processEvents()
+                menus_before = len(win.menuBar().findChildren(QMenu))
+                actions_before = len(win.findChildren(QAction))
+                win.rebuild_menubar()
+                win.rebuild_menubar()
+                self.app.processEvents()
+                self.assertEqual(len(win.menuBar().findChildren(QMenu)), menus_before)
+                self.assertEqual(len(win.findChildren(QAction)), actions_before)
 
-                # 2. SettingsDialog splits into 4 tabs and switches to Connection on validation error.
+                # 2. SettingsDialog splits into 4 tabs, wraps validation errors, and switches to Connection.
                 sdlg = SettingsDialog(
                     theme="dark",
                     channel="PCAN_USBBUS1",
@@ -1975,6 +1984,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 try:
                     tab_labels = [sdlg.tabs.tabText(i) for i in range(sdlg.tabs.count())]
                     self.assertEqual(tab_labels, ["Appearance", "Connection", "Recording", "Updates"])
+                    self.assertTrue(sdlg.error_label.wordWrap())
                     sdlg.tabs.setCurrentIndex(0)
                     sdlg.can_id_edit.setText("not-a-can-id")
                     sdlg._on_apply()
@@ -1983,7 +1993,9 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 finally:
                     sdlg.deleteLater()
 
-                # 3. Periodic 30-min update timer + persistent manual-dismiss update toast without re-nagging.
+                # 3. Periodic 30-min update timer + persistent manual-dismiss update toast without re-nagging,
+                #    stacking transient toasts cleanly without vertical overlap, and preserving toast when
+                #    Review... is clicked while a modal dialog is active.
                 self.assertEqual(PERIODIC_UPDATE_CHECK_INTERVAL_MS, 30 * 60 * 1000)
                 self.assertEqual(win._periodic_update_timer.interval(), PERIODIC_UPDATE_CHECK_INTERVAL_MS)
                 self.assertFalse(win._periodic_update_timer.isSingleShot())
@@ -2013,7 +2025,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     checksums_asset=sums_asset,
                 )
                 res = updater.UpdateCheckResult(
-                    current_version="14.10.0",
+                    current_version="14.10.1",
                     channel="stable",
                     repo="irudoy/v",
                     platform_target=updater.PlatformTarget("macos", "arm64", True, "macOS arm64"),
@@ -2022,12 +2034,63 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     update_available=True,
                     skipped=False,
                 )
+                win.resize(1200, 700)
+                win.show()
+                self.app.processEvents()
                 win._on_background_update_found(res)
                 self.assertTrue(win.toasts.has_toast(UPDATE_TOAST_KEY))
                 close_btns = win.toasts.findChildren(QToolButton, "ToastCloseBtn")
                 self.assertEqual(len(close_btns), 1)
                 action_btns = win.toasts.findChildren(QPushButton, "ToastActionBtn")
                 self.assertEqual(len(action_btns), 1)
+
+                # Stacking transient toasts on top of the persistent toast must never overlap vertically.
+                win.toasts.push("Saved session", duration_ms=10_000)
+                win.toasts.push("Marker added", duration_ms=10_000)
+                self.app.processEvents()
+                toast_frames = [
+                    f for f in win.toasts.findChildren(QFrame, "ToastItem") if f.isVisible()
+                ]
+                self.assertEqual(len(toast_frames), 3)
+                ys = sorted((f.geometry().top(), f.geometry().bottom()) for f in toast_frames)
+                self.assertLess(ys[0][1], ys[1][0])
+                self.assertLess(ys[1][1], ys[2][0])
+                self.assertGreaterEqual(win.toasts.height(), ys[-1][1] + 1)
+
+                # Clicking Review... while a modal widget is active must keep the persistent toast intact.
+                from PySide6.QtWidgets import QDialog as _QDialog
+
+                blocker_modal = _QDialog(win)
+                blocker_modal.setModal(True)
+                blocker_modal.show()
+                self.app.processEvents()
+                try:
+                    action_btns[0].click()
+                    self.app.processEvents()
+                    self.assertTrue(win.toasts.has_toast(UPDATE_TOAST_KEY))
+                    self.assertIsNone(win._active_update_dialog)
+                finally:
+                    blocker_modal.close()
+                    blocker_modal.deleteLater()
+                    self.app.processEvents()
+
+                # Scaling to 1.5x keeps ToastActionBtn and ToastCloseBtn inside ToastItem bounds.
+                win.apply_theme_name("dark", ui_scale=1.5, force=True)
+                self.app.processEvents()
+                upd_frame = next(
+                    f
+                    for f in win.toasts.findChildren(QFrame, "ToastItem")
+                    if f.property("toast_key") == UPDATE_TOAST_KEY
+                )
+                for child_btn in (
+                    upd_frame.findChild(QPushButton, "ToastActionBtn"),
+                    upd_frame.findChild(QToolButton, "ToastCloseBtn"),
+                ):
+                    assert child_btn is not None
+                    self.assertLessEqual(child_btn.geometry().bottom(), upd_frame.height())
+                win.apply_theme_name("dark", ui_scale=1.0, force=True)
+                self.app.processEvents()
+
                 # Manual dismiss via close button clears toast; repeated check for same version does not re-pop.
                 close_btns[0].click()
                 self.app.processEvents()
@@ -2035,10 +2098,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win._on_background_update_found(res)
                 self.assertFalse(win.toasts.has_toast(UPDATE_TOAST_KEY))
 
-                # 4. New Tab '+' button stays immediately adjacent to the last tab (not pushed to right edge).
-                win.resize(1200, 700)
-                win.show()
-                self.app.processEvents()
+                # 4. New Tab '+' button stays 24x24, immediately adjacent to last tab,
+                #    overflow exits cleanly without 48px hysteresis, and drag indicator stays inside scroll area.
                 win.tab_bar.set_tabs(
                     (
                         TabSpec(id="t1", name="Primary"),
@@ -2047,6 +2108,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     "t1",
                 )
                 self.app.processEvents()
+                self.assertEqual(win.tab_bar.new_tab_btn.width(), 24)
+                self.assertEqual(win.tab_bar.new_tab_btn.height(), 24)
                 last_tab_btn = win.tab_bar._buttons["t2"]
                 last_tab_right = win.tab_bar.mapFromGlobal(
                     last_tab_btn.mapToGlobal(last_tab_btn.rect().topRight())
@@ -2056,7 +2119,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertLessEqual(abs(new_tab_left - last_tab_right), 20)
                 self.assertLess(new_tab_left + 100, channels_left)
 
-                # Overflow case: many tabs enable horizontal scroll buttons and keep '+' beside '>'.
+                # Overflow case: many tabs enable horizontal scroll buttons, keep '+' beside '>',
+                # and clamp drag-reorder insertion indicator inside _tab_scroll.
                 many_tabs = tuple(TabSpec(id=f"mt-{i}", name=f"Analysis Tab {i}") for i in range(18))
                 win.tab_bar.set_tabs(many_tabs, "mt-0")
                 self.app.processEvents()
@@ -2066,6 +2130,28 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     12,
                 )
                 self.assertLess(win.tab_bar.new_tab_btn.geometry().right(), win.channels_btn.geometry().left())
+                far_right_global = win.tab_bar.mapToGlobal(win.channels_btn.geometry().center())
+                _ins_idx, ins_x = win.tab_bar._compute_insert_slot(far_right_global)
+                scroll_geom = win.tab_bar._tab_scroll.geometry()
+                self.assertGreaterEqual(ins_x, scroll_geom.left())
+                self.assertLessEqual(ins_x, scroll_geom.right())
+
+                # Overflow exit hysteresis check: tabs that fit without FPS overflow when FPS turns on,
+                # and must cleanly hide scroll buttons when FPS turns back off.
+                ten_tabs = tuple(TabSpec(id=f"ht-{i}", name=f"Tab {i:02d}") for i in range(10))
+                win.tab_bar.set_tabs(ten_tabs, "ht-0")
+                self.app.processEvents()
+                content_w = win.tab_bar._tabs_container.minimumWidth()
+                tools_w = win.width() - win.channels_btn.geometry().left()
+                win.resize(content_w + tools_w + 60, 700)
+                self.app.processEvents()
+                self.assertFalse(win.tab_bar.scroll_right_btn.isVisible())
+                win.fps_overlay.show()
+                self.app.processEvents()
+                self.assertTrue(win.tab_bar.scroll_right_btn.isVisible())
+                win.fps_overlay.hide()
+                self.app.processEvents()
+                self.assertFalse(win.tab_bar.scroll_right_btn.isVisible())
             finally:
                 win.shutdown()
                 win.deleteLater()

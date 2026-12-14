@@ -25,7 +25,7 @@ def _populate_contribution_menu(
     for item in contrib.items:
         if item.separator_before:
             menu.addSeparator()
-        action = QAction(item.label, window)
+        action = QAction(item.label, menu)
         if item.shortcut:
             action.setShortcut(QKeySequence(item.shortcut))
         action.setCheckable(item.checkable)
@@ -39,7 +39,13 @@ def _populate_contribution_menu(
 def build_menubar(window: DashboardMainWindow) -> None:
     """Populate ``window.menuBar()`` with core and extension menus."""
     mb = window.menuBar()
+    old_menus = [
+        act.menu() for act in mb.actions() if act.menu() is not None
+    ]
     mb.clear()
+    for old_menu in old_menus:
+        old_menu.setParent(None)
+        old_menu.deleteLater()
     window._menu_actions.clear()
     window._extension_menus.clear()
 
@@ -53,7 +59,7 @@ def build_menubar(window: DashboardMainWindow) -> None:
         checkable: bool = False,
         menu_role: QAction.MenuRole | None = None,
     ) -> QAction:
-        action = QAction(text, window)
+        action = QAction(text, menu)
         if shortcut:
             action.setShortcut(QKeySequence(shortcut))
         if menu_role is not None:
@@ -113,6 +119,14 @@ def build_menubar(window: DashboardMainWindow) -> None:
             window.open_update_dialog,
             menu_role=QAction.MenuRole.ApplicationSpecificRole,
         )
+        _act(
+            file_menu,
+            "file.quit",
+            "Quit",
+            window.close,
+            shortcut="Ctrl+Q",
+            menu_role=QAction.MenuRole.QuitRole,
+        )
     else:
         file_menu.addSeparator()
         _act(
@@ -123,8 +137,8 @@ def build_menubar(window: DashboardMainWindow) -> None:
             shortcut="Ctrl+,",
             menu_role=QAction.MenuRole.NoRole,
         )
-    file_menu.addSeparator()
-    _act(file_menu, "file.quit", "Quit", window.close, shortcut="Ctrl+Q")
+        file_menu.addSeparator()
+        _act(file_menu, "file.quit", "Quit", window.close, shortcut="Ctrl+Q")
 
     # ECU (Connection, Recording, Replay)
     ecu_menu = mb.addMenu("&ECU")

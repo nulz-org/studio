@@ -267,9 +267,6 @@ class DashboardController(
             self.settings = dashboard_settings.Settings()
         self._settings_writer: AsyncSettingsWriter | None = None
 
-        self._verification_epoch = 0
-        self._last_schema_verified = bool(getattr(self.model, "schema_verified", False))
-
         self.stop_event: threading.Event | None = None
         self.worker = None
         self.control_requests: ControlMailbox | queue.Queue | None = None
@@ -833,8 +830,6 @@ class DashboardController(
         elif self._on_replay_bar is not None:
             self._on_replay_bar()
         self.generation += 1
-        self._verification_epoch += 1
-        self._last_schema_verified = False
         if self.active_source_port is not None:
             self.active_source_port.seal_frames()
             self.active_source_port = None
@@ -2157,10 +2152,6 @@ class DashboardController(
                             ):
                                 new_snapshot = True
                 snapshot = self.model.process_frame(event, now=frame_now)
-                verified_now = bool(getattr(self.model, "schema_verified", False))
-                if verified_now != self._last_schema_verified:
-                    self._last_schema_verified = verified_now
-                    self._verification_epoch += 1
                 if snapshot is not None:
                     new_snapshot = True
                     if (

@@ -681,8 +681,8 @@ native OS menu bar, a compact single-row toolbar, a tab strip of configurable
 grid canvases, collapsible `Channels` and `Health` side docks, a conditional
 replay transport bar, and a status bar.
 
-The source queue, MLG recording, and live UDP feed drain on a 25 ms timer, and
-visible widgets repaint on a separate 50 ms UI timer. Each tab arranges
+The source queue and MLG recording drain on a nonblocking inbox timer, and
+visible widgets repaint on an adaptive UI timer. Each tab arranges
 widgets on a configurable 28..112 column grid with drag-move, 8-handle resize,
 collision push-down, swap, and channel drag-and-drop from the `Channels` dock
 directly onto widgets or individual `Time plot` panes.
@@ -713,8 +713,8 @@ palette. Switching themes re-applies the QSS stylesheet and widget palettes
 without interrupting the running CAN source or MLG recording.
 
 The theme, workspace tabs and widgets, `fx` virtual channels, channel color
-overrides, dock visibility, live UDP feed settings, TRC toggle, and restart
-resend choice persist in a per-user `settings.json` v2 file:
+overrides, dock visibility, TRC toggle, and restart resend choice persist in a
+per-user `settings.json` v2 file:
 
 | Platform | File |
 | --- | --- |
@@ -732,8 +732,9 @@ connection and bus flags (`channel`, `can_id`, `bitrate`, `ack`, `listen_only`,
 ### Software updates
 
 Packaged Windows x64 and macOS arm64 builds support operator-confirmed updates
-from GitHub Releases (`Help -> Check for Updates...` and optional non-blocking
-startup checks):
+from GitHub Releases (`Check for Updates...` in the macOS application menu or
+`Help -> Check for Updates...` on Windows/Linux, plus optional non-blocking
+startup and 30-minute periodic checks):
 
 - Uses pure Python stdlib HTTPS requests restricted to official GitHub API and
   release-asset hosts (`updater.py`). Startup checks are strictly disabled in
@@ -938,15 +939,15 @@ adding zero third-party dependencies to the packaged locks.
 
 ### Local MCP server and `--mcp-stdio`
 
-- Starts automatically on dashboard launch (toggleable in `&Agent` and settings) and
-  binds strictly to `127.0.0.1`.
+- Starts automatically on dashboard launch (toggleable in `Tools -> AI Agent`
+  and settings) and binds strictly to `127.0.0.1`.
 - Persists the external bearer token separately from `settings.json` in `mcp-auth.json`
   (`0600`) and publishes active server discovery metadata in `mcp-runtime.json` (`0600`).
 - External MCP clients connect over HTTP (`/mcp`) or via the built-in `--mcp-stdio`
   proxy (`VQ CAN Telemetry --mcp-stdio` in packaged builds, or
   `python -m tools.can_dashboard.app --mcp-stdio` from source), which runs without
   importing `PySide6`. Ready-to-copy snippets for all supported clients are available in
-  `&Agent -> External Agent (MCP)...`.
+  `Tools -> AI Agent -> External Agent (MCP)...`.
 - When running inside a repository checkout (or with `repo_root` configured), optional
   read-only proxy endpoints `/agent-mcp/vq_kb` (excluding write commands) and
   `/agent-mcp/vq_consult` (`tools/consult_kb.py`) are mounted separately for the
@@ -979,7 +980,7 @@ adding zero third-party dependencies to the packaged locks.
 
 - Supports six local CLI engines without startup auto-detection (`codex`, `claude`,
   `antigravity`, `cursor`, `opencode`, `kimi`), configured explicitly in
-  `&Agent -> Agent & MCP Settings...` with lazy model/effort discovery.
+  `Tools -> AI Agent -> Agent & MCP Settings...` with lazy model/effort discovery.
 - Default policies inherit user harness MCP servers (`mcp_scope="inherit_harness"`),
   auto-approve MCP calls while limiting local CLI tools to read-only
   (`cli_tool_policy="read_only"`), and apply ROM edits transactionally in memory

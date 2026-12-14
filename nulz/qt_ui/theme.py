@@ -972,18 +972,24 @@ QDialog QCheckBox:focus, QDialog QRadioButton:focus {{
 }}
 QTabWidget::pane {{
     border: 1px solid {t.line};
-    background-color: {t.surface};
+    background-color: {t.dialog_bg if t.is_dark else t.surface};
 }}
 QTabBar::tab {{
-    background-color: {t.panel_head};
-    color: {t.soft};
+    background-color: {t.bg if t.is_dark else t.panel_head};
+    color: {t.muted};
     border: 1px solid {t.line};
-    padding: 4px 10px;
+    border-bottom: none;
+    padding: 5px 12px;
 }}
-QTabBar::tab:selected, QTabBar::tab:focus {{
-    background-color: {t.surface};
+QTabBar::tab:hover {{
+    background-color: {t.raised};
     color: {t.text};
-    border-bottom-color: {t.cyan};
+}}
+QTabBar::tab:selected {{
+    background-color: {t.raised if t.is_dark else t.surface};
+    color: {t.text};
+    font-weight: 600;
+    border-bottom: 2px solid {t.cyan};
 }}
 QComboBox::drop-down {{
     subcontrol-origin: padding;
@@ -1151,11 +1157,18 @@ QFrame#ToastItem {{
     border: 1px solid {t.line};
     border-radius: 3px;
 }}
+QPushButton#ToastActionBtn {{
+    min-height: 0px;
+    padding: 1px 8px;
+    font-size: 11px;
+}}
 QToolButton#ToastCloseBtn {{
     background: transparent;
     border: none;
+    min-width: 0px;
+    min-height: 0px;
     color: {t.muted};
-    font-size: 14px;
+    font-size: 12px;
     font-weight: 700;
     padding: 0px;
     border-radius: 3px;

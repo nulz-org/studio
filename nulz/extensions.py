@@ -207,15 +207,20 @@ class MenuRegistry:
         menu_id = contribution.menu_id
         if not isinstance(menu_id, str) or not menu_id.strip():
             raise ValueError("menu_id must be a non-empty string")
+        norm_parent = (
+            contribution.parent_menu.strip()
+            if isinstance(contribution.parent_menu, str)
+            else ""
+        ) or None
         if menu_id not in self._titles:
             self._titles[menu_id] = contribution.title
             self._orders[menu_id] = contribution.order
-            self._parents[menu_id] = contribution.parent_menu
+            self._parents[menu_id] = norm_parent
             self._items[menu_id] = []
         else:
             self._orders[menu_id] = min(self._orders[menu_id], contribution.order)
-            if contribution.parent_menu is not None and self._parents[menu_id] is None:
-                self._parents[menu_id] = contribution.parent_menu
+            if norm_parent is not None and self._parents[menu_id] is None:
+                self._parents[menu_id] = norm_parent
         existing_ids = {item.item_id for item in self._items[menu_id]}
         for item in contribution.items:
             if item.item_id in existing_ids:
