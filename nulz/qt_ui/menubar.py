@@ -36,13 +36,33 @@ def _populate_contribution_menu(
         window._menu_actions[item.action_id or item.item_id] = action
 
 
+def _clear_menu_tree(menu: QMenu) -> None:
+    """Clear actions recursively while still attached to QMenuBar so macOS QCocoaMenu removes native items."""
+    for act in list(menu.actions()):
+        sub = act.menu()
+        if sub is not None:
+            _clear_menu_tree(sub)
+        menu.removeAction(act)
+
+
 def build_menubar(window: DashboardMainWindow) -> None:
     """Populate ``window.menuBar()`` with core and extension menus."""
     mb = window.menuBar()
-    old_menus = [
-        act.menu() for act in mb.actions() if act.menu() is not None
-    ]
-    mb.clear()
+    persistent_file = getattr(window, "_persistent_file_menu", None) if sys.platform == "darwin" else None
+    persistent_file_actions: dict[str, QAction] = (
+        dict(getattr(window, "_persistent_file_actions", {}))
+        if persistent_file is not None
+        else {}
+    )
+    old_menus: list[QMenu] = []
+    for act in list(mb.actions()):
+        menu = act.menu()
+        if menu is not None and menu is persistent_file:
+            continue
+        if menu is not None:
+            _clear_menu_tree(menu)
+            old_menus.append(menu)
+        mb.removeAction(act)
     for old_menu in old_menus:
         old_menu.setParent(None)
         old_menu.deleteLater()
@@ -77,68 +97,85 @@ def build_menubar(window: DashboardMainWindow) -> None:
         if contrib.parent_menu:
             nested_by_parent.setdefault(contrib.parent_menu.strip().lower(), []).append(contrib)
 
-    # File
-    file_menu = mb.addMenu("&File")
-    _act(file_menu, "file.open", "Open Recording...", window.open_replay_file_dialog, shortcut="Ctrl+O")
-    _act(file_menu, "file.save_recording", "Save Recording...", window.save_recording_as, shortcut="Ctrl+Alt+S")
-    _act(file_menu, "file.export_loop", "Export Loop...", window.open_export_loop_dialog)
-    _act(file_menu, "file.last_recording", "Last Recording", window.open_last_recording)
-    file_menu.addSeparator()
-    _act(file_menu, "file.save_session", "Save Session", window.save_current_session, shortcut="Ctrl+S")
-    _act(file_menu, "file.save_session_as", "Save Session As...", window.save_session_as)
-    _act(file_menu, "file.presets", "Manage Sessions...", window.open_presets_dialog)
-    _act(file_menu, "file.export_session", "Export Session...", window.export_session_json)
-    _act(file_menu, "file.import_session", "Import Session...", window.import_session_json)
-    _act(
-        file_menu,
-        "file.restore_default",
-        "Restore Default Session",
-        lambda: window.restore_default_workspace(confirm=True),
-    )
-    if sys.platform == "darwin":
-        # On macOS, About, Settings (Cmd+,), and Check for Updates live in the native app menu.
-        _act(
-            file_menu,
-            "app.about",
-            f"About {PRODUCT_NAME}",
-            window.open_about_dialog,
-            menu_role=QAction.MenuRole.AboutRole,
-        )
-        _act(
-            file_menu,
-            "app.settings",
-            "Settings...",
-            window.open_settings_dialog,
-            shortcut="Ctrl+,",
-            menu_role=QAction.MenuRole.PreferencesRole,
-        )
-        _act(
-            file_menu,
-            "app.check_updates",
-            "Check for Updates...",
-            window.open_update_dialog,
-            menu_role=QAction.MenuRole.ApplicationSpecificRole,
-        )
-        _act(
-            file_menu,
-            "file.quit",
-            "Quit",
-            window.close,
-            shortcut="Ctrl+Q",
-            menu_role=QAction.MenuRole.QuitRole,
-        )
+    # File (kept persistent on macOS because Qt6 QCocoaMenuBar duplicates ApplicationSpecificRole
+    # NSMenuItems in NSApp.mainMenu if their owning QMenu/QAction is torn down and recreated).
+    if persistent_file is not None:
+        file_menu = persistent_file
+        for sub_act in list(getattr(window, "_persistent_file_ext_actions", ())):
+            sub_menu = sub_act.menu()
+            if sub_menu is not None:
+                _clear_menu_tree(sub_menu)
+            file_menu.removeAction(sub_act)
+            if sub_menu is not None:
+                sub_menu.setParent(None)
+                sub_menu.deleteLater()
+        window._persistent_file_ext_actions = []  # type: ignore[attr-defined]
+        window._menu_actions.update(persistent_file_actions)
     else:
+        file_menu = mb.addMenu("&File")
+        _act(file_menu, "file.open", "Open Recording...", window.open_replay_file_dialog, shortcut="Ctrl+O")
+        _act(file_menu, "file.save_recording", "Save Recording...", window.save_recording_as, shortcut="Ctrl+Alt+S")
+        _act(file_menu, "file.export_loop", "Export Loop...", window.open_export_loop_dialog)
+        _act(file_menu, "file.last_recording", "Last Recording", window.open_last_recording)
         file_menu.addSeparator()
+        _act(file_menu, "file.save_session", "Save Session", window.save_current_session, shortcut="Ctrl+S")
+        _act(file_menu, "file.save_session_as", "Save Session As...", window.save_session_as)
+        _act(file_menu, "file.presets", "Manage Sessions...", window.open_presets_dialog)
+        _act(file_menu, "file.export_session", "Export Session...", window.export_session_json)
+        _act(file_menu, "file.import_session", "Import Session...", window.import_session_json)
         _act(
             file_menu,
-            "file.settings",
-            "Settings...",
-            window.open_settings_dialog,
-            shortcut="Ctrl+,",
-            menu_role=QAction.MenuRole.NoRole,
+            "file.restore_default",
+            "Restore Default Session",
+            lambda: window.restore_default_workspace(confirm=True),
         )
-        file_menu.addSeparator()
-        _act(file_menu, "file.quit", "Quit", window.close, shortcut="Ctrl+Q")
+        if sys.platform == "darwin":
+            # On macOS, About, Settings (Cmd+,), Check for Updates, and Quit live in the native app menu.
+            _act(
+                file_menu,
+                "app.about",
+                f"About {PRODUCT_NAME}",
+                window.open_about_dialog,
+                menu_role=QAction.MenuRole.AboutRole,
+            )
+            _act(
+                file_menu,
+                "app.settings",
+                "Settings...",
+                window.open_settings_dialog,
+                shortcut="Ctrl+,",
+                menu_role=QAction.MenuRole.PreferencesRole,
+            )
+            _act(
+                file_menu,
+                "app.check_updates",
+                "Check for Updates...",
+                window.open_update_dialog,
+                menu_role=QAction.MenuRole.ApplicationSpecificRole,
+            )
+            _act(
+                file_menu,
+                "file.quit",
+                "Quit",
+                window.close,
+                shortcut="Ctrl+Q",
+                menu_role=QAction.MenuRole.QuitRole,
+            )
+            window._persistent_file_menu = file_menu  # type: ignore[attr-defined]
+            window._persistent_file_actions = dict(window._menu_actions)  # type: ignore[attr-defined]
+            window._persistent_file_ext_actions = []  # type: ignore[attr-defined]
+        else:
+            file_menu.addSeparator()
+            _act(
+                file_menu,
+                "file.settings",
+                "Settings...",
+                window.open_settings_dialog,
+                shortcut="Ctrl+,",
+                menu_role=QAction.MenuRole.NoRole,
+            )
+            file_menu.addSeparator()
+            _act(file_menu, "file.quit", "Quit", window.close, shortcut="Ctrl+Q")
 
     # ECU (Connection, Recording, Replay)
     ecu_menu = mb.addMenu("&ECU")
@@ -220,7 +257,9 @@ def build_menubar(window: DashboardMainWindow) -> None:
     for parent_key, contribs in nested_by_parent.items():
         target = core_menus.get(parent_key)
         for contrib in contribs:
-            mount_menu_contribution(window, contrib, parent=target)
+            mounted = mount_menu_contribution(window, contrib, parent=target)
+            if target is getattr(window, "_persistent_file_menu", None) and mounted is not None:
+                window._persistent_file_ext_actions.append(mounted.menuAction())  # type: ignore[attr-defined]
 
     # Help (Windows / Linux only; on macOS both About and Check for Updates live in the native app menu).
     if sys.platform != "darwin":
@@ -248,10 +287,11 @@ def mount_menu_contribution(
     contrib: MenuContribution,
     *,
     parent: QMenu | None = None,
-) -> None:
+) -> QMenu:
     menu = parent.addMenu(contrib.title) if parent is not None else window.menuBar().addMenu(contrib.title)
     window._extension_menus.append(menu)
     _populate_contribution_menu(window, menu, contrib)
+    return menu
 
 
 def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> None:

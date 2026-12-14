@@ -1964,11 +1964,15 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.app.processEvents()
                 menus_before = len(win.menuBar().findChildren(QMenu))
                 actions_before = len(win.findChildren(QAction))
+                upd_action_before = win._menu_actions["app.check_updates"]
                 win.rebuild_menubar()
                 win.rebuild_menubar()
                 self.app.processEvents()
                 self.assertEqual(len(win.menuBar().findChildren(QMenu)), menus_before)
                 self.assertEqual(len(win.findChildren(QAction)), actions_before)
+                if sys.platform == "darwin":
+                    # macOS QCocoaMenuBar duplicates ApplicationSpecificRole items if recreated.
+                    self.assertIs(win._menu_actions["app.check_updates"], upd_action_before)
 
                 # 2. SettingsDialog splits into 4 tabs, wraps validation errors, and switches to Connection.
                 sdlg = SettingsDialog(
