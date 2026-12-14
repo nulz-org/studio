@@ -30,7 +30,6 @@ from tools.can_dashboard.qt_ui.dialogs import (
     DynamicPageDialog,
     EventsDialog,
     ExportLoopDialog,
-    LiveFeedDialog,
     PresetsDialog,
     ProtocolInfoDialog,
     SettingsDialog,
@@ -357,10 +356,9 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertTrue(csv_out.is_file())
                 self.assertIn("MAF AVG", csv_out.read_text(encoding="utf-8").splitlines()[0])
 
-                # DynamicPageDialog, LiveFeedDialog, ProtocolInfoDialog, PresetsDialog instantiate cleanly.
+                # DynamicPageDialog, ProtocolInfoDialog, PresetsDialog instantiate cleanly.
                 for dialog in (
                     DynamicPageDialog(win.controller, parent=win),
-                    LiveFeedDialog(win.controller, parent=win),
                     ProtocolInfoDialog(win.controller, channel="PCAN_USBBUS1", ack=True, parent=win),
                     PresetsDialog(
                         current_workspace=win.workspace,
@@ -1902,6 +1900,172 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertEqual(sdlg.result_value.skipped_version, "")
                 finally:
                     sdlg.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
+    def test_menubar_tabs_persistent_update_toast_and_new_tab_button_layout(self) -> None:
+        from PySide6.QtGui import QAction
+        from PySide6.QtWidgets import QPushButton, QToolButton
+
+        from tools.can_dashboard import updater
+        from tools.can_dashboard.qt_ui.shell import (
+            PERIODIC_UPDATE_CHECK_INTERVAL_MS,
+            UPDATE_TOAST_KEY,
+        )
+        from tools.can_dashboard.workspace import TabSpec
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "settings.json"
+            win = DashboardMainWindow(_make_plan(settings_path))
+            try:
+                # 1. Compact L0 menubar: File, ECU, View, Tools (+ Help only off macOS); no RomRaider Live Feed.
+                top_titles = [
+                    act.text().replace("&", "")
+                    for act in win.menuBar().actions()
+                    if act.menu() is not None
+                ]
+                expected_core = ["File", "ECU", "View", "Tools"]
+                if sys.platform != "darwin":
+                    expected_core.append("Help")
+                self.assertEqual(top_titles, expected_core)
+                self.assertNotIn("tools.feed", win._menu_actions)
+                if sys.platform == "darwin":
+                    self.assertEqual(
+                        win._menu_actions["app.check_updates"].menuRole(),
+                        QAction.MenuRole.ApplicationSpecificRole,
+                    )
+                    self.assertNotIn("Help", top_titles)
+                else:
+                    self.assertEqual(
+                        win._menu_actions["app.check_updates"].menuRole(),
+                        QAction.MenuRole.NoRole,
+                    )
+
+                # Nested MenuContribution (e.g. AI Agent) mounts inside Tools instead of top-level bar.
+                win.register_menu_contribution(
+                    MenuContribution(
+                        menu_id="agent",
+                        title="AI Agent",
+                        parent_menu="tools",
+                        items=(MenuItemSpec(item_id="agent.test", label="Test Agent Item"),),
+                    )
+                )
+                top_titles_after = [
+                    act.text().replace("&", "")
+                    for act in win.menuBar().actions()
+                    if act.menu() is not None
+                ]
+                self.assertEqual(top_titles_after, expected_core)
+                self.assertIn("agent.test", win._menu_actions)
+
+                # 2. SettingsDialog splits into 4 tabs and switches to Connection on validation error.
+                sdlg = SettingsDialog(
+                    theme="dark",
+                    channel="PCAN_USBBUS1",
+                    can_id=0x6F0,
+                    ack=True,
+                    demo=False,
+                    autostart=False,
+                    record_trc=False,
+                    parent=win,
+                )
+                try:
+                    tab_labels = [sdlg.tabs.tabText(i) for i in range(sdlg.tabs.count())]
+                    self.assertEqual(tab_labels, ["Appearance", "Connection", "Recording", "Updates"])
+                    sdlg.tabs.setCurrentIndex(0)
+                    sdlg.can_id_edit.setText("not-a-can-id")
+                    sdlg._on_apply()
+                    self.assertEqual(sdlg.tabs.currentIndex(), 1)
+                    self.assertFalse(sdlg.error_label.isHidden())
+                finally:
+                    sdlg.deleteLater()
+
+                # 3. Periodic 30-min update timer + persistent manual-dismiss update toast without re-nagging.
+                self.assertEqual(PERIODIC_UPDATE_CHECK_INTERVAL_MS, 30 * 60 * 1000)
+                self.assertEqual(win._periodic_update_timer.interval(), PERIODIC_UPDATE_CHECK_INTERVAL_MS)
+                self.assertFalse(win._periodic_update_timer.isSingleShot())
+
+                pkg_asset = updater.ReleaseAsset(
+                    name="vq-can-telemetry-v15.2.0-macos-arm64.zip",
+                    download_url="https://github.com/irudoy/v/releases/download/v15.2.0/vq-can-telemetry-v15.2.0-macos-arm64.zip",
+                    size=1024,
+                    content_type="application/zip",
+                )
+                sums_asset = updater.ReleaseAsset(
+                    name="SHA256SUMS.txt",
+                    download_url="https://github.com/irudoy/v/releases/download/v15.2.0/SHA256SUMS.txt",
+                    size=128,
+                    content_type="text/plain",
+                )
+                rel = updater.ReleaseInfo(
+                    tag_name="v15.2.0",
+                    name="v15.2.0",
+                    version="15.2.0",
+                    semver=updater.parse_semver("15.2.0"),
+                    prerelease=False,
+                    published_at="2026-12-15T00:00:00Z",
+                    html_url="https://github.com/irudoy/v/releases/tag/v15.2.0",
+                    body="",
+                    platform_asset=pkg_asset,
+                    checksums_asset=sums_asset,
+                )
+                res = updater.UpdateCheckResult(
+                    current_version="14.10.0",
+                    channel="stable",
+                    repo="irudoy/v",
+                    platform_target=updater.PlatformTarget("macos", "arm64", True, "macOS arm64"),
+                    is_packaged=True,
+                    latest=rel,
+                    update_available=True,
+                    skipped=False,
+                )
+                win._on_background_update_found(res)
+                self.assertTrue(win.toasts.has_toast(UPDATE_TOAST_KEY))
+                close_btns = win.toasts.findChildren(QToolButton, "ToastCloseBtn")
+                self.assertEqual(len(close_btns), 1)
+                action_btns = win.toasts.findChildren(QPushButton, "ToastActionBtn")
+                self.assertEqual(len(action_btns), 1)
+                # Manual dismiss via close button clears toast; repeated check for same version does not re-pop.
+                close_btns[0].click()
+                self.app.processEvents()
+                self.assertFalse(win.toasts.has_toast(UPDATE_TOAST_KEY))
+                win._on_background_update_found(res)
+                self.assertFalse(win.toasts.has_toast(UPDATE_TOAST_KEY))
+
+                # 4. New Tab '+' button stays immediately adjacent to the last tab (not pushed to right edge).
+                win.resize(1200, 700)
+                win.show()
+                self.app.processEvents()
+                win.tab_bar.set_tabs(
+                    (
+                        TabSpec(id="t1", name="Primary"),
+                        TabSpec(id="t2", name="Extended"),
+                    ),
+                    "t1",
+                )
+                self.app.processEvents()
+                last_tab_btn = win.tab_bar._buttons["t2"]
+                last_tab_right = win.tab_bar.mapFromGlobal(
+                    last_tab_btn.mapToGlobal(last_tab_btn.rect().topRight())
+                ).x()
+                new_tab_left = win.tab_bar.new_tab_btn.geometry().left()
+                channels_left = win.channels_btn.geometry().left()
+                self.assertLessEqual(abs(new_tab_left - last_tab_right), 20)
+                self.assertLess(new_tab_left + 100, channels_left)
+
+                # Overflow case: many tabs enable horizontal scroll buttons and keep '+' beside '>'.
+                many_tabs = tuple(TabSpec(id=f"mt-{i}", name=f"Analysis Tab {i}") for i in range(18))
+                win.tab_bar.set_tabs(many_tabs, "mt-0")
+                self.app.processEvents()
+                self.assertTrue(win.tab_bar.scroll_right_btn.isVisible())
+                self.assertLessEqual(
+                    abs(win.tab_bar.new_tab_btn.geometry().left() - win.tab_bar.scroll_right_btn.geometry().right()),
+                    12,
+                )
+                self.assertLess(win.tab_bar.new_tab_btn.geometry().right(), win.channels_btn.geometry().left())
             finally:
                 win.shutdown()
                 win.deleteLater()

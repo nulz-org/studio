@@ -1818,11 +1818,6 @@ def register_read_tools(
                     "dock_widths": dict(ctrl.settings.dock_widths),
                     "record_trc": ctrl.settings.record_trc,
                     "show_fps_overlay": ctrl.settings.show_fps_overlay,
-                    "feed": {
-                        "enabled": ctrl.settings.feed.enabled,
-                        "host": ctrl.settings.feed.host,
-                        "port": ctrl.settings.feed.port,
-                    },
                 },
             }
 

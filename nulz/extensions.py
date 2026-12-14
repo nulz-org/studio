@@ -187,6 +187,7 @@ class MenuContribution:
     title: str
     items: tuple[MenuItemSpec, ...] = ()
     order: int = 100
+    parent_menu: str | None = None
 
 
 class MenuRegistry:
@@ -197,6 +198,7 @@ class MenuRegistry:
     ) -> None:
         self._titles: dict[str, str] = {}
         self._orders: dict[str, int] = {}
+        self._parents: dict[str, str | None] = {}
         self._items: dict[str, list[MenuItemSpec]] = {}
         for contribution in contributions:
             self.register(contribution)
@@ -208,9 +210,12 @@ class MenuRegistry:
         if menu_id not in self._titles:
             self._titles[menu_id] = contribution.title
             self._orders[menu_id] = contribution.order
+            self._parents[menu_id] = contribution.parent_menu
             self._items[menu_id] = []
         else:
             self._orders[menu_id] = min(self._orders[menu_id], contribution.order)
+            if contribution.parent_menu is not None and self._parents[menu_id] is None:
+                self._parents[menu_id] = contribution.parent_menu
         existing_ids = {item.item_id for item in self._items[menu_id]}
         for item in contribution.items:
             if item.item_id in existing_ids:
@@ -235,6 +240,7 @@ class MenuRegistry:
                 title=self._titles[menu_id],
                 items=self.items_for(menu_id),
                 order=self._orders[menu_id],
+                parent_menu=self._parents[menu_id],
             )
             for menu_id in ordered_ids
         )

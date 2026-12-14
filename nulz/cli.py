@@ -12,7 +12,6 @@ from typing import Callable, Protocol, Sequence
 from tools.can_dashboard import PRODUCT_NAME, PRODUCT_SLUG, __version__
 from tools.can_dashboard import logfile as dashboard_log
 from tools.can_dashboard import settings as dashboard_settings
-from tools.can_dashboard.live_feed import parse_endpoint
 from tools.can_dashboard.model import DEFAULT_BITRATE, DEFAULT_CAN_ID
 from tools.can_dashboard.recording import RecoverySummary, recover_recording
 from tools.logs import can_telemetry, can_telemetry_schema
@@ -78,7 +77,6 @@ class LaunchDashboard:
     replay_loop: bool
     no_auto_connect: bool
     record: Path | None
-    publish_udp: tuple[str, int] | None
     expect_qpa: str | None = None
 
     def to_namespace(self) -> argparse.Namespace:
@@ -103,7 +101,6 @@ class LaunchDashboard:
             record=self.record,
             recover_recording=None,
             recovery_output=None,
-            publish_udp=self.publish_udp,
             expect_qpa=self.expect_qpa,
         )
 
@@ -243,12 +240,6 @@ def build_parser(
         help="new destination for --recover-recording; the source is retained",
     )
     parser.add_argument(
-        "--publish-udp",
-        metavar="[HOST:]PORT",
-        help="send live engineering values to this UDP endpoint in this run, "
-        "whatever the stored feed setting says",
-    )
-    parser.add_argument(
         "--mcp-stdio",
         action="store_true",
         help="proxy MCP JSON-RPC over stdin/stdout to the running dashboard HTTP MCP server",
@@ -276,7 +267,6 @@ def parse_cli(
             or args.record is not None
             or args.replay is not None
             or args.demo
-            or args.publish_udp is not None
             or args.pcan_driver_check
             or args.smoke_test
         ):
@@ -289,7 +279,6 @@ def parse_cli(
         args.record is not None
         or args.replay is not None
         or args.demo
-        or args.publish_udp is not None
         or args.pcan_driver_check
         or args.smoke_test
     ):
@@ -304,12 +293,6 @@ def parse_cli(
         raise SystemExit("tick divisor must be in 1..255")
     if not math.isfinite(args.replay_speed) or args.replay_speed <= 0:
         raise SystemExit("replay speed must be positive")
-    publish_udp = None
-    try:
-        if args.publish_udp is not None:
-            publish_udp = parse_endpoint(args.publish_udp)
-    except ValueError as error:
-        raise SystemExit(str(error)) from error
     if args.pcan_driver_check:
         return DriverCheck()
 
@@ -364,7 +347,6 @@ def parse_cli(
         replay_loop=args.replay_loop,
         no_auto_connect=no_auto_connect,
         record=args.record,
-        publish_udp=publish_udp,
         expect_qpa=args.expect_qpa,
     )
 

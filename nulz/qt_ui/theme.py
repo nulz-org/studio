@@ -1151,6 +1151,19 @@ QFrame#ToastItem {{
     border: 1px solid {t.line};
     border-radius: 3px;
 }}
+QToolButton#ToastCloseBtn {{
+    background: transparent;
+    border: none;
+    color: {t.muted};
+    font-size: 14px;
+    font-weight: 700;
+    padding: 0px;
+    border-radius: 3px;
+}}
+QToolButton#ToastCloseBtn:hover {{
+    background-color: {t.line};
+    color: {t.text};
+}}
 """
     return _scale_stylesheet(raw_qss, scale)
 

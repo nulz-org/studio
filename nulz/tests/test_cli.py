@@ -75,8 +75,6 @@ class CliParseAndDispatchTest(unittest.TestCase):
             (["--replay-speed", "-1"], "replay speed must be positive"),
             (["--replay-speed", "nan"], "replay speed must be positive"),
             (["--replay-speed", "inf"], "replay speed must be positive"),
-            (["--publish-udp", "0"], "port"),
-            (["--publish-udp", "host:"], "port"),
         )
         for argv, pattern in cases:
             with self.subTest(argv=argv), self.assertRaisesRegex(

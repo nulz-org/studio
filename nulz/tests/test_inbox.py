@@ -8,7 +8,6 @@ import unittest
 
 from tools.can_dashboard.inbox import (
     Envelope,
-    FeedProgress,
     Inbox,
     Origin,
     Pull,
@@ -86,7 +85,6 @@ class SequencedInboxTest(unittest.TestCase):
         inbox = Inbox(clock, frame_limit=2)
         source = inbox.producer(Origin("source", 1, generation=1))
         writer = inbox.producer(Origin("mlg", 2, generation=1))
-        feed = inbox.producer(Origin("feed", 3, generation=1))
 
         f1 = FrameRecord(0x6F0, b"\x01" * 8)
         f2 = FrameRecord(0x6F0, b"\x02" * 8)
@@ -104,7 +102,6 @@ class SequencedInboxTest(unittest.TestCase):
             (writer, WriterReady(Path("out.mlg"))),
             (writer, WriterSaved(Path("out.mlg"), records=5)),
             (writer, WriterFailed("close", "io error", retained=Path("out.tmp"))),
-            (feed, FeedProgress(sent=3, errors=1, replaced=2, last_error="e")),
         ]
         for port, event in reliable_events:
             self.assertEqual(port.post(event), "accepted")

@@ -13,12 +13,12 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFormLayout,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
     QRadioButton,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -213,7 +213,7 @@ class SoundOverridesDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
-    """Unified Settings dialog grouped into Appearance, Recording & Logs, and Connection & Protocol."""
+    """Tabbed Settings dialog: Appearance, Connection, Recording, and Updates."""
 
     def __init__(
         self,
@@ -267,12 +267,17 @@ class SettingsDialog(QDialog):
         root.setContentsMargins(14, 14, 14, 14)
         root.setSpacing(10)
 
-        # Appearance
-        appearance_box = QGroupBox("Appearance && Audio", self)
-        app_layout = QVBoxLayout(appearance_box)
-        app_layout.setSpacing(6)
-        self.dark_radio = QRadioButton("Dark Instrument - High-contrast black console for cabin / night")
-        self.day_radio = QRadioButton("Daylight - Pure neutral white console for direct sunlight")
+        self.tabs = QTabWidget(self)
+        self.tabs.setDocumentMode(False)
+        root.addWidget(self.tabs, 1)
+
+        # Tab 0: Appearance & Audio
+        appearance_tab = QWidget(self.tabs)
+        app_layout = QVBoxLayout(appearance_tab)
+        app_layout.setContentsMargins(12, 12, 12, 12)
+        app_layout.setSpacing(8)
+        self.dark_radio = QRadioButton("Dark Instrument - High-contrast black console for cabin / night", appearance_tab)
+        self.day_radio = QRadioButton("Daylight - Pure neutral white console for direct sunlight", appearance_tab)
         if self._initial_theme == "day":
             self.day_radio.setChecked(True)
         else:
@@ -282,14 +287,14 @@ class SettingsDialog(QDialog):
         app_layout.addWidget(self.dark_radio)
         app_layout.addWidget(self.day_radio)
 
-        self.fps_check = QCheckBox("Show FPS && frame-time overlay")
+        self.fps_check = QCheckBox("Show FPS && frame-time overlay", appearance_tab)
         self.fps_check.setChecked(bool(show_fps_overlay))
         app_layout.addWidget(self.fps_check)
 
         scale_row = QHBoxLayout()
         scale_row.setSpacing(8)
-        scale_lbl = QLabel("UI Scale:", appearance_box)
-        self.ui_scale_combo = QComboBox(appearance_box)
+        scale_lbl = QLabel("UI Scale:", appearance_tab)
+        self.ui_scale_combo = QComboBox(appearance_tab)
         norm_scale = self._initial_scale
         matched_idx = 0
         for idx, (lbl, val) in enumerate(UI_SCALE_OPTIONS):
@@ -308,8 +313,8 @@ class SettingsDialog(QDialog):
 
         unit_row = QHBoxLayout()
         unit_row.setSpacing(8)
-        unit_lbl = QLabel("Display Units:", appearance_box)
-        self.unit_system_combo = QComboBox(appearance_box)
+        unit_lbl = QLabel("Display Units:", appearance_tab)
+        self.unit_system_combo = QComboBox(appearance_tab)
         norm_units = "imperial" if str(unit_system or "").strip().lower() == "imperial" else "metric"
         unit_idx = 0
         for idx, (lbl, val) in enumerate(UNIT_SYSTEM_OPTIONS):
@@ -322,15 +327,15 @@ class SettingsDialog(QDialog):
         unit_row.addStretch(1)
         app_layout.addLayout(unit_row)
 
-        self.sound_check = QCheckBox("Enable sound effects (connect, stream, record, marker, AI agent)")
+        self.sound_check = QCheckBox("Enable sound effects (connect, stream, record, marker, AI agent)", appearance_tab)
         self.sound_check.setChecked(bool(sound_effects))
         self.sound_check.toggled.connect(self._sync_sound_controls)
         app_layout.addWidget(self.sound_check)
 
         sound_row = QHBoxLayout()
         sound_row.setSpacing(8)
-        sound_lbl = QLabel("Sound pack:", appearance_box)
-        self.sound_scheme_combo = QComboBox(appearance_box)
+        sound_lbl = QLabel("Sound pack:", appearance_tab)
+        self.sound_scheme_combo = QComboBox(appearance_tab)
         norm_scheme = normalize_sound_scheme(sound_scheme)
         scheme_idx = 0
         for idx, (lbl, val) in enumerate(SOUND_SCHEME_OPTIONS):
@@ -338,7 +343,7 @@ class SettingsDialog(QDialog):
             if val == norm_scheme:
                 scheme_idx = idx
         self.sound_scheme_combo.setCurrentIndex(scheme_idx)
-        self.configure_sounds_btn = QPushButton("Configure Sounds...", appearance_box)
+        self.configure_sounds_btn = QPushButton("Configure Sounds...", appearance_tab)
         self.configure_sounds_btn.clicked.connect(self._open_sound_overrides)
         sound_row.addWidget(sound_lbl)
         sound_row.addWidget(self.sound_scheme_combo)
@@ -346,78 +351,23 @@ class SettingsDialog(QDialog):
         sound_row.addStretch(1)
         app_layout.addLayout(sound_row)
         self._sync_sound_controls()
-        root.addWidget(appearance_box)
+        app_layout.addStretch(1)
+        self.tabs.addTab(appearance_tab, "Appearance")
 
-        # Recording & Logs (persisted)
-        rec_box = QGroupBox("Recording && Logs", self)
-        rec_form = QFormLayout(rec_box)
-        rec_form.setSpacing(8)
-        dir_row = QHBoxLayout()
-        dir_row.setSpacing(6)
-        self.logs_dir_edit = QLineEdit(logs_dir)
-        self.logs_dir_edit.setPlaceholderText(str(default_logs_dir()))
-        dir_row.addWidget(self.logs_dir_edit, 1)
-        self.browse_logs_btn = QPushButton("Browse...", rec_box)
-        self.browse_logs_btn.clicked.connect(self._browse_logs_dir)
-        dir_row.addWidget(self.browse_logs_btn)
-        rec_form.addRow("Logs folder", dir_row)
+        # Tab 1: Connection & Protocol (memory-only for CAN/transport params)
+        conn_tab = QWidget(self.tabs)
+        conn_outer = QVBoxLayout(conn_tab)
+        conn_outer.setContentsMargins(12, 12, 12, 12)
+        conn_outer.setSpacing(8)
+        conn_hint = QLabel("Transport parameters are session-only and are not persisted to disk.", conn_tab)
+        conn_hint.setProperty("role", "muted")
+        conn_hint.setWordWrap(True)
+        conn_outer.addWidget(conn_hint)
 
-        self.trc_check = QCheckBox("TRC \u00b7 pair raw PCAN CAN trace on record")
-        self.trc_check.setChecked(bool(record_trc))
-        rec_form.addRow("", self.trc_check)
-        root.addWidget(rec_box)
-
-        # Updates (persisted)
-        upd_box = QGroupBox("Updates", self)
-        upd_layout = QVBoxLayout(upd_box)
-        upd_layout.setSpacing(6)
-        self.auto_update_check = QCheckBox(
-            "Automatically check GitHub Releases for updates on startup",
-            upd_box,
-        )
-        self.auto_update_check.setChecked(bool(auto_check_updates))
-        upd_layout.addWidget(self.auto_update_check)
-
-        upd_row = QHBoxLayout()
-        upd_row.setSpacing(8)
-        upd_lbl = QLabel("Update channel:", upd_box)
-        self.update_channel_combo = QComboBox(upd_box)
-        norm_channel = normalize_update_channel(update_channel)
-        ch_idx = 0
-        for idx, (lbl, val) in enumerate(UPDATE_CHANNEL_OPTIONS):
-            self.update_channel_combo.addItem(lbl, val)
-            if val == norm_channel:
-                ch_idx = idx
-        self.update_channel_combo.setCurrentIndex(ch_idx)
-        upd_row.addWidget(upd_lbl)
-        upd_row.addWidget(self.update_channel_combo)
-        upd_row.addStretch(1)
-        if on_check_updates is not None:
-            self.check_updates_now_btn = QPushButton("Check Now...", upd_box)
-            self.check_updates_now_btn.clicked.connect(on_check_updates)
-            upd_row.addWidget(self.check_updates_now_btn)
-        upd_layout.addLayout(upd_row)
-
-        self._skipped_row = QWidget(upd_box)
-        skipped_layout = QHBoxLayout(self._skipped_row)
-        skipped_layout.setContentsMargins(0, 0, 0, 0)
-        skipped_layout.setSpacing(8)
-        self.skipped_version_label = QLabel("", self._skipped_row)
-        self.skipped_version_label.setProperty("role", "muted")
-        self.clear_skipped_btn = QPushButton("Reset Skipped", self._skipped_row)
-        self.clear_skipped_btn.clicked.connect(self._clear_skipped_version)
-        skipped_layout.addWidget(self.skipped_version_label, 1)
-        skipped_layout.addWidget(self.clear_skipped_btn)
-        upd_layout.addWidget(self._skipped_row)
-        self._sync_skipped_version_ui()
-        root.addWidget(upd_box)
-
-        # Connection & Protocol (memory-only for CAN/transport params)
-        conn_box = QGroupBox("Connection && Protocol (transport parameters are session-only)", self)
-        form = QFormLayout(conn_box)
+        form = QFormLayout()
         form.setSpacing(8)
 
-        self.provider_combo = QComboBox(conn_box)
+        self.provider_combo = QComboBox(conn_tab)
         init_prov = (provider_id or "python-can").strip().lower()
         matched_prov_idx = 0
         for prov in self._transport_registry.providers():
@@ -432,13 +382,13 @@ class SettingsDialog(QDialog):
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
         form.addRow("Adapter provider", self.provider_combo)
 
-        self.interface_combo = QComboBox(conn_box)
+        self.interface_combo = QComboBox(conn_tab)
         self.interface_combo.setEditable(True)
         form.addRow("Backend / protocol", self.interface_combo)
 
         ch_row = QHBoxLayout()
         ch_row.setSpacing(6)
-        self.channel_combo = QComboBox(conn_box)
+        self.channel_combo = QComboBox(conn_tab)
         self.channel_combo.setEditable(True)
         if init_prov == "python-can":
             for ch in ("PCAN_USBBUS1", "PCAN_USBBUS2", "PCAN_USBBUS3", "PCAN_USBBUS4"):
@@ -447,19 +397,19 @@ class SettingsDialog(QDialog):
             self.channel_combo.addItem(channel)
         self.channel_combo.setCurrentText(channel)
         self.channel_combo.currentIndexChanged.connect(self._on_discovered_channel_selected)
-        self.scan_adapters_btn = QPushButton("Scan...", conn_box)
+        self.scan_adapters_btn = QPushButton("Scan...", conn_tab)
         self.scan_adapters_btn.setToolTip("Discover connected adapters, J2534 PassThru DLLs, and serial ports")
         self.scan_adapters_btn.clicked.connect(self.scan_adapters)
         ch_row.addWidget(self.channel_combo, 1)
         ch_row.addWidget(self.scan_adapters_btn)
         form.addRow("CAN interface", ch_row)
 
-        self.scan_status_label = QLabel("", conn_box)
+        self.scan_status_label = QLabel("", conn_tab)
         self.scan_status_label.setProperty("role", "muted")
         self.scan_status_label.hide()
         form.addRow("", self.scan_status_label)
 
-        self.bitrate_combo = QComboBox(conn_box)
+        self.bitrate_combo = QComboBox(conn_tab)
         self.bitrate_combo.setEditable(True)
         init_bitrate = int(bitrate or DEFAULT_BITRATE)
         matched_br = -1
@@ -475,22 +425,95 @@ class SettingsDialog(QDialog):
 
         self._populate_interfaces_for_provider(preferred_interface=interface)
 
-        self.can_id_edit = QLineEdit(f"0x{can_id:03X}")
+        self.can_id_edit = QLineEdit(f"0x{can_id:03X}", conn_tab)
         self.can_id_edit.setPlaceholderText("0x6F0")
         form.addRow("CAN Frame ID", self.can_id_edit)
 
-        self.ack_check = QCheckBox("ACK \u00b7 active acknowledgement (required for control frames)")
+        self.ack_check = QCheckBox("ACK \u00b7 active acknowledgement (required for control frames)", conn_tab)
         self.ack_check.setChecked(bool(ack))
         form.addRow("", self.ack_check)
 
-        self.demo_check = QCheckBox("DEMO \u00b7 deterministic software source")
+        self.demo_check = QCheckBox("DEMO \u00b7 deterministic software source", conn_tab)
         self.demo_check.setChecked(bool(demo))
         form.addRow("", self.demo_check)
 
-        self.auto_check = QCheckBox("AUTO \u00b7 ECU EEPROM telemetry autostart")
+        self.auto_check = QCheckBox("AUTO \u00b7 ECU EEPROM telemetry autostart", conn_tab)
         self.auto_check.setChecked(bool(autostart))
         form.addRow("", self.auto_check)
-        root.addWidget(conn_box)
+        conn_outer.addLayout(form)
+        conn_outer.addStretch(1)
+        self._conn_tab_index = self.tabs.addTab(conn_tab, "Connection")
+
+        # Tab 2: Recording & Logs (persisted)
+        rec_tab = QWidget(self.tabs)
+        rec_outer = QVBoxLayout(rec_tab)
+        rec_outer.setContentsMargins(12, 12, 12, 12)
+        rec_outer.setSpacing(8)
+        rec_form = QFormLayout()
+        rec_form.setSpacing(8)
+        dir_row = QHBoxLayout()
+        dir_row.setSpacing(6)
+        self.logs_dir_edit = QLineEdit(logs_dir, rec_tab)
+        self.logs_dir_edit.setPlaceholderText(str(default_logs_dir()))
+        dir_row.addWidget(self.logs_dir_edit, 1)
+        self.browse_logs_btn = QPushButton("Browse...", rec_tab)
+        self.browse_logs_btn.clicked.connect(self._browse_logs_dir)
+        dir_row.addWidget(self.browse_logs_btn)
+        rec_form.addRow("Logs folder", dir_row)
+
+        self.trc_check = QCheckBox("TRC \u00b7 pair raw PCAN CAN trace on record", rec_tab)
+        self.trc_check.setChecked(bool(record_trc))
+        rec_form.addRow("", self.trc_check)
+        rec_outer.addLayout(rec_form)
+        rec_outer.addStretch(1)
+        self.tabs.addTab(rec_tab, "Recording")
+
+        # Tab 3: Updates (persisted)
+        upd_tab = QWidget(self.tabs)
+        upd_layout = QVBoxLayout(upd_tab)
+        upd_layout.setContentsMargins(12, 12, 12, 12)
+        upd_layout.setSpacing(8)
+        self.auto_update_check = QCheckBox(
+            "Automatically check GitHub Releases for updates (on startup and every 30 min)",
+            upd_tab,
+        )
+        self.auto_update_check.setChecked(bool(auto_check_updates))
+        upd_layout.addWidget(self.auto_update_check)
+
+        upd_row = QHBoxLayout()
+        upd_row.setSpacing(8)
+        upd_lbl = QLabel("Update channel:", upd_tab)
+        self.update_channel_combo = QComboBox(upd_tab)
+        norm_channel = normalize_update_channel(update_channel)
+        ch_idx = 0
+        for idx, (lbl, val) in enumerate(UPDATE_CHANNEL_OPTIONS):
+            self.update_channel_combo.addItem(lbl, val)
+            if val == norm_channel:
+                ch_idx = idx
+        self.update_channel_combo.setCurrentIndex(ch_idx)
+        upd_row.addWidget(upd_lbl)
+        upd_row.addWidget(self.update_channel_combo)
+        upd_row.addStretch(1)
+        if on_check_updates is not None:
+            self.check_updates_now_btn = QPushButton("Check Now...", upd_tab)
+            self.check_updates_now_btn.clicked.connect(on_check_updates)
+            upd_row.addWidget(self.check_updates_now_btn)
+        upd_layout.addLayout(upd_row)
+
+        self._skipped_row = QWidget(upd_tab)
+        skipped_layout = QHBoxLayout(self._skipped_row)
+        skipped_layout.setContentsMargins(0, 0, 0, 0)
+        skipped_layout.setSpacing(8)
+        self.skipped_version_label = QLabel("", self._skipped_row)
+        self.skipped_version_label.setProperty("role", "muted")
+        self.clear_skipped_btn = QPushButton("Reset Skipped", self._skipped_row)
+        self.clear_skipped_btn.clicked.connect(self._clear_skipped_version)
+        skipped_layout.addWidget(self.skipped_version_label, 1)
+        skipped_layout.addWidget(self.clear_skipped_btn)
+        upd_layout.addWidget(self._skipped_row)
+        self._sync_skipped_version_ui()
+        upd_layout.addStretch(1)
+        self.tabs.addTab(upd_tab, "Updates")
 
         self.error_label = QLabel("")
         self.error_label.setProperty("role", "error")
@@ -711,6 +734,7 @@ class SettingsDialog(QDialog):
         try:
             can_id = parse_standard_can_id(raw_id)
         except ValueError as error:
+            self.tabs.setCurrentIndex(self._conn_tab_index)
             self.error_label.setText(str(error))
             self.error_label.show()
             self.can_id_edit.setFocus()
@@ -718,6 +742,7 @@ class SettingsDialog(QDialog):
         try:
             bitrate = self._parse_bitrate()
         except ValueError as error:
+            self.tabs.setCurrentIndex(self._conn_tab_index)
             self.error_label.setText(str(error))
             self.error_label.show()
             self.bitrate_combo.setFocus()
@@ -734,6 +759,7 @@ class SettingsDialog(QDialog):
                 live_ifaces = ()
             if live_ifaces and interface not in live_ifaces:
                 allowed = ", ".join(live_ifaces)
+                self.tabs.setCurrentIndex(self._conn_tab_index)
                 self.error_label.setText(
                     f"Interface {interface!r} is not supported for live CAN on {provider_id} (supported: {allowed})"
                 )
@@ -745,6 +771,7 @@ class SettingsDialog(QDialog):
             if provider_id == "python-can" and interface == "pcan":
                 channel = "PCAN_USBBUS1"
             elif not self.demo_check.isChecked():
+                self.tabs.setCurrentIndex(self._conn_tab_index)
                 self.error_label.setText(
                     f"Channel / DLL path is required for {provider_id}/{interface}"
                 )

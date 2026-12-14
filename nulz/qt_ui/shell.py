@@ -61,7 +61,6 @@ from tools.can_dashboard.qt_ui.dialogs import (
     EcuToolsDialog,
     EventsDialog,
     ExportLoopDialog,
-    LiveFeedDialog,
     PresetsDialog,
     ProtocolInfoDialog,
     SettingsDialog,
@@ -123,8 +122,13 @@ def _workspace_content_snapshot(workspace: Workspace) -> dict[str, object]:
     return doc
 
 
+PERIODIC_UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000
+UPDATE_TOAST_KEY = "app.update"
+
+
 class _BackgroundUpdateBridge(QObject):
     update_found = Signal(object)
+    check_finished = Signal(object)
 
 
 class DashboardMainWindow(QMainWindow):
@@ -181,7 +185,6 @@ class DashboardMainWindow(QMainWindow):
                 reset_channel=plan.reset_channel,
                 replay_speed=plan.replay_speed,
                 replay_loop=plan.replay_loop,
-                publish_udp=plan.publish_udp,
                 settings_path=plan.settings,
             )
         )
@@ -208,7 +211,6 @@ class DashboardMainWindow(QMainWindow):
         self._close_guards: list[Callable[[], bool]] = []
         self._menu_state_listeners: list[Callable[[dict[str, QAction]], None]] = []
         self._default_workspace_hooks: list[Callable[[Workspace], Workspace]] = []
-        self._active_feed_dialog: LiveFeedDialog | None = None
         self._last_recording_path: Path | None = plan.replay
         self._cached_colors: dict[str, str] = {}
         self._cached_colors_key: tuple | None = None
@@ -227,6 +229,8 @@ class DashboardMainWindow(QMainWindow):
         self._last_audio_connected: bool | None = None
         self._last_audio_streaming: bool | None = None
         self._available_update: UpdateCheckResult | None = None
+        self._notified_update_key: tuple[str, str] | None = None
+        self._bg_update_in_flight: bool = False
         self._active_update_dialog: UpdateDialog | None = None
         self._update_quit_approved: bool = False
         self._pending_discard_workspace: bool = False
@@ -235,6 +239,7 @@ class DashboardMainWindow(QMainWindow):
         # Unparented QObject so Python refcounting keeps it alive until background thread exits.
         self._update_bridge = _BackgroundUpdateBridge()
         self._update_bridge.update_found.connect(self._on_background_update_found)
+        self._update_bridge.check_finished.connect(self._on_background_check_finished)
         self._update_client_factory: Callable[[], UpdateClient] = UpdateClient
 
         self._refresh_window_title()
@@ -269,15 +274,21 @@ class DashboardMainWindow(QMainWindow):
         self._paint_timer.setInterval(self._active_paint_interval_ms)
         self._paint_timer.start()
 
-        self.controller.restart_feed()
         self._start_initial_source()
 
         self._bg_update_timer = QTimer(self)
         self._bg_update_timer.setSingleShot(True)
         self._bg_update_timer.setInterval(2500)
         self._bg_update_timer.timeout.connect(self._maybe_start_background_update_check)
+
+        self._periodic_update_timer = QTimer(self)
+        self._periodic_update_timer.setSingleShot(False)
+        self._periodic_update_timer.setInterval(PERIODIC_UPDATE_CHECK_INTERVAL_MS)
+        self._periodic_update_timer.timeout.connect(self._maybe_start_background_update_check)
+
         if not self.plan.smoke_test:
             self._bg_update_timer.start()
+            self._periodic_update_timer.start()
 
     @property
     def workspace(self) -> Workspace:
@@ -962,8 +973,6 @@ class DashboardMainWindow(QMainWindow):
         if want_fast or paint_sig != self._last_widget_paint_sig:
             self._last_widget_paint_sig = paint_sig
             self._paint_active_widgets()
-        if self._active_feed_dialog is not None and self._active_feed_dialog.isVisible():
-            self._active_feed_dialog.refresh()
         work_ms = (time.perf_counter() - t0) * 1000.0
         if self.fps_overlay.isVisible():
             self.fps_overlay.record_frame(work_ms, now, idle=not want_fast)
@@ -1146,7 +1155,6 @@ class DashboardMainWindow(QMainWindow):
             record_status=self.controller.record_status,
             raw_record_status=self.controller.raw_record_status,
             control_status=self.controller.control_status,
-            feed_status=self.controller.feed_status,
             source_short=source_short,
             can_id=self._can_id,
             ui_rate=self.controller.settings.ui_rate,
@@ -2254,8 +2262,8 @@ class DashboardMainWindow(QMainWindow):
         *,
         qpa_platform: str | None = None,
     ) -> bool:
-        """Run a non-blocking startup update check when allowed by settings and session state."""
-        if self.closed or self._active_update_dialog is not None:
+        """Run a non-blocking startup or periodic update check when allowed."""
+        if self.closed or self._active_update_dialog is not None or self._bg_update_in_flight:
             return False
         s = self.controller.settings
         if not should_run_background_check(
@@ -2265,6 +2273,7 @@ class DashboardMainWindow(QMainWindow):
             qpa_platform=self._effective_qpa_platform(qpa_platform),
         ):
             return False
+        self._bg_update_in_flight = True
         channel = s.update_channel
         skipped = s.skipped_version
         cancel_ev = self._update_cancel_event
@@ -2272,6 +2281,7 @@ class DashboardMainWindow(QMainWindow):
         bridge = self._update_bridge
 
         def _worker() -> None:
+            result: UpdateCheckResult | None = None
             try:
                 client = client_factory()
                 result = client.check_for_updates(
@@ -2280,8 +2290,14 @@ class DashboardMainWindow(QMainWindow):
                     cancel_event=cancel_ev,
                 )
             except Exception:
-                return
-            if not cancel_ev.is_set() and result.should_notify:
+                result = None
+            finally:
+                if not cancel_ev.is_set():
+                    try:
+                        bridge.check_finished.emit(result)
+                    except RuntimeError:
+                        pass
+            if result is not None and not cancel_ev.is_set() and result.should_notify:
                 try:
                     bridge.update_found.emit(result)
                 except RuntimeError:
@@ -2289,13 +2305,29 @@ class DashboardMainWindow(QMainWindow):
 
         threading.Thread(
             target=_worker,
-            name="vq-startup-update-check",
+            name="vq-bg-update-check",
             daemon=True,
         ).start()
         return True
 
+    def _on_background_check_finished(self, result: object) -> None:
+        self._bg_update_in_flight = False
+        if self.closed or not isinstance(result, UpdateCheckResult):
+            return
+        s = self.controller.settings
+        if result.channel != s.update_channel:
+            return
+        if not result.update_available or result.latest is None:
+            if self._available_update is not None or self.toasts.has_toast(UPDATE_TOAST_KEY):
+                self._available_update = None
+                self._notified_update_key = None
+                self.toasts.dismiss(UPDATE_TOAST_KEY)
+                self._sync_menu_states(force=True)
+
     def _reconcile_available_update(self) -> None:
         if self._available_update is None:
+            self.toasts.dismiss(UPDATE_TOAST_KEY)
+            self._notified_update_key = None
             return
         latest = self._available_update.latest
         s = self.controller.settings
@@ -2306,6 +2338,8 @@ class DashboardMainWindow(QMainWindow):
             or (s.skipped_version and versions_equal(latest.version, s.skipped_version))
         ):
             self._available_update = None
+            self._notified_update_key = None
+            self.toasts.dismiss(UPDATE_TOAST_KEY)
 
     def _on_update_notification_clicked(self) -> None:
         if self.closed:
@@ -2335,10 +2369,25 @@ class DashboardMainWindow(QMainWindow):
         self._available_update = result
         self._sync_menu_states(force=True)
         ver = result.latest.version
-        self.toasts.push(f"Update v{ver} available \u00b7 Help -> Update Available (v{ver})...")
+        notify_key = (result.channel, ver)
+        if self._notified_update_key == notify_key:
+            return
+        self._notified_update_key = notify_key
+        self.toasts.push(
+            f"Update v{ver} available",
+            persistent=True,
+            toast_key=UPDATE_TOAST_KEY,
+            action_label="Review...",
+            on_action=self._on_update_notification_clicked,
+        )
+        menu_hint = (
+            f"{PRODUCT_NAME} -> Update Available (v{ver})..."
+            if sys.platform == "darwin"
+            else f"Help -> Update Available (v{ver})..."
+        )
         self.notifier.notify(
             f"{PRODUCT_NAME} v{ver} available",
-            f"Open Help -> Update Available (v{ver})... to review release notes and verify the download.",
+            f"Open {menu_hint} to review release notes and verify the download.",
             enabled=bool(self.controller.settings.agent.desktop_notifications),
             only_when_inactive=True,
             is_surface_visible=True,
@@ -2470,6 +2519,7 @@ class DashboardMainWindow(QMainWindow):
             on_request_quit=None,
             parent=self if parent is None else parent,
         )
+        self.toasts.dismiss(UPDATE_TOAST_KEY)
         self._active_update_dialog = dlg
         prefs_modified = False
         quit_requested = False
@@ -2706,12 +2756,6 @@ class DashboardMainWindow(QMainWindow):
             dlg.exec()
         finally:
             dlg.deleteLater()
-
-    def open_live_feed_dialog(self) -> None:
-        dlg = LiveFeedDialog(self.controller, parent=self)
-        self._active_feed_dialog = dlg
-        dlg.exec()
-        self._active_feed_dialog = None
 
     def open_protocol_info_dialog(self) -> None:
         dlg = ProtocolInfoDialog(
@@ -2995,9 +3039,15 @@ class DashboardMainWindow(QMainWindow):
         self._pump_timer.stop()
         self._paint_timer.stop()
         self._bg_update_timer.stop()
+        self._periodic_update_timer.stop()
+        self._bg_update_in_flight = False
         self._update_cancel_event.set()
         try:
             self._update_bridge.update_found.disconnect()
+        except (RuntimeError, TypeError):
+            pass
+        try:
+            self._update_bridge.check_finished.disconnect()
         except (RuntimeError, TypeError):
             pass
         self.notifier.shutdown()

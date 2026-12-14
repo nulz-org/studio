@@ -183,7 +183,10 @@ class UpdateDialog(QDialog):
         header_row.addWidget(self.channel_combo)
         root.addLayout(header_row)
 
-        self.auto_check_box = QCheckBox("Check for updates automatically on startup", self)
+        self.auto_check_box = QCheckBox(
+            "Check for updates automatically (on startup and every 30 min)",
+            self,
+        )
         self.auto_check_box.setChecked(self._auto_check_updates)
         self.auto_check_box.toggled.connect(self._on_auto_check_toggled)
         root.addWidget(self.auto_check_box)

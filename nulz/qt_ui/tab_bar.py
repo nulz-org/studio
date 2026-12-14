@@ -74,18 +74,23 @@ class _TabScrollArea(QScrollArea):
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setMinimumWidth(48)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(0)
         self.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         self.viewport().setStyleSheet("background: transparent;")
         self.horizontalScrollBar().rangeChanged.connect(lambda _a, _b: self.scroll_state_changed.emit())
         self.horizontalScrollBar().valueChanged.connect(lambda _v: self.scroll_state_changed.emit())
 
     def sizeHint(self) -> QSize:
-        return QSize(160, scaled_px(30))
+        w = self.widget()
+        content_w = w.minimumWidth() if w is not None else 0
+        if content_w <= 0 and w is not None:
+            content_w = w.sizeHint().width()
+        return QSize(max(0, content_w), scaled_px(30))
 
     def minimumSizeHint(self) -> QSize:
-        return QSize(48, scaled_px(24))
+        sh_w = self.sizeHint().width()
+        return QSize(min(48, sh_w), scaled_px(24))
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         hbar = self.horizontalScrollBar()
@@ -157,7 +162,6 @@ class WorkspaceTabBar(QFrame):
         self._tabs_box = QHBoxLayout(self._tabs_container)
         self._tabs_box.setContentsMargins(0, 0, 0, 0)
         self._tabs_box.setSpacing(2)
-        self._tabs_box.addStretch(1)
         self._tab_scroll.setWidget(self._tabs_container)
         self._layout.addWidget(self._tab_scroll, 1)
 
@@ -178,6 +182,15 @@ class WorkspaceTabBar(QFrame):
         self.new_tab_btn.setToolTip("New tab (Alt+T)")
         self.new_tab_btn.clicked.connect(self.new_tab_requested.emit)
         self._layout.addWidget(self.new_tab_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        # Expanding spacer keeps the '+' button directly next to the last tab while
+        # pushing HUD widgets (FPS pill) and right-hand dock tools to the far right.
+        self._layout.addStretch(0)
+
+        self._hud_box = QHBoxLayout()
+        self._hud_box.setContentsMargins(0, 0, 0, 0)
+        self._hud_box.setSpacing(4)
+        self._layout.addLayout(self._hud_box)
 
         self._tools_box = QHBoxLayout()
         self._tools_box.setContentsMargins(4, 0, 0, 0)
@@ -209,6 +222,24 @@ class WorkspaceTabBar(QFrame):
         if btn is not None:
             self._tab_scroll.ensureWidgetVisible(btn, 24, 0)
 
+    def _sync_tabs_width(self) -> None:
+        ordered = [self._buttons[t.id] for t in self._tabs if t.id in self._buttons]
+        spacing = max(0, self._tabs_box.spacing())
+        content_w = 0
+        for idx, btn in enumerate(ordered):
+            btn.ensurePolished()
+            w = btn.sizeHint().width()
+            content_w += max(0, w)
+            if idx > 0:
+                content_w += spacing
+        self._tabs_container.setFixedWidth(content_w)
+        self._tabs_box.invalidate()
+        self._tabs_box.activate()
+        self._tab_scroll.setMaximumWidth(content_w)
+        self._tab_scroll.updateGeometry()
+        self._layout.invalidate()
+        self._layout.activate()
+
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
         bar_h = scaled_px(30)
@@ -229,17 +260,13 @@ class WorkspaceTabBar(QFrame):
             btn.style().polish(btn)
             btn.updateGeometry()
             btn.adjustSize()
-        self._tabs_container.adjustSize()
+        self._sync_tabs_width()
         self._update_scroll_buttons()
         self._ensure_active_visible()
 
     def add_hud_widget(self, widget: QWidget) -> None:
         """Mount a compact non-overlapping HUD widget (e.g. FPS pill) before the right tool buttons."""
-        idx = self._layout.indexOf(self.new_tab_btn)
-        if idx < 0:
-            self._layout.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
-        else:
-            self._layout.insertWidget(idx, widget, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._hud_box.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
 
     def add_tool_button(self, widget: QWidget, *, prepend: bool = False) -> None:
         """Mount a right-aligned workspace tool button (e.g. ROM, Channels)."""
@@ -278,10 +305,10 @@ class WorkspaceTabBar(QFrame):
             )
             btn.installEventFilter(self)
             btn.setProperty("tab_id", tab.id)
+            btn.show()
             self._tabs_box.addWidget(btn)
             self._buttons[tab.id] = btn
-        self._tabs_box.addStretch(1)
-        self._tabs_container.adjustSize()
+        self._sync_tabs_width()
         self._update_scroll_buttons()
         self._ensure_active_visible()
 

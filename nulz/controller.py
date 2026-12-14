@@ -77,7 +77,6 @@ from tools.can_dashboard.events import (
 from tools.can_dashboard.inbox import (
     DEFAULT_DRAIN_LIMIT,
     Envelope,
-    FeedProgress,
     Inbox,
     Notice,
     Origin,
@@ -87,8 +86,6 @@ from tools.can_dashboard.inbox import (
     WriterReady,
     WriterSaved,
 )
-from tools.can_dashboard import live_feed
-from tools.can_dashboard.live_feed import LiveFeed, feed_channels
 from tools.can_dashboard.model import (
     BASE_TICK_SECONDS,
     DEFAULT_BITRATE,
@@ -112,11 +109,8 @@ from tools.can_dashboard.replay import (
     ReplayProgress,
 )
 from tools.can_dashboard.runtime import (
-    AsyncFeedWorker,
     AsyncMlgWriter,
     AsyncSettingsWriter,
-    FeedGate,
-    FeedPacket,
     MlgMarker,
     MlgRow,
     run_source_with_exit,
@@ -172,7 +166,6 @@ class DashboardController(
         reset_channel: bool = False,
         replay_speed: float = 1.0,
         replay_loop: bool = False,
-        publish_udp: tuple[str, int] | None = None,
         settings: dashboard_settings.Settings | None = None,
         settings_path: Path | None = None,
         inbox: Inbox | None = None,
@@ -180,8 +173,6 @@ class DashboardController(
         clock: Clock | None = None,
         log=None,
         thread_factory=threading.Thread,
-        feed_factory=None,
-        socket_factory=None,
         recorder_factory=TelemetryMlgRecorder,
         on_source_status: Callable[[str, str], None] | None = None,
         on_control_status: Callable[[str], None] | None = None,
@@ -190,7 +181,6 @@ class DashboardController(
         on_record_status: Callable[[str], None] | None = None,
         on_raw_record_status: Callable[[str], None] | None = None,
         on_record_state: Callable[[bool], None] | None = None,
-        on_feed_status: Callable[[str], None] | None = None,
         on_replay_bar: Callable[[], None] | None = None,
         on_replay_controls: Callable[[], None] | None = None,
         on_replay_note: Callable[[str], None] | None = None,
@@ -203,12 +193,9 @@ class DashboardController(
         self.reset_channel = reset_channel
         self.replay_speed = replay_speed
         self.replay_loop = replay_loop
-        self.feed_override = publish_udp
         self.clock: Clock = SystemClock() if clock is None else clock
         self.log = LOG if log is None else log
         self.thread_factory = thread_factory
-        self.feed_factory = feed_factory
-        self.socket_factory = socket_factory
         self.recorder_factory = recorder_factory
         self._on_source_status = on_source_status
         self._on_control_status = on_control_status
@@ -217,7 +204,6 @@ class DashboardController(
         self._on_record_status = on_record_status
         self._on_raw_record_status = on_raw_record_status
         self._on_record_state = on_record_state
-        self._on_feed_status = on_feed_status
         self._on_replay_bar = on_replay_bar
         self._on_replay_controls = on_replay_controls
         self._on_replay_note = on_replay_note
@@ -248,7 +234,6 @@ class DashboardController(
         if decoder_schema is not None:
             self.presentation = dashboard_presentation.build(decoder_schema)
             self.hero_catalog, self.hero_choices = hero_catalog(self.presentation)
-            self.feed_channels = feed_channels(decoder_schema)
             default_hero = self.presentation.default_hero
             self._mlg_bindings: tuple[FieldBinding, ...] = (
                 build_bindings(schema, watch_session=self.model.watch_session)
@@ -259,7 +244,6 @@ class DashboardController(
             self.presentation = None
             self.hero_catalog = {}
             self.hero_choices = ()
-            self.feed_channels = ()
             default_hero = ()
             self._mlg_bindings = ()
 
@@ -283,20 +267,8 @@ class DashboardController(
             self.settings = dashboard_settings.Settings()
         self._settings_writer: AsyncSettingsWriter | None = None
 
-        self.feed_settings = self._launch_feed_settings()
-        self._feed_id = 0
         self._verification_epoch = 0
         self._last_schema_verified = bool(getattr(self.model, "schema_verified", False))
-        self._feed_gate = GateHolder(
-            FeedGate(
-                feed_id=0,
-                generation=self.generation,
-                verification_epoch=0,
-                enabled=False,
-            )
-        )
-        self.feed: AsyncFeedWorker | LiveFeed | None = None
-        self.feed_status = "Feed: off"
 
         self.stop_event: threading.Event | None = None
         self.worker = None
@@ -396,14 +368,6 @@ class DashboardController(
         self.watch_request: WatchTx | None = None
         self.watch_echo_reported: str | None = None
         self._watch_generation_counter = 0
-
-    def _launch_feed_settings(self) -> dashboard_settings.FeedSettings:
-        """Stored feed settings with the command-line overrides of this run."""
-        feed = self.settings.feed
-        if self.feed_override is not None:
-            host, port = self.feed_override
-            feed = replace(feed, enabled=True, host=host, port=port)
-        return feed
 
     def _ensure_settings_writer(self) -> AsyncSettingsWriter:
         if self._settings_writer is None:
@@ -593,84 +557,10 @@ class DashboardController(
         if self._on_record_state is not None:
             self._on_record_state(self.recorder is not None)
 
-    def _set_feed_status(self, text: str) -> None:
-        self.feed_status = text
-        if self._on_feed_status is not None:
-            self._on_feed_status(text)
-
     def _set_replay_note(self, text: str) -> None:
         self.replay_note = text
         if self._on_replay_note is not None:
             self._on_replay_note(text)
-
-    def _publish_feed_gate(self, *, enabled: bool | None = None) -> None:
-        is_enabled = (
-            self.feed is not None and not self.closing
-            if enabled is None
-            else enabled
-        )
-        self._feed_gate.update(
-            FeedGate(
-                feed_id=self._feed_id,
-                generation=self.generation,
-                verification_epoch=self._verification_epoch,
-                enabled=is_enabled,
-            )
-        )
-
-    def _stop_current_feed(self) -> None:
-        current = self.feed
-        if current is None:
-            return
-        self.feed = None
-        self._publish_feed_gate(enabled=False)
-        if isinstance(current, AsyncFeedWorker):
-            current.request_stop()
-        else:
-            current.close()
-
-    def restart_feed(self) -> str:
-        self._stop_current_feed()
-        feed = self.feed_settings
-        if not feed.enabled:
-            self._set_feed_status("Feed: off")
-            return self.feed_status
-        self._feed_id += 1
-        if self.feed_factory is not None:
-            try:
-                self.feed = self.feed_factory(
-                    feed.host,
-                    feed.port,
-                    channels=self.feed_channels,
-                )
-            except OSError as error:
-                self._set_feed_status(f"Feed: {error}")
-                return self.feed_status
-            self._publish_feed_gate(enabled=True)
-            self._set_feed_status(f"Feed: {self.feed.status()}")
-            return self.feed_status
-        origin = Origin("feed", self._feed_id)
-        port = self.inbox.producer(origin)
-        self._pending_resources.add(origin)
-        self._publish_feed_gate(enabled=True)
-        self.feed = AsyncFeedWorker(
-            feed_id=self._feed_id,
-            host=feed.host,
-            port_number=feed.port,
-            port=port,
-            gate_holder=self._feed_gate,
-            clock=self.clock.monotonic,
-            socket_factory=self.socket_factory,
-        )
-        self._set_feed_status(f"Feed: udp {feed.host}:{feed.port}, 0 sent")
-        return self.feed_status
-
-    def apply_feed(self, feed: dashboard_settings.FeedSettings) -> OSError | None:
-        """Run the feed as configured and persist the choice."""
-        self.feed_settings = feed
-        error = self.store_settings(feed=feed)
-        self.restart_feed()
-        return error
 
     def apply_hero_keys(self, keys) -> OSError | None:
         normalized = dashboard_settings.normalize_hero(keys, self.hero_catalog)
@@ -945,7 +835,6 @@ class DashboardController(
         self.generation += 1
         self._verification_epoch += 1
         self._last_schema_verified = False
-        self._publish_feed_gate()
         if self.active_source_port is not None:
             self.active_source_port.seal_frames()
             self.active_source_port = None
@@ -2016,40 +1905,6 @@ class DashboardController(
                 )
             return
 
-        if resource == "feed":
-            active = origin.instance_id == self._feed_id and self.feed is not None
-            if isinstance(event, WriterReady):
-                return
-            if isinstance(event, FeedProgress):
-                if active and isinstance(self.feed, AsyncFeedWorker):
-                    host, port_num = self.feed.endpoint
-                    if event.errors:
-                        text = (
-                            f"Feed: udp {host}:{port_num}, {event.sent} sent, "
-                            f"{event.errors} errors"
-                        )
-                    else:
-                        text = f"Feed: udp {host}:{port_num}, {event.sent} sent"
-                    self._set_feed_status(text)
-            elif isinstance(event, WriterFailed):
-                if event.terminal:
-                    self._pending_resources.discard(origin)
-                    if active:
-                        self.feed = None
-                        self._publish_feed_gate(enabled=False)
-                        self._set_feed_status(f"Feed: {event.detail}")
-                self._emit_notice(
-                    origin_sequence=envelope.sequence,
-                    origin=origin,
-                    retired=not active,
-                    kind="feed",
-                    severity="error",
-                    detail=event.detail,
-                )
-            elif isinstance(event, WorkerExited):
-                self._pending_resources.discard(origin)
-            return
-
         if resource == "excerpt":
             if isinstance(event, WriterSaved):
                 self._pending_resources.discard(origin)
@@ -2099,29 +1954,6 @@ class DashboardController(
             elif isinstance(event, WorkerExited):
                 self._pending_resources.discard(origin)
 
-    def _offer_feed_snapshot(self) -> None:
-        feed = self.feed
-        if feed is None:
-            return
-        if isinstance(feed, AsyncFeedWorker):
-            if not getattr(self.model, "schema_verified", False):
-                return
-            values = live_feed.feed_values(self.model, self.feed_channels)
-            if not values:
-                return
-            datagram = live_feed.encode(values)
-            feed.try_offer(
-                FeedPacket(
-                    feed_id=feed.feed_id,
-                    generation=self.generation,
-                    verification_epoch=self._verification_epoch,
-                    datagram=datagram,
-                )
-            )
-            return
-        feed.publish(self.model)
-        self._set_feed_status(f"Feed: {feed.status()}")
-
     def pump_step(
         self,
         budget: PumpBudget | None = None,
@@ -2130,7 +1962,6 @@ class DashboardController(
         on_open_replay: Callable[[object], None] | None = None,
         on_record_snapshot: Callable[[FrameRecord, float], None] | None = None,
         on_advance_replay: Callable[[float], bool] | None = None,
-        on_publish_feed: Callable[[DashboardModel], None] | None = None,
         now: float | None = None,
         consume_notices: bool = True,
     ) -> PumpResult:
@@ -2330,7 +2161,6 @@ class DashboardController(
                 if verified_now != self._last_schema_verified:
                     self._last_schema_verified = verified_now
                     self._verification_epoch += 1
-                    self._publish_feed_gate()
                 if snapshot is not None:
                     new_snapshot = True
                     if (
@@ -2385,11 +2215,6 @@ class DashboardController(
             new_snapshot = snap or new_snapshot
             consumed_replay += stepped
             replay_more = more
-        if new_snapshot:
-            if on_publish_feed is not None:
-                on_publish_feed(self.model)
-            else:
-                self._offer_feed_snapshot()
         result = PumpResult(
             new_snapshot=new_snapshot,
             notices=self.drain_notices() if consume_notices else (),
@@ -2413,7 +2238,6 @@ class DashboardController(
         on_open_replay: Callable[[object], None] | None = None,
         on_record_snapshot: Callable[[FrameRecord, float], None] | None = None,
         on_advance_replay: Callable[[float], bool] | None = None,
-        on_publish_feed: Callable[[DashboardModel], None] | None = None,
         now: float | None = None,
         max_events: int = DEFAULT_DRAIN_LIMIT,
     ) -> bool:
@@ -2427,21 +2251,19 @@ class DashboardController(
             on_open_replay=on_open_replay,
             on_record_snapshot=on_record_snapshot,
             on_advance_replay=on_advance_replay,
-            on_publish_feed=on_publish_feed,
             now=now,
             consume_notices=False,
         )
         return result.new_snapshot
 
     def request_close(self) -> None:
-        """Idempotently request teardown of all active sources, writers, and feed."""
+        """Idempotently request teardown of all active sources and writers."""
         if self.closing:
             return
         self.closing = True
         self.stop_all_protocol_sessions()
         self.stop_all_external_sensors()
         self.stop_source()
-        self._stop_current_feed()
         if self._settings_writer is not None:
             self._settings_writer.request_close()
 

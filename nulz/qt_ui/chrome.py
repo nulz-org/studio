@@ -204,7 +204,6 @@ class ProtocolFooter(QFrame):
         record_status: str,
         raw_record_status: str,
         control_status: str,
-        feed_status: str,
         source_short: str = "CAN",
         can_id: int = 0x6F0,
         ui_rate: int = 20,
@@ -293,7 +292,7 @@ class ProtocolFooter(QFrame):
                 f"UI Refresh:   {ui_text}\n"
                 f"Counters:     {view.loss_text} ({health_summary})\n"
                 f"Control:      {control_status}\n"
-                f"Live Feed:    {feed_status} | {record_status}\n"
+                f"Recording:    {record_status}\n"
                 "(Click for Protocol & Schema Info)"
             )
         if self._expanded:
@@ -302,7 +301,6 @@ class ProtocolFooter(QFrame):
                 self._last_health_update_mono = now_mono
                 health_parts = [f"{k} {v}" for k, v in view.health.items()]
                 health_parts.append(f"ctrl {control_status}")
-                health_parts.append(f"feed {feed_status}")
                 health_parts.append(f"{record_status}")
                 health_txt = "  \u00b7  ".join(health_parts)
                 if health_txt != self._last_health_text:
@@ -311,17 +309,34 @@ class ProtocolFooter(QFrame):
 
 
 class ToastStack(QWidget):
-    """Non-blocking transient toast notification stack anchored to bottom-right."""
+    """Non-blocking toast notification stack anchored to bottom-right.
+
+    Transient toasts auto-dismiss after ``duration_ms``; ``persistent=True``
+    toasts stay visible until dismissed manually or via ``dismiss(toast_key)``.
+    """
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._interactive_count = 0
+        self._keyed_removers: dict[str, Callable[[], None]] = {}
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(6)
         self._layout.addStretch(1)
         self.hide()
+
+    def dismiss(self, toast_key: str) -> bool:
+        """Dismiss an active keyed toast if present."""
+        remover = self._keyed_removers.get(toast_key)
+        if remover is None:
+            return False
+        remover()
+        return True
+
+    def has_toast(self, toast_key: str) -> bool:
+        """Return whether a keyed toast is currently displayed."""
+        return toast_key in self._keyed_removers
 
     def push(
         self,
@@ -330,20 +345,29 @@ class ToastStack(QWidget):
         duration_ms: int = 3200,
         action_label: str | None = None,
         on_action: Callable[[], None] | None = None,
+        persistent: bool = False,
+        toast_key: str | None = None,
     ) -> None:
+        if toast_key:
+            self.dismiss(toast_key)
+
         frame = QFrame(self)
         frame.setObjectName("ToastItem")
+        if toast_key:
+            frame.setProperty("toast_key", toast_key)
         frame.setMinimumHeight(28)
         frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         box = QHBoxLayout(frame)
-        box.setContentsMargins(10, 5, 10, 5)
+        box.setContentsMargins(10, 5, 8 if persistent else 10, 5)
         box.setSpacing(8)
         lbl = QLabel(message, frame)
+        lbl.setTextFormat(Qt.TextFormat.PlainText)
         lbl.setWordWrap(True)
         lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         box.addWidget(lbl, 1)
 
-        interactive = bool(action_label and on_action is not None)
+        has_action = bool(action_label and on_action is not None)
+        interactive = has_action or bool(persistent)
         removed = False
 
         def _remove() -> None:
@@ -351,6 +375,8 @@ class ToastStack(QWidget):
             if removed:
                 return
             removed = True
+            if toast_key and self._keyed_removers.get(toast_key) is _remove:
+                self._keyed_removers.pop(toast_key, None)
             if interactive:
                 self._interactive_count = max(0, self._interactive_count - 1)
                 if self._interactive_count == 0:
@@ -363,9 +389,14 @@ class ToastStack(QWidget):
             else:
                 self.reposition()
 
-        if interactive and on_action is not None:
+        if toast_key:
+            self._keyed_removers[toast_key] = _remove
+
+        if interactive:
             self._interactive_count += 1
             self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+
+        if has_action and on_action is not None:
             btn = QPushButton(action_label or "", frame)
             btn.setObjectName("ToastActionBtn")
             btn.setFixedHeight(22)
@@ -379,22 +410,33 @@ class ToastStack(QWidget):
             btn.clicked.connect(_trigger)
             box.addWidget(btn)
 
+        if persistent:
+            close_btn = QToolButton(frame)
+            close_btn.setObjectName("ToastCloseBtn")
+            close_btn.setText("\u00d7")
+            close_btn.setToolTip("Dismiss")
+            close_btn.setFixedSize(20, 20)
+            close_btn.clicked.connect(_remove)
+            box.addWidget(close_btn)
+
         self._layout.addWidget(frame)
         parent = self.parentWidget()
-        stack_w = min(360, max(240, parent.width() // 3)) if parent is not None else 360
-        avail_w = max(140, stack_w - (96 if interactive else 28))
+        stack_w = min(380, max(260, parent.width() // 3)) if parent is not None else 360
+        extra_w = (96 if has_action else 0) + (28 if persistent else 0)
+        avail_w = max(140, stack_w - max(28, extra_w + 24))
         text_h = lbl.heightForWidth(avail_w)
         if text_h > 0:
             frame.setMinimumHeight(max(30, text_h + 14))
         self.show()
         self.reposition()
-        QTimer.singleShot(max(duration_ms, 5000 if interactive else duration_ms), _remove)
+        if not persistent:
+            QTimer.singleShot(max(duration_ms, 5000 if has_action else duration_ms), _remove)
 
     def reposition(self) -> None:
         parent = self.parentWidget()
         if parent is None:
             return
-        width = min(360, max(240, parent.width() // 3))
+        width = min(380, max(260, parent.width() // 3))
         self.setFixedWidth(width)
         self._layout.activate()
         hint_h = self._layout.totalHeightForWidth(width)

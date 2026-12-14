@@ -124,7 +124,6 @@ class ProtocolInfoDialog(QDialog):
                 f"malformed {stats.malformed_frames} · errors {stats.error_frames} · drops {ctrl.source_drops}",
             ),
             ("Last control status", ctrl.control_status),
-            ("RomRaider live feed", ctrl.feed_status),
         ]
         self.table.setRowCount(len(rows))
         for idx, (label, value) in enumerate(rows):

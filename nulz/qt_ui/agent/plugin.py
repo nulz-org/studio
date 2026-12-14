@@ -152,7 +152,8 @@ class AgentWorkbenchPlugin:
     def _build_menu_contribution(self) -> MenuContribution:
         return MenuContribution(
             menu_id=AGENT_MENU_ID,
-            title="&Agent",
+            title="AI Agent",
+            parent_menu="tools",
             order=60,
             items=(
                 MenuItemSpec(

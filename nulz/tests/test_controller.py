@@ -148,7 +148,6 @@ class ControllerTransportAndPageTest(unittest.TestCase):
         self.assertEqual(ctrl.watch_echo(clock.monotonic()), "waiting")
 
         recorded = []
-        published = []
         for tick in range(1, 32):
             now = clock.advance(model.BASE_TICK_SECONDS)
             sources._demo_control(
@@ -158,11 +157,9 @@ class ControllerTransportAndPageTest(unittest.TestCase):
                 emit(frame)
             ctrl.pump(
                 on_record_snapshot=lambda frame, ts: recorded.append((frame, ts)),
-                on_publish_feed=published.append,
             )
 
         self.assertGreater(len(recorded), 0)
-        self.assertGreater(len(published), 0)
         self.assertEqual(ctrl.watch_echo(deadline + 1.0), "confirmed")
         ctrl.report_watch_echo(deadline + 1.0)
         self.assertEqual(
@@ -510,48 +507,6 @@ class ControllerSessionsAndSnapshotTest(unittest.TestCase):
             self.assertIn("raw destination unavailable", ctrl.record_status)
             self.assertTrue(ctrl.close())
 
-    def test_feed_override_runs_without_persisting_and_closes_on_controller_close(self):
-        with tempfile.TemporaryDirectory() as directory:
-            settings_path = Path(directory) / "settings.json"
-            fake_feeds = []
-
-            class FakeFeed:
-                def __init__(self, host, port, *, channels):
-                    self.endpoint = (host, port)
-                    self.channels = channels
-                    self.closed = False
-                    self.published = 0
-                    fake_feeds.append(self)
-
-                def status(self):
-                    return f"udp {self.endpoint[0]}:{self.endpoint[1]}, {self.published} sent"
-
-                def publish(self, _model):
-                    self.published += 1
-
-                def close(self):
-                    self.closed = True
-
-            ctrl = dashboard_controller.DashboardController(
-                publish_udp=("127.0.0.1", 5001),
-                settings_path=settings_path,
-                feed_factory=FakeFeed,
-            )
-            ctrl.restart_feed()
-            self.assertEqual(len(fake_feeds), 1)
-            self.assertEqual(fake_feeds[0].endpoint, ("127.0.0.1", 5001))
-            self.assertFalse(ctrl.settings.feed.enabled)
-
-            theme, err = ctrl.toggle_theme()
-            self.assertEqual(theme, "day")
-            self.assertIsNone(err)
-            self.assertIs(ctrl.feed, fake_feeds[0])
-            self.assertFalse(ctrl.settings.feed.enabled)
-
-            ctrl.close()
-            self.assertTrue(fake_feeds[0].closed)
-            self.assertIsNone(ctrl.feed)
-
     def test_headless_modules_import_without_tkinter(self):
         code = """
 import importlib.abc
@@ -757,77 +712,6 @@ class AsyncRuntimeAndTeardownTest(unittest.TestCase):
             self.assertIn("recording second.mlg", ctrl.record_status)
             self.assertTrue(ctrl.close())
 
-    def test_async_feed_worker_gate_rejection_error_episodes_and_close(self):
-        clock = FakeClock(monotonic=40.0)
-        sent_packets = []
-        fail_state = {"fail": False}
-        closed_flag = {"closed": False}
-
-        class FakeUdpSocket:
-            def sendto(self, data, addr):
-                if fail_state["fail"]:
-                    raise OSError("network unreachable")
-                sent_packets.append((data, addr))
-                return len(data)
-
-            def close(self):
-                closed_flag["closed"] = True
-
-        ctrl = dashboard_controller.DashboardController(
-            clock=clock,
-            publish_udp=("127.0.0.1", 5055),
-            socket_factory=lambda _h, _p: FakeUdpSocket(),
-        )
-        ctrl.restart_feed()
-        worker = ctrl.feed
-        self.assertIsNotNone(worker)
-
-        # Feed publishes verified snapshots through the async worker.
-        gen = DemoGenerator()
-        port = ctrl.inbox.producer(Origin("source", 1, generation=ctrl.generation))
-        for frame in gen.stock_context(7) + gen.group(7):
-            port.post(frame)
-        self.assertTrue(ctrl.pump(now=40.07))
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and "1 sent" not in ctrl.feed_status:
-            ctrl.pump(now=40.05)
-            time.sleep(0.005)
-        self.assertIn("1 sent", ctrl.feed_status)
-        self.assertEqual(len(sent_packets), 1)
-
-        # A packet carrying a stale verification epoch is rejected by FeedGate before sendto.
-        worker.try_offer(
-            dashboard_controller.FeedPacket(
-                feed_id=worker.feed_id,
-                generation=ctrl.generation,
-                verification_epoch=ctrl._verification_epoch + 99,
-                datagram=b"stale",
-            )
-        )
-        time.sleep(0.03)
-        self.assertEqual(len(sent_packets), 1)
-
-        # Repeated send errors emit one WriterFailed notice per error episode.
-        fail_state["fail"] = True
-        for tick in (9, 14):
-            for frame in gen.group(tick):
-                port.post(frame)
-            ctrl.pump(now=40.0 + tick * 0.01)
-            time.sleep(0.02)
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and "2 errors" not in ctrl.feed_status:
-            ctrl.pump(now=40.2)
-            time.sleep(0.005)
-        feed_notices = [n for n in ctrl.drain_notices() if n.kind == "feed"]
-        self.assertEqual(len(feed_notices), 1)
-        self.assertIn("network unreachable", feed_notices[0].detail)
-
-        # Closing stops the worker and closes the socket on the worker thread.
-        self.assertTrue(ctrl.close())
-        self.assertTrue(worker.done.is_set())
-        self.assertTrue(closed_flag["closed"])
-        self.assertTrue(ctrl.close_ready)
-
     def test_async_settings_error_callback_and_close_ready_waits_for_all_resources(self):
         clock = FakeClock(monotonic=60.0)
         settings_errors = []
@@ -977,34 +861,14 @@ class BudgetedReplayAndSeekTokenTest(unittest.TestCase):
                 for i in range(51)
             ]
             # Include a valid telemetry group inside the warmup window to verify
-            # warmup never leaks into feed or recording.
+            # warmup never leaks into recording.
             gen = DemoGenerator()
             for frame in gen.stock_context(4) + gen.group(4):
                 entries.append((4.4, frame.arbitration_id, frame.data))
             entries.sort(key=lambda item: item[0])
             trace = self._write_trace(root / "long.trc", entries)
 
-            published_feed = []
-
-            class SpyFeed:
-                def __init__(self, host, port, *, channels):
-                    self.endpoint = (host, port)
-
-                def status(self):
-                    return "spy"
-
-                def publish(self, _model):
-                    published_feed.append(True)
-
-                def close(self):
-                    pass
-
-            ctrl = dashboard_controller.DashboardController(
-                clock=clock,
-                publish_udp=("127.0.0.1", 5099),
-                feed_factory=SpyFeed,
-            )
-            ctrl.restart_feed()
+            ctrl = dashboard_controller.DashboardController(clock=clock)
             timeline = replay.load_timeline(trace, ctrl.model.can_id)
             ctrl.open_replay(timeline)
             ctrl.toggle_play()  # Pause at 0.0
@@ -1049,8 +913,6 @@ class BudgetedReplayAndSeekTokenTest(unittest.TestCase):
             self.assertEqual(ctrl.model.vehicle_speed_kmh, 45.0)
             # Hero history was cleared atomically on seek commit.
             self.assertTrue(all(len(h) == 0 for h in ctrl.hero_history.values()))
-            # Warmup emitted zero feed publications.
-            self.assertEqual(published_feed, [])
             # Now IN/OUT work again against the committed cursor.
             self.assertTrue(ctrl.toggle_loop_in())
             self.assertEqual(ctrl.player.loop_in, 4.5)

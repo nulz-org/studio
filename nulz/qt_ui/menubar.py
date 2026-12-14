@@ -17,6 +17,25 @@ if TYPE_CHECKING:
     from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
 
 
+def _populate_contribution_menu(
+    window: DashboardMainWindow,
+    menu: QMenu,
+    contrib: MenuContribution,
+) -> None:
+    for item in contrib.items:
+        if item.separator_before:
+            menu.addSeparator()
+        action = QAction(item.label, window)
+        if item.shortcut:
+            action.setShortcut(QKeySequence(item.shortcut))
+        action.setCheckable(item.checkable)
+        action.setProperty("action_id", item.action_id or item.item_id)
+        if item.handler is not None:
+            action.triggered.connect(lambda _checked=False, fn=item.handler: fn())
+        menu.addAction(action)
+        window._menu_actions[item.action_id or item.item_id] = action
+
+
 def build_menubar(window: DashboardMainWindow) -> None:
     """Populate ``window.menuBar()`` with core and extension menus."""
     mb = window.menuBar()
@@ -45,6 +64,13 @@ def build_menubar(window: DashboardMainWindow) -> None:
         window._menu_actions[key] = action
         return action
 
+    all_contribs = window.menu_registry.menus()
+    top_contribs = [c for c in all_contribs if not c.parent_menu]
+    nested_by_parent: dict[str, list[MenuContribution]] = {}
+    for contrib in all_contribs:
+        if contrib.parent_menu:
+            nested_by_parent.setdefault(contrib.parent_menu.strip().lower(), []).append(contrib)
+
     # File
     file_menu = mb.addMenu("&File")
     _act(file_menu, "file.open", "Open Recording...", window.open_replay_file_dialog, shortcut="Ctrl+O")
@@ -64,7 +90,14 @@ def build_menubar(window: DashboardMainWindow) -> None:
         lambda: window.restore_default_workspace(confirm=True),
     )
     if sys.platform == "darwin":
-        # On macOS, Settings lives exclusively in the native application menu (Cmd+,).
+        # On macOS, About, Settings (Cmd+,), and Check for Updates live in the native app menu.
+        _act(
+            file_menu,
+            "app.about",
+            f"About {PRODUCT_NAME}",
+            window.open_about_dialog,
+            menu_role=QAction.MenuRole.AboutRole,
+        )
         _act(
             file_menu,
             "app.settings",
@@ -72,6 +105,13 @@ def build_menubar(window: DashboardMainWindow) -> None:
             window.open_settings_dialog,
             shortcut="Ctrl+,",
             menu_role=QAction.MenuRole.PreferencesRole,
+        )
+        _act(
+            file_menu,
+            "app.check_updates",
+            "Check for Updates...",
+            window.open_update_dialog,
+            menu_role=QAction.MenuRole.ApplicationSpecificRole,
         )
     else:
         file_menu.addSeparator()
@@ -86,61 +126,54 @@ def build_menubar(window: DashboardMainWindow) -> None:
     file_menu.addSeparator()
     _act(file_menu, "file.quit", "Quit", window.close, shortcut="Ctrl+Q")
 
-    # Connection
-    conn_menu = mb.addMenu("&Connection")
-    _act(conn_menu, "conn.connect", "Connect", window.toggle_connect, shortcut="F5")
-    _act(conn_menu, "conn.stream", "Start Stream", window.toggle_stream, shortcut="F6")
-    conn_menu.addSeparator()
+    # ECU (Connection, Recording, Replay)
+    ecu_menu = mb.addMenu("&ECU")
+    _act(ecu_menu, "conn.connect", "Connect", window.toggle_connect, shortcut="F5")
+    _act(ecu_menu, "conn.stream", "Start Stream", window.toggle_stream, shortcut="F6")
+    adapter_menu = ecu_menu.addMenu("Adapter && Mode")
     _act(
-        conn_menu,
+        adapter_menu,
         "conn.iface.usbbus1",
         "Interface: PCAN_USBBUS1",
         lambda: window.set_interface_channel("PCAN_USBBUS1"),
         checkable=True,
     )
     _act(
-        conn_menu,
+        adapter_menu,
         "conn.iface.usbbus2",
         "Interface: PCAN_USBBUS2",
         lambda: window.set_interface_channel("PCAN_USBBUS2"),
         checkable=True,
     )
-    conn_menu.addSeparator()
-    _act(conn_menu, "conn.ack", "ACK \u00b7 Active Acknowledgement", window.toggle_ack, checkable=True)
-    _act(conn_menu, "conn.demo", "DEMO \u00b7 Deterministic Source", window.toggle_demo, checkable=True)
-    _act(conn_menu, "conn.auto", "AUTO \u00b7 ECU EEPROM Autostart", window.controller.toggle_autostart, checkable=True)
+    adapter_menu.addSeparator()
+    _act(adapter_menu, "conn.ack", "ACK \u00b7 Active Acknowledgement", window.toggle_ack, checkable=True)
+    _act(adapter_menu, "conn.demo", "DEMO \u00b7 Deterministic Source", window.toggle_demo, checkable=True)
+    _act(adapter_menu, "conn.auto", "AUTO \u00b7 ECU EEPROM Autostart", window.controller.toggle_autostart, checkable=True)
+    ecu_menu.addSeparator()
+    _act(ecu_menu, "rec.toggle", "Start Recording", window.toggle_record, shortcut="F9")
+    _act(ecu_menu, "rec.csv", "Record CSV Log...", window.start_csv_recording_dialog)
+    _act(ecu_menu, "rec.mark", "Set Manual Marker (M)", window.mark_now)
+    _act(ecu_menu, "rec.trc", "Pair Raw CAN Trace (TRC)", window.toggle_record_trc, checkable=True)
+    ecu_menu.addSeparator()
+    replay_menu = ecu_menu.addMenu("Replay")
+    _act(replay_menu, "rec.replay", "Switch to Replay Mode", window.toggle_replay_mode, shortcut="Alt+R")
+    _act(replay_menu, "rec.play", "Play Playback (Space)", window.controller.toggle_play)
+    _act(replay_menu, "rec.loop", "Loop Region", window.controller.toggle_loop, checkable=True)
+    _act(replay_menu, "rec.in", "Set IN Point (I)", window.controller.toggle_loop_in)
+    _act(replay_menu, "rec.out", "Set OUT Point (O)", window.controller.toggle_loop_out)
+    _act(ecu_menu, "rec.events", "Recorded Events...", window.open_events_dialog)
 
-    # Recording
-    rec_menu = mb.addMenu("&Recording")
-    _act(rec_menu, "rec.toggle", "Start Recording", window.toggle_record, shortcut="F9")
-    _act(rec_menu, "rec.csv", "Record CSV Log...", window.start_csv_recording_dialog)
-    _act(rec_menu, "rec.mark", "Set Manual Marker (M)", window.mark_now)
-    _act(rec_menu, "rec.trc", "Pair Raw CAN Trace (TRC)", window.toggle_record_trc, checkable=True)
-    rec_menu.addSeparator()
-    _act(rec_menu, "rec.replay", "Switch to Replay Mode", window.toggle_replay_mode, shortcut="Alt+R")
-    _act(rec_menu, "rec.play", "Play Playback (Space)", window.controller.toggle_play)
-    _act(rec_menu, "rec.loop", "Loop Region", window.controller.toggle_loop, checkable=True)
-    _act(rec_menu, "rec.in", "Set IN Point (I)", window.controller.toggle_loop_in)
-    _act(rec_menu, "rec.out", "Set OUT Point (O)", window.controller.toggle_loop_out)
-    rec_menu.addSeparator()
-    _act(rec_menu, "rec.events", "Recorded Events...", window.open_events_dialog)
-
-    # Channels
-    ch_menu = mb.addMenu("C&hannels")
-    _act(ch_menu, "ch.catalog", "Channel Catalog", window.toggle_channel_catalog, shortcut="Ctrl+K", checkable=True)
-    _act(ch_menu, "ch.virtuals", "Virtual Parameters (fx)...", window.open_virtuals_dialog, shortcut="Alt+V")
-    _act(ch_menu, "ch.dynpage", "ECU Dynamic Page...", window.open_dynamic_page_dialog, shortcut="Alt+P")
-    ch_menu.addSeparator()
-    _act(ch_menu, "ch.colors", "Channel Colors...", window.open_colors_dialog)
-
-    # Extension menu contributions (e.g. ROM menu).
-    for contrib in window.menu_registry.menus():
+    # Top-level extension menu contributions (e.g. ROM menu).
+    for contrib in top_contribs:
         mount_menu_contribution(window, contrib)
 
     # View
     view_menu = mb.addMenu("&View")
     _act(view_menu, "view.add_widget", "Add Widget...", lambda: window.open_widget_editor(None), shortcut="Alt+A")
     _act(view_menu, "view.new_tab", "New Tab...", window.new_tab, shortcut="Alt+T")
+    view_menu.addSeparator()
+    _act(view_menu, "ch.catalog", "Channel Catalog", window.toggle_channel_catalog, shortcut="Ctrl+K", checkable=True)
+    _act(view_menu, "ch.colors", "Channel Colors...", window.open_colors_dialog)
     view_menu.addSeparator()
     _act(view_menu, "view.theme", "Toggle Dark / Daylight Theme", window.toggle_theme)
     units_menu = view_menu.addMenu("Display Units")
@@ -153,47 +186,58 @@ def build_menubar(window: DashboardMainWindow) -> None:
     tools_menu = mb.addMenu("&Tools")
     _act(tools_menu, "tools.dtc_manager", "DTC Manager...", window.open_dtc_manager_dialog)
     _act(tools_menu, "tools.ecu_tools", "ECU Tools && Learning Table View...", window.open_ecu_tools_dialog)
+    _act(tools_menu, "ch.virtuals", "Virtual Parameters (fx)...", window.open_virtuals_dialog, shortcut="Alt+V")
+    _act(tools_menu, "ch.dynpage", "ECU Dynamic Watch...", window.open_dynamic_page_dialog, shortcut="Alt+P")
+    tools_contribs = nested_by_parent.pop("tools", [])
+    if tools_contribs:
+        tools_menu.addSeparator()
+        for contrib in tools_contribs:
+            mount_menu_contribution(window, contrib, parent=tools_menu)
     tools_menu.addSeparator()
-    _act(tools_menu, "tools.feed", "RomRaider Live Feed...", window.open_live_feed_dialog, checkable=True)
-    _act(tools_menu, "tools.events", "Recorded Events...", window.open_events_dialog)
-    tools_menu.addSeparator()
-    _act(tools_menu, "tools.protocol", "Protocol & Schema Info...", window.open_protocol_info_dialog)
+    _act(tools_menu, "tools.protocol", "Protocol && Schema Info...", window.open_protocol_info_dialog)
 
-    # Help (on macOS, AboutRole moves automatically into the native Application menu).
-    help_menu = mb.addMenu("&Help")
-    _act(
-        help_menu,
-        "app.check_updates",
-        "Check for Updates...",
-        window.open_update_dialog,
-        menu_role=QAction.MenuRole.NoRole,
-    )
-    help_menu.addSeparator()
-    _act(
-        help_menu,
-        "app.about",
-        f"About {PRODUCT_NAME}",
-        window.open_about_dialog,
-        menu_role=QAction.MenuRole.AboutRole,
-    )
+    # Mount any nested contributions targeting other known core menus.
+    core_menus = {
+        "file": file_menu,
+        "ecu": ecu_menu,
+        "view": view_menu,
+        "tools": tools_menu,
+    }
+    for parent_key, contribs in nested_by_parent.items():
+        target = core_menus.get(parent_key)
+        for contrib in contribs:
+            mount_menu_contribution(window, contrib, parent=target)
+
+    # Help (Windows / Linux only; on macOS both About and Check for Updates live in the native app menu).
+    if sys.platform != "darwin":
+        help_menu = mb.addMenu("&Help")
+        _act(
+            help_menu,
+            "app.check_updates",
+            "Check for Updates...",
+            window.open_update_dialog,
+            menu_role=QAction.MenuRole.NoRole,
+        )
+        help_menu.addSeparator()
+        _act(
+            help_menu,
+            "app.about",
+            f"About {PRODUCT_NAME}",
+            window.open_about_dialog,
+            menu_role=QAction.MenuRole.AboutRole,
+        )
     window._last_menu_sync_sig = None  # type: ignore[attr-defined]
 
 
-def mount_menu_contribution(window: DashboardMainWindow, contrib: MenuContribution) -> None:
-    menu = window.menuBar().addMenu(contrib.title)
+def mount_menu_contribution(
+    window: DashboardMainWindow,
+    contrib: MenuContribution,
+    *,
+    parent: QMenu | None = None,
+) -> None:
+    menu = parent.addMenu(contrib.title) if parent is not None else window.menuBar().addMenu(contrib.title)
     window._extension_menus.append(menu)
-    for item in contrib.items:
-        if item.separator_before:
-            menu.addSeparator()
-        action = QAction(item.label, window)
-        if item.shortcut:
-            action.setShortcut(QKeySequence(item.shortcut))
-        action.setCheckable(item.checkable)
-        action.setProperty("action_id", item.action_id or item.item_id)
-        if item.handler is not None:
-            action.triggered.connect(lambda _checked=False, fn=item.handler: fn())
-        menu.addAction(action)
-        window._menu_actions[item.action_id or item.item_id] = action
+    _populate_contribution_menu(window, menu, contrib)
 
 
 def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> None:
@@ -205,7 +249,6 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
     playing = bool(in_replay and window.controller.player.playing)
     loop_on = bool(in_replay and window.controller.player.loop)
     watch_label = window.controller.watch_metric("watch_status") or "OFF"
-    feed_on = bool(window.controller.feed_settings.enabled)
     last_rec = getattr(window, "_last_recording_path", None)
     now_mono = time.monotonic()
     cached_rec = getattr(window, "_last_rec_exists_cache", None)
@@ -250,7 +293,6 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         playing,
         loop_on,
         watch_label,
-        feed_on,
         last_rec_key,
         window._channel,
         window._ack,
@@ -326,11 +368,6 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
     cur_units = window.controller.settings.unit_system
     _set_chk("view.units.metric", cur_units == "metric")
     _set_chk("view.units.imperial", cur_units == "imperial")
-    _set_chk("tools.feed", feed_on)
-    _set_txt(
-        "tools.feed",
-        "RomRaider Live Feed (Active)..." if feed_on else "RomRaider Live Feed...",
-    )
     _set_txt(
         "app.check_updates",
         f"Update Available (v{avail_ver})..." if avail_ver else "Check for Updates...",

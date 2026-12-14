@@ -15,11 +15,11 @@ from tools.can_dashboard.replay import ReplayLoaded, ReplayProgress
 from tools.can_dashboard.sources import ControlStatus, EcuIdentity, SourceStatus
 from tools.can_dashboard.transport.external_sensors import ExternalSensorSample
 
-Resource = Literal["source", "mlg", "trc", "feed", "excerpt", "settings", "external", "protocol"]
+Resource = Literal["source", "mlg", "trc", "excerpt", "settings", "external", "protocol"]
 Offer = Literal["accepted", "frame_limit", "sealed"]
 PullKind = Literal["item", "empty", "busy"]
 WriterStage = Literal["open", "append", "backlog", "finalize", "publish", "close", "send"]
-NoticeKind = Literal["source", "control", "recording", "feed", "export", "settings", "application"]
+NoticeKind = Literal["source", "control", "recording", "export", "settings", "application"]
 NoticeSeverity = Literal["info", "warning", "error"]
 
 DEFAULT_FRAME_LIMIT = 20_000
@@ -56,14 +56,6 @@ class WriterFailed:
     terminal: bool = True
 
 
-@dataclass(frozen=True, slots=True)
-class FeedProgress:
-    sent: int
-    errors: int
-    replaced: int
-    last_error: str | None = None
-
-
 InboxEvent = (
     FrameRecord
     | ExternalSensorSample
@@ -77,7 +69,6 @@ InboxEvent = (
     | WriterReady
     | WriterSaved
     | WriterFailed
-    | FeedProgress
 )
 
 
@@ -171,7 +162,7 @@ class Inbox:
 
     Only FrameRecord traffic is bounded by ``frame_limit`` or blocked by
     ``ProducerPort.seal_frames()``. Status, control, identity, replay-load,
-    writer, feed, and exit events are always admitted in strict FIFO order.
+    writer and exit events are always admitted in strict FIFO order.
     """
 
     def __init__(

@@ -1,11 +1,10 @@
-"""Asynchronous background workers for MLG recording, UDP feed, excerpt export, and settings."""
+"""Asynchronous background workers for MLG recording, excerpt export, and settings."""
 
 from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-import socket
 import threading
 import time
 from typing import Callable, Literal
@@ -13,7 +12,6 @@ from typing import Callable, Literal
 from tools.can_dashboard import excerpt as replay_excerpt
 from tools.can_dashboard import settings as dashboard_settings
 from tools.can_dashboard.inbox import (
-    FeedProgress,
     ProducerPort,
     WorkerExited,
     WriterFailed,
@@ -21,7 +19,6 @@ from tools.can_dashboard.inbox import (
     WriterSaved,
 )
 from tools.can_dashboard.recording import FieldBinding, TelemetryMlgRecorder
-from tools.can_dashboard.sources import GateHolder
 
 TryOffer = Literal["accepted", "busy", "full", "closed"]
 DEFAULT_MLG_BACKLOG = 16_384
@@ -39,22 +36,6 @@ class MlgMarker:
     recording_id: int
     elapsed: float
     message: str
-
-
-@dataclass(frozen=True, slots=True)
-class FeedPacket:
-    feed_id: int
-    generation: int
-    verification_epoch: int
-    datagram: bytes
-
-
-@dataclass(frozen=True, slots=True)
-class FeedGate:
-    feed_id: int
-    generation: int
-    verification_epoch: int
-    enabled: bool = True
 
 
 class AsyncMlgWriter:
@@ -269,159 +250,6 @@ class AsyncMlgWriter:
         finally:
             with self._lock:
                 self._closed = True
-            self.done.set()
-
-
-class AsyncFeedWorker:
-    """Background UDP live-feed worker with a single-slot newest-value mailbox."""
-
-    def __init__(
-        self,
-        *,
-        feed_id: int,
-        host: str,
-        port_number: int,
-        port: ProducerPort,
-        gate_holder: GateHolder,
-        clock: Callable[[], float] = time.monotonic,
-        socket_factory=None,
-    ) -> None:
-        self.feed_id = feed_id
-        self.endpoint = (host, int(port_number))
-        self.port = port
-        self.gate_holder = gate_holder
-        self._clock = clock
-        self._socket_factory = socket_factory
-
-        self._lock = threading.Lock()
-        self._wakeup = threading.Condition(self._lock)
-        self._pending: FeedPacket | None = None
-        self._stop = False
-        self._closed = False
-        self._sent = 0
-        self._errors = 0
-        self._replaced = 0
-        self._last_error: str | None = None
-        self.done = threading.Event()
-
-        self.thread = threading.Thread(
-            target=self._run,
-            name=f"udp-feed-{feed_id}",
-            daemon=True,
-        )
-        self.thread.start()
-
-    def try_offer(self, packet: FeedPacket) -> TryOffer:
-        if not self._lock.acquire(blocking=False):
-            return "busy"
-        try:
-            if self._closed or self._stop:
-                return "closed"
-            if self._pending is not None:
-                self._replaced += 1
-            self._pending = packet
-            self._wakeup.notify()
-            return "accepted"
-        finally:
-            self._lock.release()
-
-    def request_stop(self) -> None:
-        with self._lock:
-            self._stop = True
-            self._pending = None
-            self._wakeup.notify()
-
-    def _open_socket(self):
-        if self._socket_factory is not None:
-            return self._socket_factory(self.endpoint[0], self.endpoint[1])
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setblocking(False)
-        return sock
-
-    def _run(self) -> None:
-        sock = None
-        try:
-            sock = self._open_socket()
-            self.port.post(WriterReady(None))
-            in_error_episode = False
-            while True:
-                with self._lock:
-                    while self._pending is None and not self._stop:
-                        self._wakeup.wait(timeout=0.1)
-                    if self._stop:
-                        self._closed = True
-                        break
-                    packet = self._pending
-                    self._pending = None
-                    replaced = self._replaced
-                gate: FeedGate = self.gate_holder.value
-                if (
-                    not gate.enabled
-                    or gate.feed_id != packet.feed_id
-                    or gate.generation != packet.generation
-                    or gate.verification_epoch != packet.verification_epoch
-                ):
-                    continue
-                try:
-                    sock.sendto(packet.datagram, self.endpoint)
-                except OSError as error:
-                    self._errors += 1
-                    self._last_error = str(error)
-                    if not in_error_episode:
-                        in_error_episode = True
-                        self.port.post(
-                            WriterFailed(
-                                stage="send",
-                                detail=str(error),
-                                terminal=False,
-                            )
-                        )
-                    self.port.post(
-                        FeedProgress(
-                            sent=self._sent,
-                            errors=self._errors,
-                            replaced=replaced,
-                            last_error=self._last_error,
-                        )
-                    )
-                else:
-                    self._sent += 1
-                    in_error_episode = False
-                    self.port.post(
-                        FeedProgress(
-                            sent=self._sent,
-                            errors=self._errors,
-                            replaced=replaced,
-                            last_error=self._last_error,
-                        )
-                    )
-        except OSError as error:
-            self._last_error = str(error)
-            self.port.post(
-                WriterFailed(
-                    stage="open",
-                    detail=str(error),
-                    terminal=True,
-                )
-            )
-        finally:
-            with self._lock:
-                self._closed = True
-                replaced = self._replaced
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-            self.port.post(
-                FeedProgress(
-                    sent=self._sent,
-                    errors=self._errors,
-                    replaced=replaced,
-                    last_error=self._last_error,
-                )
-            )
-            self.port.post(WorkerExited(self._clock()))
             self.done.set()
 
 

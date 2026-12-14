@@ -182,53 +182,17 @@ class NormalizeTest(unittest.TestCase):
         self.assertNotIn("bad", result.dock_widths)
         self.assertNotIn("ack", result.dock_widths)
 
-    def test_the_feed_is_off_on_loopback_by_default(self):
-        self.assertEqual(
-            settings.FeedSettings(),
-            settings.FeedSettings(False, "127.0.0.1", 47809),
+    def test_legacy_feed_key_in_settings_file_is_ignored(self):
+        parsed = settings.normalize(
+            {
+                "version": 2,
+                "theme": "day",
+                "feed": {"enabled": True, "host": "127.0.0.1", "port": 47809},
+            }
         )
-        for document in (None, [], "on", 1, {}):
-            with self.subTest(document=document):
-                self.assertEqual(
-                    settings.normalize_feed(document),
-                    settings.FeedSettings(),
-                )
-
-    def test_a_stored_feed_is_kept(self):
-        self.assertEqual(
-            settings.normalize_feed(
-                {
-                    "enabled": True,
-                    "host": " 192.168.1.20 ",
-                    "port": 5000,
-                }
-            ),
-            settings.FeedSettings(True, "192.168.1.20", 5000),
-        )
-
-    def test_a_field_the_feed_does_not_have_is_dropped(self):
-        self.assertEqual(
-            settings.normalize_feed(
-                {"enabled": True, "port": 5000, "bfs_reference": 27226}
-            ),
-            settings.FeedSettings(True, "127.0.0.1", 5000),
-        )
-
-    def test_invalid_feed_fields_fall_back_one_by_one(self):
-        self.assertEqual(
-            settings.normalize_feed(
-                {
-                    "enabled": "yes",
-                    "host": "  ",
-                    "port": 70000,
-                }
-            ),
-            settings.FeedSettings(),
-        )
-        self.assertEqual(
-            settings.normalize_feed({"enabled": True, "port": "47809"}),
-            settings.FeedSettings(True, "127.0.0.1", 47809),
-        )
+        self.assertEqual(parsed.theme, "day")
+        doc = settings.to_document(parsed)
+        self.assertNotIn("feed", doc)
 
     def test_can_bus_and_connection_flags_are_never_persisted(self):
         injected = {
@@ -315,7 +279,6 @@ class FileTest(unittest.TestCase):
         chosen = settings.Settings(
             theme="day",
             hero=("gear", "rpm"),
-            feed=settings.FeedSettings(True, "127.0.0.1", 5000),
             timer=True,
             record_trc=True,
             ui_rate=60,

@@ -1,9 +1,9 @@
 """Persistent presentation and workbench settings of the telemetry dashboard.
 
 The file holds operator presentation choices: the color theme, UI refresh rate,
-dock widths, Live Feed configuration, recording flags, active workbench layout,
-and saved session presets. It never holds CAN connection parameters or anything
-that changes bus transport or transmit behavior.
+dock widths, recording flags, active workbench layout, and saved session
+presets. It never holds CAN connection parameters or anything that changes bus
+transport or transmit behavior.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import sys
 import tempfile
 from typing import Any, Mapping
 
-from tools.can_dashboard import PRODUCT_NAME, PRODUCT_SLUG, live_feed
+from tools.can_dashboard import PRODUCT_NAME, PRODUCT_SLUG
 from tools.can_dashboard import presets as dashboard_presets
 from tools.can_dashboard import units as dashboard_units
 from tools.can_dashboard.extensions import (
@@ -161,15 +161,6 @@ class HeroSelection:
 
 
 @dataclass(frozen=True)
-class FeedSettings:
-    """Live value feed: whether it publishes and where."""
-
-    enabled: bool = False
-    host: str = live_feed.DEFAULT_HOST
-    port: int = live_feed.DEFAULT_PORT
-
-
-@dataclass(frozen=True)
 class AgentSettings:
     """Persistent non-secret MCP server and embedded agent preferences."""
 
@@ -207,7 +198,6 @@ MAX_DEFINITION_SOURCES = 64
 class Settings:
     theme: str = DEFAULT_THEME
     hero: tuple[str, ...] = ()
-    feed: FeedSettings = FeedSettings()
     timer: bool = False
     # Parallel raw bus .trc capture alongside .mlg recording.
     record_trc: bool = False
@@ -521,24 +511,6 @@ def normalize_hero(keys, catalog, *, limit=HERO_LIMIT):
     return tuple(result)
 
 
-def normalize_feed(document):
-    """Build feed settings from a decoded JSON value of any shape."""
-    if not isinstance(document, dict):
-        return FeedSettings()
-    defaults = FeedSettings()
-    host = document.get("host")
-    if not isinstance(host, str) or not host.strip():
-        host = defaults.host
-    port = document.get("port")
-    if type(port) is not int or not 1 <= port <= 0xFFFF:
-        port = defaults.port
-    return FeedSettings(
-        enabled=document.get("enabled") is True,
-        host=host.strip(),
-        port=port,
-    )
-
-
 def normalize_agent(document: Any) -> AgentSettings:
     """Build non-secret AgentSettings from a decoded JSON value of any shape."""
     defaults = AgentSettings()
@@ -695,7 +667,6 @@ def normalize(
     return Settings(
         theme=theme,
         hero=normalize_hero(hero, catalog, limit=limit),
-        feed=normalize_feed(document.get("feed")),
         timer=document.get("timer") is True,
         record_trc=document.get("record_trc") is True,
         ui_rate=normalize_ui_rate(document.get("ui_rate")),
@@ -765,11 +736,6 @@ def to_document(settings: Settings) -> dict[str, Any]:
         "version": SETTINGS_VERSION,
         "theme": normalize_theme(settings.theme),
         "hero": list(settings.hero),
-        "feed": {
-            "enabled": settings.feed.enabled,
-            "host": settings.feed.host,
-            "port": settings.feed.port,
-        },
         "timer": settings.timer,
         "record_trc": settings.record_trc,
         "ui_rate": normalize_ui_rate(settings.ui_rate),
@@ -856,13 +822,3 @@ def save(path, settings):
             pass
         raise
     return path
-
-
-def endpoint_text(host, port):
-    return f"{host}:{port}"
-
-
-def parse_feed_form(enabled, endpoint):
-    """Build feed settings from dialog fields or raise ValueError."""
-    host, port = live_feed.parse_endpoint(endpoint)
-    return FeedSettings(enabled=bool(enabled), host=host, port=port)
