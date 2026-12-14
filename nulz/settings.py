@@ -51,6 +51,8 @@ MCP_SCOPES: tuple[str, ...] = ("inherit_harness", "dashboard_only")
 CLI_TOOL_POLICIES: tuple[str, ...] = ("allow_all", "read_only", "ask", "mcp_only")
 CLI_TOOL_POLICY_ALIASES: dict[str, str] = {"full": "allow_all"}
 ROM_EDIT_POLICIES: tuple[str, ...] = ("direct_in_memory", "confirm")
+UPDATE_CHANNELS: tuple[str, ...] = ("stable", "prerelease")
+DEFAULT_UPDATE_CHANNEL = "stable"
 HERO_LIMIT = 12
 FILE_NAME = "settings.json"
 DEFAULT_DOCK_WIDTHS: dict[str, int] = {"channels": 244}
@@ -249,6 +251,10 @@ class Settings:
     channel_units: dict[str, str] = field(default_factory=dict)
     # Local MCP server and embedded chat-agent configuration (never holds auth tokens).
     agent: AgentSettings = field(default_factory=AgentSettings)
+    # GitHub Releases auto-update preferences.
+    auto_check_updates: bool = True
+    update_channel: str = DEFAULT_UPDATE_CHANNEL
+    skipped_version: str = ""
 
 
 def _windows_documents_dir() -> Path | None:
@@ -315,6 +321,30 @@ def normalize_sound_scheme(raw: Any) -> str:
         if cleaned in {"system", "synth"}:
             return cleaned
     return "system"
+
+
+def normalize_update_channel(raw: Any) -> str:
+    """Normalize update channel to 'stable' or 'prerelease'."""
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in UPDATE_CHANNELS:
+            return cleaned
+    return DEFAULT_UPDATE_CHANNEL
+
+
+def normalize_skipped_version(raw: Any) -> str:
+    """Normalize a skipped release SemVer string, or return '' when absent/invalid."""
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 64:
+        return ""
+    from tools.can_dashboard.updater import parse_semver
+
+    try:
+        return parse_semver(cleaned).canonical
+    except ValueError:
+        return ""
 
 
 def normalize_sound_overrides(raw: Any) -> dict[str, str]:
@@ -697,6 +727,9 @@ def normalize(
         unit_system=dashboard_units.normalize_unit_system(document.get("unit_system")),
         channel_units=dashboard_units.sanitize_channel_units(document.get("channel_units")),
         agent=normalize_agent(document.get("agent")),
+        auto_check_updates=document.get("auto_check_updates") is not False,
+        update_channel=normalize_update_channel(document.get("update_channel")),
+        skipped_version=normalize_skipped_version(document.get("skipped_version")),
     )
 
 
@@ -795,6 +828,9 @@ def to_document(settings: Settings) -> dict[str, Any]:
                 if k in AGENT_ENGINES and isinstance(v, Mapping)
             },
         },
+        "auto_check_updates": bool(settings.auto_check_updates),
+        "update_channel": normalize_update_channel(settings.update_channel),
+        "skipped_version": normalize_skipped_version(settings.skipped_version),
     }
 
 

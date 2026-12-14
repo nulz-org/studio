@@ -3,4 +3,5 @@
 PRODUCT_NAME = "VQ CAN Telemetry"
 PRODUCT_SHORT_NAME = "VQCT"
 PRODUCT_SLUG = "vq-can-telemetry"
-__version__ = "14.8.3"
+GITHUB_REPO = "irudoy/v"
+__version__ = "14.9.0"

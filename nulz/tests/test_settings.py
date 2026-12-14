@@ -430,6 +430,31 @@ class FileTest(unittest.TestCase):
         self.assertEqual(settings.normalize_ui_scale(0.5), 1.0)
         self.assertEqual(settings.normalize_ui_scale(2.5), 1.0)
 
+    def test_update_preferences_round_trip_and_normalize_invalid_values(self):
+        path = self.directory / "settings.json"
+        saved = settings.Settings(
+            auto_check_updates=False,
+            update_channel="prerelease",
+            skipped_version="v15.2.0-rc.1",
+        )
+        settings.save(path, saved)
+        loaded = settings.load(path)
+        self.assertFalse(loaded.auto_check_updates)
+        self.assertEqual(loaded.update_channel, "prerelease")
+        self.assertEqual(loaded.skipped_version, "15.2.0-rc.1")
+
+        # Invalid values fall back safely to defaults.
+        bad = settings.normalize(
+            {
+                "auto_check_updates": "yes",
+                "update_channel": "nightly",
+                "skipped_version": "not-a-semver",
+            }
+        )
+        self.assertTrue(bad.auto_check_updates)
+        self.assertEqual(bad.update_channel, "stable")
+        self.assertEqual(bad.skipped_version, "")
+
 
 if __name__ == "__main__":
     unittest.main()

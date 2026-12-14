@@ -15,6 +15,7 @@ from tools.can_dashboard.qt_ui.dialogs.live_feed_dialog import LiveFeedDialog
 from tools.can_dashboard.qt_ui.dialogs.presets_dialog import PresetsDialog
 from tools.can_dashboard.qt_ui.dialogs.protocol_info_dialog import ProtocolInfoDialog
 from tools.can_dashboard.qt_ui.dialogs.settings_dialog import SettingsDialog
+from tools.can_dashboard.qt_ui.dialogs.update_dialog import UpdateDialog
 from tools.can_dashboard.qt_ui.dialogs.virtuals_dialog import VirtualsDialog
 from tools.can_dashboard.qt_ui.dialogs.widget_editor import WidgetEditorDialog
 
@@ -30,6 +31,7 @@ __all__ = [
     "PresetsDialog",
     "ProtocolInfoDialog",
     "SettingsDialog",
+    "UpdateDialog",
     "VirtualsDialog",
     "WidgetEditorDialog",
 ]

@@ -162,6 +162,14 @@ def build_menubar(window: DashboardMainWindow) -> None:
     help_menu = mb.addMenu("&Help")
     _act(
         help_menu,
+        "app.check_updates",
+        "Check for Updates...",
+        window.open_update_dialog,
+        menu_role=QAction.MenuRole.NoRole,
+    )
+    help_menu.addSeparator()
+    _act(
+        help_menu,
         "app.about",
         f"About {PRODUCT_NAME}",
         window.open_about_dialog,
@@ -220,6 +228,12 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         getattr(rom_plugin, "_compare_view", ""),
         window.dock_host.is_dock_visible("rom_tree"),
     )
+    avail_upd = getattr(window, "_available_update", None)
+    avail_ver = (
+        avail_upd.latest.version
+        if (avail_upd is not None and avail_upd.should_notify and avail_upd.latest is not None)
+        else ""
+    )
     sig = (
         in_replay,
         recording,
@@ -240,6 +254,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         bool(window.controller.settings.show_fps_overlay),
         window.controller.settings.unit_system,
         rom_sig,
+        avail_ver,
     )
     if not force and getattr(window, "_last_menu_sync_sig", None) == sig:
         return
@@ -307,6 +322,10 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
     _set_txt(
         "tools.feed",
         "RomRaider Live Feed (Active)..." if feed_on else "RomRaider Live Feed...",
+    )
+    _set_txt(
+        "app.check_updates",
+        f"Update Available (v{avail_ver})..." if avail_ver else "Check for Updates...",
     )
 
     for listener in tuple(getattr(window, "_menu_state_listeners", ())):

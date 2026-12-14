@@ -840,6 +840,30 @@ connection and bus flags (`channel`, `can_id`, `bitrate`, `ack`, `listen_only`,
 `schema`, `configurations`) remain memory-only and are never persisted in
 `settings.json`. `--smoke-test` reads and writes no settings file.
 
+### Software updates
+
+Packaged Windows x64 and macOS arm64 builds support operator-confirmed updates
+from GitHub Releases (`Help -> Check for Updates...` and optional non-blocking
+startup checks):
+
+- Uses pure Python stdlib HTTPS requests restricted to official GitHub API and
+  release-asset hosts (`updater.py`). Startup checks are strictly disabled in
+  `--smoke-test`, offscreen/headless runs, and active CAN/recording/flashing
+  sessions.
+- Resolves SemVer from packaged platform assets (`-windows-x64-setup.exe`,
+  `-macos-arm64.zip`/`.dmg`) or release tags, and enforces mandatory SHA-256
+  verification against the published `SHA256SUMS.txt` manifest (fail-closed on
+  missing or mismatched digests, with TOCTOU re-verification right before launch).
+- Blocks update launch while telemetry recording, ECU flashing, or a live CAN
+  session is active.
+- Windows launches the verified Inno Setup installer in place (`/SP-
+  /CLOSEAPPLICATIONS /NORESTART`) and closes the app cleanly; macOS verifies
+  archive safety and code signature, then swaps the `.app` bundle via an atomic
+  rollback-safe helper script (or opens a verified `.dmg`).
+- Persists `auto_check_updates`, `update_channel` (`stable` or `prerelease`),
+  and `skipped_version` in `settings.json` (configurable in `Settings ->
+  Updates` and the update dialog).
+
 ### Log file
 
 The dashboard writes a text log of operational events: run start with version,

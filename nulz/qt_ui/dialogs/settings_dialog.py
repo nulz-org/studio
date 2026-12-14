@@ -33,11 +33,14 @@ from tools.can_dashboard.cli import parse_standard_can_id
 from tools.can_dashboard.model import DEFAULT_BITRATE
 from tools.can_dashboard.settings import (
     DEFAULT_UI_RATE,
+    DEFAULT_UPDATE_CHANNEL,
     default_logs_dir,
+    normalize_skipped_version,
     normalize_sound_overrides,
     normalize_sound_scheme,
     normalize_theme,
     normalize_ui_scale,
+    normalize_update_channel,
 )
 from tools.can_dashboard.transport import (
     DiscoveredDevice,
@@ -73,6 +76,11 @@ UNIT_SYSTEM_OPTIONS: tuple[tuple[str, str], ...] = (
     ("Imperial (degF, mph, psi, lb/min)", "imperial"),
 )
 
+UPDATE_CHANNEL_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("Stable releases", "stable"),
+    ("Pre-releases (beta / rc)", "prerelease"),
+)
+
 
 @dataclass(frozen=True)
 class SettingsDialogResult:
@@ -94,6 +102,9 @@ class SettingsDialogResult:
     interface: str = "pcan"
     bitrate: int = DEFAULT_BITRATE
     unit_system: str = "metric"
+    auto_check_updates: bool = True
+    update_channel: str = DEFAULT_UPDATE_CHANNEL
+    skipped_version: str = ""
 
 
 class SoundOverridesDialog(QDialog):
@@ -227,6 +238,10 @@ class SettingsDialog(QDialog):
         sound_scheme: str = "system",
         sound_overrides: dict[str, str] | None = None,
         audio_player: AudioCuePlayer | None = None,
+        auto_check_updates: bool = True,
+        update_channel: str = DEFAULT_UPDATE_CHANNEL,
+        skipped_version: str = "",
+        on_check_updates: Callable[[], None] | None = None,
         on_preview_theme: Callable[[str], None] | None = None,
         on_preview_appearance: Callable[[str, float], None] | None = None,
         parent: QWidget | None = None,
@@ -241,6 +256,8 @@ class SettingsDialog(QDialog):
         self._on_preview_appearance = on_preview_appearance
         self._audio_player = audio_player
         self._sound_overrides: dict[str, str] = normalize_sound_overrides(sound_overrides or {})
+        self._skipped_version: str = normalize_skipped_version(skipped_version)
+        self._on_check_updates = on_check_updates
         self._transport_registry = transport_registry or default_transport_registry()
         self._discovered_devices: list[DiscoveredDevice] = []
         self._committed = False
@@ -350,6 +367,51 @@ class SettingsDialog(QDialog):
         rec_form.addRow("", self.trc_check)
         root.addWidget(rec_box)
 
+        # Updates (persisted)
+        upd_box = QGroupBox("Updates", self)
+        upd_layout = QVBoxLayout(upd_box)
+        upd_layout.setSpacing(6)
+        self.auto_update_check = QCheckBox(
+            "Automatically check GitHub Releases for updates on startup",
+            upd_box,
+        )
+        self.auto_update_check.setChecked(bool(auto_check_updates))
+        upd_layout.addWidget(self.auto_update_check)
+
+        upd_row = QHBoxLayout()
+        upd_row.setSpacing(8)
+        upd_lbl = QLabel("Update channel:", upd_box)
+        self.update_channel_combo = QComboBox(upd_box)
+        norm_channel = normalize_update_channel(update_channel)
+        ch_idx = 0
+        for idx, (lbl, val) in enumerate(UPDATE_CHANNEL_OPTIONS):
+            self.update_channel_combo.addItem(lbl, val)
+            if val == norm_channel:
+                ch_idx = idx
+        self.update_channel_combo.setCurrentIndex(ch_idx)
+        upd_row.addWidget(upd_lbl)
+        upd_row.addWidget(self.update_channel_combo)
+        upd_row.addStretch(1)
+        if on_check_updates is not None:
+            self.check_updates_now_btn = QPushButton("Check Now...", upd_box)
+            self.check_updates_now_btn.clicked.connect(on_check_updates)
+            upd_row.addWidget(self.check_updates_now_btn)
+        upd_layout.addLayout(upd_row)
+
+        self._skipped_row = QWidget(upd_box)
+        skipped_layout = QHBoxLayout(self._skipped_row)
+        skipped_layout.setContentsMargins(0, 0, 0, 0)
+        skipped_layout.setSpacing(8)
+        self.skipped_version_label = QLabel("", self._skipped_row)
+        self.skipped_version_label.setProperty("role", "muted")
+        self.clear_skipped_btn = QPushButton("Reset Skipped", self._skipped_row)
+        self.clear_skipped_btn.clicked.connect(self._clear_skipped_version)
+        skipped_layout.addWidget(self.skipped_version_label, 1)
+        skipped_layout.addWidget(self.clear_skipped_btn)
+        upd_layout.addWidget(self._skipped_row)
+        self._sync_skipped_version_ui()
+        root.addWidget(upd_box)
+
         # Connection & Protocol (memory-only for CAN/transport params)
         conn_box = QGroupBox("Connection && Protocol (transport parameters are session-only)", self)
         form = QFormLayout(conn_box)
@@ -451,6 +513,34 @@ class SettingsDialog(QDialog):
         enabled = self.sound_check.isChecked()
         self.sound_scheme_combo.setEnabled(enabled)
         self.configure_sounds_btn.setEnabled(enabled)
+
+    def _sync_skipped_version_ui(self) -> None:
+        if self._skipped_version:
+            self.skipped_version_label.setText(f"Skipped version: v{self._skipped_version}")
+            self._skipped_row.show()
+        else:
+            self.skipped_version_label.setText("")
+            self._skipped_row.hide()
+
+    def _clear_skipped_version(self) -> None:
+        self._skipped_version = ""
+        self._sync_skipped_version_ui()
+
+    def sync_update_preferences(
+        self,
+        *,
+        auto_check_updates: bool,
+        update_channel: str,
+        skipped_version: str,
+    ) -> None:
+        """Refresh update controls if changed via the nested Check for Updates dialog."""
+        self.auto_update_check.setChecked(bool(auto_check_updates))
+        norm_ch = normalize_update_channel(update_channel)
+        idx = self.update_channel_combo.findData(norm_ch)
+        if idx >= 0:
+            self.update_channel_combo.setCurrentIndex(idx)
+        self._skipped_version = normalize_skipped_version(skipped_version)
+        self._sync_skipped_version_ui()
 
     def _open_sound_overrides(self) -> None:
         scheme = normalize_sound_scheme(self.sound_scheme_combo.currentData())
@@ -673,6 +763,9 @@ class SettingsDialog(QDialog):
             interface=interface,
             bitrate=bitrate,
             unit_system=str(self.unit_system_combo.currentData() or "metric"),
+            auto_check_updates=self.auto_update_check.isChecked(),
+            update_channel=normalize_update_channel(self.update_channel_combo.currentData()),
+            skipped_version=self._skipped_version,
         )
         self._committed = True
         self.accept()

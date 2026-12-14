@@ -1406,6 +1406,274 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win.deleteLater()
                 self.app.processEvents()
 
+    def test_auto_update_dialog_safety_gating_skip_channel_and_settings_integration(self) -> None:
+        import hashlib
+        import io
+        import time
+        import urllib.error
+        from tools.can_dashboard import PRODUCT_SLUG, updater
+        from tools.can_dashboard.qt_ui.dialogs import UpdateDialog
+
+        asset_bytes = b"verified-installer-binary-content"
+        good_sha = hashlib.sha256(asset_bytes).hexdigest()
+        bad_sha = "f" * 64
+        asset_name = f"{PRODUCT_SLUG}-v15.0.0-windows-x64-setup.exe"
+        asset_url = f"https://github.com/irudoy/v/releases/download/v15.0.0/{asset_name}"
+        sums_url = "https://github.com/irudoy/v/releases/download/v15.0.0/SHA256SUMS.txt"
+        api_url = "https://api.github.com/repos/irudoy/v/releases?per_page=20"
+        releases_payload = json.dumps(
+            [
+                {
+                    "tag_name": "v15.1.0-rc.1",
+                    "name": "v15.1.0-rc.1",
+                    "draft": False,
+                    "prerelease": True,
+                    "published_at": "2026-12-14T12:00:00Z",
+                    "html_url": "https://github.com/irudoy/v/releases/tag/v15.1.0-rc.1",
+                    "body": "## Pre-release RC1",
+                    "assets": [
+                        {
+                            "name": f"{PRODUCT_SLUG}-v15.1.0-rc.1-windows-x64-setup.exe",
+                            "browser_download_url": f"https://github.com/irudoy/v/releases/download/v15.1.0-rc.1/{PRODUCT_SLUG}-v15.1.0-rc.1-windows-x64-setup.exe",
+                            "size": len(asset_bytes),
+                        },
+                        {
+                            "name": "SHA256SUMS.txt",
+                            "browser_download_url": "https://github.com/irudoy/v/releases/download/v15.1.0-rc.1/SHA256SUMS.txt",
+                            "size": 120,
+                        },
+                    ],
+                },
+                {
+                    "tag_name": "v15.0.0",
+                    "name": "v15.0.0",
+                    "draft": False,
+                    "prerelease": False,
+                    "published_at": "2026-12-14T10:00:00Z",
+                    "html_url": "https://github.com/irudoy/v/releases/tag/v15.0.0",
+                    "body": "## Highlights\n- Verified auto-update",
+                    "assets": [
+                        {
+                            "name": asset_name,
+                            "browser_download_url": asset_url,
+                            "size": len(asset_bytes),
+                        },
+                        {
+                            "name": "SHA256SUMS.txt",
+                            "browser_download_url": sums_url,
+                            "size": 120,
+                        },
+                    ],
+                },
+            ]
+        ).encode("utf-8")
+
+        class _FakeResp:
+            def __init__(self, data: bytes) -> None:
+                self._buf = io.BytesIO(data)
+                self.headers = {"Content-Length": str(len(data))}
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                self._buf.close()
+
+        class _FakeOpener:
+            def __init__(self, routes: dict[str, bytes]) -> None:
+                self._routes = routes
+
+            def open(self, req, timeout=10.0):
+                if req.full_url not in self._routes:
+                    raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+                return _FakeResp(self._routes[req.full_url])
+
+        def _wait_until(predicate, timeout_s: float = 3.0) -> None:
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                self.app.processEvents()
+                if predicate():
+                    return
+                time.sleep(0.01)
+            self.fail("timed out waiting for async update dialog condition")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "settings.json"
+            win = DashboardMainWindow(_make_plan(settings_path))
+            try:
+                # Menu exposes Help -> Check for Updates... and suppresses background check in offscreen/smoke-test.
+                self.assertIn("app.check_updates", win._menu_actions)
+                self.assertEqual(win._menu_actions["app.check_updates"].text(), "Check for Updates...")
+                self.assertFalse(win._maybe_start_background_update_check(qpa_platform="offscreen"))
+
+                win_target = updater.PlatformTarget("windows", "x64", True, "Windows x64")
+
+                # 1. SHA-256 mismatch fails closed in UpdateDialog without ever producing a VerifiedDownload.
+                bad_client = updater.UpdateClient(
+                    repo="irudoy/v",
+                    current_version="14.9.0",
+                    platform_target=win_target,
+                    is_packaged=True,
+                    opener_factory=lambda _fn: _FakeOpener(
+                        {
+                            api_url: releases_payload,
+                            sums_url: f"{bad_sha}  {asset_name}\n".encode("ascii"),
+                            asset_url: asset_bytes,
+                        }
+                    ),
+                )
+                dlg_bad = UpdateDialog(
+                    auto_check_updates=True,
+                    update_channel="stable",
+                    skipped_version="",
+                    auto_start_check=True,
+                    client=bad_client,
+                    parent=win,
+                )
+                try:
+                    _wait_until(lambda: dlg_bad.current_result is not None and not dlg_bad._checking)
+                    self.assertTrue(dlg_bad.current_result.update_available)
+                    self.assertIn("15.0.0", dlg_bad.status_label.text())
+                    self.assertIn("Verified auto-update", dlg_bad.notes_browser.toPlainText())
+                    dlg_bad.start_download()
+                    _wait_until(lambda: not dlg_bad._downloading and "failed" in dlg_bad.progress_detail.text().lower())
+                    self.assertIsNone(dlg_bad.verified_download)
+                finally:
+                    dlg_bad.reject()
+                    dlg_bad.deleteLater()
+
+                # 2. Valid download + safety blocker (recording/flashing) disables install until stopped.
+                safety_box = [updater.InstallSafetyState(recording=True)]
+                installed_calls: list[updater.VerifiedDownload] = []
+                quit_calls: list[bool] = []
+                saved_prefs: list[tuple[bool, str, str]] = []
+                good_client = updater.UpdateClient(
+                    repo="irudoy/v",
+                    current_version="14.9.0",
+                    platform_target=win_target,
+                    is_packaged=True,
+                    opener_factory=lambda _fn: _FakeOpener(
+                        {
+                            api_url: releases_payload,
+                            sums_url: f"{good_sha}  {asset_name}\n".encode("ascii"),
+                            asset_url: asset_bytes,
+                        }
+                    ),
+                )
+                # Point staging root inside tmp via monkeypatch on default_staging_root.
+                orig_staging = updater.default_staging_root
+                updater.default_staging_root = lambda *_a, **_kw: root / "staging"
+                try:
+                    dlg_ok = UpdateDialog(
+                        auto_check_updates=True,
+                        update_channel="stable",
+                        skipped_version="",
+                        auto_start_check=True,
+                        client=good_client,
+                        safety_provider=lambda: safety_box[0],
+                        on_save_preferences=lambda a, c, s: (
+                            saved_prefs.append((a, c, s)),
+                            win._save_update_preferences(a, c, s),
+                        ),
+                        on_install_verified=lambda dl, _st: (
+                            installed_calls.append(dl),
+                            updater.LaunchInstallResult(should_quit=True, message="Launched"),
+                        )[1],
+                        on_request_quit=lambda: quit_calls.append(True),
+                        parent=win,
+                    )
+                    try:
+                        _wait_until(lambda: dlg_ok.current_result is not None and not dlg_ok._checking)
+                        # Background discovery updates menu label cleanly.
+                        win._on_background_update_found(dlg_ok.current_result)
+                        self.assertIn("15.0.0", win._menu_actions["app.check_updates"].text())
+
+                        # Download succeeds and verifies SHA-256, but install is blocked while recording.
+                        dlg_ok.start_download()
+                        _wait_until(lambda: dlg_ok.verified_download is not None and not dlg_ok._downloading)
+                        self.assertFalse(dlg_ok.safety_banner.isHidden())
+                        self.assertFalse(dlg_ok.action_btn.isEnabled())
+                        dlg_ok._launch_verified_download()
+                        self.assertEqual(installed_calls, [])
+
+                        # Stopping recording unblocks Install & Restart and triggers quit callback.
+                        safety_box[0] = updater.InstallSafetyState()
+                        dlg_ok._sync_ui_state()
+                        self.assertTrue(dlg_ok.safety_banner.isHidden())
+                        self.assertTrue(dlg_ok.action_btn.isEnabled())
+                        dlg_ok._launch_verified_download()
+                        self.assertEqual(len(installed_calls), 1)
+                        self.assertEqual(quit_calls, [True])
+                    finally:
+                        dlg_ok.deleteLater()
+
+                    # 3. Channel switching to prerelease and Skip Version persist to settings.json.
+                    dlg_pref = UpdateDialog(
+                        auto_check_updates=True,
+                        update_channel="stable",
+                        skipped_version="",
+                        auto_start_check=True,
+                        client=good_client,
+                        on_save_preferences=win._save_update_preferences,
+                        parent=win,
+                    )
+                    try:
+                        _wait_until(lambda: dlg_pref.current_result is not None and not dlg_pref._checking)
+                        pre_idx = dlg_pref.channel_combo.findData("prerelease")
+                        dlg_pref.channel_combo.setCurrentIndex(pre_idx)
+                        _wait_until(
+                            lambda: dlg_pref.current_result is not None
+                            and dlg_pref.current_result.latest is not None
+                            and dlg_pref.current_result.latest.version == "15.1.0-rc.1"
+                            and not dlg_pref._checking
+                        )
+                        dlg_pref._on_skip_version()
+                        self.assertEqual(win.controller.settings.update_channel, "prerelease")
+                        self.assertEqual(win.controller.settings.skipped_version, "15.1.0-rc.1")
+                        self.assertIsNone(win._available_update)
+                        self.assertEqual(win._menu_actions["app.check_updates"].text(), "Check for Updates...")
+                    finally:
+                        dlg_pref.deleteLater()
+                finally:
+                    updater.default_staging_root = orig_staging
+
+                # 4. SettingsDialog exposes update preferences and Clear Skipped action.
+                sdlg = SettingsDialog(
+                    theme="dark",
+                    channel="PCAN_USBBUS1",
+                    can_id=0x6F0,
+                    ack=True,
+                    demo=False,
+                    autostart=False,
+                    record_trc=False,
+                    auto_check_updates=False,
+                    update_channel="prerelease",
+                    skipped_version="15.1.0-rc.1",
+                    parent=win,
+                )
+                try:
+                    self.assertFalse(sdlg.auto_update_check.isChecked())
+                    self.assertEqual(sdlg.update_channel_combo.currentData(), "prerelease")
+                    self.assertFalse(sdlg._skipped_row.isHidden())
+                    sdlg._clear_skipped_version()
+                    self.assertTrue(sdlg._skipped_row.isHidden())
+                    sdlg.auto_update_check.setChecked(True)
+                    sdlg._on_apply()
+                    assert sdlg.result_value is not None
+                    self.assertTrue(sdlg.result_value.auto_check_updates)
+                    self.assertEqual(sdlg.result_value.update_channel, "prerelease")
+                    self.assertEqual(sdlg.result_value.skipped_version, "")
+                finally:
+                    sdlg.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
