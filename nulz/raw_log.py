@@ -214,6 +214,15 @@ class BusRecording:
             if self.writer is not None:
                 self.writer.finish()
 
+    def is_active(self) -> bool:
+        """Return True while capturing frames or any TRC writer is still flushing to disk."""
+        with self._lock:
+            if self.clock is not None:
+                return True
+            if self.writer is not None and not self.writer.done.is_set():
+                return True
+            return any(not writer.done.is_set() for writer in self.retiring)
+
     def status(self):
         # A previous recording can still be draining when the next one starts.
         # Keep its failure visible alongside the current recording's state.

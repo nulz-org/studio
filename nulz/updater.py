@@ -920,7 +920,10 @@ def _extract_next_link(headers: Any, *, base_url: str | None = None) -> str | No
 def _ensure_private_dir(path: Path) -> None:
     if path.is_symlink():
         raise UpdateError(f"refusing to use symlinked staging directory: {path}")
-    path.mkdir(parents=True, exist_ok=True)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise UpdateError(f"failed to create staging directory {path}: {exc}") from exc
     if path.is_symlink() or not path.is_dir():
         raise UpdateError(f"invalid staging directory: {path}")
     if os.name != "nt":
@@ -1221,54 +1224,72 @@ class UpdateClient:
             except OSError:
                 pass
 
-        fd, part_name = tempfile.mkstemp(prefix=f".{filename}.", suffix=".part", dir=dest_dir)
+        try:
+            fd, part_name = tempfile.mkstemp(prefix=f".{filename}.", suffix=".part", dir=dest_dir)
+        except OSError as exc:
+            raise UpdateError(f"Failed to create temporary update file in {dest_dir}: {exc}") from exc
         part_path = Path(part_name)
         downloaded = 0
         hasher = hashlib.sha256()
         try:
-            with os.fdopen(fd, "wb") as handle:
-                with self._open_url(
-                    asset.download_url,
-                    host_allowed=is_allowed_download_host,
-                    accept="application/octet-stream",
-                    timeout=self.download_timeout,
-                    cancel_event=cancel_event,
-                ) as response:
-                    total_bytes = asset.size
-                    expected_len: int | None = None
-                    header_len = response.headers.get("Content-Length") if response.headers else None
-                    if isinstance(header_len, str) and header_len.strip().isdigit():
-                        expected_len = int(header_len.strip())
-                        total_bytes = expected_len
-                    if total_bytes > MAX_DOWNLOAD_BYTES:
-                        raise UpdateError(
-                            f"Release asset {filename!r} exceeds maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)"
-                        )
-                    while True:
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise UpdateCancelledError("Download cancelled by operator")
-                        try:
-                            chunk = response.read(DOWNLOAD_CHUNK_BYTES)
-                        except TimeoutError as exc:
-                            raise NetworkUpdateError("Download timed out") from exc
-                        except ssl.SSLError as exc:
-                            raise NetworkUpdateError(f"TLS error during download: {exc}") from exc
-                        except (http.client.HTTPException, OSError) as exc:
-                            raise NetworkUpdateError(f"Network error during download: {exc}") from exc
-                        if not chunk:
-                            break
-                        downloaded += len(chunk)
-                        if downloaded > MAX_DOWNLOAD_BYTES:
+            try:
+                raw_handle = os.fdopen(fd, "wb")
+            except OSError as exc:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise UpdateError(f"Failed to open temporary update file: {exc}") from exc
+            try:
+                with raw_handle as handle:
+                    with self._open_url(
+                        asset.download_url,
+                        host_allowed=is_allowed_download_host,
+                        accept="application/octet-stream",
+                        timeout=self.download_timeout,
+                        cancel_event=cancel_event,
+                    ) as response:
+                        total_bytes = asset.size
+                        expected_len: int | None = None
+                        header_len = response.headers.get("Content-Length") if response.headers else None
+                        if isinstance(header_len, str) and header_len.strip().isdigit():
+                            expected_len = int(header_len.strip())
+                            total_bytes = expected_len
+                        if total_bytes > MAX_DOWNLOAD_BYTES:
                             raise UpdateError(
-                                f"Downloaded bytes exceeded maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)"
+                                f"Release asset {filename!r} exceeds maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)"
                             )
-                        try:
-                            handle.write(chunk)
-                        except OSError as exc:
-                            raise UpdateError(f"Failed to write update file to disk: {exc}") from exc
-                        hasher.update(chunk)
-                        if on_progress is not None:
-                            on_progress(downloaded, total_bytes)
+                        while True:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise UpdateCancelledError("Download cancelled by operator")
+                            try:
+                                chunk = response.read(DOWNLOAD_CHUNK_BYTES)
+                            except TimeoutError as exc:
+                                raise NetworkUpdateError("Download timed out") from exc
+                            except ssl.SSLError as exc:
+                                raise NetworkUpdateError(f"TLS error during download: {exc}") from exc
+                            except (http.client.HTTPException, OSError) as exc:
+                                raise NetworkUpdateError(f"Network error during download: {exc}") from exc
+                            if not chunk:
+                                break
+                            downloaded += len(chunk)
+                            if downloaded > MAX_DOWNLOAD_BYTES:
+                                raise UpdateError(
+                                    f"Downloaded bytes exceeded maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)"
+                                )
+                            try:
+                                handle.write(chunk)
+                            except OSError as exc:
+                                raise UpdateError(f"Failed to write update file to disk: {exc}") from exc
+                            hasher.update(chunk)
+                            if on_progress is not None:
+                                on_progress(downloaded, total_bytes)
+                    try:
+                        handle.flush()
+                    except OSError as exc:
+                        raise UpdateError(f"Failed to flush update file to disk: {exc}") from exc
+            except OSError as exc:
+                raise UpdateError(f"Failed to finalize temporary update file: {exc}") from exc
             if downloaded == 0:
                 raise NetworkUpdateError(f"Downloaded 0 bytes for {filename}")
             if expected_len is not None and downloaded != expected_len:
@@ -1281,7 +1302,10 @@ class UpdateClient:
                     f"SHA-256 verification failed for {filename}: "
                     f"expected {expected_sha256[:16]}..., got {actual_sha256[:16]}..."
                 )
-            os.replace(part_path, final_path)
+            try:
+                os.replace(part_path, final_path)
+            except OSError as exc:
+                raise UpdateError(f"Failed to place verified update file at {final_path}: {exc}") from exc
             return VerifiedDownload(
                 release=release,
                 asset=asset,
@@ -1358,7 +1382,7 @@ def _norm_zip_parts(parts: Sequence[str]) -> tuple[str, ...]:
 
 
 def _rmtree_force(path: Path) -> None:
-    """Remove a directory tree even if extracted entries have restrictive read-only permissions."""
+    """Remove a directory tree strictly inside ``path``, unlocking restrictive modes first."""
     if not path.exists() and not path.is_symlink():
         return
     if path.is_symlink() or path.is_file():
@@ -1368,24 +1392,31 @@ def _rmtree_force(path: Path) -> None:
             pass
         return
 
-    def _fix_and_retry(func: Any, target: str, _exc: Any) -> None:
+    stack: list[Path] = [path]
+    while stack:
+        cur = stack.pop()
+        if cur.is_symlink():
+            continue
+        if os.name != "nt":
+            try:
+                os.chmod(cur, 0o700)
+            except OSError:
+                pass
         try:
-            parent = os.path.dirname(target)
-            if parent and not os.path.islink(parent):
-                os.chmod(parent, 0o700)
-            if not os.path.islink(target):
-                if os.path.isdir(target):
-                    os.chmod(target, 0o700)
-                else:
-                    os.chmod(target, 0o600)
-            func(target)
+            with os.scandir(cur) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif os.name != "nt":
+                            os.chmod(entry.path, 0o600)
+                    except OSError:
+                        pass
         except OSError:
             pass
-
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=_fix_and_retry)
-    else:
-        shutil.rmtree(path, onerror=_fix_and_retry)
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def _resolve_virtual_path(
@@ -1452,14 +1483,14 @@ def validate_macos_zip_archive(zip_path: Path) -> str:
 
                 mode = info.external_attr >> 16
                 file_type = stat.S_IFMT(mode)
+                is_trailing_dir = name.endswith("/")
                 if file_type not in (0, stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK):
                     raise UpdateError(f"disallowed special file type in macOS archive: {name!r}")
-                if file_type != 0 and (mode & 0o7000) != 0:
+                if (mode & 0o7000) != 0:
                     raise UpdateError(f"disallowed setuid/setgid/sticky mode in macOS archive: {name!r}")
-                if file_type == stat.S_IFDIR and (mode & 0o700) != 0o700:
+                if (file_type == stat.S_IFDIR or (is_trailing_dir and mode != 0)) and (mode & 0o700) != 0o700:
                     raise UpdateError(f"unreadable directory mode in macOS archive: {name!r}")
 
-                is_trailing_dir = name.endswith("/")
                 if is_trailing_dir and file_type not in (0, stat.S_IFDIR):
                     raise UpdateError(f"non-directory entry has trailing slash in macOS archive: {name!r}")
                 raw_path = name[:-1] if is_trailing_dir else name
@@ -1677,9 +1708,9 @@ def render_macos_replace_script(
     if log_path is not None:
         quoted_log = shlex.quote(str(log_path))
         log_lines = (
-            "set +e\n"
-            f"exec >{quoted_log} 2>&1\n"
-            "set -e\n"
+            f"if [ ! -L {quoted_log} ] && ( : > {quoted_log} ) 2>/dev/null; then\n"
+            f"  exec >{quoted_log} 2>&1\n"
+            "fi\n"
         )
     relaunch_line = (
         f'open -n {shlex.quote(str(target_app))} >/dev/null 2>&1 || true\n'
@@ -1690,17 +1721,17 @@ def render_macos_replace_script(
         "#!/bin/sh\n"
         "set -eu\n"
         f"{path_line}"
-        f"{log_lines}"
         f"PARENT_PID={int(parent_pid)}\n"
         f"STAGED={shlex.quote(str(staged_app))}\n"
         f"TARGET={shlex.quote(str(target_app))}\n"
         f"BACKUP={shlex.quote(str(backup_app))}\n"
         f"STAGE_ROOT={shlex.quote(str(stage_root))}\n"
         "cleanup() {\n"
-        "  chmod -R u+w -- \"$STAGE_ROOT\" 2>/dev/null || true\n"
+        "  chmod -R u+rwX -- \"$STAGE_ROOT\" 2>/dev/null || true\n"
         "  rm -rf -- \"$STAGE_ROOT\" || true\n"
         "}\n"
         "trap cleanup EXIT\n"
+        f"{log_lines}"
         "\n"
         "# Wait for the running app process to exit cleanly before swapping bundles.\n"
         "i=0\n"
@@ -1738,6 +1769,7 @@ def render_macos_replace_script(
         "  exit 1\n"
         "fi\n"
         "if [ \"$had_target\" -eq 1 ]; then\n"
+        "  chmod -R u+rwX -- \"$BACKUP\" 2>/dev/null || true\n"
         "  rm -rf -- \"$BACKUP\" || true\n"
         "fi\n"
         f"{relaunch_line}"

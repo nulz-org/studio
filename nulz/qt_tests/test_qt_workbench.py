@@ -1823,7 +1823,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
                             finally:
                                 dlg_clean.deleteLater()
 
-                    # 5. confirm_close_for_update() defers workspace discard and never leaks _update_quit_approved.
+                    # 5. confirm_close_for_update() defers workspace discard and never leaks _update_quit_approved;
+                    #    _apply_pending_workspace_discard() reverts workspace cleanly even before _quit_for_update().
                     win._saved_workspace = win._workspace
                     with (
                         mock.patch.object(win, "is_workspace_dirty", return_value=True),
@@ -1834,10 +1835,11 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         self.assertFalse(mock_ws.call_args.kwargs.get("discard_reverts_workspace", True))
                         self.assertFalse(win._update_quit_approved)
                         self.assertTrue(win._pending_discard_workspace)
-                    win._pending_discard_workspace = False
+                    win._apply_pending_workspace_discard()
+                    self.assertFalse(win._pending_discard_workspace)
 
-                    # 6. Real install_safety_state() gates pending recording I/O and active protocol sessions,
-                    #    while NOT false-blocking on replay_loading.
+                    # 6. Real install_safety_state() gates pending recording I/O, active BusRecording (TRC),
+                    #    and active protocol sessions, while unblocking once TRC finishes and NOT false-blocking on replay_loading.
                     from tools.can_dashboard.inbox import Origin
                     from tools.can_dashboard.replay import ReplayProgress
 
@@ -1845,6 +1847,16 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     win.controller._pending_resources.add(Origin("mlg", 99, 1))
                     self.assertTrue(win.install_safety_state().recording)
                     win.controller._pending_resources.discard(Origin("mlg", 99, 1))
+
+                    # Full BusRecording (record_trc) lifecycle: writer stays non-None after stop(), must NOT block forever.
+                    trc_path = Path(tmp) / "test-session.trc"
+                    win.controller.bus_recording.start(trc_path, 1_700_000_000.0, 0.0)
+                    self.assertTrue(win.install_safety_state().recording)
+                    win.controller.bus_recording.stop()
+                    assert win.controller.bus_recording.writer is not None
+                    self.assertTrue(win.controller.bus_recording.writer.done.wait(timeout=3.0))
+                    self.assertIsNotNone(win.controller.bus_recording.writer)
+                    self.assertFalse(win.install_safety_state().recording)
 
                     win.controller.replay_loading = ReplayProgress(
                         filename="test.mlg",

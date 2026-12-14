@@ -2220,7 +2220,7 @@ class DashboardMainWindow(QMainWindow):
             for origin in tuple(getattr(self.controller, "_pending_resources", ()))
         )
         bus_rec = getattr(self.controller, "bus_recording", None)
-        bus_writer_active = getattr(bus_rec, "writer", None) is not None
+        bus_writer_active = bool(bus_rec.is_active()) if bus_rec is not None else False
         recording = (self.controller.recorder is not None) or bus_writer_active or pending_recording_io
         flashing = bool(self._flashing_active)
         worker_name = getattr(getattr(self.controller, "worker", None), "name", "")
@@ -2381,8 +2381,23 @@ class DashboardMainWindow(QMainWindow):
                 self._pending_discard_workspace = True
         return True
 
+    def _apply_pending_workspace_discard(self) -> None:
+        if not self._pending_discard_workspace:
+            return
+        self._pending_discard_workspace = False
+        if self.closed or self._saved_workspace is None:
+            return
+        self._workspace = self._saved_workspace
+        self.controller.store_settings(workspace=self._saved_workspace)
+        self.controller.flush_settings(timeout=1.5)
+        self._refresh_window_title()
+
     def _quit_for_update(self) -> None:
         app = QApplication.instance()
+        if self.closed:
+            if app is not None:
+                app.quit()
+            return
         if app is not None:
             for widget in list(app.topLevelWidgets()):
                 if widget is self or not isinstance(widget, QDialog) or not widget.isVisible():
@@ -2393,13 +2408,7 @@ class DashboardMainWindow(QMainWindow):
                     widget.reject()
                 except RuntimeError:
                     pass
-        if self._pending_discard_workspace:
-            self._pending_discard_workspace = False
-            if self._saved_workspace is not None:
-                self._workspace = self._saved_workspace
-                self.controller.store_settings(workspace=self._saved_workspace)
-                self.controller.flush_settings(timeout=1.5)
-                self._refresh_window_title()
+        self._apply_pending_workspace_discard()
         self._update_quit_approved = True
         self.close()
         if self.closed:
@@ -2493,6 +2502,7 @@ class DashboardMainWindow(QMainWindow):
                 self._update_quit_approved = False
 
         if quit_requested and not self.closed:
+            self._apply_pending_workspace_discard()
             self._update_quit_approved = True
             QTimer.singleShot(0, self._quit_for_update)
         return (prefs_modified, quit_requested)
@@ -2997,17 +3007,20 @@ class DashboardMainWindow(QMainWindow):
         self.controller.drain_until_idle(timeout=2.0)
 
     def closeEvent(self, event) -> None:
-        if not self.closed and not self._update_quit_approved:
-            for guard in tuple(self._close_guards):
-                if not guard():
-                    event.ignore()
-                    return
-            if self.is_workspace_dirty():
-                if not self.confirm_unsaved_workspace_changes(
-                    "close the application",
-                    discard_reverts_workspace=True,
-                ):
-                    event.ignore()
-                    return
+        if not self.closed:
+            if self._update_quit_approved:
+                self._apply_pending_workspace_discard()
+            else:
+                for guard in tuple(self._close_guards):
+                    if not guard():
+                        event.ignore()
+                        return
+                if self.is_workspace_dirty():
+                    if not self.confirm_unsaved_workspace_changes(
+                        "close the application",
+                        discard_reverts_workspace=True,
+                    ):
+                        event.ignore()
+                        return
         self.shutdown()
         super().closeEvent(event)

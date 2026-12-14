@@ -1054,19 +1054,89 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
             with self.assertRaises(updater.UpdateError):
                 updater.validate_macos_zip_archive(ro_dir_zip)
 
+            # 6b. Setuid bits and restrictive trailing-dir modes with file_type == 0 rejected too.
+            suid_no_type = root / "suid-notype.zip"
+            with zipfile.ZipFile(suid_no_type, "w") as zf:
+                info = zipfile.ZipInfo("App.app/Contents/MacOS/tool")
+                info.external_attr = 0o4755 << 16
+                zf.writestr(info, b"x")
+            with self.assertRaises(updater.UpdateError):
+                updater.validate_macos_zip_archive(suid_no_type)
+
+            ro_dir_no_type = root / "ro-dir-notype.zip"
+            with zipfile.ZipFile(ro_dir_no_type, "w") as zf:
+                info = zipfile.ZipInfo("App.app/Contents/Locked/")
+                info.external_attr = 0o0555 << 16
+                zf.writestr(info, b"")
+            with self.assertRaises(updater.UpdateError):
+                updater.validate_macos_zip_archive(ro_dir_no_type)
+
     def test_extracted_tree_onerror_rmtree_force_and_subprocess_timeouts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # _rmtree_force removes read-only directory trees cleanly.
-            ro_root = root / "ro_stage"
+            # _rmtree_force removes both 0o555 and 0o000 directory trees without altering parent mode.
+            parent_dir = root / "apps_parent"
+            parent_dir.mkdir()
+            if os.name == "posix":
+                parent_dir.chmod(0o755)
+            ro_root = parent_dir / "ro_stage"
             nested = ro_root / "sub"
+            nested_zero = ro_root / "zero_dir" / "deep"
             nested.mkdir(parents=True)
+            nested_zero.mkdir(parents=True)
             f = nested / "file.txt"
             f.write_text("hi", encoding="utf-8")
-            f.chmod(0o444)
-            nested.chmod(0o555)
+            (nested_zero / "secret.txt").write_text("locked", encoding="utf-8")
+            if os.name == "posix":
+                f.chmod(0o444)
+                nested.chmod(0o555)
+                nested_zero.chmod(0o000)
+                nested_zero.parent.chmod(0o000)
             updater._rmtree_force(ro_root)
             self.assertFalse(ro_root.exists())
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(parent_dir.stat().st_mode), 0o755)
+
+            # macOS replace script survives an unwritable/missing log_path and never follows symlink log_path.
+            if os.name == "posix":
+                exited = subprocess.Popen([sys.executable, "-c", "pass"])
+                exited.wait()
+                for log_case in ("missing_dir", "symlink_log"):
+                    with self.subTest(macos_log_case=log_case):
+                        case_dir = root / f"log_{log_case}"
+                        case_dir.mkdir()
+                        tgt = case_dir / "Demo.app"
+                        (tgt / "Contents").mkdir(parents=True)
+                        (tgt / "Contents" / "v.txt").write_text("old", encoding="utf-8")
+                        stg_root = case_dir / ".stage"
+                        stg_app = stg_root / "Demo.app"
+                        (stg_app / "Contents").mkdir(parents=True)
+                        (stg_app / "Contents" / "v.txt").write_text("new", encoding="utf-8")
+                        sentinel = case_dir / "sentinel.txt"
+                        sentinel.write_text("untouched", encoding="utf-8")
+                        if log_case == "missing_dir":
+                            bad_log = case_dir / "does_not_exist_dir" / "apply.log"
+                        else:
+                            bad_log = case_dir / "symlink.log"
+                            os.symlink(sentinel, bad_log)
+                        sc = stg_root / "apply.sh"
+                        sc.write_text(
+                            updater.render_macos_replace_script(
+                                parent_pid=exited.pid,
+                                staged_app=stg_app,
+                                target_app=tgt,
+                                stage_root=stg_root,
+                                relaunch=False,
+                                log_path=bad_log,
+                            ),
+                            encoding="utf-8",
+                        )
+                        sc.chmod(0o700)
+                        run_res = subprocess.run(["/bin/sh", str(sc)], capture_output=True, text=True, timeout=15)
+                        self.assertEqual(run_res.returncode, 0, msg=run_res.stderr)
+                        self.assertEqual((tgt / "Contents" / "v.txt").read_text(encoding="utf-8"), "new")
+                        self.assertFalse(stg_root.exists())
+                        self.assertEqual(sentinel.read_text(encoding="utf-8"), "untouched")
 
             # _validate_extracted_tree raises UpdateError on unreadable directory (when non-root).
             if os.name == "posix" and os.geteuid() != 0:

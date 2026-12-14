@@ -515,7 +515,7 @@ class UpdateDialog(QDialog):
         threading.Thread(target=_worker, name="vq-update-download", daemon=True).start()
 
     def _on_download_progress(self, seq: int, done: object, total: object) -> None:
-        if self._closed or seq != self._op_seq or not self._downloading:
+        if self._closed or seq != self._op_seq or not self._downloading or self._cancel_event.is_set():
             return
         done_i = int(done) if isinstance(done, int) else 0
         total_i = int(total) if isinstance(total, int) else 0
@@ -593,7 +593,11 @@ class UpdateDialog(QDialog):
                         return
                 outcome = self._on_install_verified(download, self._safety_provider())
             else:
-                prepared = prepare_verified_update(download, safety=safety)
+                prepared = prepare_verified_update(
+                    download,
+                    safety=safety,
+                    packaged=self._client.is_packaged,
+                )
                 executed = False
                 try:
                     if prepared.should_quit and self._on_confirm_quit is not None:
