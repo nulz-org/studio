@@ -883,14 +883,18 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
                 with zipfile.ZipFile(archive, "r") as zf:
                     for info in zf.infolist():
                         dest = out_dir / info.filename
-                        if info.is_dir():
+                        mode = info.external_attr >> 16
+                        if stat.S_ISLNK(mode):
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            os.symlink(zf.read(info).decode("utf-8"), dest)
+                        elif info.is_dir():
                             dest.mkdir(parents=True, exist_ok=True)
                         else:
                             dest.parent.mkdir(parents=True, exist_ok=True)
                             dest.write_bytes(zf.read(info))
-                            mode = (info.external_attr >> 16) & 0o777
-                            if mode:
-                                dest.chmod(mode)
+                            perm = mode & 0o777
+                            if perm:
+                                dest.chmod(perm)
 
             # Preserve an unrelated user backup bundle and verify stage_root lives on target's filesystem.
             user_backup = target_app.with_name(f"{target_app.stem}.backup{target_app.suffix}")
@@ -900,6 +904,7 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
             # Use a child process that exits immediately so the helper script doesn't wait 30s.
             exited = subprocess.Popen([sys.executable, "-c", "pass"])
             exited.wait()
+            apply_log = root / "apply.log"
             script_path = updater.stage_macos_zip_update(
                 dl,
                 target_app,
@@ -908,6 +913,7 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
                 extractor=_extract,
                 codesign_runner=lambda _cmd: None,
                 relaunch=False,
+                log_path=apply_log,
             )
             self.assertEqual(script_path.parent.parent, target_app.parent.resolve())
             res = subprocess.run(["/bin/sh", str(script_path)], capture_output=True, text=True, timeout=15)
@@ -920,18 +926,20 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
             self.assertFalse(script_path.parent.exists())
 
             # Rollback safety: even if a partial TARGET directory was left behind by a failed mv,
-            # rollback deletes the partial TARGET, restores BACKUP, and cleans up STAGE_ROOT via trap.
+            # rollback deletes the partial TARGET, restores BACKUP, logs the failure, and cleans STAGE_ROOT.
             rollback_stage = root / "rollback_stage"
             rollback_stage.mkdir()
             missing_staged = rollback_stage / "missing.app"
             rb_script = rollback_stage / "rb.sh"
+            rb_log = root / "rollback.log"
             fake_bin = root / "fake_bin"
             fake_bin.mkdir()
             mv_wrapper = fake_bin / "mv"
             mv_wrapper.write_text(
                 "#!/bin/sh\n"
+                'if [ "$1" = "--" ]; then shift; fi\n'
                 f'if [ "$1" = "{missing_staged}" ]; then mkdir -p "$2/partial"; exit 1; fi\n'
-                'exec /bin/mv "$@"\n',
+                'exec /bin/mv -- "$@"\n',
                 encoding="utf-8",
             )
             mv_wrapper.chmod(0o755)
@@ -945,12 +953,13 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
                     stage_root=rollback_stage,
                     backup_app=rb_backup,
                     relaunch=False,
+                    path_env=f"{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin",
+                    log_path=rb_log,
                 ),
                 encoding="utf-8",
             )
             rb_script.chmod(0o700)
-            env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
-            rb_res = subprocess.run(["/bin/sh", str(rb_script)], env=env, capture_output=True, text=True, timeout=15)
+            rb_res = subprocess.run(["/bin/sh", str(rb_script)], capture_output=True, text=True, timeout=15)
             self.assertNotEqual(rb_res.returncode, 0)
             # Original v15.0.0 bundle must be restored intact without nesting backup inside partial!
             self.assertTrue(target_app.is_dir())
@@ -961,6 +970,301 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
             self.assertFalse((target_app / "partial").exists())
             self.assertFalse(rb_backup.exists())
             self.assertFalse(rollback_stage.exists())
+            self.assertIn("rolled back", rb_log.read_text(encoding="utf-8").lower())
+
+    def test_macos_zip_validation_blocks_case_nfd_symlinks_raw_dots_and_bad_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Valid realistic .framework relative symlink chain inside .app must PASS.
+            valid_fw = root / "valid-fw.zip"
+            with zipfile.ZipFile(valid_fw, "w") as zf:
+                zf.writestr("App.app/Contents/Info.plist", b"<plist/>")
+                zf.writestr("App.app/Contents/Frameworks/QtCore.framework/Versions/A/QtCore", b"bin")
+                cur = zipfile.ZipInfo("App.app/Contents/Frameworks/QtCore.framework/Versions/Current")
+                cur.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(cur, "A")
+                top = zipfile.ZipInfo("App.app/Contents/Frameworks/QtCore.framework/QtCore")
+                top.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(top, "Versions/Current/QtCore")
+            self.assertEqual(updater.validate_macos_zip_archive(valid_fw), "App.app")
+
+            # 2. Case-insensitive symlink traversal bypass (Contents/A -> .. + Contents/a/B -> ../..).
+            case_trav = root / "case-trav.zip"
+            with zipfile.ZipFile(case_trav, "w") as zf:
+                l1 = zipfile.ZipInfo("App.app/Contents/A")
+                l1.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(l1, "..")
+                l2 = zipfile.ZipInfo("App.app/Contents/a/B")
+                l2.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(l2, "../..")
+            with self.assertRaises(updater.UpdateError):
+                updater.validate_macos_zip_archive(case_trav)
+
+            # 3. Case-insensitive symlink cycle (Contents/a -> B, Contents/b -> A).
+            case_loop = root / "case-loop.zip"
+            with zipfile.ZipFile(case_loop, "w") as zf:
+                l1 = zipfile.ZipInfo("App.app/Contents/a")
+                l1.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(l1, "B")
+                l2 = zipfile.ZipInfo("App.app/Contents/b")
+                l2.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(l2, "A")
+            with self.assertRaises(updater.UpdateError):
+                updater.validate_macos_zip_archive(case_loop)
+
+            # 4. Unicode NFC/NFD colliding paths.
+            nfd_zip = root / "nfd.zip"
+            with zipfile.ZipFile(nfd_zip, "w") as zf:
+                zf.writestr("App.app/Contents/caf\u00e9", b"1")
+                zf.writestr("App.app/Contents/cafe\u0301", b"2")
+            with self.assertRaises(updater.UpdateError):
+                updater.validate_macos_zip_archive(nfd_zip)
+
+            # 5. Raw dot / double-slash components & non-dir trailing slash.
+            for bad_name in ("App.app/./Contents/Info.plist", "App.app//Contents/Info.plist"):
+                bad_dot = root / f"bad-{abs(hash(bad_name))}.zip"
+                with zipfile.ZipFile(bad_dot, "w") as zf:
+                    zf.writestr(bad_name, b"x")
+                with self.assertRaises(updater.UpdateError):
+                    updater.validate_macos_zip_archive(bad_dot)
+
+            bad_slash = root / "bad-slash.zip"
+            with zipfile.ZipFile(bad_slash, "w") as zf:
+                info = zipfile.ZipInfo("App.app/Contents/file/")
+                info.external_attr = (stat.S_IFREG | 0o644) << 16
+                zf.writestr(info, b"x")
+            with self.assertRaises(updater.UpdateError):
+                updater.validate_macos_zip_archive(bad_slash)
+
+            # 6. Setuid file and unreadable (0o555 / 0o000) directory modes rejected.
+            suid_zip = root / "suid.zip"
+            with zipfile.ZipFile(suid_zip, "w") as zf:
+                info = zipfile.ZipInfo("App.app/Contents/MacOS/tool")
+                info.external_attr = (stat.S_IFREG | 0o4755) << 16
+                zf.writestr(info, b"x")
+            with self.assertRaises(updater.UpdateError):
+                updater.validate_macos_zip_archive(suid_zip)
+
+            ro_dir_zip = root / "ro-dir.zip"
+            with zipfile.ZipFile(ro_dir_zip, "w") as zf:
+                info = zipfile.ZipInfo("App.app/Contents/Locked/")
+                info.external_attr = (stat.S_IFDIR | 0o555) << 16
+                zf.writestr(info, b"")
+            with self.assertRaises(updater.UpdateError):
+                updater.validate_macos_zip_archive(ro_dir_zip)
+
+    def test_extracted_tree_onerror_rmtree_force_and_subprocess_timeouts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # _rmtree_force removes read-only directory trees cleanly.
+            ro_root = root / "ro_stage"
+            nested = ro_root / "sub"
+            nested.mkdir(parents=True)
+            f = nested / "file.txt"
+            f.write_text("hi", encoding="utf-8")
+            f.chmod(0o444)
+            nested.chmod(0o555)
+            updater._rmtree_force(ro_root)
+            self.assertFalse(ro_root.exists())
+
+            # _validate_extracted_tree raises UpdateError on unreadable directory (when non-root).
+            if os.name == "posix" and os.geteuid() != 0:
+                app_dir = root / "Locked.app"
+                locked = app_dir / "Contents" / "Secret"
+                locked.mkdir(parents=True)
+                (locked / "hidden").write_text("x", encoding="utf-8")
+                locked.chmod(0o000)
+                try:
+                    with self.assertRaises(updater.UpdateError):
+                        updater._validate_extracted_tree(app_dir)
+                finally:
+                    locked.chmod(0o700)
+
+            # codesign TimeoutExpired is wrapped in UpdateError.
+            ok_app = root / "Ok.app"
+            (ok_app / "Contents" / "MacOS").mkdir(parents=True)
+            exe = ok_app / "Contents" / "MacOS" / "App"
+            exe.write_bytes(b"#!/bin/sh\n")
+            exe.chmod(0o755)
+            with (ok_app / "Contents" / "Info.plist").open("wb") as handle:
+                plistlib.dump(
+                    {
+                        "CFBundleIdentifier": "com.example.ok",
+                        "CFBundleShortVersionString": "15.0.0",
+                        "CFBundleExecutable": "App",
+                    },
+                    handle,
+                )
+            with mock.patch(
+                "tools.can_dashboard.updater.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(cmd="codesign", timeout=30),
+            ):
+                with self.assertRaises(updater.UpdateError):
+                    updater.validate_staged_macos_app(
+                        ok_app,
+                        expected_version="15.0.0",
+                        expected_bundle_id="com.example.ok",
+                        verify_codesign=True,
+                    )
+
+    def test_download_truncated_content_length_disk_error_rate_limit_and_links(self) -> None:
+        # 1. Truncated Content-Length must raise NetworkUpdateError (not ChecksumError).
+        full_payload = b"0123456789abcdef"
+        sha = hashlib.sha256(full_payload).hexdigest()
+        sums_url = "https://github.com/irudoy/v/releases/download/v15.0.0/SHA256SUMS.txt"
+        bin_url = "https://github.com/irudoy/v/releases/download/v15.0.0/vq-can-telemetry-v15.0.0-windows-x64-setup.exe"
+        sums_text = f"{sha}  vq-can-telemetry-v15.0.0-windows-x64-setup.exe\n".encode("utf-8")
+
+        routes = {
+            sums_url: _FakeHttpResponse(sums_text),
+            bin_url: _FakeHttpResponse(full_payload[:5], headers={"Content-Length": str(len(full_payload))}),
+        }
+        client = updater.UpdateClient(
+            repo="irudoy/v",
+            current_version="14.9.1",
+            platform_target=updater.PlatformTarget("windows", "x64", True, "Windows x64"),
+            opener_factory=lambda _fn: _FakeOpener(routes),
+        )
+        rel = updater.ReleaseInfo(
+            tag_name="v15.0.0",
+            version="15.0.0",
+            semver=updater.parse_semver("15.0.0"),
+            name="v15.0.0",
+            body="",
+            html_url="https://github.com/irudoy/v/releases/tag/v15.0.0",
+            published_at="2026-04-01T00:00:00Z",
+            prerelease=False,
+            platform_asset=updater.ReleaseAsset(
+                name="vq-can-telemetry-v15.0.0-windows-x64-setup.exe",
+                download_url=bin_url,
+                size=len(full_payload),
+            ),
+            checksums_asset=updater.ReleaseAsset(
+                name="SHA256SUMS.txt",
+                download_url=sums_url,
+                size=len(sums_text),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(updater.NetworkUpdateError) as ctx:
+                client.download_and_verify(rel, staging_root=Path(tmp))
+            self.assertIn("Incomplete download", str(ctx.exception))
+
+        # 1b. Local disk write OSError raises UpdateError (not NetworkUpdateError).
+        full_routes = {
+            sums_url: _FakeHttpResponse(sums_text),
+            bin_url: _FakeHttpResponse(full_payload, headers={"Content-Length": str(len(full_payload))}),
+        }
+        disk_client = updater.UpdateClient(
+            repo="irudoy/v",
+            current_version="14.9.1",
+            platform_target=updater.PlatformTarget("windows", "x64", True, "Windows x64"),
+            opener_factory=lambda _fn: _FakeOpener(full_routes),
+        )
+
+        class _FailingWriteFile:
+            def __init__(self, fd: int) -> None:
+                self._fd = fd
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                os.close(self._fd)
+                return None
+
+            def write(self, _data):
+                raise OSError("No space left on device")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch("tools.can_dashboard.updater.os.fdopen", side_effect=lambda fd, _m: _FailingWriteFile(fd)):
+                with self.assertRaises(updater.UpdateError) as disk_ctx:
+                    disk_client.download_and_verify(rel, staging_root=Path(tmp))
+                self.assertNotIsInstance(disk_ctx.exception, updater.NetworkUpdateError)
+                self.assertIn("Failed to write", str(disk_ctx.exception))
+
+        # 2. HTTP 429 is reported as rate limit and HTTPError is closed.
+        closed_flag: list[bool] = []
+
+        class _RateLimitOpener:
+            def open(self, req, timeout=10.0):
+                err = urllib.error.HTTPError(
+                    req.full_url,
+                    429,
+                    "Too Many Requests",
+                    {"Retry-After": "60"},
+                    io.BytesIO(b""),
+                )
+                orig_close = err.close
+
+                def _tracked_close():
+                    closed_flag.append(True)
+                    orig_close()
+
+                err.close = _tracked_close  # type: ignore[method-assign]
+                raise err
+
+        rl_client = updater.UpdateClient(
+            repo="irudoy/v",
+            current_version="14.9.1",
+            opener_factory=lambda _fn: _RateLimitOpener(),
+        )
+        with self.assertRaises(updater.NetworkUpdateError) as rl_ctx:
+            rl_client.fetch_releases()
+        self.assertIn("429", str(rl_ctx.exception))
+        self.assertTrue(closed_flag)
+
+        # 3. Relative Link header, case-insensitive rel=next, extra Link params.
+        next_link = updater._extract_next_link(
+            {"Link": '</repos/irudoy/v/releases?per_page=50&page=2>; title="p2"; REL=next'},
+            base_url="https://api.github.com/repos/irudoy/v/releases?per_page=50",
+        )
+        self.assertEqual(next_link, "https://api.github.com/repos/irudoy/v/releases?per_page=50&page=2")
+
+        # 4. Cross-host redirect strips Cookie and respects trailing dot.
+        handler = updater._SafeHttpsRedirectHandler(updater.is_allowed_download_host)
+        orig_req = urllib.request.Request(
+            "https://github.com/irudoy/v/releases/download/v15/app.exe",
+            headers={"Authorization": "Bearer secret", "Cookie": "session=1"},
+        )
+        redir_req = handler.redirect_request(
+            orig_req,
+            None,
+            302,
+            "Found",
+            {},
+            "https://objects.githubusercontent.com/blob/app.exe",
+        )
+        self.assertIsNotNone(redir_req)
+        assert redir_req is not None
+        self.assertFalse(redir_req.has_header("Authorization"))
+        self.assertFalse(redir_req.has_header("Cookie"))
+
+        # 5. ProgramW6432 triggers /ALLUSERS on Windows; versions_equal strips only a single 'v'.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_exe = Path(tmp) / "setup.exe"
+            fake_exe.write_bytes(b"mz")
+            fake_dl = updater.VerifiedDownload(
+                release=rel,
+                asset=rel.platform_asset,
+                path=fake_exe,
+                sha256="a" * 64,
+                size=2,
+            )
+            pf64 = Path(tmp) / "ProgramW6432"
+            inst_dir = pf64 / "VQ CAN Telemetry"
+            inst_dir.mkdir(parents=True)
+            cmd = updater.plan_windows_installer_command(
+                fake_dl,
+                install_dir=inst_dir,
+                environ={"ProgramW6432": str(pf64)},
+            )
+            self.assertIn("/ALLUSERS", cmd)
+
+        self.assertFalse(updater.versions_equal("vv15.0.0", "15.0.0"))
+        self.assertTrue(updater.versions_equal("v15.0.0", "15.0.0"))
+        self.assertIsInstance(updater._published_sort_key("1900-01-01T00:00:00Z"), float)
 
 
 if __name__ == "__main__":

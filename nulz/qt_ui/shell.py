@@ -16,6 +16,7 @@ from PySide6.QtCore import QEvent, QObject, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -228,9 +229,11 @@ class DashboardMainWindow(QMainWindow):
         self._available_update: UpdateCheckResult | None = None
         self._active_update_dialog: UpdateDialog | None = None
         self._update_quit_approved: bool = False
+        self._pending_discard_workspace: bool = False
         self._flashing_active: bool = False
         self._update_cancel_event = threading.Event()
-        self._update_bridge = _BackgroundUpdateBridge(self)
+        # Unparented QObject so Python refcounting keeps it alive until background thread exits.
+        self._update_bridge = _BackgroundUpdateBridge()
         self._update_bridge.update_found.connect(self._on_background_update_found)
         self._update_client_factory: Callable[[], UpdateClient] = UpdateClient
 
@@ -2216,12 +2219,16 @@ class DashboardMainWindow(QMainWindow):
             getattr(origin, "resource", "") in {"mlg", "trc", "excerpt"}
             for origin in tuple(getattr(self.controller, "_pending_resources", ()))
         )
-        recording = (self.controller.recorder is not None) or pending_recording_io
+        bus_rec = getattr(self.controller, "bus_recording", None)
+        bus_writer_active = getattr(bus_rec, "writer", None) is not None
+        recording = (self.controller.recorder is not None) or bus_writer_active or pending_recording_io
         flashing = bool(self._flashing_active)
+        worker_name = getattr(getattr(self.controller, "worker", None), "name", "")
         live_can = bool(
             self.controller.source_is_active()
             and self.controller.player is None
             and self.controller.replay_loading is None
+            and worker_name != "replay-loader"
             and not self.controller.demo_source
         )
         live_protocols = bool(self.controller.active_protocol_sessions())
@@ -2248,7 +2255,7 @@ class DashboardMainWindow(QMainWindow):
         qpa_platform: str | None = None,
     ) -> bool:
         """Run a non-blocking startup update check when allowed by settings and session state."""
-        if self.closed:
+        if self.closed or self._active_update_dialog is not None:
             return False
         s = self.controller.settings
         if not should_run_background_check(
@@ -2300,8 +2307,19 @@ class DashboardMainWindow(QMainWindow):
         ):
             self._available_update = None
 
+    def _on_update_notification_clicked(self) -> None:
+        if self.closed:
+            return
+        if self._active_update_dialog is not None:
+            self.open_update_dialog(auto_check=None)
+            return
+        app = QApplication.instance()
+        if app is not None and app.activeModalWidget() is not None:
+            return
+        self.open_update_dialog(auto_check=None)
+
     def _on_background_update_found(self, result: object) -> None:
-        if self.closed or not isinstance(result, UpdateCheckResult):
+        if self.closed or self._active_update_dialog is not None or not isinstance(result, UpdateCheckResult):
             return
         s = self.controller.settings
         if not s.auto_check_updates:
@@ -2324,7 +2342,7 @@ class DashboardMainWindow(QMainWindow):
             enabled=bool(self.controller.settings.agent.desktop_notifications),
             only_when_inactive=True,
             is_surface_visible=True,
-            on_click=lambda: self.open_update_dialog(auto_check=None),
+            on_click=self._on_update_notification_clicked,
         )
 
     def _save_update_preferences(
@@ -2342,7 +2360,12 @@ class DashboardMainWindow(QMainWindow):
         self._sync_menu_states(force=True)
 
     def confirm_close_for_update(self) -> bool:
-        """Run window close-guards and unsaved-work prompts BEFORE spawning an update installer."""
+        """Run window close-guards and unsaved-work prompts BEFORE spawning an update installer.
+
+        Defers workspace discard and quit-guard bypass until the update hand-off succeeds so
+        a failed installer launch never destroys unsaved work or weakens close guards.
+        """
+        self._pending_discard_workspace = False
         if self.closed:
             return False
         for guard in tuple(self._close_guards):
@@ -2351,18 +2374,39 @@ class DashboardMainWindow(QMainWindow):
         if self.is_workspace_dirty():
             if not self.confirm_unsaved_workspace_changes(
                 "install the update and close the application",
-                discard_reverts_workspace=True,
+                discard_reverts_workspace=False,
             ):
                 return False
-        self._update_quit_approved = True
+            if self.is_workspace_dirty():
+                self._pending_discard_workspace = True
         return True
 
     def _quit_for_update(self) -> None:
+        app = QApplication.instance()
+        if app is not None:
+            for widget in list(app.topLevelWidgets()):
+                if widget is self or not isinstance(widget, QDialog) or not widget.isVisible():
+                    continue
+                if isinstance(widget, SettingsDialog):
+                    widget._committed = True
+                try:
+                    widget.reject()
+                except RuntimeError:
+                    pass
+        if self._pending_discard_workspace:
+            self._pending_discard_workspace = False
+            if self._saved_workspace is not None:
+                self._workspace = self._saved_workspace
+                self.controller.store_settings(workspace=self._saved_workspace)
+                self.controller.flush_settings(timeout=1.5)
+                self._refresh_window_title()
+        self._update_quit_approved = True
         self.close()
         if self.closed:
-            app = QApplication.instance()
             if app is not None:
                 app.quit()
+        else:
+            self._update_quit_approved = False
 
     def open_update_dialog(
         self,
@@ -2370,6 +2414,7 @@ class DashboardMainWindow(QMainWindow):
         auto_check: bool | None = None,
         client: UpdateClient | None = None,
         initial_preferences: tuple[bool, str, str] | None = None,
+        parent: QWidget | None = None,
     ) -> tuple[bool, bool]:
         """Open the operator-confirmed GitHub Releases update dialog.
 
@@ -2395,7 +2440,9 @@ class DashboardMainWindow(QMainWindow):
         initial: UpdateCheckResult | None = None
         if (
             self._available_update is not None
+            and self._available_update.latest is not None
             and self._available_update.channel == channel
+            and not (skipped and versions_equal(self._available_update.latest.version, skipped))
             and auto_check is not True
         ):
             initial = self._available_update
@@ -2412,7 +2459,7 @@ class DashboardMainWindow(QMainWindow):
             on_save_preferences=self._save_update_preferences,
             on_confirm_quit=self.confirm_close_for_update,
             on_request_quit=None,
-            parent=self,
+            parent=self if parent is None else parent,
         )
         self._active_update_dialog = dlg
         prefs_modified = False
@@ -2431,17 +2478,23 @@ class DashboardMainWindow(QMainWindow):
                     and not versions_equal(res.latest.version, self.controller.settings.skipped_version)
                 ):
                     self._available_update = res
-                elif res is not None and (not res.update_available or res.latest is None):
+                elif (
+                    res is not None
+                    and res.channel == self.controller.settings.update_channel
+                    and (not res.update_available or res.latest is None)
+                ):
                     self._available_update = None
                 self._sync_menu_states(force=True)
         finally:
             self._active_update_dialog = None
             dlg.deleteLater()
+            if not quit_requested:
+                self._pending_discard_workspace = False
+                self._update_quit_approved = False
 
         if quit_requested and not self.closed:
+            self._update_quit_approved = True
             QTimer.singleShot(0, self._quit_for_update)
-        else:
-            self._update_quit_approved = False
         return (prefs_modified, quit_requested)
 
     def open_settings_dialog(self) -> None:
@@ -2453,6 +2506,7 @@ class DashboardMainWindow(QMainWindow):
             prefs_modified, quit_req = self.open_update_dialog(
                 auto_check=True,
                 initial_preferences=cur_prefs,
+                parent=dlg_ref[0] if dlg_ref else self,
             )
             if quit_req and dlg_ref:
                 dlg_ref[0]._committed = True
@@ -2495,7 +2549,7 @@ class DashboardMainWindow(QMainWindow):
             parent=self,
         )
         dlg_ref.append(dlg)
-        if dlg.exec() != dlg.DialogCode.Accepted or dlg.result_value is None:
+        if dlg.exec() != dlg.DialogCode.Accepted or dlg.result_value is None or self.closed:
             return
         res = dlg.result_value
         prev_demo = self._demo
@@ -2932,6 +2986,10 @@ class DashboardMainWindow(QMainWindow):
         self._paint_timer.stop()
         self._bg_update_timer.stop()
         self._update_cancel_event.set()
+        try:
+            self._update_bridge.update_found.disconnect()
+        except (RuntimeError, TypeError):
+            pass
         self.notifier.shutdown()
         for listener in tuple(self._shutdown_listeners):
             listener()

@@ -40,6 +40,7 @@ import sys
 import tempfile
 import threading
 from typing import Any, Callable, Mapping, Sequence
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -98,7 +99,8 @@ _SEMVER_RE = re.compile(
 )
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ \t]+\*?(.+?)[ \t]*$")
-_NEXT_LINK_RE = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
+_LINK_ENTRY_RE = re.compile(r"<([^>]+)>([^,]*)")
+_LINK_REL_RE = re.compile(r'(?:^|;)\s*rel\s*=\s*(?:"([^"]*)"|([^\s;]+))', re.IGNORECASE)
 
 
 class UpdateError(RuntimeError):
@@ -217,6 +219,13 @@ def is_newer_version(remote: str, current: str) -> bool:
     return parse_semver(remote) > parse_semver(current)
 
 
+def _strip_single_v(raw: str) -> str:
+    cleaned = raw.strip()
+    if len(cleaned) >= 2 and cleaned[0] in ("v", "V") and cleaned[1].isdigit():
+        return cleaned[1:]
+    return cleaned
+
+
 def versions_equal(left: str, right: str) -> bool:
     """Return True when two version strings parse to the same SemVer precedence."""
     if not left or not right:
@@ -224,7 +233,7 @@ def versions_equal(left: str, right: str) -> bool:
     try:
         return parse_semver(left) == parse_semver(right)
     except ValueError:
-        return left.strip().lstrip("v") == right.strip().lstrip("v")
+        return _strip_single_v(left) == _strip_single_v(right)
 
 
 def validate_github_repo(repo: str) -> str:
@@ -362,10 +371,11 @@ class _SafeHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
             raise
         new_req = super().redirect_request(req, fp, code, msg, headers, validated)
         if new_req is not None:
-            orig_host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower()
-            next_host = (urllib.parse.urlsplit(validated).hostname or "").lower()
+            orig_host = (urllib.parse.urlsplit(req.full_url).hostname or "").rstrip(".").lower()
+            next_host = (urllib.parse.urlsplit(validated).hostname or "").rstrip(".").lower()
             if orig_host != next_host:
                 new_req.remove_header("Authorization")
+                new_req.remove_header("Cookie")
                 new_req.remove_header("X-github-api-version")
                 new_req.remove_header("X-GitHub-Api-Version")
         return new_req
@@ -684,7 +694,7 @@ def _published_sort_key(published_at: str) -> float:
         if cleaned.endswith("Z"):
             cleaned = cleaned[:-1] + "+00:00"
         return datetime.fromisoformat(cleaned).timestamp()
-    except ValueError:
+    except (ValueError, OSError, OverflowError):
         return 0.0
 
 
@@ -879,24 +889,32 @@ def default_staging_root(
     return root / product_slug / "updates"
 
 
-def _extract_next_link(headers: Any) -> str | None:
+def _extract_next_link(headers: Any, *, base_url: str | None = None) -> str | None:
     if not headers:
         return None
     link_header = headers.get("Link") or headers.get("link")
     if not isinstance(link_header, str) or not link_header:
         return None
-    match = _NEXT_LINK_RE.search(link_header)
-    if match is None:
-        return None
-    candidate = match.group(1).strip()
-    try:
-        return validate_https_url(
-            candidate,
-            host_allowed=is_allowed_api_host,
-            label="next releases page URL",
-        )
-    except UpdateError:
-        return None
+    for match in _LINK_ENTRY_RE.finditer(link_header):
+        raw_url = match.group(1).strip()
+        params = match.group(2)
+        rel_match = _LINK_REL_RE.search(params)
+        if rel_match is None:
+            continue
+        rel_value = rel_match.group(1) if rel_match.group(1) is not None else rel_match.group(2)
+        rel_tokens = {tok.lower() for tok in (rel_value or "").split() if tok}
+        if "next" not in rel_tokens:
+            continue
+        candidate = urllib.parse.urljoin(base_url, raw_url) if base_url else raw_url
+        try:
+            return validate_https_url(
+                candidate,
+                host_allowed=is_allowed_api_host,
+                label="next releases page URL",
+            )
+        except UpdateError:
+            return None
+    return None
 
 
 def _ensure_private_dir(path: Path) -> None:
@@ -965,12 +983,23 @@ class UpdateClient:
             opener = self._opener_factory(host_allowed)
             return opener.open(req, timeout=timeout)
         except urllib.error.HTTPError as exc:
-            detail = f"HTTP {exc.code}"
-            if exc.code == 403 and exc.headers and exc.headers.get("X-RateLimit-Remaining") == "0":
-                detail = "GitHub API rate limit exceeded (HTTP 403)"
-            elif exc.code == 404:
-                detail = f"Release endpoint not found for {self.repo} (HTTP 404)"
-            raise NetworkUpdateError(detail) from exc
+            try:
+                detail = f"HTTP {exc.code}"
+                hdrs = exc.headers
+                if exc.code == 429:
+                    detail = "GitHub API rate limit exceeded (HTTP 429)"
+                elif exc.code == 403 and hdrs and (
+                    hdrs.get("X-RateLimit-Remaining") == "0" or hdrs.get("Retry-After") is not None
+                ):
+                    detail = "GitHub API rate limit exceeded (HTTP 403)"
+                elif exc.code == 404:
+                    detail = f"Release endpoint not found for {self.repo} (HTTP 404)"
+                raise NetworkUpdateError(detail) from exc
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
         except urllib.error.URLError as exc:
             raise NetworkUpdateError(f"Network error: {exc.reason}") from exc
         except TimeoutError as exc:
@@ -1041,7 +1070,10 @@ class UpdateClient:
                     max_bytes=MAX_API_RESPONSE_BYTES,
                     cancel_event=cancel_event,
                 )
-                page_next = _extract_next_link(getattr(response, "headers", None))
+                page_next = _extract_next_link(
+                    getattr(response, "headers", None),
+                    base_url=next_url,
+                )
             try:
                 payload = json.loads(raw_bytes.decode("utf-8"))
             except (UnicodeDecodeError, ValueError) as exc:
@@ -1203,39 +1235,46 @@ class UpdateClient:
                     cancel_event=cancel_event,
                 ) as response:
                     total_bytes = asset.size
+                    expected_len: int | None = None
                     header_len = response.headers.get("Content-Length") if response.headers else None
                     if isinstance(header_len, str) and header_len.strip().isdigit():
-                        total_bytes = int(header_len.strip())
+                        expected_len = int(header_len.strip())
+                        total_bytes = expected_len
                     if total_bytes > MAX_DOWNLOAD_BYTES:
                         raise UpdateError(
                             f"Release asset {filename!r} exceeds maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)"
                         )
-                    try:
-                        while True:
-                            if cancel_event is not None and cancel_event.is_set():
-                                raise UpdateCancelledError("Download cancelled by operator")
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise UpdateCancelledError("Download cancelled by operator")
+                        try:
                             chunk = response.read(DOWNLOAD_CHUNK_BYTES)
-                            if not chunk:
-                                break
-                            downloaded += len(chunk)
-                            if downloaded > MAX_DOWNLOAD_BYTES:
-                                raise UpdateError(
-                                    f"Downloaded bytes exceeded maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)"
-                                )
+                        except TimeoutError as exc:
+                            raise NetworkUpdateError("Download timed out") from exc
+                        except ssl.SSLError as exc:
+                            raise NetworkUpdateError(f"TLS error during download: {exc}") from exc
+                        except (http.client.HTTPException, OSError) as exc:
+                            raise NetworkUpdateError(f"Network error during download: {exc}") from exc
+                        if not chunk:
+                            break
+                        downloaded += len(chunk)
+                        if downloaded > MAX_DOWNLOAD_BYTES:
+                            raise UpdateError(
+                                f"Downloaded bytes exceeded maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)"
+                            )
+                        try:
                             handle.write(chunk)
-                            hasher.update(chunk)
-                            if on_progress is not None:
-                                on_progress(downloaded, total_bytes)
-                    except (UpdateCancelledError, UpdateError):
-                        raise
-                    except TimeoutError as exc:
-                        raise NetworkUpdateError("Download timed out") from exc
-                    except ssl.SSLError as exc:
-                        raise NetworkUpdateError(f"TLS error during download: {exc}") from exc
-                    except (http.client.HTTPException, OSError) as exc:
-                        raise NetworkUpdateError(f"Network error during download: {exc}") from exc
+                        except OSError as exc:
+                            raise UpdateError(f"Failed to write update file to disk: {exc}") from exc
+                        hasher.update(chunk)
+                        if on_progress is not None:
+                            on_progress(downloaded, total_bytes)
             if downloaded == 0:
                 raise NetworkUpdateError(f"Downloaded 0 bytes for {filename}")
+            if expected_len is not None and downloaded != expected_len:
+                raise NetworkUpdateError(
+                    f"Incomplete download for {filename}: received {downloaded} of {expected_len} bytes"
+                )
             actual_sha256 = hasher.hexdigest().lower()
             if not hmac.compare_digest(actual_sha256, expected_sha256):
                 raise ChecksumError(
@@ -1293,7 +1332,7 @@ def plan_windows_installer_command(
         env = os.environ if environ is None else environ
         pf_candidates = [
             Path(env[key])
-            for key in ("ProgramFiles", "ProgramFiles(x86)", "PROGRAMFILES")
+            for key in ("ProgramFiles", "ProgramFiles(x86)", "PROGRAMFILES", "ProgramW6432")
             if env.get(key)
         ]
         user_candidates = [
@@ -1309,13 +1348,53 @@ def plan_windows_installer_command(
     return cmd
 
 
+def _norm_zip_segment(segment: str) -> str:
+    """Normalize a path segment for case-insensitive and Unicode NFD/NFC collision checks."""
+    return unicodedata.normalize("NFD", segment).casefold()
+
+
+def _norm_zip_parts(parts: Sequence[str]) -> tuple[str, ...]:
+    return tuple(_norm_zip_segment(part) for part in parts)
+
+
+def _rmtree_force(path: Path) -> None:
+    """Remove a directory tree even if extracted entries have restrictive read-only permissions."""
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink() or path.is_file():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return
+
+    def _fix_and_retry(func: Any, target: str, _exc: Any) -> None:
+        try:
+            parent = os.path.dirname(target)
+            if parent and not os.path.islink(parent):
+                os.chmod(parent, 0o700)
+            if not os.path.islink(target):
+                if os.path.isdir(target):
+                    os.chmod(target, 0o700)
+                else:
+                    os.chmod(target, 0o600)
+            func(target)
+        except OSError:
+            pass
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_fix_and_retry)
+    else:
+        shutil.rmtree(path, onerror=_fix_and_retry)
+
+
 def _resolve_virtual_path(
-    path_parts: tuple[str, ...],
+    norm_path_parts: tuple[str, ...],
     symlinks: Mapping[tuple[str, ...], str],
-    bundle_name: str,
+    norm_bundle_name: str,
 ) -> tuple[str, ...]:
-    """Iteratively resolve a virtual path inside ``bundle_name`` following ``symlinks``."""
-    queue = list(path_parts)
+    """Iteratively resolve a normalized virtual path inside ``norm_bundle_name`` following ``symlinks``."""
+    queue = list(norm_path_parts)
     resolved: list[str] = []
     hops = 0
     while queue:
@@ -1327,19 +1406,19 @@ def _resolve_virtual_path(
                 raise UpdateError("symlink chain escapes .app bundle in macOS archive")
             resolved.pop()
             continue
-        resolved.append(part)
+        resolved.append(_norm_zip_segment(part))
         cur_tuple = tuple(resolved)
         if cur_tuple in symlinks:
             hops += 1
             if hops > MAX_SYMLINK_DEPTH:
                 raise UpdateError("symlink loop or excessive depth in macOS archive")
             target_raw = symlinks[cur_tuple]
-            if not target_raw or "\x00" in target_raw or target_raw.startswith("/"):
+            if not target_raw or "\x00" in target_raw or target_raw.startswith("/") or "\\" in target_raw:
                 raise UpdateError(f"unsafe symlink target in macOS archive: {target_raw!r}")
             resolved.pop()
             target_parts = [seg for seg in target_raw.split("/") if seg != ""]
             queue = target_parts + queue
-    if not resolved or resolved[0] != bundle_name:
+    if not resolved or resolved[0] != norm_bundle_name:
         raise UpdateError("symlink target escapes .app bundle in macOS archive")
     return tuple(resolved)
 
@@ -1354,8 +1433,9 @@ def validate_macos_zip_archive(zip_path: Path) -> str:
         raise UpdateError(f"macOS archive does not exist or is a symlink: {zip_path}")
 
     top_bundles: set[str] = set()
-    seen_lower: set[str] = set()
-    entry_parts_list: list[tuple[str, ...]] = []
+    top_bundles_norm: set[str] = set()
+    seen_norm: set[tuple[str, ...]] = set()
+    entry_norm_parts_list: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
     symlinks: dict[tuple[str, ...], str] = {}
     total_uncompressed = 0
     entry_count = 0
@@ -1369,7 +1449,23 @@ def validate_macos_zip_archive(zip_path: Path) -> str:
                 name = info.filename
                 if not name or "\x00" in name or name.startswith("/") or "\\" in name:
                     raise UpdateError(f"unsafe path in macOS archive: {name!r}")
-                parts = Path(name).parts
+
+                mode = info.external_attr >> 16
+                file_type = stat.S_IFMT(mode)
+                if file_type not in (0, stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK):
+                    raise UpdateError(f"disallowed special file type in macOS archive: {name!r}")
+                if file_type != 0 and (mode & 0o7000) != 0:
+                    raise UpdateError(f"disallowed setuid/setgid/sticky mode in macOS archive: {name!r}")
+                if file_type == stat.S_IFDIR and (mode & 0o700) != 0o700:
+                    raise UpdateError(f"unreadable directory mode in macOS archive: {name!r}")
+
+                is_trailing_dir = name.endswith("/")
+                if is_trailing_dir and file_type not in (0, stat.S_IFDIR):
+                    raise UpdateError(f"non-directory entry has trailing slash in macOS archive: {name!r}")
+                raw_path = name[:-1] if is_trailing_dir else name
+                if not raw_path:
+                    raise UpdateError(f"unsafe path in macOS archive: {name!r}")
+                parts = tuple(raw_path.split("/"))
                 if not parts or any(part in {"", ".", ".."} for part in parts):
                     raise UpdateError(f"unsafe relative component in macOS archive: {name!r}")
                 if not parts[0].endswith(".app"):
@@ -1377,26 +1473,23 @@ def validate_macos_zip_archive(zip_path: Path) -> str:
                         f"unexpected top-level entry {parts[0]!r} in macOS archive (expected .app bundle)"
                     )
                 top_bundles.add(parts[0])
-                if len(top_bundles) > 1:
+                top_bundles_norm.add(_norm_zip_segment(parts[0]))
+                if len(top_bundles) > 1 or len(top_bundles_norm) > 1:
                     raise UpdateError("macOS update archive must contain exactly one .app bundle")
 
-                norm_lower = "/".join(parts).lower()
-                if norm_lower in seen_lower:
+                norm_parts = _norm_zip_parts(parts)
+                if norm_parts in seen_norm:
                     raise UpdateError(f"duplicate or case-colliding path in macOS archive: {name!r}")
-                seen_lower.add(norm_lower)
+                seen_norm.add(norm_parts)
 
                 total_uncompressed += max(0, int(info.file_size))
                 if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES:
                     raise UpdateError("macOS update archive exceeds uncompressed size limit")
 
-                mode = info.external_attr >> 16
-                file_type = stat.S_IFMT(mode)
-                if file_type not in (0, stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK):
-                    raise UpdateError(f"disallowed special file type in macOS archive: {name!r}")
                 if len(parts) == 1 and file_type not in (0, stat.S_IFDIR):
                     raise UpdateError("top-level .app entry in macOS archive must be a directory")
 
-                entry_parts_list.append(parts)
+                entry_norm_parts_list.append((parts, norm_parts))
                 if stat.S_ISLNK(mode):
                     with archive.open(info, "r") as stream:
                         raw_target = stream.read(MAX_SYMLINK_TARGET_BYTES + 1)
@@ -1407,52 +1500,78 @@ def validate_macos_zip_archive(zip_path: Path) -> str:
                         raise UpdateError(
                             f"unsafe symlink target in macOS archive: {name!r} -> {target_raw!r}"
                         )
-                    symlinks[parts] = target_raw
+                    symlinks[norm_parts] = target_raw
     except UpdateError:
         raise
-    except (zipfile.BadZipFile, zlib.error, UnicodeDecodeError, EOFError, OSError) as exc:
+    except (
+        zipfile.BadZipFile,
+        zlib.error,
+        UnicodeDecodeError,
+        EOFError,
+        OSError,
+        RuntimeError,
+        NotImplementedError,
+    ) as exc:
         raise UpdateError(f"corrupt or unreadable macOS update archive: {exc}") from exc
 
     if len(top_bundles) != 1:
         raise UpdateError("macOS update archive does not contain an .app bundle")
     bundle_name = next(iter(top_bundles))
+    norm_bundle_name = _norm_zip_segment(bundle_name)
 
-    # Reject any entry whose parent traverses through a symlink inside the archive.
-    for parts in entry_parts_list:
-        for depth in range(1, len(parts)):
-            prefix = parts[:depth]
+    # Reject any entry whose parent traverses through a symlink inside the archive
+    # (case-insensitive and Unicode NFD/NFC normalized for APFS safety).
+    for raw_parts, norm_parts in entry_norm_parts_list:
+        for depth in range(1, len(norm_parts)):
+            prefix = norm_parts[:depth]
             if prefix in symlinks:
                 raise UpdateError(
-                    f"macOS archive entry traverses through symlink {'/'.join(prefix)!r}: {'/'.join(parts)!r}"
+                    f"macOS archive entry traverses through symlink {'/'.join(raw_parts[:depth])!r}: "
+                    f"{'/'.join(raw_parts)!r}"
                 )
 
     # Iteratively resolve every symlink chain to ensure none escape bundle_name.
-    for link_parts in symlinks:
-        _resolve_virtual_path(link_parts, symlinks, bundle_name)
+    for link_norm_parts in symlinks:
+        _resolve_virtual_path(link_norm_parts, symlinks, norm_bundle_name)
 
     return bundle_name
 
 
 def _validate_extracted_tree(staged_app: Path) -> None:
-    """Post-extraction audit: enforce size/entry limits, file types, and symlink confinement."""
+    """Post-extraction audit: enforce size/entry limits, file types, modes, and symlink confinement."""
     if staged_app.is_symlink() or not staged_app.is_dir():
         raise UpdateError(f"extracted macOS bundle is not a regular directory: {staged_app}")
+
+    def _on_walk_error(exc: OSError) -> None:
+        raise UpdateError(f"failed to inspect extracted macOS bundle directory: {exc}") from exc
+
     entry_count = 0
     total_bytes = 0
-    for dirpath, dirnames, filenames in os.walk(staged_app, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(staged_app, followlinks=False, onerror=_on_walk_error):
         base = Path(dirpath)
         for name in (*dirnames, *filenames):
             entry_count += 1
             if entry_count > MAX_ZIP_ENTRIES:
                 raise UpdateError("extracted macOS bundle exceeds entry limit")
             item = base / name
-            st = item.lstat()
+            try:
+                st = item.lstat()
+            except OSError as exc:
+                raise UpdateError(f"failed to inspect extracted bundle entry {item}: {exc}") from exc
             mode = st.st_mode
+            if (mode & 0o6000) != 0:
+                raise UpdateError(f"extracted macOS bundle contains setuid/setgid entry: {item}")
             if stat.S_ISLNK(mode):
-                raw_target = os.readlink(item)
+                try:
+                    raw_target = os.readlink(item)
+                except OSError as exc:
+                    raise UpdateError(f"failed to read extracted symlink {item}: {exc}") from exc
                 if raw_target.startswith("/") or "\x00" in raw_target:
                     raise UpdateError(f"extracted symlink has unsafe target: {item} -> {raw_target!r}")
-                resolved = item.resolve()
+                try:
+                    resolved = item.resolve()
+                except (RuntimeError, OSError) as exc:
+                    raise UpdateError(f"extracted symlink loop or invalid target: {item} -> {raw_target!r}") from exc
                 try:
                     resolved.relative_to(staged_app)
                 except ValueError as exc:
@@ -1522,7 +1641,12 @@ def validate_staged_macos_app(
         if codesign_runner is not None:
             codesign_runner(cmd)
         else:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            except subprocess.TimeoutExpired as exc:
+                raise UpdateError("codesign verification timed out for staged app") from exc
+            except OSError as exc:
+                raise UpdateError(f"failed to run codesign verification: {exc}") from exc
             if res.returncode != 0:
                 detail = (res.stderr or res.stdout or "").strip()
                 raise UpdateError(f"codesign verification failed for staged app: {detail}")
@@ -1538,14 +1662,25 @@ def render_macos_replace_script(
     backup_app: Path | None = None,
     relaunch: bool = True,
     wait_seconds: int = 30,
+    path_env: str = "/usr/bin:/bin:/usr/sbin:/sbin",
+    log_path: Path | None = None,
 ) -> str:
     """Render an atomic rollback-safe POSIX shell script for macOS ``.app`` replacement."""
     if backup_app is None:
-        token = secrets.token_hex(4)
+        token = secrets.token_hex(8)
         backup_app = target_app.with_name(
             f".{target_app.stem}.backup.{int(parent_pid)}.{token}{target_app.suffix}"
         )
     polls = max(1, int(wait_seconds) * 2)
+    path_line = f"PATH={shlex.quote(path_env)}\nexport PATH\n" if path_env else ""
+    log_lines = ""
+    if log_path is not None:
+        quoted_log = shlex.quote(str(log_path))
+        log_lines = (
+            "set +e\n"
+            f"exec >{quoted_log} 2>&1\n"
+            "set -e\n"
+        )
     relaunch_line = (
         f'open -n {shlex.quote(str(target_app))} >/dev/null 2>&1 || true\n'
         if relaunch
@@ -1554,13 +1689,16 @@ def render_macos_replace_script(
     return (
         "#!/bin/sh\n"
         "set -eu\n"
+        f"{path_line}"
+        f"{log_lines}"
         f"PARENT_PID={int(parent_pid)}\n"
         f"STAGED={shlex.quote(str(staged_app))}\n"
         f"TARGET={shlex.quote(str(target_app))}\n"
         f"BACKUP={shlex.quote(str(backup_app))}\n"
         f"STAGE_ROOT={shlex.quote(str(stage_root))}\n"
         "cleanup() {\n"
-        "  rm -rf \"$STAGE_ROOT\" || true\n"
+        "  chmod -R u+w -- \"$STAGE_ROOT\" 2>/dev/null || true\n"
+        "  rm -rf -- \"$STAGE_ROOT\" || true\n"
         "}\n"
         "trap cleanup EXIT\n"
         "\n"
@@ -1574,26 +1712,33 @@ def render_macos_replace_script(
         "  i=$((i + 1))\n"
         "done\n"
         "if kill -0 \"$PARENT_PID\" 2>/dev/null; then\n"
+        "  echo \"Timed out waiting for parent PID $PARENT_PID to exit.\" >&2\n"
         "  exit 1\n"
         "fi\n"
         "\n"
         "if [ ! -d \"$STAGED\" ]; then\n"
+        "  echo \"Staged bundle missing: $STAGED\" >&2\n"
+        "  exit 1\n"
+        "fi\n"
+        "if [ -e \"$BACKUP\" ] || [ -L \"$BACKUP\" ]; then\n"
+        "  echo \"Backup target already exists: $BACKUP\" >&2\n"
         "  exit 1\n"
         "fi\n"
         "had_target=0\n"
         "if [ -e \"$TARGET\" ] || [ -L \"$TARGET\" ]; then\n"
         "  had_target=1\n"
-        "  mv \"$TARGET\" \"$BACKUP\"\n"
+        "  mv -- \"$TARGET\" \"$BACKUP\"\n"
         "fi\n"
-        "if ! mv \"$STAGED\" \"$TARGET\"; then\n"
+        "if ! mv -- \"$STAGED\" \"$TARGET\"; then\n"
         "  if [ \"$had_target\" -eq 1 ] && ( [ -e \"$BACKUP\" ] || [ -L \"$BACKUP\" ] ); then\n"
-        "    rm -rf \"$TARGET\" || true\n"
-        "    mv \"$BACKUP\" \"$TARGET\" || true\n"
+        "    rm -rf -- \"$TARGET\" || true\n"
+        "    mv -- \"$BACKUP\" \"$TARGET\" || true\n"
         "  fi\n"
+        "  echo \"Failed to move staged bundle into place; rolled back.\" >&2\n"
         "  exit 1\n"
         "fi\n"
         "if [ \"$had_target\" -eq 1 ]; then\n"
-        "  rm -rf \"$BACKUP\" || true\n"
+        "  rm -rf -- \"$BACKUP\" || true\n"
         "fi\n"
         f"{relaunch_line}"
     )
@@ -1608,6 +1753,7 @@ def stage_macos_zip_update(
     extractor: Callable[[Path, Path], None] | None = None,
     codesign_runner: Callable[[Sequence[str]], None] | None = None,
     relaunch: bool = True,
+    log_path: Path | None = None,
 ) -> Path:
     """Verify, extract, validate, and prepare a same-filesystem rollback-safe macOS helper.
 
@@ -1640,24 +1786,34 @@ def stage_macos_zip_update(
             pass
 
     # Stage in target_app.parent so mv "$STAGED" "$TARGET" is guaranteed same-filesystem atomic rename.
-    stage_root = Path(
-        tempfile.mkdtemp(
-            prefix=f".{PRODUCT_SLUG}-apply-v{download.release.version}-",
-            dir=target_app.parent,
+    try:
+        stage_root = Path(
+            tempfile.mkdtemp(
+                prefix=f".{PRODUCT_SLUG}-apply-v{download.release.version}-",
+                dir=target_app.parent,
+            )
         )
-    )
+    except OSError as exc:
+        raise UpdateError(
+            f"Cannot create staging directory in {target_app.parent}: {exc}"
+        ) from exc
     extract_dir = stage_root / "extracted"
     extract_dir.mkdir(parents=True, exist_ok=True)
     try:
         if extractor is not None:
             extractor(download.path, extract_dir)
         else:
-            res = subprocess.run(
-                ("ditto", "-x", "-k", str(download.path), str(extract_dir)),
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
+            try:
+                res = subprocess.run(
+                    ("ditto", "-x", "-k", str(download.path), str(extract_dir)),
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise UpdateError("timed out extracting macOS update archive") from exc
+            except OSError as exc:
+                raise UpdateError(f"failed to run macOS archive extractor: {exc}") from exc
             if res.returncode != 0:
                 detail = (res.stderr or res.stdout or "").strip()
                 raise UpdateError(f"failed to extract macOS update archive: {detail}")
@@ -1677,12 +1833,13 @@ def stage_macos_zip_update(
             target_app=target_app,
             stage_root=stage_root,
             relaunch=relaunch,
+            log_path=log_path,
         )
         script_path.write_text(script_text, encoding="utf-8")
         script_path.chmod(0o700)
         return script_path
     except Exception:
-        shutil.rmtree(stage_root, ignore_errors=True)
+        _rmtree_force(stage_root)
         raise
 
 
@@ -1708,7 +1865,7 @@ class PreparedUpdate:
 
     def cleanup(self) -> None:
         if self.cleanup_dir is not None:
-            shutil.rmtree(self.cleanup_dir, ignore_errors=True)
+            _rmtree_force(self.cleanup_dir)
 
 
 def prepare_verified_update(
@@ -1787,7 +1944,18 @@ def prepare_verified_update(
                     ),
                     spawn_kwargs={"close_fds": True, "start_new_session": True},
                 )
-            script_path = stage_macos_zip_update(download, target_bundle)
+            apply_log: Path | None = None
+            try:
+                log_root = default_staging_root()
+                _ensure_private_dir(log_root)
+                apply_log = log_root / "last-apply.log"
+            except Exception:
+                apply_log = None
+            script_path = stage_macos_zip_update(
+                download,
+                target_bundle,
+                log_path=apply_log,
+            )
             return PreparedUpdate(
                 download=download,
                 command=("/bin/sh", str(script_path)),

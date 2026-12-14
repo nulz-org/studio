@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 from PySide6.QtCore import QPoint, Qt
@@ -1600,9 +1601,62 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     )
                     try:
                         _wait_until(lambda: dlg_ok.current_result is not None and not dlg_ok._checking)
-                        # Background discovery updates menu label cleanly, and rejects stale/wrong-channel results.
+                        # Background discovery updates menu label cleanly, and rejects stale/wrong-channel/suppressed results.
                         win._on_background_update_found(dlg_ok.current_result)
                         self.assertIn("15.0.0", win._menu_actions["app.check_updates"].text())
+                        # Guard: active UpdateDialog suppresses background notification overwrite.
+                        prev_avail = win._available_update
+                        win._active_update_dialog = dlg_ok
+                        try:
+                            win._available_update = None
+                            win._on_background_update_found(dlg_ok.current_result)
+                            self.assertIsNone(win._available_update)
+                        finally:
+                            win._active_update_dialog = None
+                            win._available_update = prev_avail
+                        # Guard: wrong channel, auto_check=False, skipped version all rejected.
+                        win.controller.store_settings(update_channel="prerelease")
+                        win._available_update = None
+                        win._on_background_update_found(dlg_ok.current_result)
+                        self.assertIsNone(win._available_update)
+                        win.controller.store_settings(update_channel="stable", auto_check_updates=False)
+                        win._on_background_update_found(dlg_ok.current_result)
+                        self.assertIsNone(win._available_update)
+                        win.controller.store_settings(auto_check_updates=True, skipped_version="15.0.0")
+                        win._on_background_update_found(dlg_ok.current_result)
+                        self.assertIsNone(win._available_update)
+                        win.controller.store_settings(skipped_version="")
+                        win._on_background_update_found(dlg_ok.current_result)
+                        self.assertIsNotNone(win._available_update)
+
+                        # Untrusted status/asset/safety/progress labels force PlainText (no AutoText HTML).
+                        for lbl in (
+                            dlg_ok.status_label,
+                            dlg_ok.safety_banner,
+                            dlg_ok.asset_label,
+                            dlg_ok.progress_detail,
+                        ):
+                            self.assertEqual(lbl.textFormat(), Qt.TextFormat.PlainText)
+
+                        # Release-notes anchor filter blocks file://, http://, javascript:, and foreign hosts.
+                        from PySide6.QtGui import QDesktopServices
+
+                        opened_urls: list[str] = []
+                        orig_open_url = QDesktopServices.openUrl
+                        QDesktopServices.openUrl = staticmethod(lambda u: (opened_urls.append(u.toString()), True)[1])
+                        try:
+                            for bad_link in (
+                                "file:///etc/hosts",
+                                "javascript:alert(1)",
+                                "http://github.com/irudoy/v",
+                                "https://evil.example/payload",
+                            ):
+                                dlg_ok._on_anchor_clicked(QUrl(bad_link))
+                            self.assertEqual(opened_urls, [])
+                            dlg_ok._on_anchor_clicked(QUrl("https://github.com/irudoy/v/releases/tag/v15.0.0"))
+                            self.assertEqual(opened_urls, ["https://github.com/irudoy/v/releases/tag/v15.0.0"])
+                        finally:
+                            QDesktopServices.openUrl = orig_open_url
 
                         # Download succeeds and verifies SHA-256, but install is blocked while recording.
                         dlg_ok.start_download()
@@ -1658,7 +1712,131 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     finally:
                         dlg_pref.deleteLater()
 
-                    # 4. Real install_safety_state() gates pending recording I/O and active protocol sessions,
+                    # 4. Download cancellation race (cancel vs normal return / cancel vs exception) never deadlocks,
+                    #    and PreparedUpdate.cleanup() always runs on cancel or exception in on_confirm_quit.
+                    for mode in ("race_finish", "race_error"):
+                        with self.subTest(cancel_race=mode):
+                            entered = threading.Event()
+                            proceed = threading.Event()
+
+                            class _RaceClient(updater.UpdateClient):
+                                def download_and_verify(self_c, release, **kwargs):
+                                    entered.set()
+                                    proceed.wait(timeout=2.0)
+                                    if mode == "race_error":
+                                        raise updater.NetworkUpdateError("simulated late network error")
+                                    return updater.VerifiedDownload(
+                                        release=release,
+                                        asset=release.platform_asset,
+                                        path=Path(tmp) / asset_name,
+                                        sha256=good_sha,
+                                        size=len(asset_bytes),
+                                    )
+
+                            race_client = _RaceClient(
+                                repo="irudoy/v",
+                                current_version="14.9.0",
+                                platform_target=win_target,
+                                is_packaged=True,
+                                opener_factory=lambda _fn: _FakeOpener({api_url: releases_payload}),
+                            )
+                            dlg_race = UpdateDialog(
+                                auto_check_updates=True,
+                                update_channel="stable",
+                                skipped_version="",
+                                initial_result=dlg_ok.current_result,
+                                auto_start_check=False,
+                                client=race_client,
+                                parent=win,
+                            )
+                            try:
+                                dlg_race.start_download()
+                                self.assertTrue(entered.wait(timeout=2.0))
+                                # Escape / reject during download cancels instead of closing, then releases lock.
+                                dlg_race.reject()
+                                self.assertTrue(dlg_race._downloading)
+                                proceed.set()
+                                _wait_until(lambda: not dlg_race._downloading)
+                                self.assertIn("cancelled", dlg_race.progress_detail.text().lower())
+                                self.assertIsNone(dlg_race.verified_download)
+                                # Now dialog closes cleanly without deadlock.
+                                dlg_race.reject()
+                            finally:
+                                dlg_race.deleteLater()
+
+                    # PreparedUpdate.cleanup() removes staged dir when on_confirm_quit cancels OR raises.
+                    from unittest import mock
+
+                    for quit_behavior in ("cancel", "raise"):
+                        with self.subTest(prepared_cleanup=quit_behavior):
+                            stage_dir = Path(tmp) / f"staged-{quit_behavior}"
+                            stage_dir.mkdir(parents=True, exist_ok=True)
+                            (stage_dir / "marker").write_text("x", encoding="utf-8")
+                            fake_dl_path = Path(tmp) / asset_name
+                            fake_dl_path.write_bytes(asset_bytes)
+                            assert dlg_ok.current_result is not None and dlg_ok.current_result.latest is not None
+                            rel_obj = dlg_ok.current_result.latest
+                            assert rel_obj.platform_asset is not None
+                            fake_verified = updater.VerifiedDownload(
+                                release=rel_obj,
+                                asset=rel_obj.platform_asset,
+                                path=fake_dl_path,
+                                sha256=good_sha,
+                                size=len(asset_bytes),
+                            )
+                            fake_prepared = updater.PreparedUpdate(
+                                download=fake_verified,
+                                command=("true",),
+                                should_quit=True,
+                                message="Staged",
+                                spawn_kwargs={},
+                                cleanup_dir=stage_dir,
+                            )
+
+                            def _confirm() -> bool:
+                                if quit_behavior == "raise":
+                                    raise RuntimeError("boom in confirm")
+                                return False
+
+                            dlg_clean = UpdateDialog(
+                                auto_check_updates=True,
+                                update_channel="stable",
+                                skipped_version="",
+                                initial_result=dlg_ok.current_result,
+                                auto_start_check=False,
+                                client=good_client,
+                                on_confirm_quit=_confirm,
+                                parent=win,
+                            )
+                            try:
+                                dlg_clean._verified_download = fake_verified
+                                with mock.patch(
+                                    "tools.can_dashboard.qt_ui.dialogs.update_dialog.prepare_verified_update",
+                                    return_value=fake_prepared,
+                                ):
+                                    if quit_behavior == "raise":
+                                        with self.assertRaises(RuntimeError):
+                                            dlg_clean._launch_verified_download()
+                                    else:
+                                        dlg_clean._launch_verified_download()
+                                self.assertFalse(stage_dir.exists())
+                            finally:
+                                dlg_clean.deleteLater()
+
+                    # 5. confirm_close_for_update() defers workspace discard and never leaks _update_quit_approved.
+                    win._saved_workspace = win._workspace
+                    with (
+                        mock.patch.object(win, "is_workspace_dirty", return_value=True),
+                        mock.patch.object(win, "confirm_unsaved_workspace_changes", return_value=True) as mock_ws,
+                    ):
+                        self.assertTrue(win.confirm_close_for_update())
+                        mock_ws.assert_called_once()
+                        self.assertFalse(mock_ws.call_args.kwargs.get("discard_reverts_workspace", True))
+                        self.assertFalse(win._update_quit_approved)
+                        self.assertTrue(win._pending_discard_workspace)
+                    win._pending_discard_workspace = False
+
+                    # 6. Real install_safety_state() gates pending recording I/O and active protocol sessions,
                     #    while NOT false-blocking on replay_loading.
                     from tools.can_dashboard.inbox import Origin
                     from tools.can_dashboard.replay import ReplayProgress
@@ -1684,7 +1862,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 finally:
                     updater.default_staging_root = orig_staging
 
-                # 4. SettingsDialog exposes update preferences and Clear Skipped action.
+                # 7. SettingsDialog exposes update preferences and Clear Skipped action.
                 sdlg = SettingsDialog(
                     theme="dark",
                     channel="PCAN_USBBUS1",
