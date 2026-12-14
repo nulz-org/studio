@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QMenu
 
 from tools.can_dashboard import PRODUCT_NAME
 from tools.can_dashboard.extensions import MenuContribution
+from tools.can_dashboard.updater import versions_equal
 
 if TYPE_CHECKING:
     from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
@@ -229,9 +230,16 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         window.dock_host.is_dock_visible("rom_tree"),
     )
     avail_upd = getattr(window, "_available_update", None)
+    cur_settings = window.controller.settings
     avail_ver = (
         avail_upd.latest.version
-        if (avail_upd is not None and avail_upd.should_notify and avail_upd.latest is not None)
+        if (
+            avail_upd is not None
+            and avail_upd.should_notify
+            and avail_upd.latest is not None
+            and avail_upd.channel == cur_settings.update_channel
+            and not versions_equal(avail_upd.latest.version, cur_settings.skipped_version)
+        )
         else ""
     )
     sig = (

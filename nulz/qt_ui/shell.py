@@ -101,6 +101,7 @@ from tools.can_dashboard.updater import (
     InstallSafetyState,
     UpdateCheckResult,
     UpdateClient,
+    check_install_safety,
     should_run_background_check,
     versions_equal,
 )
@@ -225,6 +226,8 @@ class DashboardMainWindow(QMainWindow):
         self._last_audio_connected: bool | None = None
         self._last_audio_streaming: bool | None = None
         self._available_update: UpdateCheckResult | None = None
+        self._active_update_dialog: UpdateDialog | None = None
+        self._update_quit_approved: bool = False
         self._flashing_active: bool = False
         self._update_cancel_event = threading.Event()
         self._update_bridge = _BackgroundUpdateBridge(self)
@@ -2208,19 +2211,36 @@ class DashboardMainWindow(QMainWindow):
         )
 
     def install_safety_state(self) -> InstallSafetyState:
-        """Return active recording/flashing/live CAN session flags for update safety gating."""
-        recording = self.controller.recorder is not None
+        """Return active recording/flashing/live-session flags for update safety gating."""
+        pending_recording_io = any(
+            getattr(origin, "resource", "") in {"mlg", "trc", "excerpt"}
+            for origin in tuple(getattr(self.controller, "_pending_resources", ()))
+        )
+        recording = (self.controller.recorder is not None) or pending_recording_io
         flashing = bool(self._flashing_active)
-        live_connected = bool(
+        live_can = bool(
             self.controller.source_is_active()
             and self.controller.player is None
-            and not self._demo
+            and self.controller.replay_loading is None
+            and not self.controller.demo_source
         )
+        live_protocols = bool(self.controller.active_protocol_sessions())
+        live_sensors = bool(self.controller.active_external_sensors())
         return InstallSafetyState(
             recording=recording,
             flashing=flashing,
-            live_connected=live_connected,
+            live_connected=live_can or live_protocols or live_sensors,
         )
+
+    def _effective_qpa_platform(self, override: str | None = None) -> str | None:
+        if override is not None:
+            return override
+        app = QApplication.instance()
+        if app is not None:
+            name = (app.platformName() or "").strip()
+            if name:
+                return name
+        return None
 
     def _maybe_start_background_update_check(
         self,
@@ -2235,13 +2255,14 @@ class DashboardMainWindow(QMainWindow):
             auto_check_updates=bool(s.auto_check_updates),
             smoke_test=bool(self.plan.smoke_test),
             safety=self.install_safety_state(),
-            qpa_platform=qpa_platform,
+            qpa_platform=self._effective_qpa_platform(qpa_platform),
         ):
             return False
         channel = s.update_channel
         skipped = s.skipped_version
         cancel_ev = self._update_cancel_event
         client_factory = self._update_client_factory
+        bridge = self._update_bridge
 
         def _worker() -> None:
             try:
@@ -2254,7 +2275,10 @@ class DashboardMainWindow(QMainWindow):
             except Exception:
                 return
             if not cancel_ev.is_set() and result.should_notify:
-                self._update_bridge.update_found.emit(result)
+                try:
+                    bridge.update_found.emit(result)
+                except RuntimeError:
+                    pass
 
         threading.Thread(
             target=_worker,
@@ -2263,22 +2287,44 @@ class DashboardMainWindow(QMainWindow):
         ).start()
         return True
 
+    def _reconcile_available_update(self) -> None:
+        if self._available_update is None:
+            return
+        latest = self._available_update.latest
+        s = self.controller.settings
+        if (
+            latest is None
+            or not self._available_update.should_notify
+            or self._available_update.channel != s.update_channel
+            or (s.skipped_version and versions_equal(latest.version, s.skipped_version))
+        ):
+            self._available_update = None
+
     def _on_background_update_found(self, result: object) -> None:
         if self.closed or not isinstance(result, UpdateCheckResult):
             return
+        s = self.controller.settings
+        if not s.auto_check_updates:
+            return
         if not result.should_notify or result.latest is None:
+            return
+        if result.channel != s.update_channel:
+            return
+        if s.skipped_version and versions_equal(result.latest.version, s.skipped_version):
+            return
+        if check_install_safety(self.install_safety_state()):
             return
         self._available_update = result
         self._sync_menu_states(force=True)
         ver = result.latest.version
-        self.toasts.push(f"Update v{ver} available \u00b7 Help -> Check for Updates...")
+        self.toasts.push(f"Update v{ver} available \u00b7 Help -> Update Available (v{ver})...")
         self.notifier.notify(
             f"{PRODUCT_NAME} v{ver} available",
-            "Open Help -> Check for Updates to review release notes and verify the download.",
+            f"Open Help -> Update Available (v{ver})... to review release notes and verify the download.",
             enabled=bool(self.controller.settings.agent.desktop_notifications),
             only_when_inactive=True,
             is_surface_visible=True,
-            on_click=lambda: self.open_update_dialog(auto_check=False),
+            on_click=lambda: self.open_update_dialog(auto_check=None),
         )
 
     def _save_update_preferences(
@@ -2292,18 +2338,24 @@ class DashboardMainWindow(QMainWindow):
             update_channel=dashboard_settings.normalize_update_channel(update_channel),
             skipped_version=dashboard_settings.normalize_skipped_version(skipped_version),
         )
-        if self._available_update is not None:
-            latest = self._available_update.latest
-            if (
-                latest is None
-                or self._available_update.channel != self.controller.settings.update_channel
-                or (
-                    self.controller.settings.skipped_version
-                    and latest.version == self.controller.settings.skipped_version
-                )
-            ):
-                self._available_update = None
+        self._reconcile_available_update()
         self._sync_menu_states(force=True)
+
+    def confirm_close_for_update(self) -> bool:
+        """Run window close-guards and unsaved-work prompts BEFORE spawning an update installer."""
+        if self.closed:
+            return False
+        for guard in tuple(self._close_guards):
+            if not guard():
+                return False
+        if self.is_workspace_dirty():
+            if not self.confirm_unsaved_workspace_changes(
+                "install the update and close the application",
+                discard_reverts_workspace=True,
+            ):
+                return False
+        self._update_quit_approved = True
+        return True
 
     def _quit_for_update(self) -> None:
         self.close()
@@ -2315,54 +2367,98 @@ class DashboardMainWindow(QMainWindow):
     def open_update_dialog(
         self,
         *,
-        auto_check: bool = True,
+        auto_check: bool | None = None,
         client: UpdateClient | None = None,
-    ) -> None:
-        """Open the operator-confirmed GitHub Releases update dialog."""
+        initial_preferences: tuple[bool, str, str] | None = None,
+    ) -> tuple[bool, bool]:
+        """Open the operator-confirmed GitHub Releases update dialog.
+
+        Returns ``(preferences_modified, quit_requested)``.
+        """
+        if self._active_update_dialog is not None:
+            try:
+                self._active_update_dialog.raise_()
+                self._active_update_dialog.activateWindow()
+            except RuntimeError:
+                self._active_update_dialog = None
+            else:
+                return (False, False)
+
         s = self.controller.settings
-        initial = None
+        if initial_preferences is not None:
+            auto_upd, channel, skipped = initial_preferences
+        else:
+            auto_upd = bool(s.auto_check_updates)
+            channel = s.update_channel
+            skipped = s.skipped_version
+
+        initial: UpdateCheckResult | None = None
         if (
             self._available_update is not None
-            and self._available_update.channel == s.update_channel
-            and not auto_check
+            and self._available_update.channel == channel
+            and auto_check is not True
         ):
             initial = self._available_update
+        should_start_check = (initial is None) if auto_check is None else bool(auto_check)
+
         dlg = UpdateDialog(
-            auto_check_updates=bool(s.auto_check_updates),
-            update_channel=s.update_channel,
-            skipped_version=s.skipped_version,
+            auto_check_updates=bool(auto_upd),
+            update_channel=channel,
+            skipped_version=skipped,
             initial_result=initial,
-            auto_start_check=auto_check,
+            auto_start_check=should_start_check,
             client=client if client is not None else self._update_client_factory(),
             safety_provider=self.install_safety_state,
             on_save_preferences=self._save_update_preferences,
-            on_request_quit=self._quit_for_update,
+            on_confirm_quit=self.confirm_close_for_update,
+            on_request_quit=None,
             parent=self,
         )
+        self._active_update_dialog = dlg
+        prefs_modified = False
+        quit_requested = False
         try:
             dlg.exec()
-            res = dlg.current_result
-            if (
-                res is not None
-                and res.update_available
-                and res.latest is not None
-                and res.channel == self.controller.settings.update_channel
-                and not versions_equal(res.latest.version, self.controller.settings.skipped_version)
-            ):
-                self._available_update = res
-            elif res is not None and (not res.update_available or res.latest is None):
-                self._available_update = None
-            self._sync_menu_states(force=True)
+            prefs_modified = bool(dlg.preferences_modified)
+            quit_requested = bool(dlg.quit_requested)
+            if not self.closed and not quit_requested:
+                res = dlg.current_result
+                if (
+                    res is not None
+                    and res.should_notify
+                    and res.latest is not None
+                    and res.channel == self.controller.settings.update_channel
+                    and not versions_equal(res.latest.version, self.controller.settings.skipped_version)
+                ):
+                    self._available_update = res
+                elif res is not None and (not res.update_available or res.latest is None):
+                    self._available_update = None
+                self._sync_menu_states(force=True)
         finally:
+            self._active_update_dialog = None
             dlg.deleteLater()
+
+        if quit_requested and not self.closed:
+            QTimer.singleShot(0, self._quit_for_update)
+        else:
+            self._update_quit_approved = False
+        return (prefs_modified, quit_requested)
 
     def open_settings_dialog(self) -> None:
         prev_ui_scale = self.controller.settings.ui_scale
         dlg_ref: list[SettingsDialog] = []
 
         def _check_updates_from_settings() -> None:
-            self.open_update_dialog()
-            if dlg_ref:
+            cur_prefs = dlg_ref[0].current_update_preferences() if dlg_ref else None
+            prefs_modified, quit_req = self.open_update_dialog(
+                auto_check=True,
+                initial_preferences=cur_prefs,
+            )
+            if quit_req and dlg_ref:
+                dlg_ref[0]._committed = True
+                dlg_ref[0].reject()
+                return
+            if prefs_modified and dlg_ref:
                 s = self.controller.settings
                 dlg_ref[0].sync_update_preferences(
                     auto_check_updates=bool(s.auto_check_updates),
@@ -2435,6 +2531,7 @@ class DashboardMainWindow(QMainWindow):
             update_channel=res.update_channel,
             skipped_version=res.skipped_version,
         )
+        self._reconcile_available_update()
         self.controller.sync_workspace_runtime()
         self._sync_workspace_ui()
         self._last_widget_paint_sig = None
@@ -2842,7 +2939,7 @@ class DashboardMainWindow(QMainWindow):
         self.controller.drain_until_idle(timeout=2.0)
 
     def closeEvent(self, event) -> None:
-        if not self.closed:
+        if not self.closed and not self._update_quit_approved:
             for guard in tuple(self._close_guards):
                 if not guard():
                     event.ignore()

@@ -11,9 +11,9 @@ Security and safety invariants:
 - Re-verification of the downloaded file's SHA-256 immediately before launch to
   prevent TOCTOU tampering on disk.
 - Explicit safety gate blocking installer launch while telemetry recording,
-  ECU flashing, or a live CAN session is active.
+  ECU flashing, or a live CAN/protocol/sensor session is active.
 - Background update checks are strictly suppressed during ``--smoke-test``,
-  offscreen/headless test runs, and active recording/flashing/live CAN sessions.
+  offscreen/headless runs, and active recording/flashing/live sessions.
 """
 
 from __future__ import annotations
@@ -22,12 +22,14 @@ from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import hmac
+import http.client
 import json
 import os
 from pathlib import Path
 import platform as py_platform
 import plistlib
 import re
+import secrets
 import shlex
 import shutil
 import ssl
@@ -42,6 +44,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 
 from tools.can_dashboard import (
     GITHUB_REPO,
@@ -56,22 +59,33 @@ LOG = dashboard_log.logger()
 
 UPDATE_CHANNELS: tuple[str, ...] = ("stable", "prerelease")
 DEFAULT_UPDATE_CHANNEL = "stable"
+DEFAULT_MACOS_BUNDLE_ID = f"com.github.irudoy.vhrev.{PRODUCT_SLUG}"
 
 DEFAULT_API_TIMEOUT = 10.0
 DEFAULT_DOWNLOAD_TIMEOUT = 30.0
-DEFAULT_RELEASES_PER_PAGE = 20
+DEFAULT_RELEASES_PER_PAGE = 50
+MAX_RELEASE_PAGES = 4
 DOWNLOAD_CHUNK_BYTES = 64 * 1024
 MAX_API_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_MANIFEST_BYTES = 1 * 1024 * 1024
 MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
 MAX_ZIP_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
 MAX_ZIP_ENTRIES = 50_000
+MAX_SYMLINK_TARGET_BYTES = 4096
+MAX_SYMLINK_DEPTH = 32
 MAX_REDIRECTS = 5
 
 ALLOWED_API_HOSTS: frozenset[str] = frozenset({"api.github.com"})
 ALLOWED_WEB_HOSTS: frozenset[str] = frozenset({"github.com"})
-ALLOWED_ASSET_HOSTS: frozenset[str] = frozenset({"github.com", "api.github.com"})
-ALLOWED_ASSET_HOST_SUFFIX = ".githubusercontent.com"
+ALLOWED_ASSET_HOSTS: frozenset[str] = frozenset(
+    {
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    }
+)
 
 CHECKSUM_FILENAMES: frozenset[str] = frozenset({"sha256sums.txt", "sha256sums"})
 HEADLESS_QPA_PLATFORMS: frozenset[str] = frozenset({"offscreen", "minimal", "vnc"})
@@ -84,6 +98,7 @@ _SEMVER_RE = re.compile(
 )
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ \t]+\*?(.+?)[ \t]*$")
+_NEXT_LINK_RE = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
 
 
 class UpdateError(RuntimeError):
@@ -103,7 +118,7 @@ class UpdateCancelledError(UpdateError):
 
 
 class UnsafeInstallError(UpdateError):
-    """Raised when an active recording, flashing, or live CAN session blocks installation."""
+    """Raised when an active recording, flashing, or live session blocks installation."""
 
 
 @dataclass(frozen=True)
@@ -131,7 +146,7 @@ class SemVer:
         return self.canonical
 
     def _cmp_key(self) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]]:
-        # SemVer 2.0.0 §11: stable release has higher precedence than any pre-release;
+        # SemVer 2.0.0 section 11: stable release has higher precedence than any pre-release;
         # numeric identifiers have lower precedence than non-numeric identifiers.
         if not self.prerelease:
             return (self.major, self.minor, self.patch, 1, ())
@@ -225,13 +240,31 @@ def validate_github_repo(repo: str) -> str:
     return cleaned
 
 
-def resolve_update_repo(override: str | None = None) -> str:
-    """Resolve the target GitHub ``owner/repo`` for release checks."""
+def is_packaged_app() -> bool:
+    """Return True when running from a PyInstaller frozen executable/bundle."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def resolve_update_repo(
+    override: str | None = None,
+    *,
+    packaged: bool | None = None,
+) -> str:
+    """Resolve the target GitHub ``owner/repo`` for release checks.
+
+    Packaged builds ignore ``VQ_UPDATE_REPO`` to prevent environment-variable
+    hijacking of the update feed; source checkouts may override via env.
+    """
     if override is not None and override.strip():
         return validate_github_repo(override)
-    env_repo = os.environ.get("VQ_UPDATE_REPO", "").strip()
-    if env_repo:
-        return validate_github_repo(env_repo)
+    is_pkg = is_packaged_app() if packaged is None else bool(packaged)
+    if not is_pkg:
+        env_repo = os.environ.get("VQ_UPDATE_REPO", "").strip()
+        if env_repo:
+            try:
+                return validate_github_repo(env_repo)
+            except ValueError:
+                LOG.warning("ignoring invalid VQ_UPDATE_REPO=%r", env_repo)
     return validate_github_repo(GITHUB_REPO)
 
 
@@ -244,14 +277,7 @@ def is_allowed_web_host(host: str) -> bool:
 
 
 def is_allowed_download_host(host: str) -> bool:
-    normalized = host.rstrip(".").lower()
-    if normalized in ALLOWED_ASSET_HOSTS:
-        return True
-    return (
-        normalized.endswith(ALLOWED_ASSET_HOST_SUFFIX)
-        and len(normalized) > len(ALLOWED_ASSET_HOST_SUFFIX)
-        and not normalized.startswith(".")
-    )
+    return host.rstrip(".").lower() in ALLOWED_ASSET_HOSTS
 
 
 def validate_https_url(
@@ -260,11 +286,17 @@ def validate_https_url(
     host_allowed: Callable[[str], bool],
     label: str = "URL",
 ) -> str:
-    """Enforce strict HTTPS-only URLs without credentials on allowlisted hosts."""
+    """Enforce strict HTTPS-only URLs without credentials or control chars on allowlisted hosts."""
     if not isinstance(url, str) or not url.strip():
         raise UpdateError(f"missing {label}")
     cleaned = url.strip()
-    parsed = urllib.parse.urlsplit(cleaned)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise UpdateError(f"rejected control character in {label}")
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+        port = parsed.port
+    except ValueError as exc:
+        raise UpdateError(f"malformed {label}: {exc}") from exc
     if parsed.scheme.lower() != "https":
         raise UpdateError(f"rejected non-HTTPS {label}: {cleaned!r}")
     if parsed.username is not None or parsed.password is not None:
@@ -272,8 +304,8 @@ def validate_https_url(
     host = (parsed.hostname or "").strip().lower()
     if not host or not host_allowed(host):
         raise UpdateError(f"rejected untrusted host {host!r} for {label}")
-    if parsed.port not in (None, 443):
-        raise UpdateError(f"rejected non-standard HTTPS port {parsed.port} for {label}")
+    if port not in (None, 443):
+        raise UpdateError(f"rejected non-standard HTTPS port {port} for {label}")
     return cleaned
 
 
@@ -315,17 +347,27 @@ class _SafeHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         resolved = urllib.parse.urljoin(req.full_url, newurl)
-        validated = validate_https_url(
-            resolved,
-            host_allowed=self._host_allowed,
-            label="redirect URL",
-        )
+        try:
+            validated = validate_https_url(
+                resolved,
+                host_allowed=self._host_allowed,
+                label="redirect URL",
+            )
+        except Exception:
+            if fp is not None:
+                try:
+                    fp.close()
+                except Exception:
+                    pass
+            raise
         new_req = super().redirect_request(req, fp, code, msg, headers, validated)
         if new_req is not None:
             orig_host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower()
             next_host = (urllib.parse.urlsplit(validated).hostname or "").lower()
             if orig_host != next_host:
                 new_req.remove_header("Authorization")
+                new_req.remove_header("X-github-api-version")
+                new_req.remove_header("X-GitHub-Api-Version")
         return new_req
 
 
@@ -375,11 +417,6 @@ def detect_platform_target(
     return PlatformTarget("other", raw_machine or "other", False, f"{plat} ({raw_machine or 'unknown'})")
 
 
-def is_packaged_app() -> bool:
-    """Return True when running from a PyInstaller frozen executable/bundle."""
-    return bool(getattr(sys, "frozen", False))
-
-
 def current_windows_install_dir(*, executable: Path | None = None) -> Path | None:
     """Return the installation directory of the running packaged Windows executable."""
     exe = Path(executable if executable is not None else sys.executable).resolve()
@@ -426,6 +463,10 @@ class ReleaseInfo:
     checksums_asset: ReleaseAsset | None
     all_assets: tuple[ReleaseAsset, ...] = ()
 
+    @property
+    def is_installable(self) -> bool:
+        return self.platform_asset is not None and self.checksums_asset is not None
+
 
 @dataclass(frozen=True)
 class UpdateCheckResult:
@@ -443,7 +484,12 @@ class UpdateCheckResult:
     @property
     def should_notify(self) -> bool:
         """True when a background check should alert the operator."""
-        return self.update_available and not self.skipped
+        return (
+            self.update_available
+            and not self.skipped
+            and self.latest is not None
+            and self.latest.is_installable
+        )
 
 
 @dataclass(frozen=True)
@@ -472,9 +518,9 @@ def check_install_safety(state: InstallSafetyState) -> tuple[str, ...]:
     if state.flashing:
         reasons.append("ECU flashing is in progress. Wait for flashing to finish before updating.")
     if state.recording:
-        reasons.append("Telemetry recording is active. Stop recording before installing an update.")
+        reasons.append("Telemetry recording or log export is active. Wait for it to finish before installing an update.")
     if state.live_connected:
-        reasons.append("A live CAN session is connected. Disconnect before installing an update.")
+        reasons.append("A live CAN/ECU/sensor session is active. Disconnect before installing an update.")
     return tuple(reasons)
 
 
@@ -577,22 +623,19 @@ def match_platform_asset(
     *,
     product_slug: str = PRODUCT_SLUG,
 ) -> ReleaseAsset | None:
-    """Pick the best matching installer/archive asset for ``target``."""
+    """Pick the best matching installer/archive asset for ``target`` belonging to ``product_slug``."""
     if not target.supported:
         return None
-    slug_low = product_slug.lower()
+    slug_prefix = f"{product_slug.lower()}-"
     if target.os_name == "windows" and target.arch == "x64":
         patterns = (
-            lambda n: n.startswith(f"{slug_low}-") and n.endswith("-windows-x64-setup.exe"),
-            lambda n: n.endswith("-windows-x64-setup.exe"),
-            lambda n: n.startswith(f"{slug_low}-") and n.endswith("-windows-x64.exe"),
+            lambda n: n.startswith(slug_prefix) and n.endswith("-windows-x64-setup.exe"),
+            lambda n: n.startswith(slug_prefix) and n.endswith("-windows-x64.exe"),
         )
     elif target.os_name == "macos" and target.arch == "arm64":
         patterns = (
-            lambda n: n.startswith(f"{slug_low}-") and n.endswith("-macos-arm64.zip"),
-            lambda n: n.startswith(f"{slug_low}-") and n.endswith("-macos-arm64.dmg"),
-            lambda n: n.endswith("-macos-arm64.zip"),
-            lambda n: n.endswith("-macos-arm64.dmg"),
+            lambda n: n.startswith(slug_prefix) and n.endswith("-macos-arm64.zip"),
+            lambda n: n.startswith(slug_prefix) and n.endswith("-macos-arm64.dmg"),
         )
     else:
         return None
@@ -724,8 +767,8 @@ def parse_releases(
 
     candidates.sort(
         key=lambda rel: (
+            1 if (resolved_target.supported and rel.is_installable) else 0,
             rel.semver,
-            1 if (rel.platform_asset is not None and rel.checksums_asset is not None) else 0,
             _published_sort_key(rel.published_at),
         ),
         reverse=True,
@@ -736,12 +779,13 @@ def parse_releases(
 def parse_sha256sums(text: str) -> dict[str, str]:
     """Parse a ``SHA256SUMS(.txt)`` manifest into ``{filename: lowercase_hex_digest}``.
 
-    Rejects path-traversal entries and conflicting duplicate filenames (fail-closed).
+    Handles optional UTF-8 BOM and rejects path-traversal or conflicting entries (fail-closed).
     """
     if not isinstance(text, str):
         raise ChecksumError("SHA256SUMS manifest must be text")
+    cleaned_text = text.lstrip("\ufeff")
     mapping: dict[str, str] = {}
-    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+    for line_no, raw_line in enumerate(cleaned_text.splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -793,16 +837,22 @@ def compute_file_sha256(path: Path) -> str:
 
 
 def verify_file_sha256(path: Path, expected_hex: str) -> str:
-    """Verify ``path`` against ``expected_hex`` (fail-closed, constant-time compare)."""
+    """Verify a regular (non-symlink) file against ``expected_hex`` (fail-closed)."""
     if not isinstance(expected_hex, str) or not _SHA256_HEX_RE.fullmatch(expected_hex.strip()):
         raise ChecksumError("invalid expected SHA-256 digest")
     expected = expected_hex.strip().lower()
-    if not Path(path).is_file():
-        raise ChecksumError(f"file missing for SHA-256 verification: {path}")
-    actual = compute_file_sha256(Path(path))
+    target = Path(path)
+    if target.is_symlink():
+        raise ChecksumError(f"refusing to verify symlinked update artifact: {target}")
+    if not target.is_file():
+        raise ChecksumError(f"file missing for SHA-256 verification: {target}")
+    try:
+        actual = compute_file_sha256(target)
+    except OSError as exc:
+        raise ChecksumError(f"failed reading {target.name} for SHA-256 verification: {exc}") from exc
     if not hmac.compare_digest(actual, expected):
         raise ChecksumError(
-            f"SHA-256 mismatch for {Path(path).name}: expected {expected[:16]}..., got {actual[:16]}..."
+            f"SHA-256 mismatch for {target.name}: expected {expected[:16]}..., got {actual[:16]}..."
         )
     return actual
 
@@ -829,6 +879,39 @@ def default_staging_root(
     return root / product_slug / "updates"
 
 
+def _extract_next_link(headers: Any) -> str | None:
+    if not headers:
+        return None
+    link_header = headers.get("Link") or headers.get("link")
+    if not isinstance(link_header, str) or not link_header:
+        return None
+    match = _NEXT_LINK_RE.search(link_header)
+    if match is None:
+        return None
+    candidate = match.group(1).strip()
+    try:
+        return validate_https_url(
+            candidate,
+            host_allowed=is_allowed_api_host,
+            label="next releases page URL",
+        )
+    except UpdateError:
+        return None
+
+
+def _ensure_private_dir(path: Path) -> None:
+    if path.is_symlink():
+        raise UpdateError(f"refusing to use symlinked staging directory: {path}")
+    path.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink() or not path.is_dir():
+        raise UpdateError(f"invalid staging directory: {path}")
+    if os.name != "nt":
+        try:
+            path.chmod(0o700)
+        except OSError:
+            pass
+
+
 class UpdateClient:
     """Stateless GitHub Releases client for discovery, download, and SHA-256 verification."""
 
@@ -844,12 +927,12 @@ class UpdateClient:
         download_timeout: float = DEFAULT_DOWNLOAD_TIMEOUT,
         opener_factory: Callable[[Callable[[str], bool]], Any] | None = None,
     ) -> None:
-        self.repo = resolve_update_repo(repo)
+        self.is_packaged = is_packaged_app() if is_packaged is None else bool(is_packaged)
+        self.repo = resolve_update_repo(repo, packaged=self.is_packaged)
         self.current_version = parse_semver(current_version).canonical
         self.current_semver = parse_semver(current_version)
         self.product_slug = product_slug
         self.platform_target = detect_platform_target() if platform_target is None else platform_target
-        self.is_packaged = is_packaged_app() if is_packaged is None else bool(is_packaged)
         self.api_timeout = float(api_timeout)
         self.download_timeout = float(download_timeout)
         self._opener_factory = _build_https_opener if opener_factory is None else opener_factory
@@ -865,19 +948,21 @@ class UpdateClient:
         host_allowed: Callable[[str], bool],
         accept: str,
         timeout: float,
+        cancel_event: threading.Event | None = None,
     ):
+        if cancel_event is not None and cancel_event.is_set():
+            raise UpdateCancelledError("Update operation cancelled")
         validated = validate_https_url(url, host_allowed=host_allowed, label="request URL")
-        req = urllib.request.Request(
-            validated,
-            headers={
-                "User-Agent": self.user_agent,
-                "Accept": accept,
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
-            method="GET",
-        )
-        opener = self._opener_factory(host_allowed)
+        headers = {
+            "User-Agent": self.user_agent,
+            "Accept": accept,
+        }
+        host = (urllib.parse.urlsplit(validated).hostname or "").lower()
+        if is_allowed_api_host(host):
+            headers["X-GitHub-Api-Version"] = "2022-11-28"
+        req = urllib.request.Request(validated, headers=headers, method="GET")
         try:
+            opener = self._opener_factory(host_allowed)
             return opener.open(req, timeout=timeout)
         except urllib.error.HTTPError as exc:
             detail = f"HTTP {exc.code}"
@@ -892,7 +977,7 @@ class UpdateClient:
             raise NetworkUpdateError("Update request timed out") from exc
         except ssl.SSLError as exc:
             raise NetworkUpdateError(f"TLS verification failed: {exc}") from exc
-        except OSError as exc:
+        except (http.client.HTTPException, OSError) as exc:
             raise NetworkUpdateError(f"Connection error: {exc}") from exc
 
     def _read_bounded(
@@ -904,16 +989,25 @@ class UpdateClient:
     ) -> bytes:
         chunks: list[bytes] = []
         total = 0
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                raise UpdateCancelledError("Update check cancelled")
-            chunk = response.read(DOWNLOAD_CHUNK_BYTES)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise UpdateError(f"response exceeded maximum allowed size ({max_bytes} bytes)")
-            chunks.append(chunk)
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise UpdateCancelledError("Update check cancelled")
+                chunk = response.read(DOWNLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise UpdateError(f"response exceeded maximum allowed size ({max_bytes} bytes)")
+                chunks.append(chunk)
+        except (UpdateCancelledError, UpdateError):
+            raise
+        except TimeoutError as exc:
+            raise NetworkUpdateError("Update request timed out while reading response") from exc
+        except ssl.SSLError as exc:
+            raise NetworkUpdateError(f"TLS error while reading response: {exc}") from exc
+        except (http.client.HTTPException, OSError) as exc:
+            raise NetworkUpdateError(f"Network error while reading response: {exc}") from exc
         return b"".join(chunks)
 
     def fetch_releases(
@@ -921,28 +1015,58 @@ class UpdateClient:
         *,
         channel: str = DEFAULT_UPDATE_CHANNEL,
         per_page: int = DEFAULT_RELEASES_PER_PAGE,
+        max_pages: int = MAX_RELEASE_PAGES,
         cancel_event: threading.Event | None = None,
     ) -> list[ReleaseInfo]:
-        """Fetch and parse GitHub Releases for ``self.repo``."""
+        """Fetch and parse GitHub Releases for ``self.repo`` with bounded pagination."""
         count = max(1, min(100, int(per_page)))
-        url = f"https://api.github.com/repos/{self.repo}/releases?per_page={count}"
-        with self._open_url(
-            url,
-            host_allowed=is_allowed_api_host,
-            accept="application/vnd.github+json",
-            timeout=self.api_timeout,
-        ) as response:
-            raw_bytes = self._read_bounded(
-                response,
-                max_bytes=MAX_API_RESPONSE_BYTES,
+        page_limit = max(1, min(10, int(max_pages)))
+        next_url: str | None = f"https://api.github.com/repos/{self.repo}/releases?per_page={count}"
+        raw_items: list[Any] = []
+        visited_urls: set[str] = set()
+
+        for _ in range(page_limit):
+            if next_url is None or next_url in visited_urls:
+                break
+            visited_urls.add(next_url)
+            with self._open_url(
+                next_url,
+                host_allowed=is_allowed_api_host,
+                accept="application/vnd.github+json",
+                timeout=self.api_timeout,
                 cancel_event=cancel_event,
+            ) as response:
+                raw_bytes = self._read_bounded(
+                    response,
+                    max_bytes=MAX_API_RESPONSE_BYTES,
+                    cancel_event=cancel_event,
+                )
+                page_next = _extract_next_link(getattr(response, "headers", None))
+            try:
+                payload = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise UpdateError("Failed to parse GitHub Releases JSON response") from exc
+            if not isinstance(payload, list):
+                raise UpdateError("GitHub Releases API response must be a JSON array")
+            raw_items.extend(payload)
+            if not payload:
+                break
+            # Stop early once we have found at least one installable candidate (or any candidate on unsupported OS).
+            so_far = parse_releases(
+                raw_items,
+                channel=channel,
+                target=self.platform_target,
+                product_slug=self.product_slug,
             )
-        try:
-            payload = json.loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise UpdateError("Failed to parse GitHub Releases JSON response") from exc
+            if self.platform_target.supported:
+                if any(rel.is_installable for rel in so_far):
+                    return so_far
+            elif so_far:
+                return so_far
+            next_url = page_next
+
         return parse_releases(
-            payload,
+            raw_items,
             channel=channel,
             target=self.platform_target,
             product_slug=self.product_slug,
@@ -994,6 +1118,7 @@ class UpdateClient:
             host_allowed=is_allowed_download_host,
             accept="application/octet-stream",
             timeout=self.api_timeout,
+            cancel_event=cancel_event,
         ) as response:
             raw = self._read_bounded(
                 response,
@@ -1001,7 +1126,7 @@ class UpdateClient:
                 cancel_event=cancel_event,
             )
         try:
-            return raw.decode("utf-8")
+            return raw.decode("utf-8-sig")
         except UnicodeDecodeError as exc:
             raise ChecksumError("SHA256SUMS manifest is not valid UTF-8 text") from exc
 
@@ -1014,6 +1139,8 @@ class UpdateClient:
         cancel_event: threading.Event | None = None,
     ) -> VerifiedDownload:
         """Download ``release.platform_asset`` and enforce mandatory SHA-256 verification."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise UpdateCancelledError("Download cancelled by operator")
         asset = release.platform_asset
         if asset is None:
             raise UpdateError(
@@ -1023,30 +1150,44 @@ class UpdateClient:
         manifest_text = self.fetch_checksums_manifest(release, cancel_event=cancel_event)
         expected_sha256 = resolve_expected_sha256(manifest_text, asset)
 
-        root = (default_staging_root() if staging_root is None else Path(staging_root)).resolve()
+        raw_root = default_staging_root() if staging_root is None else Path(staging_root)
+        if raw_root.is_symlink():
+            raise UpdateError(f"refusing to use symlinked staging root: {raw_root}")
+        root = raw_root.resolve()
+        _ensure_private_dir(root)
         dest_dir = root / f"v{release.version}"
-        dest_dir.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(dest_dir)
         final_path = dest_dir / filename
 
-        # Reuse an already downloaded file only if its SHA-256 matches the fresh manifest.
+        if final_path.is_symlink():
+            try:
+                final_path.unlink()
+            except OSError as exc:
+                raise UpdateError(f"refusing to overwrite symlinked artifact {final_path}: {exc}") from exc
+        elif final_path.is_dir():
+            raise UpdateError(f"cannot write update artifact because a directory exists at {final_path}")
+
+        # Reuse an already downloaded regular file only if its SHA-256 matches the fresh manifest.
         if final_path.is_file():
             try:
                 actual = verify_file_sha256(final_path, expected_sha256)
                 size = final_path.stat().st_size
-                if on_progress is not None:
-                    on_progress(size, size)
-                return VerifiedDownload(
-                    release=release,
-                    asset=asset,
-                    path=final_path,
-                    sha256=actual,
-                    size=size,
-                )
+                if size > 0:
+                    if on_progress is not None:
+                        on_progress(size, size)
+                    return VerifiedDownload(
+                        release=release,
+                        asset=asset,
+                        path=final_path,
+                        sha256=actual,
+                        size=size,
+                    )
             except ChecksumError:
-                try:
-                    final_path.unlink()
-                except OSError:
-                    pass
+                pass
+            try:
+                final_path.unlink()
+            except OSError:
+                pass
 
         fd, part_name = tempfile.mkstemp(prefix=f".{filename}.", suffix=".part", dir=dest_dir)
         part_path = Path(part_name)
@@ -1059,30 +1200,42 @@ class UpdateClient:
                     host_allowed=is_allowed_download_host,
                     accept="application/octet-stream",
                     timeout=self.download_timeout,
+                    cancel_event=cancel_event,
                 ) as response:
                     total_bytes = asset.size
                     header_len = response.headers.get("Content-Length") if response.headers else None
-                    if header_len and header_len.isdigit():
-                        total_bytes = int(header_len)
+                    if isinstance(header_len, str) and header_len.strip().isdigit():
+                        total_bytes = int(header_len.strip())
                     if total_bytes > MAX_DOWNLOAD_BYTES:
                         raise UpdateError(
                             f"Release asset {filename!r} exceeds maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)"
                         )
-                    while True:
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise UpdateCancelledError("Download cancelled by operator")
-                        chunk = response.read(DOWNLOAD_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        downloaded += len(chunk)
-                        if downloaded > MAX_DOWNLOAD_BYTES:
-                            raise UpdateError(
-                                f"Downloaded bytes exceeded maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)"
-                            )
-                        handle.write(chunk)
-                        hasher.update(chunk)
-                        if on_progress is not None:
-                            on_progress(downloaded, total_bytes)
+                    try:
+                        while True:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise UpdateCancelledError("Download cancelled by operator")
+                            chunk = response.read(DOWNLOAD_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            downloaded += len(chunk)
+                            if downloaded > MAX_DOWNLOAD_BYTES:
+                                raise UpdateError(
+                                    f"Downloaded bytes exceeded maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)"
+                                )
+                            handle.write(chunk)
+                            hasher.update(chunk)
+                            if on_progress is not None:
+                                on_progress(downloaded, total_bytes)
+                    except (UpdateCancelledError, UpdateError):
+                        raise
+                    except TimeoutError as exc:
+                        raise NetworkUpdateError("Download timed out") from exc
+                    except ssl.SSLError as exc:
+                        raise NetworkUpdateError(f"TLS error during download: {exc}") from exc
+                    except (http.client.HTTPException, OSError) as exc:
+                        raise NetworkUpdateError(f"Network error during download: {exc}") from exc
+            if downloaded == 0:
+                raise NetworkUpdateError(f"Downloaded 0 bytes for {filename}")
             actual_sha256 = hasher.hexdigest().lower()
             if not hmac.compare_digest(actual_sha256, expected_sha256):
                 raise ChecksumError(
@@ -1099,7 +1252,7 @@ class UpdateClient:
             )
         except Exception:
             try:
-                if part_path.exists():
+                if part_path.exists() or part_path.is_symlink():
                     part_path.unlink()
             except OSError:
                 pass
@@ -1111,10 +1264,19 @@ class UpdateClient:
 # ---------------------------------------------------------------------------
 
 
+def _path_is_within(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
 def plan_windows_installer_command(
     download: VerifiedDownload,
     *,
     install_dir: Path | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Build Inno Setup command-line arguments for a clean in-place Windows upgrade."""
     installer = Path(download.path).resolve()
@@ -1127,65 +1289,182 @@ def plan_windows_installer_command(
         "/NORESTART",
     ]
     if install_dir is not None:
-        cmd.append(f"/DIR={Path(install_dir).resolve()}")
+        resolved_dir = Path(install_dir).resolve()
+        env = os.environ if environ is None else environ
+        pf_candidates = [
+            Path(env[key])
+            for key in ("ProgramFiles", "ProgramFiles(x86)", "PROGRAMFILES")
+            if env.get(key)
+        ]
+        user_candidates = [
+            Path(env[key])
+            for key in ("LOCALAPPDATA", "USERPROFILE")
+            if env.get(key)
+        ]
+        if any(_path_is_within(resolved_dir, base) for base in pf_candidates):
+            cmd.append("/ALLUSERS")
+        elif any(_path_is_within(resolved_dir, base) for base in user_candidates):
+            cmd.append("/CURRENTUSER")
+        cmd.append(f"/DIR={resolved_dir}")
     return cmd
 
 
+def _resolve_virtual_path(
+    path_parts: tuple[str, ...],
+    symlinks: Mapping[tuple[str, ...], str],
+    bundle_name: str,
+) -> tuple[str, ...]:
+    """Iteratively resolve a virtual path inside ``bundle_name`` following ``symlinks``."""
+    queue = list(path_parts)
+    resolved: list[str] = []
+    hops = 0
+    while queue:
+        part = queue.pop(0)
+        if not part or part == ".":
+            continue
+        if part == "..":
+            if len(resolved) <= 1:
+                raise UpdateError("symlink chain escapes .app bundle in macOS archive")
+            resolved.pop()
+            continue
+        resolved.append(part)
+        cur_tuple = tuple(resolved)
+        if cur_tuple in symlinks:
+            hops += 1
+            if hops > MAX_SYMLINK_DEPTH:
+                raise UpdateError("symlink loop or excessive depth in macOS archive")
+            target_raw = symlinks[cur_tuple]
+            if not target_raw or "\x00" in target_raw or target_raw.startswith("/"):
+                raise UpdateError(f"unsafe symlink target in macOS archive: {target_raw!r}")
+            resolved.pop()
+            target_parts = [seg for seg in target_raw.split("/") if seg != ""]
+            queue = target_parts + queue
+    if not resolved or resolved[0] != bundle_name:
+        raise UpdateError("symlink target escapes .app bundle in macOS archive")
+    return tuple(resolved)
+
+
 def validate_macos_zip_archive(zip_path: Path) -> str:
-    """Validate a macOS release ``.zip`` against zip-slip, symlink escape, and zip bombs.
+    """Validate a macOS release ``.zip`` against zip-slip, symlink chains, duplicates, and bombs.
 
     Returns the top-level ``<AppName>.app`` bundle directory name inside the archive.
     """
     zip_path = Path(zip_path)
-    if not zip_path.is_file():
-        raise UpdateError(f"macOS archive does not exist: {zip_path}")
-    virtual_root = Path("/__stage_root__")
+    if zip_path.is_symlink() or not zip_path.is_file():
+        raise UpdateError(f"macOS archive does not exist or is a symlink: {zip_path}")
+
     top_bundles: set[str] = set()
+    seen_lower: set[str] = set()
+    entry_parts_list: list[tuple[str, ...]] = []
+    symlinks: dict[tuple[str, ...], str] = {}
     total_uncompressed = 0
     entry_count = 0
 
-    with zipfile.ZipFile(zip_path, "r") as archive:
-        for info in archive.infolist():
-            entry_count += 1
-            if entry_count > MAX_ZIP_ENTRIES:
-                raise UpdateError("macOS update archive contains too many entries")
-            name = info.filename
-            if not name or "\x00" in name or name.startswith("/") or "\\" in name:
-                raise UpdateError(f"unsafe path in macOS archive: {name!r}")
-            parts = Path(name).parts
-            if not parts or any(part in {"", ".", ".."} for part in parts):
-                raise UpdateError(f"unsafe relative component in macOS archive: {name!r}")
-            if not parts[0].endswith(".app"):
-                raise UpdateError(
-                    f"unexpected top-level entry {parts[0]!r} in macOS archive (expected .app bundle)"
-                )
-            top_bundles.add(parts[0])
-            if len(top_bundles) > 1:
-                raise UpdateError("macOS update archive must contain exactly one .app bundle")
-
-            total_uncompressed += max(0, int(info.file_size))
-            if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES:
-                raise UpdateError("macOS update archive exceeds uncompressed size limit")
-
-            mode = info.external_attr >> 16
-            if stat.S_ISLNK(mode):
-                target_raw = archive.read(info).decode("utf-8", errors="strict")
-                if not target_raw or "\x00" in target_raw or target_raw.startswith("/"):
+    try:
+        with zipfile.ZipFile(zip_path, "r") as archive:
+            for info in archive.infolist():
+                entry_count += 1
+                if entry_count > MAX_ZIP_ENTRIES:
+                    raise UpdateError("macOS update archive contains too many entries")
+                name = info.filename
+                if not name or "\x00" in name or name.startswith("/") or "\\" in name:
+                    raise UpdateError(f"unsafe path in macOS archive: {name!r}")
+                parts = Path(name).parts
+                if not parts or any(part in {"", ".", ".."} for part in parts):
+                    raise UpdateError(f"unsafe relative component in macOS archive: {name!r}")
+                if not parts[0].endswith(".app"):
                     raise UpdateError(
-                        f"unsafe symlink target in macOS archive: {name!r} -> {target_raw!r}"
+                        f"unexpected top-level entry {parts[0]!r} in macOS archive (expected .app bundle)"
                     )
-                entry_path = virtual_root.joinpath(*parts)
-                resolved_target = Path(os.path.normpath(str(entry_path.parent / target_raw)))
-                try:
-                    resolved_target.relative_to(virtual_root / parts[0])
-                except ValueError as exc:
-                    raise UpdateError(
-                        f"symlink escapes .app bundle in macOS archive: {name!r} -> {target_raw!r}"
-                    ) from exc
+                top_bundles.add(parts[0])
+                if len(top_bundles) > 1:
+                    raise UpdateError("macOS update archive must contain exactly one .app bundle")
+
+                norm_lower = "/".join(parts).lower()
+                if norm_lower in seen_lower:
+                    raise UpdateError(f"duplicate or case-colliding path in macOS archive: {name!r}")
+                seen_lower.add(norm_lower)
+
+                total_uncompressed += max(0, int(info.file_size))
+                if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES:
+                    raise UpdateError("macOS update archive exceeds uncompressed size limit")
+
+                mode = info.external_attr >> 16
+                file_type = stat.S_IFMT(mode)
+                if file_type not in (0, stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK):
+                    raise UpdateError(f"disallowed special file type in macOS archive: {name!r}")
+                if len(parts) == 1 and file_type not in (0, stat.S_IFDIR):
+                    raise UpdateError("top-level .app entry in macOS archive must be a directory")
+
+                entry_parts_list.append(parts)
+                if stat.S_ISLNK(mode):
+                    with archive.open(info, "r") as stream:
+                        raw_target = stream.read(MAX_SYMLINK_TARGET_BYTES + 1)
+                    if len(raw_target) > MAX_SYMLINK_TARGET_BYTES:
+                        raise UpdateError(f"symlink target exceeds maximum length in macOS archive: {name!r}")
+                    target_raw = raw_target.decode("utf-8", errors="strict")
+                    if not target_raw or "\x00" in target_raw or target_raw.startswith("/") or "\\" in target_raw:
+                        raise UpdateError(
+                            f"unsafe symlink target in macOS archive: {name!r} -> {target_raw!r}"
+                        )
+                    symlinks[parts] = target_raw
+    except UpdateError:
+        raise
+    except (zipfile.BadZipFile, zlib.error, UnicodeDecodeError, EOFError, OSError) as exc:
+        raise UpdateError(f"corrupt or unreadable macOS update archive: {exc}") from exc
 
     if len(top_bundles) != 1:
         raise UpdateError("macOS update archive does not contain an .app bundle")
-    return next(iter(top_bundles))
+    bundle_name = next(iter(top_bundles))
+
+    # Reject any entry whose parent traverses through a symlink inside the archive.
+    for parts in entry_parts_list:
+        for depth in range(1, len(parts)):
+            prefix = parts[:depth]
+            if prefix in symlinks:
+                raise UpdateError(
+                    f"macOS archive entry traverses through symlink {'/'.join(prefix)!r}: {'/'.join(parts)!r}"
+                )
+
+    # Iteratively resolve every symlink chain to ensure none escape bundle_name.
+    for link_parts in symlinks:
+        _resolve_virtual_path(link_parts, symlinks, bundle_name)
+
+    return bundle_name
+
+
+def _validate_extracted_tree(staged_app: Path) -> None:
+    """Post-extraction audit: enforce size/entry limits, file types, and symlink confinement."""
+    if staged_app.is_symlink() or not staged_app.is_dir():
+        raise UpdateError(f"extracted macOS bundle is not a regular directory: {staged_app}")
+    entry_count = 0
+    total_bytes = 0
+    for dirpath, dirnames, filenames in os.walk(staged_app, followlinks=False):
+        base = Path(dirpath)
+        for name in (*dirnames, *filenames):
+            entry_count += 1
+            if entry_count > MAX_ZIP_ENTRIES:
+                raise UpdateError("extracted macOS bundle exceeds entry limit")
+            item = base / name
+            st = item.lstat()
+            mode = st.st_mode
+            if stat.S_ISLNK(mode):
+                raw_target = os.readlink(item)
+                if raw_target.startswith("/") or "\x00" in raw_target:
+                    raise UpdateError(f"extracted symlink has unsafe target: {item} -> {raw_target!r}")
+                resolved = item.resolve()
+                try:
+                    resolved.relative_to(staged_app)
+                except ValueError as exc:
+                    raise UpdateError(
+                        f"extracted symlink escapes .app bundle: {item} -> {raw_target!r}"
+                    ) from exc
+            elif stat.S_ISREG(mode):
+                total_bytes += st.st_size
+                if total_bytes > MAX_ZIP_UNCOMPRESSED_BYTES:
+                    raise UpdateError("extracted macOS bundle exceeds uncompressed size limit")
+            elif not stat.S_ISDIR(mode):
+                raise UpdateError(f"extracted macOS bundle contains special file: {item}")
 
 
 def validate_staged_macos_app(
@@ -1196,8 +1475,13 @@ def validate_staged_macos_app(
     verify_codesign: bool = True,
     codesign_runner: Callable[[Sequence[str]], None] | None = None,
 ) -> Path:
-    """Validate an extracted macOS ``.app`` bundle's Info.plist, executable, and signature."""
-    staged_app = Path(staged_app).resolve()
+    """Validate an extracted macOS ``.app`` bundle's tree, Info.plist, executable, and signature."""
+    raw_app = Path(staged_app)
+    if raw_app.is_symlink() or not raw_app.is_dir():
+        raise UpdateError(f"staged macOS bundle is missing or not a directory: {raw_app}")
+    staged_app = raw_app.resolve()
+    _validate_extracted_tree(staged_app)
+
     info_path = staged_app / "Contents" / "Info.plist"
     if not info_path.is_file() or info_path.is_symlink():
         raise UpdateError(f"staged macOS bundle is missing Contents/Info.plist: {staged_app}")
@@ -1220,7 +1504,10 @@ def validate_staged_macos_app(
     exec_name = str(info.get("CFBundleExecutable") or "").strip()
     if not exec_name or "/" in exec_name or "\\" in exec_name or exec_name in {".", ".."}:
         raise UpdateError(f"invalid CFBundleExecutable in staged Info.plist: {exec_name!r}")
-    executable = (staged_app / "Contents" / "MacOS" / exec_name).resolve()
+    raw_exec = staged_app / "Contents" / "MacOS" / exec_name
+    if raw_exec.is_symlink():
+        raise UpdateError("staged CFBundleExecutable must not be a symlink")
+    executable = raw_exec.resolve()
     try:
         executable.relative_to(staged_app)
     except ValueError as exc:
@@ -1248,11 +1535,16 @@ def render_macos_replace_script(
     staged_app: Path,
     target_app: Path,
     stage_root: Path,
+    backup_app: Path | None = None,
     relaunch: bool = True,
     wait_seconds: int = 30,
 ) -> str:
     """Render an atomic rollback-safe POSIX shell script for macOS ``.app`` replacement."""
-    backup_app = target_app.with_name(f"{target_app.stem}.backup{target_app.suffix}")
+    if backup_app is None:
+        token = secrets.token_hex(4)
+        backup_app = target_app.with_name(
+            f".{target_app.stem}.backup.{int(parent_pid)}.{token}{target_app.suffix}"
+        )
     polls = max(1, int(wait_seconds) * 2)
     relaunch_line = (
         f'open -n {shlex.quote(str(target_app))} >/dev/null 2>&1 || true\n'
@@ -1267,6 +1559,10 @@ def render_macos_replace_script(
         f"TARGET={shlex.quote(str(target_app))}\n"
         f"BACKUP={shlex.quote(str(backup_app))}\n"
         f"STAGE_ROOT={shlex.quote(str(stage_root))}\n"
+        "cleanup() {\n"
+        "  rm -rf \"$STAGE_ROOT\" || true\n"
+        "}\n"
+        "trap cleanup EXIT\n"
         "\n"
         "# Wait for the running app process to exit cleanly before swapping bundles.\n"
         "i=0\n"
@@ -1284,14 +1580,14 @@ def render_macos_replace_script(
         "if [ ! -d \"$STAGED\" ]; then\n"
         "  exit 1\n"
         "fi\n"
-        "rm -rf \"$BACKUP\"\n"
         "had_target=0\n"
         "if [ -e \"$TARGET\" ] || [ -L \"$TARGET\" ]; then\n"
         "  had_target=1\n"
         "  mv \"$TARGET\" \"$BACKUP\"\n"
         "fi\n"
         "if ! mv \"$STAGED\" \"$TARGET\"; then\n"
-        "  if [ \"$had_target\" -eq 1 ] && [ -e \"$BACKUP\" ]; then\n"
+        "  if [ \"$had_target\" -eq 1 ] && ( [ -e \"$BACKUP\" ] || [ -L \"$BACKUP\" ] ); then\n"
+        "    rm -rf \"$TARGET\" || true\n"
         "    mv \"$BACKUP\" \"$TARGET\" || true\n"
         "  fi\n"
         "  exit 1\n"
@@ -1300,7 +1596,6 @@ def render_macos_replace_script(
         "  rm -rf \"$BACKUP\" || true\n"
         "fi\n"
         f"{relaunch_line}"
-        "rm -rf \"$STAGE_ROOT\" || true\n"
     )
 
 
@@ -1314,9 +1609,10 @@ def stage_macos_zip_update(
     codesign_runner: Callable[[Sequence[str]], None] | None = None,
     relaunch: bool = True,
 ) -> Path:
-    """Verify, extract, validate, and prepare a rollback-safe macOS replacement script.
+    """Verify, extract, validate, and prepare a same-filesystem rollback-safe macOS helper.
 
-    Returns the path to the generated executable helper script inside a fresh staging directory.
+    Stages inside ``target_app.parent`` so ``mv`` is an atomic same-filesystem ``rename(2)``.
+    Returns the path to the generated executable helper script inside the staging directory.
     """
     target_app = Path(target_app).resolve()
     if target_app.suffix != ".app":
@@ -1331,20 +1627,23 @@ def stage_macos_zip_update(
     verify_file_sha256(download.path, download.sha256)
     bundle_name = validate_macos_zip_archive(download.path)
 
-    expected_bundle_id: str | None = None
+    expected_bundle_id: str = DEFAULT_MACOS_BUNDLE_ID
     current_plist = target_app / "Contents" / "Info.plist"
-    if current_plist.is_file():
+    if current_plist.is_file() and not current_plist.is_symlink():
         try:
             with current_plist.open("rb") as handle:
                 current_info = plistlib.load(handle)
-            expected_bundle_id = str(current_info.get("CFBundleIdentifier") or "").strip() or None
+            found_id = str(current_info.get("CFBundleIdentifier") or "").strip()
+            if found_id:
+                expected_bundle_id = found_id
         except Exception:
-            expected_bundle_id = None
+            pass
 
+    # Stage in target_app.parent so mv "$STAGED" "$TARGET" is guaranteed same-filesystem atomic rename.
     stage_root = Path(
         tempfile.mkdtemp(
-            prefix=f"{PRODUCT_SLUG}-apply-v{download.release.version}-",
-            dir=download.path.parent,
+            prefix=f".{PRODUCT_SLUG}-apply-v{download.release.version}-",
+            dir=target_app.parent,
         )
     )
     extract_dir = stage_root / "extracted"
@@ -1396,6 +1695,155 @@ class LaunchInstallResult:
     command: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class PreparedUpdate:
+    """Verified, staged update ready to execute immediately after close-guards succeed."""
+
+    download: VerifiedDownload
+    command: tuple[str, ...]
+    should_quit: bool
+    message: str
+    spawn_kwargs: Mapping[str, Any]
+    cleanup_dir: Path | None = None
+
+    def cleanup(self) -> None:
+        if self.cleanup_dir is not None:
+            shutil.rmtree(self.cleanup_dir, ignore_errors=True)
+
+
+def prepare_verified_update(
+    download: VerifiedDownload,
+    *,
+    safety: InstallSafetyState,
+    sys_platform: str | None = None,
+    packaged: bool | None = None,
+    executable: Path | None = None,
+) -> PreparedUpdate:
+    """Re-verify SHA-256, enforce safety gates, and prepare/stage the launch command.
+
+    Does NOT spawn any external process yet so GUI close-guards can confirm unsaved
+    work before any installer or bundle-swap timer starts.
+    """
+    blockers = check_install_safety(safety)
+    if blockers:
+        raise UnsafeInstallError(" ".join(blockers))
+
+    # Mandatory fail-closed re-verification right before staging/execution.
+    verify_file_sha256(download.path, download.sha256)
+
+    plat = (sys.platform if sys_platform is None else sys_platform).lower()
+    is_pkg = is_packaged_app() if packaged is None else bool(packaged)
+
+    if plat.startswith("win"):
+        if not is_pkg:
+            cmd = ("explorer.exe", f"/select,{Path(download.path).resolve()}")
+            return PreparedUpdate(
+                download=download,
+                command=cmd,
+                should_quit=False,
+                message=(
+                    f"Verified installer saved to {download.path}. "
+                    "Running from source, so automatic installation was skipped."
+                ),
+                spawn_kwargs={"close_fds": True},
+            )
+        install_dir = current_windows_install_dir(executable=executable)
+        cmd = tuple(plan_windows_installer_command(download, install_dir=install_dir))
+        creationflags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+        return PreparedUpdate(
+            download=download,
+            command=cmd,
+            should_quit=True,
+            message=f"Launched {download.asset.name}. Closing {PRODUCT_NAME} to complete the upgrade.",
+            spawn_kwargs={"close_fds": True, "creationflags": creationflags},
+        )
+
+    if plat == "darwin":
+        suffix = download.path.suffix.lower()
+        if suffix == ".dmg":
+            return PreparedUpdate(
+                download=download,
+                command=("open", str(download.path)),
+                should_quit=False,
+                message=(
+                    f"Opened verified disk image {download.asset.name}. "
+                    "Drag the app into Applications to update."
+                ),
+                spawn_kwargs={"close_fds": True, "start_new_session": True},
+            )
+        if suffix == ".zip":
+            target_bundle = current_macos_app_bundle(executable=executable) if is_pkg else None
+            if target_bundle is None:
+                return PreparedUpdate(
+                    download=download,
+                    command=("open", "-R", str(download.path)),
+                    should_quit=False,
+                    message=(
+                        f"Verified archive saved to {download.path}. "
+                        "Running from source, so automatic bundle replacement was skipped."
+                    ),
+                    spawn_kwargs={"close_fds": True, "start_new_session": True},
+                )
+            script_path = stage_macos_zip_update(download, target_bundle)
+            return PreparedUpdate(
+                download=download,
+                command=("/bin/sh", str(script_path)),
+                should_quit=True,
+                message=(
+                    f"Staged v{download.release.version}. "
+                    f"Closing {PRODUCT_NAME} to swap the application bundle."
+                ),
+                spawn_kwargs={
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL,
+                    "close_fds": True,
+                    "start_new_session": True,
+                },
+                cleanup_dir=script_path.parent,
+            )
+        raise UpdateError(f"unsupported macOS update artifact type: {download.asset.name!r}")
+
+    if plat.startswith("linux") and not is_pkg:
+        return PreparedUpdate(
+            download=download,
+            command=("xdg-open", str(Path(download.path).resolve().parent)),
+            should_quit=False,
+            message=f"Verified package saved to {download.path}.",
+            spawn_kwargs={"close_fds": True, "start_new_session": True},
+        )
+
+    raise UpdateError(f"automatic installation is not supported on platform {plat!r}")
+
+
+def execute_prepared_update(
+    prepared: PreparedUpdate,
+    *,
+    safety: InstallSafetyState,
+    popen_fn: Callable[..., Any] | None = None,
+) -> LaunchInstallResult:
+    """Spawn a previously prepared update after re-checking safety gates and SHA-256."""
+    blockers = check_install_safety(safety)
+    if blockers:
+        prepared.cleanup()
+        raise UnsafeInstallError(" ".join(blockers))
+    try:
+        verify_file_sha256(prepared.download.path, prepared.download.sha256)
+        spawn = subprocess.Popen if popen_fn is None else popen_fn
+        spawn(list(prepared.command), **dict(prepared.spawn_kwargs))
+    except Exception:
+        prepared.cleanup()
+        raise
+    return LaunchInstallResult(
+        should_quit=prepared.should_quit,
+        message=prepared.message,
+        command=prepared.command,
+    )
+
+
 def launch_verified_update(
     download: VerifiedDownload,
     *,
@@ -1406,73 +1854,11 @@ def launch_verified_update(
     popen_fn: Callable[..., Any] | None = None,
 ) -> LaunchInstallResult:
     """Re-verify SHA-256, enforce safety gates, and launch the platform updater."""
-    blockers = check_install_safety(safety)
-    if blockers:
-        raise UnsafeInstallError(" ".join(blockers))
-
-    # Mandatory fail-closed re-verification right before execution.
-    verify_file_sha256(download.path, download.sha256)
-
-    plat = (sys.platform if sys_platform is None else sys_platform).lower()
-    is_pkg = is_packaged_app() if packaged is None else bool(packaged)
-    spawn = subprocess.Popen if popen_fn is None else popen_fn
-
-    if plat.startswith("win"):
-        install_dir = current_windows_install_dir(executable=executable) if is_pkg else None
-        cmd = plan_windows_installer_command(download, install_dir=install_dir)
-        creationflags = (
-            getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        )
-        spawn(cmd, close_fds=True, creationflags=creationflags)
-        return LaunchInstallResult(
-            should_quit=is_pkg,
-            message=(
-                f"Launched {download.asset.name}. Closing {PRODUCT_NAME} to complete the upgrade."
-                if is_pkg
-                else f"Launched {download.asset.name}."
-            ),
-            command=tuple(cmd),
-        )
-
-    if plat == "darwin":
-        suffix = download.path.suffix.lower()
-        if suffix == ".dmg":
-            cmd = ["open", str(download.path)]
-            spawn(cmd, close_fds=True, start_new_session=True)
-            return LaunchInstallResult(
-                should_quit=False,
-                message=f"Opened verified disk image {download.asset.name}. Drag the app into Applications to update.",
-                command=tuple(cmd),
-            )
-        if suffix == ".zip":
-            target_bundle = current_macos_app_bundle(executable=executable) if is_pkg else None
-            if target_bundle is None:
-                cmd = ["open", "-R", str(download.path)]
-                spawn(cmd, close_fds=True, start_new_session=True)
-                return LaunchInstallResult(
-                    should_quit=False,
-                    message=(
-                        f"Verified archive saved to {download.path}. "
-                        "Running from source, so automatic bundle replacement was skipped."
-                    ),
-                    command=tuple(cmd),
-                )
-            script_path = stage_macos_zip_update(download, target_bundle)
-            cmd = ["/bin/sh", str(script_path)]
-            spawn(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=True,
-                start_new_session=True,
-            )
-            return LaunchInstallResult(
-                should_quit=True,
-                message=f"Staged v{download.release.version}. Closing {PRODUCT_NAME} to swap the application bundle.",
-                command=tuple(cmd),
-            )
-        raise UpdateError(f"unsupported macOS update artifact type: {download.asset.name!r}")
-
-    raise UpdateError(f"automatic installation is not supported on platform {plat!r}")
+    prepared = prepare_verified_update(
+        download,
+        safety=safety,
+        sys_platform=sys_platform,
+        packaged=packaged,
+        executable=executable,
+    )
+    return execute_prepared_update(prepared, safety=safety, popen_fn=popen_fn)

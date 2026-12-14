@@ -99,7 +99,8 @@ DEFAULT_ISCC_PATHS = (
 
 
 def _version_quad(version: str = __version__) -> str:
-    parts = [int(item) for item in version.split(".")[:4]]
+    core = version.lstrip("v").split("+", 1)[0].split("-", 1)[0]
+    parts = [int(item) for item in core.split(".")[:4]]
     while len(parts) < 4:
         parts.append(0)
     return ".".join(str(part) for part in parts[:4])
@@ -252,6 +253,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{{cm:CreateDesktopIcon}}"; GroupDescription: "{{cm:AdditionalIcons}}"; Flags: unchecked
+
+[InstallDelete]
+Type: filesandordirs; Name: "{{app}}\\_internal"
 
 [Files]
 Source: "{source_glob}"; DestDir: "{{app}}"; Flags: ignoreversion recursesubdirs createallsubdirs

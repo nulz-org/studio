@@ -1420,7 +1420,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
         asset_name = f"{PRODUCT_SLUG}-v15.0.0-windows-x64-setup.exe"
         asset_url = f"https://github.com/irudoy/v/releases/download/v15.0.0/{asset_name}"
         sums_url = "https://github.com/irudoy/v/releases/download/v15.0.0/SHA256SUMS.txt"
-        api_url = "https://api.github.com/repos/irudoy/v/releases?per_page=20"
+        api_url = f"https://api.github.com/repos/irudoy/v/releases?per_page={updater.DEFAULT_RELEASES_PER_PAGE}"
         releases_payload = json.dumps(
             [
                 {
@@ -1512,62 +1512,73 @@ class QtWorkbenchShellTest(unittest.TestCase):
 
                 win_target = updater.PlatformTarget("windows", "x64", True, "Windows x64")
 
-                # 1. SHA-256 mismatch fails closed in UpdateDialog without ever producing a VerifiedDownload.
-                bad_client = updater.UpdateClient(
-                    repo="irudoy/v",
-                    current_version="14.9.0",
-                    platform_target=win_target,
-                    is_packaged=True,
-                    opener_factory=lambda _fn: _FakeOpener(
-                        {
-                            api_url: releases_payload,
-                            sums_url: f"{bad_sha}  {asset_name}\n".encode("ascii"),
-                            asset_url: asset_bytes,
-                        }
-                    ),
-                )
-                dlg_bad = UpdateDialog(
-                    auto_check_updates=True,
-                    update_channel="stable",
-                    skipped_version="",
-                    auto_start_check=True,
-                    client=bad_client,
-                    parent=win,
-                )
-                try:
-                    _wait_until(lambda: dlg_bad.current_result is not None and not dlg_bad._checking)
-                    self.assertTrue(dlg_bad.current_result.update_available)
-                    self.assertIn("15.0.0", dlg_bad.status_label.text())
-                    self.assertIn("Verified auto-update", dlg_bad.notes_browser.toPlainText())
-                    dlg_bad.start_download()
-                    _wait_until(lambda: not dlg_bad._downloading and "failed" in dlg_bad.progress_detail.text().lower())
-                    self.assertIsNone(dlg_bad.verified_download)
-                finally:
-                    dlg_bad.reject()
-                    dlg_bad.deleteLater()
-
-                # 2. Valid download + safety blocker (recording/flashing) disables install until stopped.
-                safety_box = [updater.InstallSafetyState(recording=True)]
-                installed_calls: list[updater.VerifiedDownload] = []
-                quit_calls: list[bool] = []
-                saved_prefs: list[tuple[bool, str, str]] = []
-                good_client = updater.UpdateClient(
-                    repo="irudoy/v",
-                    current_version="14.9.0",
-                    platform_target=win_target,
-                    is_packaged=True,
-                    opener_factory=lambda _fn: _FakeOpener(
-                        {
-                            api_url: releases_payload,
-                            sums_url: f"{good_sha}  {asset_name}\n".encode("ascii"),
-                            asset_url: asset_bytes,
-                        }
-                    ),
-                )
-                # Point staging root inside tmp via monkeypatch on default_staging_root.
+                # Point staging root inside tmp BEFORE any download_and_verify call.
                 orig_staging = updater.default_staging_root
                 updater.default_staging_root = lambda *_a, **_kw: root / "staging"
                 try:
+                    # 1. SHA-256 mismatch fails closed in UpdateDialog without ever producing a VerifiedDownload.
+                    bad_client = updater.UpdateClient(
+                        repo="irudoy/v",
+                        current_version="14.9.0",
+                        platform_target=win_target,
+                        is_packaged=True,
+                        opener_factory=lambda _fn: _FakeOpener(
+                            {
+                                api_url: releases_payload,
+                                sums_url: f"{bad_sha}  {asset_name}\n".encode("ascii"),
+                                asset_url: asset_bytes,
+                            }
+                        ),
+                    )
+                    dlg_bad = UpdateDialog(
+                        auto_check_updates=True,
+                        update_channel="stable",
+                        skipped_version="",
+                        auto_start_check=True,
+                        client=bad_client,
+                        parent=win,
+                    )
+                    try:
+                        _wait_until(lambda: dlg_bad.current_result is not None and not dlg_bad._checking)
+                        self.assertTrue(dlg_bad.current_result.update_available)
+                        self.assertIn("15.0.0", dlg_bad.status_label.text())
+                        self.assertIn("Verified auto-update", dlg_bad.notes_browser.toPlainText())
+                        # Notes browser must block local file:// resource loading.
+                        from PySide6.QtCore import QUrl
+                        from PySide6.QtGui import QTextDocument
+
+                        self.assertIsNone(
+                            dlg_bad.notes_browser.loadResource(
+                                int(QTextDocument.ResourceType.ImageResource),
+                                QUrl("file:///etc/hosts"),
+                            )
+                        )
+                        dlg_bad.start_download()
+                        _wait_until(lambda: not dlg_bad._downloading and "failed" in dlg_bad.progress_detail.text().lower())
+                        self.assertIsNone(dlg_bad.verified_download)
+                    finally:
+                        dlg_bad.reject()
+                        dlg_bad.deleteLater()
+
+                    # 2. Valid download + safety blocker + close-guard cancel BEFORE spawning installer.
+                    safety_box = [updater.InstallSafetyState(recording=True)]
+                    confirm_box = [False]
+                    installed_calls: list[updater.VerifiedDownload] = []
+                    quit_calls: list[bool] = []
+                    saved_prefs: list[tuple[bool, str, str]] = []
+                    good_client = updater.UpdateClient(
+                        repo="irudoy/v",
+                        current_version="14.9.0",
+                        platform_target=win_target,
+                        is_packaged=True,
+                        opener_factory=lambda _fn: _FakeOpener(
+                            {
+                                api_url: releases_payload,
+                                sums_url: f"{good_sha}  {asset_name}\n".encode("ascii"),
+                                asset_url: asset_bytes,
+                            }
+                        ),
+                    )
                     dlg_ok = UpdateDialog(
                         auto_check_updates=True,
                         update_channel="stable",
@@ -1579,6 +1590,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                             saved_prefs.append((a, c, s)),
                             win._save_update_preferences(a, c, s),
                         ),
+                        on_confirm_quit=lambda: confirm_box[0],
                         on_install_verified=lambda dl, _st: (
                             installed_calls.append(dl),
                             updater.LaunchInstallResult(should_quit=True, message="Launched"),
@@ -1588,7 +1600,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     )
                     try:
                         _wait_until(lambda: dlg_ok.current_result is not None and not dlg_ok._checking)
-                        # Background discovery updates menu label cleanly.
+                        # Background discovery updates menu label cleanly, and rejects stale/wrong-channel results.
                         win._on_background_update_found(dlg_ok.current_result)
                         self.assertIn("15.0.0", win._menu_actions["app.check_updates"].text())
 
@@ -1600,18 +1612,25 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         dlg_ok._launch_verified_download()
                         self.assertEqual(installed_calls, [])
 
-                        # Stopping recording unblocks Install & Restart and triggers quit callback.
+                        # Stopping recording unblocks Install & Restart, but cancelled close-guard aborts BEFORE spawn.
                         safety_box[0] = updater.InstallSafetyState()
                         dlg_ok._sync_ui_state()
                         self.assertTrue(dlg_ok.safety_banner.isHidden())
                         self.assertTrue(dlg_ok.action_btn.isEnabled())
+                        dlg_ok._launch_verified_download()
+                        self.assertEqual(installed_calls, [])
+                        self.assertEqual(quit_calls, [])
+                        self.assertIn("cancelled", dlg_ok.progress_detail.text().lower())
+
+                        # Approving close-guard proceeds to install and requests quit.
+                        confirm_box[0] = True
                         dlg_ok._launch_verified_download()
                         self.assertEqual(len(installed_calls), 1)
                         self.assertEqual(quit_calls, [True])
                     finally:
                         dlg_ok.deleteLater()
 
-                    # 3. Channel switching to prerelease and Skip Version persist to settings.json.
+                    # 3. Channel switching clears stale result; Skip Version persists and clears menu badge.
                     dlg_pref = UpdateDialog(
                         auto_check_updates=True,
                         update_channel="stable",
@@ -1638,6 +1657,30 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         self.assertEqual(win._menu_actions["app.check_updates"].text(), "Check for Updates...")
                     finally:
                         dlg_pref.deleteLater()
+
+                    # 4. Real install_safety_state() gates pending recording I/O and active protocol sessions,
+                    #    while NOT false-blocking on replay_loading.
+                    from tools.can_dashboard.inbox import Origin
+                    from tools.can_dashboard.replay import ReplayProgress
+
+                    self.assertEqual(updater.check_install_safety(win.install_safety_state()), ())
+                    win.controller._pending_resources.add(Origin("mlg", 99, 1))
+                    self.assertTrue(win.install_safety_state().recording)
+                    win.controller._pending_resources.discard(Origin("mlg", 99, 1))
+
+                    win.controller.replay_loading = ReplayProgress(
+                        filename="test.mlg",
+                        stage="reading",
+                        fraction=0.5,
+                        detail="Loading...",
+                        started_at=0.0,
+                    )
+                    self.assertFalse(win.install_safety_state().live_connected)
+                    win.controller.replay_loading = None
+
+                    win.controller._protocol_sessions["uds"] = object()
+                    self.assertTrue(win.install_safety_state().live_connected)
+                    win.controller._protocol_sessions.pop("uds", None)
                 finally:
                     updater.default_staging_root = orig_staging
 

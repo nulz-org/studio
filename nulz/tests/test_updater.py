@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 import zipfile
@@ -22,11 +24,20 @@ from tools.can_dashboard import PRODUCT_NAME, PRODUCT_SLUG, updater
 
 
 class _FakeHttpResponse:
-    def __init__(self, body: bytes, *, headers: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        body: bytes,
+        *,
+        headers: dict[str, str] | None = None,
+        read_error: Exception | None = None,
+    ) -> None:
         self._stream = io.BytesIO(body)
-        self.headers = headers or {"Content-Length": str(len(body))}
+        self._read_error = read_error
+        self.headers = headers if headers is not None else {"Content-Length": str(len(body))}
 
     def read(self, size: int = -1) -> bytes:
+        if self._read_error is not None:
+            raise self._read_error
         return self._stream.read(size)
 
     def __enter__(self) -> _FakeHttpResponse:
@@ -37,7 +48,7 @@ class _FakeHttpResponse:
 
 
 class _FakeOpener:
-    def __init__(self, routes: dict[str, bytes | Exception]) -> None:
+    def __init__(self, routes: dict[str, bytes | Exception | _FakeHttpResponse]) -> None:
         self.routes = dict(routes)
         self.requested: list[str] = []
 
@@ -48,6 +59,8 @@ class _FakeOpener:
             raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
         if isinstance(target, Exception):
             raise target
+        if isinstance(target, _FakeHttpResponse):
+            return target
         return _FakeHttpResponse(target)
 
 
@@ -143,6 +156,8 @@ class SemVerAndUrlTest(unittest.TestCase):
         self.assertTrue(updater.is_allowed_download_host("release-assets.githubusercontent.com"))
         self.assertTrue(updater.is_allowed_download_host("objects.githubusercontent.com"))
         self.assertFalse(updater.is_allowed_download_host("githubusercontent.com"))
+        self.assertFalse(updater.is_allowed_download_host("raw.githubusercontent.com"))
+        self.assertFalse(updater.is_allowed_download_host("gist.githubusercontent.com"))
         self.assertFalse(updater.is_allowed_download_host("evil-githubusercontent.com"))
 
         for bad_url in (
@@ -150,6 +165,10 @@ class SemVerAndUrlTest(unittest.TestCase):
             "file:///etc/passwd",
             "https://user:pass@api.github.com/repos/irudoy/v/releases",
             "https://api.github.com:8443/repos/irudoy/v/releases",
+            "https://api.github.com:99999/repos/irudoy/v/releases",
+            "https://api.github.com:abc/repos/irudoy/v/releases",
+            "https://[api.github.com]/repos/irudoy/v/releases",
+            "https://api.github.com/repos/irudoy/v\r\nX-Injected: 1",
             "https://evil.example.com/release.exe",
         ):
             with self.subTest(url=bad_url):
@@ -158,6 +177,13 @@ class SemVerAndUrlTest(unittest.TestCase):
                         bad_url,
                         host_allowed=updater.is_allowed_download_host,
                     )
+
+        # Packaged builds ignore VQ_UPDATE_REPO; invalid env values fall back safely in dev mode.
+        with mock.patch.dict(os.environ, {"VQ_UPDATE_REPO": "attacker/evil"}):
+            self.assertEqual(updater.resolve_update_repo(packaged=True), updater.GITHUB_REPO)
+            self.assertEqual(updater.resolve_update_repo(packaged=False), "attacker/evil")
+        with mock.patch.dict(os.environ, {"VQ_UPDATE_REPO": "not a repo"}):
+            self.assertEqual(updater.resolve_update_repo(packaged=False), updater.GITHUB_REPO)
 
         handler = updater._SafeHttpsRedirectHandler(updater.is_allowed_download_host)
         req = urllib.request.Request(
@@ -259,7 +285,7 @@ class ReleaseParsingAndDiscoveryTest(unittest.TestCase):
 
     def test_channel_filtering_build_tag_extraction_and_skip_version(self) -> None:
         payload = json.dumps(self._sample_releases()).encode("utf-8")
-        api_url = "https://api.github.com/repos/irudoy/v/releases?per_page=20"
+        api_url = f"https://api.github.com/repos/irudoy/v/releases?per_page={updater.DEFAULT_RELEASES_PER_PAGE}"
 
         win_target = updater.PlatformTarget("windows", "x64", True, "Windows x64")
         win_client = updater.UpdateClient(
@@ -312,11 +338,79 @@ class ReleaseParsingAndDiscoveryTest(unittest.TestCase):
         self.assertFalse(up_to_date.update_available)
         self.assertFalse(up_to_date.should_notify)
 
+    def test_incomplete_newer_release_does_not_shadow_installable_release_and_pagination_works(self) -> None:
+        page1_url = f"https://api.github.com/repos/irudoy/v/releases?per_page={updater.DEFAULT_RELEASES_PER_PAGE}"
+        page2_url = f"https://api.github.com/repos/irudoy/v/releases?per_page={updater.DEFAULT_RELEASES_PER_PAGE}&page=2"
+        # Page 1 has an incomplete v15.2.0 (missing macOS asset) and another tool's unrelated zip.
+        page1_payload = json.dumps(
+            [
+                {
+                    "tag_name": "v15.2.0",
+                    "name": "v15.2.0",
+                    "draft": False,
+                    "prerelease": False,
+                    "published_at": "2026-12-14T15:00:00Z",
+                    "html_url": "https://github.com/irudoy/v/releases/tag/v15.2.0",
+                    "body": "Windows only",
+                    "assets": [
+                        {
+                            "name": "other-tool-v15.2.0-macos-arm64.zip",
+                            "browser_download_url": "https://github.com/irudoy/v/releases/download/v15.2.0/other-tool-v15.2.0-macos-arm64.zip",
+                            "size": 100,
+                        },
+                        {
+                            "name": "SHA256SUMS.txt",
+                            "browser_download_url": "https://github.com/irudoy/v/releases/download/v15.2.0/SHA256SUMS.txt",
+                            "size": 100,
+                        },
+                    ],
+                }
+            ]
+        ).encode("utf-8")
+        # Page 2 has the installable macOS arm64 release v15.0.0.
+        page2_payload = json.dumps(self._sample_releases()).encode("utf-8")
+        mac_target = updater.PlatformTarget("macos", "arm64", True, "macOS arm64")
+        opener = _FakeOpener(
+            {
+                page1_url: _FakeHttpResponse(
+                    page1_payload,
+                    headers={"Link": f'<{page2_url}>; rel="next"'},
+                ),
+                page2_url: _FakeHttpResponse(page2_payload, headers={}),
+            }
+        )
+        client = updater.UpdateClient(
+            repo="irudoy/v",
+            current_version="14.9.0",
+            platform_target=mac_target,
+            is_packaged=True,
+            opener_factory=lambda _fn: opener,
+        )
+        result = client.check_for_updates(channel="stable")
+        self.assertTrue(result.update_available)
+        self.assertTrue(result.should_notify)
+        self.assertIsNotNone(result.latest)
+        self.assertEqual(result.latest.version, "15.0.0")
+        self.assertEqual(opener.requested, [page1_url, page2_url])
+
+        # If ONLY the incomplete release exists, should_notify must stay False.
+        only_incomplete_client = updater.UpdateClient(
+            repo="irudoy/v",
+            current_version="14.9.0",
+            platform_target=mac_target,
+            is_packaged=True,
+            opener_factory=lambda _fn: _FakeOpener({page1_url: page1_payload}),
+        )
+        res_inc = only_incomplete_client.check_for_updates(channel="stable")
+        self.assertTrue(res_inc.update_available)
+        self.assertFalse(res_inc.should_notify)
+        self.assertIsNone(res_inc.latest.platform_asset)
+
 
 class ChecksumAndDownloadTest(unittest.TestCase):
     def test_parse_sha256sums_valid_and_fail_closed_cases(self) -> None:
         digest = "a" * 64
-        parsed = updater.parse_sha256sums(f"# comment\n{digest}  ./app.zip\n")
+        parsed = updater.parse_sha256sums(f"\ufeff# comment\n{digest}  ./app.zip\n")
         self.assertEqual(parsed, {"app.zip": digest})
 
         for bad in (
@@ -460,13 +554,57 @@ class ChecksumAndDownloadTest(unittest.TestCase):
 
         cancel_ev = threading.Event()
         cancel_ev.set()
+        opener_cancel = _FakeOpener(
+            {
+                sums_url: f"{good_digest}  {asset_name}\n".encode("ascii"),
+                asset_url: asset_bytes,
+            }
+        )
+        client_cancel = updater.UpdateClient(
+            repo="irudoy/v",
+            current_version="14.9.0",
+            platform_target=updater.PlatformTarget("windows", "x64", True, "Windows x64"),
+            opener_factory=lambda _fn: opener_cancel,
+        )
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(updater.UpdateCancelledError):
-                client_ok.download_and_verify(
+                client_cancel.download_and_verify(
                     rel_with_sums,
                     staging_root=Path(tmp),
                     cancel_event=cancel_ev,
                 )
+            # Pre-cancelled download must make zero network requests.
+            self.assertEqual(opener_cancel.requested, [])
+
+        # 5. Mid-stream network error maps to NetworkUpdateError and cleans up .part file.
+        opener_mid_err = _FakeOpener(
+            {
+                sums_url: f"{good_digest}  {asset_name}\n".encode("ascii"),
+                asset_url: _FakeHttpResponse(
+                    b"",
+                    read_error=http.client.IncompleteRead(b"partial", 100),
+                ),
+            }
+        )
+        client_mid_err = updater.UpdateClient(
+            repo="irudoy/v",
+            current_version="14.9.0",
+            platform_target=updater.PlatformTarget("windows", "x64", True, "Windows x64"),
+            opener_factory=lambda _fn: opener_mid_err,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(updater.NetworkUpdateError):
+                client_mid_err.download_and_verify(rel_with_sums, staging_root=Path(tmp))
+            self.assertEqual(list(Path(tmp).rglob("*.part")), [])
+
+        # 6. verify_file_sha256 refuses symlinks (fail-closed).
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real.bin"
+            real.write_bytes(asset_bytes)
+            link = Path(tmp) / "link.bin"
+            link.symlink_to(real)
+            with self.assertRaises(updater.ChecksumError):
+                updater.verify_file_sha256(link, good_digest)
 
 
 class SafetyAndInstallHandoffTest(unittest.TestCase):
@@ -584,6 +722,33 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
             self.assertIn("/SP-", spawned[0])
             self.assertIn(f"/DIR={fake_install_exe.parent.resolve()}", spawned[0])
 
+            # Windows privilege flags follow install directory location.
+            pf_cmd = updater.plan_windows_installer_command(
+                dl,
+                install_dir=root / "ProgramFiles" / PRODUCT_NAME,
+                environ={"ProgramFiles": str(root / "ProgramFiles")},
+            )
+            self.assertIn("/ALLUSERS", pf_cmd)
+            user_cmd = updater.plan_windows_installer_command(
+                dl,
+                install_dir=root / "LocalAppData" / PRODUCT_NAME,
+                environ={"LOCALAPPDATA": str(root / "LocalAppData")},
+            )
+            self.assertIn("/CURRENTUSER", user_cmd)
+
+            # Windows source checkout (packaged=False) reveals in Explorer instead of running .exe.
+            src_spawned: list[list[str]] = []
+            src_out = updater.launch_verified_update(
+                dl,
+                safety=updater.InstallSafetyState(),
+                sys_platform="win32",
+                packaged=False,
+                popen_fn=lambda cmd, **_kw: src_spawned.append(list(cmd)),
+            )
+            self.assertFalse(src_out.should_quit)
+            self.assertEqual(src_spawned[0][0], "explorer.exe")
+            self.assertTrue(src_spawned[0][1].startswith("/select,"))
+
             # TOCTOU tamper after download fails closed before execution.
             exe_path.write_bytes(b"MZ-TAMPERED")
             with self.assertRaises(updater.ChecksumError):
@@ -621,6 +786,53 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
             )
             with self.assertRaises(updater.UpdateError):
                 updater.validate_macos_zip_archive(symlink_zip)
+
+            # Chained symlinks escaping via s1 -> ../.. and s2 -> s1/..
+            chain_zip = root / "chain_escape.zip"
+            _make_macos_zip(
+                chain_zip,
+                extra_entries=(
+                    (f"{PRODUCT_NAME}.app/Contents/Resources/s1", b"../..", stat.S_IFLNK | 0o777),
+                    (f"{PRODUCT_NAME}.app/Contents/Resources/s2", b"s1/..", stat.S_IFLNK | 0o777),
+                ),
+            )
+            with self.assertRaises(updater.UpdateError):
+                updater.validate_macos_zip_archive(chain_zip)
+
+            # Entry traversing through a directory symlink inside the archive.
+            traverse_zip = root / "traverse_escape.zip"
+            _make_macos_zip(
+                traverse_zip,
+                extra_entries=(
+                    (f"{PRODUCT_NAME}.app/Contents/sub", b"..", stat.S_IFLNK | 0o777),
+                    (f"{PRODUCT_NAME}.app/Contents/sub/link2", b"../..", stat.S_IFLNK | 0o777),
+                ),
+            )
+            with self.assertRaises(updater.UpdateError):
+                updater.validate_macos_zip_archive(traverse_zip)
+
+            # Case-colliding duplicate entries and FIFO special file.
+            dup_zip = root / "dup.zip"
+            _make_macos_zip(
+                dup_zip,
+                extra_entries=((f"{PRODUCT_NAME}.app/Contents/info.plist", b"dup", stat.S_IFREG | 0o644),),
+            )
+            with self.assertRaises(updater.UpdateError):
+                updater.validate_macos_zip_archive(dup_zip)
+
+            fifo_zip = root / "fifo.zip"
+            _make_macos_zip(
+                fifo_zip,
+                extra_entries=((f"{PRODUCT_NAME}.app/Contents/Resources/pipe", b"", stat.S_IFIFO | 0o644),),
+            )
+            with self.assertRaises(updater.UpdateError):
+                updater.validate_macos_zip_archive(fifo_zip)
+
+            # Corrupt zip raises UpdateError (not raw zipfile.BadZipFile).
+            corrupt_zip = root / "corrupt.zip"
+            corrupt_zip.write_bytes(b"not a zip")
+            with self.assertRaises(updater.UpdateError):
+                updater.validate_macos_zip_archive(corrupt_zip)
 
     @unittest.skipIf(sys.platform == "win32", "POSIX shell script test runs on macOS/Linux")
     def test_macos_staging_script_replaces_atomically_and_rolls_back_on_failure(self) -> None:
@@ -680,6 +892,11 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
                             if mode:
                                 dest.chmod(mode)
 
+            # Preserve an unrelated user backup bundle and verify stage_root lives on target's filesystem.
+            user_backup = target_app.with_name(f"{target_app.stem}.backup{target_app.suffix}")
+            user_backup.mkdir()
+            (user_backup / "keep.txt").write_text("user-copy", encoding="utf-8")
+
             # Use a child process that exits immediately so the helper script doesn't wait 30s.
             exited = subprocess.Popen([sys.executable, "-c", "pass"])
             exited.wait()
@@ -692,41 +909,41 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
                 codesign_runner=lambda _cmd: None,
                 relaunch=False,
             )
+            self.assertEqual(script_path.parent.parent, target_app.parent.resolve())
             res = subprocess.run(["/bin/sh", str(script_path)], capture_output=True, text=True, timeout=15)
             self.assertEqual(res.returncode, 0, msg=res.stderr)
             self.assertEqual(
                 (target_app / "Contents/Resources/marker.txt").read_text(encoding="utf-8"),
                 "v15.0.0\n",
             )
-            backup_path = target_app.with_name(f"{target_app.stem}.backup{target_app.suffix}")
-            self.assertFalse(backup_path.exists())
+            self.assertTrue((user_backup / "keep.txt").is_file())
             self.assertFalse(script_path.parent.exists())
 
-            # Rollback safety: if STAGED is missing/unmovable after TARGET moves to BACKUP, TARGET is restored.
+            # Rollback safety: even if a partial TARGET directory was left behind by a failed mv,
+            # rollback deletes the partial TARGET, restores BACKUP, and cleans up STAGE_ROOT via trap.
             rollback_stage = root / "rollback_stage"
             rollback_stage.mkdir()
             missing_staged = rollback_stage / "missing.app"
             rb_script = rollback_stage / "rb.sh"
-            # Construct a script where STAGED exists for the guard check, then fails mv into TARGET
-            # by pointing TARGET at a non-empty directory while STAGED is a regular file? Even simpler:
-            # test render_macos_replace_script with a real directory that gets swapped via a broken mv wrapper.
             fake_bin = root / "fake_bin"
             fake_bin.mkdir()
             mv_wrapper = fake_bin / "mv"
             mv_wrapper.write_text(
                 "#!/bin/sh\n"
-                'if [ "$1" = "' + str(missing_staged) + '" ]; then exit 1; fi\n'
+                f'if [ "$1" = "{missing_staged}" ]; then mkdir -p "$2/partial"; exit 1; fi\n'
                 'exec /bin/mv "$@"\n',
                 encoding="utf-8",
             )
             mv_wrapper.chmod(0o755)
             missing_staged.mkdir()
+            rb_backup = target_app.with_name(f".{target_app.stem}.rb_backup{target_app.suffix}")
             rb_script.write_text(
                 updater.render_macos_replace_script(
                     parent_pid=exited.pid,
                     staged_app=missing_staged,
                     target_app=target_app,
                     stage_root=rollback_stage,
+                    backup_app=rb_backup,
                     relaunch=False,
                 ),
                 encoding="utf-8",
@@ -735,13 +952,15 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
             env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
             rb_res = subprocess.run(["/bin/sh", str(rb_script)], env=env, capture_output=True, text=True, timeout=15)
             self.assertNotEqual(rb_res.returncode, 0)
-            # Original v15.0.0 bundle must be restored intact from backup!
+            # Original v15.0.0 bundle must be restored intact without nesting backup inside partial!
             self.assertTrue(target_app.is_dir())
             self.assertEqual(
                 (target_app / "Contents/Resources/marker.txt").read_text(encoding="utf-8"),
                 "v15.0.0\n",
             )
-            self.assertFalse(backup_path.exists())
+            self.assertFalse((target_app / "partial").exists())
+            self.assertFalse(rb_backup.exists())
+            self.assertFalse(rollback_stage.exists())
 
 
 if __name__ == "__main__":

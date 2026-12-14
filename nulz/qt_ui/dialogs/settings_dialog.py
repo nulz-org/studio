@@ -526,6 +526,14 @@ class SettingsDialog(QDialog):
         self._skipped_version = ""
         self._sync_skipped_version_ui()
 
+    def current_update_preferences(self) -> tuple[bool, str, str]:
+        """Return the currently edited (possibly unapplied) update preferences."""
+        return (
+            self.auto_update_check.isChecked(),
+            normalize_update_channel(self.update_channel_combo.currentData()),
+            self._skipped_version,
+        )
+
     def sync_update_preferences(
         self,
         *,
