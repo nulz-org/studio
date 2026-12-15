@@ -505,6 +505,7 @@ class SettingsSectionSpec:
     title: str
     order: int = 100
     factory: Callable[..., Any] | None = None
+    validate: Callable[[Any], None] | None = None
     on_apply: Callable[[Any], None] | None = None
 
 

@@ -290,6 +290,16 @@ class WorkspaceTabBar(QFrame):
         else:
             self._tools_box.addWidget(widget)
 
+    def remove_tool_button(self, widget: QWidget) -> None:
+        """Remove a right-aligned workspace tool button and refresh overflow layout."""
+        self._tools_box.removeWidget(widget)
+        widget.hide()
+        widget.setParent(None)
+        widget.deleteLater()
+        self._layout.invalidate()
+        self._layout.activate()
+        self._update_scroll_buttons()
+
     def set_tabs(self, tabs: tuple[TabSpec, ...], active_tab_id: str | None) -> None:
         self._cancel_drag()
         self._tabs = tabs

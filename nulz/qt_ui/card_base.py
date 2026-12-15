@@ -672,6 +672,9 @@ class WidgetFactoryRegistry:
     def register(self, type_id: str, factory: WidgetFactory) -> None:
         self._factories[type_id] = factory
 
+    def unregister(self, type_id: str) -> None:
+        self._factories.pop(type_id, None)
+
     def has(self, type_id: str) -> bool:
         return type_id in self._factories
 

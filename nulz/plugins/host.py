@@ -369,8 +369,8 @@ def _load_py_file(path: Path) -> Any:
     return module
 
 
-def _load_entrypoint_from_dir(plugin_dir: Path, entrypoint: str) -> Any:
-    mod_part, _, attr_part = entrypoint.partition(":")
+def _parse_entrypoint(entrypoint: str) -> tuple[str, list[str], list[str]]:
+    mod_part, sep, attr_part = entrypoint.partition(":")
     mod_part = mod_part.strip()
     attr_part = attr_part.strip()
     if not mod_part:
@@ -378,8 +378,30 @@ def _load_entrypoint_from_dir(plugin_dir: Path, entrypoint: str) -> Any:
     rel_parts = mod_part.split(".")
     if any(not p or p in (".", "..") or "/" in p or "\\" in p for p in rel_parts):
         raise ValueError(f"unsafe module path in plugin entrypoint {entrypoint!r}")
+    attr_parts: list[str] = []
+    if sep:
+        if not attr_part:
+            raise ValueError(f"invalid plugin entrypoint {entrypoint!r}: empty attribute")
+        attr_parts = attr_part.split(".")
+        if any(not part.isidentifier() for part in attr_parts):
+            raise ValueError(
+                f"invalid attribute path {attr_part!r} in plugin entrypoint {entrypoint!r}"
+            )
+    return mod_part, rel_parts, attr_parts
+
+
+def _restore_sys_modules(saved: list[tuple[str, Any, bool]]) -> None:
+    for key, prev_mod, existed in reversed(saved):
+        if existed:
+            sys.modules[key] = prev_mod
+        else:
+            sys.modules.pop(key, None)
+
+
+def _load_entrypoint_from_dir(plugin_dir: Path, entrypoint: str) -> Any:
+    mod_part, rel_parts, attr_parts = _parse_entrypoint(entrypoint)
     root_mod = _unique_mod_name(rel_parts[0], f"{plugin_dir.resolve()}::{rel_parts[0]}")
-    added_mods: list[str] = []
+    saved_mods: list[tuple[str, Any, bool]] = []
     module: Any = None
     try:
         for idx in range(len(rel_parts)):
@@ -400,15 +422,15 @@ def _load_entrypoint_from_dir(plugin_dir: Path, entrypoint: str) -> Any:
                         raise ImportError(f"cannot load plugin package from {init_py}")
                     pkg_mod = importlib.util.module_from_spec(spec)
                     pkg_mod.__package__ = mod_name
+                    saved_mods.append((mod_name, sys.modules.get(mod_name), mod_name in sys.modules))
                     sys.modules[mod_name] = pkg_mod
-                    added_mods.append(mod_name)
                     spec.loader.exec_module(pkg_mod)
                 elif pkg_dir.is_dir():
                     ns_mod = ModuleType(mod_name)
                     ns_mod.__path__ = [str(pkg_dir)]  # type: ignore[attr-defined]
                     ns_mod.__package__ = mod_name
+                    saved_mods.append((mod_name, sys.modules.get(mod_name), mod_name in sys.modules))
                     sys.modules[mod_name] = ns_mod
-                    added_mods.append(mod_name)
                 else:
                     raise FileNotFoundError(
                         f"entrypoint package {'.'.join(cur_parts)!r} not found under {plugin_dir}"
@@ -436,34 +458,31 @@ def _load_entrypoint_from_dir(plugin_dir: Path, entrypoint: str) -> Any:
                 raise ImportError(f"cannot load plugin entrypoint from {target}")
             module = importlib.util.module_from_spec(spec)
             module.__package__ = pkg_val
+            saved_mods.append((mod_name, sys.modules.get(mod_name), mod_name in sys.modules))
             sys.modules[mod_name] = module
-            added_mods.append(mod_name)
             spec.loader.exec_module(module)
     except BaseException:
-        for key in reversed(added_mods):
-            sys.modules.pop(key, None)
+        _restore_sys_modules(saved_mods)
         raise
-    if attr_part:
+    if attr_parts:
         obj: Any = module
-        for attr in attr_part.split("."):
+        for attr in attr_parts:
             obj = getattr(obj, attr)
         return obj
     return module
 
 
 def _load_entrypoint_from_zip(zip_path: Path, entrypoint: str) -> Any:
-    mod_part, _, attr_part = entrypoint.partition(":")
-    mod_part = mod_part.strip()
-    attr_part = attr_part.strip()
-    if not mod_part:
-        raise ValueError(f"invalid plugin entrypoint {entrypoint!r}")
-    rel_parts = mod_part.split(".")
-    if any(not p or p in (".", "..") or "/" in p or "\\" in p for p in rel_parts):
-        raise ValueError(f"unsafe module path in plugin entrypoint {entrypoint!r}")
+    mod_part, rel_parts, attr_parts = _parse_entrypoint(entrypoint)
     root_mod = _unique_mod_name("zip", str(zip_path.resolve()))
-    added_mods: list[str] = []
+    saved_mods: list[tuple[str, Any, bool]] = []
     module: Any = None
     try:
+        ns_root = ModuleType(root_mod)
+        ns_root.__path__ = [str(zip_path)]  # type: ignore[attr-defined]
+        ns_root.__package__ = root_mod
+        saved_mods.append((root_mod, sys.modules.get(root_mod), root_mod in sys.modules))
+        sys.modules[root_mod] = ns_root
         for idx, part in enumerate(rel_parts):
             prefix = "/".join(rel_parts[:idx])
             imp_path = f"{zip_path}/{prefix}" if prefix else str(zip_path)
@@ -482,16 +501,15 @@ def _load_entrypoint_from_zip(zip_path: Path, entrypoint: str) -> Any:
                 if is_pkg
                 else (".".join([root_mod, *rel_parts[:idx]]) if idx > 0 else root_mod)
             )
+            saved_mods.append((mod_name, sys.modules.get(mod_name), mod_name in sys.modules))
             sys.modules[mod_name] = module
-            added_mods.append(mod_name)
             spec.loader.exec_module(module)
     except BaseException:
-        for key in reversed(added_mods):
-            sys.modules.pop(key, None)
+        _restore_sys_modules(saved_mods)
         raise
-    if attr_part:
+    if attr_parts:
         obj: Any = module
-        for attr in attr_part.split("."):
+        for attr in attr_parts:
             obj = getattr(obj, attr)
         return obj
     return module
@@ -571,6 +589,7 @@ class PluginHost:
         )
 
         self._builtins: list[tuple[Any, str]] = []
+        self._processed_builtins: set[int] = set()
         self._records: dict[str, PluginRecord] = {}
         self._record_order: list[str] = []
         self._loaded_instances: dict[str, Any] = {}
@@ -595,6 +614,7 @@ class PluginHost:
         fallback_id: str,
         pre_manifest: PluginManifest | None = None,
         disabled_ids: frozenset[str] = frozenset(),
+        allow_same_source_idempotent: bool = True,
     ) -> PluginRecord:
         if pre_manifest is not None:
             pid = pre_manifest.plugin_id
@@ -670,9 +690,11 @@ class PluginHost:
 
         if pid in self._loaded_instances:
             existing = self._records.get(pid)
-            if existing is not None and existing.source == source:
+            if allow_same_source_idempotent and existing is not None and existing.source == source:
                 return existing
             dup_key = f"{pid}@{source}"
+            if dup_key in self._records:
+                dup_key = f"{dup_key}#{len(self._records)}"
             rec = PluginRecord(
                 plugin_id=dup_key,
                 manifest=manifest,
@@ -725,14 +747,18 @@ class PluginHost:
         )
         results: list[PluginRecord] = []
 
-        # 1. Bundled built-in plugins.
+        # 1. Bundled built-in plugins (each registered slot runs once; duplicate IDs across distinct slots still fail).
         for idx, (entry, source) in enumerate(self._builtins):
+            if idx in self._processed_builtins:
+                continue
+            self._processed_builtins.add(idx)
             results.append(
                 self._load_one_core(
                     lambda e=entry: e,
                     source=source,
                     fallback_id=f"builtin-{idx}",
                     disabled_ids=disabled,
+                    allow_same_source_idempotent=False,
                 )
             )
 

@@ -434,6 +434,17 @@ class DockHost(QSplitter):
     def dock_widget(self, dock_id: str) -> QWidget | None:
         return self._dock_widgets.get(dock_id)
 
+    def unregister_dock_widget(self, dock_id: str) -> bool:
+        widget = self._dock_widgets.pop(dock_id, None)
+        if widget is None:
+            return False
+        self._widths.pop(dock_id, None)
+        widget.hide()
+        widget.setParent(None)
+        widget.deleteLater()
+        self._apply_sizes()
+        return True
+
     def is_dock_visible(self, dock_id: str) -> bool:
         widget = self._dock_widgets.get(dock_id)
         return widget is not None and not widget.isHidden()

@@ -802,6 +802,19 @@ class SettingsDialog(QDialog):
                 self.channel_combo.setFocus()
                 return
         for section, widget, tab_idx in self._plugin_sections_bound:
+            validator = getattr(section, "validate", None)
+            widget_validate = getattr(widget, "validate_settings", None)
+            try:
+                if callable(validator):
+                    validator(widget)
+                elif callable(widget_validate):
+                    widget_validate()
+            except Exception as error:
+                self.tabs.setCurrentIndex(tab_idx)
+                self.error_label.setText(str(error))
+                self.error_label.show()
+                return
+        for section, widget, tab_idx in self._plugin_sections_bound:
             on_apply = getattr(section, "on_apply", None)
             widget_apply = getattr(widget, "apply_settings", None)
             try:
@@ -809,7 +822,7 @@ class SettingsDialog(QDialog):
                     on_apply(widget)
                 elif callable(widget_apply):
                     widget_apply()
-            except ValueError as error:
+            except Exception as error:
                 self.tabs.setCurrentIndex(tab_idx)
                 self.error_label.setText(str(error))
                 self.error_label.show()

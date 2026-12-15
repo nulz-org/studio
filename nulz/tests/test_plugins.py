@@ -841,6 +841,102 @@ class PluginHostTests(unittest.TestCase):
             self.assertEqual(sym_st.state, "failed")
             self.assertIn("symlink", sym_st.error.lower())
 
+    def test_round2_review_invariants_hex_nonlinear_dup_builtins_and_zip_siblings(self) -> None:
+        from tools.can_dashboard.plugins import (
+            AxisBindingRule,
+            PluginContext,
+            PluginHost,
+            PluginManifest,
+        )
+
+        # 1. Hex constants containing 'x' are pure constants, not variable expressions;
+        #    nonlinear x expressions are rejected by scale_factor() while apply() works.
+        hex_rule = AxisBindingRule(
+            rule_id="test.hex",
+            channel_key="load",
+            units_all=("load",),
+            scale_expr="0x10 / 256",
+        )
+        self.assertAlmostEqual(hex_rule.scale_factor(), 16.0 / 256.0)
+        self.assertAlmostEqual(hex_rule.apply(16.0), 1.0)
+
+        quad_rule = AxisBindingRule(
+            rule_id="test.quad",
+            channel_key="load",
+            units_all=("load",),
+            scale_expr="x * x",
+        )
+        self.assertAlmostEqual(quad_rule.apply(3.0), 9.0)
+        with self.assertRaises(ValueError):
+            quad_rule.scale_factor()
+
+        # 2. Two distinct built-in plugins sharing one plugin_id must fail as duplicates,
+        #    while re-calling load_core() remains idempotent.
+        class _DupA:
+            manifest = PluginManifest(plugin_id="test.dup_builtin", name="A", version="1.0.0")
+
+            def register_core(self, ctx: PluginContext) -> None:
+                del ctx
+
+        class _DupB:
+            manifest = PluginManifest(plugin_id="test.dup_builtin", name="B", version="1.0.0")
+
+            def register_core(self, ctx: PluginContext) -> None:
+                del ctx
+
+        h = PluginHost()
+        h.register_builtin(_DupA())
+        h.register_builtin(_DupB())
+        h.load_core(include_entry_points=False)
+        failed = [r for r in h.statuses() if r.state == "failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("duplicate plugin_id", failed[0].error)
+        # Re-calling load_core() does not add more duplicate failures.
+        h.load_core(include_entry_points=False)
+        self.assertEqual(len([r for r in h.statuses() if r.state == "failed"]), 1)
+
+        # 3. Flat zip plugin with sibling relative import + malformed entrypoint attr validation.
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            zp_flat = pdir / "flat_sibling.zip"
+            with zipfile.ZipFile(zp_flat, "w") as zf:
+                zf.writestr(
+                    "plugin.toml",
+                    '[plugin]\nid = "ext.zip_flat"\nname = "Flat"\n'
+                    'version = "1.0.0"\napi_version = "1.0"\n'
+                    'entrypoint = "entry:create_plugin"\n',
+                )
+                zf.writestr("helper.py", 'RULE_ID = "ext.zip_flat.rule"\n')
+                zf.writestr(
+                    "entry.py",
+                    "from . import helper\n"
+                    "from tools.can_dashboard.plugins import AxisBindingRule, PluginManifest\n"
+                    "class _P:\n"
+                    "    manifest = PluginManifest(plugin_id='ext.zip_flat', name='Flat', version='1.0.0')\n"
+                    "    def register_core(self, ctx):\n"
+                    "        ctx.register_axis_binding(AxisBindingRule(rule_id=helper.RULE_ID, channel_key='rpm', units_all=('rpm',)))\n"
+                    "def create_plugin():\n"
+                    "    return _P()\n",
+                )
+
+            bad_attr_dir = pdir / "bad_attr"
+            bad_attr_dir.mkdir()
+            (bad_attr_dir / "plugin.toml").write_text(
+                '[plugin]\nid = "ext.bad_attr"\nname = "BadAttr"\n'
+                'version = "1.0.0"\napi_version = "1.0"\n'
+                'entrypoint = "mod:.broken"\n',
+                encoding="utf-8",
+            )
+            (bad_attr_dir / "mod.py").write_text("x = 1\n", encoding="utf-8")
+
+            eh = PluginHost()
+            eh.load_core(include_entry_points=False, plugin_dirs=(pdir,))
+            self.assertEqual(eh.loaded_plugin_ids(), ("ext.zip_flat",))
+            bad_st = eh.status("ext.bad_attr")
+            assert bad_st is not None
+            self.assertEqual(bad_st.state, "failed")
+            self.assertIn("invalid attribute", bad_st.error.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

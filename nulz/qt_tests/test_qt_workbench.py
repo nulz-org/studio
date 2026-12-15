@@ -2236,9 +2236,11 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 applied_sections: list[str] = []
                 reject_apply = [True]
 
-                def _on_section_apply(_widget) -> None:
+                def _validate_section(_widget) -> None:
                     if reject_apply[0]:
                         raise ValueError("Invalid plugin option")
+
+                def _on_section_apply(_widget) -> None:
                     applied_sections.append("applied")
 
                 class _QtDemoPlugin:
@@ -2291,6 +2293,15 @@ class QtWorkbenchShellTest(unittest.TestCase):
                                 on_apply=_on_section_apply,
                             )
                         )
+                        ctx.register_settings_section(
+                            SettingsSectionSpec(
+                                section_id="test.section_b",
+                                title="Plugin Ext B",
+                                order=110,
+                                factory=lambda parent: _QLabel("Plugin settings B", parent),
+                                validate=_validate_section,
+                            )
+                        )
                         ctx.register_menu(
                             MenuContribution(
                                 menu_id="tools",
@@ -2334,6 +2345,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertIn("test.section", sdlg.plugin_section_widgets)
                     sdlg._on_apply()
                     self.assertIsNone(sdlg.result_value)
+                    # Section B failed validation before Section A's on_apply ran.
+                    self.assertEqual(applied_sections, [])
                     self.assertIn("Invalid plugin option", sdlg.error_label.text())
                     reject_apply[0] = False
                     sdlg._on_apply()
@@ -2346,6 +2359,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.app.processEvents()
                 self.assertNotIn("test.pill", win._mounted_plugin_pills)
                 self.assertNotIn("test.tool", win._mounted_plugin_toolbar_items)
+                self.assertFalse(win.factory_registry.has("test.plugin_card"))
+                self.assertIsNone(win.dock_host.dock_widget("test.plugin_dock"))
                 self.assertNotIn("test.menu_item", win._menu_actions)
             finally:
                 win.shutdown()

@@ -200,6 +200,7 @@ class DashboardMainWindow(QMainWindow):
         self._mounted_plugin_pills: dict[str, QWidget] = {}
         self._mounted_plugin_toolbar_items: dict[str, QWidget] = {}
         self._mounted_plugin_docks: dict[str, QWidget] = {}
+        self._mounted_plugin_widget_factories: set[str] = set()
         self._last_plugin_menu_sig: tuple | None = None
         self._workspace: Workspace = dashboard_settings.effective_workspace(
             self.controller.settings
@@ -525,8 +526,21 @@ class DashboardMainWindow(QMainWindow):
         """Mount an extension dock toggle button into the right side of the tab bar."""
         self.tab_bar.add_tool_button(widget, prepend=prepend)
 
+    def _current_menu_sig(self) -> tuple:
+        return tuple(
+            (
+                c.menu_id,
+                c.title,
+                c.order,
+                c.parent_menu,
+                tuple(i.item_id for i in c.items),
+            )
+            for c in self.menu_registry.menus()
+        )
+
     def _build_menubar(self) -> None:
         _build_window_menubar(self)
+        self._last_plugin_menu_sig = self._current_menu_sig()
         if hasattr(self, "footer") and hasattr(self, "dock_host"):
             self._sync_menu_states(force=True)
 
@@ -689,9 +703,7 @@ class DashboardMainWindow(QMainWindow):
                 if self._top_bar_layout.indexOf(widget) >= 0:
                     self._unmount_topbar_widget(widget)
                 else:
-                    widget.hide()
-                    widget.setParent(None)
-                    widget.deleteLater()
+                    self.tab_bar.remove_tool_button(widget)
         for item in self.toolbar_registry.all():
             if item.item_id in self._mounted_plugin_toolbar_items or not callable(item.factory):
                 continue
@@ -706,10 +718,21 @@ class DashboardMainWindow(QMainWindow):
                     self.add_tabbar_tool_button(widget, prepend=item.prepend)
                 self._mounted_plugin_toolbar_items[item.item_id] = widget
 
+        active_widgets = {wspec.type_id: wspec for wspec in self.widget_registry.all()}
+        for stale_tid in list(self._mounted_plugin_widget_factories):
+            if stale_tid not in active_widgets:
+                self._mounted_plugin_widget_factories.discard(stale_tid)
+                self.factory_registry.unregister(stale_tid)
         for wspec in self.widget_registry.all():
             if callable(wspec.factory) and not self.factory_registry.has(wspec.type_id):
                 self.factory_registry.register(wspec.type_id, wspec.factory)
+                self._mounted_plugin_widget_factories.add(wspec.type_id)
 
+        active_docks = {dspec.dock_id: dspec for dspec in self.dock_registry.all()}
+        for stale_did in list(self._mounted_plugin_docks):
+            if stale_did not in active_docks:
+                self._mounted_plugin_docks.pop(stale_did, None)
+                self.dock_host.unregister_dock_widget(stale_did)
         for dspec in self.dock_registry.all():
             if not callable(dspec.factory):
                 continue
@@ -739,18 +762,8 @@ class DashboardMainWindow(QMainWindow):
                         )
                     )
                     menu_changed = True
-        menu_sig = tuple(
-            (
-                c.menu_id,
-                c.title,
-                c.order,
-                c.parent_menu,
-                tuple(i.item_id for i in c.items),
-            )
-            for c in self.menu_registry.menus()
-        )
+        menu_sig = self._current_menu_sig()
         if menu_changed or menu_sig != self._last_plugin_menu_sig:
-            self._last_plugin_menu_sig = menu_sig
             self._build_menubar()
 
     def register_theme_listener(self, callback: Callable[[ThemeTokens], None]) -> None:

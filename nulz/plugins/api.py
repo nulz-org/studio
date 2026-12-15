@@ -165,6 +165,15 @@ def evaluate_scale_expression(expr: str, x: float = 1.0) -> float:
     return result
 
 
+def _expr_uses_x(expr: str) -> bool:
+    """Return True when ``expr`` references the AST identifier ``x``."""
+    try:
+        tree = ast.parse(expr.strip(), mode="eval")
+    except (SyntaxError, RecursionError):
+        return False
+    return any(isinstance(node, ast.Name) and node.id == "x" for node in ast.walk(tree))
+
+
 @dataclass(frozen=True)
 class AxisBindingRule:
     """Declarative scaled-axis live-tracker binding rule.
@@ -205,18 +214,23 @@ class AxisBindingRule:
 
     def scale_factor(self) -> float:
         expr = self.scale_expr.strip()
-        if "x" in expr:
+        if _expr_uses_x(expr):
             zero_val = evaluate_scale_expression(expr, 0.0)
-            if abs(zero_val) > 1e-12:
+            one_val = evaluate_scale_expression(expr, 1.0)
+            two_val = evaluate_scale_expression(expr, 2.0)
+            if abs(zero_val) > 1e-12 or abs(two_val - 2.0 * one_val) > 1e-9 * max(
+                1.0, abs(one_val)
+            ):
                 raise ValueError(
-                    f"AxisBindingRule {self.rule_id!r} uses non-homogeneous affine expression "
+                    f"AxisBindingRule {self.rule_id!r} uses non-linear or affine expression "
                     f"{self.scale_expr!r}; use apply(raw_value) instead of scale_factor()"
                 )
+            return one_val
         return evaluate_scale_expression(expr, 1.0)
 
     def apply(self, raw_value: float) -> float:
         expr = self.scale_expr.strip()
-        if "x" in expr:
+        if _expr_uses_x(expr):
             return evaluate_scale_expression(expr, raw_value)
         return float(raw_value) * self.scale_factor()
 
