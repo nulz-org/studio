@@ -2386,18 +2386,13 @@ class DashboardMainWindow(QMainWindow):
             f"Update v{ver} available",
             persistent=True,
             toast_key=UPDATE_TOAST_KEY,
-            action_label="Review...",
+            action_label="Update",
             on_action=self._on_update_notification_clicked,
             dismiss_on_action=False,
         )
-        menu_hint = (
-            f"{PRODUCT_NAME} -> Update Available (v{ver})..."
-            if sys.platform == "darwin"
-            else f"Help -> Update Available (v{ver})..."
-        )
         self.notifier.notify(
             f"{PRODUCT_NAME} v{ver} available",
-            f"Open {menu_hint} to review release notes and verify the download.",
+            "Click to view and install the update.",
             enabled=bool(self.controller.settings.agent.desktop_notifications),
             only_when_inactive=True,
             is_surface_visible=True,

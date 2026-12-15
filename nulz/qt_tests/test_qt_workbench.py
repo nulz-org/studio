@@ -1450,7 +1450,17 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     "prerelease": False,
                     "published_at": "2026-12-14T10:00:00Z",
                     "html_url": "https://github.com/irudoy/v/releases/tag/v15.0.0",
-                    "body": "## Highlights\n- Verified auto-update",
+                    "body": (
+                        "Build from commit `7b62e358f626b4718413aa4f1cae6e0fed908852`.\n\n"
+                        "Changes since `build-20261214-170343-2307e1f7`.\n\n"
+                        "## Highlights\n"
+                        "- Verified auto-update (`7b62e358f`)\n\n"
+                        "## Artifacts\n\n"
+                        "| Artifact | File | SHA-256 |\n"
+                        "| --- | --- | --- |\n"
+                        "| Windows | `setup.exe` | `deadbeef` |\n\n"
+                        "The checksums are also available in `SHA256SUMS.txt`."
+                    ),
                     "assets": [
                         {
                             "name": asset_name,
@@ -1541,7 +1551,16 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         _wait_until(lambda: dlg_bad.current_result is not None and not dlg_bad._checking)
                         self.assertTrue(dlg_bad.current_result.update_available)
                         self.assertIn("15.0.0", dlg_bad.status_label.text())
-                        self.assertIn("Verified auto-update", dlg_bad.notes_browser.toPlainText())
+                        self.assertNotIn("installed:", dlg_bad.status_label.text().lower())
+                        self.assertNotIn("30 min", dlg_bad.auto_check_box.text().lower())
+                        self.assertTrue(dlg_bad.asset_label.isHidden())
+                        self.assertFalse(dlg_bad.notes_browser.isHidden())
+                        notes_text = dlg_bad.notes_browser.toPlainText()
+                        self.assertIn("Verified auto-update", notes_text)
+                        self.assertNotIn("Build from commit", notes_text)
+                        self.assertNotIn("Artifacts", notes_text)
+                        self.assertNotIn("SHA256SUMS", notes_text)
+                        self.assertNotIn("7b62e358f", notes_text)
                         # Notes browser must block local file:// resource loading.
                         from PySide6.QtCore import QUrl
                         from PySide6.QtGui import QTextDocument
@@ -1659,6 +1678,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         # Download succeeds and verifies SHA-256, but install is blocked while recording.
                         dlg_ok.start_download()
                         _wait_until(lambda: dlg_ok.verified_download is not None and not dlg_ok._downloading)
+                        self.assertNotIn("SHA-256", dlg_ok.progress_detail.text())
+                        self.assertIn("Ready to install v15.0.0", dlg_ok.progress_detail.text())
                         self.assertFalse(dlg_ok.safety_banner.isHidden())
                         self.assertFalse(dlg_ok.action_btn.isEnabled())
                         dlg_ok._launch_verified_download()
@@ -1681,6 +1702,34 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         self.assertEqual(quit_calls, [True])
                     finally:
                         dlg_ok.deleteLater()
+
+                    # 2b. Up-to-date state hides changelog, asset summary, and release-page clutter.
+                    up_to_date_client = updater.UpdateClient(
+                        repo="irudoy/v",
+                        current_version="15.0.0",
+                        platform_target=win_target,
+                        is_packaged=True,
+                        opener_factory=lambda _fn: _FakeOpener({api_url: releases_payload}),
+                    )
+                    dlg_cur = UpdateDialog(
+                        auto_check_updates=True,
+                        update_channel="stable",
+                        skipped_version="",
+                        auto_start_check=True,
+                        client=up_to_date_client,
+                        parent=win,
+                    )
+                    try:
+                        _wait_until(lambda: dlg_cur.current_result is not None and not dlg_cur._checking)
+                        self.assertFalse(dlg_cur.current_result.update_available)
+                        self.assertTrue(dlg_cur.notes_browser.isHidden())
+                        self.assertEqual(dlg_cur.notes_browser.toPlainText(), "")
+                        self.assertTrue(dlg_cur.asset_label.isHidden())
+                        self.assertTrue(dlg_cur.open_page_btn.isHidden())
+                        self.assertIn("up to date", dlg_cur.status_label.text().lower())
+                    finally:
+                        dlg_cur.reject()
+                        dlg_cur.deleteLater()
 
                     # 3. Channel switching clears stale result; Skip Version persists and clears menu badge.
                     dlg_pref = UpdateDialog(
@@ -1888,6 +1937,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 )
                 try:
                     self.assertFalse(sdlg.auto_update_check.isChecked())
+                    self.assertNotIn("30 min", sdlg.auto_update_check.text().lower())
                     self.assertEqual(sdlg.update_channel_combo.currentData(), "prerelease")
                     self.assertFalse(sdlg._skipped_row.isHidden())
                     sdlg._clear_skipped_version()
@@ -1999,7 +2049,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
 
                 # 3. Periodic 30-min update timer + persistent manual-dismiss update toast without re-nagging,
                 #    stacking transient toasts cleanly without vertical overlap, and preserving toast when
-                #    Review... is clicked while a modal dialog is active.
+                #    Update is clicked while a modal dialog is active.
                 self.assertEqual(PERIODIC_UPDATE_CHECK_INTERVAL_MS, 30 * 60 * 1000)
                 self.assertEqual(win._periodic_update_timer.interval(), PERIODIC_UPDATE_CHECK_INTERVAL_MS)
                 self.assertFalse(win._periodic_update_timer.isSingleShot())
@@ -2047,6 +2097,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertEqual(len(close_btns), 1)
                 action_btns = win.toasts.findChildren(QPushButton, "ToastActionBtn")
                 self.assertEqual(len(action_btns), 1)
+                self.assertEqual(action_btns[0].text(), "Update")
 
                 # Stacking transient toasts on top of the persistent toast must never overlap vertically.
                 win.toasts.push("Saved session", duration_ms=10_000)
@@ -2061,7 +2112,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertLess(ys[1][1], ys[2][0])
                 self.assertGreaterEqual(win.toasts.height(), ys[-1][1] + 1)
 
-                # Clicking Review... while a modal widget is active must keep the persistent toast intact.
+                # Clicking Update while a modal widget is active must keep the persistent toast intact.
                 from PySide6.QtWidgets import QDialog as _QDialog
 
                 blocker_modal = _QDialog(win)

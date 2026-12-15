@@ -478,7 +478,7 @@ class SettingsDialog(QDialog):
         upd_layout.setContentsMargins(12, 12, 12, 12)
         upd_layout.setSpacing(8)
         self.auto_update_check = QCheckBox(
-            "Automatically check GitHub Releases for updates (on startup and every 30 min)",
+            "Check for updates automatically",
             upd_tab,
         )
         self.auto_update_check.setChecked(bool(auto_check_updates))

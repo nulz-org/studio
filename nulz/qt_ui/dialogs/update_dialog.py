@@ -39,6 +39,7 @@ from tools.can_dashboard.updater import (
     VerifiedDownload,
     check_install_safety,
     execute_prepared_update,
+    extract_changelog_markdown,
     is_allowed_web_host,
     prepare_verified_update,
     validate_https_url,
@@ -100,8 +101,7 @@ class UpdateDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"Software Updates \u00b7 {PRODUCT_NAME}")
-        self.setMinimumWidth(560)
-        self.setMinimumHeight(420)
+        self.setMinimumWidth(520)
 
         self._client = client if client is not None else UpdateClient()
         self._safety_provider = (
@@ -184,14 +184,14 @@ class UpdateDialog(QDialog):
         root.addLayout(header_row)
 
         self.auto_check_box = QCheckBox(
-            "Check for updates automatically (on startup and every 30 min)",
+            "Check for updates automatically",
             self,
         )
         self.auto_check_box.setChecked(self._auto_check_updates)
         self.auto_check_box.toggled.connect(self._on_auto_check_toggled)
         root.addWidget(self.auto_check_box)
 
-        self.status_label = QLabel("Ready to check GitHub Releases.", self)
+        self.status_label = QLabel("Ready to check for updates.", self)
         self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         self.status_label.setWordWrap(True)
         root.addWidget(self.status_label)
@@ -207,8 +207,9 @@ class UpdateDialog(QDialog):
         self.notes_browser.setReadOnly(True)
         self.notes_browser.setOpenExternalLinks(False)
         self.notes_browser.setOpenLinks(False)
+        self.notes_browser.setMinimumHeight(180)
         self.notes_browser.anchorClicked.connect(self._on_anchor_clicked)
-        self.notes_browser.setPlaceholderText("Release notes will appear here after checking for updates.")
+        self.notes_browser.hide()
         root.addWidget(self.notes_browser, 1)
 
         self.asset_label = QLabel("", self)
@@ -258,7 +259,7 @@ class UpdateDialog(QDialog):
         self.cancel_dl_btn.hide()
         btn_row.addWidget(self.cancel_dl_btn)
 
-        self.action_btn = QPushButton("Download && Verify", self)
+        self.action_btn = QPushButton("Download", self)
         self.action_btn.setProperty("accent", "true")
         self.action_btn.clicked.connect(self._on_primary_action)
         self.action_btn.hide()
@@ -295,6 +296,7 @@ class UpdateDialog(QDialog):
         self._result = None
         self._verified_download = None
         self.notes_browser.clear()
+        self.notes_browser.hide()
         self.asset_label.hide()
         self._persist_preferences()
         self.start_check()
@@ -343,12 +345,14 @@ class UpdateDialog(QDialog):
         self._result = None
         self._verified_download = None
         self.notes_browser.clear()
+        self.notes_browser.hide()
         self.asset_label.hide()
-        self.status_label.setText(f"Checking GitHub Releases ({self._channel})...")
+        self.status_label.setText("Checking for updates...")
         self.progress_detail.hide()
         self.progress_bar.setRange(0, 0)
         self.progress_bar.show()
         self._sync_ui_state()
+        self._sync_dialog_size()
 
         channel = self._channel
         skipped = self._skipped_version
@@ -387,67 +391,72 @@ class UpdateDialog(QDialog):
         self._checking = False
         self.progress_bar.hide()
         self.progress_bar.setRange(0, 100)
+        self.notes_browser.clear()
+        self.notes_browser.hide()
+        self.asset_label.hide()
         self.status_label.setText(f"Update check failed: {error_text}")
         self._sync_ui_state()
+        self._sync_dialog_size()
+
+    def _sync_dialog_size(self) -> None:
+        if self.notes_browser.isHidden():
+            self.adjustSize()
+        else:
+            hint = self.sizeHint()
+            self.resize(max(self.width(), hint.width()), max(self.height(), hint.height(), 360))
 
     def _render_result(self, result: UpdateCheckResult) -> None:
         self._result = result
         latest = result.latest
         if latest is None:
-            self.status_label.setText(
-                f"No published releases found on channel '{result.channel}' for {result.repo}."
-            )
-            self.notes_browser.setPlainText("")
+            self.status_label.setText("No releases found for this channel.")
+            self.notes_browser.clear()
+            self.notes_browser.hide()
             self.asset_label.hide()
             self._sync_ui_state()
+            self._sync_dialog_size()
             return
 
         if result.update_available:
             skip_note = " (previously skipped)" if result.skipped else ""
             pre_tag = " [pre-release]" if latest.prerelease else ""
-            self.status_label.setText(
-                f"Update available: v{latest.version}{pre_tag}{skip_note} "
-                f"(installed: v{result.current_version})."
-            )
+            self.status_label.setText(f"Update available: v{latest.version}{pre_tag}{skip_note}")
+            changelog = extract_changelog_markdown(latest.body)
+            if changelog:
+                try:
+                    self.notes_browser.setMarkdown(changelog)
+                except Exception:
+                    self.notes_browser.setPlainText(changelog)
+                self.notes_browser.show()
+            else:
+                self.notes_browser.clear()
+                self.notes_browser.hide()
+            self._update_asset_summary(latest)
         else:
-            self.status_label.setText(
-                f"{PRODUCT_NAME} v{result.current_version} is up to date "
-                f"(latest on {result.channel}: v{latest.version})."
-            )
+            self.status_label.setText(f"You're up to date (v{result.current_version}).")
+            self.notes_browser.clear()
+            self.notes_browser.hide()
+            self.asset_label.hide()
 
-        body = latest.body.strip() or f"Release {latest.name or latest.tag_name}"
-        try:
-            self.notes_browser.setMarkdown(body)
-        except Exception:
-            self.notes_browser.setPlainText(body)
-
-        self._update_asset_summary(latest)
         self._sync_ui_state()
+        self._sync_dialog_size()
 
     def _update_asset_summary(self, release: ReleaseInfo) -> None:
         if release.platform_asset is None:
             self.asset_label.setText(
-                f"No packaged installer found for {self._client.platform_target.label}. "
-                "Use Release Page to view available artifacts."
+                f"No packaged installer available for {self._client.platform_target.label}. "
+                "Use Release Page to view available downloads."
             )
             self.asset_label.show()
             return
         if release.checksums_asset is None:
             self.asset_label.setText(
-                f"Asset: {release.platform_asset.name} ({_format_bytes(release.platform_asset.size)}) "
-                "- SHA256SUMS manifest missing (blocked for safety)."
+                "Release checksum manifest is missing; automatic install is unavailable."
             )
             self.asset_label.show()
             return
-        if release.platform_asset.name.lower().endswith(".dmg"):
-            pkg_note = "" if self._client.is_packaged else " (source checkout: will verify and open disk image)"
-        else:
-            pkg_note = "" if self._client.is_packaged else " (source checkout: will verify and reveal file)"
-        self.asset_label.setText(
-            f"Asset: {release.platform_asset.name} ({_format_bytes(release.platform_asset.size)}) "
-            f"\u00b7 Verified via {release.checksums_asset.name}{pkg_note}"
-        )
-        self.asset_label.show()
+        self.asset_label.setText("")
+        self.asset_label.hide()
 
     def _on_skip_version(self) -> None:
         if self._checking or self._downloading or self._installing:
@@ -484,9 +493,10 @@ class UpdateDialog(QDialog):
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.show()
-        self.progress_detail.setText(f"Downloading {release.platform_asset.name} and verifying SHA-256...")
+        self.progress_detail.setText("Downloading update...")
         self.progress_detail.show()
         self._sync_ui_state()
+        self._sync_dialog_size()
 
         signals = self._signals
 
@@ -541,9 +551,7 @@ class UpdateDialog(QDialog):
             self._verified_download = verified
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(100)
-            self.progress_detail.setText(
-                f"SHA-256 verified ({verified.sha256[:16]}...) \u00b7 Ready to install v{verified.release.version}."
-            )
+            self.progress_detail.setText(f"Ready to install v{verified.release.version}.")
             self.progress_detail.show()
         self._sync_ui_state()
 
@@ -555,9 +563,10 @@ class UpdateDialog(QDialog):
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.hide()
-        self.progress_detail.setText(f"Download / verification failed: {error_text}")
+        self.progress_detail.setText(f"Download failed: {error_text}")
         self.progress_detail.show()
         self._sync_ui_state()
+        self._sync_dialog_size()
 
     def _on_download_cancelled(self, seq: int) -> None:
         if self._closed or seq != self._op_seq:
@@ -570,6 +579,7 @@ class UpdateDialog(QDialog):
         self.progress_detail.setText("Download cancelled.")
         self.progress_detail.show()
         self._sync_ui_state()
+        self._sync_dialog_size()
 
     def _launch_verified_download(self) -> None:
         download = self._verified_download
@@ -583,7 +593,7 @@ class UpdateDialog(QDialog):
 
         self._installing = True
         self._sync_ui_state()
-        self.progress_detail.setText("Verifying and preparing update package...")
+        self.progress_detail.setText("Preparing update...")
         self.progress_detail.show()
         self.repaint()
 
@@ -634,17 +644,22 @@ class UpdateDialog(QDialog):
 
     def _install_button_label(self) -> str:
         if self._verified_download is None:
-            return "Download && Verify"
+            return "Download"
         if self._verified_download.path.suffix.lower() == ".dmg":
             return "Open Disk Image"
         if not self._client.is_packaged:
-            return "Reveal Verified Package"
+            return "Show Downloaded Package"
         return "Install && Restart"
 
     def _sync_ui_state(self) -> None:
+        rel = self._result.latest if self._result is not None else None
+        has_update = bool(self._result is not None and self._result.update_available and rel is not None)
+        already_skipped = bool(self._result is not None and self._result.skipped)
+        can_download = bool(has_update and rel is not None and rel.is_installable)
+
         safety = self._safety_provider()
         blockers = check_install_safety(safety)
-        if blockers:
+        if blockers and (has_update or self._verified_download is not None):
             self.safety_banner.setText("Update install blocked: " + " ".join(blockers))
             self.safety_banner.show()
         else:
@@ -654,12 +669,7 @@ class UpdateDialog(QDialog):
         self.check_btn.setEnabled(not busy)
         self.channel_combo.setEnabled(not self._downloading and not self._installing)
 
-        rel = self._result.latest if self._result is not None else None
-        has_update = bool(self._result is not None and self._result.update_available and rel is not None)
-        already_skipped = bool(self._result is not None and self._result.skipped)
-        can_download = bool(has_update and rel is not None and rel.is_installable)
-
-        self.open_page_btn.setVisible(bool(not self._checking and rel is not None and rel.html_url))
+        self.open_page_btn.setVisible(bool(not self._checking and has_update and rel is not None and rel.html_url))
         self.open_page_btn.setEnabled(not self._installing)
         self.skip_btn.setVisible(has_update and not already_skipped and not busy)
         self.later_btn.setText("Remind Later" if has_update else "Close")
@@ -673,7 +683,7 @@ class UpdateDialog(QDialog):
             self.action_btn.setEnabled((not blockers) and (not self._installing))
             self.action_btn.show()
         elif can_download:
-            self.action_btn.setText("Download && Verify")
+            self.action_btn.setText("Download")
             self.action_btn.setEnabled(not busy)
             self.action_btn.show()
         else:

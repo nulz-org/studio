@@ -1336,6 +1336,36 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
         self.assertTrue(updater.versions_equal("v15.0.0", "15.0.0"))
         self.assertIsInstance(updater._published_sort_key("1900-01-01T00:00:00Z"), float)
 
+    def test_extract_changelog_markdown_strips_build_and_artifacts_boilerplate(self) -> None:
+        ci_body = (
+            "Build from commit `7b62e358f626b4718413aa4f1cae6e0fed908852`.\r\n\r\n"
+            "Changes since `build-20261214-170343-2307e1f7`.\r\n\r\n"
+            "## Fixes\r\n\r\n"
+            "- **dashboard** – keep macOS File/App menu persistent across menubar rebuilds (`7b62e358f`)\r\n\r\n"
+            "## Artifacts\r\n\r\n"
+            "| Artifact | File | SHA-256 |\r\n"
+            "| --- | --- | --- |\r\n"
+            "| macOS arm64 Dashboard v14.10.2 | `vq-can-telemetry-v14.10.2-macos-arm64.zip` | `9fa9004` |\r\n\r\n"
+            "The checksums are also available in `SHA256SUMS.txt`.\r\n"
+        )
+        cleaned = updater.extract_changelog_markdown(ci_body)
+        self.assertEqual(
+            cleaned,
+            "## Fixes\n\n- **dashboard** – keep macOS File/App menu persistent across menubar rebuilds",
+        )
+
+        # Hand-written release notes and fenced code blocks remain intact.
+        manual_body = "## Highlights\n- Faster replay\n\n```markdown\n## Artifacts\nkeep inside fence\n```"
+        self.assertEqual(updater.extract_changelog_markdown(manual_body), manual_body)
+
+        # Artifacts-only body produces empty string so UI hides the notes box.
+        only_boilerplate = (
+            "Build from commit `abc1234`.\n\n"
+            "Up to 20 recent commits.\n\n"
+            "## Artifacts\n\n| File | SHA-256 |\n"
+        )
+        self.assertEqual(updater.extract_changelog_markdown(only_boilerplate), "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -101,6 +101,98 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ \t]+\*?(.+?)[ \t]*$")
 _LINK_ENTRY_RE = re.compile(r"<([^>]+)>([^,]*)")
 _LINK_REL_RE = re.compile(r'(?:^|;)\s*rel\s*=\s*(?:"([^"]*)"|([^\s;]+))', re.IGNORECASE)
+_MD_HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
+_MD_FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+_BOILERPLATE_LINE_RE = re.compile(
+    r"^(?:"
+    r"build from commit\b.*"
+    r"|changes since\b.*"
+    r"|up to \d+ recent commits\.?"
+    r"|the checksums are also available in\b.*"
+    r")$",
+    re.IGNORECASE,
+)
+_BOILERPLATE_SECTIONS: frozenset[str] = frozenset(
+    {"artifacts", "checksums", "sha-256", "sha256", "downloads"}
+)
+_BULLET_COMMIT_SUFFIX_RE = re.compile(r"^(\s*[-*+]\s+.+?)\s+\(`?[0-9a-f]{7,40}`?\)\s*$")
+
+
+def extract_changelog_markdown(body: str) -> str:
+    """Return only human-readable changelog entries from a GitHub Release body.
+
+    Strips automated build metadata headers, the Artifacts/checksums table section,
+    checksum footer lines, and trailing short commit hashes on bullet items while
+    leaving hand-written release notes intact.
+    """
+    if not body or not body.strip():
+        return ""
+    lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    kept: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    skip_section_level: int | None = None
+
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        fence_match = _MD_FENCE_RE.match(raw_line)
+        if fence_match:
+            token = fence_match.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = token[0]
+                fence_len = len(token)
+            elif token[0] == fence_char and len(token) >= fence_len and stripped == token:
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            if skip_section_level is None:
+                kept.append(raw_line)
+            continue
+
+        if not in_fence:
+            heading_match = _MD_HEADING_RE.match(raw_line)
+            if heading_match:
+                level = len(heading_match.group(1))
+                title = heading_match.group(2).strip().lower()
+                if skip_section_level is not None:
+                    if level <= skip_section_level:
+                        skip_section_level = None
+                    else:
+                        continue
+                if title in _BOILERPLATE_SECTIONS:
+                    skip_section_level = level
+                    continue
+            elif skip_section_level is not None:
+                continue
+            elif stripped and _BOILERPLATE_LINE_RE.fullmatch(stripped):
+                continue
+
+        if skip_section_level is not None:
+            continue
+
+        if not in_fence:
+            bullet_match = _BULLET_COMMIT_SUFFIX_RE.match(raw_line)
+            if bullet_match:
+                raw_line = bullet_match.group(1)
+
+        kept.append(raw_line)
+
+    # Trim leading/trailing blank lines and collapse consecutive blank lines.
+    normalized: list[str] = []
+    prev_blank = True
+    for line in kept:
+        if not line.strip():
+            if not prev_blank:
+                normalized.append("")
+                prev_blank = True
+            continue
+        normalized.append(line.rstrip())
+        prev_blank = False
+    while normalized and not normalized[-1]:
+        normalized.pop()
+    return "\n".join(normalized)
 
 
 class UpdateError(RuntimeError):
