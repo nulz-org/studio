@@ -1856,6 +1856,9 @@ class QtWorkbenchShellTest(unittest.TestCase):
                                 parent=win,
                             )
                             try:
+                                # Initial sizing with changelog must not inherit Qt's default 640x480 pre-show geometry.
+                                self.assertLess(dlg_clean.height(), 480)
+                                self.assertLess(dlg_clean.width(), 640)
                                 dlg_clean._verified_download = fake_verified
                                 with mock.patch(
                                     "tools.can_dashboard.qt_ui.dialogs.update_dialog.prepare_verified_update",

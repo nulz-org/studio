@@ -384,6 +384,9 @@ class UpdateDialog(QDialog):
         self.progress_bar.setRange(0, 100)
         if isinstance(result, UpdateCheckResult):
             self._render_result(result)
+        else:
+            self._sync_ui_state()
+            self._sync_dialog_size()
 
     def _on_check_failed(self, seq: int, error_text: str) -> None:
         if self._closed or seq != self._op_seq:
@@ -406,7 +409,13 @@ class UpdateDialog(QDialog):
             self.adjustSize()
         else:
             hint = self.sizeHint()
-            self.resize(max(self.width(), hint.width()), max(self.height(), hint.height(), 360))
+            if self.isVisible():
+                target_w = max(self.width(), hint.width())
+                target_h = max(self.height(), hint.height(), 360)
+            else:
+                target_w = max(self.minimumWidth(), hint.width())
+                target_h = max(hint.height(), 360)
+            self.resize(target_w, target_h)
 
     def _render_result(self, result: UpdateCheckResult) -> None:
         self._result = result
@@ -557,6 +566,7 @@ class UpdateDialog(QDialog):
             self.progress_detail.setText(f"Ready to install v{verified.release.version}.")
             self.progress_detail.show()
         self._sync_ui_state()
+        self._sync_dialog_size()
 
     def _on_download_failed(self, seq: int, error_text: str) -> None:
         if self._closed or seq != self._op_seq:
@@ -636,9 +646,11 @@ class UpdateDialog(QDialog):
             self._installing = False
             if not self._closed:
                 self._sync_ui_state()
+                self._sync_dialog_size()
 
         self.progress_detail.setText(outcome.message)
         self.progress_detail.show()
+        self._sync_dialog_size()
         if outcome.should_quit:
             self.quit_requested = True
             self.accept()
