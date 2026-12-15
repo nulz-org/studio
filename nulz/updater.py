@@ -115,7 +115,9 @@ _BOILERPLATE_LINE_RE = re.compile(
 _BOILERPLATE_SECTIONS: frozenset[str] = frozenset(
     {"artifacts", "checksums", "sha-256", "sha256", "downloads"}
 )
-_BULLET_COMMIT_SUFFIX_RE = re.compile(r"^(\s*[-*+]\s+.+?)\s+\(`?[0-9a-f]{7,40}`?\)\s*$")
+_BULLET_COMMIT_SUFFIX_RE = re.compile(
+    r"^(\s*[-*+]\s+.+?)\s+\((?:`?[0-9a-fA-F]{7,40}`?|\[`?[0-9a-fA-F]{7,40}`?\]\([^)]+\))\)\s*$"
+)
 
 
 def extract_changelog_markdown(body: str) -> str:
@@ -139,17 +141,27 @@ def extract_changelog_markdown(body: str) -> str:
         fence_match = _MD_FENCE_RE.match(raw_line)
         if fence_match:
             token = fence_match.group(1)
+            trailing = raw_line[fence_match.end():]
             if not in_fence:
-                in_fence = True
-                fence_char = token[0]
-                fence_len = len(token)
+                if not (token[0] == "`" and "`" in trailing):
+                    in_fence = True
+                    fence_char = token[0]
+                    fence_len = len(token)
+                    if skip_section_level is None:
+                        kept.append(raw_line)
+                    continue
             elif token[0] == fence_char and len(token) >= fence_len and stripped == token:
                 in_fence = False
                 fence_char = ""
                 fence_len = 0
-            if skip_section_level is None:
+                if skip_section_level is None:
+                    kept.append(raw_line)
+                continue
+            elif skip_section_level is None:
                 kept.append(raw_line)
-            continue
+                continue
+            else:
+                continue
 
         if not in_fence:
             heading_match = _MD_HEADING_RE.match(raw_line)

@@ -399,6 +399,9 @@ class UpdateDialog(QDialog):
         self._sync_dialog_size()
 
     def _sync_dialog_size(self) -> None:
+        layout = self.layout()
+        if layout is not None:
+            layout.activate()
         if self.notes_browser.isHidden():
             self.adjustSize()
         else:
@@ -659,11 +662,13 @@ class UpdateDialog(QDialog):
 
         safety = self._safety_provider()
         blockers = check_install_safety(safety)
+        prev_safety_hidden = self.safety_banner.isHidden()
         if blockers and (has_update or self._verified_download is not None):
             self.safety_banner.setText("Update install blocked: " + " ".join(blockers))
             self.safety_banner.show()
         else:
             self.safety_banner.hide()
+        safety_toggled = self.safety_banner.isHidden() != prev_safety_hidden
 
         busy = self._checking or self._downloading or self._installing
         self.check_btn.setEnabled(not busy)
@@ -688,6 +693,9 @@ class UpdateDialog(QDialog):
             self.action_btn.show()
         else:
             self.action_btn.hide()
+
+        if safety_toggled:
+            self._sync_dialog_size()
 
     def _cleanup(self) -> None:
         self._closed = True

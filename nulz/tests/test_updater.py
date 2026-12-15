@@ -1358,6 +1358,18 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
         manual_body = "## Highlights\n- Faster replay\n\n```markdown\n## Artifacts\nkeep inside fence\n```"
         self.assertEqual(updater.extract_changelog_markdown(manual_body), manual_body)
 
+        # Inline triple-backtick code span does not trap parser in fence mode, and linked commit hashes strip cleanly.
+        inline_and_linked = (
+            "## Fixes\n"
+            "- Keep ```inline``` code safe ([7b62e35](https://github.com/irudoy/v/commit/7b62e35))\n\n"
+            "## Artifacts\n"
+            "| File | SHA-256 |\n"
+        )
+        self.assertEqual(
+            updater.extract_changelog_markdown(inline_and_linked),
+            "## Fixes\n- Keep ```inline``` code safe",
+        )
+
         # Artifacts-only body produces empty string so UI hides the notes box.
         only_boilerplate = (
             "Build from commit `abc1234`.\n\n"
