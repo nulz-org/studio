@@ -8,8 +8,10 @@ import importlib
 import importlib.metadata
 import importlib.util
 from pathlib import Path
+import stat
 import sys
 import tomllib
+from types import ModuleType
 from typing import Any, Callable, Iterable, Literal, Sequence
 import zipfile
 import zipimport
@@ -138,16 +140,26 @@ class PluginContext:
         self._own.track("protocol", pid, lambda: self._host.protocols.unregister(pid))
 
     def register_rom_format(self, provider: RomFormatProvider) -> None:
-        fid = provider.format_id
+        fid = str(getattr(provider, "format_id", "") or "").strip()
+        if not fid:
+            raise ValueError("RomFormatProvider.format_id cannot be empty")
         self._host.rom_formats.register(provider, replace=False)
-        self._own.track("rom_format", fid, lambda: self._host.rom_formats.unregister(fid))
+        self._own.track(
+            "rom_format",
+            provider.format_id,
+            lambda: self._host.rom_formats.unregister(provider.format_id),
+        )
 
     def register_checksum(self, provider: ChecksumProvider) -> None:
-        pid = provider.provider_id
-        if any(p.provider_id == pid for p in self._host.checksums.providers()):
-            raise ValueError(f"checksum provider {pid!r} is already registered")
+        pid = str(getattr(provider, "provider_id", "") or "").strip()
+        if not pid:
+            raise ValueError("ChecksumProvider.provider_id cannot be empty")
         self._host.checksums.register(provider, replace=False)
-        self._own.track("checksum", pid, lambda: self._host.checksums.unregister(pid))
+        self._own.track(
+            "checksum",
+            provider.provider_id,
+            lambda: self._host.checksums.unregister(provider.provider_id),
+        )
 
     def register_log_format(self, provider: LogFormatProvider) -> None:
         fid = provider.format_id.strip().lower()
@@ -326,6 +338,9 @@ def _validate_zip_members(archive: zipfile.ZipFile) -> None:
         name = info.filename
         if "\x00" in name:
             raise ValueError(f"unsafe zip member name containing NUL: {name!r}")
+        mode = info.external_attr >> 16
+        if stat.S_ISLNK(mode):
+            raise ValueError(f"unsafe symlink entry in plugin archive: {name!r}")
         norm = name.replace("\\", "/")
         if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
             raise ValueError(f"unsafe absolute path in plugin archive: {name!r}")
@@ -363,29 +378,70 @@ def _load_entrypoint_from_dir(plugin_dir: Path, entrypoint: str) -> Any:
     rel_parts = mod_part.split(".")
     if any(not p or p in (".", "..") or "/" in p or "\\" in p for p in rel_parts):
         raise ValueError(f"unsafe module path in plugin entrypoint {entrypoint!r}")
-    file_cand = plugin_dir.joinpath(*rel_parts).with_suffix(".py")
-    pkg_cand = plugin_dir.joinpath(*rel_parts, "__init__.py")
-    if file_cand.is_file():
-        target = file_cand
-    elif pkg_cand.is_file():
-        target = pkg_cand
-    else:
-        raise FileNotFoundError(
-            f"entrypoint module {mod_part!r} not found under {plugin_dir}"
-        )
-    mod_name = _unique_mod_name(rel_parts[-1], str(target.resolve()))
-    sub_locations = [str(target.parent)] if target.name == "__init__.py" else None
-    spec = importlib.util.spec_from_file_location(
-        mod_name, str(target), submodule_search_locations=sub_locations
-    )
-    if spec is None or spec.loader is None:
-        raise ImportError(f"cannot load plugin entrypoint from {target}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = module
+    root_mod = _unique_mod_name(rel_parts[0], f"{plugin_dir.resolve()}::{rel_parts[0]}")
+    added_mods: list[str] = []
+    module: Any = None
     try:
-        spec.loader.exec_module(module)
+        for idx in range(len(rel_parts)):
+            cur_parts = rel_parts[: idx + 1]
+            is_last = idx == len(rel_parts) - 1
+            mod_name = ".".join([root_mod, *rel_parts[1 : idx + 1]])
+            parent_pkg = (
+                ".".join([root_mod, *rel_parts[1:idx]]) if idx > 0 else ""
+            )
+            if not is_last:
+                pkg_dir = plugin_dir.joinpath(*cur_parts)
+                init_py = pkg_dir / "__init__.py"
+                if init_py.is_file():
+                    spec = importlib.util.spec_from_file_location(
+                        mod_name, str(init_py), submodule_search_locations=[str(pkg_dir)]
+                    )
+                    if spec is None or spec.loader is None:
+                        raise ImportError(f"cannot load plugin package from {init_py}")
+                    pkg_mod = importlib.util.module_from_spec(spec)
+                    pkg_mod.__package__ = mod_name
+                    sys.modules[mod_name] = pkg_mod
+                    added_mods.append(mod_name)
+                    spec.loader.exec_module(pkg_mod)
+                elif pkg_dir.is_dir():
+                    ns_mod = ModuleType(mod_name)
+                    ns_mod.__path__ = [str(pkg_dir)]  # type: ignore[attr-defined]
+                    ns_mod.__package__ = mod_name
+                    sys.modules[mod_name] = ns_mod
+                    added_mods.append(mod_name)
+                else:
+                    raise FileNotFoundError(
+                        f"entrypoint package {'.'.join(cur_parts)!r} not found under {plugin_dir}"
+                    )
+                continue
+
+            file_cand = plugin_dir.joinpath(*cur_parts).with_suffix(".py")
+            pkg_cand = plugin_dir.joinpath(*cur_parts, "__init__.py")
+            if file_cand.is_file():
+                target = file_cand
+                sub_locations = None
+                pkg_val = parent_pkg
+            elif pkg_cand.is_file():
+                target = pkg_cand
+                sub_locations = [str(target.parent)]
+                pkg_val = mod_name
+            else:
+                raise FileNotFoundError(
+                    f"entrypoint module {mod_part!r} not found under {plugin_dir}"
+                )
+            spec = importlib.util.spec_from_file_location(
+                mod_name, str(target), submodule_search_locations=sub_locations
+            )
+            if spec is None or spec.loader is None:
+                raise ImportError(f"cannot load plugin entrypoint from {target}")
+            module = importlib.util.module_from_spec(spec)
+            module.__package__ = pkg_val
+            sys.modules[mod_name] = module
+            added_mods.append(mod_name)
+            spec.loader.exec_module(module)
     except BaseException:
-        sys.modules.pop(mod_name, None)
+        for key in reversed(added_mods):
+            sys.modules.pop(key, None)
         raise
     if attr_part:
         obj: Any = module
@@ -404,18 +460,34 @@ def _load_entrypoint_from_zip(zip_path: Path, entrypoint: str) -> Any:
     rel_parts = mod_part.split(".")
     if any(not p or p in (".", "..") or "/" in p or "\\" in p for p in rel_parts):
         raise ValueError(f"unsafe module path in plugin entrypoint {entrypoint!r}")
-    importer = zipimport.zipimporter(str(zip_path))
-    spec = importer.find_spec(mod_part)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"entrypoint module {mod_part!r} not found in {zip_path.name}")
-    # Load under a unique sys.modules key to avoid polluting top-level module namespace.
-    unique_name = _unique_mod_name(rel_parts[-1], f"{zip_path.resolve()}::{mod_part}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[unique_name] = module
+    root_mod = _unique_mod_name("zip", str(zip_path.resolve()))
+    added_mods: list[str] = []
+    module: Any = None
     try:
-        spec.loader.exec_module(module)
+        for idx, part in enumerate(rel_parts):
+            prefix = "/".join(rel_parts[:idx])
+            imp_path = f"{zip_path}/{prefix}" if prefix else str(zip_path)
+            importer = zipimport.zipimporter(imp_path)
+            spec = importer.find_spec(part)
+            if spec is None or spec.loader is None:
+                raise ImportError(
+                    f"entrypoint module {mod_part!r} not found in {zip_path.name}"
+                )
+            mod_name = ".".join([root_mod, *rel_parts[: idx + 1]])
+            spec.name = mod_name
+            module = importlib.util.module_from_spec(spec)
+            is_pkg = spec.submodule_search_locations is not None
+            module.__package__ = (
+                mod_name
+                if is_pkg
+                else (".".join([root_mod, *rel_parts[:idx]]) if idx > 0 else root_mod)
+            )
+            sys.modules[mod_name] = module
+            added_mods.append(mod_name)
+            spec.loader.exec_module(module)
     except BaseException:
-        sys.modules.pop(unique_name, None)
+        for key in reversed(added_mods):
+            sys.modules.pop(key, None)
         raise
     if attr_part:
         obj: Any = module
@@ -555,6 +627,11 @@ class PluginHost:
             manifest = getattr(plugin, "manifest", None)
             if not isinstance(manifest, PluginManifest):
                 raise TypeError("plugin.manifest must be a PluginManifest instance")
+            if pre_manifest is not None and manifest.plugin_id != pre_manifest.plugin_id:
+                raise ValueError(
+                    f"plugin.toml id {pre_manifest.plugin_id!r} does not match "
+                    f"plugin.manifest.plugin_id {manifest.plugin_id!r}"
+                )
         except Exception as exc:
             rec = PluginRecord(
                 plugin_id=pre_manifest.plugin_id if pre_manifest else fallback_id,
@@ -592,6 +669,9 @@ class PluginHost:
             return rec
 
         if pid in self._loaded_instances:
+            existing = self._records.get(pid)
+            if existing is not None and existing.source == source:
+                return existing
             dup_key = f"{pid}@{source}"
             rec = PluginRecord(
                 plugin_id=dup_key,
@@ -801,6 +881,8 @@ class PluginHost:
             plugin = self._loaded_instances.get(pid)
             rec = self._records.get(pid)
             if plugin is None or rec is None or rec.state != "loaded":
+                continue
+            if rec.ui_loaded:
                 continue
             register_ui = getattr(plugin, "register_ui", None)
             if not callable(register_ui):

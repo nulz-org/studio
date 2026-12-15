@@ -1016,46 +1016,6 @@ class CsvLogProvider(LogFormatProvider):
         )
 
 
-class _BuiltinReplayProvider(LogFormatProvider):
-    """Adapter exposing built-in MLG/TRC/candump formats through ``LogFormatRegistry``."""
-
-    def __init__(
-        self,
-        *,
-        format_id: str,
-        display_name: str,
-        extensions: tuple[str, ...],
-        supports_record: bool,
-        supports_replay: bool = True,
-        supports_excerpt: bool = True,
-    ) -> None:
-        self.format_id = format_id
-        self.display_name = display_name
-        self.extensions = extensions
-        self.supports_record = supports_record
-        self.supports_replay = supports_replay
-        self.supports_excerpt = supports_excerpt
-
-    def load_timeline(
-        self,
-        path: Path | str,
-        *,
-        can_id: int,
-        schema_path: Path | None = None,
-        catalog: dashboard_channels.ChannelCatalog | None = None,
-        progress=None,
-    ):
-        from tools.can_dashboard import replay as dashboard_replay
-
-        return dashboard_replay.load_timeline(
-            path,
-            can_id,
-            schema_path=schema_path,
-            catalog=catalog,
-            progress=progress,
-        )
-
-
 class LogFormatRegistry:
     """Registry of ``LogFormatProvider`` plugins keyed by format_id and suffix."""
 

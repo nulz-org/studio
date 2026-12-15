@@ -672,6 +672,9 @@ class WidgetFactoryRegistry:
     def register(self, type_id: str, factory: WidgetFactory) -> None:
         self._factories[type_id] = factory
 
+    def has(self, type_id: str) -> bool:
+        return type_id in self._factories
+
     def create(self, spec: WidgetSpec, parent: QWidget | None = None) -> WidgetCardBase:
         factory = self._factories.get(spec.type)
         if factory is not None:

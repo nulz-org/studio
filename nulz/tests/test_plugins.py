@@ -626,6 +626,221 @@ class PluginHostTests(unittest.TestCase):
         self.assertIn("VQ HR", vq_prompt)
         self.assertIn("make preflash", vq_prompt)
 
+    def test_round1_review_invariants_atomicity_idempotency_and_zip_packages(self) -> None:
+        from tools.can_dashboard.extensions import MenuContribution, MenuItemSpec, MenuRegistry
+        from tools.can_dashboard.plugins import (
+            AxisBindingRegistry,
+            AxisBindingRule,
+            PluginContext,
+            PluginHost,
+            PluginManifest,
+            UiPluginContext,
+            create_plugin_host,
+            evaluate_scale_expression,
+        )
+        from tools.can_dashboard.rom.checksums import ChecksumRegistry
+        from tools.can_dashboard.rom.defs import AxisDef, ScalingDef
+
+        # 1. MenuRegistry.register() is atomic on duplicate item_id.
+        mreg = MenuRegistry()
+        with self.assertRaises(ValueError):
+            mreg.register(
+                MenuContribution(
+                    menu_id="plugin.atomic",
+                    title="Atomic",
+                    items=(
+                        MenuItemSpec(item_id="a", label="A"),
+                        MenuItemSpec(item_id="a", label="A dup"),
+                    ),
+                )
+            )
+        self.assertEqual(mreg.menus(), ())
+
+        # 2. ChecksumRegistry.register(..., replace=False) raises on duplicate.
+        class _DupChecksum:
+            provider_id = "test.dup_checksum"
+            display_name = "Dup"
+
+            def can_handle(self, definition) -> bool:
+                return False
+
+            def verify(self, data: bytes, definition):
+                raise NotImplementedError
+
+            def recalculate(self, data: bytes, definition) -> bytes:
+                return data
+
+        creg = ChecksumRegistry()
+        creg.register(_DupChecksum(), replace=False)
+        with self.assertRaises(ValueError):
+            creg.register(_DupChecksum(), replace=False)
+
+        # 3. Scale expression length guard + affine AxisBindingRule safety.
+        with self.assertRaises(ValueError):
+            evaluate_scale_expression("1+" * 200 + "1")
+        affine_rule = AxisBindingRule(
+            rule_id="test.affine",
+            channel_key="map_kpa",
+            units_all=("kpa",),
+            scale_expr="x * 0.5 + 10",
+        )
+        self.assertAlmostEqual(affine_rule.apply(20.0), 20.0)
+        with self.assertRaises(ValueError):
+            affine_rule.scale_factor()
+        areg = AxisBindingRegistry((affine_rule,))
+        ax = AxisDef(
+            kind="rom",
+            name="MAP",
+            address=0,
+            storage_type="uint16",
+            endian="big",
+            length=4,
+            scaling=ScalingDef(units="kPa", expression="x", to_raw="x", format="0.0"),
+            static_values=None,
+            channel_key=None,
+        )
+        self.assertIs(areg.resolve_rule(ax), affine_rule)
+        with self.assertRaises(ValueError):
+            areg.resolve(ax)
+
+        # 4. load_core() and load_ui() are idempotent on repeated calls.
+        ui_calls = 0
+
+        class _IdemPlugin:
+            manifest = PluginManifest(
+                plugin_id="test.idempotent",
+                name="Idem",
+                version="1.0.0",
+            )
+
+            def register_core(self, ctx: PluginContext) -> None:
+                del ctx
+
+            def register_ui(self, ctx: UiPluginContext) -> None:
+                nonlocal ui_calls
+                ui_calls += 1
+                ctx.register_menu(
+                    MenuContribution(
+                        menu_id="tools",
+                        title="Tools",
+                        items=(MenuItemSpec(item_id="idem.act", label="Idem"),),
+                    )
+                )
+
+        host = create_plugin_host(include_vq_defaults=False)
+        host.register_builtin(_IdemPlugin())
+        host.load_core(include_entry_points=False)
+        host.load_core(include_entry_points=False)
+        failed = [rec for rec in host.statuses() if rec.state == "failed"]
+        self.assertEqual(failed, [])
+        host.load_ui(window=object())
+        host.load_ui(window=object())
+        self.assertEqual(ui_calls, 1)
+        st = host.status("test.idempotent")
+        assert st is not None
+        self.assertTrue(st.ui_loaded)
+        self.assertEqual(st.ui_error, "")
+
+        # 5. Dotted package entrypoints with relative imports in dir + zip,
+        #    plugin.toml id mismatch, and zip symlink rejection.
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+
+            # 5a. Dotted directory package with relative import.
+            d_pkg = pdir / "dir_dotted"
+            (d_pkg / "mypkg").mkdir(parents=True)
+            (d_pkg / "plugin.toml").write_text(
+                '[plugin]\nid = "ext.dir_dotted"\nname = "Dir Dotted"\n'
+                'version = "1.0.0"\napi_version = "1.0"\n'
+                'entrypoint = "mypkg.sub:create_plugin"\n',
+                encoding="utf-8",
+            )
+            (d_pkg / "mypkg" / "__init__.py").write_text(
+                'RULE_ID = "ext.dir_dotted.rule"\n', encoding="utf-8"
+            )
+            (d_pkg / "mypkg" / "sub.py").write_text(
+                "from . import RULE_ID\n"
+                "from tools.can_dashboard.plugins import AxisBindingRule, PluginManifest\n"
+                "class _P:\n"
+                "    manifest = PluginManifest(plugin_id='ext.dir_dotted', name='Dir Dotted', version='1.0.0')\n"
+                "    def register_core(self, ctx):\n"
+                "        ctx.register_axis_binding(AxisBindingRule(rule_id=RULE_ID, channel_key='rpm', units_all=('rpm',)))\n"
+                "def create_plugin():\n"
+                "    return _P()\n",
+                encoding="utf-8",
+            )
+
+            # 5b. Dotted zip package with relative import.
+            zp_dotted = pdir / "zip_dotted.zip"
+            with zipfile.ZipFile(zp_dotted, "w") as zf:
+                zf.writestr(
+                    "plugin.toml",
+                    '[plugin]\nid = "ext.zip_dotted"\nname = "Zip Dotted"\n'
+                    'version = "1.0.0"\napi_version = "1.0"\n'
+                    'entrypoint = "zpkg.sub:create_plugin"\n',
+                )
+                zf.writestr("zpkg/__init__.py", 'RULE_ID = "ext.zip_dotted.rule"\n')
+                zf.writestr(
+                    "zpkg/sub.py",
+                    "from . import RULE_ID\n"
+                    "from tools.can_dashboard.plugins import AxisBindingRule, PluginManifest\n"
+                    "class _P:\n"
+                    "    manifest = PluginManifest(plugin_id='ext.zip_dotted', name='Zip Dotted', version='1.0.0')\n"
+                    "    def register_core(self, ctx):\n"
+                    "        ctx.register_axis_binding(AxisBindingRule(rule_id=RULE_ID, channel_key='ect', units_all=('ect',)))\n"
+                    "def create_plugin():\n"
+                    "    return _P()\n",
+                )
+
+            # 5c. plugin.toml id mismatch with returned PluginManifest.
+            d_mismatch = pdir / "dir_mismatch"
+            d_mismatch.mkdir()
+            (d_mismatch / "plugin.toml").write_text(
+                '[plugin]\nid = "ext.declared"\nname = "Declared"\n'
+                'version = "1.0.0"\napi_version = "1.0"\n'
+                'entrypoint = "mod:create_plugin"\n',
+                encoding="utf-8",
+            )
+            (d_mismatch / "mod.py").write_text(
+                "from tools.can_dashboard.plugins import PluginManifest\n"
+                "class _P:\n"
+                "    manifest = PluginManifest(plugin_id='ext.spoofed', name='Spoofed', version='1.0.0')\n"
+                "    def register_core(self, ctx):\n"
+                "        pass\n"
+                "def create_plugin():\n"
+                "    return _P()\n",
+                encoding="utf-8",
+            )
+
+            # 5d. Zip archive containing a Unix symlink member.
+            zp_symlink = pdir / "symlink_pack.zip"
+            with zipfile.ZipFile(zp_symlink, "w") as zf:
+                zi = zipfile.ZipInfo("link.py")
+                zi.create_system = 3  # Unix
+                zi.external_attr = (0o120777 << 16)
+                zf.writestr(zi, "/etc/passwd")
+                zf.writestr(
+                    "plugin.toml",
+                    '[plugin]\nid = "ext.sym"\nname = "Sym"\nversion = "1.0.0"\n'
+                    'api_version = "1.0"\nentrypoint = "link:create_plugin"\n',
+                )
+
+            ext_host = PluginHost()
+            ext_host.load_core(include_entry_points=False, plugin_dirs=(pdir,))
+            self.assertEqual(
+                set(ext_host.loaded_plugin_ids()),
+                {"ext.dir_dotted", "ext.zip_dotted"},
+            )
+            mismatch_st = ext_host.status("ext.declared")
+            assert mismatch_st is not None
+            self.assertEqual(mismatch_st.state, "failed")
+            self.assertIn("does not match", mismatch_st.error)
+            self.assertIsNone(ext_host.status("ext.spoofed"))
+            sym_st = ext_host.status("zip:symlink_pack")
+            assert sym_st is not None
+            self.assertEqual(sym_st.state, "failed")
+            self.assertIn("symlink", sym_st.error.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

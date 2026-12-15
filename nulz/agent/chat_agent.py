@@ -11,6 +11,7 @@ import threading
 import time
 from typing import Any, Callable, Sequence
 
+from tools.can_dashboard import MCP_DASHBOARD_SERVER_NAME
 from tools.can_dashboard.agent.acp_engine import create_engine
 from tools.can_dashboard.agent.engine import (
     AgentEngine,
@@ -865,7 +866,7 @@ class ChatAgent:
             raise EngineError("Local MCP server must be running to launch an agent turn.")
         endpoints = [
             McpServerEndpoint(
-                name="vq_dashboard",
+                name=MCP_DASHBOARD_SERVER_NAME,
                 url=f"{base}/agent-mcp/dashboard",
                 bearer_token=token,
                 read_only=read_only,
@@ -1240,7 +1241,9 @@ class ChatAgent:
             )
             endpoints = self._build_mcp_endpoints(grant.token, read_only=read_only)
             known_tools = self.server.all_tool_names()
-            extra_names = [ep.name for ep in endpoints if ep.name != "vq_dashboard"]
+            extra_names = [
+                ep.name for ep in endpoints if ep.name != MCP_DASHBOARD_SERVER_NAME
+            ]
             sys_prompt = build_system_prompt(
                 extra_servers=extra_names,
                 prompt_fragments=self.server.system_prompt_fragments(),
@@ -1415,7 +1418,9 @@ class ChatAgent:
                 raise EngineError("No active MCP session grant.")
             deactivate = grant.activate(read_only=True)
             endpoints = self._build_mcp_endpoints(grant.token, read_only=True)
-            extra_names = [ep.name for ep in endpoints if ep.name != "vq_dashboard"]
+            extra_names = [
+                ep.name for ep in endpoints if ep.name != MCP_DASHBOARD_SERVER_NAME
+            ]
             sys_prompt = build_system_prompt(
                 extra_servers=extra_names,
                 prompt_fragments=self.server.system_prompt_fragments(),

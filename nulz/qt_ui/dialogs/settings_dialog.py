@@ -521,6 +521,7 @@ class SettingsDialog(QDialog):
         self.tabs.addTab(upd_tab, "Updates")
 
         self.plugin_section_widgets: dict[str, QWidget] = {}
+        self._plugin_sections_bound: list[tuple[Any, QWidget, int]] = []
         for section in plugin_sections:
             factory = getattr(section, "factory", None)
             if not callable(factory):
@@ -530,8 +531,11 @@ class SettingsDialog(QDialog):
             except Exception:
                 continue
             if isinstance(widget, QWidget):
-                self.tabs.addTab(widget, str(getattr(section, "title", section.section_id)))
+                tab_idx = self.tabs.addTab(
+                    widget, str(getattr(section, "title", section.section_id))
+                )
                 self.plugin_section_widgets[str(section.section_id)] = widget
+                self._plugin_sections_bound.append((section, widget, tab_idx))
 
         self.error_label = QLabel("")
         self.error_label.setProperty("role", "error")
@@ -796,6 +800,19 @@ class SettingsDialog(QDialog):
                 )
                 self.error_label.show()
                 self.channel_combo.setFocus()
+                return
+        for section, widget, tab_idx in self._plugin_sections_bound:
+            on_apply = getattr(section, "on_apply", None)
+            widget_apply = getattr(widget, "apply_settings", None)
+            try:
+                if callable(on_apply):
+                    on_apply(widget)
+                elif callable(widget_apply):
+                    widget_apply()
+            except ValueError as error:
+                self.tabs.setCurrentIndex(tab_idx)
+                self.error_label.setText(str(error))
+                self.error_label.show()
                 return
         self.error_label.hide()
         self.result_value = SettingsDialogResult(

@@ -213,6 +213,16 @@ class MenuRegistry:
             if isinstance(contribution.parent_menu, str)
             else ""
         ) or None
+        existing_ids = {item.item_id for item in self._items.get(menu_id, ())}
+        seen_new: set[str] = set()
+        for item in contribution.items:
+            if not isinstance(item.item_id, str) or not item.item_id.strip():
+                raise ValueError(f"menu {menu_id!r} item_id must be a non-empty string")
+            if item.item_id in existing_ids or item.item_id in seen_new:
+                raise ValueError(
+                    f"menu {menu_id!r} already has item {item.item_id!r}"
+                )
+            seen_new.add(item.item_id)
         if menu_id not in self._titles:
             self._titles[menu_id] = contribution.title
             self._orders[menu_id] = contribution.order
@@ -222,14 +232,7 @@ class MenuRegistry:
             self._orders[menu_id] = min(self._orders[menu_id], contribution.order)
             if norm_parent is not None and self._parents[menu_id] is None:
                 self._parents[menu_id] = norm_parent
-        existing_ids = {item.item_id for item in self._items[menu_id]}
-        for item in contribution.items:
-            if item.item_id in existing_ids:
-                raise ValueError(
-                    f"menu {menu_id!r} already has item {item.item_id!r}"
-                )
-            existing_ids.add(item.item_id)
-            self._items[menu_id].append(item)
+        self._items[menu_id].extend(contribution.items)
 
     def unregister_item(self, menu_id: str, item_id: str) -> None:
         items = self._items.get(menu_id)
@@ -502,6 +505,7 @@ class SettingsSectionSpec:
     title: str
     order: int = 100
     factory: Callable[..., Any] | None = None
+    on_apply: Callable[[Any], None] | None = None
 
 
 class SettingsSectionRegistry:

@@ -111,13 +111,15 @@ def evaluate_scale_expression(expr: str, x: float = 1.0) -> float:
     """
     if not isinstance(expr, str) or not expr.strip():
         raise ValueError("scale expression must be a non-empty string")
+    if len(expr) > 256:
+        raise ValueError("scale expression exceeds maximum length (256)")
     x_val = float(x)
     if not math.isfinite(x_val):
         raise ValueError("scale expression input x must be finite")
     try:
         tree = ast.parse(expr.strip(), mode="eval")
-    except SyntaxError as exc:
-        raise ValueError(f"invalid scale expression {expr!r}: {exc.msg}") from exc
+    except (SyntaxError, RecursionError) as exc:
+        raise ValueError(f"invalid scale expression {expr!r}: {exc}") from exc
 
     def _eval(node: ast.AST) -> float:
         if isinstance(node, ast.Expression):
@@ -154,7 +156,10 @@ def evaluate_scale_expression(expr: str, x: float = 1.0) -> float:
             f"unsupported syntax {type(node).__name__} in scale expression {expr!r}"
         )
 
-    result = _eval(tree)
+    try:
+        result = _eval(tree)
+    except RecursionError as exc:
+        raise ValueError(f"scale expression {expr!r} is too deeply nested") from exc
     if not math.isfinite(result):
         raise ValueError(f"non-finite result in scale expression {expr!r}")
     return result
@@ -199,7 +204,15 @@ class AxisBindingRule:
         return bool(self.units_all or self.units_any)
 
     def scale_factor(self) -> float:
-        return evaluate_scale_expression(self.scale_expr, 1.0)
+        expr = self.scale_expr.strip()
+        if "x" in expr:
+            zero_val = evaluate_scale_expression(expr, 0.0)
+            if abs(zero_val) > 1e-12:
+                raise ValueError(
+                    f"AxisBindingRule {self.rule_id!r} uses non-homogeneous affine expression "
+                    f"{self.scale_expr!r}; use apply(raw_value) instead of scale_factor()"
+                )
+        return evaluate_scale_expression(expr, 1.0)
 
     def apply(self, raw_value: float) -> float:
         expr = self.scale_expr.strip()
@@ -229,11 +242,17 @@ class AxisBindingRegistry:
             sorted(self._rules.values(), key=lambda r: (r.priority, r.rule_id))
         )
 
-    def resolve(self, axis: Any, scaling: Any = None) -> tuple[str | None, float]:
+    def resolve_rule(self, axis: Any, scaling: Any = None) -> AxisBindingRule | None:
         for rule in self.all():
             if rule.matches(axis, scaling):
-                return rule.channel_key, rule.scale_factor()
-        return None, 1.0
+                return rule
+        return None
+
+    def resolve(self, axis: Any, scaling: Any = None) -> tuple[str | None, float]:
+        rule = self.resolve_rule(axis, scaling)
+        if rule is None:
+            return None, 1.0
+        return rule.channel_key, rule.scale_factor()
 
 
 # ---------------------------------------------------------------------------

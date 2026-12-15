@@ -1032,10 +1032,14 @@ class ChecksumRegistry:
         self._providers: list[ChecksumProvider] = list(providers)
 
     def register(self, provider: ChecksumProvider, *, replace: bool = True) -> None:
-        if replace:
-            self._providers = [
-                p for p in self._providers if p.provider_id != provider.provider_id
-            ]
+        for idx, existing in enumerate(self._providers):
+            if existing.provider_id == provider.provider_id:
+                if not replace:
+                    raise ValueError(
+                        f"checksum provider {provider.provider_id!r} already registered"
+                    )
+                self._providers[idx] = provider
+                return
         self._providers.append(provider)
 
     def unregister(self, provider_id: str) -> None:

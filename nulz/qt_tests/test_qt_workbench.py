@@ -2216,15 +2216,30 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 from PySide6.QtWidgets import QPushButton as _QPushButton
 
                 from tools.can_dashboard.extensions import (
+                    DockSpec,
                     SettingsSectionSpec,
                     StatusPillSpec,
                     ToolBarItemSpec,
+                    WidgetTypeSpec,
                 )
                 from tools.can_dashboard.plugins import (
                     PluginContext,
                     PluginManifest,
                     UiPluginContext,
                 )
+                from tools.can_dashboard.qt_ui.card_base import PlaceholderWidgetCard
+
+                self.assertIs(win.widget_registry, win.plugin_host.widgets)
+                self.assertIs(win.dock_registry, win.plugin_host.docks)
+                self.assertIs(win.menu_registry, win.plugin_host.menus)
+
+                applied_sections: list[str] = []
+                reject_apply = [True]
+
+                def _on_section_apply(_widget) -> None:
+                    if reject_apply[0]:
+                        raise ValueError("Invalid plugin option")
+                    applied_sections.append("applied")
 
                 class _QtDemoPlugin:
                     manifest = PluginManifest(
@@ -2237,6 +2252,22 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         del ctx
 
                     def register_ui(self, ctx: UiPluginContext) -> None:
+                        ctx.register_widget(
+                            WidgetTypeSpec(
+                                type_id="test.plugin_card",
+                                label="Plugin Card",
+                                category="custom",
+                                factory=lambda spec, parent=None: PlaceholderWidgetCard(spec, parent),
+                            )
+                        )
+                        ctx.register_dock(
+                            DockSpec(
+                                dock_id="test.plugin_dock",
+                                title="Plugin Dock",
+                                side="right",
+                                factory=lambda parent: _QLabel("Dock body", parent),
+                            )
+                        )
                         ctx.register_status_pill(
                             StatusPillSpec(
                                 pill_id="test.pill",
@@ -2257,6 +2288,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                                 section_id="test.section",
                                 title="Plugin Ext",
                                 factory=lambda parent: _QLabel("Plugin settings", parent),
+                                on_apply=_on_section_apply,
                             )
                         )
                         ctx.register_menu(
@@ -2269,11 +2301,23 @@ class QtWorkbenchShellTest(unittest.TestCase):
 
                 win.plugin_host.register_builtin(_QtDemoPlugin())
                 win.plugin_host.load_core(include_entry_points=False)
+                self.assertEqual(
+                    [r for r in win.plugin_host.statuses() if r.state == "failed"], []
+                )
                 win.plugin_host.load_ui(win)
+                # Second load_ui() must be idempotent without marking plugin failed.
+                win.plugin_host.load_ui(win)
+                rec = win.plugin_host.status("test.qt_ui_ext")
+                assert rec is not None
+                self.assertTrue(rec.ui_loaded)
+                self.assertEqual(rec.ui_error, "")
+
                 win.mount_plugin_ui_contributions()
                 self.app.processEvents()
                 self.assertIn("test.pill", win._mounted_plugin_pills)
                 self.assertIn("test.tool", win._mounted_plugin_toolbar_items)
+                self.assertTrue(win.factory_registry.has("test.plugin_card"))
+                self.assertIsNotNone(win.dock_host.dock_widget("test.plugin_dock"))
                 self.assertIn("test.menu_item", win._menu_actions)
                 sdlg = SettingsDialog(
                     theme="dark",
@@ -2288,9 +2332,21 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 )
                 try:
                     self.assertIn("test.section", sdlg.plugin_section_widgets)
+                    sdlg._on_apply()
+                    self.assertIsNone(sdlg.result_value)
+                    self.assertIn("Invalid plugin option", sdlg.error_label.text())
+                    reject_apply[0] = False
+                    sdlg._on_apply()
+                    self.assertIsNotNone(sdlg.result_value)
+                    self.assertEqual(applied_sections, ["applied"])
                 finally:
                     sdlg.deleteLater()
                 win.plugin_host.unload_plugin("test.qt_ui_ext")
+                win.mount_plugin_ui_contributions()
+                self.app.processEvents()
+                self.assertNotIn("test.pill", win._mounted_plugin_pills)
+                self.assertNotIn("test.tool", win._mounted_plugin_toolbar_items)
+                self.assertNotIn("test.menu_item", win._menu_actions)
             finally:
                 win.shutdown()
                 win.deleteLater()

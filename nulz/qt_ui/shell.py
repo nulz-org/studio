@@ -161,18 +161,6 @@ class DashboardMainWindow(QMainWindow):
         self._session_started_mono: float | None = None
         self._record_started_mono: float | None = None
 
-        self.widget_registry = widget_registry or default_widget_registry()
-        self.dock_registry = dock_registry or default_dock_registry()
-        self.menu_registry = menu_registry or MenuRegistry()
-        self.factory_registry = (
-            factory_registry
-            if factory_registry is not None
-            else register_telemetry_widgets(WidgetFactoryRegistry(self.widget_registry))
-        )
-        self._widget_editor_opener = widget_editor_opener
-        self._virtuals_dialog_opener = virtuals_dialog_opener
-        self._colors_dialog_opener = colors_dialog_opener
-
         self.controller = (
             controller
             if controller is not None
@@ -189,11 +177,30 @@ class DashboardMainWindow(QMainWindow):
             )
         )
         self.plugin_host = self.controller.plugin_host
+        self.widget_registry = (
+            widget_registry if widget_registry is not None else self.plugin_host.widgets
+        )
+        self.dock_registry = (
+            dock_registry if dock_registry is not None else self.plugin_host.docks
+        )
+        self.menu_registry = (
+            menu_registry if menu_registry is not None else self.plugin_host.menus
+        )
+        self.factory_registry = (
+            factory_registry
+            if factory_registry is not None
+            else register_telemetry_widgets(WidgetFactoryRegistry(self.widget_registry))
+        )
+        self._widget_editor_opener = widget_editor_opener
+        self._virtuals_dialog_opener = virtuals_dialog_opener
+        self._colors_dialog_opener = colors_dialog_opener
         self.toolbar_registry = self.plugin_host.toolbar_items
         self.status_pill_registry = self.plugin_host.status_pills
         self.settings_section_registry = self.plugin_host.settings_sections
-        self._mounted_plugin_pills: set[str] = set()
-        self._mounted_plugin_toolbar_items: set[str] = set()
+        self._mounted_plugin_pills: dict[str, QWidget] = {}
+        self._mounted_plugin_toolbar_items: dict[str, QWidget] = {}
+        self._mounted_plugin_docks: dict[str, QWidget] = {}
+        self._last_plugin_menu_sig: tuple | None = None
         self._workspace: Workspace = dashboard_settings.effective_workspace(
             self.controller.settings
         )
@@ -647,8 +654,23 @@ class DashboardMainWindow(QMainWindow):
         self._top_bar_layout.insertWidget(self._topbar_ext_anchor_index, widget)
         self._topbar_ext_anchor_index += 1
 
+    def _unmount_topbar_widget(self, widget: QWidget) -> None:
+        idx = self._top_bar_layout.indexOf(widget)
+        if idx >= 0:
+            self._top_bar_layout.removeWidget(widget)
+            if idx < self._topbar_ext_anchor_index:
+                self._topbar_ext_anchor_index = max(0, self._topbar_ext_anchor_index - 1)
+        widget.hide()
+        widget.setParent(None)
+        widget.deleteLater()
+
     def mount_plugin_ui_contributions(self) -> None:
-        """Mount status pills, toolbar items, and menus registered in ``self.plugin_host``."""
+        """Sync status pills, toolbar items, widgets, docks, and menus from ``self.plugin_host``."""
+        active_pills = {pill.pill_id: pill for pill in self.status_pill_registry.all()}
+        for stale_id in list(self._mounted_plugin_pills):
+            if stale_id not in active_pills:
+                widget = self._mounted_plugin_pills.pop(stale_id)
+                self._unmount_topbar_widget(widget)
         for pill in self.status_pill_registry.all():
             if pill.pill_id in self._mounted_plugin_pills or not callable(pill.factory):
                 continue
@@ -658,8 +680,18 @@ class DashboardMainWindow(QMainWindow):
                 continue
             if isinstance(widget, QWidget):
                 self.add_topbar_extension_widget(widget)
-                self._mounted_plugin_pills.add(pill.pill_id)
+                self._mounted_plugin_pills[pill.pill_id] = widget
 
+        active_tb = {item.item_id: item for item in self.toolbar_registry.all()}
+        for stale_id in list(self._mounted_plugin_toolbar_items):
+            if stale_id not in active_tb:
+                widget = self._mounted_plugin_toolbar_items.pop(stale_id)
+                if self._top_bar_layout.indexOf(widget) >= 0:
+                    self._unmount_topbar_widget(widget)
+                else:
+                    widget.hide()
+                    widget.setParent(None)
+                    widget.deleteLater()
         for item in self.toolbar_registry.all():
             if item.item_id in self._mounted_plugin_toolbar_items or not callable(item.factory):
                 continue
@@ -672,24 +704,53 @@ class DashboardMainWindow(QMainWindow):
                     self.add_topbar_extension_widget(widget)
                 else:
                     self.add_tabbar_tool_button(widget, prepend=item.prepend)
-                self._mounted_plugin_toolbar_items.add(item.item_id)
+                self._mounted_plugin_toolbar_items[item.item_id] = widget
 
-        menu_added = False
-        for contrib in self.plugin_host.menus.menus():
-            existing = {m.item_id for m in self.menu_registry.items_for(contrib.menu_id)}
-            fresh_items = tuple(i for i in contrib.items if i.item_id not in existing)
-            if fresh_items:
-                self.menu_registry.register(
-                    MenuContribution(
-                        menu_id=contrib.menu_id,
-                        title=contrib.title,
-                        items=fresh_items,
-                        order=contrib.order,
-                        parent_menu=contrib.parent_menu,
+        for wspec in self.widget_registry.all():
+            if callable(wspec.factory) and not self.factory_registry.has(wspec.type_id):
+                self.factory_registry.register(wspec.type_id, wspec.factory)
+
+        for dspec in self.dock_registry.all():
+            if not callable(dspec.factory):
+                continue
+            if self.dock_host.dock_widget(dspec.dock_id) is not None:
+                continue
+            try:
+                dock_widget = dspec.factory(self)
+            except Exception:
+                continue
+            if isinstance(dock_widget, QWidget):
+                self.dock_host.register_dock_widget(dspec.dock_id, dock_widget, visible=False)
+                self._mounted_plugin_docks[dspec.dock_id] = dock_widget
+
+        menu_changed = False
+        if self.menu_registry is not self.plugin_host.menus:
+            for contrib in self.plugin_host.menus.menus():
+                existing = {m.item_id for m in self.menu_registry.items_for(contrib.menu_id)}
+                fresh_items = tuple(i for i in contrib.items if i.item_id not in existing)
+                if fresh_items:
+                    self.menu_registry.register(
+                        MenuContribution(
+                            menu_id=contrib.menu_id,
+                            title=contrib.title,
+                            items=fresh_items,
+                            order=contrib.order,
+                            parent_menu=contrib.parent_menu,
+                        )
                     )
-                )
-                menu_added = True
-        if menu_added:
+                    menu_changed = True
+        menu_sig = tuple(
+            (
+                c.menu_id,
+                c.title,
+                c.order,
+                c.parent_menu,
+                tuple(i.item_id for i in c.items),
+            )
+            for c in self.menu_registry.menus()
+        )
+        if menu_changed or menu_sig != self._last_plugin_menu_sig:
+            self._last_plugin_menu_sig = menu_sig
             self._build_menubar()
 
     def register_theme_listener(self, callback: Callable[[ThemeTokens], None]) -> None:
