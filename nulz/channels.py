@@ -738,6 +738,31 @@ class ChannelCatalog:
             extra_logparams=self._extra_logparams,
         )
 
+    @classmethod
+    def from_protocol_parameters(
+        cls,
+        parameters: Iterable[Any],
+        *,
+        descriptions: Mapping[str, str] | None = None,
+        aliases: Mapping[str, str] | None = None,
+    ) -> ChannelCatalog:
+        """Build a protocol-agnostic ``ChannelCatalog`` solely from active protocol parameters."""
+        desc_map = dict(descriptions or {})
+        alias_map = dict(aliases or {})
+        base = cls(()).with_protocol_channels(parameters)
+        if not desc_map and not alias_map:
+            return base
+        updated: list[ChannelSpec] = []
+        used_aliases: set[str] = set()
+        for spec in base:
+            alias = alias_map.get(spec.key) or spec.alias
+            if alias in used_aliases:
+                alias = spec.alias
+            used_aliases.add(alias)
+            desc = desc_map.get(spec.key) or spec.description
+            updated.append(replace(spec, alias=alias, description=desc))
+        return cls(updated)
+
     def with_logparam_aliases(
         self, logparam_to_key: Mapping[str, str]
     ) -> ChannelCatalog:

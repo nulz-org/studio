@@ -188,6 +188,12 @@ class DashboardMainWindow(QMainWindow):
                 settings_path=plan.settings,
             )
         )
+        self.plugin_host = self.controller.plugin_host
+        self.toolbar_registry = self.plugin_host.toolbar_items
+        self.status_pill_registry = self.plugin_host.status_pills
+        self.settings_section_registry = self.plugin_host.settings_sections
+        self._mounted_plugin_pills: set[str] = set()
+        self._mounted_plugin_toolbar_items: set[str] = set()
         self._workspace: Workspace = dashboard_settings.effective_workspace(
             self.controller.settings
         )
@@ -640,6 +646,51 @@ class DashboardMainWindow(QMainWindow):
         """Insert an extension status widget into the top bar before the right-hand spacer."""
         self._top_bar_layout.insertWidget(self._topbar_ext_anchor_index, widget)
         self._topbar_ext_anchor_index += 1
+
+    def mount_plugin_ui_contributions(self) -> None:
+        """Mount status pills, toolbar items, and menus registered in ``self.plugin_host``."""
+        for pill in self.status_pill_registry.all():
+            if pill.pill_id in self._mounted_plugin_pills or not callable(pill.factory):
+                continue
+            try:
+                widget = pill.factory(self)
+            except Exception:
+                continue
+            if isinstance(widget, QWidget):
+                self.add_topbar_extension_widget(widget)
+                self._mounted_plugin_pills.add(pill.pill_id)
+
+        for item in self.toolbar_registry.all():
+            if item.item_id in self._mounted_plugin_toolbar_items or not callable(item.factory):
+                continue
+            try:
+                widget = item.factory(self)
+            except Exception:
+                continue
+            if isinstance(widget, QWidget):
+                if item.location == "topbar":
+                    self.add_topbar_extension_widget(widget)
+                else:
+                    self.add_tabbar_tool_button(widget, prepend=item.prepend)
+                self._mounted_plugin_toolbar_items.add(item.item_id)
+
+        menu_added = False
+        for contrib in self.plugin_host.menus.menus():
+            existing = {m.item_id for m in self.menu_registry.items_for(contrib.menu_id)}
+            fresh_items = tuple(i for i in contrib.items if i.item_id not in existing)
+            if fresh_items:
+                self.menu_registry.register(
+                    MenuContribution(
+                        menu_id=contrib.menu_id,
+                        title=contrib.title,
+                        items=fresh_items,
+                        order=contrib.order,
+                        parent_menu=contrib.parent_menu,
+                    )
+                )
+                menu_added = True
+        if menu_added:
+            self._build_menubar()
 
     def register_theme_listener(self, callback: Callable[[ThemeTokens], None]) -> None:
         if callback not in self._theme_listeners:
@@ -2613,6 +2664,7 @@ class DashboardMainWindow(QMainWindow):
             skipped_version=self.controller.settings.skipped_version,
             on_check_updates=_check_updates_from_settings,
             on_preview_appearance=lambda th, sc: self.apply_theme_name(th, ui_scale=sc),
+            plugin_sections=self.settings_section_registry.all(),
             parent=self,
         )
         dlg_ref.append(dlg)

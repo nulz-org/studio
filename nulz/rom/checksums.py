@@ -1038,6 +1038,9 @@ class ChecksumRegistry:
             ]
         self._providers.append(provider)
 
+    def unregister(self, provider_id: str) -> None:
+        self._providers = [p for p in self._providers if p.provider_id != provider_id]
+
     def providers(self) -> tuple[ChecksumProvider, ...]:
         return tuple(self._providers)
 

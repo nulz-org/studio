@@ -1,0 +1,900 @@
+"""Versioned PluginHost with built-in and external discovery, split core/UI loading, and failure isolation."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import importlib
+import importlib.metadata
+import importlib.util
+from pathlib import Path
+import sys
+import tomllib
+from typing import Any, Callable, Iterable, Literal, Sequence
+import zipfile
+import zipimport
+
+from tools.can_dashboard.brand import PLUGIN_ENTRYPOINT_GROUP
+from tools.can_dashboard.csv_log import LogFormatProvider, LogFormatRegistry
+from tools.can_dashboard.extensions import (
+    DockRegistry,
+    DockSpec,
+    MenuContribution,
+    MenuRegistry,
+    SettingsSectionRegistry,
+    SettingsSectionSpec,
+    StatusPillRegistry,
+    StatusPillSpec,
+    ToolBarItemSpec,
+    ToolBarRegistry,
+    WidgetRegistry,
+    WidgetTypeSpec,
+    default_dock_registry,
+    default_widget_registry,
+)
+from tools.can_dashboard.plugins.api import (
+    PLUGIN_API_VERSION,
+    AxisBindingRegistry,
+    AxisBindingRule,
+    ChecksumProvider,
+    ChecksumRegistry,
+    DiagnosticsExtensionProvider,
+    DiagnosticsRegistry,
+    EventRuleProvider,
+    EventRuleRegistry,
+    FlashProvider,
+    FlashRegistry,
+    LiveTuningProvider,
+    LiveTuningRegistry,
+    McpExtensionProvider,
+    McpExtensionRegistry,
+    PluginManifest,
+    PresetProvider,
+    PresetRegistry,
+    ProtocolProvider,
+    ProtocolRegistry,
+    RomFormatProvider,
+    RomFormatRegistry,
+    TransportProvider,
+    TransportRegistry,
+    is_api_compatible,
+    parse_api_version,
+    validate_plugin_id,
+)
+
+PluginState = Literal["loaded", "failed", "incompatible", "disabled"]
+
+_MAX_MANIFEST_BYTES = 256 * 1024
+
+
+@dataclass(frozen=True)
+class PluginRecord:
+    """Immutable status record tracked by ``PluginHost`` for each discovered plugin."""
+
+    plugin_id: str
+    manifest: PluginManifest | None
+    state: PluginState
+    source: str
+    error: str = ""
+    ui_loaded: bool = False
+    ui_error: str = ""
+    owned_capabilities: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+
+class _ScopedOwnership:
+    """Tracks capability registrations made by one plugin for deterministic rollback."""
+
+    def __init__(self) -> None:
+        self._ops: list[tuple[str, Any, Callable[[], None]]] = []
+
+    def track(self, kind: str, key: Any, undo: Callable[[], None]) -> None:
+        self._ops.append((kind, key, undo))
+
+    def rollback(self) -> None:
+        while self._ops:
+            _kind, _key, undo = self._ops.pop()
+            try:
+                undo()
+            except Exception:
+                pass
+
+    def summary(self) -> dict[str, tuple[str, ...]]:
+        grouped: dict[str, list[str]] = {}
+        for kind, key, _undo in self._ops:
+            grouped.setdefault(kind, []).append(str(key))
+        return {k: tuple(v) for k, v in grouped.items()}
+
+
+class PluginContext:
+    """Toolkit-free registration context passed to ``WorkbenchPlugin.register_core(ctx)``."""
+
+    def __init__(
+        self,
+        host: PluginHost,
+        plugin_id: str,
+        ownership: _ScopedOwnership,
+    ) -> None:
+        self._host = host
+        self.plugin_id = plugin_id
+        self.api_version = host.api_version
+        self._own = ownership
+
+    def register_transport(self, provider: TransportProvider) -> None:
+        pid = provider.provider_id.strip().lower()
+        if not pid:
+            raise ValueError("TransportProvider.provider_id cannot be empty")
+        if any(p.provider_id.strip().lower() == pid for p in self._host.transports.providers()):
+            raise ValueError(f"transport provider {pid!r} is already registered")
+        self._host.transports.register(provider)
+        self._own.track("transport", pid, lambda: self._host.transports.unregister(pid))
+
+    def register_protocol(self, provider: ProtocolProvider) -> None:
+        pid = provider.protocol_id.strip().lower()
+        if not pid:
+            raise ValueError("ProtocolProvider.protocol_id cannot be empty")
+        if any(p.protocol_id.strip().lower() == pid for p in self._host.protocols.providers()):
+            raise ValueError(f"protocol provider {pid!r} is already registered")
+        self._host.protocols.register(provider)
+        self._own.track("protocol", pid, lambda: self._host.protocols.unregister(pid))
+
+    def register_rom_format(self, provider: RomFormatProvider) -> None:
+        fid = provider.format_id
+        self._host.rom_formats.register(provider, replace=False)
+        self._own.track("rom_format", fid, lambda: self._host.rom_formats.unregister(fid))
+
+    def register_checksum(self, provider: ChecksumProvider) -> None:
+        pid = provider.provider_id
+        if any(p.provider_id == pid for p in self._host.checksums.providers()):
+            raise ValueError(f"checksum provider {pid!r} is already registered")
+        self._host.checksums.register(provider, replace=False)
+        self._own.track("checksum", pid, lambda: self._host.checksums.unregister(pid))
+
+    def register_log_format(self, provider: LogFormatProvider) -> None:
+        fid = provider.format_id.strip().lower()
+        if not fid:
+            raise ValueError("LogFormatProvider.format_id cannot be empty")
+        if any(p.format_id.strip().lower() == fid for p in self._host.log_formats.all()):
+            raise ValueError(f"log format provider {fid!r} is already registered")
+        self._host.log_formats.register(provider)
+        self._own.track("log_format", fid, lambda: self._host.log_formats.unregister(fid))
+
+    def register_diagnostics(self, provider: DiagnosticsExtensionProvider) -> None:
+        pid = provider.provider_id.strip().lower()
+        self._host.diagnostics.register(provider, replace=False)
+        self._own.track("diagnostics", pid, lambda: self._host.diagnostics.unregister(pid))
+
+    def register_preset(self, provider: PresetProvider) -> None:
+        pid = provider.provider_id.strip().lower()
+        self._host.presets.register(provider, replace=False)
+        self._own.track("preset", pid, lambda: self._host.presets.unregister(pid))
+
+    def register_event_rule(self, provider: EventRuleProvider) -> None:
+        pid = provider.provider_id.strip().lower()
+        self._host.event_rules.register(provider, replace=False)
+        self._own.track("event_rule", pid, lambda: self._host.event_rules.unregister(pid))
+
+    def register_axis_binding(self, rule: AxisBindingRule) -> None:
+        rid = rule.rule_id
+        self._host.axis_bindings.register(rule, replace=False)
+        self._own.track("axis_binding", rid, lambda: self._host.axis_bindings.unregister(rid))
+
+    def register_mcp_extension(self, provider: McpExtensionProvider) -> None:
+        eid = provider.extension_id.strip().lower()
+        self._host.mcp_extensions.register(provider, replace=False)
+        self._own.track("mcp_extension", eid, lambda: self._host.mcp_extensions.unregister(eid))
+
+    def register_flash(self, provider: FlashProvider) -> None:
+        pid = provider.provider_id.strip().lower()
+        self._host.flash_providers.register(provider, replace=False)
+        self._own.track("flash", pid, lambda: self._host.flash_providers.unregister(pid))
+
+    def register_live_tuning(self, provider: LiveTuningProvider) -> None:
+        pid = provider.provider_id.strip().lower()
+        self._host.live_tuning_providers.register(provider, replace=False)
+        self._own.track(
+            "live_tuning", pid, lambda: self._host.live_tuning_providers.unregister(pid)
+        )
+
+    def register_widget(self, spec: WidgetTypeSpec) -> None:
+        self._host.widgets.register(spec, replace=False)
+        self._own.track("widget", spec.type_id, lambda: self._host.widgets.unregister(spec.type_id))
+
+    def register_dock(self, spec: DockSpec) -> None:
+        self._host.docks.register(spec, replace=False)
+        self._own.track("dock", spec.dock_id, lambda: self._host.docks.unregister(spec.dock_id))
+
+    def register_menu(self, contribution: MenuContribution) -> None:
+        self._host.menus.register(contribution)
+        mid = contribution.menu_id
+        for item in contribution.items:
+            iid = item.item_id
+            self._own.track(
+                "menu",
+                f"{mid}:{iid}",
+                lambda m=mid, i=iid: self._host.menus.unregister_item(m, i),
+            )
+
+
+class UiPluginContext:
+    """UI registration context passed to optional ``WorkbenchPlugin.register_ui(ctx)``."""
+
+    def __init__(
+        self,
+        host: PluginHost,
+        plugin_id: str,
+        window: Any,
+        ownership: _ScopedOwnership,
+    ) -> None:
+        self._host = host
+        self.plugin_id = plugin_id
+        self.api_version = host.api_version
+        self.window = window
+        self._own = ownership
+
+    def register_widget(self, spec: WidgetTypeSpec) -> None:
+        self._host.widgets.register(spec, replace=False)
+        self._own.track("widget", spec.type_id, lambda: self._host.widgets.unregister(spec.type_id))
+
+    def register_dock(self, spec: DockSpec) -> None:
+        self._host.docks.register(spec, replace=False)
+        self._own.track("dock", spec.dock_id, lambda: self._host.docks.unregister(spec.dock_id))
+
+    def register_menu(self, contribution: MenuContribution) -> None:
+        self._host.menus.register(contribution)
+        mid = contribution.menu_id
+        for item in contribution.items:
+            iid = item.item_id
+            self._own.track(
+                "menu",
+                f"{mid}:{iid}",
+                lambda m=mid, i=iid: self._host.menus.unregister_item(m, i),
+            )
+
+    def register_toolbar_item(self, spec: ToolBarItemSpec) -> None:
+        self._host.toolbar_items.register(spec, replace=False)
+        self._own.track(
+            "toolbar_item",
+            spec.item_id,
+            lambda: self._host.toolbar_items.unregister(spec.item_id),
+        )
+
+    def register_status_pill(self, spec: StatusPillSpec) -> None:
+        self._host.status_pills.register(spec, replace=False)
+        self._own.track(
+            "status_pill",
+            spec.pill_id,
+            lambda: self._host.status_pills.unregister(spec.pill_id),
+        )
+
+    def register_settings_section(self, spec: SettingsSectionSpec) -> None:
+        self._host.settings_sections.register(spec, replace=False)
+        self._own.track(
+            "settings_section",
+            spec.section_id,
+            lambda: self._host.settings_sections.unregister(spec.section_id),
+        )
+
+
+def _materialize_plugin(obj: Any) -> Any:
+    """Resolve a module, plugin class, factory callable, or plugin instance into a plugin object."""
+    if isinstance(obj, type):
+        return obj()
+    if hasattr(obj, "manifest") and callable(getattr(obj, "register_core", None)):
+        return obj
+    create_fn = getattr(obj, "create_plugin", None)
+    if callable(create_fn):
+        return create_fn()
+    plugin_attr = getattr(obj, "PLUGIN", None)
+    if plugin_attr is not None:
+        return _materialize_plugin(plugin_attr)
+    if callable(obj):
+        return obj()
+    raise TypeError(
+        f"plugin entrypoint must provide a WorkbenchPlugin, create_plugin(), or PLUGIN (got {type(obj).__name__})"
+    )
+
+
+def _validate_manifest_toml(raw: dict[str, Any], *, source: str) -> tuple[PluginManifest, str]:
+    table = raw.get("plugin")
+    if not isinstance(table, dict):
+        raise ValueError("plugin.toml must contain a [plugin] table")
+    plugin_id = validate_plugin_id(str(table.get("id") or ""))
+    name = str(table.get("name") or "").strip()
+    version = str(table.get("version") or "").strip()
+    api_version = str(table.get("api_version") or PLUGIN_API_VERSION).strip()
+    entrypoint = str(table.get("entrypoint") or "").strip()
+    if not entrypoint:
+        raise ValueError(f"plugin {plugin_id!r}: plugin.toml requires [plugin].entrypoint")
+    caps_raw = table.get("capabilities", ())
+    caps = tuple(str(c).strip() for c in caps_raw) if isinstance(caps_raw, list) else ()
+    manifest = PluginManifest(
+        plugin_id=plugin_id,
+        name=name,
+        version=version,
+        api_version=api_version,
+        description=str(table.get("description") or "").strip(),
+        author=str(table.get("author") or "").strip(),
+        capabilities=caps,
+        builtin=False,
+        source=source,
+    )
+    return manifest, entrypoint
+
+
+def _validate_zip_members(archive: zipfile.ZipFile) -> None:
+    for info in archive.infolist():
+        name = info.filename
+        if "\x00" in name:
+            raise ValueError(f"unsafe zip member name containing NUL: {name!r}")
+        norm = name.replace("\\", "/")
+        if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+            raise ValueError(f"unsafe absolute path in plugin archive: {name!r}")
+        parts = [p for p in norm.split("/") if p]
+        if any(p == ".." for p in parts):
+            raise ValueError(f"unsafe path traversal in plugin archive: {name!r}")
+
+
+def _unique_mod_name(prefix: str, key: str) -> str:
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    return f"_vq_plugin_{prefix}_{digest}"
+
+
+def _load_py_file(path: Path) -> Any:
+    mod_name = _unique_mod_name(path.stem, str(path.resolve()))
+    spec = importlib.util.spec_from_file_location(mod_name, str(path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load Python module from {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(mod_name, None)
+        raise
+    return module
+
+
+def _load_entrypoint_from_dir(plugin_dir: Path, entrypoint: str) -> Any:
+    mod_part, _, attr_part = entrypoint.partition(":")
+    mod_part = mod_part.strip()
+    attr_part = attr_part.strip()
+    if not mod_part:
+        raise ValueError(f"invalid plugin entrypoint {entrypoint!r}")
+    rel_parts = mod_part.split(".")
+    if any(not p or p in (".", "..") or "/" in p or "\\" in p for p in rel_parts):
+        raise ValueError(f"unsafe module path in plugin entrypoint {entrypoint!r}")
+    file_cand = plugin_dir.joinpath(*rel_parts).with_suffix(".py")
+    pkg_cand = plugin_dir.joinpath(*rel_parts, "__init__.py")
+    if file_cand.is_file():
+        target = file_cand
+    elif pkg_cand.is_file():
+        target = pkg_cand
+    else:
+        raise FileNotFoundError(
+            f"entrypoint module {mod_part!r} not found under {plugin_dir}"
+        )
+    mod_name = _unique_mod_name(rel_parts[-1], str(target.resolve()))
+    sub_locations = [str(target.parent)] if target.name == "__init__.py" else None
+    spec = importlib.util.spec_from_file_location(
+        mod_name, str(target), submodule_search_locations=sub_locations
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load plugin entrypoint from {target}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(mod_name, None)
+        raise
+    if attr_part:
+        obj: Any = module
+        for attr in attr_part.split("."):
+            obj = getattr(obj, attr)
+        return obj
+    return module
+
+
+def _load_entrypoint_from_zip(zip_path: Path, entrypoint: str) -> Any:
+    mod_part, _, attr_part = entrypoint.partition(":")
+    mod_part = mod_part.strip()
+    attr_part = attr_part.strip()
+    if not mod_part:
+        raise ValueError(f"invalid plugin entrypoint {entrypoint!r}")
+    rel_parts = mod_part.split(".")
+    if any(not p or p in (".", "..") or "/" in p or "\\" in p for p in rel_parts):
+        raise ValueError(f"unsafe module path in plugin entrypoint {entrypoint!r}")
+    importer = zipimport.zipimporter(str(zip_path))
+    spec = importer.find_spec(mod_part)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"entrypoint module {mod_part!r} not found in {zip_path.name}")
+    # Load under a unique sys.modules key to avoid polluting top-level module namespace.
+    unique_name = _unique_mod_name(rel_parts[-1], f"{zip_path.resolve()}::{mod_part}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[unique_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(unique_name, None)
+        raise
+    if attr_part:
+        obj: Any = module
+        for attr in attr_part.split("."):
+            obj = getattr(obj, attr)
+        return obj
+    return module
+
+
+class PluginHost:
+    """Versioned plugin host orchestrating built-in and external workbench plugins.
+
+    Strict invariants:
+    - Toolkit-free: ``load_core()`` never imports PySide6 or invokes ``register_ui()``.
+    - 1-plugin -> N-capabilities ownership tracked per plugin for clean rollback.
+    - Failure isolation: a broken or API-incompatible plugin never breaks core boot
+      or other plugins; partial registrations are rolled back atomically.
+    """
+
+    def __init__(
+        self,
+        *,
+        api_version: str = PLUGIN_API_VERSION,
+        transports: TransportRegistry | None = None,
+        protocols: ProtocolRegistry | None = None,
+        rom_formats: RomFormatRegistry | None = None,
+        checksums: ChecksumRegistry | None = None,
+        log_formats: LogFormatRegistry | None = None,
+        diagnostics: DiagnosticsRegistry | None = None,
+        presets: PresetRegistry | None = None,
+        event_rules: EventRuleRegistry | None = None,
+        axis_bindings: AxisBindingRegistry | None = None,
+        mcp_extensions: McpExtensionRegistry | None = None,
+        flash_providers: FlashRegistry | None = None,
+        live_tuning_providers: LiveTuningRegistry | None = None,
+        widgets: WidgetRegistry | None = None,
+        docks: DockRegistry | None = None,
+        menus: MenuRegistry | None = None,
+        toolbar_items: ToolBarRegistry | None = None,
+        status_pills: StatusPillRegistry | None = None,
+        settings_sections: SettingsSectionRegistry | None = None,
+    ) -> None:
+        parse_api_version(api_version)
+        self.api_version = api_version
+
+        self.transports = transports if transports is not None else TransportRegistry()
+        self.protocols = protocols if protocols is not None else ProtocolRegistry()
+        self.rom_formats = rom_formats if rom_formats is not None else RomFormatRegistry()
+        self.checksums = checksums if checksums is not None else ChecksumRegistry()
+        self.log_formats = log_formats if log_formats is not None else LogFormatRegistry()
+        self.diagnostics = diagnostics if diagnostics is not None else DiagnosticsRegistry()
+        self.presets = presets if presets is not None else PresetRegistry()
+        self.event_rules = event_rules if event_rules is not None else EventRuleRegistry()
+        self.axis_bindings = (
+            axis_bindings if axis_bindings is not None else AxisBindingRegistry()
+        )
+        self.mcp_extensions = (
+            mcp_extensions if mcp_extensions is not None else McpExtensionRegistry()
+        )
+        self.flash_providers = (
+            flash_providers if flash_providers is not None else FlashRegistry()
+        )
+        self.live_tuning_providers = (
+            live_tuning_providers
+            if live_tuning_providers is not None
+            else LiveTuningRegistry()
+        )
+        self.widgets = widgets if widgets is not None else default_widget_registry()
+        self.docks = docks if docks is not None else default_dock_registry()
+        self.menus = menus if menus is not None else MenuRegistry()
+        self.toolbar_items = (
+            toolbar_items if toolbar_items is not None else ToolBarRegistry()
+        )
+        self.status_pills = (
+            status_pills if status_pills is not None else StatusPillRegistry()
+        )
+        self.settings_sections = (
+            settings_sections
+            if settings_sections is not None
+            else SettingsSectionRegistry()
+        )
+
+        self._builtins: list[tuple[Any, str]] = []
+        self._records: dict[str, PluginRecord] = {}
+        self._record_order: list[str] = []
+        self._loaded_instances: dict[str, Any] = {}
+        self._core_ownership: dict[str, _ScopedOwnership] = {}
+        self._ui_ownership: dict[str, _ScopedOwnership] = {}
+
+    def register_builtin(self, plugin_or_factory: Any, *, source: str = "builtin") -> None:
+        """Queue a built-in plugin instance or factory to be loaded on ``load_core()``."""
+        self._builtins.append((plugin_or_factory, source))
+
+    def _record_status(self, record: PluginRecord) -> None:
+        key = record.plugin_id
+        if key not in self._records:
+            self._record_order.append(key)
+        self._records[key] = record
+
+    def _load_one_core(
+        self,
+        loader: Callable[[], Any],
+        *,
+        source: str,
+        fallback_id: str,
+        pre_manifest: PluginManifest | None = None,
+        disabled_ids: frozenset[str] = frozenset(),
+    ) -> PluginRecord:
+        if pre_manifest is not None:
+            pid = pre_manifest.plugin_id
+            if pid in disabled_ids:
+                rec = PluginRecord(
+                    plugin_id=pid,
+                    manifest=pre_manifest,
+                    state="disabled",
+                    source=source,
+                )
+                self._record_status(rec)
+                return rec
+            if not is_api_compatible(pre_manifest.api_version, self.api_version):
+                rec = PluginRecord(
+                    plugin_id=pid,
+                    manifest=pre_manifest,
+                    state="incompatible",
+                    source=source,
+                    error=(
+                        f"plugin requires API {pre_manifest.api_version}, "
+                        f"host supports {self.api_version}"
+                    ),
+                )
+                self._record_status(rec)
+                return rec
+
+        try:
+            raw_obj = loader()
+            plugin = _materialize_plugin(raw_obj)
+            manifest = getattr(plugin, "manifest", None)
+            if not isinstance(manifest, PluginManifest):
+                raise TypeError("plugin.manifest must be a PluginManifest instance")
+        except Exception as exc:
+            rec = PluginRecord(
+                plugin_id=pre_manifest.plugin_id if pre_manifest else fallback_id,
+                manifest=pre_manifest,
+                state="failed",
+                source=source,
+                error=str(exc),
+            )
+            self._record_status(rec)
+            return rec
+
+        pid = manifest.plugin_id
+        if pid in disabled_ids:
+            rec = PluginRecord(
+                plugin_id=pid,
+                manifest=manifest,
+                state="disabled",
+                source=source,
+            )
+            self._record_status(rec)
+            return rec
+
+        if not is_api_compatible(manifest.api_version, self.api_version):
+            rec = PluginRecord(
+                plugin_id=pid,
+                manifest=manifest,
+                state="incompatible",
+                source=source,
+                error=(
+                    f"plugin requires API {manifest.api_version}, "
+                    f"host supports {self.api_version}"
+                ),
+            )
+            self._record_status(rec)
+            return rec
+
+        if pid in self._loaded_instances:
+            dup_key = f"{pid}@{source}"
+            rec = PluginRecord(
+                plugin_id=dup_key,
+                manifest=manifest,
+                state="failed",
+                source=source,
+                error=f"duplicate plugin_id {pid!r} already loaded from {self._records[pid].source}",
+            )
+            self._record_status(rec)
+            return rec
+
+        ownership = _ScopedOwnership()
+        ctx = PluginContext(self, pid, ownership)
+        try:
+            plugin.register_core(ctx)
+        except Exception as exc:
+            ownership.rollback()
+            rec = PluginRecord(
+                plugin_id=pid,
+                manifest=manifest,
+                state="failed",
+                source=source,
+                error=str(exc),
+            )
+            self._record_status(rec)
+            return rec
+
+        self._loaded_instances[pid] = plugin
+        self._core_ownership[pid] = ownership
+        rec = PluginRecord(
+            plugin_id=pid,
+            manifest=manifest,
+            state="loaded",
+            source=source,
+            owned_capabilities=ownership.summary(),
+        )
+        self._record_status(rec)
+        return rec
+
+    def load_core(
+        self,
+        *,
+        include_entry_points: bool = True,
+        plugin_dirs: Sequence[Path | str] = (),
+        disabled_ids: Iterable[str] = (),
+        entry_point_group: str = PLUGIN_ENTRYPOINT_GROUP,
+    ) -> tuple[PluginRecord, ...]:
+        """Discover and load built-in and external core plugins (strictly toolkit-free)."""
+        disabled = frozenset(
+            str(pid).strip().lower() for pid in disabled_ids if str(pid).strip()
+        )
+        results: list[PluginRecord] = []
+
+        # 1. Bundled built-in plugins.
+        for idx, (entry, source) in enumerate(self._builtins):
+            results.append(
+                self._load_one_core(
+                    lambda e=entry: e,
+                    source=source,
+                    fallback_id=f"builtin-{idx}",
+                    disabled_ids=disabled,
+                )
+            )
+
+        # 2. Installed Python package entry points (importlib.metadata).
+        if include_entry_points and entry_point_group:
+            try:
+                eps = importlib.metadata.entry_points(group=entry_point_group)
+            except Exception:
+                eps = ()
+            for ep in sorted(eps, key=lambda item: (item.name, item.value)):
+                source = f"entrypoint:{ep.name}"
+                results.append(
+                    self._load_one_core(
+                        ep.load,
+                        source=source,
+                        fallback_id=f"ep:{ep.name}",
+                        disabled_ids=disabled,
+                    )
+                )
+
+        # 3. Local plugins/ directories (.py modules, package dirs, and .zip packs).
+        for raw_dir in plugin_dirs:
+            root = Path(raw_dir)
+            if not root.is_dir():
+                continue
+            for item in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+                if item.name.startswith((".", "_")):
+                    continue
+                if item.is_file() and item.suffix.lower() == ".py":
+                    results.append(
+                        self._load_one_core(
+                            lambda p=item: _load_py_file(p),
+                            source=f"file:{item.name}",
+                            fallback_id=f"file:{item.stem}",
+                            disabled_ids=disabled,
+                        )
+                    )
+                elif item.is_dir():
+                    results.append(self._load_dir_plugin(item, disabled=disabled))
+                elif item.is_file() and item.suffix.lower() == ".zip":
+                    results.append(self._load_zip_plugin(item, disabled=disabled))
+
+        return tuple(results)
+
+    def _load_dir_plugin(
+        self, plugin_dir: Path, *, disabled: frozenset[str]
+    ) -> PluginRecord:
+        source = f"dir:{plugin_dir.name}"
+        manifest_path = plugin_dir / "plugin.toml"
+        if manifest_path.is_file():
+            try:
+                raw_bytes = manifest_path.read_bytes()
+                if len(raw_bytes) > _MAX_MANIFEST_BYTES:
+                    raise ValueError("plugin.toml exceeds maximum manifest size")
+                raw = tomllib.loads(raw_bytes.decode("utf-8"))
+                manifest, entrypoint = _validate_manifest_toml(raw, source=source)
+            except Exception as exc:
+                rec = PluginRecord(
+                    plugin_id=f"dir:{plugin_dir.name}",
+                    manifest=None,
+                    state="failed",
+                    source=source,
+                    error=str(exc),
+                )
+                self._record_status(rec)
+                return rec
+            return self._load_one_core(
+                lambda d=plugin_dir, ep=entrypoint: _load_entrypoint_from_dir(d, ep),
+                source=source,
+                fallback_id=manifest.plugin_id,
+                pre_manifest=manifest,
+                disabled_ids=disabled,
+            )
+
+        init_py = plugin_dir / "__init__.py"
+        if init_py.is_file():
+            def _load_pkg_init(d: Path = plugin_dir, target: Path = init_py) -> Any:
+                mod_name = _unique_mod_name(d.name, str(target.resolve()))
+                spec = importlib.util.spec_from_file_location(
+                    mod_name, str(target), submodule_search_locations=[str(d)]
+                )
+                if spec is None or spec.loader is None:
+                    raise ImportError(f"cannot load plugin package from {target}")
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = module
+                try:
+                    spec.loader.exec_module(module)
+                except BaseException:
+                    sys.modules.pop(mod_name, None)
+                    raise
+                return module
+
+            return self._load_one_core(
+                _load_pkg_init,
+                source=source,
+                fallback_id=f"dir:{plugin_dir.name}",
+                disabled_ids=disabled,
+            )
+        rec = PluginRecord(
+            plugin_id=f"dir:{plugin_dir.name}",
+            manifest=None,
+            state="failed",
+            source=source,
+            error="plugin directory has neither plugin.toml nor __init__.py",
+        )
+        self._record_status(rec)
+        return rec
+
+    def _load_zip_plugin(
+        self, zip_path: Path, *, disabled: frozenset[str]
+    ) -> PluginRecord:
+        source = f"zip:{zip_path.name}"
+        try:
+            with zipfile.ZipFile(zip_path, "r") as archive:
+                _validate_zip_members(archive)
+                if "plugin.toml" not in archive.namelist():
+                    raise ValueError("plugin zip archive is missing top-level plugin.toml")
+                info = archive.getinfo("plugin.toml")
+                if info.file_size > _MAX_MANIFEST_BYTES:
+                    raise ValueError("plugin.toml exceeds maximum manifest size")
+                raw = tomllib.loads(archive.read("plugin.toml").decode("utf-8"))
+                manifest, entrypoint = _validate_manifest_toml(raw, source=source)
+        except Exception as exc:
+            rec = PluginRecord(
+                plugin_id=f"zip:{zip_path.stem}",
+                manifest=None,
+                state="failed",
+                source=source,
+                error=str(exc),
+            )
+            self._record_status(rec)
+            return rec
+
+        return self._load_one_core(
+            lambda zp=zip_path, ep=entrypoint: _load_entrypoint_from_zip(zp, ep),
+            source=source,
+            fallback_id=manifest.plugin_id,
+            pre_manifest=manifest,
+            disabled_ids=disabled,
+        )
+
+    def load_ui(self, window: Any) -> tuple[PluginRecord, ...]:
+        """Invoke optional ``register_ui(ctx)`` on every core-loaded plugin with failure isolation."""
+        updated: list[PluginRecord] = []
+        for pid in list(self._record_order):
+            plugin = self._loaded_instances.get(pid)
+            rec = self._records.get(pid)
+            if plugin is None or rec is None or rec.state != "loaded":
+                continue
+            register_ui = getattr(plugin, "register_ui", None)
+            if not callable(register_ui):
+                continue
+            ui_own = _ScopedOwnership()
+            ui_ctx = UiPluginContext(self, pid, window, ui_own)
+            try:
+                register_ui(ui_ctx)
+            except Exception as exc:
+                ui_own.rollback()
+                new_rec = PluginRecord(
+                    plugin_id=rec.plugin_id,
+                    manifest=rec.manifest,
+                    state=rec.state,
+                    source=rec.source,
+                    error=rec.error,
+                    ui_loaded=False,
+                    ui_error=str(exc),
+                    owned_capabilities=rec.owned_capabilities,
+                )
+                self._record_status(new_rec)
+                updated.append(new_rec)
+                continue
+
+            self._ui_ownership[pid] = ui_own
+            merged_caps = dict(rec.owned_capabilities)
+            for kind, keys in ui_own.summary().items():
+                prev = list(merged_caps.get(kind, ()))
+                for k in keys:
+                    if k not in prev:
+                        prev.append(k)
+                merged_caps[kind] = tuple(prev)
+            new_rec = PluginRecord(
+                plugin_id=rec.plugin_id,
+                manifest=rec.manifest,
+                state=rec.state,
+                source=rec.source,
+                error=rec.error,
+                ui_loaded=True,
+                ui_error="",
+                owned_capabilities=merged_caps,
+            )
+            self._record_status(new_rec)
+            updated.append(new_rec)
+        return tuple(updated)
+
+    def unload_plugin(self, plugin_id: str) -> bool:
+        """Unregister all UI and core capabilities owned by ``plugin_id``."""
+        pid = plugin_id.strip().lower()
+        if pid not in self._loaded_instances:
+            return False
+        ui_own = self._ui_ownership.pop(pid, None)
+        if ui_own is not None:
+            ui_own.rollback()
+        core_own = self._core_ownership.pop(pid, None)
+        if core_own is not None:
+            core_own.rollback()
+        self._loaded_instances.pop(pid, None)
+        rec = self._records.get(pid)
+        if rec is not None:
+            self._record_status(
+                PluginRecord(
+                    plugin_id=rec.plugin_id,
+                    manifest=rec.manifest,
+                    state="disabled",
+                    source=rec.source,
+                    owned_capabilities={},
+                )
+            )
+        return True
+
+    def statuses(self) -> tuple[PluginRecord, ...]:
+        return tuple(self._records[k] for k in self._record_order if k in self._records)
+
+    def status(self, plugin_id: str) -> PluginRecord | None:
+        return self._records.get(plugin_id.strip().lower())
+
+    def loaded_plugin_ids(self) -> tuple[str, ...]:
+        return tuple(
+            pid
+            for pid in self._record_order
+            if pid in self._loaded_instances
+            and self._records.get(pid) is not None
+            and self._records[pid].state == "loaded"
+        )
+
+    def get_plugin(self, plugin_id: str) -> Any | None:
+        return self._loaded_instances.get(plugin_id.strip().lower())
+
+
+__all__ = [
+    "PluginContext",
+    "PluginHost",
+    "PluginRecord",
+    "PluginState",
+    "UiPluginContext",
+]

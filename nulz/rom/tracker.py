@@ -146,7 +146,7 @@ def convert_axis_live_value(
     return value, base_u
 
 
-def _infer_axis_binding(axis, scaling=None) -> tuple[str | None, float]:
+def _infer_axis_binding(axis, scaling=None, *, axis_bindings=None) -> tuple[str | None, float]:
     """Resolve an axis's telemetry channel and scale factor into base definition breakpoint units."""
     if axis is None:
         return None, 1.0
@@ -155,14 +155,12 @@ def _infer_axis_binding(axis, scaling=None) -> tuple[str | None, float]:
     logparam = getattr(axis, "logparam", None)
     if logparam and str(logparam).strip():
         return str(logparam).strip(), 1.0
-    base_scaling = getattr(axis, "scaling", None)
-    eff_scaling = base_scaling if base_scaling is not None else scaling
-    base_units = (eff_scaling.units if eff_scaling is not None else "").lower()
-    if "qh0 flow quantity" in base_units:
-        return ("alpha_n_flow", 100.0 / 256.0) if "%" in base_units else ("alpha_n_flow", 1.0)
-    if "qh0 flow potential" in base_units:
-        return ("request_flow", 100.0 / 65536.0) if "%" in base_units else ("request_flow", 1.0)
-    return None, 1.0
+    registry = axis_bindings
+    if registry is None:
+        from tools.can_dashboard.plugins import default_plugin_host
+
+        registry = default_plugin_host().axis_bindings
+    return registry.resolve(axis, scaling)
 
 
 @dataclass
@@ -238,6 +236,7 @@ class RomLiveTracker:
         hit_mode: HitMode = "cadence",
         hit_interval_s: float = 0.05,
         default_overlay_channel: str | None = "knock_timing_state",
+        axis_bindings=None,
     ) -> None:
         self._session: RomSession | None = None
         self._trail_length = max(1, int(trail_length))
@@ -245,6 +244,7 @@ class RomLiveTracker:
         self._hit_mode: HitMode = hit_mode
         self._hit_interval_s = max(0.0, float(hit_interval_s))
         self._default_overlay_channel = default_overlay_channel
+        self._axis_bindings = axis_bindings
         self._bindings: dict[str, MapAxisBinding] = {}
         self._custom_x_bindings: set[str] = set()
         self._custom_y_bindings: set[str] = set()
@@ -283,10 +283,16 @@ class RomLiveTracker:
             if not (tbl.is_3d or tbl.is_2d):
                 continue
             x_ch, x_scale = _infer_axis_binding(
-                tbl.x_axis, session.active_axis_scaling(tbl.id, "x")
+                tbl.x_axis,
+                session.active_axis_scaling(tbl.id, "x"),
+                axis_bindings=self._axis_bindings,
             )
             y_ch, y_scale = (
-                _infer_axis_binding(tbl.y_axis, session.active_axis_scaling(tbl.id, "y"))
+                _infer_axis_binding(
+                    tbl.y_axis,
+                    session.active_axis_scaling(tbl.id, "y"),
+                    axis_bindings=self._axis_bindings,
+                )
                 if tbl.is_3d
                 else (None, 1.0)
             )
@@ -338,11 +344,15 @@ class RomLiveTracker:
             return None, 1.0
         if axis == "x":
             return _infer_axis_binding(
-                tbl.x_axis, self._session.active_axis_scaling(tbl.id, "x")
+                tbl.x_axis,
+                self._session.active_axis_scaling(tbl.id, "x"),
+                axis_bindings=self._axis_bindings,
             )
         if tbl.is_3d:
             return _infer_axis_binding(
-                tbl.y_axis, self._session.active_axis_scaling(tbl.id, "y")
+                tbl.y_axis,
+                self._session.active_axis_scaling(tbl.id, "y"),
+                axis_bindings=self._axis_bindings,
             )
         return None, 1.0
 
@@ -465,13 +475,17 @@ class RomLiveTracker:
                 x_ch, x_scale = cur.x_channel, cur.x_scale
             else:
                 x_ch, x_scale = _infer_axis_binding(
-                    tbl.x_axis, self._session.active_axis_scaling(tbl.id, "x")
+                    tbl.x_axis,
+                    self._session.active_axis_scaling(tbl.id, "x"),
+                    axis_bindings=self._axis_bindings,
                 )
             if tbl.id in self._custom_y_bindings and cur is not None:
                 y_ch, y_scale = cur.y_channel, cur.y_scale
             elif tbl.is_3d:
                 y_ch, y_scale = _infer_axis_binding(
-                    tbl.y_axis, self._session.active_axis_scaling(tbl.id, "y")
+                    tbl.y_axis,
+                    self._session.active_axis_scaling(tbl.id, "y"),
+                    axis_bindings=self._axis_bindings,
                 )
             else:
                 y_ch, y_scale = None, 1.0

@@ -1068,6 +1068,9 @@ class LogFormatRegistry:
             raise ValueError("LogFormatProvider.format_id cannot be empty")
         self._providers[fid] = provider
 
+    def unregister(self, format_id: str) -> None:
+        self._providers.pop(format_id.strip().lower(), None)
+
     def get(self, format_id: str) -> LogFormatProvider:
         key = format_id.strip().lower()
         if key not in self._providers:
@@ -1095,30 +1098,9 @@ class LogFormatRegistry:
 
 
 def default_log_format_registry() -> LogFormatRegistry:
+    from tools.can_dashboard.formats.providers import builtin_log_format_providers
+
     reg = LogFormatRegistry()
-    reg.register(
-        _BuiltinReplayProvider(
-            format_id="mlg",
-            display_name="MegaLogViewer Binary (.mlg)",
-            extensions=(".mlg",),
-            supports_record=True,
-        )
-    )
-    reg.register(
-        _BuiltinReplayProvider(
-            format_id="trc",
-            display_name="PEAK CAN Trace 1.1 (.trc)",
-            extensions=(".trc",),
-            supports_record=True,
-        )
-    )
-    reg.register(CsvLogProvider())
-    reg.register(
-        _BuiltinReplayProvider(
-            format_id="candump",
-            display_name="SocketCAN candump (.log)",
-            extensions=(".log",),
-            supports_record=False,
-        )
-    )
+    for provider in builtin_log_format_providers():
+        reg.register(provider)
     return reg

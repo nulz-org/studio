@@ -496,6 +496,9 @@ class ProtocolRegistry:
             raise ValueError("ProtocolProvider.protocol_id cannot be empty")
         self._providers[pid] = provider
 
+    def unregister(self, protocol_id: str) -> None:
+        self._providers.pop(protocol_id.strip().lower(), None)
+
     def get(self, protocol_id: str) -> ProtocolProvider:
         key = protocol_id.strip().lower()
         if key not in self._providers:

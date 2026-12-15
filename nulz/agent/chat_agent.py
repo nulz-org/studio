@@ -1241,7 +1241,10 @@ class ChatAgent:
             endpoints = self._build_mcp_endpoints(grant.token, read_only=read_only)
             known_tools = self.server.all_tool_names()
             extra_names = [ep.name for ep in endpoints if ep.name != "vq_dashboard"]
-            sys_prompt = build_system_prompt(extra_servers=extra_names)
+            sys_prompt = build_system_prompt(
+                extra_servers=extra_names,
+                prompt_fragments=self.server.system_prompt_fragments(),
+            )
             ctx_block = build_dynamic_context_snapshot(
                 self.bridge,
                 attachments=attachments,
@@ -1413,7 +1416,10 @@ class ChatAgent:
             deactivate = grant.activate(read_only=True)
             endpoints = self._build_mcp_endpoints(grant.token, read_only=True)
             extra_names = [ep.name for ep in endpoints if ep.name != "vq_dashboard"]
-            sys_prompt = build_system_prompt(extra_servers=extra_names)
+            sys_prompt = build_system_prompt(
+                extra_servers=extra_names,
+                prompt_fragments=self.server.system_prompt_fragments(),
+            )
             res = engine.compact(
                 cfg,
                 thread_id=meta.thread_id,

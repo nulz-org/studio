@@ -13,6 +13,7 @@ from typing import Any, Callable, Literal
 
 WidgetCategory = Literal["telemetry", "calibration", "custom"]
 DockSide = Literal["left", "right", "bottom"]
+ToolBarLocation = Literal["topbar", "tabbar"]
 
 
 @dataclass(frozen=True)
@@ -230,6 +231,17 @@ class MenuRegistry:
             existing_ids.add(item.item_id)
             self._items[menu_id].append(item)
 
+    def unregister_item(self, menu_id: str, item_id: str) -> None:
+        items = self._items.get(menu_id)
+        if items is None:
+            return
+        self._items[menu_id] = [item for item in items if item.item_id != item_id]
+        if not self._items[menu_id]:
+            self._items.pop(menu_id, None)
+            self._titles.pop(menu_id, None)
+            self._orders.pop(menu_id, None)
+            self._parents.pop(menu_id, None)
+
     def items_for(self, menu_id: str) -> tuple[MenuItemSpec, ...]:
         items = self._items.get(menu_id, ())
         return tuple(sorted(items, key=lambda item: (item.order, item.item_id)))
@@ -392,3 +404,133 @@ def default_widget_registry() -> WidgetRegistry:
 def default_dock_registry() -> DockRegistry:
     """Return a fresh registry populated with the built-in workbench docks."""
     return DockRegistry(BUILTIN_DOCK_SPECS)
+
+
+@dataclass(frozen=True)
+class ToolBarItemSpec:
+    """Declarative toolbar or tab-bar action button contributed by a plugin."""
+
+    item_id: str
+    label: str
+    location: ToolBarLocation = "tabbar"
+    tooltip: str = ""
+    order: int = 100
+    prepend: bool = False
+    factory: Callable[..., Any] | None = None
+
+
+class ToolBarRegistry:
+    """Ordered registry of plugin-contributed toolbar and tab-bar items."""
+
+    def __init__(self, specs: tuple[ToolBarItemSpec, ...] = ()) -> None:
+        self._specs: dict[str, ToolBarItemSpec] = {}
+        for spec in specs:
+            self.register(spec)
+
+    def register(self, spec: ToolBarItemSpec, *, replace: bool = False) -> None:
+        if not isinstance(spec.item_id, str) or not spec.item_id.strip():
+            raise ValueError("toolbar item_id must be a non-empty string")
+        if spec.item_id in self._specs and not replace:
+            raise ValueError(f"toolbar item {spec.item_id!r} is already registered")
+        self._specs[spec.item_id] = spec
+
+    def unregister(self, item_id: str) -> None:
+        self._specs.pop(item_id, None)
+
+    def get(self, item_id: str) -> ToolBarItemSpec | None:
+        return self._specs.get(item_id)
+
+    def has(self, item_id: str) -> bool:
+        return item_id in self._specs
+
+    def all(self, location: ToolBarLocation | None = None) -> tuple[ToolBarItemSpec, ...]:
+        items = [
+            spec
+            for spec in self._specs.values()
+            if location is None or spec.location == location
+        ]
+        items.sort(key=lambda item: (item.order, item.item_id))
+        return tuple(items)
+
+
+@dataclass(frozen=True)
+class StatusPillSpec:
+    """Declarative top-bar status pill contributed by a plugin."""
+
+    pill_id: str
+    label: str
+    tooltip: str = ""
+    order: int = 100
+    factory: Callable[..., Any] | None = None
+
+
+class StatusPillRegistry:
+    """Ordered registry of plugin-contributed top-bar status pills."""
+
+    def __init__(self, specs: tuple[StatusPillSpec, ...] = ()) -> None:
+        self._specs: dict[str, StatusPillSpec] = {}
+        for spec in specs:
+            self.register(spec)
+
+    def register(self, spec: StatusPillSpec, *, replace: bool = False) -> None:
+        if not isinstance(spec.pill_id, str) or not spec.pill_id.strip():
+            raise ValueError("status pill_id must be a non-empty string")
+        if spec.pill_id in self._specs and not replace:
+            raise ValueError(f"status pill {spec.pill_id!r} is already registered")
+        self._specs[spec.pill_id] = spec
+
+    def unregister(self, pill_id: str) -> None:
+        self._specs.pop(pill_id, None)
+
+    def get(self, pill_id: str) -> StatusPillSpec | None:
+        return self._specs.get(pill_id)
+
+    def has(self, pill_id: str) -> bool:
+        return pill_id in self._specs
+
+    def all(self) -> tuple[StatusPillSpec, ...]:
+        return tuple(
+            sorted(self._specs.values(), key=lambda item: (item.order, item.pill_id))
+        )
+
+
+@dataclass(frozen=True)
+class SettingsSectionSpec:
+    """Declarative tab or section contributed to SettingsDialog by a plugin."""
+
+    section_id: str
+    title: str
+    order: int = 100
+    factory: Callable[..., Any] | None = None
+
+
+class SettingsSectionRegistry:
+    """Ordered registry of plugin-contributed Settings dialog sections."""
+
+    def __init__(self, specs: tuple[SettingsSectionSpec, ...] = ()) -> None:
+        self._specs: dict[str, SettingsSectionSpec] = {}
+        for spec in specs:
+            self.register(spec)
+
+    def register(self, spec: SettingsSectionSpec, *, replace: bool = False) -> None:
+        if not isinstance(spec.section_id, str) or not spec.section_id.strip():
+            raise ValueError("settings section_id must be a non-empty string")
+        if spec.section_id in self._specs and not replace:
+            raise ValueError(
+                f"settings section {spec.section_id!r} is already registered"
+            )
+        self._specs[spec.section_id] = spec
+
+    def unregister(self, section_id: str) -> None:
+        self._specs.pop(section_id, None)
+
+    def get(self, section_id: str) -> SettingsSectionSpec | None:
+        return self._specs.get(section_id)
+
+    def has(self, section_id: str) -> bool:
+        return section_id in self._specs
+
+    def all(self) -> tuple[SettingsSectionSpec, ...]:
+        return tuple(
+            sorted(self._specs.values(), key=lambda item: (item.order, item.section_id))
+        )

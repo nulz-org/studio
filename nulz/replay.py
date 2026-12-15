@@ -51,7 +51,8 @@ from tools.can_dashboard.model import (
     FrameRecord,
     SnapshotRecord,
 )
-from tools.logs import can_telemetry, can_telemetry_schema, mlvlg, peak_trc_audit
+from tools.can_dashboard.formats import mlvlg, trc as peak_trc_audit
+from tools.logs import can_telemetry, can_telemetry_schema
 
 
 SPEEDS = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0)

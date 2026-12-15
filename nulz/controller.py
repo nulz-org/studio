@@ -185,7 +185,13 @@ class DashboardController(
         on_replay_controls: Callable[[], None] | None = None,
         on_replay_note: Callable[[str], None] | None = None,
         on_settings_error: Callable[[Path | None, str], None] | None = None,
+        plugin_host=None,
     ) -> None:
+        if plugin_host is None:
+            from tools.can_dashboard.plugins import create_plugin_host
+
+            plugin_host = create_plugin_host()
+        self.plugin_host = plugin_host
         self.tick_divisor = tick_divisor
         self.schema = schema
         self.watch_catalog_path = watch_catalog
@@ -283,7 +289,8 @@ class DashboardController(
         self._last_raw_status_at: float = 0.0
         self.autostart_desired = False
         self.demo_source = False
-        self.transport_registry: TransportRegistry = default_transport_registry()
+        self.transport_registry: TransportRegistry = self.plugin_host.transports
+        self.log_format_registry = self.plugin_host.log_formats
         self.transport_provider: str = "python-can"
         self.transport_interface: str = "pcan"
         self.pcan_channel = ""
@@ -302,7 +309,7 @@ class DashboardController(
         self._external_sensor_keys: dict[str, set[str]] = {}
         self._external_channel_defs: dict[str, ExternalChannelDef] = {}
         self._external_sensor_seq = 0
-        self.protocol_registry: ProtocolRegistry = default_protocol_registry()
+        self.protocol_registry: ProtocolRegistry = self.plugin_host.protocols
         self._protocol_sessions: dict[
             str,
             tuple[
@@ -349,7 +356,9 @@ class DashboardController(
         self.virtual_engine: dashboard_virtuals.VirtualEngine | None = None
         self.history = TimeSeriesBuffer()
         self._live_time_origin: float | None = None
-        self._live_event_detector = EventDetector()
+        self._live_event_detector = EventDetector(
+            rule_registry=self.plugin_host.event_rules
+        )
         self.live_events: list[EventRecord] = []
         self._live_manual_markers: list[EventRecord] = []
         self._live_marker_renames: dict[str, str] = {}

@@ -10,7 +10,7 @@ from unittest import mock
 
 from tools.can_dashboard import excerpt, model, recording, replay, sources
 from tools.can_dashboard.replay import ReplayError, ReplayPlayer
-from tools.logs import mlvlg, peak_trc_audit
+from tools.can_dashboard.formats import mlvlg, trc as peak_trc_audit
 
 
 PEAK_TRC = """;$FILEVERSION=1.1

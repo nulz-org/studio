@@ -1,7 +1,26 @@
 """Live VQ CAN telemetry dashboard."""
 
-PRODUCT_NAME = "VQ CAN Telemetry"
-PRODUCT_SHORT_NAME = "VQCT"
-PRODUCT_SLUG = "vq-can-telemetry"
-GITHUB_REPO = "irudoy/v"
-__version__ = "14.10.6"
+from tools.can_dashboard.brand import (
+    BUNDLE_IDENTIFIER,
+    GITHUB_REPO,
+    MCP_DASHBOARD_SERVER_NAME,
+    PLUGIN_DIR_NAME,
+    PLUGIN_ENTRYPOINT_GROUP,
+    PRODUCT_NAME,
+    PRODUCT_SHORT_NAME,
+    PRODUCT_SLUG,
+)
+
+__version__ = "14.11.0"
+
+__all__ = [
+    "BUNDLE_IDENTIFIER",
+    "GITHUB_REPO",
+    "MCP_DASHBOARD_SERVER_NAME",
+    "PLUGIN_DIR_NAME",
+    "PLUGIN_ENTRYPOINT_GROUP",
+    "PRODUCT_NAME",
+    "PRODUCT_SHORT_NAME",
+    "PRODUCT_SLUG",
+    "__version__",
+]

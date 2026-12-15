@@ -22,10 +22,6 @@ from tools.can_dashboard.mcp.protocol import (
     is_tool_call_payload,
 )
 from tools.can_dashboard.mcp.read_result import ReadResults
-from tools.can_dashboard.mcp.repo_proxy import (
-    build_optional_repo_servers,
-    detect_repo_root,
-)
 from tools.can_dashboard.mcp.tools_can import register_can_tools
 from tools.can_dashboard.mcp.tools_correlate import register_correlate_tools
 from tools.can_dashboard.mcp.tools_read import register_read_tools
@@ -247,6 +243,7 @@ class DashboardMcpServer:
         write_runtime_file: bool = True,
         extra_agent_servers: dict[str, McpProtocolHandler] | None = None,
         auto_register_repo_proxies: bool = True,
+        mcp_extensions=None,
     ) -> None:
         self.bridge = bridge
         self.auth = auth or AuthStore()
@@ -259,6 +256,17 @@ class DashboardMcpServer:
         register_can_tools(self.registry, self.bridge)
         register_write_tools(self.registry, self.bridge)
         register_correlate_tools(self.registry, self.bridge, self.read_results)
+        if mcp_extensions is None:
+            ctrl = bridge.controller()
+            host = getattr(ctrl, "plugin_host", None)
+            if host is not None:
+                mcp_extensions = host.mcp_extensions
+            else:
+                from tools.can_dashboard.plugins import default_plugin_host
+
+                mcp_extensions = default_plugin_host().mcp_extensions
+        self._mcp_extensions = mcp_extensions
+        self._mcp_extensions.register_all_tools(self.registry, self.bridge)
         self.protocol = McpProtocolHandler(self.registry)
         self._auto_register_repo_proxies = bool(auto_register_repo_proxies)
         self._extra_servers: dict[str, McpProtocolHandler] = {}
@@ -279,12 +287,7 @@ class DashboardMcpServer:
         for old_name in self._repo_proxy_names:
             self._extra_servers.pop(old_name, None)
         self._repo_proxy_names.clear()
-        root = detect_repo_root(getattr(agent_cfg, "repo_root", ""))
-        built = build_optional_repo_servers(
-            root,
-            expose_vq_kb=bool(getattr(agent_cfg, "expose_vq_kb", True)),
-            expose_vq_consult=bool(getattr(agent_cfg, "expose_vq_consult", True)),
-        )
+        built = self._mcp_extensions.build_readonly_servers(agent_cfg)
         self._extra_servers.update(built)
         self._repo_proxy_names.update(built.keys())
 
@@ -311,6 +314,10 @@ class DashboardMcpServer:
     def available_extra_servers(self) -> tuple[str, ...]:
         with self._lock:
             return tuple(sorted(self._extra_servers.keys()))
+
+    def system_prompt_fragments(self, agent_cfg: Any | None = None) -> tuple[str, ...]:
+        cfg = agent_cfg if agent_cfg is not None else self.bridge.controller().settings.agent
+        return self._mcp_extensions.system_prompt_fragments(cfg)
 
     def resolve_agent_server(self, name: str) -> McpProtocolHandler | None:
         if name == "dashboard":

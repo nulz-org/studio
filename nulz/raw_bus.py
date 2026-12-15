@@ -489,7 +489,7 @@ def load_raw_frames_from_replay(
     kind: str = getattr(timeline, "kind", "")
     # For PEAK TRC files on disk, read all bus IDs (including non-telemetry IDs).
     if kind == "trc" and path is not None and path.is_file():
-        from tools.logs import peak_trc_audit
+        from tools.can_dashboard.formats import trc as peak_trc_audit
 
         out: list[RawCanFrame] = []
         seq = 1

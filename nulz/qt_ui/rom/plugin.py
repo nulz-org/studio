@@ -121,7 +121,7 @@ class RomWorkbenchPlugin:
         self.pack: RomDefinitionPack | None = None
         self.session_manager = RomSessionManager()
         self._compare_view: TableViewMode = "current"
-        self.tracker = RomLiveTracker()
+        self.tracker = RomLiveTracker(axis_bindings=window.plugin_host.axis_bindings)
         self.tracker.attach_controller(window.controller)
 
         # Register calibration widget specs and Qt factories.

@@ -51,7 +51,8 @@ from tools.can_dashboard import csv_log
 from tools.can_dashboard import events as dashboard_events
 from tools.can_dashboard import virtuals as dashboard_virtuals
 from tools.can_dashboard.replay import ReplayError
-from tools.logs import can_telemetry, mlvlg, peak_trc_audit
+from tools.can_dashboard.formats import mlvlg, trc as peak_trc_audit
+from tools.logs import can_telemetry
 
 
 OLE_AUTOMATION_EPOCH = datetime(1899, 12, 30)

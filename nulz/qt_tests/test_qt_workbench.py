@@ -2210,6 +2210,87 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win.fps_overlay.hide()
                 self.app.processEvents()
                 self.assertFalse(win.tab_bar.scroll_right_btn.isVisible())
+
+                # 5. PluginHost UI registries mount status pills, toolbar buttons, menus, and settings sections.
+                from PySide6.QtWidgets import QLabel as _QLabel
+                from PySide6.QtWidgets import QPushButton as _QPushButton
+
+                from tools.can_dashboard.extensions import (
+                    SettingsSectionSpec,
+                    StatusPillSpec,
+                    ToolBarItemSpec,
+                )
+                from tools.can_dashboard.plugins import (
+                    PluginContext,
+                    PluginManifest,
+                    UiPluginContext,
+                )
+
+                class _QtDemoPlugin:
+                    manifest = PluginManifest(
+                        plugin_id="test.qt_ui_ext",
+                        name="Qt UI Ext",
+                        version="1.0.0",
+                    )
+
+                    def register_core(self, ctx: PluginContext) -> None:
+                        del ctx
+
+                    def register_ui(self, ctx: UiPluginContext) -> None:
+                        ctx.register_status_pill(
+                            StatusPillSpec(
+                                pill_id="test.pill",
+                                label="TEST: OK",
+                                factory=lambda parent: _QPushButton("TEST: OK", parent),
+                            )
+                        )
+                        ctx.register_toolbar_item(
+                            ToolBarItemSpec(
+                                item_id="test.tool",
+                                label="EXT",
+                                location="tabbar",
+                                factory=lambda parent: _QPushButton("EXT", parent),
+                            )
+                        )
+                        ctx.register_settings_section(
+                            SettingsSectionSpec(
+                                section_id="test.section",
+                                title="Plugin Ext",
+                                factory=lambda parent: _QLabel("Plugin settings", parent),
+                            )
+                        )
+                        ctx.register_menu(
+                            MenuContribution(
+                                menu_id="tools",
+                                title="Tools",
+                                items=(MenuItemSpec(item_id="test.menu_item", label="Plugin Action"),),
+                            )
+                        )
+
+                win.plugin_host.register_builtin(_QtDemoPlugin())
+                win.plugin_host.load_core(include_entry_points=False)
+                win.plugin_host.load_ui(win)
+                win.mount_plugin_ui_contributions()
+                self.app.processEvents()
+                self.assertIn("test.pill", win._mounted_plugin_pills)
+                self.assertIn("test.tool", win._mounted_plugin_toolbar_items)
+                self.assertIn("test.menu_item", win._menu_actions)
+                sdlg = SettingsDialog(
+                    theme="dark",
+                    channel="",
+                    can_id=0x6F0,
+                    ack=False,
+                    demo=True,
+                    autostart=False,
+                    record_trc=False,
+                    plugin_sections=win.settings_section_registry.all(),
+                    parent=win,
+                )
+                try:
+                    self.assertIn("test.section", sdlg.plugin_section_widgets)
+                finally:
+                    sdlg.deleteLater()
+                win.plugin_host.unload_plugin("test.qt_ui_ext")
             finally:
                 win.shutdown()
                 win.deleteLater()

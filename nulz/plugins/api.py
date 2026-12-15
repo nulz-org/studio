@@ -1,0 +1,730 @@
+"""Toolkit-free public Plugin API contracts, registries, and API version helpers.
+
+All core workbench extension points live here so built-in and external plugins
+can register transports, protocols, ROM formats, checksums, log formats,
+diagnostics, presets, event rules, scaled-axis tracker bindings, MCP extensions,
+and future flash/live-tuning backends without importing PySide6.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+import ast
+from dataclasses import dataclass, field
+import math
+import operator
+import re
+from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
+
+from tools.can_dashboard.csv_log import LogFormatProvider, LogFormatRegistry
+from tools.can_dashboard.diagnostics import DiagnosticsProvider
+from tools.can_dashboard.events import EventRecord
+from tools.can_dashboard.protocols.base import ProtocolProvider, ProtocolRegistry
+from tools.can_dashboard.rom.checksums import ChecksumProvider, ChecksumRegistry
+from tools.can_dashboard.rom.providers import RomFormatProvider, RomFormatRegistry
+from tools.can_dashboard.transport.base import TransportProvider, TransportRegistry
+from tools.can_dashboard.virtuals import VirtualParam
+from tools.can_dashboard.workspace import SessionPreset
+
+PLUGIN_API_VERSION = "1.0"
+
+_API_VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+_PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+_SAFE_BINOPS: dict[type[ast.operator], Callable[[float, float], float]] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+}
+_SAFE_UNARYOPS: dict[type[ast.unaryop], Callable[[float], float]] = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
+def parse_api_version(raw: str) -> tuple[int, int]:
+    """Parse a strict ``major.minor`` Plugin API version string."""
+    if not isinstance(raw, str):
+        raise ValueError(f"api_version must be a string, got {type(raw).__name__}")
+    cleaned = raw.strip()
+    match = _API_VERSION_RE.fullmatch(cleaned)
+    if match is None:
+        raise ValueError(f"invalid Plugin API version: {raw!r}")
+    return int(match.group(1)), int(match.group(2))
+
+
+def is_api_compatible(required: str, host: str = PLUGIN_API_VERSION) -> bool:
+    """Return True when ``required`` is compatible with ``host`` API version."""
+    req_major, req_minor = parse_api_version(required)
+    host_major, host_minor = parse_api_version(host)
+    return req_major == host_major and req_minor <= host_minor
+
+
+def validate_plugin_id(plugin_id: str) -> str:
+    """Validate and normalize a canonical lowercase plugin identifier."""
+    if not isinstance(plugin_id, str):
+        raise ValueError("plugin_id must be a string")
+    cleaned = plugin_id.strip().lower()
+    if not _PLUGIN_ID_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"invalid plugin_id {plugin_id!r}; expected lowercase [a-z0-9][a-z0-9._-]{{0,63}}"
+        )
+    return cleaned
+
+
+@dataclass(frozen=True)
+class PluginManifest:
+    """Declarative metadata describing one workbench plugin."""
+
+    plugin_id: str
+    name: str
+    version: str
+    api_version: str = PLUGIN_API_VERSION
+    description: str = ""
+    author: str = ""
+    capabilities: tuple[str, ...] = ()
+    builtin: bool = False
+    source: str = "builtin"
+
+    def __post_init__(self) -> None:
+        norm_id = validate_plugin_id(self.plugin_id)
+        object.__setattr__(self, "plugin_id", norm_id)
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError(f"plugin {norm_id!r}: name must be a non-empty string")
+        if not isinstance(self.version, str) or not self.version.strip():
+            raise ValueError(f"plugin {norm_id!r}: version must be a non-empty string")
+        parse_api_version(self.api_version)
+
+
+# ---------------------------------------------------------------------------
+# Safe arithmetic expression evaluator for declarative scaled-axis rules
+# ---------------------------------------------------------------------------
+
+
+def evaluate_scale_expression(expr: str, x: float = 1.0) -> float:
+    """Safely evaluate a linear/affine arithmetic expression over optional ``x``.
+
+    Supports numeric constants, ``x``, parentheses, unary ``+/-``, and binary
+    ``+``, ``-``, ``*``, ``/``. Rejects attribute access, calls, and non-finite
+    results.
+    """
+    if not isinstance(expr, str) or not expr.strip():
+        raise ValueError("scale expression must be a non-empty string")
+    x_val = float(x)
+    if not math.isfinite(x_val):
+        raise ValueError("scale expression input x must be finite")
+    try:
+        tree = ast.parse(expr.strip(), mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"invalid scale expression {expr!r}: {exc.msg}") from exc
+
+    def _eval(node: ast.AST) -> float:
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+                raise ValueError(f"unsupported constant {node.value!r} in scale expression")
+            val = float(node.value)
+            if not math.isfinite(val):
+                raise ValueError("non-finite constant in scale expression")
+            return val
+        if isinstance(node, ast.Name):
+            if node.id == "x":
+                return x_val
+            raise ValueError(f"unknown identifier {node.id!r} in scale expression")
+        if isinstance(node, ast.UnaryOp):
+            op = _SAFE_UNARYOPS.get(type(node.op))
+            if op is None:
+                raise ValueError(f"unsupported unary operator in scale expression {expr!r}")
+            return op(_eval(node.operand))
+        if isinstance(node, ast.BinOp):
+            op = _SAFE_BINOPS.get(type(node.op))
+            if op is None:
+                raise ValueError(f"unsupported operator in scale expression {expr!r}")
+            left = _eval(node.left)
+            right = _eval(node.right)
+            if isinstance(node.op, ast.Div) and right == 0.0:
+                raise ValueError(f"division by zero in scale expression {expr!r}")
+            val = op(left, right)
+            if not math.isfinite(val):
+                raise ValueError(f"non-finite result in scale expression {expr!r}")
+            return val
+        raise ValueError(
+            f"unsupported syntax {type(node).__name__} in scale expression {expr!r}"
+        )
+
+    result = _eval(tree)
+    if not math.isfinite(result):
+        raise ValueError(f"non-finite result in scale expression {expr!r}")
+    return result
+
+
+@dataclass(frozen=True)
+class AxisBindingRule:
+    """Declarative scaled-axis live-tracker binding rule.
+
+    Replaces hardcoded vendor unit heuristics (such as QH0 flow rules) with
+    plugin-registered declarative rules evaluated in ascending ``priority``.
+    """
+
+    rule_id: str
+    channel_key: str
+    units_all: tuple[str, ...] = ()
+    units_any: tuple[str, ...] = ()
+    scale_expr: str = "1.0"
+    priority: int = 100
+    match_fn: Callable[[Any, Any], bool] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.rule_id, str) or not self.rule_id.strip():
+            raise ValueError("AxisBindingRule.rule_id must be a non-empty string")
+        if not isinstance(self.channel_key, str) or not self.channel_key.strip():
+            raise ValueError("AxisBindingRule.channel_key must be a non-empty string")
+        # Validate expression eagerly at registration time.
+        evaluate_scale_expression(self.scale_expr, 1.0)
+
+    def matches(self, axis: Any, scaling: Any = None) -> bool:
+        if self.match_fn is not None:
+            return bool(self.match_fn(axis, scaling))
+        base_scaling = getattr(axis, "scaling", None)
+        eff = base_scaling if base_scaling is not None else scaling
+        units = (getattr(eff, "units", "") or "").lower()
+        if not units:
+            return False
+        if self.units_all and not all(tok.lower() in units for tok in self.units_all):
+            return False
+        if self.units_any and not any(tok.lower() in units for tok in self.units_any):
+            return False
+        return bool(self.units_all or self.units_any)
+
+    def scale_factor(self) -> float:
+        return evaluate_scale_expression(self.scale_expr, 1.0)
+
+    def apply(self, raw_value: float) -> float:
+        expr = self.scale_expr.strip()
+        if "x" in expr:
+            return evaluate_scale_expression(expr, raw_value)
+        return float(raw_value) * self.scale_factor()
+
+
+class AxisBindingRegistry:
+    """Priority-ordered registry of declarative ``AxisBindingRule`` entries."""
+
+    def __init__(self, rules: Sequence[AxisBindingRule] = ()) -> None:
+        self._rules: dict[str, AxisBindingRule] = {}
+        for rule in rules:
+            self.register(rule)
+
+    def register(self, rule: AxisBindingRule, *, replace: bool = True) -> None:
+        if rule.rule_id in self._rules and not replace:
+            raise ValueError(f"axis binding rule {rule.rule_id!r} already registered")
+        self._rules[rule.rule_id] = rule
+
+    def unregister(self, rule_id: str) -> None:
+        self._rules.pop(rule_id, None)
+
+    def all(self) -> tuple[AxisBindingRule, ...]:
+        return tuple(
+            sorted(self._rules.values(), key=lambda r: (r.priority, r.rule_id))
+        )
+
+    def resolve(self, axis: Any, scaling: Any = None) -> tuple[str | None, float]:
+        for rule in self.all():
+            if rule.matches(axis, scaling):
+                return rule.channel_key, rule.scale_factor()
+        return None, 1.0
+
+
+# ---------------------------------------------------------------------------
+# EventRuleProvider & EventRuleRegistry
+# ---------------------------------------------------------------------------
+
+
+class EventRule(ABC):
+    """Stateful deterministic transition detector evaluated on every sample."""
+
+    rule_id: str = ""
+    event_kinds: tuple[str, ...] = ()
+
+    @abstractmethod
+    def reset(self) -> None:
+        """Reset internal transition state for a fresh session or timeline."""
+
+    @abstractmethod
+    def observe(self, time_s: float, model: Any) -> tuple[EventRecord, ...]:
+        """Inspect decoded telemetry state at ``time_s`` and return new events."""
+
+
+class EventRuleProvider(ABC):
+    """Factory registering one or more ``EventRule`` detectors."""
+
+    provider_id: str = ""
+    display_name: str = ""
+    event_kinds: tuple[str, ...] = ()
+
+    @abstractmethod
+    def create_rules(self) -> tuple[EventRule, ...]:
+        """Return fresh ``EventRule`` instances for one ``EventDetector``."""
+
+
+class EventRuleRegistry:
+    """Ordered registry of ``EventRuleProvider`` plugins."""
+
+    def __init__(self, providers: Sequence[EventRuleProvider] = ()) -> None:
+        self._providers: dict[str, EventRuleProvider] = {}
+        self._order: list[str] = []
+        for provider in providers:
+            self.register(provider)
+
+    def register(self, provider: EventRuleProvider, *, replace: bool = True) -> None:
+        pid = provider.provider_id.strip().lower()
+        if not pid:
+            raise ValueError("EventRuleProvider.provider_id cannot be empty")
+        if pid in self._providers and not replace:
+            raise ValueError(f"event rule provider {pid!r} already registered")
+        if pid not in self._providers:
+            self._order.append(pid)
+        self._providers[pid] = provider
+
+    def unregister(self, provider_id: str) -> None:
+        key = provider_id.strip().lower()
+        self._providers.pop(key, None)
+        if key in self._order:
+            self._order.remove(key)
+
+    def providers(self) -> tuple[EventRuleProvider, ...]:
+        return tuple(self._providers[pid] for pid in self._order if pid in self._providers)
+
+    def create_rules(self) -> tuple[EventRule, ...]:
+        rules: list[EventRule] = []
+        for provider in self.providers():
+            rules.extend(provider.create_rules())
+        return tuple(rules)
+
+    def event_kinds(self) -> tuple[str, ...]:
+        kinds: list[str] = ["Manual"]
+        for provider in self.providers():
+            for kind in provider.event_kinds:
+                if kind and kind not in kinds:
+                    kinds.append(kind)
+        return tuple(kinds)
+
+
+# ---------------------------------------------------------------------------
+# PresetProvider & PresetRegistry
+# ---------------------------------------------------------------------------
+
+
+class PresetProvider(ABC):
+    """Contributes workspace presets, default virtuals, and channel metadata."""
+
+    provider_id: str = ""
+    display_name: str = ""
+    default_preset_id: str = ""
+
+    def presets(self) -> tuple[SessionPreset, ...]:
+        return ()
+
+    def default_virtuals(self) -> tuple[VirtualParam, ...]:
+        return ()
+
+    def channel_descriptions(self) -> Mapping[str, str]:
+        return {}
+
+    def channel_aliases(self) -> Mapping[str, str]:
+        return {}
+
+
+class PresetRegistry:
+    """Ordered registry of ``PresetProvider`` plugins."""
+
+    def __init__(self, providers: Sequence[PresetProvider] = ()) -> None:
+        self._providers: dict[str, PresetProvider] = {}
+        self._order: list[str] = []
+        for provider in providers:
+            self.register(provider)
+
+    def register(self, provider: PresetProvider, *, replace: bool = True) -> None:
+        pid = provider.provider_id.strip().lower()
+        if not pid:
+            raise ValueError("PresetProvider.provider_id cannot be empty")
+        if pid in self._providers and not replace:
+            raise ValueError(f"preset provider {pid!r} already registered")
+        if pid not in self._providers:
+            self._order.append(pid)
+        self._providers[pid] = provider
+
+    def unregister(self, provider_id: str) -> None:
+        key = provider_id.strip().lower()
+        self._providers.pop(key, None)
+        if key in self._order:
+            self._order.remove(key)
+
+    def providers(self) -> tuple[PresetProvider, ...]:
+        return tuple(self._providers[pid] for pid in self._order if pid in self._providers)
+
+    def all_presets(self) -> tuple[SessionPreset, ...]:
+        seen: set[str] = set()
+        out: list[SessionPreset] = []
+        for provider in self.providers():
+            for preset in provider.presets():
+                if preset.id not in seen:
+                    seen.add(preset.id)
+                    out.append(preset)
+        return tuple(out)
+
+    def get_preset(self, preset_id: str) -> SessionPreset | None:
+        for preset in self.all_presets():
+            if preset.id == preset_id:
+                return preset
+        return None
+
+    def default_preset(self) -> SessionPreset | None:
+        for provider in self.providers():
+            if provider.default_preset_id:
+                found = self.get_preset(provider.default_preset_id)
+                if found is not None:
+                    return found
+        all_items = self.all_presets()
+        return all_items[0] if all_items else None
+
+    def default_virtuals(self) -> tuple[VirtualParam, ...]:
+        seen: set[str] = set()
+        out: list[VirtualParam] = []
+        for provider in self.providers():
+            for vp in provider.default_virtuals():
+                if vp.id not in seen:
+                    seen.add(vp.id)
+                    out.append(vp)
+        return tuple(out)
+
+    def channel_descriptions(self) -> dict[str, str]:
+        merged: dict[str, str] = {}
+        for provider in self.providers():
+            merged.update(provider.channel_descriptions())
+        return merged
+
+    def channel_aliases(self) -> dict[str, str]:
+        merged: dict[str, str] = {}
+        for provider in self.providers():
+            merged.update(provider.channel_aliases())
+        return merged
+
+
+# ---------------------------------------------------------------------------
+# DiagnosticsExtensionProvider & DiagnosticsRegistry
+# ---------------------------------------------------------------------------
+
+
+class DiagnosticsExtensionProvider(ABC):
+    """Contributes protocol-specific DTC descriptions and diagnostic extensions."""
+
+    provider_id: str = ""
+    display_name: str = ""
+
+    def dtc_descriptions(self) -> Mapping[str, str]:
+        return {}
+
+    def create_provider(self, session: Any) -> DiagnosticsProvider | None:
+        del session
+        return None
+
+
+class DiagnosticsRegistry:
+    """Registry of ``DiagnosticsExtensionProvider`` plugins."""
+
+    def __init__(self, providers: Sequence[DiagnosticsExtensionProvider] = ()) -> None:
+        self._providers: dict[str, DiagnosticsExtensionProvider] = {}
+        self._order: list[str] = []
+        for provider in providers:
+            self.register(provider)
+
+    def register(
+        self, provider: DiagnosticsExtensionProvider, *, replace: bool = True
+    ) -> None:
+        pid = provider.provider_id.strip().lower()
+        if not pid:
+            raise ValueError("DiagnosticsExtensionProvider.provider_id cannot be empty")
+        if pid in self._providers and not replace:
+            raise ValueError(f"diagnostics provider {pid!r} already registered")
+        if pid not in self._providers:
+            self._order.append(pid)
+        self._providers[pid] = provider
+
+    def unregister(self, provider_id: str) -> None:
+        key = provider_id.strip().lower()
+        self._providers.pop(key, None)
+        if key in self._order:
+            self._order.remove(key)
+
+    def providers(self) -> tuple[DiagnosticsExtensionProvider, ...]:
+        return tuple(self._providers[pid] for pid in self._order if pid in self._providers)
+
+    def merged_dtc_descriptions(self) -> dict[str, str]:
+        merged: dict[str, str] = {}
+        for provider in self.providers():
+            for code, text in provider.dtc_descriptions().items():
+                if code and text:
+                    merged[str(code).strip().upper()] = str(text).strip()
+        return merged
+
+
+# ---------------------------------------------------------------------------
+# McpExtensionProvider & McpExtensionRegistry
+# ---------------------------------------------------------------------------
+
+
+class McpExtensionProvider(ABC):
+    """Contributes extra MCP tools, read-only proxy servers, and agent prompt fragments."""
+
+    extension_id: str = ""
+    display_name: str = ""
+
+    def register_tools(self, registry: Any, bridge: Any) -> None:
+        """Optionally register additional tools onto the workbench MCP ``ToolRegistry``."""
+        del registry, bridge
+
+    def build_readonly_servers(self, agent_settings: Any) -> Mapping[str, Any]:
+        """Return ``{server_name: McpProtocolHandler}`` for optional read-only proxies."""
+        del agent_settings
+        return {}
+
+    def system_prompt_fragment(self, agent_settings: Any = None) -> str:
+        """Return an optional domain-specific fragment appended to the agent system prompt."""
+        del agent_settings
+        return ""
+
+
+class McpExtensionRegistry:
+    """Ordered registry of ``McpExtensionProvider`` plugins."""
+
+    def __init__(self, providers: Sequence[McpExtensionProvider] = ()) -> None:
+        self._providers: dict[str, McpExtensionProvider] = {}
+        self._order: list[str] = []
+        for provider in providers:
+            self.register(provider)
+
+    def register(self, provider: McpExtensionProvider, *, replace: bool = True) -> None:
+        eid = provider.extension_id.strip().lower()
+        if not eid:
+            raise ValueError("McpExtensionProvider.extension_id cannot be empty")
+        if eid in self._providers and not replace:
+            raise ValueError(f"MCP extension {eid!r} already registered")
+        if eid not in self._providers:
+            self._order.append(eid)
+        self._providers[eid] = provider
+
+    def unregister(self, extension_id: str) -> None:
+        key = extension_id.strip().lower()
+        self._providers.pop(key, None)
+        if key in self._order:
+            self._order.remove(key)
+
+    def providers(self) -> tuple[McpExtensionProvider, ...]:
+        return tuple(self._providers[eid] for eid in self._order if eid in self._providers)
+
+    def register_all_tools(self, registry: Any, bridge: Any) -> None:
+        for provider in self.providers():
+            provider.register_tools(registry, bridge)
+
+    def build_readonly_servers(self, agent_settings: Any) -> dict[str, Any]:
+        merged: dict[str, Any] = {}
+        for provider in self.providers():
+            servers = provider.build_readonly_servers(agent_settings) or {}
+            for name, handler in servers.items():
+                if name and handler is not None:
+                    merged[str(name)] = handler
+        return merged
+
+    def system_prompt_fragments(self, agent_settings: Any = None) -> tuple[str, ...]:
+        out: list[str] = []
+        for provider in self.providers():
+            frag = (provider.system_prompt_fragment(agent_settings) or "").strip()
+            if frag:
+                out.append(frag)
+        return tuple(out)
+
+
+# ---------------------------------------------------------------------------
+# Future extension interface stubs: FlashProvider & LiveTuningProvider
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FlashResult:
+    """Outcome summary returned by a ``FlashProvider`` operation."""
+
+    ok: bool
+    bytes_transferred: int = 0
+    sha256: str = ""
+    detail: str = ""
+
+
+@runtime_checkable
+class FlashProvider(Protocol):
+    """Interface stub for future ECU read/flash/verify plugins."""
+
+    provider_id: str
+    display_name: str
+    supported_ecus: tuple[str, ...]
+
+    def read_rom(self, connection: Any, *, on_progress: Callable[[int, int], None] | None = None) -> bytes:
+        ...
+
+    def write_rom(
+        self,
+        connection: Any,
+        image: bytes,
+        *,
+        confirmed: bool = False,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> FlashResult:
+        ...
+
+    def verify_rom(self, connection: Any, image: bytes) -> FlashResult:
+        ...
+
+
+class FlashRegistry:
+    """Ordered registry of ``FlashProvider`` plugins."""
+
+    def __init__(self, providers: Sequence[FlashProvider] = ()) -> None:
+        self._providers: dict[str, FlashProvider] = {}
+        self._order: list[str] = []
+        for provider in providers:
+            self.register(provider)
+
+    def register(self, provider: FlashProvider, *, replace: bool = True) -> None:
+        pid = provider.provider_id.strip().lower()
+        if not pid:
+            raise ValueError("FlashProvider.provider_id cannot be empty")
+        if pid in self._providers and not replace:
+            raise ValueError(f"flash provider {pid!r} already registered")
+        if pid not in self._providers:
+            self._order.append(pid)
+        self._providers[pid] = provider
+
+    def unregister(self, provider_id: str) -> None:
+        key = provider_id.strip().lower()
+        self._providers.pop(key, None)
+        if key in self._order:
+            self._order.remove(key)
+
+    def get(self, provider_id: str) -> FlashProvider | None:
+        return self._providers.get(provider_id.strip().lower())
+
+    def providers(self) -> tuple[FlashProvider, ...]:
+        return tuple(self._providers[pid] for pid in self._order if pid in self._providers)
+
+
+@runtime_checkable
+class LiveTuningProvider(Protocol):
+    """Interface stub for future real-time RAM calibration / live-tuning plugins."""
+
+    provider_id: str
+    display_name: str
+    supported_ecus: tuple[str, ...]
+    supports_live_ram: bool
+
+    def read_live_table(self, connection: Any, table_id: str) -> bytes:
+        ...
+
+    def write_live_table(
+        self,
+        connection: Any,
+        table_id: str,
+        payload: bytes,
+        *,
+        confirmed: bool = False,
+    ) -> bool:
+        ...
+
+
+class LiveTuningRegistry:
+    """Ordered registry of ``LiveTuningProvider`` plugins."""
+
+    def __init__(self, providers: Sequence[LiveTuningProvider] = ()) -> None:
+        self._providers: dict[str, LiveTuningProvider] = {}
+        self._order: list[str] = []
+        for provider in providers:
+            self.register(provider)
+
+    def register(self, provider: LiveTuningProvider, *, replace: bool = True) -> None:
+        pid = provider.provider_id.strip().lower()
+        if not pid:
+            raise ValueError("LiveTuningProvider.provider_id cannot be empty")
+        if pid in self._providers and not replace:
+            raise ValueError(f"live tuning provider {pid!r} already registered")
+        if pid not in self._providers:
+            self._order.append(pid)
+        self._providers[pid] = provider
+
+    def unregister(self, provider_id: str) -> None:
+        key = provider_id.strip().lower()
+        self._providers.pop(key, None)
+        if key in self._order:
+            self._order.remove(key)
+
+    def get(self, provider_id: str) -> LiveTuningProvider | None:
+        return self._providers.get(provider_id.strip().lower())
+
+    def providers(self) -> tuple[LiveTuningProvider, ...]:
+        return tuple(self._providers[pid] for pid in self._order if pid in self._providers)
+
+
+# ---------------------------------------------------------------------------
+# WorkbenchPlugin protocol
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class WorkbenchPlugin(Protocol):
+    """Top-level plugin contract supporting split core (headless) and UI registration."""
+
+    manifest: PluginManifest
+
+    def register_core(self, ctx: Any) -> None:
+        """Register toolkit-free capabilities on ``PluginContext``."""
+        ...
+
+    # Optional UI entry point (only invoked when a Qt workbench window is active):
+    # def register_ui(self, ctx: UiPluginContext) -> None: ...
+
+
+__all__ = [
+    "AxisBindingRegistry",
+    "AxisBindingRule",
+    "ChecksumProvider",
+    "ChecksumRegistry",
+    "DiagnosticsExtensionProvider",
+    "DiagnosticsProvider",
+    "DiagnosticsRegistry",
+    "EventRule",
+    "EventRuleProvider",
+    "EventRuleRegistry",
+    "FlashProvider",
+    "FlashRegistry",
+    "FlashResult",
+    "LiveTuningProvider",
+    "LiveTuningRegistry",
+    "LogFormatProvider",
+    "LogFormatRegistry",
+    "McpExtensionProvider",
+    "McpExtensionRegistry",
+    "PLUGIN_API_VERSION",
+    "PluginManifest",
+    "PresetProvider",
+    "PresetRegistry",
+    "ProtocolProvider",
+    "ProtocolRegistry",
+    "RomFormatProvider",
+    "RomFormatRegistry",
+    "TransportProvider",
+    "TransportRegistry",
+    "WorkbenchPlugin",
+    "evaluate_scale_expression",
+    "is_api_compatible",
+    "parse_api_version",
+    "validate_plugin_id",
+]

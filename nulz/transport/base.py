@@ -248,6 +248,12 @@ class TransportRegistry:
             self._order.append(pid)
         self._providers[pid] = provider
 
+    def unregister(self, provider_id: str) -> None:
+        key = provider_id.strip().lower()
+        self._providers.pop(key, None)
+        if key in self._order:
+            self._order.remove(key)
+
     def get(self, provider_id: str) -> TransportProvider:
         key = provider_id.strip().lower()
         prov = self._providers.get(key)

@@ -48,6 +48,7 @@ import zipfile
 import zlib
 
 from tools.can_dashboard import (
+    BUNDLE_IDENTIFIER,
     GITHUB_REPO,
     PRODUCT_NAME,
     PRODUCT_SLUG,
@@ -60,7 +61,7 @@ LOG = dashboard_log.logger()
 
 UPDATE_CHANNELS: tuple[str, ...] = ("stable", "prerelease")
 DEFAULT_UPDATE_CHANNEL = "stable"
-DEFAULT_MACOS_BUNDLE_ID = f"com.github.irudoy.vhrev.{PRODUCT_SLUG}"
+DEFAULT_MACOS_BUNDLE_ID = BUNDLE_IDENTIFIER
 
 DEFAULT_API_TIMEOUT = 10.0
 DEFAULT_DOWNLOAD_TIMEOUT = 30.0

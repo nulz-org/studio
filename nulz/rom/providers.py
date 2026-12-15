@@ -102,6 +102,9 @@ class RomFormatRegistry:
                 return
         self._providers.append(provider)
 
+    def unregister(self, format_id: str) -> None:
+        self._providers = [p for p in self._providers if p.format_id != format_id]
+
     def providers(self) -> tuple[RomFormatProvider, ...]:
         return tuple(self._providers)
 

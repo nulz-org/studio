@@ -891,87 +891,33 @@ def merge_events(
 
 
 class EventDetector:
-    """Deterministic detector for Knock, MAP, and Launch Control transitions."""
+    """Protocol-agnostic detector executing plugin-registered ``EventRule`` instances."""
 
-    def __init__(self) -> None:
-        self._knock_active: bool | None = None
-        self._selected_map: int | None = None
-        self._launch_phase: str | None = None
+    def __init__(self, *, rules: Sequence | None = None, rule_registry=None) -> None:
+        if rules is not None:
+            self._rules = tuple(rules)
+        elif rule_registry is not None:
+            self._rules = tuple(rule_registry.create_rules())
+        else:
+            from tools.can_dashboard.plugins import default_plugin_host
+
+            self._rules = tuple(default_plugin_host().event_rules.create_rules())
+
+    @property
+    def rules(self) -> tuple:
+        return self._rules
 
     def reset(self) -> None:
-        self._knock_active = None
-        self._selected_map = None
-        self._launch_phase = None
+        for rule in self._rules:
+            rule.reset()
 
     def observe(self, time_s: float, model) -> tuple[EventRecord, ...]:
         """Inspect current decoded model state at ``time_s`` and return new events."""
         if not math.isfinite(time_s) or time_s < 0.0 or not hasattr(model, "value"):
             return ()
         produced: list[EventRecord] = []
-
-        # 1. Knock retard / knock exceedance transition.
-        knock_count = model.value("knock_count_latched")
-        knock_timing = model.value("knock_timing_state")
-        has_knock_signal = (
-            isinstance(knock_count, (int, float)) and math.isfinite(knock_count)
-        ) or (
-            isinstance(knock_timing, (int, float)) and math.isfinite(knock_timing)
-        )
-        if has_knock_signal:
-            active = (
-                isinstance(knock_count, (int, float))
-                and math.isfinite(knock_count)
-                and knock_count > 0
-            ) or (
-                isinstance(knock_timing, (int, float))
-                and math.isfinite(knock_timing)
-                and knock_timing < -KNOCK_RETARD_THRESHOLD_DEG
-            )
-            if self._knock_active is None:
-                self._knock_active = active
-            elif active != self._knock_active:
-                self._knock_active = active
-                produced.append(
-                    EventRecord(
-                        time=time_s,
-                        kind="Knock",
-                        label="Knock retard begins" if active else "Knock retard ends",
-                        source="auto",
-                    )
-                )
-
-        # 2. Selected map change.
-        selected_map = getattr(model, "selected_map", None)
-        if isinstance(selected_map, int):
-            if self._selected_map is None:
-                self._selected_map = selected_map
-            elif selected_map != self._selected_map:
-                previous = self._selected_map
-                self._selected_map = selected_map
-                produced.append(
-                    EventRecord(
-                        time=time_s,
-                        kind="MAP",
-                        label=f"MAP {previous} to MAP {selected_map}",
-                        source="auto",
-                    )
-                )
-
-        # 3. Launch Control phase change (IDLE / ACTIVE / COOLDOWN).
-        phase = model.value("rolling_launch_phase")
-        if isinstance(phase, str) and phase:
-            normalized = phase.strip().upper()
-            if self._launch_phase is None:
-                self._launch_phase = normalized
-            elif normalized != self._launch_phase:
-                self._launch_phase = normalized
-                produced.append(
-                    EventRecord(
-                        time=time_s,
-                        kind="Launch Control",
-                        label=f"Launch Control {normalized.lower()}",
-                        source="auto",
-                    )
-                )
-
+        for rule in self._rules:
+            events = rule.observe(time_s, model)
+            if events:
+                produced.extend(events)
         return tuple(produced)

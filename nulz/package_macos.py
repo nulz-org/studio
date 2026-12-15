@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.can_dashboard import PRODUCT_NAME, PRODUCT_SLUG, __version__
+from tools.can_dashboard import BUNDLE_IDENTIFIER, PRODUCT_NAME, PRODUCT_SLUG, __version__
 from tools.can_dashboard.package_locks import (
     MACOSX_DEPLOYMENT_TARGET,
     TARGET_BY_NAME,
@@ -35,7 +35,6 @@ from tools.version_index import python_version, requirement_pin
 
 APP_NAME = PRODUCT_NAME
 APP_BUNDLE_NAME = f"{APP_NAME}.app"
-BUNDLE_IDENTIFIER = f"com.github.irudoy.vhrev.{PRODUCT_SLUG}"
 TARGET_ARCHITECTURE = "arm64"
 LOCK_TARGET = TARGET_BY_NAME["macos-build"]
 BUILD_REQUIREMENTS = LOCK_TARGET.requirements

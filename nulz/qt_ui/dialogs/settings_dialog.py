@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Any, Callable, Sequence
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -244,6 +244,7 @@ class SettingsDialog(QDialog):
         on_check_updates: Callable[[], None] | None = None,
         on_preview_theme: Callable[[str], None] | None = None,
         on_preview_appearance: Callable[[str, float], None] | None = None,
+        plugin_sections: Sequence[Any] = (),
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -518,6 +519,19 @@ class SettingsDialog(QDialog):
         self._sync_skipped_version_ui()
         upd_layout.addStretch(1)
         self.tabs.addTab(upd_tab, "Updates")
+
+        self.plugin_section_widgets: dict[str, QWidget] = {}
+        for section in plugin_sections:
+            factory = getattr(section, "factory", None)
+            if not callable(factory):
+                continue
+            try:
+                widget = factory(self.tabs)
+            except Exception:
+                continue
+            if isinstance(widget, QWidget):
+                self.tabs.addTab(widget, str(getattr(section, "title", section.section_id)))
+                self.plugin_section_widgets[str(section.section_id)] = widget
 
         self.error_label = QLabel("")
         self.error_label.setProperty("role", "error")
