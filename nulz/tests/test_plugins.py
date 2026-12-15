@@ -937,6 +937,72 @@ class PluginHostTests(unittest.TestCase):
             self.assertEqual(bad_st.state, "failed")
             self.assertIn("invalid attribute", bad_st.error.lower())
 
+    def test_round3_review_invariants_ast_linearity_sanitized_mod_name_and_origin_dups(self) -> None:
+        from tools.can_dashboard.plugins import AxisBindingRule, PluginHost
+
+        # 1. Structural AST linearity rejects higher-degree polynomials even if f(0)=0, f(1)=3, f(2)=6.
+        cubic = AxisBindingRule(
+            rule_id="test.cubic",
+            channel_key="load",
+            units_all=("load",),
+            scale_expr="x * (x - 1) * (x - 2) + 3 * x",
+        )
+        self.assertAlmostEqual(cubic.apply(3.0), 15.0)
+        with self.assertRaises(ValueError):
+            cubic.scale_factor()
+
+        lin = AxisBindingRule(
+            rule_id="test.linear",
+            channel_key="load",
+            units_all=("load",),
+            scale_expr="x * 2.5",
+        )
+        self.assertAlmostEqual(lin.scale_factor(), 2.5)
+        self.assertAlmostEqual(lin.apply(4.0), 10.0)
+
+        # 2. Dotted/hyphenated package dir name sanitizes mod_name so relative imports succeed;
+        #    same filename across two plugin_dirs with duplicate plugin_id still fails cleanly.
+        with tempfile.TemporaryDirectory() as td:
+            dir_a = Path(td) / "dir_a"
+            dir_b = Path(td) / "dir_b"
+            dotted_pkg = dir_a / "my-dotted.pkg"
+            dotted_pkg.mkdir(parents=True)
+            (dotted_pkg / "sub.py").write_text('RULE_ID = "ext.dotted.rule"\n', encoding="utf-8")
+            (dotted_pkg / "__init__.py").write_text(
+                "from . import sub\n"
+                "from tools.can_dashboard.plugins import AxisBindingRule, PluginManifest\n"
+                "class _P:\n"
+                "    manifest = PluginManifest(plugin_id='ext.dotted_name', name='Dotted', version='1.0.0')\n"
+                "    def register_core(self, ctx):\n"
+                "        ctx.register_axis_binding(AxisBindingRule(rule_id=sub.RULE_ID, channel_key='rpm', units_all=('rpm',)))\n"
+                "PLUGIN = _P()\n",
+                encoding="utf-8",
+            )
+
+            same_src = (
+                "from tools.can_dashboard.plugins import PluginManifest\n"
+                "class _P:\n"
+                "    manifest = PluginManifest(plugin_id='ext.same_file', name='Same', version='1.0.0')\n"
+                "    def register_core(self, ctx):\n"
+                "        pass\n"
+                "PLUGIN = _P()\n"
+            )
+            (dir_a / "same.py").write_text(same_src, encoding="utf-8")
+            dir_b.mkdir(parents=True)
+            (dir_b / "same.py").write_text(same_src, encoding="utf-8")
+
+            host = PluginHost()
+            host.load_core(include_entry_points=False, plugin_dirs=(dir_a,))
+            self.assertEqual(set(host.loaded_plugin_ids()), {"ext.dotted_name", "ext.same_file"})
+            # Re-discovering dir_a is idempotent (zero failures).
+            host.load_core(include_entry_points=False, plugin_dirs=(dir_a,))
+            self.assertEqual([r for r in host.statuses() if r.state == "failed"], [])
+            # Discovering dir_b/same.py with same filename and plugin_id from a different path fails as duplicate.
+            host.load_core(include_entry_points=False, plugin_dirs=(dir_b,))
+            dups = [r for r in host.statuses() if r.state == "failed"]
+            self.assertEqual(len(dups), 1)
+            self.assertIn("duplicate plugin_id", dups[0].error)
+
 
 if __name__ == "__main__":
     unittest.main()

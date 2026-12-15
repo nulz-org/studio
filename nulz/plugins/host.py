@@ -8,6 +8,7 @@ import importlib
 import importlib.metadata
 import importlib.util
 from pathlib import Path
+import re
 import stat
 import sys
 import tomllib
@@ -350,8 +351,9 @@ def _validate_zip_members(archive: zipfile.ZipFile) -> None:
 
 
 def _unique_mod_name(prefix: str, key: str) -> str:
+    safe_prefix = re.sub(r"[^A-Za-z0-9_]", "_", prefix).strip("_")[:32] or "mod"
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
-    return f"_vq_plugin_{prefix}_{digest}"
+    return f"_vq_plugin_{safe_prefix}_{digest}"
 
 
 def _load_py_file(path: Path) -> Any:
@@ -360,11 +362,12 @@ def _load_py_file(path: Path) -> Any:
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load Python module from {path}")
     module = importlib.util.module_from_spec(spec)
+    saved = [(mod_name, sys.modules.get(mod_name), mod_name in sys.modules)]
     sys.modules[mod_name] = module
     try:
         spec.loader.exec_module(module)
     except BaseException:
-        sys.modules.pop(mod_name, None)
+        _restore_sys_modules(saved)
         raise
     return module
 
@@ -593,6 +596,7 @@ class PluginHost:
         self._records: dict[str, PluginRecord] = {}
         self._record_order: list[str] = []
         self._loaded_instances: dict[str, Any] = {}
+        self._loaded_origins: dict[str, str] = {}
         self._core_ownership: dict[str, _ScopedOwnership] = {}
         self._ui_ownership: dict[str, _ScopedOwnership] = {}
 
@@ -615,6 +619,7 @@ class PluginHost:
         pre_manifest: PluginManifest | None = None,
         disabled_ids: frozenset[str] = frozenset(),
         allow_same_source_idempotent: bool = True,
+        origin: str | None = None,
     ) -> PluginRecord:
         if pre_manifest is not None:
             pid = pre_manifest.plugin_id
@@ -688,9 +693,14 @@ class PluginHost:
             self._record_status(rec)
             return rec
 
+        eff_origin = origin if origin is not None else source
         if pid in self._loaded_instances:
             existing = self._records.get(pid)
-            if allow_same_source_idempotent and existing is not None and existing.source == source:
+            if (
+                allow_same_source_idempotent
+                and existing is not None
+                and self._loaded_origins.get(pid) == eff_origin
+            ):
                 return existing
             dup_key = f"{pid}@{source}"
             if dup_key in self._records:
@@ -722,6 +732,7 @@ class PluginHost:
             return rec
 
         self._loaded_instances[pid] = plugin
+        self._loaded_origins[pid] = eff_origin
         self._core_ownership[pid] = ownership
         rec = PluginRecord(
             plugin_id=pid,
@@ -776,6 +787,7 @@ class PluginHost:
                         source=source,
                         fallback_id=f"ep:{ep.name}",
                         disabled_ids=disabled,
+                        origin=f"entrypoint:{ep.name}:{ep.value}",
                     )
                 )
 
@@ -794,6 +806,7 @@ class PluginHost:
                             source=f"file:{item.name}",
                             fallback_id=f"file:{item.stem}",
                             disabled_ids=disabled,
+                            origin=f"file:{item.resolve()}",
                         )
                     )
                 elif item.is_dir():
@@ -831,6 +844,7 @@ class PluginHost:
                 fallback_id=manifest.plugin_id,
                 pre_manifest=manifest,
                 disabled_ids=disabled,
+                origin=f"dir:{plugin_dir.resolve()}",
             )
 
         init_py = plugin_dir / "__init__.py"
@@ -843,11 +857,12 @@ class PluginHost:
                 if spec is None or spec.loader is None:
                     raise ImportError(f"cannot load plugin package from {target}")
                 module = importlib.util.module_from_spec(spec)
+                saved = [(mod_name, sys.modules.get(mod_name), mod_name in sys.modules)]
                 sys.modules[mod_name] = module
                 try:
                     spec.loader.exec_module(module)
                 except BaseException:
-                    sys.modules.pop(mod_name, None)
+                    _restore_sys_modules(saved)
                     raise
                 return module
 
@@ -856,6 +871,7 @@ class PluginHost:
                 source=source,
                 fallback_id=f"dir:{plugin_dir.name}",
                 disabled_ids=disabled,
+                origin=f"dir:{plugin_dir.resolve()}",
             )
         rec = PluginRecord(
             plugin_id=f"dir:{plugin_dir.name}",
@@ -898,6 +914,7 @@ class PluginHost:
             fallback_id=manifest.plugin_id,
             pre_manifest=manifest,
             disabled_ids=disabled,
+            origin=f"zip:{zip_path.resolve()}",
         )
 
     def load_ui(self, window: Any) -> tuple[PluginRecord, ...]:
@@ -967,6 +984,7 @@ class PluginHost:
         if core_own is not None:
             core_own.rollback()
         self._loaded_instances.pop(pid, None)
+        self._loaded_origins.pop(pid, None)
         rec = self._records.get(pid)
         if rec is not None:
             self._record_status(

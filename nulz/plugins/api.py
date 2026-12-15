@@ -174,6 +174,40 @@ def _expr_uses_x(expr: str) -> bool:
     return any(isinstance(node, ast.Name) and node.id == "x" for node in ast.walk(tree))
 
 
+def _expr_is_structurally_linear(expr: str) -> bool:
+    """Return True iff ``expr`` is structurally degree <= 1 in ``x`` (no x*x or 1/x)."""
+    try:
+        tree = ast.parse(expr.strip(), mode="eval")
+    except (SyntaxError, RecursionError):
+        return False
+
+    def _degree(node: ast.AST) -> int | None:
+        if isinstance(node, ast.Expression):
+            return _degree(node.body)
+        if isinstance(node, ast.Constant):
+            return 0
+        if isinstance(node, ast.Name):
+            return 1 if node.id == "x" else None
+        if isinstance(node, ast.UnaryOp):
+            return _degree(node.operand)
+        if isinstance(node, ast.BinOp):
+            d_left = _degree(node.left)
+            d_right = _degree(node.right)
+            if d_left is None or d_right is None:
+                return None
+            if isinstance(node.op, (ast.Add, ast.Sub)):
+                return max(d_left, d_right)
+            if isinstance(node.op, ast.Mult):
+                total = d_left + d_right
+                return total if total <= 1 else None
+            if isinstance(node.op, ast.Div):
+                return d_left if d_right == 0 else None
+        return None
+
+    deg = _degree(tree)
+    return deg is not None and deg <= 1
+
+
 @dataclass(frozen=True)
 class AxisBindingRule:
     """Declarative scaled-axis live-tracker binding rule.
@@ -215,17 +249,18 @@ class AxisBindingRule:
     def scale_factor(self) -> float:
         expr = self.scale_expr.strip()
         if _expr_uses_x(expr):
-            zero_val = evaluate_scale_expression(expr, 0.0)
-            one_val = evaluate_scale_expression(expr, 1.0)
-            two_val = evaluate_scale_expression(expr, 2.0)
-            if abs(zero_val) > 1e-12 or abs(two_val - 2.0 * one_val) > 1e-9 * max(
-                1.0, abs(one_val)
-            ):
+            if not _expr_is_structurally_linear(expr):
                 raise ValueError(
-                    f"AxisBindingRule {self.rule_id!r} uses non-linear or affine expression "
+                    f"AxisBindingRule {self.rule_id!r} uses non-linear expression "
                     f"{self.scale_expr!r}; use apply(raw_value) instead of scale_factor()"
                 )
-            return one_val
+            zero_val = evaluate_scale_expression(expr, 0.0)
+            if abs(zero_val) > 1e-12:
+                raise ValueError(
+                    f"AxisBindingRule {self.rule_id!r} uses non-homogeneous affine expression "
+                    f"{self.scale_expr!r}; use apply(raw_value) instead of scale_factor()"
+                )
+            return evaluate_scale_expression(expr, 1.0)
         return evaluate_scale_expression(expr, 1.0)
 
     def apply(self, raw_value: float) -> float:
