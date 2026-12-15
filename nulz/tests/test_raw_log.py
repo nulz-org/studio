@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from tools.can_dashboard.model import DashboardModel, DemoGenerator, FrameRecord
-from tools.can_dashboard.raw_log import BusRecording, RawLogWriter, row
+from tools.can_dashboard.raw_log import LOG as RAW_LOG_LOGGER, BusRecording, RawLogWriter, row
 from tools.can_dashboard.recording import TelemetryMlgRecorder
 from tools.can_dashboard.tests.test_recording import read_f32_records
 from tools.logs import peak_trc_audit, rolling_launch_audit, tcm_shift_audit
@@ -120,7 +120,7 @@ class RawLogTest(unittest.TestCase):
 
     def test_disk_error_stops_raw_only_and_is_visible(self):
         with mock.patch.object(Path, "open", side_effect=OSError("disk full")), \
-                self.assertLogs("tools.can_dashboard.raw_log", level="ERROR"):
+                self.assertLogs(RAW_LOG_LOGGER.name, level="ERROR"):
             capture = BusRecording()
             capture.start(Path("drive.trc"), 1700000000, 10)
             self.assertTrue(capture.writer.done.wait(2))
@@ -146,7 +146,7 @@ class RawLogTest(unittest.TestCase):
                 writer.append(FrameRecord(0x124, b""), 0.2)
                 self.assertIn("backlog exhausted", writer.status())
             finally:
-                with self.assertLogs("tools.can_dashboard.raw_log", level="ERROR"):
+                with self.assertLogs(RAW_LOG_LOGGER.name, level="ERROR"):
                     release.set()
                     self.assertTrue(writer.done.wait(5))
 
@@ -154,7 +154,7 @@ class RawLogTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "drive.trc"
             path.write_text("previous capture")
-            with self.assertLogs("tools.can_dashboard.raw_log", level="ERROR"):
+            with self.assertLogs(RAW_LOG_LOGGER.name, level="ERROR"):
                 writer = RawLogWriter(path, 1700000000)
                 self.assertTrue(writer.done.wait(2))
             self.assertEqual(path.read_text(), "previous capture")
@@ -165,7 +165,7 @@ class RawLogTest(unittest.TestCase):
             capture = BusRecording()
             path = Path(directory) / "old.trc"
             path.write_text("previous capture")
-            with self.assertLogs("tools.can_dashboard.raw_log", level="ERROR"):
+            with self.assertLogs(RAW_LOG_LOGGER.name, level="ERROR"):
                 capture.start(path, 1700000000, 10)
                 self.assertTrue(capture.writer.done.wait(2))
             capture.stop()
