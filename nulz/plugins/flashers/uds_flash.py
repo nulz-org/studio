@@ -22,7 +22,7 @@ from tools.can_dashboard.plugins.api import (
 from tools.can_dashboard.plugins.host import PluginContext
 from tools.can_dashboard.protocols.base import IsoTpRequestClient, ProtocolError
 from tools.can_dashboard.transport.base import TransportConnection
-from tools.can_dashboard.transport.isotp import IsoTpError
+from tools.can_dashboard.transport.isotp import IsoTpError, IsoTpTimeoutError
 
 UDS_FLASH_PLUGIN_ID = "uds_flash"
 UDS_FLASH_PROVIDER_ID = "j2534.uds"
@@ -105,6 +105,16 @@ class UdsFlashConfig:
     keepalive_interval_s: float = 1.5
     hardware_qualified: bool = False
 
+    def __post_init__(self) -> None:
+        max_id = 0x1FFFFFFF if self.is_extended_id else 0x7FF
+        for name, cid in (("tx_id", self.tx_id), ("rx_id", self.rx_id)):
+            if not (0 <= int(cid) <= max_id):
+                raise ValueError(
+                    f"UdsFlashConfig.{name} out of range (0..0x{max_id:X}, ext={self.is_extended_id}): {cid!r}"
+                )
+        if int(self.tx_id) == int(self.rx_id):
+            raise ValueError(f"UdsFlashConfig tx_id and rx_id must differ (both {int(self.tx_id):#x})")
+
 
 class UdsFlashProvider:
     """Generic ISO 14229-1 UDS (``0x27``/``0x34``/``0x36``/``0x37``) flasher foundation."""
@@ -161,6 +171,7 @@ class UdsFlashProvider:
                     rx_id=want_rx,
                     is_extended_id=want_ext,
                     clock=self._clock,
+                    sleep=self._sleep,
                 )
             raise ProtocolError(
                 f"IsoTpRequestClient is bound to 0x{cur_tx or 0:X}/0x{cur_rx or 0:X} (ext={cur_ext}), "
@@ -176,6 +187,7 @@ class UdsFlashProvider:
             rx_id=want_rx,
             is_extended_id=want_ext,
             clock=self._clock,
+            sleep=self._sleep,
         )
 
     def _enter_session(self, client: IsoTpRequestClient, session: int) -> None:
@@ -199,7 +211,9 @@ class UdsFlashProvider:
         if len(resp) < 2 or resp[0] != (UDS_SID_SECURITY_ACCESS + 0x40) or resp[1] != lvl:
             raise ProtocolError(f"UDS 0x27 seed request failed: {resp.hex()}")
         seed = resp[2:]
-        if not seed or all(b == 0 for b in seed):
+        if not seed:
+            raise ProtocolError(f"UDS 0x27 seed response contains empty seed: {resp.hex()}")
+        if all(b == 0 for b in seed):
             return
         key = bytes(self.config.seed_key_fn(seed))
         expected_sub = (lvl + 1) & 0xFF
@@ -228,15 +242,20 @@ class UdsFlashProvider:
         return "", f"unexpected 0x22 response for DID 0x{did:04X}: {resp.hex()}"
 
     def read_battery_voltage(self, connection: Any) -> float | None:
-        targets = [connection]
-        inner = getattr(connection, "connection", None)
-        if inner is not None and inner is not connection:
-            targets.append(inner)
+        targets: list[Any] = [connection]
+        for attr in ("connection", "_connection"):
+            inner = getattr(connection, attr, None)
+            if inner is not None and all(inner is not t for t in targets):
+                targets.append(inner)
         for obj in targets:
             fn = getattr(obj, "read_battery_voltage", None)
             if callable(fn):
                 val = fn()
-                return None if val is None else float(val)
+                if val is None:
+                    return None
+                if isinstance(val, bool):
+                    raise TypeError(f"invalid boolean battery voltage reading: {val!r}")
+                return float(val)
         return None
 
     def identify_ecu(self, connection: Any) -> FlashEcuIdentity:
@@ -281,6 +300,10 @@ class UdsFlashProvider:
         total = int(self.config.rom_size)
         if total <= 0:
             raise ProtocolError(f"configured rom_size must be positive, got {total}")
+        if int(self.config.read_chunk_size) <= 0:
+            raise ProtocolError(
+                f"configured read_chunk_size must be positive, got {self.config.read_chunk_size}"
+            )
         base = int(self.config.base_address)
         _addr_len, size_len = _decode_alfid(self.config.read_alfid)
         max_len_for_alfid = min(UDS_ISOTP_MAX_TRANSFER_DATA, (1 << (8 * size_len)) - 1)
@@ -426,6 +449,11 @@ class UdsFlashProvider:
                 ok=False,
                 detail=f"UDS write rejected: invalid block_size={self.config.block_size}",
             )
+        if int(self.config.transfer_chunk_size) <= 0:
+            return FlashResult(
+                ok=False,
+                detail=f"UDS write rejected: invalid transfer_chunk_size={self.config.transfer_chunk_size}",
+            )
         if self.config.rom_size > 0 and len(image) != self.config.rom_size:
             return FlashResult(
                 ok=False,
@@ -441,6 +469,21 @@ class UdsFlashProvider:
                 ok=False,
                 detail=f"UDS write rejected: out-of-range block index in {block_list!r}",
             )
+        # Validate ALFID address/length encoding for EVERY planned block before erasing anything.
+        for blk in block_list:
+            start = blk * block_size
+            end = min(total, start + block_size)
+            try:
+                _encode_addr_len(
+                    self.config.address_len_format,
+                    self.config.base_address + start,
+                    end - start,
+                )
+            except ProtocolError as exc:
+                return FlashResult(
+                    ok=False,
+                    detail=f"UDS write rejected before erase (block {blk}): {exc}",
+                )
 
         client = self._client(connection)
         self._enter_session(client, 0x02)
@@ -485,9 +528,15 @@ class UdsFlashProvider:
                 rst_resp = client.request(
                     bytes((UDS_SID_ECU_RESET, 0x01)), timeout_s=self.config.timeout_s
                 )
-            except (IsoTpError, TimeoutError):
+            except (IsoTpTimeoutError, TimeoutError):
                 # Some UDS bootloaders reset immediately without sending 0x51 0x01.
                 rst_resp = None
+            except ProtocolError as exc:
+                # IsoTpRequestClient wraps IsoTpTimeoutError inside ProtocolError.__cause__.
+                if isinstance(exc.__cause__, (IsoTpTimeoutError, TimeoutError)):
+                    rst_resp = None
+                else:
+                    raise
             if rst_resp is not None and (
                 len(rst_resp) < 2
                 or rst_resp[0] != (UDS_SID_ECU_RESET + 0x40)

@@ -1289,6 +1289,12 @@ class DashboardMainWindow(QMainWindow):
         self.stream_btn.setEnabled(not in_replay and not flashing and connected and self._ack)
         self.rec_btn.setEnabled(not in_replay and not flashing and (recording or connected))
         self.mark_btn.setEnabled(recording and not in_replay and not flashing)
+        if hasattr(self, "replay_btn"):
+            self.replay_btn.setEnabled(not flashing)
+        if hasattr(self, "settings_btn"):
+            self.settings_btn.setEnabled(not flashing)
+        if getattr(self, "page_switch_btn", None) is not None:
+            self.page_switch_btn.setEnabled(not flashing)
         self.update_ecu_identity_label()
 
         streaming = connected and self.controller.stream_command == "stop"
@@ -1845,6 +1851,8 @@ class DashboardMainWindow(QMainWindow):
         self.toasts.push(f"Saved recording \u00b7 {dst.name}")
 
     def mark_now(self) -> None:
+        if self._flashing_active:
+            return
         marker = self.controller.mark_now()
         if marker is not None:
             self.audio.play("marker")
@@ -1865,6 +1873,8 @@ class DashboardMainWindow(QMainWindow):
         QTimer.singleShot(350, _clear)
 
     def toggle_replay_mode(self) -> None:
+        if self._flashing_active:
+            return
         if self.controller.player is not None:
             self.controller.stop_source()
             if self._demo:
@@ -1873,6 +1883,8 @@ class DashboardMainWindow(QMainWindow):
         self.open_replay_file_dialog()
 
     def start_csv_recording_dialog(self) -> None:
+        if self._flashing_active:
+            return
         if self.controller.player is not None:
             self.toasts.push("Stop replay before starting CSV recording")
             return
@@ -1915,6 +1927,8 @@ class DashboardMainWindow(QMainWindow):
             self.toasts.push(self.controller.record_status or f"CSV recording failed \u00b7 {path.name}")
 
     def open_replay_file_dialog(self) -> None:
+        if self._flashing_active:
+            return
         chosen, _ = QFileDialog.getOpenFileName(
             self,
             "Open Recording for Replay",
@@ -1928,6 +1942,8 @@ class DashboardMainWindow(QMainWindow):
             self.controller.start_replay(path, self._can_id)
 
     def open_last_recording(self) -> None:
+        if self._flashing_active:
+            return
         if self._last_recording_path is not None and self._last_recording_path.exists():
             self.controller.start_replay(self._last_recording_path, self._can_id)
 
@@ -2496,9 +2512,14 @@ class DashboardMainWindow(QMainWindow):
 
     def install_safety_state(self) -> InstallSafetyState:
         """Return active recording/flashing/live-session flags for update safety gating."""
+        pending = tuple(getattr(self.controller, "_pending_resources", ()))
         pending_recording_io = any(
             getattr(origin, "resource", "") in {"mlg", "trc", "excerpt"}
-            for origin in tuple(getattr(self.controller, "_pending_resources", ()))
+            for origin in pending
+        )
+        pending_live_io = any(
+            getattr(origin, "resource", "") in {"protocol", "external"}
+            for origin in pending
         )
         bus_rec = getattr(self.controller, "bus_recording", None)
         bus_writer_active = bool(bus_rec.is_active()) if bus_rec is not None else False
@@ -2512,12 +2533,15 @@ class DashboardMainWindow(QMainWindow):
             and worker_name != "replay-loader"
             and not self.controller.demo_source
         )
+        retiring_live = bool(
+            getattr(self.controller, "active_retiring_live_workers", lambda: ())()
+        )
         live_protocols = bool(self.controller.active_protocol_sessions())
         live_sensors = bool(self.controller.active_external_sensors())
         return InstallSafetyState(
             recording=recording,
             flashing=flashing,
-            live_connected=live_can or live_protocols or live_sensors,
+            live_connected=live_can or retiring_live or live_protocols or live_sensors or pending_live_io,
         )
 
     def _effective_qpa_platform(self, override: str | None = None) -> str | None:
@@ -2833,6 +2857,8 @@ class DashboardMainWindow(QMainWindow):
         return (prefs_modified, quit_requested)
 
     def open_settings_dialog(self) -> None:
+        if self._flashing_active:
+            return
         prev_ui_scale = self.controller.settings.ui_scale
         dlg_ref: list[SettingsDialog] = []
 
@@ -2962,6 +2988,8 @@ class DashboardMainWindow(QMainWindow):
         )
 
     def _open_page_quick_menu(self) -> None:
+        if self._flashing_active:
+            return
         menu = QMenu(self)
         ctrl = self.controller
         can_send = ctrl.player is None
@@ -2994,6 +3022,8 @@ class DashboardMainWindow(QMainWindow):
         menu.exec(pos)
 
     def _quick_clear_watch(self) -> None:
+        if self._flashing_active:
+            return
         ok = self.controller.clear_watch()
         if ok:
             self.toasts.push("ECU Dynamic Watch -> OFF")
@@ -3002,6 +3032,8 @@ class DashboardMainWindow(QMainWindow):
             self.toasts.push(self.controller.control_status)
 
     def _quick_select_watch_preset(self, preset_id: str, label: str) -> None:
+        if self._flashing_active:
+            return
         ok = self.controller.send_watch_preset(preset_id)
         if ok:
             self.toasts.push(f"ECU Dynamic Watch -> {label}")
@@ -3010,6 +3042,8 @@ class DashboardMainWindow(QMainWindow):
             self.toasts.push(self.controller.control_status)
 
     def open_dynamic_page_dialog(self) -> None:
+        if self._flashing_active:
+            return
         dlg = DynamicPageDialog(self.controller, parent=self)
         dlg.exec()
         self._sync_workspace_ui()
@@ -3041,6 +3075,8 @@ class DashboardMainWindow(QMainWindow):
             dlg.deleteLater()
 
     def open_protocol_info_dialog(self) -> None:
+        if self._flashing_active:
+            return
         dlg = ProtocolInfoDialog(
             self.controller,
             channel=self._channel,
@@ -3071,6 +3107,22 @@ class DashboardMainWindow(QMainWindow):
         if self._flashing_active == new_val:
             return
         self._flashing_active = new_val
+        if new_val:
+            agent_plugin = getattr(self, "agent_plugin", None)
+            bridge = getattr(agent_plugin, "bridge", None)
+            if bridge is not None:
+                try:
+                    bridge.can_tx_gate().revoke_session_grants()
+                except Exception:
+                    pass
+        # Immediately update top-bar controls without waiting for the 250 ms paint tick.
+        for btn_name in ("connect_btn", "stream_btn", "rec_btn", "mark_btn", "replay_btn", "settings_btn", "page_switch_btn"):
+            btn = getattr(self, btn_name, None)
+            if btn is not None:
+                if new_val:
+                    btn.setEnabled(False)
+                elif btn_name in ("replay_btn", "settings_btn", "page_switch_btn"):
+                    btn.setEnabled(True)
         self._sync_menu_states(force=True)
 
     def _flash_bus_conflict_reason(self) -> str:
@@ -3094,16 +3146,48 @@ class DashboardMainWindow(QMainWindow):
                 pass
         if self.controller.source_is_active() or self.controller.recorder is not None:
             self.controller.stop_source()
-        if worker is not None and worker.is_alive():
-            try:
-                worker.join(timeout=2.0)
-            except Exception:
-                pass
+        deadline = time.monotonic() + 2.0
+        workers_to_join: list[Any] = []
+        if worker is not None:
+            workers_to_join.append(worker)
+        for rw in getattr(self.controller, "active_retiring_live_workers", lambda: ())():
+            if rw not in workers_to_join:
+                workers_to_join.append(rw)
+        for th in workers_to_join:
+            if getattr(th, "is_alive", lambda: False)():
+                rem = max(0.05, deadline - time.monotonic())
+                try:
+                    th.join(timeout=rem)
+                except Exception:
+                    pass
+        if bus_rec is not None:
+            writers: list[Any] = []
+            cur_w = getattr(bus_rec, "writer", None)
+            if cur_w is not None:
+                writers.append(cur_w)
+            writers.extend(tuple(getattr(bus_rec, "retiring", ())))
+            for w in writers:
+                done_ev = getattr(w, "done", None)
+                if done_ev is not None and not done_ev.is_set():
+                    rem = max(0.05, deadline - time.monotonic())
+                    try:
+                        done_ev.wait(timeout=rem)
+                    except Exception:
+                        pass
         try:
-            self.controller.drain_until_idle(timeout=2.0)
+            self.controller.drain_until_idle(timeout=max(0.1, deadline - time.monotonic()))
         except Exception:
             pass
         self._sync_menu_states(force=True)
+        still_alive = [
+            th for th in workers_to_join if getattr(th, "is_alive", lambda: False)()
+        ]
+        if still_alive:
+            raise RuntimeError(
+                "live CAN/telemetry worker thread did not stop within timeout; adapter may still be busy"
+            )
+        if bus_rec is not None and bus_rec.is_active():
+            raise RuntimeError("raw CAN TRC recording writer is still flushing to disk")
 
     def open_flash_dialog(self) -> None:
         existing = getattr(self, "_active_flash_dialog", None)
@@ -3112,8 +3196,9 @@ class DashboardMainWindow(QMainWindow):
                 existing.raise_()
                 existing.activateWindow()
             except RuntimeError:
-                pass
-            return
+                self._active_flash_dialog = None
+            else:
+                return
         if self._flashing_active:
             return
 
@@ -3143,19 +3228,17 @@ class DashboardMainWindow(QMainWindow):
 
         def _on_rom_read(_data: bytes, saved_path: Path | None) -> None:
             if saved_path is None:
-                return
+                raise RuntimeError("no readback file path available to open")
             rp = getattr(self, "rom_plugin", None)
-            if rp is not None and getattr(rp, "pack", None) is not None:
-                try:
-                    rp.open_rom(
-                        saved_path,
-                        persist=False,
-                        reveal_dock=True,
-                        interactive=False,
-                        reuse_existing=True,
-                    )
-                except Exception:
-                    pass
+            if rp is None or getattr(rp, "pack", None) is None:
+                raise RuntimeError("ROM Editor plugin or definition pack is not loaded")
+            rp.open_rom(
+                saved_path,
+                persist=False,
+                reveal_dock=True,
+                interactive=False,
+                reuse_existing=False,
+            )
 
         default_backup_dir = (
             (Path(self.controller.settings_path).parent / "flash_backups")
@@ -3170,6 +3253,7 @@ class DashboardMainWindow(QMainWindow):
             default_channel=self._channel,
             default_interface=self._transport_interface,
             default_bitrate=self._bitrate,
+            default_reset_channel=bool(getattr(self.controller, "reset_channel", False)),
             active_rom_bytes=active_bytes,
             active_rom_definition=active_def,
             active_rom_label=active_label,
@@ -3191,7 +3275,7 @@ class DashboardMainWindow(QMainWindow):
         finally:
             self._active_flash_dialog = None
             dlg.cleanup_signals()
-            if not dlg.is_operation_active:
+            if not dlg.has_deferred_worker_cleanup:
                 self._set_flashing_active(False)
             dlg.deleteLater()
 

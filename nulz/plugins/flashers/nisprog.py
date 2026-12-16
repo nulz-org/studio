@@ -209,7 +209,10 @@ def _recv_kline_frame(
     """Receive one ISO 14230-2 K-Line response frame and return its payload."""
     deadline = clock() + max(0.05, float(timeout_s))
     fmt = _read_exact_kline(connection, 1, deadline=deadline, clock=clock)[0]
-    has_addr = (fmt & 0xC0) in (0x80, 0xC0)
+    fmt_mode = fmt & 0xC0
+    if fmt_mode == 0x40:
+        raise ProtocolError(f"K-Line frame uses unsupported CARB format byte 0x{fmt:02X}")
+    has_addr = fmt_mode in (0x80, 0xC0)
     header = bytearray((fmt,))
     if has_addr:
         header.extend(_read_exact_kline(connection, 2, deadline=deadline, clock=clock))
@@ -218,6 +221,8 @@ def _recv_kline_frame(
         len_byte = _read_exact_kline(connection, 1, deadline=deadline, clock=clock)[0]
         header.append(len_byte)
         length = len_byte
+    if length == 0:
+        raise ProtocolError(f"K-Line frame declared zero payload length (fmt=0x{fmt:02X})")
     payload = _read_exact_kline(connection, length, deadline=deadline, clock=clock)
     cs = _read_exact_kline(connection, 1, deadline=deadline, clock=clock)[0]
     expected_cs = _kline_checksum(bytes(header) + payload)
@@ -285,21 +290,44 @@ class NisprogConfig:
         ):
             if cid is not None and not (0 <= int(cid) <= 0x7FF):
                 raise ValueError(f"{name} must be a 11-bit standard CAN ID (0..0x7FF), got {cid!r}")
+        if int(self.diag_tx_id) == int(self.diag_rx_id):
+            raise ValueError(f"diag_tx_id and diag_rx_id must differ (both {self.diag_tx_id:#x})")
         if (
             self.kernel_tx_id is not None
             and self.kernel_rx_id is not None
             and int(self.kernel_tx_id) == int(self.kernel_rx_id)
         ):
             raise ValueError(f"kernel_tx_id and kernel_rx_id must differ (both {self.kernel_tx_id:#x})")
+        if self.erase_blocks:
+            norm = tuple((int(s), int(e)) for s, e in self.erase_blocks)
+            if len(norm) > 256:
+                raise ValueError(
+                    f"erase_blocks cannot exceed 256 entries for 8-bit npkern SIDFL_EB (got {len(norm)})"
+                )
+            prev_end = 0
+            for idx, (s, e) in enumerate(norm):
+                if s < 0 or e <= s:
+                    raise ValueError(f"invalid erase_blocks[{idx}] = ({s:#x}, {e:#x})")
+                if s != prev_end:
+                    raise ValueError(
+                        f"erase_blocks must cover [0, rom_size) contiguously without gaps/overlaps "
+                        f"(block {idx} starts at {s:#x}, expected {prev_end:#x})"
+                    )
+                prev_end = e
+            if self.rom_size > 0 and prev_end != int(self.rom_size):
+                raise ValueError(
+                    f"erase_blocks end ({prev_end:#x}) != configured rom_size ({int(self.rom_size):#x})"
+                )
+            object.__setattr__(self, "erase_blocks", norm)
 
     def resolved_erase_blocks(self) -> tuple[tuple[int, int], ...]:
         """Return explicit hardware erase-block boundaries when applicable for the configured MCU/size."""
         if self.erase_blocks:
             return tuple((int(s), int(e)) for s, e in self.erase_blocks)
         mcu_u = self.mcu.strip().upper()
-        if mcu_u == "SH7058" and self.rom_size == SH7058_ROM_SIZE:
+        if mcu_u.startswith("SH7058") and self.rom_size == SH7058_ROM_SIZE:
             return SH7058_ERASE_BLOCKS
-        if mcu_u == "SH7059" and self.rom_size == SH7059_ROM_SIZE:
+        if mcu_u.startswith("SH7059") and self.rom_size == SH7059_ROM_SIZE:
             return SH7059_ERASE_BLOCKS
         return ()
 
@@ -372,7 +400,8 @@ class NisprogFlashProvider:
         if isinstance(connection, IsoTpRequestClient):
             cur_tx = getattr(connection, "tx_id", None)
             cur_rx = getattr(connection, "rx_id", None)
-            if cur_tx == want_tx and cur_rx == want_rx:
+            cur_ext = bool(getattr(connection, "is_extended_id", False))
+            if cur_tx == want_tx and cur_rx == want_rx and not cur_ext:
                 return connection
             inner = getattr(connection, "connection", None) or getattr(connection, "_connection", None)
             if isinstance(inner, TransportConnection):
@@ -381,10 +410,11 @@ class NisprogFlashProvider:
                     tx_id=want_tx,
                     rx_id=want_rx,
                     clock=self._clock,
+                    sleep=self._sleep,
                 )
             raise ProtocolError(
-                f"IsoTpRequestClient is bound to 0x{cur_tx or 0:X}/0x{cur_rx or 0:X}, "
-                f"cannot route to 0x{want_tx:X}/0x{want_rx:X}"
+                f"IsoTpRequestClient is bound to 0x{cur_tx or 0:X}/0x{cur_rx or 0:X} (ext={cur_ext}), "
+                f"cannot route to 0x{want_tx:X}/0x{want_rx:X} (ext=False)"
             )
         if not isinstance(connection, TransportConnection):
             raise ProtocolError(
@@ -395,6 +425,7 @@ class NisprogFlashProvider:
             tx_id=want_tx,
             rx_id=want_rx,
             clock=self._clock,
+            sleep=self._sleep,
         )
 
     def _kline_exchange(self, connection: Any, payload: bytes) -> bytes:
@@ -407,12 +438,17 @@ class NisprogFlashProvider:
             target=self.config.kline_target_addr,
             source=self.config.kline_source_addr,
         )
+        flush_fn = getattr(connection, "flush", None)
+        if callable(flush_fn):
+            flush_fn()
         connection.write_bytes(frame)
         req_sid = payload[0]
-        # Handle ISO 14230 NRC 0x78 (ResponsePending) loops.
+        cur_timeout = max(0.05, float(self.config.timeout_s))
+        # Handle ISO 14230 NRC 0x78 (ResponsePending) loops with P2*Server extension.
         for _ in range(16):
-            resp = _recv_kline_frame(connection, timeout_s=self.config.timeout_s, clock=self._clock)
+            resp = _recv_kline_frame(connection, timeout_s=cur_timeout, clock=self._clock)
             if len(resp) >= 3 and resp[0] == 0x7F and resp[1] == req_sid and resp[2] == 0x78:
+                cur_timeout = max(cur_timeout, 5.0)
                 continue
             return resp
         raise ProtocolError(f"K-Line exceeded NRC 0x78 ResponsePending limit for SID 0x{req_sid:02X}")
@@ -472,7 +508,9 @@ class NisprogFlashProvider:
         if len(resp) < 2 or resp[0] != (SID_SECURITY_ACCESS + 0x40) or resp[1] != lvl:
             raise ProtocolError(f"unexpected 0x27 seed response: {resp.hex()}")
         seed = resp[2:]
-        if not seed or all(b == 0 for b in seed):
+        if not seed:
+            raise ProtocolError(f"0x27 seed response contains empty seed: {resp.hex()}")
+        if all(b == 0 for b in seed):
             return
         if self.config.seed_key_fn is None:
             raise ProtocolError(
@@ -493,15 +531,20 @@ class NisprogFlashProvider:
             raise ProtocolError(f"0x27 SecurityAccess key rejected: {key_resp.hex()}")
 
     def read_battery_voltage(self, connection: Any) -> float | None:
-        targets = [connection]
-        inner = getattr(connection, "connection", None)
-        if inner is not None and inner is not connection:
-            targets.append(inner)
+        targets: list[Any] = [connection]
+        for attr in ("connection", "_connection"):
+            inner = getattr(connection, attr, None)
+            if inner is not None and all(inner is not t for t in targets):
+                targets.append(inner)
         for obj in targets:
             fn = getattr(obj, "read_battery_voltage", None)
             if callable(fn):
                 val = fn()
-                return None if val is None else float(val)
+                if val is None:
+                    return None
+                if isinstance(val, bool):
+                    raise TypeError(f"invalid boolean battery voltage reading: {val!r}")
+                return float(val)
         return None
 
     def identify_ecu(self, connection: Any) -> FlashEcuIdentity:
@@ -662,6 +705,11 @@ class NisprogFlashProvider:
         block_ranges: list[tuple[int, int, int]] = []
         block_size = int(self.config.block_size)
         for blk in block_list:
+            if not (0 <= blk <= 0xFF):
+                return FlashResult(
+                    ok=False,
+                    detail=f"nisprog write rejected: block index {blk} exceeds 8-bit npkern SIDFL_EB range (0..255)",
+                )
             if erase_blocks:
                 if not (0 <= blk < len(erase_blocks)):
                     return FlashResult(

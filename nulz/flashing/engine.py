@@ -71,18 +71,35 @@ def provider_capabilities(provider: Any) -> FlashCapabilities:
     )
 
 
-def _validate_erase_blocks(erase_blocks: tuple[tuple[int, int], ...] | list[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+def _validate_erase_blocks(
+    erase_blocks: tuple[tuple[int, int], ...] | list[tuple[int, int]],
+    *,
+    expected_size: int | None = None,
+    require_contiguous: bool = False,
+) -> tuple[tuple[int, int], ...]:
     blocks = tuple((int(s), int(e)) for s, e in erase_blocks)
     prev_end = -1
     for idx, (start, end) in enumerate(blocks):
         if start < 0 or end <= start:
             raise ValueError(f"invalid erase block {idx}: ({start:#x}, {end:#x})")
-        if start < prev_end:
+        if require_contiguous:
+            expected_start = 0 if idx == 0 else prev_end
+            if start != expected_start:
+                raise ValueError(
+                    f"erase blocks must cover [0, image_size) contiguously without gaps/overlaps "
+                    f"at index {idx}: ({start:#x}, {end:#x}), expected start {expected_start:#x}"
+                )
+        elif start < prev_end:
             raise ValueError(
                 f"erase blocks must be sorted and non-overlapping at index {idx}: "
                 f"({start:#x}, {end:#x}) < {prev_end:#x}"
             )
         prev_end = end
+    if require_contiguous and blocks and expected_size is not None and expected_size > 0:
+        if blocks[-1][1] != expected_size:
+            raise ValueError(
+                f"erase blocks end ({blocks[-1][1]:#x}) != target image size ({expected_size:#x})"
+            )
     return blocks
 
 
@@ -190,10 +207,12 @@ def compare_rom_images(
         else:
             _append_region(common_len, max_len - common_len)
         if norm_blocks:
+            covered_tail = 0
             for bidx, (s, e) in enumerate(norm_blocks):
                 if e > common_len and s < max_len:
                     diff_blocks.add(bidx)
-            if norm_blocks[-1][1] < max_len:
+                    covered_tail += min(e, max_len) - max(s, common_len)
+            if covered_tail < (max_len - common_len):
                 diff_blocks.add(len(norm_blocks))
         else:
             for offset in range(common_len, max_len, bsize):
@@ -243,8 +262,11 @@ def _atomic_write_bytes(target: Path, payload: bytes, *, exclusive: bool = False
         dir=target.parent,
     )
     tmp_path = Path(tmp_name)
+    fd_owned = True
     try:
-        with os.fdopen(fd, "wb") as fh:
+        fh_ctx = os.fdopen(fd, "wb")
+        fd_owned = False
+        with fh_ctx as fh:
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
@@ -257,25 +279,46 @@ def _atomic_write_bytes(target: Path, payload: bytes, *, exclusive: bool = False
                 # Fallback for filesystems without hard links: O_CREAT | O_EXCL write.
                 ex_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
                 ex_fd = os.open(str(target), ex_flags, 0o600)
+                ex_owned = True
                 try:
-                    with os.fdopen(ex_fd, "wb") as efh:
+                    ex_ctx = os.fdopen(ex_fd, "wb")
+                    ex_owned = False
+                    with ex_ctx as efh:
                         efh.write(payload)
                         efh.flush()
                         os.fsync(efh.fileno())
                 except BaseException:
+                    if ex_owned:
+                        try:
+                            os.close(ex_fd)
+                        except OSError:
+                            pass
                     target.unlink(missing_ok=True)
                     raise
-            tmp_path.unlink(missing_ok=True)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         else:
             os.replace(tmp_path, target)
         _fsync_dir(target.parent)
     except BaseException:
-        tmp_path.unlink(missing_ok=True)
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
 
 
 def _check_backup_dir_writable(path: Path | str) -> tuple[bool, str]:
     """Check whether ``path`` (or its nearest existing parent) is a writable directory without mutating disk."""
+    if isinstance(path, str) and not path.strip():
+        return False, "Backup directory path is empty."
     try:
         resolved = Path(path).expanduser()
         if resolved.exists() or resolved.is_symlink():
@@ -346,7 +389,11 @@ def write_atomic_backup(
             _atomic_write_bytes(cand_bin, payload, exclusive=True)
         except FileExistsError:
             continue
-        verified = cand_bin.read_bytes()
+        try:
+            verified = cand_bin.read_bytes()
+        except BaseException:
+            cand_bin.unlink(missing_ok=True)
+            raise
         if len(verified) != len(payload) or _sha256_hex(verified) != digest:
             cand_bin.unlink(missing_ok=True)
             raise OSError(f"backup verification failed for {cand_bin}")
@@ -445,9 +492,16 @@ def _probe_battery_voltage(
             return v, ""
         if err:
             last_err = err
-    for obj in (provider, connection):
-        if obj is None:
-            continue
+    candidates: list[Any] = []
+    for obj in (
+        provider,
+        connection,
+        getattr(connection, "connection", None),
+        getattr(connection, "_connection", None),
+    ):
+        if obj is not None and all(obj is not c for c in candidates):
+            candidates.append(obj)
+    for obj in candidates:
         fn = getattr(obj, "read_battery_voltage", None)
         if callable(fn):
             try:
@@ -696,7 +750,11 @@ class FlashStateMachine:
         )
         if caps.erase_blocks:
             try:
-                _validate_erase_blocks(caps.erase_blocks)
+                _validate_erase_blocks(
+                    caps.erase_blocks,
+                    expected_size=len(img) if img else None,
+                    require_contiguous=bool(img),
+                )
             except ValueError as exc:
                 checks.append(
                     FlashPreflightCheck(
@@ -980,12 +1038,18 @@ class FlashStateMachine:
                                 f"{d.key}={d.stored:#x}/{d.calculated:#x}"
                                 for d in vres.mismatches
                             )
-                    else:
-                        ok_cs = bool(vres)
+                    elif isinstance(vres, bool):
+                        ok_cs = vres
                         detail_cs = (
                             "Custom checksum verifier passed."
                             if ok_cs
                             else "Custom checksum verifier rejected the image."
+                        )
+                    else:
+                        ok_cs = False
+                        detail_cs = (
+                            f"Custom checksum verifier returned unexpected type "
+                            f"{type(vres).__name__} (expected ChecksumReport or bool; fail-closed)."
                         )
                 except Exception as exc:
                     ok_cs = False
@@ -1117,7 +1181,9 @@ class FlashStateMachine:
 
         # 10. Automatic readback backup directory check (non-mutating during preflight)
         if (not is_recovery) and eff_policy.require_readback_backup and real_write:
-            if eff_policy.backup_dir is None:
+            if eff_policy.backup_dir is None or (
+                isinstance(eff_policy.backup_dir, str) and not eff_policy.backup_dir.strip()
+            ):
                 checks.append(
                     FlashPreflightCheck(
                         code="backup_dir_ready",
@@ -1500,15 +1566,18 @@ class FlashStateMachine:
             )
         self._cancel_event.clear()
         eff_policy = policy if policy is not None else FlashPolicy()
-        img = bytes(image)
-        img_sha = _sha256_hex(img) if img else ""
-        caps = provider_capabilities(provider)
+        img_sha = ""
         backup_path: Path | None = None
         compare_report: FlashCompareReport | None = None
         preflight: FlashPreflightReport | None = None
         past_ponr = False
         actual_blocks: tuple[int, ...] = ()
         try:
+            if mode not in ("block", "full"):
+                raise ValueError(f"invalid flash write mode {mode!r}; expected 'block' or 'full'")
+            img = bytes(image)
+            img_sha = _sha256_hex(img) if img else ""
+            caps = provider_capabilities(provider)
             self._set_state("preflight", on_progress=on_progress, message="Running preflight gates...")
             self._check_cancelled()
             # On live writes never trust a stale caller-supplied ECU identity or battery voltage.
@@ -1539,7 +1608,11 @@ class FlashStateMachine:
                 )
 
             if caps.erase_blocks:
-                _validate_erase_blocks(caps.erase_blocks)
+                _validate_erase_blocks(
+                    caps.erase_blocks,
+                    expected_size=len(img),
+                    require_contiguous=True,
+                )
             elif caps.block_size <= 0:
                 raise ValueError(f"invalid provider block_size={caps.block_size}")
 
@@ -1645,7 +1718,12 @@ class FlashStateMachine:
                         f"cannot perform block write when ECU readback size ({len(ecu_readback)}) "
                         f"differs from target image size ({len(img)}); use full write or matching image"
                     )
-                target_blocks = tuple(b for b in compare_report.differing_blocks if 0 <= b < total_blocks)
+                if any(not (0 <= b < total_blocks) for b in compare_report.differing_blocks):
+                    raise RuntimeError(
+                        f"block diff contains out-of-range block index {compare_report.differing_blocks!r} "
+                        f"for total_blocks={total_blocks}; aborting before erase"
+                    )
+                target_blocks = tuple(compare_report.differing_blocks)
                 if not target_blocks:
                     raise RuntimeError(
                         "block diff yielded no valid in-range erase blocks for target image; aborting before erase"
@@ -1895,13 +1973,14 @@ class FlashStateMachine:
             )
         self._cancel_event.clear()
         eff_policy = policy if policy is not None else FlashPolicy()
-        img = bytes(backup_image)
-        img_sha = _sha256_hex(img) if img else ""
-        caps = provider_capabilities(provider)
+        img_sha = ""
         preflight: FlashPreflightReport | None = None
         past_ponr = False
         all_blocks: tuple[int, ...] = ()
         try:
+            img = bytes(backup_image)
+            img_sha = _sha256_hex(img) if img else ""
+            caps = provider_capabilities(provider)
             self._set_state("preflight", on_progress=on_progress, message="Running recovery preflight...")
             self._check_cancelled()
             # On live recovery never trust stale cached voltage or ECU identity.
@@ -1936,7 +2015,11 @@ class FlashStateMachine:
                 )
 
             if caps.erase_blocks:
-                _validate_erase_blocks(caps.erase_blocks)
+                _validate_erase_blocks(
+                    caps.erase_blocks,
+                    expected_size=len(img),
+                    require_contiguous=True,
+                )
             elif caps.block_size <= 0:
                 raise ValueError(f"invalid provider block_size={caps.block_size}")
             total_blocks = _total_blocks_for_image(

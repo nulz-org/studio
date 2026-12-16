@@ -301,6 +301,9 @@ class WorkbenchBridge(Protocol):
     def can_tx_gate(self) -> CanTxGate:
         ...
 
+    def is_flashing_active(self) -> bool:
+        ...
+
     def confirm_can_tx(
         self, request: CanTxConfirmationRequest
     ) -> CanTxApprovalDecision:
@@ -430,6 +433,7 @@ class HeadlessWorkbenchBridge:
         self._artifacts_dir = Path(artifacts_dir) if artifacts_dir is not None else None
         self._temp_artifacts: tempfile.TemporaryDirectory[str] | None = None
         self._closed = False
+        self._flashing_active = False
         self.rom_edit_notifications: list[dict[str, Any]] = []
         self.notices: list[str] = []
 
@@ -458,6 +462,12 @@ class HeadlessWorkbenchBridge:
         confirmer: Callable[[RomEditConfirmationRequest], bool] | None,
     ) -> None:
         self._rom_edit_confirmer = confirmer
+
+    def set_flashing_active(self, active: bool) -> None:
+        self._flashing_active = bool(active)
+
+    def is_flashing_active(self) -> bool:
+        return bool(self._flashing_active)
 
     def close(self) -> None:
         self._closed = True

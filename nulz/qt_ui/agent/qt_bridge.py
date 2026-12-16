@@ -145,9 +145,14 @@ class QtWorkbenchBridge(QObject):
     def can_tx_gate(self) -> CanTxGate:
         return self._can_tx_gate
 
+    def is_flashing_active(self) -> bool:
+        return bool(getattr(self.window, "_flashing_active", False))
+
     def confirm_can_tx(
         self, request: CanTxConfirmationRequest
     ) -> CanTxApprovalDecision:
+        if self.is_flashing_active():
+            return CanTxApprovalDecision("deny", "Blocked while ECU flashing is active.")
         if self._can_tx_confirmer_override is not None:
             return self._can_tx_confirmer_override(request)
         dlg = CanTxConfirmDialog(request, parent=self.window)

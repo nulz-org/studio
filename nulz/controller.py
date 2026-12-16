@@ -294,6 +294,7 @@ class DashboardController(
 
         self.stop_event: threading.Event | None = None
         self.worker = None
+        self._retiring_workers: list[threading.Thread] = []
         self.control_requests: ControlMailbox | queue.Queue | None = None
         self.control_active = False
         self.source_gate = GateHolder(SourceGate(generation=self.generation))
@@ -888,10 +889,23 @@ class DashboardController(
         self.watch_request = None
         self.watch_echo_reported = None
         self._publish_source_gate(stop_requested=True)
+        was_demo = bool(self.demo_source)
         self.demo_source = False
         if self.stop_event is not None:
             self.stop_event.set()
         self.stop_event = None
+        prev_worker = self.worker
+        if (
+            prev_worker is not None
+            and getattr(prev_worker, "is_alive", lambda: False)()
+            and getattr(prev_worker, "name", "") != "replay-loader"
+            and not was_demo
+        ):
+            self._retiring_workers = [
+                w for w in self._retiring_workers if getattr(w, "is_alive", lambda: False)()
+            ]
+            if prev_worker not in self._retiring_workers:
+                self._retiring_workers.append(prev_worker)
         self.worker = None
         self.control_requests = None
         self.control_active = False
@@ -910,6 +924,14 @@ class DashboardController(
                 cb()
             except Exception:
                 self.log.exception("source stop listener failed")
+
+    def active_retiring_live_workers(self) -> tuple[threading.Thread, ...]:
+        """Return previously stopped live transport workers whose threads have not exited yet."""
+        alive = [
+            w for w in self._retiring_workers if getattr(w, "is_alive", lambda: False)()
+        ]
+        self._retiring_workers = alive
+        return tuple(alive)
 
     def add_source_stop_listener(self, callback: Callable[[], None]) -> None:
         if callback not in self._source_stop_callbacks:

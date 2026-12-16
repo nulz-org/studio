@@ -180,6 +180,8 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
             can_id_val = args.get("can_id")
 
             def _get_load_params() -> tuple[int, Path | None, Any]:
+                if bridge.is_flashing_active():
+                    raise McpToolError("Blocked while ECU flashing is active.")
                 ctrl = bridge.controller()
                 cid = int(ctrl.model.can_id) if can_id_val is None else int(
                     int(str(can_id_val), 0) if isinstance(can_id_val, str) else can_id_val
@@ -202,6 +204,8 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 raise McpToolError(str(error)) from error
 
             def _install() -> dict[str, Any]:
+                if bridge.is_flashing_active():
+                    raise McpToolError("Blocked while ECU flashing is active.")
                 ctrl = bridge.controller()
                 ctrl.stop_source()
                 ctrl.stop_all_protocol_sessions()
@@ -367,6 +371,8 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     "trc_path": str(ctrl._live_trc_path) if ctrl._live_trc_path else None,
                     "elapsed_s": round(float(ctrl._last_recording_elapsed), 3),
                 }
+            if bridge.is_flashing_active():
+                raise McpToolError("Blocked while ECU flashing is active.")
             if action == "stop":
                 was_recording = ctrl.recorder is not None
                 ctrl.stop_recording()

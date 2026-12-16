@@ -61,6 +61,7 @@ class _FlashWorkerSignals(QObject):
     progress = Signal(object)
     preflight_finished = Signal(int, object)
     op_finished = Signal(int, object)
+    worker_exited = Signal()
 
 
 class FlashDialog(QDialog):
@@ -77,6 +78,7 @@ class FlashDialog(QDialog):
         default_channel: str = "",
         default_interface: str = "",
         default_bitrate: int = 500_000,
+        default_reset_channel: bool = False,
         active_rom_bytes: bytes | None = None,
         active_rom_definition: RomDefinition | None = None,
         active_rom_label: str = "",
@@ -100,6 +102,7 @@ class FlashDialog(QDialog):
         self._default_channel = default_channel.strip()
         self._default_interface = default_interface.strip()
         self._default_bitrate = int(default_bitrate) if default_bitrate else 500_000
+        self._default_reset_channel = bool(default_reset_channel)
         self._rom_definition_resolver = rom_definition_resolver
         self._live_bus_conflict_provider = live_bus_conflict_provider
         self._on_disconnect_live_bus = on_disconnect_live_bus
@@ -130,6 +133,11 @@ class FlashDialog(QDialog):
 
         self._closed = False
         self._signals_cleaned = False
+        self._defer_signal_delete = False
+        self._worker_running = False
+        self._signal_lock = threading.Lock()
+        self._last_emitted_state: tuple[FlashState, bool] | None = None
+        self._last_progress_emit: tuple[FlashState, float] | None = None
         self._operation_active = False
         self._current_state: FlashState = "idle"
         self._op_seq = 0
@@ -366,6 +374,7 @@ class FlashDialog(QDialog):
 
         self.log_box = QPlainTextEdit(self)
         self.log_box.setReadOnly(True)
+        self.log_box.setMaximumBlockCount(2000)
         self.log_box.setMaximumHeight(140)
         root.addWidget(self.log_box)
 
@@ -377,6 +386,11 @@ class FlashDialog(QDialog):
     @property
     def state_machine(self) -> FlashStateMachine:
         return self._machine
+
+    @property
+    def has_deferred_worker_cleanup(self) -> bool:
+        with self._signal_lock:
+            return self._defer_signal_delete
 
     @property
     def is_operation_active(self) -> bool:
@@ -443,8 +457,8 @@ class FlashDialog(QDialog):
                 return ""
         try:
             return str(self._live_bus_conflict_provider() or "").strip()
-        except Exception:
-            return ""
+        except Exception as exc:
+            return f"unable to verify live bus state ({exc})"
 
     def _refresh_bus_conflict_banner(self) -> None:
         reason = self._bus_conflict_reason()
@@ -492,12 +506,17 @@ class FlashDialog(QDialog):
                     self.transport_combo.addItem("(No compatible transport plugin)", "")
             else:
                 self.transport_combo.addItem("(No transport configured)", "")
-        preferred = prev_tid or self._default_transport_provider
-        if preferred:
+        for candidate in (prev_tid, self._default_transport_provider):
+            if not candidate:
+                continue
+            matched = False
             for idx in range(self.transport_combo.count()):
-                if str(self.transport_combo.itemData(idx) or "") == preferred:
+                if str(self.transport_combo.itemData(idx) or "") == candidate:
                     self.transport_combo.setCurrentIndex(idx)
+                    matched = True
                     break
+            if matched:
+                break
         self.transport_combo.blockSignals(False)
 
     def refresh_providers(self) -> None:
@@ -519,8 +538,10 @@ class FlashDialog(QDialog):
         target = provider_id.strip().lower()
         for idx in range(self.provider_combo.count()):
             if str(self.provider_combo.itemData(idx) or "").strip().lower() == target:
+                prev_idx = self.provider_combo.currentIndex()
                 self.provider_combo.setCurrentIndex(idx)
-                self._on_provider_changed()
+                if prev_idx == idx or self.provider_combo.signalsBlocked():
+                    self._on_provider_changed()
                 return True
         return False
 
@@ -617,7 +638,9 @@ class FlashDialog(QDialog):
 
     def _sync_controls(self) -> None:
         active = self.is_operation_active
-        ponr = is_point_of_no_return_state(self._current_state)
+        ponr = self._machine.is_point_of_no_return or is_point_of_no_return_state(
+            self._current_state
+        )
         prov = self.selected_provider()
         caps = provider_capabilities(prov) if prov is not None else None
         has_img = bool(self._target_image)
@@ -672,17 +695,39 @@ class FlashDialog(QDialog):
             self.log_box.appendPlainText(text)
 
     def _emit_safe(self, sig: Any, *args: Any) -> None:
-        if self._closed or self._signals_cleaned:
-            return
-        try:
-            sig.emit(*args)
-        except RuntimeError:
-            pass
+        with self._signal_lock:
+            if self._closed or self._signals_cleaned:
+                return
+            try:
+                sig.emit(*args)
+            except RuntimeError:
+                pass
 
     def _on_machine_state_change_threadsafe(self, state: FlashState, active: bool) -> None:
+        pair = (state, bool(active))
+        with self._signal_lock:
+            if self._last_emitted_state == pair:
+                return
+            self._last_emitted_state = pair
         self._emit_safe(self._signals.state_changed, state, bool(active))
 
     def _on_progress_threadsafe(self, prog: FlashProgress) -> None:
+        now = time.monotonic()
+        is_boundary = (
+            prog.bytes_total <= 0
+            or prog.bytes_done <= 0
+            or prog.bytes_done >= prog.bytes_total
+        )
+        with self._signal_lock:
+            last = self._last_progress_emit
+            if (
+                not is_boundary
+                and last is not None
+                and last[0] == prog.state
+                and (now - last[1]) < 0.05
+            ):
+                return
+            self._last_progress_emit = (prog.state, now)
         self._emit_safe(self._signals.progress, prog)
 
     def _handle_state_changed(self, state: str, active: bool) -> None:
@@ -698,18 +743,26 @@ class FlashDialog(QDialog):
     def _handle_progress(self, prog: FlashProgress) -> None:
         if self._closed:
             return
+        state_changed = prog.state != self._current_state
         self._current_state = prog.state
-        self.state_label.setText(f"State: {prog.state.upper()}")
+        if state_changed:
+            self.state_label.setText(f"State: {prog.state.upper()}")
         if prog.bytes_total > 0:
             self.progress_bar.setValue(int(round(prog.fraction * 100.0)))
-        if prog.message:
+        if prog.message and (
+            state_changed
+            or prog.bytes_total <= 0
+            or prog.bytes_done <= 0
+            or prog.bytes_done >= prog.bytes_total
+        ):
             self._append_log(prog.message)
-        self._sync_controls()
+        if state_changed or self._machine.is_point_of_no_return:
+            self._sync_controls()
 
     def _snapshot_transport_selection(self) -> tuple[str, str]:
         """Read transport combo and channel edit strictly on the Qt GUI thread."""
         tid = str(self.transport_combo.currentData() or "").strip()
-        channel = self.channel_edit.text().strip() or self._default_channel
+        channel = self.channel_edit.text().strip()
         return tid, channel
 
     def _open_connection(
@@ -734,9 +787,13 @@ class FlashDialog(QDialog):
             raise RuntimeError(
                 f"Transport {transport_id!r} requires a channel/device name (e.g. PCAN_USBBUS1 or serial port)."
             )
-        tp = self._transport_registry.get(transport_id)
+        try:
+            tp = self._transport_registry.get(transport_id)
+        except KeyError as exc:
+            raise RuntimeError(f"Transport provider {transport_id!r} is not registered.") from exc
         if tp is None:
             raise RuntimeError(f"Transport provider {transport_id!r} is not registered.")
+        can_bitrate = self._default_bitrate if self._default_bitrate >= 125_000 else 500_000
         if transport_id == "serial-kline":
             # Nissan SH705x K-Line / ISO 14230 runs at 10400 baud (not Subaru 4800 baud).
             cfg = TransportConfig(
@@ -748,30 +805,33 @@ class FlashDialog(QDialog):
                 listen_only=False,
             )
         elif transport_id == "j2534":
-            # Never forward a K-Line default interface (iso9141/iso14230) to CAN ISO-TP flashers.
+            # Never forward a K-Line default interface or baudrate to CAN ISO-TP flashers.
             cfg = TransportConfig(
                 provider_id=transport_id,
                 channel=channel,
                 interface="can",
                 protocol="can",
-                bitrate=self._default_bitrate,
+                bitrate=can_bitrate,
                 listen_only=False,
             )
         else:
             iface = self._default_interface if transport_id == self._default_transport_provider else ""
-            if not iface and transport_id == "python-can":
+            if transport_id == "python-can":
                 ch_u = channel.upper()
                 if ch_u.startswith("PCAN_"):
                     iface = "pcan"
-                elif channel.startswith(("can", "vcan", "slcan")):
+                elif channel.startswith("vcan"):
+                    iface = "virtual" if self._default_interface.lower() == "virtual" else "socketcan"
+                elif channel.startswith(("can", "slcan")):
                     iface = "socketcan"
             cfg = TransportConfig(
                 provider_id=transport_id,
                 channel=channel,
                 interface=iface,
                 protocol="can",
-                bitrate=self._default_bitrate,
+                bitrate=can_bitrate,
                 listen_only=False,
+                reset_channel=self._default_reset_channel if transport_id == "python-can" else False,
             )
         conn = tp.open(cfg)
         return conn, True
@@ -840,27 +900,41 @@ class FlashDialog(QDialog):
             self._on_flashing_active_changed(True)
         self._sync_controls()
 
+        with self._signal_lock:
+            self._last_emitted_state = None
+            self._last_progress_emit = None
+            self._worker_running = True
+
         def _runner() -> None:
             try:
-                res = target_fn()
-            except Exception as exc:
+                try:
+                    res = target_fn()
+                except Exception as exc:
+                    if is_preflight:
+                        res = None
+                        self._emit_safe(
+                            self._signals.progress,
+                            FlashProgress(state="error", message=f"Preflight error: {exc}"),
+                        )
+                    else:
+                        res = FlashSessionOutcome(
+                            ok=False,
+                            operation=operation,
+                            state="error",
+                            error=str(exc),
+                        )
                 if is_preflight:
-                    res = None
-                    self._emit_safe(
-                        self._signals.progress,
-                        FlashProgress(state="error", message=f"Preflight error: {exc}"),
-                    )
+                    self._emit_safe(self._signals.preflight_finished, seq, res)
                 else:
-                    res = FlashSessionOutcome(
-                        ok=False,
-                        operation=operation,
-                        state="error",
-                        error=str(exc),
-                    )
-            if is_preflight:
-                self._emit_safe(self._signals.preflight_finished, seq, res)
-            else:
-                self._emit_safe(self._signals.op_finished, seq, res)
+                    self._emit_safe(self._signals.op_finished, seq, res)
+            finally:
+                with self._signal_lock:
+                    self._worker_running = False
+                    if self._defer_signal_delete:
+                        try:
+                            self._signals.worker_exited.emit()
+                        except RuntimeError:
+                            pass
 
         th = threading.Thread(target=_runner, name=f"vq-flash-{seq}", daemon=True)
         self._worker_thread = th
@@ -1319,7 +1393,9 @@ class FlashDialog(QDialog):
         )
 
     def request_abort(self) -> None:
-        if is_point_of_no_return_state(self._current_state):
+        if self._machine.is_point_of_no_return or is_point_of_no_return_state(
+            self._current_state
+        ):
             self._append_log(
                 "Abort ignored: active flash erase/write has passed point of no return."
             )
@@ -1351,6 +1427,13 @@ class FlashDialog(QDialog):
                 self._on_rom_read(self._last_read_bytes, self._last_read_path)
             except Exception as exc:
                 self._append_log(f"Failed to open readback in editor: {exc}")
+            else:
+                label = (
+                    self._last_read_path.name
+                    if self._last_read_path is not None
+                    else "readback buffer"
+                )
+                self._append_log(f"Opened readback in ROM Editor: {label}")
 
     def _on_browse_image(self) -> None:
         start_dir = self._get_dir("rom") if self._get_dir is not None else ""
@@ -1439,25 +1522,55 @@ class FlashDialog(QDialog):
         self.start_recovery()
 
     def cleanup_signals(self) -> None:
-        """Idempotently disconnect and schedule deletion of the unparented worker signal bridge."""
-        self._closed = True
-        if self._signals_cleaned:
-            return
-        self._signals_cleaned = True
-        for sig in (
-            self._signals.state_changed,
-            self._signals.progress,
-            self._signals.preflight_finished,
-            self._signals.op_finished,
-        ):
-            try:
-                sig.disconnect()
-            except (RuntimeError, TypeError):
-                pass
-        try:
-            self._signals.deleteLater()
-        except RuntimeError:
-            pass
+        """Idempotently disconnect and safely schedule deletion of the unparented worker signal bridge."""
+        with self._signal_lock:
+            self._closed = True
+            if self._signals_cleaned:
+                return
+            self._signals_cleaned = True
+            worker_alive = self._worker_running
+            for sig in (
+                self._signals.state_changed,
+                self._signals.progress,
+                self._signals.preflight_finished,
+                self._signals.op_finished,
+            ):
+                try:
+                    sig.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+            if worker_alive:
+                # Defer QObject deletion and window unlock until the background thread exits so
+                # _runner() cannot emit into a deleted C++ QObject and _flashing_active never wedges.
+                self._defer_signal_delete = True
+                signals_obj = self._signals
+                on_active = self._on_flashing_active_changed
+                signal_lock = self._signal_lock
+
+                def _on_deferred_worker_exit() -> None:
+                    with signal_lock:
+                        try:
+                            signals_obj.worker_exited.disconnect()
+                        except (RuntimeError, TypeError):
+                            pass
+                        try:
+                            signals_obj.deleteLater()
+                        except RuntimeError:
+                            pass
+                    if on_active is not None:
+                        try:
+                            on_active(False)
+                        except Exception:
+                            pass
+
+                self._signals.worker_exited.connect(
+                    _on_deferred_worker_exit, Qt.ConnectionType.QueuedConnection
+                )
+            else:
+                try:
+                    self._signals.deleteLater()
+                except RuntimeError:
+                    pass
 
     def _guard_close(self) -> bool:
         if self.is_operation_active:

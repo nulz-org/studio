@@ -3054,6 +3054,183 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win.deleteLater()
                 self.app.processEvents()
 
+    def test_ecu_flasher_round3_lockouts_bus_and_transport_config(self) -> None:
+        import threading
+        import time
+        from PySide6.QtGui import QCloseEvent
+
+        from tools.can_dashboard.flashing import SimulatedFlashProvider
+        from tools.can_dashboard.mcp.bridge import CanTxConfirmationRequest
+        from tools.can_dashboard.plugins import FlashRegistry, NisprogConfig, NisprogFlashProvider
+        from tools.can_dashboard.qt_ui.agent.qt_bridge import QtWorkbenchBridge
+        from tools.can_dashboard.qt_ui.dialogs.flash_dialog import FlashDialog
+        from tools.can_dashboard.transport.base import TransportCapabilities, TransportConfig, TransportProvider, TransportRegistry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            win = DashboardMainWindow(_make_plan(Path(tmp) / "flash_r3" / "settings.json"))
+            try:
+                # 1) Retiring live worker keeps install_safety_state().live_connected=True and
+                #    real _disconnect_live_bus_for_flashing() joins it cleanly.
+                release_worker = threading.Event()
+                fake_worker = threading.Thread(target=lambda: release_worker.wait(5.0), name="can-live-test", daemon=True)
+                fake_worker.start()
+                win.controller.worker = fake_worker
+                win.controller.stop_source()
+                self.assertTrue(win.install_safety_state().live_connected)
+                self.assertIn("live CAN", win._flash_bus_conflict_reason())
+                release_worker.set()
+                win._disconnect_live_bus_for_flashing()
+                self.assertFalse(win.install_safety_state().live_connected)
+                self.assertEqual(win._flash_bus_conflict_reason(), "")
+
+                # 2) _set_flashing_active(True) locks top-bar buttons, menus, closeEvent, and QtWorkbenchBridge.
+                bridge = QtWorkbenchBridge(win)
+                win.agent_plugin = type("_StubAgent", (), {"bridge": bridge})()
+                bridge.can_tx_gate()._session_tx_ids.add(0x7E0)
+                win._last_recording_path = Path(tmp) / "last.mlg"
+                win._last_recording_path.write_bytes(b"MLVLG")
+                win._set_flashing_active(True)
+                try:
+                    self.assertTrue(bridge.is_flashing_active())
+                    self.assertEqual(bridge.can_tx_gate().granted_tx_ids(), ())
+                    dec = bridge.confirm_can_tx(
+                        CanTxConfirmationRequest(
+                            kind="control_connection",
+                            action="connect_ack",
+                            rationale="test",
+                            interface="python-can:pcan:PCAN_USBBUS1",
+                            bitrate=500_000,
+                            ack_mode=True,
+                        )
+                    )
+                    self.assertEqual(dec.decision, "deny")
+                    self.assertFalse(win.replay_btn.isEnabled())
+                    self.assertFalse(win.settings_btn.isEnabled())
+                    self.assertFalse(win._menu_actions["file.last_recording"].isEnabled())
+                    self.assertFalse(win._menu_actions["rec.trc"].isEnabled())
+                    if "ch.dynpage" in win._menu_actions:
+                        self.assertFalse(win._menu_actions["ch.dynpage"].isEnabled())
+                    ev = QCloseEvent()
+                    win.closeEvent(ev)
+                    self.assertFalse(ev.isAccepted())
+                finally:
+                    win._set_flashing_active(False)
+                    bridge.close()
+
+                # 3) Single-instance guard recovers from stale deleted dialog (RuntimeError).
+                class _DeletedDialog:
+                    def raise_(self) -> None:
+                        raise RuntimeError("Internal C++ object already deleted")
+
+                win._active_flash_dialog = _DeletedDialog()
+                win._flashing_active = True  # block exec() right after recovery check
+                win.open_flash_dialog()
+                self.assertIsNone(win._active_flash_dialog)
+                win._flashing_active = False
+
+                # 4) FlashDialog transport config, fail-closed conflict probe, PONR abort, and deferred cleanup.
+                opened_cfgs: list[TransportConfig] = []
+
+                class _CaptureTransport(TransportProvider):
+                    def __init__(self, pid: str) -> None:
+                        self.provider_id = pid
+                        self.display_name = pid
+
+                    def capabilities(self) -> TransportCapabilities:
+                        return TransportCapabilities(raw_tx=True)
+
+                    def discover(self):
+                        return ()
+
+                    def open(self, config: TransportConfig):
+                        opened_cfgs.append(config)
+                        return object()
+
+                treg = TransportRegistry()
+                treg.register(_CaptureTransport("python-can"))
+                treg.register(_CaptureTransport("j2534"))
+                treg.register(_CaptureTransport("serial-kline"))
+                freg = FlashRegistry()
+                freg.register(NisprogFlashProvider(NisprogConfig(rom_size=0x400, block_size=0x200)))
+
+                dlg = FlashDialog(
+                    freg,
+                    transport_registry=treg,
+                    default_transport_provider="python-can",
+                    default_channel="PCAN_USBBUS1",
+                    default_interface="pcan",
+                    default_bitrate=10_400,  # K-Line default must NOT leak into CAN transports
+                    default_reset_channel=True,
+                    live_bus_conflict_provider=lambda: (_ for _ in ()).throw(RuntimeError("probe boom")),
+                    parent=win,
+                )
+                try:
+                    # Throwing conflict probe fails closed!
+                    self.assertIn("unable to verify", dlg._bus_conflict_reason())
+                    self.assertFalse(dlg.read_btn.isEnabled())
+
+                    # Cleared channel_edit must NOT fall back to _default_channel.
+                    dlg.channel_edit.setText("")
+                    self.assertEqual(dlg._snapshot_transport_selection()[1], "")
+
+                    # CAN bitrate guard (10400 -> 500000), socketcan inference for can0, reset_channel propagation.
+                    prov = dlg.selected_provider()
+                    assert prov is not None
+                    dlg._open_connection(prov, transport_id="python-can", channel="can0")
+                    self.assertEqual(opened_cfgs[-1].interface, "socketcan")
+                    self.assertEqual(opened_cfgs[-1].bitrate, 500_000)
+                    self.assertTrue(opened_cfgs[-1].reset_channel)
+
+                    dlg._open_connection(prov, transport_id="j2534", channel="Tactrix")
+                    self.assertEqual(opened_cfgs[-1].interface, "can")
+                    self.assertEqual(opened_cfgs[-1].bitrate, 500_000)
+
+                    with self.assertRaises(RuntimeError):
+                        dlg._open_connection(prov, transport_id="nonexistent", channel="can0")
+
+                    # request_abort checks live machine PONR even when _current_state lags!
+                    dlg._current_state = "backup"
+                    dlg._machine._state = "erasing"
+                    dlg.request_abort()
+                    self.assertFalse(dlg._machine._cancel_event.is_set())
+                    dlg._machine._state = "idle"
+                finally:
+                    dlg.cleanup_signals()
+                    dlg.deleteLater()
+
+                # 5) Emergency cleanup_signals() while worker is running defers unlock cleanly to worker exit.
+                unblock = threading.Event()
+                freg2 = FlashRegistry()
+                freg2.register(SimulatedFlashProvider(b"\xAA" * 0x400, block_size=0x200))
+                dlg2 = FlashDialog(
+                    freg2,
+                    on_flashing_active_changed=win._set_flashing_active,
+                    parent=win,
+                )
+                try:
+                    dlg2._begin_worker(
+                        operation="read",
+                        is_preflight=False,
+                        target_fn=lambda: (unblock.wait(5.0), None)[1],
+                    )
+                    self.assertTrue(win._flashing_active)
+                    dlg2.cleanup_signals()
+                    self.assertTrue(dlg2.has_deferred_worker_cleanup)
+                    unblock.set()
+                    deadline = time.monotonic() + 3.0
+                    while win._flashing_active and time.monotonic() < deadline:
+                        self.app.processEvents()
+                        time.sleep(0.01)
+                    self.assertFalse(win._flashing_active)
+                finally:
+                    unblock.set()
+                    dlg2.cleanup_signals()
+                    dlg2.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -198,6 +198,8 @@ def _submit_frames_chunked(
         deadline = time.monotonic() + 5.0
         while True:
             def _submit_one(t=tuples, capture_seq=not captured_seq) -> tuple[str, str, int | None, int | None]:
+                if bridge.is_flashing_active():
+                    return ("flashing", "Blocked while ECU flashing is active.", None, None)
                 ctrl = bridge.controller()
                 if expected_generation is not None and (
                     int(ctrl.generation) != expected_generation
@@ -219,6 +221,8 @@ def _submit_frames_chunked(
                 return ("ok" if ok else "err", detail, req_id, seq_now)
 
             status, detail, req_id, seq_now = bridge.invoke(_submit_one)
+            if status == "flashing":
+                raise McpToolError(detail)
             if status == "bus_changed":
                 if sent_count == 0:
                     raise _BusChangedError(detail)
@@ -333,6 +337,8 @@ def _collect_responses(
                     fc_bytes = isotp.last_flow_control_frame or ISOTP_FLOW_CONTROL
 
                     def _send_fc(payload=fc_bytes) -> tuple[bool, str, int | None]:
+                        if bridge.is_flashing_active():
+                            return False, "bus_changed", None
                         ctrl = bridge.controller()
                         if (
                             expected_generation is not None
@@ -427,6 +433,8 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                 flow_control_ext = frames[0].is_extended_id
 
         def _preflight() -> tuple[str, int, bool, int, int]:
+            if bridge.is_flashing_active():
+                raise McpToolError("Blocked while ECU flashing is active.")
             ctrl = bridge.controller()
             if ctrl.player is not None:
                 raise McpToolError("CAN transmit is unavailable while replay is active.")
@@ -533,7 +541,12 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
     def _discover_adapters_payload() -> dict[str, Any]:
         # Fetch only the registry reference on the UI thread; run OS/driver
         # discovery off the Qt GUI thread so scanning never freezes the UI.
-        reg = bridge.invoke(lambda: bridge.controller().transport_registry)
+        def _get_reg():
+            if bridge.is_flashing_active():
+                raise McpToolError("Blocked while ECU flashing is active.")
+            return bridge.controller().transport_registry
+
+        reg = bridge.invoke(_get_reg)
         devices = reg.discover_all()
         return {
             "action": "discover_adapters",
@@ -573,9 +586,10 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
             return _discover_adapters_payload()
 
         if action == "disconnect":
-            revoked = bridge.can_tx_gate().revoke_session_grants()
-
             def _disconnect() -> dict[str, Any]:
+                if bridge.is_flashing_active():
+                    raise McpToolError("Blocked while ECU flashing is active.")
+                revoked = bridge.can_tx_gate().revoke_session_grants()
                 ctrl = bridge.controller()
                 ctrl.stop_source()
                 return {
@@ -597,6 +611,8 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                 raise McpToolError(f"bitrate out of range (1200..8000000): {bitrate_val}")
 
             def _validate_connect() -> tuple[str, str, str, bool, int, int]:
+                if bridge.is_flashing_active():
+                    raise McpToolError("Blocked while ECU flashing is active.")
                 ctrl = bridge.controller()
                 ok_tr, err_tr, norm_prov, norm_iface = ctrl.validate_live_can_transport(
                     raw_provider, raw_interface
@@ -666,6 +682,8 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
             revoked = bridge.can_tx_gate().revoke_session_grants()
 
             def _connect() -> dict[str, Any]:
+                if bridge.is_flashing_active():
+                    raise McpToolError("Blocked while ECU flashing is active.")
                 ctrl = bridge.controller()
                 ok = ctrl.start_pcan(
                     channel,
@@ -707,6 +725,8 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
         rationale = _require_rationale(args)
 
         def _prepare_control() -> tuple[str, int, bool, tuple[CanTxFrameSpec, ...], int]:
+            if bridge.is_flashing_active():
+                raise McpToolError("Blocked while ECU flashing is active.")
             ctrl = bridge.controller()
             if not ctrl.control_ready():
                 raise McpToolError(ctrl.control_status)
@@ -785,6 +805,8 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
             }
 
         def _execute() -> dict[str, Any]:
+            if bridge.is_flashing_active():
+                raise McpToolError("Blocked while ECU flashing is active.")
             ctrl = bridge.controller()
             if int(ctrl.generation) != gen_pre or not ctrl.control_ready():
                 return {

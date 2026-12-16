@@ -1224,6 +1224,289 @@ class FlashingSubsystemTests(unittest.TestCase):
         self.assertFalse(res_rst.ok)
         self.assertIn("HardReset", res_rst.detail)
 
+    def test_round3_safety_protocol_and_mcp_lockout_hardening(self) -> None:
+        from tools.can_dashboard.controller import DashboardController
+        from tools.can_dashboard.mcp.bridge import HeadlessWorkbenchBridge
+        from tools.can_dashboard.mcp.errors import McpToolError
+        from tools.can_dashboard.mcp.protocol import ToolRegistry
+        from tools.can_dashboard.mcp.tools_can import register_can_tools
+        from tools.can_dashboard.mcp.tools_write import register_write_tools
+        from tools.can_dashboard.plugins.flashers.nisprog import (
+            SH7058_ERASE_BLOCKS,
+            SH7058_ROM_SIZE,
+            SH7059_ERASE_BLOCKS,
+            SH7059_ROM_SIZE,
+            _recv_kline_frame,
+        )
+        from tools.can_dashboard.protocols.base import IsoTpRequestClient
+        from tools.can_dashboard.transport.isotp import IsoTpTimeoutError
+
+        # 1) SH7058*/SH7059* MCU variants resolve exact hardware erase blocks; invalid configs rejected.
+        self.assertEqual(NisprogConfig(mcu="SH7058S").resolved_erase_blocks(), SH7058_ERASE_BLOCKS)
+        self.assertEqual(NisprogConfig(mcu="SH705828N").resolved_erase_blocks(), SH7058_ERASE_BLOCKS)
+        self.assertEqual(
+            NisprogConfig(mcu="SH705927N", rom_size=SH7059_ROM_SIZE).resolved_erase_blocks(),
+            SH7059_ERASE_BLOCKS,
+        )
+        with self.assertRaises(ValueError):
+            NisprogConfig(diag_tx_id=0x7E0, diag_rx_id=0x7E0)
+        with self.assertRaises(ValueError):
+            NisprogConfig(rom_size=0x400, erase_blocks=((0x100, 0x400),))
+        with self.assertRaises(ValueError):
+            NisprogConfig(rom_size=0x400, erase_blocks=((0x0, 0x100), (0x200, 0x400)))
+        with self.assertRaises(ValueError):
+            UdsFlashConfig(tx_id=0x7E0, rx_id=0x7E0)
+        with self.assertRaises(ValueError):
+            UdsFlashConfig(tx_id=0x800, rx_id=0x7E8, is_extended_id=False)
+
+        # blk >= 256 rejected before touching bus (never wraps to EB0!)
+        nis_256 = NisprogFlashProvider(
+            NisprogConfig(
+                mcu="GENERIC",
+                rom_size=0x100 * 300,
+                block_size=0x100,
+                kernel_tx_id=0x700,
+                kernel_rx_id=0x708,
+                hardware_qualified=True,
+            )
+        )
+        bad_blk_res = nis_256.write_blocks(object(), b"\xAA" * (0x100 * 300), (256,), confirmed=True)
+        self.assertFalse(bad_blk_res.ok)
+        self.assertIn("255", bad_blk_res.detail)
+
+        # 2) FlashStateMachine._op_lock never leaks on invalid image or invalid mode.
+        stock = _make_rom_image(0x400)
+        sim = SimulatedFlashProvider(stock, block_size=0x200)
+        fsm = FlashStateMachine()
+        bad_img_out = fsm.write_rom(sim, None, None)  # type: ignore[arg-type]
+        self.assertFalse(bad_img_out.ok)
+        bad_rec_out = fsm.recover_ecu(sim, None, None)  # type: ignore[arg-type]
+        self.assertFalse(bad_rec_out.ok)
+        bad_mode_out = fsm.write_rom(sim, None, stock, mode="BLOCK")  # type: ignore[arg-type]
+        self.assertFalse(bad_mode_out.ok)
+        self.assertIn("invalid flash write mode", bad_mode_out.error)
+        self.assertTrue(fsm.read_rom(sim, None).ok)
+
+        # 3) UDS pre-erase validation: transfer_chunk_size <= 0 and block-1 ALFID overflow fail BEFORE 0x31.
+        erased_calls: list[bytes] = []
+
+        def _track_erase(_rid: int, pdu: bytes) -> bytes:
+            if pdu[0] == 0x10:
+                return bytes((0x50, pdu[1]))
+            if pdu[0] == 0x31:
+                erased_calls.append(pdu)
+                return bytes((0x71, 0x01, 0xFF, 0x00, 0x00))
+            return bytes((0x7F, pdu[0], 0x11))
+
+        conn_track = _LoopbackIsoTpConnection(_track_erase, rx_ids=(0x7E0,), tx_map={0x7E0: 0x7E8})
+        uds_zero_chunk = UdsFlashProvider(
+            UdsFlashConfig(rom_size=0x200, block_size=0x100, transfer_chunk_size=0, hardware_qualified=True)
+        )
+        res_zc = uds_zero_chunk.write_blocks(conn_track, b"\x00" * 0x200, (0,), confirmed=True)
+        self.assertFalse(res_zc.ok)
+        self.assertEqual(erased_calls, [])
+
+        uds_alfid_ovf = UdsFlashProvider(
+            UdsFlashConfig(
+                rom_size=0x200,
+                block_size=0x100,
+                address_len_format=0x21,  # 1-byte address overflows on block 1 (0x100)
+                hardware_qualified=True,
+            )
+        )
+        res_ovf = uds_alfid_ovf.write_blocks(conn_track, b"\x00" * 0x200, (0, 1), confirmed=True)
+        self.assertFalse(res_ovf.ok)
+        self.assertEqual(erased_calls, [])
+
+        # Silent ECU reset after 0x11 0x01 (IsoTpRequestClient wraps IsoTpTimeoutError in ProtocolError).
+        def _silent_reset(_rid: int, pdu: bytes) -> bytes:
+            if pdu[0] == 0x10:
+                return bytes((0x50, pdu[1]))
+            if pdu[0] == 0x31:
+                return bytes((0x71, 0x01, 0xFF, 0x00, 0x00))
+            if pdu[0] == 0x34:
+                return bytes((0x74, 0x20, 0x01, 0x02))
+            if pdu[0] == 0x36:
+                return bytes((0x76, pdu[1]))
+            if pdu[0] == 0x37:
+                return bytes((0x77,))
+            if pdu[0] == 0x11:
+                raise IsoTpTimeoutError("ECU rebooted immediately without 0x51")
+            return bytes((0x7F, pdu[0], 0x11))
+
+        conn_silent = _LoopbackIsoTpConnection(_silent_reset, rx_ids=(0x7E0,), tx_map={0x7E0: 0x7E8})
+        uds_ok = UdsFlashProvider(
+            UdsFlashConfig(rom_size=0x200, block_size=0x200, hardware_qualified=True)
+        )
+        res_silent = uds_ok.write_blocks(conn_silent, b"\x11" * 0x200, (0,), confirmed=True)
+        self.assertTrue(res_silent.ok, res_silent.detail)
+
+        # Empty 0x27 seed fails closed in both UDS and nisprog.
+        empty_seed_conn = _LoopbackIsoTpConnection(
+            lambda _rid, pdu: bytes((0x50, pdu[1])) if pdu[0] == 0x10 else bytes((0x67, pdu[1])),
+            rx_ids=(0x7E0,),
+            tx_map={0x7E0: 0x7E8},
+        )
+        uds_seed = UdsFlashProvider(UdsFlashConfig(rom_size=0x100, seed_key_fn=lambda s: s))
+        with self.assertRaises(ProtocolError):
+            uds_seed.read_rom(empty_seed_conn)
+        nis_seed = NisprogFlashProvider(NisprogConfig(rom_size=0x100, seed_key_fn=lambda s: s))
+        with self.assertRaises(ProtocolError):
+            nis_seed._security_unlock(empty_seed_conn)
+
+        # 4) Engine hardening: gapped erase_blocks fails preflight; compare_rom_images detects gap tail;
+        #    _probe_battery_voltage unwraps IsoTpRequestClient; non-bool checksum verifier fails closed;
+        #    empty string backup_dir fails closed.
+        class _GappedProvider:
+            provider_id = "mock.gapped"
+            display_name = "Gapped"
+            supported_ecus = ("JK08A",)
+
+            def capabilities(self) -> FlashCapabilities:
+                return FlashCapabilities(
+                    supports_read=True,
+                    supports_verify=True,
+                    supports_write=True,
+                    supports_block_write=True,
+                    write_hardware_qualified=True,
+                    erase_blocks=((0x000, 0x100), (0x200, 0x400)),
+                    block_size=0x100,
+                )
+
+            def identify_ecu(self, _conn):
+                return FlashEcuIdentity(ecu_id="JK08A", rom_id="JK08A", rom_size=0x400)
+
+        rom_def = _make_rom_def(0x400)
+        pf_gap = fsm.preflight_write(
+            _GappedProvider(),
+            None,
+            stock,
+            rom_definition=rom_def,
+            policy=FlashPolicy(read_only=False, dry_run=True),
+            checksum_verifier=lambda _b: "CHECKSUM FAILED!",  # type: ignore[arg-type]
+        )
+        self.assertFalse(pf_gap.passed)
+        fail_codes = {c.code for c in pf_gap.blocking_failures}
+        self.assertIn("block_size_valid", fail_codes)
+        self.assertIn("checksum_valid", fail_codes)
+
+        # Tail gap detection in compare_rom_images
+        cmp_gap = compare_rom_images(
+            b"\x00" * 0x100,
+            b"\x00" * 0x108,
+            erase_blocks=((0x000, 0x100), (0x200, 0x400)),
+        )
+        self.assertFalse(cmp_gap.identical)
+        self.assertEqual(cmp_gap.differing_blocks, (2,))
+
+        # _probe_battery_voltage unwraps IsoTpRequestClient for providers without read_battery_voltage
+        class _NoVbattProvider:
+            provider_id = "mock.novbatt"
+            display_name = "NoVbatt"
+            supported_ecus = ("JK08A",)
+
+            def capabilities(self) -> FlashCapabilities:
+                return FlashCapabilities(
+                    supports_read=True,
+                    supports_verify=True,
+                    supports_write=True,
+                    write_hardware_qualified=True,
+                    block_size=0x200,
+                )
+
+            def identify_ecu(self, _conn):
+                return FlashEcuIdentity(ecu_id="JK08A", rom_id="JK08A", rom_size=0x400)
+
+        low_v_conn = _LoopbackIsoTpConnection(
+            lambda _rid, pdu: b"\x7F\x00\x11",
+            rx_ids=(0x7E0,),
+            tx_map={0x7E0: 0x7E8},
+            battery_voltage=9.5,
+        )
+        wrapped_low_v = IsoTpRequestClient(low_v_conn, tx_id=0x7E0, rx_id=0x7E8)
+        pf_low_v = fsm.preflight_write(
+            _NoVbattProvider(),
+            wrapped_low_v,
+            stock,
+            rom_definition=rom_def,
+            policy=FlashPolicy(read_only=False, dry_run=False, backup_dir=""),
+            confirmed=True,
+            confirm_token=expected_confirmation_token("JK08A", hashlib.sha256(stock).hexdigest()),
+            checksum_verifier=lambda _b: True,
+        )
+        self.assertFalse(pf_low_v.passed)
+        self.assertIn("battery_voltage", {c.code for c in pf_low_v.blocking_failures})
+        self.assertIn("backup_dir_ready", {c.code for c in pf_low_v.blocking_failures})
+
+        # Boolean battery voltage reading rejected as probe error in both plugins
+        low_v_conn._battery_voltage = True  # type: ignore[assignment]
+        with self.assertRaises(TypeError):
+            NisprogFlashProvider().read_battery_voltage(wrapped_low_v)
+        with self.assertRaises(TypeError):
+            UdsFlashProvider().read_battery_voltage(wrapped_low_v)
+
+        # 5) K-Line frame validation (CARB 0x40 and zero-length 0x00 0x00 0x00) + flush + ext-id check
+        class _RawBytesConn(TransportConnection):
+            def __init__(self, rx_bytes: bytes) -> None:
+                super().__init__(TransportConfig(provider_id="serial-kline", protocol="iso14230"))
+                self._buf = bytearray(rx_bytes)
+                self.flushed = 0
+
+            def open(self) -> None:
+                self._open = True
+
+            def close(self) -> None:
+                self._open = False
+
+            def flush(self) -> None:
+                self.flushed += 1
+
+            def read_bytes(self, nbytes: int, timeout_s: float = 0.1) -> bytes:
+                out = bytes(self._buf[:nbytes])
+                del self._buf[:nbytes]
+                return out
+
+            def write_bytes(self, data: bytes) -> int:
+                return len(data)
+
+        with self.assertRaises(ProtocolError):
+            _recv_kline_frame(_RawBytesConn(b"\x41\x00\x41"), timeout_s=0.1, clock=lambda: 0.0)
+        with self.assertRaises(ProtocolError):
+            _recv_kline_frame(_RawBytesConn(b"\x00\x00\x00"), timeout_s=0.1, clock=lambda: 0.0)
+        ext_client = IsoTpRequestClient(low_v_conn, tx_id=0x7E0, rx_id=0x7E8, is_extended_id=True)
+        rebuilt_nis = NisprogFlashProvider()._client(ext_client)
+        self.assertFalse(rebuilt_nis.is_extended_id)
+
+        # 6) MCP tools block CAN/source/recording mutations while flashing is active.
+        ctrl = DashboardController()
+        bridge = HeadlessWorkbenchBridge(ctrl)
+        bridge.set_flashing_active(True)
+        reg = ToolRegistry()
+        register_can_tools(reg, bridge)
+        register_write_tools(reg, bridge)
+        def _call_tool(name: str, args: dict) -> dict:
+            spec = reg.get(name)
+            assert spec is not None
+            return spec.handler(args)
+
+        with self.assertRaises(McpToolError):
+            _call_tool("discover_can_adapters", {})
+        with self.assertRaises(McpToolError):
+            _call_tool("control_can_connection", {"action": "connect", "listen_only": True})
+        with self.assertRaises(McpToolError):
+            _call_tool("control_can_connection", {"action": "disconnect"})
+        with self.assertRaises(McpToolError):
+            _call_tool("control_recording", {"action": "start"})
+        # Read-only recording status remains allowed.
+        status_res = _call_tool("control_recording", {"action": "status"})
+        self.assertIn("recording", status_res)
+        with tempfile.TemporaryDirectory() as td:
+            dummy_log = Path(td) / "sample.mlg"
+            dummy_log.write_bytes(b"MLVLG")
+            with self.assertRaises(McpToolError):
+                _call_tool("control_replay", {"action": "open", "path": str(dummy_log)})
+        bridge.close()
+
 
 if __name__ == "__main__":
     unittest.main()

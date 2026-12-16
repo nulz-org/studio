@@ -410,7 +410,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
 
     has_last = bool(last_rec_key)
     _set_en("file.save_recording", in_replay or has_last)
-    _set_en("file.last_recording", has_last)
+    _set_en("file.last_recording", has_last and not flashing)
     _set_txt("file.last_recording", f"Last Recording ({last_rec.name})" if (has_last and last_rec) else "Last Recording")
     _set_en("file.export_loop", in_replay)
     _set_en("file.presets", True)
@@ -444,6 +444,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
     _set_en("tools.ecu_tools", not flashing)
     _set_en("tools.plugins", not flashing)
     _set_en("tools.protocol", not flashing)
+    _set_en("rec.trc", not flashing)
     _set_chk("rec.trc", window.controller.settings.record_trc)
     _set_txt("rec.replay", "Switch to Live Mode" if in_replay else "Switch to Replay Mode")
     _set_txt("rec.play", "Pause Playback (Space)" if playing else "Play Playback (Space)")
@@ -467,3 +468,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
 
     for listener in tuple(getattr(window, "_menu_state_listeners", ())):
         listener(a)
+
+    # Lock plugin-contributed bus/agent actions while ECU flashing is active.
+    for key in ("ch.dynpage", "agent.mcp_running", "agent.external", "agent.settings"):
+        _set_en(key, not flashing)
