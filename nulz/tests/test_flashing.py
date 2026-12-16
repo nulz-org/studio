@@ -1507,6 +1507,83 @@ class FlashingSubsystemTests(unittest.TestCase):
                 _call_tool("control_replay", {"action": "open", "path": str(dummy_log)})
         bridge.close()
 
+        # 7) Round-4 hardening: read_rom/write_blocks validate before bus access,
+        #    _probe_battery_voltage preserves TypeError and avoids double calls,
+        #    nisprog "auto" checks cfg.interface.
+        from tools.can_dashboard.flashing.engine import _probe_battery_voltage
+
+        bus_frames: list[bytes] = []
+        spy_conn = _LoopbackIsoTpConnection(
+            lambda _rid, pdu: (bus_frames.append(pdu), bytes((0x50, pdu[1])))[1],
+            rx_ids=(0x7E0,),
+            tx_map={0x7E0: 0x7E8},
+        )
+        with self.assertRaises(ProtocolError):
+            UdsFlashProvider(UdsFlashConfig(rom_size=0, read_chunk_size=0)).read_rom(spy_conn)
+        with self.assertRaises(ProtocolError):
+            NisprogFlashProvider(NisprogConfig(rom_size=0x100, read_chunk_size=0)).read_rom(spy_conn)
+        with self.assertRaises(ProtocolError):
+            NisprogFlashProvider(
+                NisprogConfig(rom_size=0x200, read_use_alfid=True, read_alfid=0x11)
+            ).read_rom(spy_conn)
+        self.assertEqual(bus_frames, [])
+
+        # kern_client routing validated before 0x10 0x85 / 0x27 / kernel_upload_fn
+        uploaded = []
+        orphan_client = IsoTpRequestClient(spy_conn, tx_id=0x7E0, rx_id=0x7E8)
+        orphan_client.connection = None  # type: ignore[assignment]
+        nis_kern = NisprogFlashProvider(
+            NisprogConfig(
+                mcu="GENERIC",
+                rom_size=0x400,
+                block_size=0x400,
+                kernel_tx_id=0x700,
+                kernel_rx_id=0x708,
+                kernel_upload_fn=lambda _c: uploaded.append(True),
+                hardware_qualified=True,
+            )
+        )
+        with self.assertRaises(ProtocolError):
+            nis_kern.write_blocks(orphan_client, b"\xAA" * 0x400, (0,), confirmed=True)
+        self.assertEqual(bus_frames, [])
+        self.assertEqual(uploaded, [])
+
+        # _probe_battery_voltage calls connection once and preserves provider TypeError message.
+        probe_calls: list[str] = []
+
+        class _TypeErrProv:
+            def read_battery_voltage(self, _conn):
+                probe_calls.append("prov")
+                raise TypeError("invalid boolean battery voltage reading: True")
+
+        class _TypeErrConn:
+            def read_battery_voltage(self):
+                probe_calls.append("conn")
+                raise TypeError("bad adapter reading")
+
+        v_out, err_out = _probe_battery_voltage(_TypeErrProv(), object(), None)
+        self.assertIsNone(v_out)
+        self.assertIn("invalid boolean battery voltage", err_out)
+        self.assertEqual(probe_calls, ["prov"])
+        probe_calls.clear()
+        v_out2, err_out2 = _probe_battery_voltage(object(), _TypeErrConn(), None)
+        self.assertIsNone(v_out2)
+        self.assertEqual(err_out2, "bad adapter reading")
+        self.assertEqual(probe_calls, ["conn"])
+
+        # "auto" transport mode detects K-Line when cfg.interface is iso14230 (even if protocol=="can").
+        class _J2534KlineConn(TransportConnection):
+            def __init__(self) -> None:
+                super().__init__(TransportConfig(provider_id="j2534", interface="iso14230", protocol="can"))
+
+            def open(self) -> None:
+                self._open = True
+
+            def close(self) -> None:
+                self._open = False
+
+        self.assertEqual(NisprogFlashProvider()._effective_transport_mode(_J2534KlineConn()), "kline")
+
 
 if __name__ == "__main__":
     unittest.main()

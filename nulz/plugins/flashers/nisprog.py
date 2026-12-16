@@ -379,10 +379,13 @@ class NisprogFlashProvider:
             cfg = getattr(connection, "config", None)
             pid = str(getattr(cfg, "provider_id", "") or "").strip().lower()
             proto = str(getattr(cfg, "protocol", "") or "").strip().lower()
+            iface = str(getattr(cfg, "interface", "") or "").strip().lower()
             caps = getattr(connection, "capabilities", None)
+            kline_tokens = ("kline", "iso9141", "iso14230", "kwp2000")
             if (
                 pid == "serial-kline"
-                or proto in ("kline", "iso9141", "iso14230", "kwp2000")
+                or proto in kline_tokens
+                or iface in kline_tokens
                 or (bool(getattr(caps, "kline_bytes", False)) and not bool(getattr(caps, "raw_tx", False)))
             ):
                 return "kline"
@@ -585,21 +588,30 @@ class NisprogFlashProvider:
         on_progress: Callable[[int, int], None] | None = None,
     ) -> bytes:
         """Dump full SH7058/SH7059 ROM image via chunked ``0x23`` ReadMemoryByAddress."""
-        mode = self._effective_transport_mode(connection)
-        client = self._client(connection) if mode == "can" else None
-        self._enter_session(connection, 0xC0, client=client)
         total = int(self.config.rom_size)
         if total <= 0:
             raise ProtocolError(f"configured rom_size must be positive, got {total}")
+        req_chunk = int(self.config.read_chunk_size)
+        if req_chunk <= 0:
+            raise ProtocolError(
+                f"configured read_chunk_size must be positive, got {self.config.read_chunk_size}"
+            )
+        mode = self._effective_transport_mode(connection)
         transport_max = _KLINE_MAX_READ_PAYLOAD if mode == "kline" else _CAN_ISOTP_MAX_READ_PAYLOAD
         if self.config.read_use_alfid:
             size_len = (int(self.config.read_alfid) >> 4) & 0x0F
             if not (1 <= size_len <= 4):
                 raise ProtocolError(f"invalid read_alfid 0x{self.config.read_alfid & 0xFF:02X}")
             max_chunk = min(transport_max, (1 << (8 * size_len)) - 1)
+            chunk_sz = max(1, min(max_chunk, req_chunk))
+            # Pre-validate ALFID address/length bounds before entering diagnostic session.
+            _encode_read_alfid(self.config.read_alfid, 0, min(chunk_sz, total))
+            _encode_read_alfid(self.config.read_alfid, total - 1, 1)
         else:
             max_chunk = min(transport_max, 0xFFFF)
-        chunk_sz = max(1, min(max_chunk, int(self.config.read_chunk_size)))
+            chunk_sz = max(1, min(max_chunk, req_chunk))
+        client = self._client(connection) if mode == "can" else None
+        self._enter_session(connection, 0xC0, client=client)
         out = bytearray()
         last_ka = self._clock()
         for addr in range(0, total, chunk_sz):
@@ -757,12 +769,6 @@ class NisprogFlashProvider:
                 )
 
         diag_client = self._client(connection) if mode == "can" else None
-        # 1. Enter programming session + 0x27 SecurityAccess + optional custom kernel upload
-        self._enter_session(connection, 0x85, client=diag_client)
-        self._security_unlock(connection, client=diag_client)
-        if self.config.kernel_upload_fn is not None:
-            self.config.kernel_upload_fn(connection)
-
         kern_client = (
             self._client(
                 connection,
@@ -772,6 +778,11 @@ class NisprogFlashProvider:
             if mode == "can"
             else None
         )
+        # 1. Enter programming session + 0x27 SecurityAccess + optional custom kernel upload
+        self._enter_session(connection, 0x85, client=diag_client)
+        self._security_unlock(connection, client=diag_client)
+        if self.config.kernel_upload_fn is not None:
+            self.config.kernel_upload_fn(connection)
 
         # 2. npkern initialization sequence: SID_STARTCOMM -> SID_FLREQ -> SIDFL_UNPROTECT
         sc_resp = self._exchange(connection, bytes((NPKERN_SID_STARTCOMM,)), client=kern_client)

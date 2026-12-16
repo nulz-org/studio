@@ -2925,6 +2925,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     dry_out = dlg.run_write()
                     self.assertTrue(dry_out.ok, dry_out.error)
                     self.assertTrue(dry_out.dry_run)
+                    self.assertIn("[DRY-RUN] Simulating write block 1", dlg.log_box.toPlainText())
                     self.assertEqual(sim.rom_bytes, stock)
                     self.assertFalse(backup_dir.exists())
 
@@ -3104,6 +3105,19 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         )
                     )
                     self.assertEqual(dec.decision, "deny")
+                    from tools.can_dashboard.mcp.bridge import RomEditConfirmationRequest
+                    self.assertFalse(
+                        bridge.confirm_rom_edit(
+                            RomEditConfirmationRequest(
+                                op="set_cells",
+                                table_id="tbl",
+                                table_name="Fuel",
+                                changed_cells=1,
+                                rationale="test",
+                            )
+                        )
+                    )
+                    self.assertFalse(win.connect_btn.isEnabled())
                     self.assertFalse(win.replay_btn.isEnabled())
                     self.assertFalse(win.settings_btn.isEnabled())
                     self.assertFalse(win._menu_actions["file.last_recording"].isEnabled())
@@ -3116,6 +3130,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 finally:
                     win._set_flashing_active(False)
                     bridge.close()
+                # connect_btn re-enables immediately upon _set_flashing_active(False) without waiting 250 ms.
+                self.assertTrue(win.connect_btn.isEnabled())
 
                 # 3) Single-instance guard recovers from stale deleted dialog (RuntimeError).
                 class _DeletedDialog:

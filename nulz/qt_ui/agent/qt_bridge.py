@@ -160,6 +160,8 @@ class QtWorkbenchBridge(QObject):
         return dlg.decision()
 
     def confirm_rom_edit(self, request: RomEditConfirmationRequest) -> bool:
+        if self.is_flashing_active():
+            return False
         if self._rom_edit_confirmer_override is not None:
             return bool(self._rom_edit_confirmer_override(request))
         ans = QMessageBox.question(

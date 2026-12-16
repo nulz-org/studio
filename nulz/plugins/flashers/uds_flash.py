@@ -293,10 +293,6 @@ class UdsFlashProvider:
         on_progress: Callable[[int, int], None] | None = None,
     ) -> bytes:
         """Read ECU memory over UDS ``0x10 0x03`` + optional ``0x27`` + chunked ``0x23``."""
-        client = self._client(connection)
-        self._enter_session(client, 0x03)
-        self._security_unlock(client)
-
         total = int(self.config.rom_size)
         if total <= 0:
             raise ProtocolError(f"configured rom_size must be positive, got {total}")
@@ -308,6 +304,14 @@ class UdsFlashProvider:
         _addr_len, size_len = _decode_alfid(self.config.read_alfid)
         max_len_for_alfid = min(UDS_ISOTP_MAX_TRANSFER_DATA, (1 << (8 * size_len)) - 1)
         chunk_sz = max(1, min(max_len_for_alfid, int(self.config.read_chunk_size)))
+        # Pre-validate ALFID address/length bounds before entering diagnostic session or 0x27 unlock.
+        _encode_addr_len(self.config.read_alfid, base, min(chunk_sz, total))
+        _encode_addr_len(self.config.read_alfid, base + total - 1, 1)
+
+        client = self._client(connection)
+        self._enter_session(client, 0x03)
+        self._security_unlock(client)
+
         out = bytearray()
         for off in range(0, total, chunk_sz):
             nbytes = min(chunk_sz, total - off)

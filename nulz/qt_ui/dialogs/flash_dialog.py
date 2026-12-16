@@ -137,7 +137,9 @@ class FlashDialog(QDialog):
         self._worker_running = False
         self._signal_lock = threading.Lock()
         self._last_emitted_state: tuple[FlashState, bool] | None = None
-        self._last_progress_emit: tuple[FlashState, float] | None = None
+        self._last_progress_emit: tuple[FlashState, float, int | None] | None = None
+        self._last_progress_state: FlashState | None = None
+        self._last_progress_block: int | None = None
         self._operation_active = False
         self._current_state: FlashState = "idle"
         self._op_seq = 0
@@ -460,13 +462,13 @@ class FlashDialog(QDialog):
         except Exception as exc:
             return f"unable to verify live bus state ({exc})"
 
-    def _refresh_bus_conflict_banner(self) -> None:
-        reason = self._bus_conflict_reason()
-        has_conflict = bool(reason)
+    def _refresh_bus_conflict_banner(self, *, reason: str | None = None) -> None:
+        eff_reason = self._bus_conflict_reason() if reason is None else reason
+        has_conflict = bool(eff_reason)
         self._bus_banner.setVisible(has_conflict)
         if has_conflict:
             self.bus_conflict_label.setText(
-                f"Live CAN bus conflict: {reason}. Disconnect live telemetry and stop recording before flashing."
+                f"Live CAN bus conflict: {eff_reason}. Disconnect live telemetry and stop recording before flashing."
             )
             self.disconnect_bus_btn.setVisible(self._on_disconnect_live_bus is not None)
         else:
@@ -644,8 +646,9 @@ class FlashDialog(QDialog):
         prov = self.selected_provider()
         caps = provider_capabilities(prov) if prov is not None else None
         has_img = bool(self._target_image)
-        self._refresh_bus_conflict_banner()
-        has_conflict = bool(self._bus_conflict_reason(prov))
+        conflict_reason = self._bus_conflict_reason(prov)
+        self._refresh_bus_conflict_banner(reason=conflict_reason)
+        has_conflict = bool(conflict_reason)
         can_run = (not active) and (prov is not None) and (not has_conflict)
 
         for widget in (
@@ -720,14 +723,19 @@ class FlashDialog(QDialog):
         )
         with self._signal_lock:
             last = self._last_progress_emit
+            block_changed = (
+                prog.block_index is not None
+                and (last is None or last[2] != prog.block_index)
+            )
             if (
                 not is_boundary
+                and not block_changed
                 and last is not None
                 and last[0] == prog.state
                 and (now - last[1]) < 0.05
             ):
                 return
-            self._last_progress_emit = (prog.state, now)
+            self._last_progress_emit = (prog.state, now, prog.block_index)
         self._emit_safe(self._signals.progress, prog)
 
     def _handle_state_changed(self, state: str, active: bool) -> None:
@@ -744,19 +752,27 @@ class FlashDialog(QDialog):
         if self._closed:
             return
         state_changed = prog.state != self._current_state
+        progress_state_changed = prog.state != self._last_progress_state
+        block_changed = (
+            prog.block_index is not None and prog.block_index != self._last_progress_block
+        )
         self._current_state = prog.state
+        self._last_progress_state = prog.state
+        if prog.block_index is not None:
+            self._last_progress_block = prog.block_index
         if state_changed:
             self.state_label.setText(f"State: {prog.state.upper()}")
         if prog.bytes_total > 0:
             self.progress_bar.setValue(int(round(prog.fraction * 100.0)))
         if prog.message and (
-            state_changed
+            progress_state_changed
+            or block_changed
             or prog.bytes_total <= 0
             or prog.bytes_done <= 0
             or prog.bytes_done >= prog.bytes_total
         ):
             self._append_log(prog.message)
-        if state_changed or self._machine.is_point_of_no_return:
+        if state_changed or (self._machine.is_point_of_no_return and self.abort_btn.isEnabled()):
             self._sync_controls()
 
     def _snapshot_transport_selection(self) -> tuple[str, str]:
@@ -904,6 +920,8 @@ class FlashDialog(QDialog):
             self._last_emitted_state = None
             self._last_progress_emit = None
             self._worker_running = True
+        self._last_progress_state = None
+        self._last_progress_block = None
 
         def _runner() -> None:
             try:

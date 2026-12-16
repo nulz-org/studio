@@ -505,13 +505,26 @@ def _probe_battery_voltage(
         fn = getattr(obj, "read_battery_voltage", None)
         if callable(fn):
             try:
-                val = fn(connection) if obj is provider else fn()
-            except TypeError:
-                try:
+                if obj is provider:
+                    takes_arg = True
+                    try:
+                        sig = inspect.signature(fn)
+                        pos_params = [
+                            p
+                            for p in sig.parameters.values()
+                            if p.kind
+                            in (
+                                inspect.Parameter.POSITIONAL_ONLY,
+                                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                inspect.Parameter.VAR_POSITIONAL,
+                            )
+                        ]
+                        takes_arg = bool(pos_params)
+                    except (TypeError, ValueError):
+                        takes_arg = True
+                    val = fn(connection) if takes_arg else fn()
+                else:
                     val = fn()
-                except Exception as exc:
-                    last_err = str(exc)
-                    continue
             except Exception as exc:
                 last_err = str(exc)
                 continue

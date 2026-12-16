@@ -1277,6 +1277,34 @@ class DashboardMainWindow(QMainWindow):
             if not self.brand_label.isHidden():
                 self.brand_label.hide()
 
+    def _sync_topbar_button_states(
+        self,
+        *,
+        in_replay: bool | None = None,
+        loading_replay: Any = None,
+        recording: bool | None = None,
+        connected: bool | None = None,
+    ) -> None:
+        eff_in_replay = (self.controller.player is not None) if in_replay is None else bool(in_replay)
+        eff_loading = self.controller.replay_loading if loading_replay is None else loading_replay
+        eff_recording = (self.controller.recorder is not None) if recording is None else bool(recording)
+        eff_connected = (
+            bool(self.controller.source_is_active() and not eff_in_replay and eff_loading is None)
+            if connected is None
+            else bool(connected)
+        )
+        flashing = bool(self._flashing_active)
+        self.connect_btn.setEnabled(not eff_in_replay and not flashing)
+        self.stream_btn.setEnabled(not eff_in_replay and not flashing and eff_connected and self._ack)
+        self.rec_btn.setEnabled(not eff_in_replay and not flashing and (eff_recording or eff_connected))
+        self.mark_btn.setEnabled(eff_recording and not eff_in_replay and not flashing)
+        if hasattr(self, "replay_btn"):
+            self.replay_btn.setEnabled(not flashing)
+        if hasattr(self, "settings_btn"):
+            self.settings_btn.setEnabled(not flashing)
+        if getattr(self, "page_switch_btn", None) is not None:
+            self.page_switch_btn.setEnabled(not flashing)
+
     def _sync_chrome(self, view: ViewSnapshot, now: float) -> None:
         t = self._theme
         in_replay = self.controller.player is not None
@@ -1284,17 +1312,12 @@ class DashboardMainWindow(QMainWindow):
         recording = self.controller.recorder is not None
         connected = view.source_active and not in_replay and loading_replay is None
 
-        flashing = bool(self._flashing_active)
-        self.connect_btn.setEnabled(not in_replay and not flashing)
-        self.stream_btn.setEnabled(not in_replay and not flashing and connected and self._ack)
-        self.rec_btn.setEnabled(not in_replay and not flashing and (recording or connected))
-        self.mark_btn.setEnabled(recording and not in_replay and not flashing)
-        if hasattr(self, "replay_btn"):
-            self.replay_btn.setEnabled(not flashing)
-        if hasattr(self, "settings_btn"):
-            self.settings_btn.setEnabled(not flashing)
-        if getattr(self, "page_switch_btn", None) is not None:
-            self.page_switch_btn.setEnabled(not flashing)
+        self._sync_topbar_button_states(
+            in_replay=in_replay,
+            loading_replay=loading_replay,
+            recording=recording,
+            connected=connected,
+        )
         self.update_ecu_identity_label()
 
         streaming = connected and self.controller.stream_command == "stop"
@@ -3116,13 +3139,7 @@ class DashboardMainWindow(QMainWindow):
                 except Exception:
                     pass
         # Immediately update top-bar controls without waiting for the 250 ms paint tick.
-        for btn_name in ("connect_btn", "stream_btn", "rec_btn", "mark_btn", "replay_btn", "settings_btn", "page_switch_btn"):
-            btn = getattr(self, btn_name, None)
-            if btn is not None:
-                if new_val:
-                    btn.setEnabled(False)
-                elif btn_name in ("replay_btn", "settings_btn", "page_switch_btn"):
-                    btn.setEnabled(True)
+        self._sync_topbar_button_states()
         self._sync_menu_states(force=True)
 
     def _flash_bus_conflict_reason(self) -> str:
