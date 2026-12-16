@@ -431,15 +431,6 @@ class VqHrPlugin:
                 ),
             )
         )
-        if hasattr(window, "register_chrome_sync_listener"):
-            window.register_chrome_sync_listener(_sync_chrome)
-        if hasattr(window, "register_theme_listener"):
-            window.register_theme_listener(_on_theme)
-        if hasattr(window, "register_menu_state_listener"):
-            window.register_menu_state_listener(_on_menu_state)
-        if hasattr(window, "set_dynamic_watch_ui_available"):
-            window.set_dynamic_watch_ui_available(True)
-
         def _cleanup_ui() -> None:
             if hasattr(window, "unregister_chrome_sync_listener"):
                 window.unregister_chrome_sync_listener(_sync_chrome)
@@ -453,6 +444,14 @@ class VqHrPlugin:
             state["page_switch_btn"] = None
 
         ctx.add_cleanup(_cleanup_ui)
+        if hasattr(window, "register_chrome_sync_listener"):
+            window.register_chrome_sync_listener(_sync_chrome)
+        if hasattr(window, "register_theme_listener"):
+            window.register_theme_listener(_on_theme)
+        if hasattr(window, "register_menu_state_listener"):
+            window.register_menu_state_listener(_on_menu_state)
+        if hasattr(window, "set_dynamic_watch_ui_available"):
+            window.set_dynamic_watch_ui_available(True)
 
 
 def create_plugin(*, data_pack: VqDataPack | None = None) -> VqHrPlugin:

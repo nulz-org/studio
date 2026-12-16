@@ -1688,7 +1688,9 @@ class DashboardMainWindow(QMainWindow):
     def toggle_demo(self) -> None:
         self._demo = not self._demo
         if self._demo:
-            self.controller.start_demo(self._can_id)
+            if not self.controller.start_demo(self._can_id):
+                self._demo = False
+                self.toasts.push(self.controller.source_detail or "Demo source unavailable")
         else:
             self.controller.stop_source()
 
@@ -1709,8 +1711,10 @@ class DashboardMainWindow(QMainWindow):
             QMessageBox.warning(self, "Recording Folder Error", f"Cannot create logs folder:\n{exc}")
             return
         path = logs_dir / f"{default_recording_name(self.controller.clock)}.mlg"
+        if not self.controller.start_recording(path, force=True):
+            self.toasts.push(self.controller.record_status or "Recording could not start")
+            return
         self._last_recording_path = path
-        self.controller.start_recording(path, force=True)
         self.audio.play("rec_start")
         self.toasts.push(f"Recording started \u00b7 {path.name}")
 

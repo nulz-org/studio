@@ -1642,10 +1642,14 @@ class DashboardController(
             val = None if run.last is None else run.last.seconds
         elif key == "rpm":
             val = self.model.stock_rpm
+            if val is None:
+                val = self.model.value(key)
         elif key == "stock_rpm":
             val = self.model.stock_rpm
         elif key == "vehicle_speed_kmh":
             val = self.model.vehicle_speed_kmh
+            if val is None:
+                val = self.model.value(key)
         elif key == "gear":
             val = self.model.gear
         elif key == "tcm_gear":

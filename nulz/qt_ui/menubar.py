@@ -120,6 +120,9 @@ def build_menubar(window: DashboardMainWindow) -> None:
             if sub_menu is not None:
                 sub_menu.setParent(None)
                 sub_menu.deleteLater()
+            else:
+                sub_act.setParent(None)
+                sub_act.deleteLater()
         window._persistent_file_ext_actions = []  # type: ignore[attr-defined]
         window._menu_actions.update(persistent_file_actions)
     else:

@@ -98,6 +98,11 @@ class _ControllerRecordingMixin:
         if target.suffix.lower() in (".csv", ".tsv"):
             delim = "\t" if target.suffix.lower() == ".tsv" else ","
             return self.start_csv_recording(target, delimiter=delim, force=force)
+        if self.schema is None:
+            self._set_record_status(
+                "Recording error: MLG recording requires an active telemetry schema (use Record CSV Log)"
+            )
+            return False
         record_trc = self.settings.record_trc
         raw_output = target.with_suffix(".trc")
         if record_trc and (raw_output == target or raw_output.exists()):

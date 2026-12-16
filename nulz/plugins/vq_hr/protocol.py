@@ -95,7 +95,8 @@ class VqTelemetryV3Session(ProtocolSession):
             fallback_deadline=now + min(0.5, budget / 2.0),
         )
         req: bytes | None = CALIBRATION_REQUEST
-        step_timeout = min(0.15, max(0.01, budget / 8.0))
+        stage_timeout = min(0.25, max(0.02, budget / 4.0))
+        poll_slice = min(0.05, stage_timeout)
         try:
             for _attempt in range(5):
                 if req is None or time.monotonic() >= deadline:
@@ -104,12 +105,24 @@ class VqTelemetryV3Session(ProtocolSession):
                     self.connection.send_frame(CALIBRATION_REQUEST_ID, req)
                 except Exception as exc:
                     raise ProtocolError(f"failed to send ECU identity probe: {exc}") from exc
+                stage_deadline = min(deadline, time.monotonic() + stage_timeout)
                 fallback_triggered = False
-                for _step in range(16):
-                    remaining = deadline - time.monotonic()
+                for _step in range(4096):
+                    remaining = stage_deadline - time.monotonic()
                     if remaining <= 0.0:
+                        req = probe.switch_to_next(
+                            time.monotonic(), f"{probe.probe_label()} timeout"
+                        )
+                        fallback_triggered = True
                         break
-                    frame = self.connection.recv_frame(timeout_s=min(step_timeout, remaining))
+                    try:
+                        frame = self.connection.recv_frame(
+                            timeout_s=min(poll_slice, remaining)
+                        )
+                    except Exception as exc:
+                        raise ProtocolError(
+                            f"failed to receive ECU identity response: {exc}"
+                        ) from exc
                     if frame is None:
                         req = probe.switch_to_next(
                             time.monotonic(), f"{probe.probe_label()} timeout"
@@ -170,7 +183,12 @@ class VqTelemetryV3Session(ProtocolSession):
             return ProtocolSample(protocol_id=self.protocol_id, timestamp=now, values={})
         first_timeout = min(0.02, max(0.0, float(timeout_s)))
         for idx in range(32):
-            frame = self.connection.recv_frame(timeout_s=first_timeout if idx == 0 else 0.0)
+            try:
+                frame = self.connection.recv_frame(
+                    timeout_s=first_timeout if idx == 0 else 0.0
+                )
+            except Exception as exc:
+                raise ProtocolError(f"failed to read CAN frame: {exc}") from exc
             if frame is None:
                 break
             rec = (

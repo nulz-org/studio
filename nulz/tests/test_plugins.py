@@ -1299,8 +1299,53 @@ class PluginHostTests(unittest.TestCase):
             ctrl.store_settings(workspace=ws_with_fx)
             ctrl.sync_workspace_runtime()
             self.assertAlmostEqual(ctrl.metric_value("fx:double_afr"), 25.6, places=2)
+
+            # Neutral protocol publishing canonical rpm/vehicle_speed_kmh works via metric_value fallback.
+            self.assertTrue(
+                ctrl.ingest_protocol_sample(
+                    ProtocolSample(
+                        protocol_id="obd2",
+                        timestamp=2.2,
+                        values={"rpm": 4100.0, "vehicle_speed_kmh": 88.5},
+                    ),
+                    now=2.2,
+                )
+            )
+            self.assertEqual(ctrl.metric_value("rpm"), 4100.0)
+            self.assertEqual(ctrl.metric_value("vehicle_speed_kmh"), 88.5)
+
+            # MLG recording without a schema returns False cleanly instead of raising TypeError.
+            with tempfile.TemporaryDirectory() as td:
+                self.assertFalse(ctrl.start_recording(Path(td) / "neutral.mlg", force=True))
+                self.assertIn("telemetry schema", ctrl.record_status)
         finally:
             ctrl.close()
+
+        # 5. VqTelemetryV3Session.read_ecu_info tolerates >16 busy background CAN frames
+        #    before 0x7E8 arrives, and wraps transport recv errors in ProtocolError.
+        from tools.can_dashboard.protocols.base import ProtocolError
+
+        def _busy_bus_script(_cid: int, payload: bytes) -> list[FrameRecord]:
+            noise = [FrameRecord(0x180, b"\x00" * 8, 0.0, 0.0) for _ in range(40)]
+            if payload[:3] == b"\x02\x09\x04":
+                return noise + [FrameRecord(0x7E8, bytes.fromhex("03 7F 09 11 00 00 00 00"), 0.0, 0.0)]
+            if payload[:3] == b"\x02\x21\x10":
+                return noise + [FrameRecord(0x7E8, bytes.fromhex("07 61 10 4A 4B 30 38 41"), 0.0, 0.0)]
+            return []
+
+        busy_sess = proto.create_session(_ScriptedCanConn(_busy_bus_script))
+        self.assertEqual(busy_sess.read_ecu_info(timeout_s=0.5).cal_id, "JK08A")
+
+        class _BrokenRecvConn(_ScriptedCanConn):
+            def recv_frame(self, timeout_s: float = 0.0) -> FrameRecord | None:
+                del timeout_s
+                raise OSError("bus unplugged")
+
+        broken_sess = proto.create_session(_BrokenRecvConn(lambda _cid, _p: []))
+        with self.assertRaises(ProtocolError):
+            broken_sess.read_ecu_info(timeout_s=0.1)
+        with self.assertRaises(ProtocolError):
+            broken_sess.poll_once(timeout_s=0.01)
 
 
 if __name__ == "__main__":

@@ -2451,6 +2451,10 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertIn("Neutral", proto_dlg.table.item(0, 1).text())
                 finally:
                     proto_dlg.deleteLater()
+                neutral_win.toggle_demo()
+                self.assertFalse(neutral_win._demo)
+                neutral_win.toggle_record()
+                self.assertIsNone(neutral_win.controller.recorder)
                 neutral_win.apply_theme_name("day")
                 neutral_win._paint_tick()
                 self.app.processEvents()
