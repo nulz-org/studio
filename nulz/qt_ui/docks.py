@@ -169,11 +169,15 @@ class ChannelCatalogDock(QFrame):
         self.dyn_page_btn = QPushButton("ECU Dynamic Watch...")
         self.dyn_page_btn.setToolTip("Configure on-the-fly ECU Dynamic Watch RAM slots (Alt+P)")
         self.dyn_page_btn.clicked.connect(self.dynamic_page_requested.emit)
+        self.dyn_page_btn.hide()
         actions.addWidget(self.dyn_page_btn)
         inner.addLayout(actions)
         layout.addLayout(inner, 1)
 
         self.set_theme(DARK_THEME)
+
+    def set_dynamic_watch_available(self, available: bool) -> None:
+        self.dyn_page_btn.setVisible(bool(available))
 
     def _open_channel_context_menu(self, pos: QPoint) -> None:
         item = self.tree.itemAt(pos)

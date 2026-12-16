@@ -425,6 +425,7 @@ class RomSession:
         *,
         source_path: Path | None = None,
         warnings: Iterable[str] = (),
+        checksum_registry=None,
     ) -> None:
         self.definition = definition
         self.stock_bytes = bytes(image_bytes)
@@ -436,8 +437,9 @@ class RomSession:
         self.compare_session: RomSession | None = None
         self.compare_label: str = ""
         self.warnings: list[str] = list(warnings)
+        self._explicit_checksum_registry = checksum_registry is not None
         self.checksum_provider: ChecksumProvider | None = resolve_checksum_provider(
-            definition
+            definition, registry=checksum_registry
         )
         if self.checksum_provider is None:
             self.warnings.append(
@@ -511,6 +513,7 @@ class RomSession:
         pack: RomDefinitionPack,
         *,
         definition: RomDefinition | None = None,
+        checksum_registry=None,
     ) -> RomSession:
         path = Path(image_path)
         data = safe_read_file_bytes(path, max_bytes=MAX_ROM_IMAGE_BYTES)
@@ -579,7 +582,13 @@ class RomSession:
                     f"(expects {needle_str!r} at 0x{addr:X}, size {chosen.rom_id.file_size}), "
                     f"image has {actual!r} (size {len(data)})"
                 )
-        return cls(chosen, data, source_path=path, warnings=warnings)
+        return cls(
+            chosen,
+            data,
+            source_path=path,
+            warnings=warnings,
+            checksum_registry=checksum_registry,
+        )
 
     def load_compare(self, compare_path: Path | str) -> list[str]:
         path = Path(compare_path)
@@ -1711,6 +1720,8 @@ class RomSession:
     def verify_checksums(self, *, source: ImageSource = "current") -> ChecksumReport | None:
         if self.checksum_provider is not None:
             return self.checksum_provider.verify(self._buffer(source), self.definition)
+        if self._explicit_checksum_registry:
+            return None
         layout = self.definition.checksum_layout
         if layout is None:
             return None
@@ -1726,6 +1737,8 @@ class RomSession:
         raw = bytes(self.working)
         if recalculate_checksums and self.checksum_provider is not None:
             return self.checksum_provider.recalculate(raw, self.definition)
+        if self._explicit_checksum_registry:
+            return raw
         layout = self.definition.checksum_layout
         if recalculate_checksums and layout is not None:
             return recalc_rom_checksums(raw, layout)

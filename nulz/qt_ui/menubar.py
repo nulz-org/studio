@@ -91,11 +91,19 @@ def build_menubar(window: DashboardMainWindow) -> None:
         return action
 
     all_contribs = window.menu_registry.menus()
-    top_contribs = [c for c in all_contribs if not c.parent_menu]
+    _core_menu_ids = frozenset({"file", "ecu", "view", "tools"})
+    top_contribs = [
+        c
+        for c in all_contribs
+        if not c.parent_menu and c.menu_id.strip().lower() not in _core_menu_ids
+    ]
+    inline_core_contribs: dict[str, list[MenuContribution]] = {}
     nested_by_parent: dict[str, list[MenuContribution]] = {}
     for contrib in all_contribs:
         if contrib.parent_menu:
             nested_by_parent.setdefault(contrib.parent_menu.strip().lower(), []).append(contrib)
+        elif contrib.menu_id.strip().lower() in _core_menu_ids:
+            inline_core_contribs.setdefault(contrib.menu_id.strip().lower(), []).append(contrib)
 
     # File (kept persistent on macOS because Qt6 QCocoaMenuBar duplicates ApplicationSpecificRole
     # NSMenuItems in NSApp.mainMenu if their owning QMenu/QAction is torn down and recreated).
@@ -238,7 +246,8 @@ def build_menubar(window: DashboardMainWindow) -> None:
     _act(tools_menu, "tools.dtc_manager", "DTC Manager...", window.open_dtc_manager_dialog)
     _act(tools_menu, "tools.ecu_tools", "ECU Tools && Learning Table View...", window.open_ecu_tools_dialog)
     _act(tools_menu, "ch.virtuals", "Virtual Parameters (fx)...", window.open_virtuals_dialog, shortcut="Alt+V")
-    _act(tools_menu, "ch.dynpage", "ECU Dynamic Watch...", window.open_dynamic_page_dialog, shortcut="Alt+P")
+    for contrib in inline_core_contribs.pop("tools", ()):
+        _populate_contribution_menu(window, tools_menu, contrib)
     tools_contribs = nested_by_parent.pop("tools", [])
     if tools_contribs:
         tools_menu.addSeparator()
@@ -247,13 +256,18 @@ def build_menubar(window: DashboardMainWindow) -> None:
     tools_menu.addSeparator()
     _act(tools_menu, "tools.protocol", "Protocol && Schema Info...", window.open_protocol_info_dialog)
 
-    # Mount any nested contributions targeting other known core menus.
+    # Mount any inline or nested contributions targeting other known core menus.
     core_menus = {
         "file": file_menu,
         "ecu": ecu_menu,
         "view": view_menu,
         "tools": tools_menu,
     }
+    for menu_key, contribs in inline_core_contribs.items():
+        target = core_menus.get(menu_key)
+        if target is not None:
+            for contrib in contribs:
+                _populate_contribution_menu(window, target, contrib)
     for parent_key, contribs in nested_by_parent.items():
         target = core_menus.get(parent_key)
         for contrib in contribs:
@@ -415,7 +429,6 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
     _set_en("rec.out", in_replay)
 
     _set_chk("ch.catalog", ch_vis)
-    _set_txt("ch.dynpage", f"ECU Dynamic Watch ({watch_label})...")
 
     _set_chk("view.health", window.footer.expanded)
     _set_chk("view.fps_overlay", bool(window.controller.settings.show_fps_overlay))

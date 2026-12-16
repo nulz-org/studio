@@ -44,6 +44,7 @@ class PresetsDialog(QDialog):
         on_preset_renamed: Callable[[str, SessionPreset], None] | None = None,
         on_preset_deleted: Callable[[SessionPreset], None] | None = None,
         on_load_preset: Callable[[SessionPreset], None] | None = None,
+        builtin_presets: tuple[SessionPreset, ...] | None = None,
         get_dir: Callable[[str], str] | None = None,
         remember_dir: Callable[[str, str | Path], None] | None = None,
         parent: QWidget | None = None,
@@ -53,7 +54,11 @@ class PresetsDialog(QDialog):
         self.setMinimumSize(640, 350)
         self._current = current_workspace
         self._user_presets = list(user_presets)
-        self._builtin = list(dashboard_presets.builtin_presets())
+        self._builtin = (
+            list(builtin_presets)
+            if builtin_presets is not None
+            else list(dashboard_presets.builtin_presets())
+        )
         self._registry = widget_registry
         self._on_load = on_load_workspace
         self._on_load_preset = on_load_preset

@@ -48,6 +48,7 @@ from tools.can_dashboard.controller_types import (
     WATCH_METRICS,
     Clock,
     HealthCounters,
+    NeutralTelemetryModel,
     PumpBudget,
     PumpResult,
     RecordingPreflight,
@@ -193,8 +194,23 @@ class DashboardController(
             plugin_host = create_plugin_host()
         self.plugin_host = plugin_host
         self.tick_divisor = tick_divisor
-        self.schema = schema
-        self.watch_catalog_path = watch_catalog
+        vq_plugin = self.plugin_host.get_plugin("vq_hr")
+        self.has_vq_profile: bool = vq_plugin is not None
+        if self.has_vq_profile:
+            pack = getattr(vq_plugin, "data_pack", None)
+            if schema is None and pack is not None and pack.has_telemetry_schema:
+                schema = pack.schema_path
+            if (
+                watch_catalog is None
+                and pack is not None
+                and pack.has_watch_catalog
+            ):
+                watch_catalog = pack.watch_catalog_path
+            self.schema = schema
+            self.watch_catalog_path = watch_catalog
+        else:
+            self.schema = None if model is None else schema
+            self.watch_catalog_path = None if model is None else watch_catalog
         self.bitrate = bitrate
         self.reset_channel = reset_channel
         self.replay_speed = replay_speed
@@ -230,11 +246,12 @@ class DashboardController(
         self._pending_resources: set[Origin] = set()
         self._source_stop_callbacks: list[Callable[[], None]] = []
         self.closing = False
-        self.model = (
-            DashboardModel(can_id, tick_divisor, schema)
-            if model is None
-            else model
-        )
+        if model is not None:
+            self.model = model
+        elif self.has_vq_profile and self.schema is not None:
+            self.model = DashboardModel(can_id, tick_divisor, self.schema)
+        else:
+            self.model = NeutralTelemetryModel(can_id, tick_divisor)
         decoder = getattr(self.model, "decoder", None)
         decoder_schema = getattr(decoder, "schema", None)
         if decoder_schema is not None:
@@ -255,8 +272,8 @@ class DashboardController(
 
         if watch_catalog_doc is not None:
             self.watch_catalog = watch_catalog_doc
-        elif watch_catalog is not None:
-            self.watch_catalog = load_watch_catalog(watch_catalog)
+        elif self.watch_catalog_path is not None:
+            self.watch_catalog = load_watch_catalog(self.watch_catalog_path)
         else:
             self.watch_catalog = None
 
@@ -423,14 +440,15 @@ class DashboardController(
         decoder = getattr(self.model, "decoder", None)
         decoder_schema = getattr(decoder, "schema", None)
         if decoder_schema is None:
-            return None
-        watch_session = (
-            getattr(self.model, "watch_session", None) if include_live_sessions else None
-        )
-        base_cat = dashboard_channels.ChannelCatalog.from_schema(
-            decoder_schema,
-            watch_session=watch_session,
-        )
+            base_cat = dashboard_channels.ChannelCatalog(())
+        else:
+            watch_session = (
+                getattr(self.model, "watch_session", None) if include_live_sessions else None
+            )
+            base_cat = dashboard_channels.ChannelCatalog.from_schema(
+                decoder_schema,
+                watch_session=watch_session,
+            )
         ext_channels = tuple(self._external_channel_defs.values())
         if include_replay and include_live_sessions:
             proto_channels = tuple(self._protocol_channel_defs.values())
@@ -459,7 +477,10 @@ class DashboardController(
         decoder = getattr(self.model, "decoder", None)
         decoder_schema = getattr(decoder, "schema", None)
         watch_session = getattr(self.model, "watch_session", None)
-        workspace = dashboard_settings.effective_workspace(self.settings)
+        workspace = dashboard_settings.effective_workspace(
+            self.settings,
+            preset_registry=self.plugin_host.presets,
+        )
         virtuals = workspace.virtuals if workspace is not None else ()
         ext_channels = tuple(self._external_channel_defs.values())
         proto_channels = tuple(self._protocol_channel_defs.values())
@@ -1695,6 +1716,7 @@ class DashboardController(
             status = StatusBadge("PAUSED", "amber")
         elif (
             not self.model.schema_verified
+            and self.model.decoder is not None
             and self.model.decoder.reported_identity is not None
             and self.model.decoder.reported_identity
             != self.model.decoder.expected_identity

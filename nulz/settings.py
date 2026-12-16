@@ -449,10 +449,17 @@ def default_path(product_name, product_slug, *, platform=None, environ=None):
     return root / product_slug / FILE_NAME
 
 
-def effective_workspace(settings: Settings) -> Workspace:
-    """Return the saved workspace, or the built-in VQ HR preset on first start."""
+def effective_workspace(settings: Settings, *, preset_registry=None) -> Workspace:
+    """Return the saved workspace, or the active preset registry default / neutral workspace."""
     if settings.workspace is not None:
         return settings.workspace
+    if preset_registry is not None:
+        default = preset_registry.default_preset()
+        if default is not None:
+            return default.workspace
+        from tools.can_dashboard.workspace import neutral_default_workspace
+
+        return neutral_default_workspace()
     return dashboard_presets.default_workspace()
 
 

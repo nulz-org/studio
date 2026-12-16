@@ -2362,9 +2362,59 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertFalse(win.factory_registry.has("test.plugin_card"))
                 self.assertIsNone(win.dock_host.dock_widget("test.plugin_dock"))
                 self.assertNotIn("test.menu_item", win._menu_actions)
+
+                # 6. VQ HR reference plugin parity: MAP/WATCH pills and Dynamic Watch menu live in vq_hr;
+                #    unloading vq_hr cleanly unmounts them without crashing subsequent paint/theme ticks.
+                self.assertIsNotNone(win.map_badge)
+                self.assertIsNotNone(win.page_switch_btn)
+                self.assertIn("ch.dynpage", win._menu_actions)
+                self.assertFalse(win.channel_dock.dyn_page_btn.isHidden())
+                top_titles = [
+                    act.text().replace("&", "") for act in win.menuBar().actions() if act.menu() is not None
+                ]
+                self.assertEqual(top_titles.count("Tools"), 1)
+                win.plugin_host.unload_plugin("vq_hr")
+                win.mount_plugin_ui_contributions()
+                self.app.processEvents()
+                self.assertIsNone(win.map_badge)
+                self.assertIsNone(win.page_switch_btn)
+                self.assertNotIn("ch.dynpage", win._menu_actions)
+                self.assertTrue(win.channel_dock.dyn_page_btn.isHidden())
+                win.apply_theme_name("day")
+                win._paint_tick()
+                self.app.processEvents()
             finally:
                 win.shutdown()
                 win.deleteLater()
+                self.app.processEvents()
+
+            # 7. Zero-plugin neutral workbench boot with vq_hr disabled via LaunchDashboard.
+            from dataclasses import replace as _dc_replace
+
+            neutral_plan = _dc_replace(
+                _make_plan(root / "neutral_settings.json"),
+                disabled_plugins=("vq_hr",),
+            )
+            neutral_win = DashboardMainWindow(neutral_plan)
+            try:
+                self.app.processEvents()
+                vq_st = neutral_win.plugin_host.status("vq_hr")
+                assert vq_st is not None
+                self.assertEqual(vq_st.state, "disabled")
+                self.assertFalse(neutral_win.controller.has_vq_profile)
+                self.assertIsNone(neutral_win.map_badge)
+                self.assertIsNone(neutral_win.page_switch_btn)
+                self.assertTrue(neutral_win.channel_dock.dyn_page_btn.isHidden())
+                self.assertNotIn("ch.dynpage", neutral_win._menu_actions)
+                self.assertEqual(len(neutral_win.workspace.tabs), 1)
+                self.assertEqual(neutral_win.workspace.tabs[0].name, "Overview")
+                self.assertEqual(neutral_win.workspace.virtuals, ())
+                neutral_win.apply_theme_name("day")
+                neutral_win._paint_tick()
+                self.app.processEvents()
+            finally:
+                neutral_win.shutdown()
+                neutral_win.deleteLater()
                 self.app.processEvents()
 
 

@@ -979,3 +979,16 @@ def compute_swap_layout(
     ):
         return fallback
     return None
+
+
+def neutral_default_workspace() -> Workspace:
+    """Return a clean, protocol-agnostic single-tab workspace with zero vendor assumptions."""
+    tab = TabSpec(id="tab-overview", name="Overview", widgets=())
+    return Workspace(
+        version=WORKSPACE_VERSION,
+        active_tab_id=tab.id,
+        tabs=(tab,),
+        color_mode="significant",
+        colors={},
+        virtuals=(),
+    )

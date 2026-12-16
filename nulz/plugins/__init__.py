@@ -49,6 +49,15 @@ from tools.can_dashboard.plugins.host import (
     PluginState,
     UiPluginContext,
 )
+from tools.can_dashboard.plugins.vq_hr import (
+    VQ_HR_PLUGIN_ID,
+    VQ_HR_PLUGIN_VERSION,
+    VqDataPack,
+    VqHrPlugin,
+    VqTelemetryV3Protocol,
+    discover_default_data_pack,
+    load_data_pack,
+)
 
 __all__ = [
     "AxisBindingRegistry",
@@ -87,11 +96,18 @@ __all__ = [
     "TransportProvider",
     "TransportRegistry",
     "UiPluginContext",
+    "VQ_HR_PLUGIN_ID",
+    "VQ_HR_PLUGIN_VERSION",
+    "VqDataPack",
+    "VqHrPlugin",
+    "VqTelemetryV3Protocol",
     "WorkbenchPlugin",
     "create_plugin_host",
     "default_plugin_host",
+    "discover_default_data_pack",
     "evaluate_scale_expression",
     "is_api_compatible",
+    "load_data_pack",
     "parse_api_version",
     "validate_plugin_id",
 ]

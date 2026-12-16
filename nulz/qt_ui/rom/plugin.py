@@ -117,9 +117,11 @@ class RomWorkbenchPlugin:
 
     def __init__(self, window: DashboardMainWindow) -> None:
         self.window = window
-        self.def_manager = DefinitionManager()
+        self.def_manager = DefinitionManager(registry=window.plugin_host.rom_formats)
         self.pack: RomDefinitionPack | None = None
-        self.session_manager = RomSessionManager()
+        self.session_manager = RomSessionManager(
+            checksum_registry=window.plugin_host.checksums
+        )
         self._compare_view: TableViewMode = "current"
         self.tracker = RomLiveTracker(axis_bindings=window.plugin_host.axis_bindings)
         self.tracker.attach_controller(window.controller)

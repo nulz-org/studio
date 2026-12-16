@@ -612,7 +612,7 @@ class PluginHostTests(unittest.TestCase):
 
         # VQ built-in host supplies QH0 rules, Knock/MAP/LC event rules, and VQ prompt fragment via public PluginContext.
         vq_host = create_plugin_host(include_vq_defaults=True)
-        self.assertEqual(vq_host.loaded_plugin_ids(), ("core.workbench", "vq_hr.builtin"))
+        self.assertEqual(vq_host.loaded_plugin_ids(), ("core.workbench", "vq_hr"))
         ch, scale = _infer_axis_binding(qh0_axis, axis_bindings=vq_host.axis_bindings)
         self.assertEqual(ch, "alpha_n_flow")
         self.assertAlmostEqual(scale, 100.0 / 256.0)
@@ -1002,6 +1002,126 @@ class PluginHostTests(unittest.TestCase):
             dups = [r for r in host.statuses() if r.state == "failed"]
             self.assertEqual(len(dups), 1)
             self.assertIn("duplicate plugin_id", dups[0].error)
+
+    def test_phase1b_vq_hr_plugin_data_pack_protocol_and_neutral_controller_boot(self) -> None:
+        from tools.can_dashboard import cli as dashboard_cli
+        from tools.can_dashboard import settings as dashboard_settings
+        from tools.can_dashboard.controller import DashboardController
+        from tools.can_dashboard.controller_types import NeutralTelemetryModel
+        from tools.can_dashboard.plugins import (
+            VQ_HR_PLUGIN_ID,
+            VQ_HR_PLUGIN_VERSION,
+            VqDataPack,
+            VqHrPlugin,
+            VqTelemetryV3Protocol,
+            create_plugin_host,
+            discover_default_data_pack,
+            load_data_pack,
+        )
+        from tools.can_dashboard.rom.defs import ChecksumLayoutDef, RomDefinition, RomIdDef
+        from tools.can_dashboard.rom.engine import RomSession
+
+        # 1. Data-pack contract: repository default + external pack.toml + directory discovery.
+        default_pack = discover_default_data_pack()
+        self.assertTrue(default_pack.has_telemetry_schema)
+        self.assertTrue(default_pack.has_watch_catalog)
+        self.assertTrue(default_pack.has_rom_defs)
+
+        with tempfile.TemporaryDirectory() as td:
+            pack_dir = Path(td) / "custom_vq_pack"
+            pack_dir.mkdir()
+            (pack_dir / "schema.json").write_text("{}", encoding="utf-8")
+            (pack_dir / "watch.json").write_text("{}", encoding="utf-8")
+            (pack_dir / "pack.toml").write_text(
+                '[pack]\nid = "ext.pack"\nversion = "2.1.0"\n'
+                'telemetry_schema = "schema.json"\n'
+                'watch_catalog = "watch.json"\n',
+                encoding="utf-8",
+            )
+            loaded = load_data_pack(pack_dir)
+            self.assertEqual(loaded.pack_id, "ext.pack")
+            self.assertEqual(loaded.version, "2.1.0")
+            self.assertTrue(loaded.has_telemetry_schema)
+            self.assertTrue(loaded.has_watch_catalog)
+            self.assertFalse(loaded.has_rom_defs)
+
+        # 2. Standalone vq_hr plugin carries independent version and registers vq-telemetry-v3,
+        #    presets (fixed builtin_presets), checksums, QH0 rules, events, and MCP extensions.
+        vq_host = create_plugin_host(include_vq_defaults=True)
+        vq_rec = vq_host.status(VQ_HR_PLUGIN_ID)
+        assert vq_rec is not None and vq_rec.manifest is not None
+        self.assertEqual(vq_rec.state, "loaded")
+        self.assertEqual(vq_rec.manifest.version, VQ_HR_PLUGIN_VERSION)
+        proto = vq_host.protocols.get("vq-telemetry-v3")
+        self.assertIsInstance(proto, VqTelemetryV3Protocol)
+        self.assertGreater(len(proto.supported_parameters()), 10)
+        self.assertEqual(proto.control_can_id(0x6F0), 0x6FF)
+        self.assertEqual(proto.watch_can_id(0x6F0), 0x6F9)
+        self.assertIn(0x180, proto.stock_can_ids())
+        presets_list = vq_host.presets.all_presets()
+        self.assertEqual(len(presets_list), 1)
+        self.assertEqual(presets_list[0].id, "vq-hr-standard")
+        self.assertIsNotNone(vq_host.presets.default_preset())
+
+        # 3. Neutral zero-VQ DashboardController boots cleanly with NeutralTelemetryModel,
+        #    empty ChannelCatalog, neutral workspace, and no Hitachi checksum provider.
+        neutral_host = create_plugin_host(include_vq_defaults=False)
+        self.assertIsNone(neutral_host.get_plugin(VQ_HR_PLUGIN_ID))
+        self.assertIsNone(neutral_host.presets.default_preset())
+        ctrl = DashboardController(plugin_host=neutral_host)
+        try:
+            self.assertFalse(ctrl.has_vq_profile)
+            self.assertIsInstance(ctrl.model, NeutralTelemetryModel)
+            self.assertIsNone(ctrl.schema)
+            self.assertIsNone(ctrl.watch_catalog)
+            self.assertIsNotNone(ctrl.catalog)
+            self.assertEqual(len(ctrl.catalog), 0)
+            snap = ctrl.snapshot(1.0)
+            self.assertEqual(snap.schema_text, "Protocol: neutral")
+            ws = dashboard_settings.effective_workspace(
+                ctrl.settings, preset_registry=neutral_host.presets
+            )
+            self.assertEqual(len(ws.tabs), 1)
+            self.assertEqual(ws.tabs[0].name, "Overview")
+            self.assertEqual(ws.virtuals, ())
+        finally:
+            ctrl.close()
+
+        # 4. RomSession respects PluginHost.checksums: absent Hitachi provider in neutral mode,
+        #    present when vq_hr plugin is loaded.
+        fake_def = RomDefinition(
+            rom_id=RomIdDef(xmlid="TEST_HITACHI", internal_id_address=0, internal_id_string="TEST", file_size=16),
+            tables=(),
+            checksum_layout=ChecksumLayoutDef(
+                key="test",
+                rom_size=16,
+                recalculation_order=(),
+                sum16_domains=(),
+                runtime32_domains=(),
+            ),
+        )
+        neutral_rom = RomSession(fake_def, b"\x00" * 16, checksum_registry=neutral_host.checksums)
+        self.assertIsNone(neutral_rom.checksum_provider)
+        self.assertIsNone(neutral_rom.verify_checksums())
+        vq_rom = RomSession(fake_def, b"\x00" * 16, checksum_registry=vq_host.checksums)
+        self.assertIsNotNone(vq_rom.checksum_provider)
+        self.assertEqual(vq_rom.checksum_provider.provider_id, "hitachi-sh705x")
+
+        # 5. CLI supports --disable-plugin, --plugin-dir, and --vq-data-pack.
+        plan = dashboard_cli.parse_cli(
+            [
+                "--no-auto-connect",
+                "--no-log-file",
+                "--disable-plugin",
+                "vq_hr",
+                "--plugin-dir",
+                "/tmp/custom_plugins",
+            ]
+        )
+        self.assertIsInstance(plan, dashboard_cli.LaunchDashboard)
+        assert isinstance(plan, dashboard_cli.LaunchDashboard)
+        self.assertEqual(plan.disabled_plugins, ("vq_hr",))
+        self.assertEqual(plan.plugin_dirs, (Path("/tmp/custom_plugins"),))
 
 
 if __name__ == "__main__":

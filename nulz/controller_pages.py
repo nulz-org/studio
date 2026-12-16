@@ -102,7 +102,7 @@ class _ControllerPageControlMixin:
         return ("AUTO OFF" if saved else "AUTO..."), False
 
     def send_stream_command(self, command: str) -> bool:
-        if not self.control_ready():
+        if not self.control_ready() or getattr(self.model, "decoder", None) is None:
             return False
         try:
             can_id, payload = can_telemetry_schema.control_frame(

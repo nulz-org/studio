@@ -279,11 +279,12 @@ def copy_table_between_sessions(
 class RomSessionManager:
     """Manages multiple simultaneously open ``RomSession`` instances and cross-ROM compare/copy."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, checksum_registry=None) -> None:
         self._entries: dict[str, ManagedRomSession] = {}
         self._order: list[str] = []
         self._active_id: str | None = None
         self._seq: int = 0
+        self._checksum_registry = checksum_registry
 
     def _next_id(self) -> str:
         self._seq += 1
@@ -394,7 +395,12 @@ class RomSessionManager:
                 if activate:
                     self._active_id = existing.session_id
                 return existing.session_id, existing.session
-        session = RomSession.open_image(image_path, pack, definition=definition)
+        session = RomSession.open_image(
+            image_path,
+            pack,
+            definition=definition,
+            checksum_registry=self._checksum_registry,
+        )
         sid = self.open_session(session, activate=activate)
         return sid, session
 

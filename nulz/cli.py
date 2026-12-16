@@ -78,6 +78,9 @@ class LaunchDashboard:
     no_auto_connect: bool
     record: Path | None
     expect_qpa: str | None = None
+    plugin_dirs: tuple[Path, ...] = ()
+    disabled_plugins: tuple[str, ...] = ()
+    vq_data_pack: Path | None = None
 
     def to_namespace(self) -> argparse.Namespace:
         return argparse.Namespace(
@@ -102,6 +105,9 @@ class LaunchDashboard:
             recover_recording=None,
             recovery_output=None,
             expect_qpa=self.expect_qpa,
+            plugin_dirs=list(self.plugin_dirs),
+            disabled_plugins=list(self.disabled_plugins),
+            vq_data_pack=self.vq_data_pack,
         )
 
 
@@ -230,6 +236,25 @@ def build_parser(
         help="start MLVLG recording to this new file",
     )
     parser.add_argument(
+        "--plugin-dir",
+        action="append",
+        type=Path,
+        default=[],
+        help="additional local plugin directory to discover (repeatable)",
+    )
+    parser.add_argument(
+        "--disable-plugin",
+        action="append",
+        default=[],
+        help="disable a plugin by plugin_id (repeatable, e.g. --disable-plugin vq_hr)",
+    )
+    parser.add_argument(
+        "--vq-data-pack",
+        type=Path,
+        default=None,
+        help="optional VQ HR data-pack directory or pack.toml manifest",
+    )
+    parser.add_argument(
         "--recover-recording",
         type=Path,
         help="recover the validated prefix of an unfinished MLVLG recording without opening the dashboard",
@@ -348,6 +373,11 @@ def parse_cli(
         no_auto_connect=no_auto_connect,
         record=args.record,
         expect_qpa=args.expect_qpa,
+        plugin_dirs=tuple(args.plugin_dir or ()),
+        disabled_plugins=tuple(
+            str(pid).strip().lower() for pid in (args.disable_plugin or ()) if str(pid).strip()
+        ),
+        vq_data_pack=args.vq_data_pack,
     )
 
 

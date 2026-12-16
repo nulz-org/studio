@@ -10,10 +10,82 @@ import time
 from typing import Literal, Protocol
 
 from tools.can_dashboard import PRODUCT_SLUG, __version__
+from tools.can_dashboard.acceleration import DEFAULT_RANGES
 from tools.can_dashboard.inbox import DEFAULT_DRAIN_LIMIT, Notice
-from tools.can_dashboard.model import DashboardModel
+from tools.can_dashboard.model import DashboardModel, DriveObserver, LiveStats
 from tools.can_dashboard.settings import HeroChoice
 from tools.logs.can_telemetry import WatchSession
+
+
+class NeutralTelemetryModel:
+    """Protocol-agnostic zero-schema telemetry model used when no VQ telemetry plugin is loaded."""
+
+    def __init__(self, can_id: int = 0x6F0, tick_divisor: int = 1) -> None:
+        self.can_id = int(can_id)
+        self.tick_divisor = int(tick_divisor)
+        self.decoder = None
+        self.schema_verified = True
+        self.protocol_version: int | None = None
+        self.schema_crc16: int | None = None
+        self.selected_map: int | None = None
+        self.watch_session = None
+        self.watch_active_generation: int | None = None
+        self.watch_active_groups: int = 0
+        self.watch_active_divider: int = 1
+        self.watch_unknown_frames: int = 0
+        self.watch_echo_matched: bool | None = None
+        self.telemetry_autostart_enabled: bool | None = None
+        self.telemetry_autostart_saved: bool | None = None
+        self.telemetry_status_flags: dict[str, bool] = {}
+        self.last_cmd_error: int | None = None
+        self.last_tick: int | None = None
+        self.completed_groups: int = 0
+        self.drive = DriveObserver(DEFAULT_RANGES)
+        self.values: dict[str, object] = {}
+
+    def set_timer_ranges(self, ranges) -> None:
+        self.drive = DriveObserver(ranges)
+
+    def set_watch_session(self, session) -> None:
+        self.watch_session = session
+
+    def reset(self) -> None:
+        self.values.clear()
+        self.last_tick = None
+        self.completed_groups = 0
+
+    def reset_live(self) -> None:
+        self.reset()
+
+    def clear_recorded_state(self) -> None:
+        self.reset()
+
+    def value(self, name: str, default=None):
+        return self.values.get(name, default)
+
+    def field_age(self, name: str, now=None):
+        del name, now
+        return None
+
+    def ingest_frame(self, *args, **kwargs):
+        del args, kwargs
+        return None
+
+    def stats(self, now=None) -> LiveStats:
+        del now
+        return LiveStats(
+            snapshot_hz=0.0,
+            telemetry_frame_hz=0.0,
+            completed_groups=self.completed_groups,
+            missed_snapshots=0,
+            unexpected_tick_steps=0,
+            producer_restarts=0,
+            incomplete_groups=0,
+            malformed_frames=0,
+            schema_mismatches=0,
+            error_frames=0,
+            last_snapshot_age=None,
+        )
 
 # Spacing between consecutive control frames: the ECU polls at most one control
 # frame per 10.24 ms main-loop tick from a non-overwriting HCAN1 mailbox.
@@ -229,7 +301,9 @@ def hero_catalog(layout):
 
 
 def schema_status(model) -> str:
-    """Show the verified v3 schema identity or both sides of a mismatch."""
+    """Show the verified telemetry schema identity or neutral status when no schema is active."""
+    if getattr(model, "decoder", None) is None:
+        return "Protocol: neutral"
     if not model.schema_verified:
         received = model.decoder.reported_identity
         expected = model.decoder.expected_identity

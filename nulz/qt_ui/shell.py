@@ -139,6 +139,7 @@ class DashboardMainWindow(QMainWindow):
         plan: LaunchDashboard,
         *,
         controller: DashboardController | None = None,
+        plugin_host=None,
         widget_registry: WidgetRegistry | None = None,
         dock_registry: DockRegistry | None = None,
         menu_registry: MenuRegistry | None = None,
@@ -161,21 +162,47 @@ class DashboardMainWindow(QMainWindow):
         self._session_started_mono: float | None = None
         self._record_started_mono: float | None = None
 
-        self.controller = (
-            controller
-            if controller is not None
-            else DashboardController(
+        if controller is None:
+            eff_host = plugin_host
+            if eff_host is None:
+                from tools.can_dashboard.plugins import create_plugin_host, load_data_pack
+
+                vq_pack = (
+                    load_data_pack(plan.vq_data_pack)
+                    if getattr(plan, "vq_data_pack", None) is not None
+                    else None
+                )
+                eff_host = create_plugin_host(
+                    include_vq_defaults=True,
+                    include_entry_points=False,
+                    plugin_dirs=getattr(plan, "plugin_dirs", ()),
+                    disabled_ids=getattr(plan, "disabled_plugins", ()),
+                    vq_data_pack=vq_pack,
+                )
+            schema_arg = plan.schema
+            watch_arg = plan.watch_catalog
+            if getattr(plan, "vq_data_pack", None) is not None:
+                vq_pl = eff_host.get_plugin("vq_hr")
+                pack = getattr(vq_pl, "data_pack", None)
+                if pack is not None:
+                    if pack.has_telemetry_schema:
+                        schema_arg = pack.schema_path
+                    if pack.has_watch_catalog:
+                        watch_arg = pack.watch_catalog_path
+            self.controller = DashboardController(
                 can_id=plan.can_id,
                 tick_divisor=plan.tick_divisor,
-                schema=plan.schema,
-                watch_catalog=plan.watch_catalog,
+                schema=schema_arg,
+                watch_catalog=watch_arg,
                 bitrate=plan.bitrate,
                 reset_channel=plan.reset_channel,
                 replay_speed=plan.replay_speed,
                 replay_loop=plan.replay_loop,
                 settings_path=plan.settings,
+                plugin_host=eff_host,
             )
-        )
+        else:
+            self.controller = controller
         self.plugin_host = self.controller.plugin_host
         self.widget_registry = (
             widget_registry if widget_registry is not None else self.plugin_host.widgets
@@ -202,8 +229,11 @@ class DashboardMainWindow(QMainWindow):
         self._mounted_plugin_docks: dict[str, QWidget] = {}
         self._mounted_plugin_widget_factories: set[str] = set()
         self._last_plugin_menu_sig: tuple | None = None
+        self.map_badge: QLabel | None = None
+        self.page_switch_btn: QToolButton | None = None
         self._workspace: Workspace = dashboard_settings.effective_workspace(
-            self.controller.settings
+            self.controller.settings,
+            preset_registry=self.plugin_host.presets,
         )
         self._active_preset_id: str = self.controller.settings.active_preset_id
         self._active_preset_name: str = self.controller.settings.active_preset_name
@@ -221,6 +251,7 @@ class DashboardMainWindow(QMainWindow):
         self._menu_actions: dict[str, QAction] = {}
         self._extension_menus: list[QMenu] = []
         self._theme_listeners: list[Callable[[ThemeTokens], None]] = []
+        self._chrome_sync_listeners: list[Callable[[ViewSnapshot, ThemeTokens], None]] = []
         self._shutdown_listeners: list[Callable[[], None]] = []
         self._close_guards: list[Callable[[], bool]] = []
         self._menu_state_listeners: list[Callable[[dict[str, QAction]], None]] = []
@@ -265,6 +296,8 @@ class DashboardMainWindow(QMainWindow):
 
         self._build_ui()
         self._build_menubar()
+        self.plugin_host.load_ui(self)
+        self.mount_plugin_ui_contributions()
         self._install_shortcuts()
         self.apply_theme_name(
             self.controller.settings.theme,
@@ -363,27 +396,13 @@ class DashboardMainWindow(QMainWindow):
 
         top.addStretch(1)
 
-        self.map_badge = QLabel("MAP --")
-        self.map_badge.setTextFormat(Qt.TextFormat.RichText)
-        top.addWidget(self.map_badge)
-
-        self.page_switch_btn = QToolButton(self)
-        self.page_switch_btn.setObjectName("PageSwitchBtn")
-        self.page_switch_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.page_switch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.page_switch_btn.setFixedHeight(22)
-        self.page_switch_btn.setToolTip("Configure ECU Dynamic Watch (0x6F9)")
-        self.page_switch_btn.setText("WATCH: OFF \u25be")
-        self.page_switch_btn.clicked.connect(self._open_page_quick_menu)
-        top.addWidget(self.page_switch_btn)
-
         self.schema_warn_badge = QLabel("SCHEMA MISMATCH")
         self.schema_warn_badge.setTextFormat(Qt.TextFormat.RichText)
         self.schema_warn_badge.hide()
         top.addWidget(self.schema_warn_badge)
 
         self._top_bar_layout = top
-        self._topbar_ext_anchor_index = top.count()
+        self._topbar_ext_anchor_index = top.count() - 1
 
         self.brand_label = QLabel("")
         self.brand_label.setMaximumWidth(scaled_px(180))
@@ -684,6 +703,11 @@ class DashboardMainWindow(QMainWindow):
         for stale_id in list(self._mounted_plugin_pills):
             if stale_id not in active_pills:
                 widget = self._mounted_plugin_pills.pop(stale_id)
+                if widget is self.map_badge:
+                    self.map_badge = None
+                if widget is self.page_switch_btn:
+                    self.page_switch_btn = None
+                    self.set_dynamic_watch_ui_available(False)
                 self._unmount_topbar_widget(widget)
         for pill in self.status_pill_registry.all():
             if pill.pill_id in self._mounted_plugin_pills or not callable(pill.factory):
@@ -770,6 +794,19 @@ class DashboardMainWindow(QMainWindow):
         if callback not in self._theme_listeners:
             self._theme_listeners.append(callback)
         callback(self._theme)
+
+    def register_chrome_sync_listener(
+        self, callback: Callable[[ViewSnapshot, ThemeTokens], None]
+    ) -> None:
+        if callback not in self._chrome_sync_listeners:
+            self._chrome_sync_listeners.append(callback)
+
+    def set_dynamic_watch_ui_available(self, available: bool) -> None:
+        if hasattr(self, "channel_dock"):
+            self.channel_dock.set_dynamic_watch_available(available)
+
+    def open_dynamic_watch_quick_menu(self) -> None:
+        self._open_page_quick_menu()
 
     def register_shutdown_listener(self, callback: Callable[[], None]) -> None:
         if callback not in self._shutdown_listeners:
@@ -936,8 +973,6 @@ class DashboardMainWindow(QMainWindow):
             btn.setIconSize(QSize(ico_s, ico_s))
         self.channels_btn.setFixedHeight(scaled_px(24))
         self.channels_btn.setIconSize(QSize(ico_s, ico_s))
-        self.page_switch_btn.setFixedHeight(scaled_px(22))
-        self._last_page_btn_sig = None
         clk_s = scaled_px(13)
         self.clock_icon_label.setFixedSize(clk_s, clk_s)
         for div in self._dividers:
@@ -1187,39 +1222,8 @@ class DashboardMainWindow(QMainWindow):
             self._last_src_badge_html = src_html
             self.source_badge.setText(src_html)
 
-        sel_map = self.controller.model.selected_map
-        map_val = str(sel_map) if sel_map is not None else "--"
-        map_html = (
-            f'<span style="color:{t.muted};font-family:{MONO_CSS};font-size:{badge_fs}px;">MAP</span> '
-            f'<b style="color:{t.text};font-family:{MONO_CSS};font-size:{badge_fs}px;">{map_val}</b>'
-        )
-        if map_html != self._last_map_badge_html:
-            self._last_map_badge_html = map_html
-            self.map_badge.setText(map_html)
-
-        watch_gen = self.controller.model.watch_active_generation
-        watch_label = self.controller.watch_metric("watch_status") or "OFF"
-        watch_active = bool(watch_gen)
-        page_sig = (
-            t.name,
-            badge_fs,
-            watch_gen,
-            watch_label,
-            in_replay,
-        )
-        if page_sig != self._last_page_btn_sig:
-            self._last_page_btn_sig = page_sig
-            self.page_switch_btn.setVisible(not in_replay)
-            accent_col = t.cyan if watch_active else t.soft
-            border_col = t.cyan if watch_active else t.line
-            self.page_switch_btn.setText(f"WATCH: {watch_label} \u25be")
-            self.page_switch_btn.setStyleSheet(
-                f"QToolButton#PageSwitchBtn {{ color: {accent_col}; background: {t.cell}; "
-                f"border: 1px solid {border_col}; border-radius: 4px; "
-                f"padding: 0px {scaled_px(7)}px; font-family: {MONO_CSS}; "
-                f"font-size: {scaled_px(10)}px; font-weight: 600; }}"
-                f"QToolButton#PageSwitchBtn:hover {{ border-color: {t.cyan}; color: {t.text}; }}"
-            )
+        for listener in tuple(self._chrome_sync_listeners):
+            listener(view, t)
 
         mismatch = view.status.label == "SCHEMA MISMATCH"
         self.schema_warn_badge.setVisible(mismatch)
@@ -1280,6 +1284,11 @@ class DashboardMainWindow(QMainWindow):
         source_short = "Trace" if in_replay else ("Demo" if self._demo else self._channel)
         protocol_version = self.controller.model.protocol_version
         schema_crc = self.controller.model.schema_crc16
+        watch_label = (
+            self.controller.watch_metric("watch_status") or "OFF"
+            if getattr(self.controller, "has_vq_profile", True)
+            else ""
+        )
         self.footer.update_from_snapshot(
             view,
             record_status=self.controller.record_status,
@@ -1365,7 +1374,7 @@ class DashboardMainWindow(QMainWindow):
         for preset in self.controller.settings.presets:
             if preset.id == preset_id:
                 return preset
-        for preset in dashboard_presets.builtin_presets():
+        for preset in self.plugin_host.presets.all_presets():
             if preset.id == preset_id:
                 return preset
         return None
@@ -2270,12 +2279,21 @@ class DashboardMainWindow(QMainWindow):
         self._default_workspace_hooks.append(hook)
 
     def build_default_workspace(self) -> Workspace:
-        ws = dashboard_presets.default_workspace()
+        default_preset = self.plugin_host.presets.default_preset()
+        if default_preset is not None:
+            ws = default_preset.workspace
+        else:
+            from tools.can_dashboard.workspace import neutral_default_workspace
+
+            ws = neutral_default_workspace()
         for hook in self._default_workspace_hooks:
             ws = hook(ws)
         return ws
 
     def restore_default_workspace(self, *, confirm: bool = False) -> None:
+        default_preset = self.plugin_host.presets.default_preset()
+        default_id = default_preset.id if default_preset is not None else ""
+        default_name = default_preset.name if default_preset is not None else "Default"
         if confirm:
             if self.is_workspace_dirty():
                 if not self.confirm_unsaved_workspace_changes("restore the default session"):
@@ -2284,7 +2302,7 @@ class DashboardMainWindow(QMainWindow):
                 ans = QMessageBox.question(
                     self,
                     "Restore Default Session",
-                    "Replace the current workspace tabs, widgets, colors, and virtual parameters with the default VQ HR Standard session?",
+                    f"Replace the current workspace tabs, widgets, colors, and virtual parameters with the default {default_name} session?",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No,
                 )
@@ -2293,11 +2311,8 @@ class DashboardMainWindow(QMainWindow):
         default_ws = self.build_default_workspace()
         self.commit_workspace(
             default_ws,
-            notice="Restored VQ HR Standard session",
+            notice=f"Restored {default_name} session",
         )
-        builtin_first = dashboard_presets.builtin_presets()
-        default_id = builtin_first[0].id if builtin_first else ""
-        default_name = builtin_first[0].name if builtin_first else "VQ HR Standard"
         self._set_active_session_baseline(default_id, default_name, default_ws)
 
     # --- Docks, theme & dialogs ---
@@ -2342,12 +2357,23 @@ class DashboardMainWindow(QMainWindow):
 
         py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
         qt_ver = getattr(PySide6, "__version__", "")
+        loaded_plugins = [
+            f"{rec.manifest.name} v{rec.manifest.version}"
+            for rec in self.plugin_host.statuses()
+            if rec.state == "loaded" and rec.manifest is not None
+        ]
+        plugins_html = (
+            f"<p style='color:{self._theme.muted};'>Plugins: {', '.join(loaded_plugins)}</p>"
+            if loaded_plugins
+            else ""
+        )
         QMessageBox.about(
             self,
             f"About {PRODUCT_NAME}",
             f"<h3>{PRODUCT_NAME}</h3>"
             f"<p>Version <b>v{__version__}</b></p>"
-            "<p>Real-time Hitachi SH7058/SH7059 CAN telemetry, replay, and offline ROM calibration workbench for Nissan/Infiniti VQ HR engines.</p>"
+            "<p>Real-time CAN bus telemetry, replay analysis, and offline ECU ROM calibration workbench.</p>"
+            f"{plugins_html}"
             f"<p style='color:{self._theme.muted};'>Python {py_ver} \u00b7 PySide6 {qt_ver}</p>",
         )
 
@@ -2844,7 +2870,10 @@ class DashboardMainWindow(QMainWindow):
         details_act = menu.addAction("Configure Dynamic Watch...")
         details_act.triggered.connect(self.open_dynamic_page_dialog)
 
-        pos = self.page_switch_btn.mapToGlobal(QPoint(0, self.page_switch_btn.height()))
+        if self.page_switch_btn is not None:
+            pos = self.page_switch_btn.mapToGlobal(QPoint(0, self.page_switch_btn.height()))
+        else:
+            pos = self.mapToGlobal(QPoint(max(0, self.width() - 220), 32))
         menu.exec(pos)
 
     def _quick_clear_watch(self) -> None:
@@ -2952,6 +2981,7 @@ class DashboardMainWindow(QMainWindow):
             widget_registry=self.widget_registry,
             on_load_workspace=_load_imported,
             on_load_preset=self._apply_loaded_session_preset,
+            builtin_presets=self.plugin_host.presets.all_presets(),
             on_presets_changed=lambda presets: self.controller.store_settings(presets=presets),
             active_preset_id=self._active_preset_id,
             active_preset_name=self._active_preset_name,
