@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import re
+import threading
 from typing import Literal, Mapping
 
 DBC_EXTENDED_ID_FLAG = 0x80000000
@@ -38,7 +39,8 @@ _CM_SG_RE = re.compile(
     re.DOTALL,
 )
 _VAL_RE = re.compile(
-    r"VAL_\s+(?P<can_id>\d+)\s+(?P<sig>[A-Za-z_][A-Za-z0-9_]*)\s+(?P<body>.+?)\s*;",
+    r'VAL_\s+(?P<can_id>\d+)\s+(?P<sig>[A-Za-z_][A-Za-z0-9_]*)\s+'
+    r'(?P<body>(?:-?\d+\s+"(?:[^"\\]|\\.)*"\s*)+);',
     re.DOTALL,
 )
 _VAL_ENTRY_RE = re.compile(r'(-?\d+)\s+"((?:[^"\\]|\\.)*)"')
@@ -127,16 +129,20 @@ class DbcMessage:
         if not self.signals:
             return {}
         mux_val: int | None = None
-        for sig in self.signals:
-            if sig.is_multiplexer:
-                mux_val = extract_dbc_signal_raw(
-                    data,
-                    start_bit=sig.start_bit,
-                    bit_length=sig.bit_length,
-                    byte_order=sig.byte_order,
-                    is_signed=sig.is_signed,
-                )
-                break
+        mux_sig = next(
+            (sig for sig in self.signals if sig.is_multiplexer and sig.multiplexer_id is None),
+            None,
+        )
+        if mux_sig is None:
+            mux_sig = next((sig for sig in self.signals if sig.is_multiplexer), None)
+        if mux_sig is not None:
+            mux_val = extract_dbc_signal_raw(
+                data,
+                start_bit=mux_sig.start_bit,
+                bit_length=mux_sig.bit_length,
+                byte_order=mux_sig.byte_order,
+                is_signed=mux_sig.is_signed,
+            )
         out: dict[str, float] = {}
         for sig in self.signals:
             if sig.multiplexer_id is not None and mux_val != sig.multiplexer_id:
@@ -204,28 +210,89 @@ class DbcDatabase:
         source_name: str = "",
     ) -> None:
         self.source_name = source_name
+        self._lock = threading.RLock()
         self._messages: dict[tuple[int, bool], DbcMessage] = {}
         self._order: list[tuple[int, bool]] = []
+        self._key_cache: dict[tuple[int, bool], dict[str, tuple[str, str]]] | None = None
         for msg in messages:
             self.add_message(msg)
 
+    def clear(self) -> None:
+        with self._lock:
+            self._messages.clear()
+            self._order.clear()
+            self._key_cache = None
+
     def add_message(self, message: DbcMessage) -> None:
-        key = message.frame_key
-        if key not in self._messages:
-            self._order.append(key)
-        self._messages[key] = message
+        with self._lock:
+            key = message.frame_key
+            if key not in self._messages:
+                self._order.append(key)
+            self._messages[key] = message
+            self._key_cache = None
 
     def merge(self, other: DbcDatabase) -> None:
-        for msg in other.messages():
-            self.add_message(msg)
+        other_msgs = other.messages()
+        with self._lock:
+            for msg in other_msgs:
+                key = msg.frame_key
+                if key not in self._messages:
+                    self._order.append(key)
+                self._messages[key] = msg
+            self._key_cache = None
 
     def messages(self) -> tuple[DbcMessage, ...]:
-        return tuple(self._messages[k] for k in self._order)
+        with self._lock:
+            return tuple(self._messages[k] for k in self._order)
 
     def get_message(
         self, can_id: int, *, is_extended_id: bool = False
     ) -> DbcMessage | None:
-        return self._messages.get((int(can_id), bool(is_extended_id)))
+        with self._lock:
+            return self._messages.get((int(can_id), bool(is_extended_id)))
+
+    def _ensure_key_cache_locked(self) -> dict[tuple[int, bool], dict[str, tuple[str, str]]]:
+        if self._key_cache is not None:
+            return self._key_cache
+        slug_counts: dict[str, int] = {}
+        for fk in self._order:
+            mslug = _slug(self._messages[fk].name)
+            slug_counts[mslug] = slug_counts.get(mslug, 0) + 1
+        cache: dict[tuple[int, bool], dict[str, tuple[str, str]]] = {}
+        for fk in self._order:
+            msg = self._messages[fk]
+            mslug = _slug(msg.name)
+            if slug_counts.get(mslug, 0) > 1:
+                ext_tag = "x" if msg.is_extended_id else ""
+                msg_prefix = f"{mslug}_{ext_tag}0x{msg.can_id:x}"
+            else:
+                msg_prefix = mslug
+            sig_map: dict[str, tuple[str, str]] = {}
+            used_sslugs: dict[str, int] = {}
+            for sig in msg.signals:
+                base_sslug = _slug(sig.name)
+                count = used_sslugs.get(base_sslug, 0)
+                used_sslugs[base_sslug] = count + 1
+                sslug = base_sslug if count == 0 else f"{base_sslug}_{count + 1}"
+                ch_key = f"dbc:{msg_prefix}.{sslug}"
+                logparam = f"dbc_{msg_prefix}_{sslug}"
+                sig_map[sig.name] = (ch_key, logparam)
+            cache[fk] = sig_map
+        self._key_cache = cache
+        return cache
+
+    def signal_keys_for(self, msg: DbcMessage) -> Mapping[str, tuple[str, str]]:
+        """Return ``{signal_name: (channel_key, qualified_logparam)}`` disambiguating collisions."""
+        with self._lock:
+            cache = self._ensure_key_cache_locked()
+            found = cache.get(msg.frame_key)
+            if found is not None:
+                return dict(found)
+        mslug = _slug(msg.name)
+        return {
+            sig.name: (msg.channel_key(sig.name), f"dbc_{mslug}_{_slug(sig.name)}")
+            for sig in msg.signals
+        }
 
     def decode_frame(
         self,
@@ -234,15 +301,29 @@ class DbcDatabase:
         *,
         is_extended_id: bool = False,
     ) -> tuple[dict[str, float], dict[str, float]]:
-        """Decode one CAN frame into ``(channel_key_values, signal_name_values)``."""
-        msg = self.get_message(can_id, is_extended_id=is_extended_id)
-        if msg is None:
-            return {}, {}
+        """Decode one CAN frame into ``(channel_key_values, qualified_logparam_values)``."""
+        with self._lock:
+            msg = self._messages.get((int(can_id), bool(is_extended_id)))
+            if msg is None:
+                return {}, {}
+            sig_map = self._ensure_key_cache_locked().get(msg.frame_key, {})
         by_name = msg.decode(data)
         if not by_name:
             return {}, {}
-        by_key = {msg.channel_key(name): val for name, val in by_name.items()}
-        return by_key, by_name
+        by_key: dict[str, float] = {}
+        by_lp: dict[str, float] = {}
+        mslug = _slug(msg.name)
+        for name, val in by_name.items():
+            pair = sig_map.get(name)
+            if pair is not None:
+                ch_key, lp = pair
+            else:
+                sslug = _slug(name)
+                ch_key = f"dbc:{mslug}.{sslug}"
+                lp = f"dbc_{mslug}_{sslug}"
+            by_key[ch_key] = val
+            by_lp[lp] = val
+        return by_key, by_lp
 
 
 def parse_dbc_text(text: str, *, source_name: str = "") -> DbcDatabase:
@@ -358,7 +439,7 @@ def parse_dbc_text(text: str, *, source_name: str = "") -> DbcDatabase:
 
 
 def load_dbc_file(path: Path | str) -> DbcDatabase:
-    """Load and parse a ``.dbc`` file from disk (UTF-8 with Latin-1 fallback)."""
+    """Load and parse a ``.dbc`` file from disk (UTF-8/BOM with CP1252 and Latin-1 fallback)."""
     target = Path(path).resolve()
     if not target.is_file():
         raise FileNotFoundError(f"DBC file does not exist: {target}")
@@ -366,10 +447,14 @@ def load_dbc_file(path: Path | str) -> DbcDatabase:
     if size > MAX_DBC_BYTES:
         raise ValueError(f"DBC file exceeds maximum size ({MAX_DBC_BYTES} bytes): {target}")
     raw = target.read_bytes()
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        text = raw.decode("latin-1")
+    text: str | None = None
+    for encoding in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            text = raw.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    assert text is not None
     return parse_dbc_text(text, source_name=target.name)
 
 

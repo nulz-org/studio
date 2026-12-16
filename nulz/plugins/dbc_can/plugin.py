@@ -38,8 +38,43 @@ class DbcCanPlugin:
     def register_core(self, ctx: PluginContext) -> None:
         ctx.register_protocol(self.protocol)
 
+    def _attach_live_tap(self, window: Any) -> None:
+        controller = getattr(window, "controller", None)
+        if controller is None or not hasattr(controller, "register_can_protocol_tap"):
+            return
+        params = self.protocol.supported_parameters()
+        if not params:
+            return
+
+        def _decode_live_frame(frame: Any, now: float) -> Any:
+            if getattr(frame, "is_error_frame", False) or getattr(
+                frame, "is_remote_frame", False
+            ):
+                return None
+            return self.protocol.decode_frame(
+                int(frame.arbitration_id),
+                bytes(frame.data),
+                is_extended_id=bool(getattr(frame, "is_extended_id", False)),
+                timestamp=now,
+            )
+
+        controller.register_can_protocol_tap(
+            DBC_CAN_PLUGIN_ID,
+            _decode_live_frame,
+            params,
+        )
+
     def register_ui(self, ctx: UiPluginContext) -> None:
         window = ctx.window
+
+        def _cleanup_ui() -> None:
+            controller = getattr(window, "controller", None)
+            if controller is not None and hasattr(controller, "unregister_can_protocol_tap"):
+                controller.unregister_can_protocol_tap(DBC_CAN_PLUGIN_ID)
+            self.protocol.clear_dbc()
+
+        ctx.add_cleanup(_cleanup_ui)
+        self._attach_live_tap(window)
 
         def _open_dbc_file() -> None:
             from PySide6.QtWidgets import QFileDialog, QMessageBox
@@ -58,11 +93,7 @@ class DbcCanPlugin:
             except Exception as exc:
                 QMessageBox.warning(window, "DBC Load Error", f"Failed to load DBC file:\n{exc}")
                 return
-            params = self.protocol.supported_parameters()
-            if hasattr(window, "controller") and params:
-                window.controller._register_protocol_channel_defs(
-                    params, session_id=DBC_CAN_PLUGIN_ID
-                )
+            self._attach_live_tap(window)
             if hasattr(window, "toasts"):
                 sig_count = sum(len(m.signals) for m in parsed.messages())
                 window.toasts.push(

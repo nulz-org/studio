@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 import time
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -47,8 +48,9 @@ def _build_parameters(db: DbcDatabase) -> tuple[ProtocolParameter, ...]:
     seen: set[str] = set()
     for msg in db.messages():
         id_hex = f"0x{msg.can_id:X}"
+        sig_keys = db.signal_keys_for(msg)
         for sig in msg.signals:
-            key = msg.channel_key(sig.name)
+            key, logparam = sig_keys.get(sig.name, (msg.channel_key(sig.name), sig.name))
             if key in seen:
                 continue
             seen.add(key)
@@ -62,12 +64,28 @@ def _build_parameters(db: DbcDatabase) -> tuple[ProtocolParameter, ...]:
                     digits=sig.digits,
                     numeric=True,
                     description=_signal_description(msg, sig),
-                    logparam=sig.name,
+                    logparam=logparam,
                     length=max(1, (sig.bit_length + 7) // 8),
                     endian="little" if sig.byte_order == "intel" else "big",
                 )
             )
     return tuple(params)
+
+
+def _filter_selected(
+    values: dict[str, float],
+    logparams: dict[str, float],
+    selected: set[str],
+    params: Sequence[ProtocolParameter],
+) -> tuple[dict[str, float], dict[str, float]]:
+    if not selected:
+        return values, logparams
+    filtered_vals = {k: v for k, v in values.items() if k in selected}
+    if not filtered_vals:
+        return {}, {}
+    allowed_lps = {p.logparam for p in params if p.key in filtered_vals and p.logparam}
+    filtered_lps = {k: v for k, v in logparams.items() if k in allowed_lps}
+    return filtered_vals, filtered_lps
 
 
 class DbcCanSession(ProtocolSession):
@@ -81,11 +99,13 @@ class DbcCanSession(ProtocolSession):
         *,
         database: DbcDatabase,
         parameters: tuple[ProtocolParameter, ...] = (),
+        provider: DbcCanProtocol | None = None,
         max_frames_per_poll: int = 64,
     ) -> None:
         super().__init__(connection)
         self._db = database
-        self._parameters = parameters or _build_parameters(database)
+        self._provider = provider
+        self._static_parameters = parameters
         self._max_frames = max(1, int(max_frames_per_poll))
 
     @property
@@ -93,7 +113,11 @@ class DbcCanSession(ProtocolSession):
         return self._db
 
     def available_parameters(self) -> tuple[ProtocolParameter, ...]:
-        return self._parameters
+        if self._provider is not None:
+            return self._provider.supported_parameters()
+        if self._static_parameters:
+            return self._static_parameters
+        return _build_parameters(self._db)
 
     def decode_frame(
         self,
@@ -111,7 +135,9 @@ class DbcCanSession(ProtocolSession):
             return None
         selected = set(self.selected_parameters())
         if selected:
-            values = {k: v for k, v in values.items() if k in selected}
+            values, logparams = _filter_selected(
+                values, logparams, selected, self.available_parameters()
+            )
             if not values:
                 return None
         ts = time.monotonic() if timestamp is None else float(timestamp)
@@ -147,6 +173,7 @@ class DbcCanSession(ProtocolSession):
         merged_values: dict[str, float] = {}
         merged_logparams: dict[str, float] = {}
         selected = set(self.selected_parameters())
+        params_snapshot = self.available_parameters() if selected else ()
         for idx in range(self._max_frames):
             try:
                 frame = self.connection.recv_frame(
@@ -167,9 +194,10 @@ class DbcCanSession(ProtocolSession):
             )
             if vals:
                 if selected:
-                    vals = {k: v for k, v in vals.items() if k in selected}
-                merged_values.update(vals)
-                merged_logparams.update(lps)
+                    vals, lps = _filter_selected(vals, lps, selected, params_snapshot)
+                if vals:
+                    merged_values.update(vals)
+                    merged_logparams.update(lps)
         return ProtocolSample(
             protocol_id=self.protocol_id,
             timestamp=now,
@@ -196,6 +224,7 @@ class DbcCanProtocol(ProtocolProvider):
     )
 
     def __init__(self, *, dbc_paths: Sequence[Path | str] = ()) -> None:
+        self._lock = threading.RLock()
         self._db = DbcDatabase()
         self._loaded_paths: list[Path] = []
         self._cached_params: tuple[ProtocolParameter, ...] | None = None
@@ -208,34 +237,39 @@ class DbcCanProtocol(ProtocolProvider):
 
     @property
     def loaded_paths(self) -> tuple[Path, ...]:
-        return tuple(self._loaded_paths)
+        with self._lock:
+            return tuple(self._loaded_paths)
 
     def clear_dbc(self) -> None:
-        self._db = DbcDatabase()
-        self._loaded_paths.clear()
-        self._cached_params = None
+        with self._lock:
+            self._db.clear()
+            self._loaded_paths.clear()
+            self._cached_params = None
 
     def load_dbc(self, path: Path | str) -> DbcDatabase:
         """Load and merge a ``.dbc`` file into this protocol provider."""
         parsed = load_dbc_file(path)
-        self._db.merge(parsed)
         resolved = Path(path).resolve()
-        if resolved not in self._loaded_paths:
-            self._loaded_paths.append(resolved)
-        self._cached_params = None
+        with self._lock:
+            self._db.merge(parsed)
+            if resolved not in self._loaded_paths:
+                self._loaded_paths.append(resolved)
+            self._cached_params = None
         return parsed
 
     def add_dbc_text(self, text: str, *, source_name: str = "<memory>") -> DbcDatabase:
         """Parse and merge in-memory ``.dbc`` text into this protocol provider."""
         parsed = parse_dbc_text(text, source_name=source_name)
-        self._db.merge(parsed)
-        self._cached_params = None
+        with self._lock:
+            self._db.merge(parsed)
+            self._cached_params = None
         return parsed
 
     def supported_parameters(self) -> tuple[ProtocolParameter, ...]:
-        if self._cached_params is None:
-            self._cached_params = _build_parameters(self._db)
-        return self._cached_params
+        with self._lock:
+            if self._cached_params is None:
+                self._cached_params = _build_parameters(self._db)
+            return self._cached_params
 
     def create_session(
         self,
@@ -245,7 +279,7 @@ class DbcCanProtocol(ProtocolProvider):
         return DbcCanSession(
             connection,
             database=self._db,
-            parameters=self.supported_parameters(),
+            provider=self,
             max_frames_per_poll=int(options.get("max_frames_per_poll", 64)),
         )
 
@@ -271,12 +305,13 @@ class DbcCanProtocol(ProtocolProvider):
         )
 
     def metadata(self) -> Mapping[str, Any]:
-        return {
-            "protocol_id": self.protocol_id,
-            "loaded_files": tuple(str(p) for p in self._loaded_paths),
-            "message_count": len(self._db.messages()),
-            "signal_count": len(self.supported_parameters()),
-        }
+        with self._lock:
+            return {
+                "protocol_id": self.protocol_id,
+                "loaded_files": tuple(str(p) for p in self._loaded_paths),
+                "message_count": len(self._db.messages()),
+                "signal_count": len(self.supported_parameters()),
+            }
 
 
 __all__ = [

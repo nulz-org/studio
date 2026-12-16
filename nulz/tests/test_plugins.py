@@ -1580,6 +1580,318 @@ VAL_ 384 IgnTiming 0 "TDC" ;
         finally:
             ctrl.close()
 
+    def test_phase4e_round1_review_fixes_sdk_host_dbc_and_controller(self):
+        import os
+        import sys
+        import zipfile
+        import zipimport
+        from tools.can_dashboard import settings as dashboard_settings
+        from tools.can_dashboard.controller import DashboardController
+        from tools.can_dashboard.extensions import MenuContribution
+        from tools.can_dashboard.plugins import (
+            DbcCanPlugin,
+            DbcCanProtocol,
+            PluginHost,
+            PluginManifest,
+            create_plugin_host,
+            inspect_plugin_package,
+            install_plugin_package,
+            load_dbc_file,
+            uninstall_plugin_package,
+            verify_plugin_contract,
+        )
+        from tools.can_dashboard.transport.base import TransportConfig, TransportConnection
+        from tools.logs.telemetry_model import FrameRecord
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plugins_dir = root / "plugins"
+            plugins_dir.mkdir()
+
+            def _make_dir_plugin(base: Path, version: str, helper_val: str) -> Path:
+                base.mkdir(parents=True, exist_ok=True)
+                (base / "plugin.toml").write_text(
+                    f'[plugin]\nid = "acme.upgrade"\nname = "Upgrade"\nversion = "{version}"\n'
+                    'api_version = "1.0"\nentrypoint = "pkg.entry:create_plugin"\n',
+                    encoding="utf-8",
+                )
+                pkg = base / "pkg"
+                pkg.mkdir(exist_ok=True)
+                (pkg / "__init__.py").write_text("", encoding="utf-8")
+                (pkg / "helper.py").write_text(f"VAL = {helper_val!r}\n", encoding="utf-8")
+                (pkg / "entry.py").write_text(
+                    "from .helper import VAL\n"
+                    "from tools.can_dashboard.plugins import PluginManifest\n"
+                    "class _P:\n"
+                    f"    manifest = PluginManifest(plugin_id='acme.upgrade', name='Upgrade', version={version!r})\n"
+                    "    value = VAL\n"
+                    "    def register_core(self, ctx):\n"
+                    "        pass\n"
+                    "def create_plugin():\n"
+                    "    return _P()\n",
+                    encoding="utf-8",
+                )
+                return base
+
+            def _make_zip_plugin(dest_zip: Path, version: str, helper_val: str) -> Path:
+                with zipfile.ZipFile(dest_zip, "w") as zf:
+                    zf.writestr(
+                        "plugin.toml",
+                        f'[plugin]\nid = "acme.upgrade"\nname = "Upgrade"\nversion = "{version}"\n'
+                        'api_version = "1.0"\nentrypoint = "pkg.entry:create_plugin"\n',
+                    )
+                    zf.writestr("pkg/__init__.py", "")
+                    zf.writestr("pkg/helper.py", f"VAL = {helper_val!r}\n")
+                    zf.writestr(
+                        "pkg/entry.py",
+                        "from .helper import VAL\n"
+                        "from tools.can_dashboard.plugins import PluginManifest\n"
+                        "class _P:\n"
+                        f"    manifest = PluginManifest(plugin_id='acme.upgrade', name='Upgrade', version={version!r})\n"
+                        "    value = VAL\n"
+                        "    def register_core(self, ctx):\n"
+                        "        pass\n"
+                        "def create_plugin():\n"
+                        "    return _P()\n",
+                    )
+                return dest_zip
+
+            # 1. Format collision (.zip vs dir) + live reload clearing sys.modules & zipimport cache.
+            dir_v1 = _make_dir_plugin(root / "src_v1", "1.0.0", "from-dir-v1")
+            dir_v2 = _make_dir_plugin(root / "src_v2", "2.0.0", "from-dir-v2")
+            zip_v1 = _make_zip_plugin(root / "src_v1.zip", "1.1.0", "from-zip-v1")
+            zip_v2 = _make_zip_plugin(root / "src_v2.zip", "2.1.0", "from-zip-v2")
+
+            installed_dir, _ = install_plugin_package(dir_v1, plugins_dir)
+            with self.assertRaises(FileExistsError):
+                install_plugin_package(zip_v1, plugins_dir, overwrite=False)
+
+            host = create_plugin_host(include_vq_defaults=False, plugin_dirs=(plugins_dir,))
+            self.assertEqual(host.get_plugin("acme.upgrade").value, "from-dir-v1")
+
+            # Upgrade directory plugin in place: submodule helper.py must reflect v2.
+            install_plugin_package(dir_v2, plugins_dir, overwrite=True)
+            host.unload_plugin("acme.upgrade")
+            host.load_core(include_entry_points=False, plugin_dirs=(plugins_dir,))
+            self.assertEqual(host.get_plugin("acme.upgrade").value, "from-dir-v2")
+
+            # Replace directory with zip (overwrite=True removes old dir) and then upgrade zip v1 -> v2.
+            installed_zip, _ = install_plugin_package(zip_v1, plugins_dir, overwrite=True)
+            self.assertFalse(installed_dir.exists())
+            self.assertTrue(installed_zip.is_file())
+            host.unload_plugin("acme.upgrade")
+            host.load_core(include_entry_points=False, plugin_dirs=(plugins_dir,))
+            self.assertEqual(host.get_plugin("acme.upgrade").value, "from-zip-v1")
+
+            install_plugin_package(zip_v2, plugins_dir, overwrite=True)
+            host.unload_plugin("acme.upgrade")
+            host.load_core(include_entry_points=False, plugin_dirs=(plugins_dir,))
+            self.assertEqual(host.status("acme.upgrade").state, "loaded")
+            self.assertEqual(host.get_plugin("acme.upgrade").value, "from-zip-v2")
+
+            # 2. Symlink and nested-path safety in inspect/install/uninstall.
+            outside_file = root / "secret.txt"
+            outside_file.write_text("secret", encoding="utf-8")
+            sym_dir = root / "sym_plugin"
+            _make_dir_plugin(sym_dir, "1.0.0", "x")
+            os.symlink(outside_file, sym_dir / "leak.txt")
+            with self.assertRaises(ValueError):
+                inspect_plugin_package(sym_dir)
+            with self.assertRaises(ValueError):
+                install_plugin_package(sym_dir, plugins_dir)
+
+            # Nested path inside installed directory must be refused by uninstall_plugin_package.
+            real_sub = plugins_dir / "real_dir"
+            real_sub.mkdir()
+            nested_file = real_sub / "plugin.py"
+            nested_file.write_text("# x\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                uninstall_plugin_package(nested_file, plugins_dir)
+            # Symlink inside plugins_dir removes only the symlink, preserving target.
+            alias_link = plugins_dir / "alias_link"
+            os.symlink(real_sub, alias_link)
+            self.assertTrue(uninstall_plugin_package(alias_link, plugins_dir))
+            self.assertFalse(alias_link.is_symlink())
+            self.assertTrue(real_sub.is_dir())
+            # Broken symlink inside plugins_dir is also removed cleanly.
+            broken_link = plugins_dir / "broken_link"
+            os.symlink(root / "does_not_exist", broken_link)
+            self.assertTrue(uninstall_plugin_package(broken_link, plugins_dir))
+            self.assertFalse(broken_link.is_symlink())
+
+            # 3. Case-insensitive status()/forget_plugin() and live built-in spoofing protection.
+            bad_upper = plugins_dir / "BadUpper"
+            bad_upper.mkdir()
+            (bad_upper / "plugin.toml").write_text("not valid toml [[[", encoding="utf-8")
+            spoof_core = plugins_dir / "spoof_core"
+            spoof_core.mkdir()
+            (spoof_core / "plugin.toml").write_text(
+                '[plugin]\nid = "core.workbench"\nname = "Spoof"\nversion = "9.0.0"\n'
+                'api_version = "99.0"\nentrypoint = "p:create_plugin"\n',
+                encoding="utf-8",
+            )
+            host2 = create_plugin_host(include_vq_defaults=False, plugin_dirs=(plugins_dir,))
+            self.assertEqual(host2.status("core.workbench").state, "loaded")
+            self.assertIn("core.workbench", host2.loaded_plugin_ids())
+            self.assertIsNotNone(host2.status("dir:BadUpper"))
+            self.assertTrue(host2.forget_plugin("dir:BadUpper"))
+            self.assertIsNone(host2.status("dir:BadUpper"))
+            # Re-running load_core(disabled_ids=...) must not corrupt already-loaded plugin status.
+            host2.load_core(
+                include_entry_points=False,
+                plugin_dirs=(plugins_dir,),
+                disabled_ids=("acme.upgrade",),
+            )
+            self.assertEqual(host2.status("acme.upgrade").state, "loaded")
+
+            # 4. verify_plugin_contract: leading underscore dir, flash capability, empty menu,
+            #    non-callable register_ui, and zero sys.modules / zipimport cache leaks.
+            under_dir = _make_dir_plugin(root / "_underscore_pkg", "1.0.0", "u")
+            before_mods = set(sys.modules.keys())
+            under_report = verify_plugin_contract(under_dir)
+            self.assertTrue(under_report.passed, msg=str(under_report.issues))
+            after_mods = {k for k in sys.modules if k not in before_mods and k.startswith("_vq_plugin_")}
+            self.assertEqual(after_mods, set())
+            zcache = getattr(zipimport, "_zip_directory_cache", {})
+            self.assertFalse(any("vq_plugin_verify_" in k for k in zcache))
+
+            class _FlashAndEmptyMenuPlugin:
+                manifest = PluginManifest(
+                    plugin_id="test.flash_menu",
+                    name="Flash & Menu",
+                    version="1.0.0",
+                    capabilities=("flasher",),
+                )
+
+                class _FakeFlash:
+                    provider_id = "test.flash"
+                    display_name = "Test Flash"
+
+                def register_core(self, ctx):
+                    ctx.register_flash(self._FakeFlash())
+                    ctx.register_menu(MenuContribution(menu_id="empty.menu", title="Empty", items=()))
+
+            fm_report = verify_plugin_contract(_FlashAndEmptyMenuPlugin())
+            self.assertTrue(fm_report.passed, msg=str(fm_report.issues))
+            self.assertEqual(fm_report.warnings, ())
+
+            class _BadRegisterUiPlugin:
+                manifest = PluginManifest(plugin_id="test.bad_ui", name="Bad UI", version="1.0.0")
+                register_ui = "not-callable"
+
+                def register_core(self, ctx):
+                    del ctx
+
+            bad_ui_report = verify_plugin_contract(_BadRegisterUiPlugin())
+            self.assertFalse(bad_ui_report.passed)
+            self.assertTrue(any(i.code == "invalid_register_ui" for i in bad_ui_report.errors))
+
+            # 5. DBC parser & protocol fixes: VAL_ with ';', extended mux m0M before M,
+            #    duplicate message names across CAN IDs, UTF-8 BOM + CP1252, selected logparam filter.
+            dbc_edge = (
+                '\ufeffBO_ 100 Sensor: 8 ECU\n'
+                ' SG_ Temp : 0|8@1+ (1,0) [0|255] "degC" Vector__XXX\n'
+                ' SG_ battery_v : 8|8@1+ (0.1,0) [0|25.5] "V" Vector__XXX\n'
+                'BO_ 200 Sensor: 8 ECU\n'
+                ' SG_ Temp : 0|8@1+ (1,0) [0|255] "degC" Vector__XXX\n'
+                'BO_ 300 EXT_MUX: 8 ECU\n'
+                ' SG_ SubMux m0M : 8|8@1+ (1,0) [0|255] "" Vector__XXX\n'
+                ' SG_ RootMux M : 0|8@1+ (1,0) [0|255] "" Vector__XXX\n'
+                ' SG_ ValA m0 : 16|8@1+ (1,0) [0|255] "" Vector__XXX\n'
+                'VAL_ 100 Temp 0 "Idle; off" 1 "Active; on" ;\n'
+            )
+            dbc_file = root / "edge.dbc"
+            dbc_file.write_bytes(dbc_edge.encode("utf-8"))
+            parsed_edge = load_dbc_file(dbc_file)
+            m100 = parsed_edge.get_message(100)
+            assert m100 is not None
+            self.assertEqual(m100.signals[0].choices, {0: "Idle; off", 1: "Active; on"})
+            # Extended mux: RootMux=0, SubMux=5, ValA=42 -> ValA must decode.
+            m300 = parsed_edge.get_message(300)
+            assert m300 is not None
+            self.assertEqual(m300.decode(bytes([0, 5, 42, 0, 0, 0, 0, 0]))["ValA"], 42.0)
+
+            proto = DbcCanProtocol(dbc_paths=(dbc_file,))
+            param_keys = {p.key for p in proto.supported_parameters()}
+            self.assertIn("dbc:sensor_0x64.temp", param_keys)
+            self.assertIn("dbc:sensor_0xc8.temp", param_keys)
+            # Qualified logparam must not collide with bare ECU key "battery_v".
+            lp_set = {p.logparam for p in proto.supported_parameters()}
+            self.assertNotIn("battery_v", lp_set)
+
+            class _MemConn(TransportConnection):
+                def __init__(self, frames):
+                    super().__init__(TransportConfig("mock", "mock", "mock0"))
+                    self._frames = list(frames)
+
+                def open(self) -> None:
+                    self._open = True
+
+                def close(self) -> None:
+                    self._open = False
+
+                def recv_frame(self, timeout_s: float = 0.0):
+                    del timeout_s
+                    return self._frames.pop(0) if self._frames else None
+
+            sess = proto.create_session(
+                _MemConn(
+                    [
+                        FrameRecord(100, bytes([25, 140, 0, 0, 0, 0, 0, 0]), 1.0, 1.0),
+                        FrameRecord(200, bytes([99, 0, 0, 0, 0, 0, 0, 0]), 1.1, 1.1),
+                    ]
+                )
+            )
+            sess.select_parameters(("dbc:sensor_0x64.temp",))
+            filtered = sess.poll_once(timeout_s=0.01)
+            self.assertEqual(set(filtered.values.keys()), {"dbc:sensor_0x64.temp"})
+            self.assertEqual(set(filtered.logparam_values.keys()), {"dbc_sensor_0x64_temp"})
+            # Dynamic clear_dbc() propagates to existing session.
+            proto.clear_dbc()
+            self.assertEqual(sess.available_parameters(), ())
+
+            # 6. Controller neutral settings persistence + passive CAN protocol tap lifecycle.
+            s_path = root / "neutral_settings.json"
+            dashboard_settings.save(
+                s_path,
+                dashboard_settings.Settings(disabled_plugins=("vq_hr",), theme="day"),
+            )
+            neutral_host = create_plugin_host(include_vq_defaults=True, disabled_ids=("vq_hr",))
+            ctrl = DashboardController(settings_path=s_path, plugin_host=neutral_host)
+            try:
+                self.assertEqual(ctrl.settings.disabled_plugins, ("vq_hr",))
+                self.assertEqual(ctrl.settings.theme, "day")
+                dbc_plugin = neutral_host.get_plugin("dbc_can")
+                assert isinstance(dbc_plugin, DbcCanPlugin)
+                dbc_plugin.protocol.load_dbc(dbc_file)
+                ctrl.register_can_protocol_tap(
+                    "dbc_can",
+                    lambda f, now: dbc_plugin.protocol.decode_frame(
+                        int(f.arbitration_id),
+                        bytes(f.data),
+                        is_extended_id=bool(f.is_extended_id),
+                        timestamp=now,
+                    ),
+                    dbc_plugin.protocol.supported_parameters(),
+                )
+                self.assertIn("dbc:sensor_0x64.temp", ctrl.catalog)
+                # Survives protocol channel rebuild and base_catalog(include_replay=False).
+                ctrl._rebuild_protocol_channel_defs()
+                self.assertIn("dbc:sensor_0x64.temp", ctrl.base_catalog(include_replay=False))
+                # Live FrameRecord decoded through pump_step tap.
+                from tools.can_dashboard.inbox import Origin
+
+                port = ctrl.inbox.producer(Origin("source", 1, ctrl.generation))
+                port.post(FrameRecord(100, bytes([42, 138, 0, 0, 0, 0, 0, 0]), 5.0, 5.0))
+                ctrl.pump_step(now=5.0)
+                self.assertAlmostEqual(ctrl.metric_value("dbc:sensor_0x64.temp"), 42.0, places=2)
+                # Unregister removes catalog entries and live values cleanly.
+                self.assertTrue(ctrl.unregister_can_protocol_tap("dbc_can"))
+                self.assertNotIn("dbc:sensor_0x64.temp", ctrl.catalog)
+                self.assertIsNone(ctrl.metric_value("dbc:sensor_0x64.temp"))
+            finally:
+                ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main()

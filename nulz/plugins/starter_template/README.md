@@ -22,5 +22,5 @@ assert report.passed
 ## Package & Install
 
 Zip the contents of this directory so `plugin.toml` sits at archive root, then
-install it from **Tools -> Plugins... -> Install Plugin (.zip / folder)...**
+install it from **Tools -> Plugins... -> Install .zip...** (or **Install Folder...**)
 or pass `--plugin-dir <parent-dir>` on the command line.

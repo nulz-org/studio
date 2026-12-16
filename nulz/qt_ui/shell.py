@@ -3012,6 +3012,7 @@ class DashboardMainWindow(QMainWindow):
             plugins_dir=self._plugins_dir,
             plugin_dirs=self._plugin_dirs,
             disabled_plugins=self.controller.settings.disabled_plugins,
+            cli_disabled_plugins=getattr(self.plan, "disabled_plugins", ()),
             on_disabled_changed=lambda ids: self.controller.store_settings(
                 disabled_plugins=ids
             ),

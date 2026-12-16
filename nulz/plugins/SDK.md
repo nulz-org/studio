@@ -26,7 +26,7 @@ archive** with a top-level `plugin.toml` manifest:
 id = "acme.my_ecu"             # required; lowercase [a-z0-9][a-z0-9._-]{0,63}
 name = "Acme ECU Support"      # required; human-readable display name
 version = "1.0.0"              # required; plugin SemVer
-api_version = "1.0"            # required; target Plugin API major.minor
+api_version = "1.0"            # recommended; defaults to "1.0" if omitted (major.minor)
 entrypoint = "plugin:create_plugin"  # required; module[:callable_or_attr]
 description = "Short summary"  # optional
 author = "Your Name"           # optional
@@ -38,12 +38,13 @@ capabilities = [               # optional; declared extension kinds
 ]
 ```
 
-Archive safety rules enforced by `PluginHost` and `install_plugin_package()`:
+Package safety rules enforced by `PluginHost`, `inspect_plugin_package()`, and `install_plugin_package()`:
 
-- `plugin.toml` must sit at archive root and be <= 256 KiB.
-- Symlink entries, absolute paths, NUL bytes, and `..` path traversal segments
-  are rejected before any code is imported.
-- `[plugin].id` must match `PluginManifest.plugin_id` returned by `entrypoint`.
+- `plugin.toml` must sit at package root and be <= 256 KiB, with a valid `entrypoint` syntax.
+- Symlink entries (in both `.zip` archives and directories), absolute paths, NUL bytes,
+  and `..` path traversal segments are rejected before any code is imported.
+- `PluginHost` and `verify_plugin_contract()` verify on load that `[plugin].id` matches
+  `PluginManifest.plugin_id` returned by `entrypoint`.
 
 ## 3. Lifecycle Hooks
 
@@ -93,7 +94,7 @@ class MyPlugin:
 | `register_event_rule(provider)` | `event_rule` | Automatic timeline event detectors |
 | `register_axis_binding(rule)` | `axis_binding` | Declarative ROM live-tracker axis scale rule |
 | `register_mcp_extension(provider)` | `mcp_extension` | Read-only MCP servers and agent prompt fragment |
-| `register_flasher(provider)` | `flasher` | ECU flashing backend (fail-closed) |
+| `register_flash(provider)` | `flash` / `flasher` | ECU flashing backend (fail-closed) |
 | `register_live_tuning(provider)` | `live_tuning` | Live RAM calibration editing backend |
 
 ### UI (`UiPluginContext`, optional)

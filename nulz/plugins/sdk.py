@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import tomllib
 from typing import Any, Literal, Mapping
 import zipfile
+import zipimport
 
 from tools.can_dashboard.plugins.api import (
     PLUGIN_API_VERSION,
@@ -18,6 +21,8 @@ from tools.can_dashboard.plugins.api import (
 from tools.can_dashboard.plugins.host import (
     _MAX_MANIFEST_BYTES,
     PluginHost,
+    _clear_zip_import_cache,
+    _read_zip_manifest_bytes,
     _validate_manifest_toml,
     _validate_zip_members,
 )
@@ -35,7 +40,8 @@ _CAPABILITY_OWNED_KEYS: Mapping[str, tuple[str, ...]] = {
     "event_rule": ("event_rule",),
     "axis_binding": ("axis_binding",),
     "mcp_extension": ("mcp_extension",),
-    "flasher": ("flasher",),
+    "flash": ("flash", "flasher"),
+    "flasher": ("flash", "flasher"),
     "live_tuning": ("live_tuning",),
     "widget": ("widget",),
     "dock": ("dock",),
@@ -78,15 +84,40 @@ class ContractReport:
         return tuple(i for i in self.issues if i.severity == "warning")
 
 
+def _assert_no_symlinks_in_dir(root: Path) -> None:
+    if root.is_symlink():
+        raise ValueError(f"unsafe symlink plugin directory: {root}")
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        for name in (*dirnames, *filenames):
+            entry = base / name
+            if entry.is_symlink():
+                raise ValueError(
+                    f"unsafe symlink entry in plugin directory: {entry.relative_to(root)}"
+                )
+
+
+def _remove_path_entry(path: Path) -> None:
+    if path.is_symlink():
+        path.unlink(missing_ok=True)
+    elif path.is_dir():
+        shutil.rmtree(path)
+    elif path.exists():
+        path.unlink(missing_ok=True)
+
+
 def inspect_plugin_package(source: Path | str) -> tuple[PluginManifest, str]:
     """Validate a plugin ``.zip`` archive or directory and return ``(manifest, entrypoint)``.
 
     Raises ``FileNotFoundError`` or ``ValueError`` when the package layout, archive
     members, or ``plugin.toml`` manifest violate Plugin API v1 rules.
     """
-    src = Path(source).resolve()
-    if not src.exists():
-        raise FileNotFoundError(f"plugin package does not exist: {src}")
+    raw_src = Path(source)
+    if raw_src.is_symlink():
+        raise ValueError(f"unsafe symlink plugin package path: {raw_src}")
+    if not raw_src.exists():
+        raise FileNotFoundError(f"plugin package does not exist: {raw_src}")
+    src = raw_src.resolve()
 
     if src.is_file():
         if src.suffix.lower() != ".zip":
@@ -95,15 +126,11 @@ def inspect_plugin_package(source: Path | str) -> tuple[PluginManifest, str]:
             )
         with zipfile.ZipFile(src, "r") as archive:
             _validate_zip_members(archive)
-            if "plugin.toml" not in archive.namelist():
-                raise ValueError("plugin .zip archive is missing top-level plugin.toml")
-            info = archive.getinfo("plugin.toml")
-            if info.file_size > _MAX_MANIFEST_BYTES:
-                raise ValueError("plugin.toml exceeds maximum manifest size")
-            raw = tomllib.loads(archive.read("plugin.toml").decode("utf-8"))
+            raw = tomllib.loads(_read_zip_manifest_bytes(archive).decode("utf-8"))
         return _validate_manifest_toml(raw, source=f"zip:{src.name}")
 
     if src.is_dir():
+        _assert_no_symlinks_in_dir(src)
         toml_path = src / "plugin.toml"
         if not toml_path.is_file():
             raise ValueError(f"plugin directory {src.name!r} is missing plugin.toml")
@@ -122,12 +149,13 @@ def install_plugin_package(
     overwrite: bool = False,
     api_version: str = PLUGIN_API_VERSION,
 ) -> tuple[Path, PluginManifest]:
-    """Validate and atomically install a ``.zip`` or directory plugin into ``target_dir``.
+    """Validate and install a ``.zip`` or directory plugin into ``target_dir``.
 
     Returns ``(installed_path, manifest)``.
     """
-    src = Path(source).resolve()
-    manifest, _entrypoint = inspect_plugin_package(src)
+    raw_src = Path(source)
+    manifest, _entrypoint = inspect_plugin_package(raw_src)
+    src = raw_src.resolve()
     if not is_api_compatible(manifest.api_version, api_version):
         raise ValueError(
             f"plugin {manifest.plugin_id!r} requires Plugin API {manifest.api_version}, "
@@ -135,49 +163,113 @@ def install_plugin_package(
         )
 
     dest_root = Path(target_dir).resolve()
+    if src.is_dir():
+        try:
+            dest_root.relative_to(src)
+        except ValueError:
+            pass
+        else:
+            raise ValueError(
+                f"target plugins directory {dest_root} cannot be inside source plugin {src}"
+            )
     dest_root.mkdir(parents=True, exist_ok=True)
+    zip_dest = dest_root / f"{manifest.plugin_id}.zip"
+    dir_dest = dest_root / manifest.plugin_id
     if src.is_file():
-        dest_path = (dest_root / f"{manifest.plugin_id}.zip").resolve()
+        dest_path = zip_dest
+        alt_path = dir_dest
     else:
-        dest_path = (dest_root / manifest.plugin_id).resolve()
+        dest_path = dir_dest
+        alt_path = zip_dest
 
-    if dest_path.parent != dest_root:
+    if dest_path.parent != dest_root or alt_path.parent != dest_root:
         raise ValueError(f"unsafe destination path derived from plugin_id {manifest.plugin_id!r}")
 
+    if src.parent == dest_root and src != dest_path:
+        raise ValueError(
+            f"cannot install plugin {manifest.plugin_id!r} from inside {dest_root} under "
+            f"different name {src.name!r}; move source outside target directory first"
+        )
+
+    alt_exists = alt_path.exists() or alt_path.is_symlink()
     if dest_path == src:
+        if alt_exists:
+            if not overwrite:
+                raise FileExistsError(
+                    f"plugin {manifest.plugin_id!r} is already installed at {alt_path}"
+                )
+            _remove_path_entry(alt_path)
+            _clear_zip_import_cache(alt_path)
         return dest_path, manifest
 
-    if dest_path.exists() and not overwrite:
+    dest_exists = dest_path.exists() or dest_path.is_symlink()
+    if (dest_exists or alt_exists) and not overwrite:
+        existing = dest_path if dest_exists else alt_path
         raise FileExistsError(
-            f"plugin {manifest.plugin_id!r} is already installed at {dest_path}"
+            f"plugin {manifest.plugin_id!r} is already installed at {existing}"
         )
 
     if src.is_file():
         fd, tmp_name = tempfile.mkstemp(prefix=".plugin_install_", suffix=".zip", dir=dest_root)
         tmp_path = Path(tmp_name)
+        backup_path: Path | None = None
         try:
             with open(fd, "wb") as out_fh, src.open("rb") as in_fh:
                 shutil.copyfileobj(in_fh, out_fh)
+            if dest_path.is_symlink():
+                dest_path.unlink(missing_ok=True)
+            elif dest_path.is_dir():
+                backup_path = dest_root / f".plugin_backup_{manifest.plugin_id}_{tmp_path.stem}"
+                dest_path.rename(backup_path)
             tmp_path.replace(dest_path)
+            if backup_path is not None and (backup_path.exists() or backup_path.is_symlink()):
+                _remove_path_entry(backup_path)
+            if alt_exists:
+                _remove_path_entry(alt_path)
+            _clear_zip_import_cache(dest_path)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
+            if (
+                backup_path is not None
+                and (backup_path.exists() or backup_path.is_symlink())
+                and not (dest_path.exists() or dest_path.is_symlink())
+            ):
+                try:
+                    backup_path.rename(dest_path)
+                except OSError:
+                    pass
             raise
         return dest_path, manifest
 
     tmp_dir = Path(tempfile.mkdtemp(prefix=".plugin_install_", dir=dest_root))
     staged = tmp_dir / manifest.plugin_id
-    backup_dir: Path | None = None
+    backup_path = None
     try:
-        shutil.copytree(src, staged, symlinks=False, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        if dest_path.exists():
-            backup_dir = dest_root / f".plugin_backup_{manifest.plugin_id}_{tmp_dir.name}"
-            dest_path.rename(backup_dir)
+        shutil.copytree(
+            src,
+            staged,
+            symlinks=False,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        if dest_path.exists() or dest_path.is_symlink():
+            backup_path = dest_root / f".plugin_backup_{manifest.plugin_id}_{tmp_dir.name}"
+            dest_path.rename(backup_path)
         staged.rename(dest_path)
-        if backup_dir is not None and backup_dir.exists():
-            shutil.rmtree(backup_dir, ignore_errors=True)
+        if backup_path is not None and (backup_path.exists() or backup_path.is_symlink()):
+            _remove_path_entry(backup_path)
+        if alt_exists:
+            _remove_path_entry(alt_path)
+            _clear_zip_import_cache(alt_path)
     except BaseException:
-        if backup_dir is not None and backup_dir.exists() and not dest_path.exists():
-            backup_dir.rename(dest_path)
+        if (
+            backup_path is not None
+            and (backup_path.exists() or backup_path.is_symlink())
+            and not (dest_path.exists() or dest_path.is_symlink())
+        ):
+            try:
+                backup_path.rename(dest_path)
+            except OSError:
+                pass
         raise
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -185,23 +277,25 @@ def install_plugin_package(
 
 
 def uninstall_plugin_package(source_path: Path | str, plugins_dir: Path | str) -> bool:
-    """Safely delete an installed plugin strictly inside ``plugins_dir``."""
+    """Safely delete a top-level installed plugin strictly inside ``plugins_dir``."""
     root = Path(plugins_dir).resolve()
-    target = Path(source_path).resolve()
-    if target == root:
+    raw_target = Path(source_path)
+    if not raw_target.name or raw_target.name in (".", ".."):
         return False
-    try:
-        target.relative_to(root)
-    except ValueError as exc:
+    if raw_target.parent.resolve() != root:
         raise ValueError(
-            f"refusing to remove plugin path outside managed plugins directory: {target}"
-        ) from exc
-    if not target.exists():
+            f"refusing to remove plugin path outside managed plugins directory: {raw_target}"
+        )
+    if raw_target.is_symlink():
+        raw_target.unlink()
+        return True
+    if not raw_target.exists():
         return False
-    if target.is_dir():
-        shutil.rmtree(target)
+    if raw_target.is_dir():
+        shutil.rmtree(raw_target)
     else:
-        target.unlink()
+        raw_target.unlink()
+        _clear_zip_import_cache(raw_target)
     return True
 
 
@@ -222,10 +316,33 @@ def _registry_counts(host: PluginHost) -> dict[str, int]:
         "widget": len(host.widgets.all()),
         "dock": len(host.docks.all()),
         "menu": sum(len(m.items) for m in host.menus.menus()),
+        "menu_container": len(host.menus.menus()),
         "toolbar_item": len(host.toolbar_items.all()),
         "status_pill": len(host.status_pills.all()),
         "settings_section": len(host.settings_sections.all()),
     }
+
+
+def _cleanup_verify_import_caches(stage_root: Path, pre_modules: set[str]) -> None:
+    root_str = str(stage_root)
+    resolved_str = str(stage_root.resolve())
+    for key in list(sys.modules.keys()):
+        if key in pre_modules:
+            continue
+        if key.startswith("_vq_plugin_"):
+            sys.modules.pop(key, None)
+            continue
+        mod = sys.modules.get(key)
+        mod_file = getattr(mod, "__file__", "") or ""
+        if isinstance(mod_file, str) and (
+            mod_file.startswith(root_str) or mod_file.startswith(resolved_str)
+        ):
+            sys.modules.pop(key, None)
+    cache = getattr(zipimport, "_zip_directory_cache", None)
+    if isinstance(cache, dict):
+        for key in list(cache.keys()):
+            if root_str in key or resolved_str in key:
+                cache.pop(key, None)
 
 
 def verify_plugin_contract(
@@ -239,55 +356,67 @@ def verify_plugin_contract(
     1. Package structure and ``plugin.toml`` manifest (when given a path).
     2. API compatibility with ``api_version``.
     3. Clean ``register_core(ctx)`` execution in an isolated ``PluginHost``.
-    4. Idempotent second ``load_core()`` call.
-    5. Declared vs. registered capability consistency (warnings for missing core capabilities).
+    4. Idempotent second ``load_core()`` call (for loaded plugins).
+    5. Declared vs. registered capability consistency (warnings for missing core capabilities)
+       and optional ``register_ui`` attribute callability.
     6. Clean ``unload_plugin()`` teardown leaving zero leaked entries across all registries.
     """
     issues: list[ContractIssue] = []
     host = PluginHost(api_version=api_version)
     baseline_counts = _registry_counts(host)
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
+    stage_root: Path | None = None
+    pre_modules: set[str] = set(sys.modules.keys())
 
     try:
         is_path = isinstance(plugin_or_path, (Path, str))
         if is_path:
-            src = Path(plugin_or_path).resolve()
-            if not src.exists():
+            raw_src = Path(plugin_or_path)
+            if not raw_src.exists() and not raw_src.is_symlink():
                 return ContractReport(
-                    plugin_id=src.name,
+                    plugin_id=raw_src.name,
                     manifest=None,
                     passed=False,
                     issues=(
-                        ContractIssue("error", "path_missing", f"Plugin path does not exist: {src}"),
+                        ContractIssue("error", "path_missing", f"Plugin path does not exist: {raw_src}"),
                     ),
                     owned_capabilities={},
                 )
-            if src.is_dir() or src.suffix.lower() == ".zip":
+            inspected_manifest: PluginManifest | None = None
+            if raw_src.is_symlink() or raw_src.is_dir() or raw_src.suffix.lower() == ".zip":
                 try:
-                    inspect_plugin_package(src)
+                    inspected_manifest, _ = inspect_plugin_package(raw_src)
                 except Exception as exc:
                     return ContractReport(
-                        plugin_id=src.name,
+                        plugin_id=raw_src.name,
                         manifest=None,
                         passed=False,
                         issues=(ContractIssue("error", "invalid_package", str(exc)),),
                         owned_capabilities={},
                     )
+            src = raw_src.resolve()
             temp_dir = tempfile.TemporaryDirectory(prefix="vq_plugin_verify_")
             stage_root = Path(temp_dir.name)
             if src.is_file():
-                staged = stage_root / src.name
+                if inspected_manifest is not None:
+                    stage_name = f"{inspected_manifest.plugin_id}.zip"
+                else:
+                    clean_stem = src.stem.lstrip("._") or "plugin"
+                    stage_name = f"{clean_stem}{src.suffix}"
+                staged = stage_root / stage_name
                 shutil.copy2(src, staged)
             else:
-                staged = stage_root / src.name
+                stage_name = (
+                    inspected_manifest.plugin_id
+                    if inspected_manifest is not None
+                    else (src.name.lstrip("._") or "plugin")
+                )
+                staged = stage_root / stage_name
                 shutil.copytree(src, staged, symlinks=False)
             records = host.load_core(include_entry_points=False, plugin_dirs=(stage_root,))
-            # Idempotency check: reloading the same directory must not fail or duplicate.
-            records_again = host.load_core(include_entry_points=False, plugin_dirs=(stage_root,))
         else:
             host.register_builtin(plugin_or_path)
             records = host.load_core(include_entry_points=False)
-            records_again = host.load_core(include_entry_points=False)
 
         if not records:
             return ContractReport(
@@ -322,14 +451,33 @@ def verify_plugin_contract(
                 )
             )
 
-        if any(r.state == "failed" for r in records_again):
-            issues.append(
-                ContractIssue(
-                    "error",
-                    "not_idempotent",
-                    f"Second load_core() failed for plugin {pid!r}",
+        if rec.state == "loaded":
+            if is_path and stage_root is not None:
+                records_again = host.load_core(
+                    include_entry_points=False, plugin_dirs=(stage_root,)
                 )
-            )
+            else:
+                records_again = host.load_core(include_entry_points=False)
+            if any(r.state == "failed" for r in records_again):
+                issues.append(
+                    ContractIssue(
+                        "error",
+                        "not_idempotent",
+                        f"Second load_core() failed for plugin {pid!r}",
+                    )
+                )
+
+            loaded_plugin = host.get_plugin(pid)
+            if loaded_plugin is not None and hasattr(loaded_plugin, "register_ui"):
+                reg_ui = getattr(loaded_plugin, "register_ui", None)
+                if reg_ui is not None and not callable(reg_ui):
+                    issues.append(
+                        ContractIssue(
+                            "error",
+                            "invalid_register_ui",
+                            f"Plugin {pid!r} defines non-callable register_ui attribute",
+                        )
+                    )
 
         if rec.state == "loaded" and manifest is not None:
             for cap in manifest.capabilities:
@@ -385,6 +533,8 @@ def verify_plugin_contract(
             owned_capabilities=owned,
         )
     finally:
+        if stage_root is not None:
+            _cleanup_verify_import_caches(stage_root, pre_modules)
         if temp_dir is not None:
             temp_dir.cleanup()
 

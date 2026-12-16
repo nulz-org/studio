@@ -32,6 +32,7 @@ from tools.can_dashboard.plugins.sdk import (
 )
 
 _CORE_PROTECTED_PLUGIN_ID = "core.workbench"
+_RESTART_RECOMMENDED_PLUGIN_IDS = frozenset({"vq_hr"})
 
 
 class PluginManagerDialog(QDialog):
@@ -44,6 +45,7 @@ class PluginManagerDialog(QDialog):
         plugins_dir: Path,
         plugin_dirs: Sequence[Path] = (),
         disabled_plugins: Sequence[str] = (),
+        cli_disabled_plugins: Sequence[str] = (),
         on_disabled_changed: Callable[[tuple[str, ...]], None] | None = None,
         on_reload_plugins: Callable[[tuple[str, ...]], None] | None = None,
         get_dir: Callable[[str], str] | None = None,
@@ -59,6 +61,11 @@ class PluginManagerDialog(QDialog):
             for pid in disabled_plugins
             if str(pid).strip() and str(pid).strip().lower() != _CORE_PROTECTED_PLUGIN_ID
         }
+        self._cli_disabled: frozenset[str] = frozenset(
+            str(pid).strip().lower()
+            for pid in cli_disabled_plugins
+            if str(pid).strip() and str(pid).strip().lower() != _CORE_PROTECTED_PLUGIN_ID
+        )
         self._on_disabled_changed = on_disabled_changed
         self._on_reload_plugins = on_reload_plugins
         self._get_dir = get_dir
@@ -144,11 +151,10 @@ class PluginManagerDialog(QDialog):
             return False
         if rec.manifest is not None and rec.manifest.builtin:
             return False
-        try:
-            Path(rec.source_path).resolve().relative_to(self._plugins_dir)
-        except ValueError:
+        raw = Path(rec.source_path)
+        if not raw.name or raw.name in (".", ".."):
             return False
-        return True
+        return raw.parent.resolve() == self._plugins_dir
 
     def selected_record(self) -> PluginRecord | None:
         row = self.table.currentRow()
@@ -232,6 +238,9 @@ class PluginManagerDialog(QDialog):
                 for kind, keys in sorted(rec.owned_capabilities.items())
             ]
             lines.append("Registered: " + " | ".join(owned_parts))
+        is_cli_disabled = rec.plugin_id.strip().lower() in self._cli_disabled
+        if is_cli_disabled:
+            lines.append("CLI override: disabled via --disable-plugin for this session")
         if rec.error:
             lines.append(f"Core error: {rec.error}")
         if rec.ui_error:
@@ -239,7 +248,7 @@ class PluginManagerDialog(QDialog):
         self.details_box.setPlainText("\n".join(lines))
 
         is_protected = rec.plugin_id == _CORE_PROTECTED_PLUGIN_ID
-        can_toggle = not is_protected and rec.state in ("loaded", "disabled")
+        can_toggle = not is_protected and not is_cli_disabled and rec.state in ("loaded", "disabled")
         self.toggle_btn.setEnabled(can_toggle)
         self.toggle_btn.setText("Enable" if rec.state == "disabled" else "Disable")
         self.verify_btn.setEnabled(
@@ -255,6 +264,12 @@ class PluginManagerDialog(QDialog):
         try:
             pid = validate_plugin_id(pid)
         except ValueError:
+            return False
+        if enabled and pid in self._cli_disabled:
+            self.status_label.setText(
+                f"Plugin {pid!r} is disabled via CLI (--disable-plugin) for this session."
+            )
+            self.refresh(select_id=pid)
             return False
         if enabled:
             self._disabled.discard(pid)
@@ -273,9 +288,22 @@ class PluginManagerDialog(QDialog):
                 plugin_dirs=all_dirs,
                 disabled_ids=disabled_tuple,
             )
-        self.status_label.setText(
-            f"{'Enabled' if enabled else 'Disabled'} plugin {pid!r}."
+        rec = self._host.status(pid)
+        restart_note = (
+            " Restart required to apply full profile change."
+            if pid in _RESTART_RECOMMENDED_PLUGIN_IDS
+            else ""
         )
+        if enabled:
+            if rec is not None and rec.state == "loaded":
+                self.status_label.setText(f"Enabled plugin {pid!r}.{restart_note}")
+                self.refresh(select_id=pid)
+                return True
+            detail = (rec.error or rec.ui_error or rec.state) if rec is not None else "not found"
+            self.status_label.setText(f"Failed to enable plugin {pid!r}: {detail}")
+            self.refresh(select_id=pid)
+            return False
+        self.status_label.setText(f"Disabled plugin {pid!r}.{restart_note}")
         self.refresh(select_id=pid)
         return True
 
@@ -399,8 +427,13 @@ class PluginManagerDialog(QDialog):
             return False
         assert rec is not None
         self._host.forget_plugin(rec.plugin_id)
-        removed = uninstall_plugin_package(rec.source_path, self._plugins_dir)
-        self._disabled.discard(rec.plugin_id)
+        try:
+            removed = uninstall_plugin_package(rec.source_path, self._plugins_dir)
+        except Exception as exc:
+            self.status_label.setText(f"Failed to remove plugin {rec.plugin_id!r}: {exc}")
+            self.refresh()
+            return False
+        self._disabled.discard(rec.plugin_id.strip().lower())
         disabled_tuple = self.disabled_plugins
         if self._on_disabled_changed is not None:
             self._on_disabled_changed(disabled_tuple)

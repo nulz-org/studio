@@ -9,7 +9,7 @@ from pathlib import Path
 import queue
 import threading
 import time
-from typing import Callable
+from typing import Callable, Sequence
 
 from tools.can_dashboard import PRODUCT_SLUG, __version__
 from tools.can_dashboard import channels as dashboard_channels
@@ -280,7 +280,7 @@ class DashboardController(
         self.settings_path = settings_path
         if settings is not None:
             self.settings = settings
-        elif self.presentation is not None:
+        elif self.settings_path is not None or self.presentation is not None:
             self.settings = dashboard_settings.load(
                 self.settings_path,
                 catalog=self.hero_catalog,
@@ -341,6 +341,14 @@ class DashboardController(
         self._protocol_keys: dict[str, set[str]] = {}
         self._protocol_logparams: dict[str, set[str]] = {}
         self._logger_xml_channel_defs: dict[str, ProtocolParameter] = {}
+        self._static_protocol_channel_defs: dict[str, dict[str, ProtocolParameter]] = {}
+        self._can_protocol_taps: dict[
+            str,
+            tuple[
+                Callable[[FrameRecord, float], ProtocolSample | None],
+                tuple[ProtocolParameter, ...],
+            ],
+        ] = {}
         self._replay_channel_defs: dict[str, ProtocolParameter] = {}
         self._replay_logparam_aliases: dict[str, str] = {}
         self._protocol_channel_defs: dict[str, ProtocolParameter] = {}
@@ -454,6 +462,8 @@ class DashboardController(
             proto_channels = tuple(self._protocol_channel_defs.values())
         else:
             merged: dict[str, ProtocolParameter] = dict(self._logger_xml_channel_defs)
+            for tap_defs in self._static_protocol_channel_defs.values():
+                merged.update(tap_defs)
             if include_replay:
                 merged.update(self._replay_channel_defs)
             if include_live_sessions:
@@ -1301,6 +1311,8 @@ class DashboardController(
 
     def _rebuild_protocol_channel_defs(self) -> None:
         merged: dict[str, ProtocolParameter] = dict(self._logger_xml_channel_defs)
+        for tap_defs in self._static_protocol_channel_defs.values():
+            merged.update(tap_defs)
         merged.update(self._replay_channel_defs)
         for other_sid, (other_sess, _ev, _th, _p, _orig) in self._protocol_sessions.items():
             for ch in other_sess.channel_defs():
@@ -1309,6 +1321,73 @@ class DashboardController(
                 if k not in merged and k in self._protocol_channel_defs:
                     merged[k] = self._protocol_channel_defs[k]
         self._protocol_channel_defs = merged
+
+    def register_can_protocol_tap(
+        self,
+        tap_id: str,
+        decoder_fn: Callable[[FrameRecord, float], ProtocolSample | None],
+        channels: Sequence[ProtocolParameter] = (),
+    ) -> None:
+        """Register a passive live-CAN protocol decoder (e.g. DBC) and persist its catalog channels."""
+        tid = str(tap_id).strip()
+        if not tid:
+            raise ValueError("tap_id cannot be empty")
+        if not callable(decoder_fn):
+            raise TypeError("decoder_fn must be callable")
+        ch_tuple = tuple(channels)
+        self._can_protocol_taps[tid] = (decoder_fn, ch_tuple)
+        self._static_protocol_channel_defs[tid] = {ch.key: ch for ch in ch_tuple}
+        self._protocol_keys[tid] = {ch.key for ch in ch_tuple}
+        self._protocol_logparams[tid] = {ch.logparam for ch in ch_tuple if ch.logparam}
+        self._rebuild_protocol_channel_defs()
+        self._rebuild_external_runtime()
+
+    def unregister_can_protocol_tap(self, tap_id: str) -> bool:
+        """Remove a passive live-CAN protocol tap, clearing its catalog channels and live values."""
+        tid = str(tap_id).strip()
+        existed = (
+            tid in self._can_protocol_taps
+            or tid in self._static_protocol_channel_defs
+            or tid in self._protocol_keys
+        )
+        self._can_protocol_taps.pop(tid, None)
+        removed_defs = self._static_protocol_channel_defs.pop(tid, {})
+        removed_keys = self._protocol_keys.pop(tid, set())
+        removed_lps = self._protocol_logparams.pop(tid, set())
+        for ch in removed_defs.values():
+            removed_keys.add(ch.key)
+            if ch.logparam:
+                removed_lps.add(ch.logparam)
+        if not existed:
+            return False
+
+        still_keys: set[str] = set()
+        still_lps: set[str] = set()
+        for other_sid, (other_sess, _ev, _th, _p, _orig) in self._protocol_sessions.items():
+            for ch in other_sess.channel_defs():
+                still_keys.add(ch.key)
+                if ch.logparam:
+                    still_lps.add(ch.logparam)
+            still_keys.update(self._protocol_keys.get(other_sid, ()))
+            still_lps.update(self._protocol_logparams.get(other_sid, ()))
+        for other_tid, defs in self._static_protocol_channel_defs.items():
+            for ch in defs.values():
+                still_keys.add(ch.key)
+                if ch.logparam:
+                    still_lps.add(ch.logparam)
+            still_keys.update(self._protocol_keys.get(other_tid, ()))
+            still_lps.update(self._protocol_logparams.get(other_tid, ()))
+
+        stale_keys = removed_keys - still_keys
+        stale_lps = removed_lps - still_lps
+        if not self._protocol_sessions and not self._can_protocol_taps:
+            self.model.clear_protocol_values()
+        elif stale_keys or stale_lps:
+            self.model.clear_protocol_values(stale_keys, logparams=stale_lps)
+        self._rebuild_protocol_channel_defs()
+        self._rebuild_external_runtime()
+        self.data_epoch += 1
+        return True
 
     def load_logger_xml(
         self,
@@ -1453,9 +1532,17 @@ class DashboardController(
             still_keys.update(self._protocol_keys.get(other_sid, ()))
             still_lps.update(self._protocol_logparams.get(other_sid, ()))
 
+        for other_tid, defs in self._static_protocol_channel_defs.items():
+            for ch in defs.values():
+                still_keys.add(ch.key)
+                if ch.logparam:
+                    still_lps.add(ch.logparam)
+            still_keys.update(self._protocol_keys.get(other_tid, ()))
+            still_lps.update(self._protocol_logparams.get(other_tid, ()))
+
         stale_keys = removed_keys - still_keys
         stale_lps = removed_lps - still_lps
-        if not self._protocol_sessions:
+        if not self._protocol_sessions and not self._can_protocol_taps:
             self.model.clear_protocol_values()
         elif stale_keys or stale_lps:
             self.model.clear_protocol_values(stale_keys, logparams=stale_lps)
@@ -2200,6 +2287,20 @@ class DashboardController(
                                 now=frame_now,
                             ):
                                 new_snapshot = True
+                if self._can_protocol_taps:
+                    for tid, (tap_fn, tap_channels) in tuple(self._can_protocol_taps.items()):
+                        try:
+                            tap_sample = tap_fn(event, frame_now)
+                        except Exception as exc:
+                            self.log.warning("CAN protocol tap %s error: %s", tid, exc)
+                            continue
+                        if tap_sample is not None and self.ingest_protocol_sample(
+                            tap_sample,
+                            channels=tap_channels,
+                            session_id=tid,
+                            now=frame_now,
+                        ):
+                            new_snapshot = True
                 snapshot = self.model.process_frame(event, now=frame_now)
                 if snapshot is not None:
                     new_snapshot = True

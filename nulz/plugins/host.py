@@ -68,6 +68,46 @@ from tools.can_dashboard.plugins.api import (
 PluginState = Literal["loaded", "failed", "incompatible", "disabled"]
 
 _MAX_MANIFEST_BYTES = 256 * 1024
+_MAX_ZIP_MEMBERS = 512
+_MAX_ZIP_TOTAL_BYTES = 32 * 1024 * 1024
+
+
+def _record_key(plugin_id: str) -> str:
+    return plugin_id.strip().lower()
+
+
+def _clear_module_prefix(mod_prefix: str) -> None:
+    if not mod_prefix:
+        return
+    dot_prefix = f"{mod_prefix}."
+    for key in [k for k in sys.modules if k == mod_prefix or k.startswith(dot_prefix)]:
+        sys.modules.pop(key, None)
+
+
+def _clear_zip_import_cache(zip_path: Path | str) -> None:
+    cache = getattr(zipimport, "_zip_directory_cache", None)
+    if not isinstance(cache, dict):
+        return
+    raw = str(zip_path)
+    resolved = str(Path(zip_path).resolve())
+    targets = {raw, resolved}
+    for key in list(cache.keys()):
+        if any(
+            key == t or key.startswith(f"{t}/") or key.startswith(f"{t}\\")
+            for t in targets
+        ):
+            cache.pop(key, None)
+
+
+def _purge_plugin_import_caches(
+    mod_prefixes: Iterable[str] = (),
+    zip_paths: Iterable[str] = (),
+) -> None:
+    for prefix in mod_prefixes:
+        _clear_module_prefix(prefix)
+    for zp in zip_paths:
+        _clear_zip_import_cache(zp)
+    importlib.invalidate_caches()
 
 
 @dataclass(frozen=True)
@@ -220,8 +260,16 @@ class PluginContext:
         self._own.track("dock", spec.dock_id, lambda: self._host.docks.unregister(spec.dock_id))
 
     def register_menu(self, contribution: MenuContribution) -> None:
-        self._host.menus.register(contribution)
         mid = contribution.menu_id
+        existed_before = any(m.menu_id == mid for m in self._host.menus.menus())
+        self._host.menus.register(contribution)
+        if not contribution.items and not existed_before:
+            self._own.track(
+                "menu",
+                f"{mid}:__container__",
+                lambda m=mid: self._host.menus.unregister_item(m, ""),
+            )
+            return
         for item in contribution.items:
             iid = item.item_id
             self._own.track(
@@ -256,8 +304,16 @@ class UiPluginContext:
         self._own.track("dock", spec.dock_id, lambda: self._host.docks.unregister(spec.dock_id))
 
     def register_menu(self, contribution: MenuContribution) -> None:
-        self._host.menus.register(contribution)
         mid = contribution.menu_id
+        existed_before = any(m.menu_id == mid for m in self._host.menus.menus())
+        self._host.menus.register(contribution)
+        if not contribution.items and not existed_before:
+            self._own.track(
+                "menu",
+                f"{mid}:__container__",
+                lambda m=mid: self._host.menus.unregister_item(m, ""),
+            )
+            return
         for item in contribution.items:
             iid = item.item_id
             self._own.track(
@@ -327,6 +383,7 @@ def _validate_manifest_toml(raw: dict[str, Any], *, source: str) -> tuple[Plugin
     entrypoint = str(table.get("entrypoint") or "").strip()
     if not entrypoint:
         raise ValueError(f"plugin {plugin_id!r}: plugin.toml requires [plugin].entrypoint")
+    _parse_entrypoint(entrypoint)
     caps_raw = table.get("capabilities", ())
     caps = tuple(str(c).strip() for c in caps_raw) if isinstance(caps_raw, list) else ()
     manifest = PluginManifest(
@@ -344,7 +401,13 @@ def _validate_manifest_toml(raw: dict[str, Any], *, source: str) -> tuple[Plugin
 
 
 def _validate_zip_members(archive: zipfile.ZipFile) -> None:
-    for info in archive.infolist():
+    infos = archive.infolist()
+    if len(infos) > _MAX_ZIP_MEMBERS:
+        raise ValueError(
+            f"plugin archive contains too many entries ({len(infos)} > {_MAX_ZIP_MEMBERS})"
+        )
+    total_size = 0
+    for info in infos:
         name = info.filename
         if "\x00" in name:
             raise ValueError(f"unsafe zip member name containing NUL: {name!r}")
@@ -357,6 +420,34 @@ def _validate_zip_members(archive: zipfile.ZipFile) -> None:
         parts = [p for p in norm.split("/") if p]
         if any(p == ".." for p in parts):
             raise ValueError(f"unsafe path traversal in plugin archive: {name!r}")
+        if info.file_size < 0:
+            raise ValueError(f"invalid negative size for zip member {name!r}")
+        total_size += info.file_size
+        if total_size > _MAX_ZIP_TOTAL_BYTES:
+            raise ValueError(
+                f"plugin archive exceeds maximum uncompressed size ({_MAX_ZIP_TOTAL_BYTES} bytes)"
+            )
+
+
+def _read_zip_manifest_bytes(archive: zipfile.ZipFile) -> bytes:
+    """Read top-level ``plugin.toml`` with a hard byte cap independent of ZIP headers."""
+    if "plugin.toml" not in archive.namelist():
+        raise ValueError("plugin zip archive is missing top-level plugin.toml")
+    info = archive.getinfo("plugin.toml")
+    if info.file_size > _MAX_MANIFEST_BYTES:
+        raise ValueError("plugin.toml exceeds maximum manifest size")
+    chunks: list[bytes] = []
+    total = 0
+    with archive.open(info, "r") as fh:
+        while True:
+            chunk = fh.read(min(16384, _MAX_MANIFEST_BYTES + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_MANIFEST_BYTES:
+                raise ValueError("plugin.toml exceeds maximum manifest size")
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _unique_mod_name(prefix: str, key: str) -> str:
@@ -367,6 +458,7 @@ def _unique_mod_name(prefix: str, key: str) -> str:
 
 def _load_py_file(path: Path) -> Any:
     mod_name = _unique_mod_name(path.stem, str(path.resolve()))
+    _clear_module_prefix(mod_name)
     spec = importlib.util.spec_from_file_location(mod_name, str(path))
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load Python module from {path}")
@@ -413,6 +505,7 @@ def _restore_sys_modules(saved: list[tuple[str, Any, bool]]) -> None:
 def _load_entrypoint_from_dir(plugin_dir: Path, entrypoint: str) -> Any:
     mod_part, rel_parts, attr_parts = _parse_entrypoint(entrypoint)
     root_mod = _unique_mod_name(rel_parts[0], f"{plugin_dir.resolve()}::{rel_parts[0]}")
+    _clear_module_prefix(root_mod)
     saved_mods: list[tuple[str, Any, bool]] = []
     module: Any = None
     try:
@@ -486,18 +579,21 @@ def _load_entrypoint_from_dir(plugin_dir: Path, entrypoint: str) -> Any:
 
 def _load_entrypoint_from_zip(zip_path: Path, entrypoint: str) -> Any:
     mod_part, rel_parts, attr_parts = _parse_entrypoint(entrypoint)
-    root_mod = _unique_mod_name("zip", str(zip_path.resolve()))
+    resolved_zip = zip_path.resolve()
+    root_mod = _unique_mod_name("zip", str(resolved_zip))
+    _clear_module_prefix(root_mod)
+    _clear_zip_import_cache(resolved_zip)
     saved_mods: list[tuple[str, Any, bool]] = []
     module: Any = None
     try:
         ns_root = ModuleType(root_mod)
-        ns_root.__path__ = [str(zip_path)]  # type: ignore[attr-defined]
+        ns_root.__path__ = [str(resolved_zip)]  # type: ignore[attr-defined]
         ns_root.__package__ = root_mod
         saved_mods.append((root_mod, sys.modules.get(root_mod), root_mod in sys.modules))
         sys.modules[root_mod] = ns_root
         for idx, part in enumerate(rel_parts):
             prefix = "/".join(rel_parts[:idx])
-            imp_path = f"{zip_path}/{prefix}" if prefix else str(zip_path)
+            imp_path = f"{resolved_zip}/{prefix}" if prefix else str(resolved_zip)
             importer = zipimport.zipimporter(imp_path)
             spec = importer.find_spec(part)
             if spec is None or spec.loader is None:
@@ -603,10 +699,13 @@ class PluginHost:
         self._builtins: list[tuple[Any, str]] = []
         self._processed_builtins: set[int] = set()
         self._builtin_slot_by_id: dict[str, int] = {}
+        self._builtin_manifest_cache: dict[int, PluginManifest] = {}
         self._records: dict[str, PluginRecord] = {}
         self._record_order: list[str] = []
         self._loaded_instances: dict[str, Any] = {}
         self._loaded_origins: dict[str, str] = {}
+        self._loaded_mod_prefixes: dict[str, set[str]] = {}
+        self._loaded_zip_paths: dict[str, set[str]] = {}
         self._core_ownership: dict[str, _ScopedOwnership] = {}
         self._ui_ownership: dict[str, _ScopedOwnership] = {}
 
@@ -615,10 +714,33 @@ class PluginHost:
         self._builtins.append((plugin_or_factory, source))
 
     def _record_status(self, record: PluginRecord) -> None:
-        key = record.plugin_id
+        key = _record_key(record.plugin_id)
         if key not in self._records:
             self._record_order.append(key)
         self._records[key] = record
+
+    def _duplicate_record(
+        self,
+        pid: str,
+        *,
+        manifest: PluginManifest | None,
+        source: str,
+        source_path: str,
+    ) -> PluginRecord:
+        dup_key = f"{pid}@{source}"
+        if _record_key(dup_key) in self._records:
+            dup_key = f"{dup_key}#{len(self._records)}"
+        existing_src = self._records.get(pid).source if pid in self._records else "unknown"
+        rec = PluginRecord(
+            plugin_id=dup_key,
+            manifest=manifest,
+            state="failed",
+            source=source,
+            error=f"duplicate plugin_id {pid!r} already loaded from {existing_src}",
+            source_path=source_path,
+        )
+        self._record_status(rec)
+        return rec
 
     def _load_one_core(
         self,
@@ -631,9 +753,27 @@ class PluginHost:
         allow_same_source_idempotent: bool = True,
         origin: str | None = None,
         source_path: str = "",
+        mod_prefix: str = "",
+        zip_path: str = "",
     ) -> PluginRecord:
+        eff_origin = origin if origin is not None else source
+
         if pre_manifest is not None:
             pid = pre_manifest.plugin_id
+            if pid in self._loaded_instances:
+                existing = self._records.get(pid)
+                if (
+                    allow_same_source_idempotent
+                    and existing is not None
+                    and self._loaded_origins.get(pid) == eff_origin
+                ):
+                    return existing
+                return self._duplicate_record(
+                    pid,
+                    manifest=pre_manifest,
+                    source=source,
+                    source_path=source_path,
+                )
             if pid in disabled_ids:
                 rec = PluginRecord(
                     plugin_id=pid,
@@ -671,8 +811,20 @@ class PluginHost:
                     f"plugin.manifest.plugin_id {manifest.plugin_id!r}"
                 )
         except Exception as exc:
+            _purge_plugin_import_caches(
+                (mod_prefix,) if mod_prefix else (),
+                (zip_path,) if zip_path else (),
+            )
+            fail_id = pre_manifest.plugin_id if pre_manifest else fallback_id
+            if _record_key(fail_id) in self._loaded_instances:
+                return self._duplicate_record(
+                    _record_key(fail_id),
+                    manifest=pre_manifest,
+                    source=source,
+                    source_path=source_path,
+                )
             rec = PluginRecord(
-                plugin_id=pre_manifest.plugin_id if pre_manifest else fallback_id,
+                plugin_id=fail_id,
                 manifest=pre_manifest,
                 state="failed",
                 source=source,
@@ -683,7 +835,26 @@ class PluginHost:
             return rec
 
         pid = manifest.plugin_id
+        if pid in self._loaded_instances:
+            existing = self._records.get(pid)
+            if (
+                allow_same_source_idempotent
+                and existing is not None
+                and self._loaded_origins.get(pid) == eff_origin
+            ):
+                return existing
+            return self._duplicate_record(
+                pid,
+                manifest=manifest,
+                source=source,
+                source_path=source_path,
+            )
+
         if pid in disabled_ids:
+            _purge_plugin_import_caches(
+                (mod_prefix,) if mod_prefix else (),
+                (zip_path,) if zip_path else (),
+            )
             rec = PluginRecord(
                 plugin_id=pid,
                 manifest=manifest,
@@ -695,6 +866,10 @@ class PluginHost:
             return rec
 
         if not is_api_compatible(manifest.api_version, self.api_version):
+            _purge_plugin_import_caches(
+                (mod_prefix,) if mod_prefix else (),
+                (zip_path,) if zip_path else (),
+            )
             rec = PluginRecord(
                 plugin_id=pid,
                 manifest=manifest,
@@ -709,35 +884,16 @@ class PluginHost:
             self._record_status(rec)
             return rec
 
-        eff_origin = origin if origin is not None else source
-        if pid in self._loaded_instances:
-            existing = self._records.get(pid)
-            if (
-                allow_same_source_idempotent
-                and existing is not None
-                and self._loaded_origins.get(pid) == eff_origin
-            ):
-                return existing
-            dup_key = f"{pid}@{source}"
-            if dup_key in self._records:
-                dup_key = f"{dup_key}#{len(self._records)}"
-            rec = PluginRecord(
-                plugin_id=dup_key,
-                manifest=manifest,
-                state="failed",
-                source=source,
-                error=f"duplicate plugin_id {pid!r} already loaded from {self._records[pid].source}",
-                source_path=source_path,
-            )
-            self._record_status(rec)
-            return rec
-
         ownership = _ScopedOwnership()
         ctx = PluginContext(self, pid, ownership)
         try:
             plugin.register_core(ctx)
         except Exception as exc:
             ownership.rollback()
+            _purge_plugin_import_caches(
+                (mod_prefix,) if mod_prefix else (),
+                (zip_path,) if zip_path else (),
+            )
             rec = PluginRecord(
                 plugin_id=pid,
                 manifest=manifest,
@@ -752,6 +908,10 @@ class PluginHost:
         self._loaded_instances[pid] = plugin
         self._loaded_origins[pid] = eff_origin
         self._core_ownership[pid] = ownership
+        if mod_prefix:
+            self._loaded_mod_prefixes.setdefault(pid, set()).add(mod_prefix)
+        if zip_path:
+            self._loaded_zip_paths.setdefault(pid, set()).add(zip_path)
         rec = PluginRecord(
             plugin_id=pid,
             manifest=manifest,
@@ -781,17 +941,20 @@ class PluginHost:
         for idx, (entry, source) in enumerate(self._builtins):
             if idx in self._processed_builtins:
                 continue
+            cached_manifest = self._builtin_manifest_cache.get(idx)
             rec = self._load_one_core(
                 lambda e=entry: e,
                 source=source,
                 fallback_id=f"builtin-{idx}",
+                pre_manifest=cached_manifest,
                 disabled_ids=disabled,
                 allow_same_source_idempotent=False,
             )
             if rec.state != "disabled":
                 self._processed_builtins.add(idx)
-            if rec.state in ("loaded", "disabled") and rec.manifest is not None:
-                self._builtin_slot_by_id[rec.plugin_id] = idx
+            if rec.manifest is not None:
+                self._builtin_manifest_cache[idx] = rec.manifest
+            self._builtin_slot_by_id[_record_key(rec.plugin_id)] = idx
             results.append(rec)
 
         # 2. Installed Python package entry points (importlib.metadata).
@@ -822,6 +985,7 @@ class PluginHost:
                     continue
                 if item.is_file() and item.suffix.lower() == ".py":
                     resolved_str = str(item.resolve())
+                    py_mod = _unique_mod_name(item.stem, resolved_str)
                     results.append(
                         self._load_one_core(
                             lambda p=item: _load_py_file(p),
@@ -830,6 +994,7 @@ class PluginHost:
                             disabled_ids=disabled,
                             origin=f"file:{resolved_str}",
                             source_path=resolved_str,
+                            mod_prefix=py_mod,
                         )
                     )
                 elif item.is_dir():
@@ -846,15 +1011,29 @@ class PluginHost:
         resolved_dir = str(plugin_dir.resolve())
         manifest_path = plugin_dir / "plugin.toml"
         if manifest_path.is_file():
+            fail_id = f"dir:{plugin_dir.name}"
             try:
                 raw_bytes = manifest_path.read_bytes()
                 if len(raw_bytes) > _MAX_MANIFEST_BYTES:
                     raise ValueError("plugin.toml exceeds maximum manifest size")
                 raw = tomllib.loads(raw_bytes.decode("utf-8"))
+                raw_table = raw.get("plugin") if isinstance(raw, dict) else None
+                if isinstance(raw_table, dict) and raw_table.get("id"):
+                    try:
+                        fail_id = validate_plugin_id(str(raw_table.get("id")))
+                    except ValueError:
+                        pass
                 manifest, entrypoint = _validate_manifest_toml(raw, source=source)
             except Exception as exc:
+                if _record_key(fail_id) in self._loaded_instances:
+                    return self._duplicate_record(
+                        _record_key(fail_id),
+                        manifest=None,
+                        source=source,
+                        source_path=resolved_dir,
+                    )
                 rec = PluginRecord(
-                    plugin_id=f"dir:{plugin_dir.name}",
+                    plugin_id=fail_id,
                     manifest=None,
                     state="failed",
                     source=source,
@@ -863,6 +1042,10 @@ class PluginHost:
                 )
                 self._record_status(rec)
                 return rec
+            _, ep_rel_parts, _ = _parse_entrypoint(entrypoint)
+            dir_mod_prefix = _unique_mod_name(
+                ep_rel_parts[0], f"{resolved_dir}::{ep_rel_parts[0]}"
+            )
             return self._load_one_core(
                 lambda d=plugin_dir, ep=entrypoint: _load_entrypoint_from_dir(d, ep),
                 source=source,
@@ -871,12 +1054,19 @@ class PluginHost:
                 disabled_ids=disabled,
                 origin=f"dir:{resolved_dir}",
                 source_path=resolved_dir,
+                mod_prefix=dir_mod_prefix,
             )
 
         init_py = plugin_dir / "__init__.py"
         if init_py.is_file():
-            def _load_pkg_init(d: Path = plugin_dir, target: Path = init_py) -> Any:
-                mod_name = _unique_mod_name(d.name, str(target.resolve()))
+            pkg_mod_name = _unique_mod_name(plugin_dir.name, str(init_py.resolve()))
+
+            def _load_pkg_init(
+                d: Path = plugin_dir,
+                target: Path = init_py,
+                mod_name: str = pkg_mod_name,
+            ) -> Any:
+                _clear_module_prefix(mod_name)
                 spec = importlib.util.spec_from_file_location(
                     mod_name, str(target), submodule_search_locations=[str(d)]
                 )
@@ -899,6 +1089,7 @@ class PluginHost:
                 disabled_ids=disabled,
                 origin=f"dir:{resolved_dir}",
                 source_path=resolved_dir,
+                mod_prefix=pkg_mod_name,
             )
         rec = PluginRecord(
             plugin_id=f"dir:{plugin_dir.name}",
@@ -916,19 +1107,28 @@ class PluginHost:
     ) -> PluginRecord:
         source = f"zip:{zip_path.name}"
         resolved_zip = str(zip_path.resolve())
+        fail_id = f"zip:{zip_path.stem}"
         try:
             with zipfile.ZipFile(zip_path, "r") as archive:
                 _validate_zip_members(archive)
-                if "plugin.toml" not in archive.namelist():
-                    raise ValueError("plugin zip archive is missing top-level plugin.toml")
-                info = archive.getinfo("plugin.toml")
-                if info.file_size > _MAX_MANIFEST_BYTES:
-                    raise ValueError("plugin.toml exceeds maximum manifest size")
-                raw = tomllib.loads(archive.read("plugin.toml").decode("utf-8"))
+                raw = tomllib.loads(_read_zip_manifest_bytes(archive).decode("utf-8"))
+                raw_table = raw.get("plugin") if isinstance(raw, dict) else None
+                if isinstance(raw_table, dict) and raw_table.get("id"):
+                    try:
+                        fail_id = validate_plugin_id(str(raw_table.get("id")))
+                    except ValueError:
+                        pass
                 manifest, entrypoint = _validate_manifest_toml(raw, source=source)
         except Exception as exc:
+            if _record_key(fail_id) in self._loaded_instances:
+                return self._duplicate_record(
+                    _record_key(fail_id),
+                    manifest=None,
+                    source=source,
+                    source_path=resolved_zip,
+                )
             rec = PluginRecord(
-                plugin_id=f"zip:{zip_path.stem}",
+                plugin_id=fail_id,
                 manifest=None,
                 state="failed",
                 source=source,
@@ -938,6 +1138,7 @@ class PluginHost:
             self._record_status(rec)
             return rec
 
+        zip_mod_prefix = _unique_mod_name("zip", resolved_zip)
         return self._load_one_core(
             lambda zp=zip_path, ep=entrypoint: _load_entrypoint_from_zip(zp, ep),
             source=source,
@@ -946,6 +1147,8 @@ class PluginHost:
             disabled_ids=disabled,
             origin=f"zip:{resolved_zip}",
             source_path=resolved_zip,
+            mod_prefix=zip_mod_prefix,
+            zip_path=resolved_zip,
         )
 
     def load_ui(self, window: Any) -> tuple[PluginRecord, ...]:
@@ -1018,6 +1221,10 @@ class PluginHost:
             core_own.rollback()
         self._loaded_instances.pop(pid, None)
         self._loaded_origins.pop(pid, None)
+        _purge_plugin_import_caches(
+            self._loaded_mod_prefixes.pop(pid, ()),
+            self._loaded_zip_paths.pop(pid, ()),
+        )
         slot_idx = self._builtin_slot_by_id.get(pid)
         if slot_idx is not None:
             self._processed_builtins.discard(slot_idx)
@@ -1037,10 +1244,14 @@ class PluginHost:
 
     def forget_plugin(self, plugin_id: str) -> bool:
         """Unload (if active) and remove status tracking for an uninstalled external plugin."""
-        pid = plugin_id.strip().lower()
+        pid = _record_key(plugin_id)
         if pid in self._builtin_slot_by_id:
             return False
         self.unload_plugin(pid)
+        _purge_plugin_import_caches(
+            self._loaded_mod_prefixes.pop(pid, ()),
+            self._loaded_zip_paths.pop(pid, ()),
+        )
         existed = pid in self._records
         self._records.pop(pid, None)
         if pid in self._record_order:
@@ -1051,7 +1262,7 @@ class PluginHost:
         return tuple(self._records[k] for k in self._record_order if k in self._records)
 
     def status(self, plugin_id: str) -> PluginRecord | None:
-        return self._records.get(plugin_id.strip().lower())
+        return self._records.get(_record_key(plugin_id))
 
     def loaded_plugin_ids(self) -> tuple[str, ...]:
         return tuple(

@@ -2492,6 +2492,9 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 'api_version = "2.0"\nentrypoint = "mod:create_plugin"\n',
                 encoding="utf-8",
             )
+            bad_upper_dir = pm_plugins_dir / "BadUpper"
+            bad_upper_dir.mkdir()
+            (bad_upper_dir / "plugin.toml").write_text("invalid toml [[[", encoding="utf-8")
 
             pm_win = DashboardMainWindow(_make_plan(pm_settings))
             try:
@@ -2500,12 +2503,22 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertIn("dbc.load_file", pm_win._menu_actions)
                 self.assertEqual(pm_win.plugin_host.status("acme.broken").state, "failed")
                 self.assertEqual(pm_win.plugin_host.status("acme.future").state, "incompatible")
+                self.assertEqual(pm_win.plugin_host.status("dir:BadUpper").state, "failed")
+
+                # Load a DBC file via DbcCanPlugin tap and verify unloading dbc_can clears channels.
+                dbc_plugin = pm_win.plugin_host.get_plugin("dbc_can")
+                dbc_plugin.protocol.add_dbc_text(
+                    'BO_ 256 TEST_MSG: 8 ECU\n SG_ SigA : 0|8@1+ (1,0) [0|255] "" Vector__XXX\n'
+                )
+                dbc_plugin._attach_live_tap(pm_win)
+                self.assertIn("dbc:test_msg.siga", pm_win.controller.catalog)
 
                 dlg = PluginManagerDialog(
                     pm_win.plugin_host,
                     plugins_dir=pm_win._plugins_dir,
                     plugin_dirs=pm_win._plugin_dirs,
                     disabled_plugins=pm_win.controller.settings.disabled_plugins,
+                    cli_disabled_plugins=("acme.cli_locked",),
                     on_disabled_changed=lambda ids: pm_win.controller.store_settings(
                         disabled_plugins=ids
                     ),
@@ -2525,11 +2538,25 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     assert report is not None
                     self.assertTrue(report.passed)
 
-                    # Disable dbc_can live and verify menu action is unmounted and persisted.
+                    # Remove uppercase broken plugin cleanly via Plugin Manager.
+                    self.assertTrue(dlg.remove_plugin("dir:BadUpper"))
+                    self.assertIsNone(pm_win.plugin_host.status("dir:BadUpper"))
+                    self.assertFalse(bad_upper_dir.exists())
+
+                    # CLI-disabled plugin cannot be re-enabled in UI.
+                    self.assertFalse(dlg.set_plugin_enabled("acme.cli_locked", True))
+                    self.assertIn("--disable-plugin", dlg.status_label.text())
+
+                    # Disable dbc_can live: menu unmounted, DBC channels cleaned up, persisted.
                     self.assertTrue(dlg.set_plugin_enabled("dbc_can", False))
                     self.assertEqual(pm_win.plugin_host.status("dbc_can").state, "disabled")
                     self.assertNotIn("dbc.load_file", pm_win._menu_actions)
+                    self.assertNotIn("dbc:test_msg.siga", pm_win.controller.catalog)
                     self.assertIn("dbc_can", pm_win.controller.settings.disabled_plugins)
+
+                    # Disabling vq_hr persists cleanly and displays restart notice.
+                    self.assertTrue(dlg.set_plugin_enabled("vq_hr", False))
+                    self.assertIn("Restart required", dlg.status_label.text())
 
                     # Core plugin cannot be disabled.
                     self.assertFalse(dlg.set_plugin_enabled("core.workbench", False))
@@ -2546,11 +2573,15 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 pm_win.deleteLater()
                 self.app.processEvents()
 
-            # Relaunch with persisted settings: dbc_can stays disabled, broken/incompatible stay isolated.
+            # Relaunch with persisted settings: vq_hr and dbc_can stay disabled, and
+            # controller.settings keeps disabled_plugins (does not reset to empty Settings()).
             pm_win2 = DashboardMainWindow(_make_plan(pm_settings))
             try:
                 self.app.processEvents()
+                self.assertEqual(pm_win2.plugin_host.status("vq_hr").state, "disabled")
                 self.assertEqual(pm_win2.plugin_host.status("dbc_can").state, "disabled")
+                self.assertIn("vq_hr", pm_win2.controller.settings.disabled_plugins)
+                self.assertIn("dbc_can", pm_win2.controller.settings.disabled_plugins)
                 self.assertNotIn("dbc.load_file", pm_win2._menu_actions)
                 self.assertEqual(pm_win2.plugin_host.status("acme.broken").state, "failed")
                 self.assertEqual(pm_win2.plugin_host.status("acme.future").state, "incompatible")
