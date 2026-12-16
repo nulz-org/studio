@@ -260,6 +260,7 @@ def build_menubar(window: DashboardMainWindow) -> None:
         for contrib in tools_contribs:
             mount_menu_contribution(window, contrib, parent=tools_menu)
     tools_menu.addSeparator()
+    _act(tools_menu, "tools.flasher", "ECU Flasher...", window.open_flash_dialog)
     _act(tools_menu, "tools.plugins", "Plugins...", window.open_plugins_dialog)
     _act(tools_menu, "tools.protocol", "Protocol && Schema Info...", window.open_protocol_info_dialog)
 

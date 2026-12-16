@@ -1,0 +1,216 @@
+"""Deterministic in-memory simulated ECU ``FlashProvider`` for tests and dry-runs."""
+
+from __future__ import annotations
+
+import hashlib
+from typing import Any, Callable, Sequence
+
+from tools.can_dashboard.flashing.types import FlashCapabilities, FlashEcuIdentity
+from tools.can_dashboard.plugins.api import FlashResult
+
+
+class SimulatedFlashProvider:
+    """In-memory ECU flash simulator supporting read, verify, block write, fault injection, and recovery."""
+
+    def __init__(
+        self,
+        initial_rom: bytes | bytearray,
+        *,
+        provider_id: str = "sim.flash",
+        display_name: str = "Simulated ECU Flasher",
+        ecu_id: str = "JK08A",
+        rom_id: str = "JK08A",
+        mcu: str = "SH7058",
+        block_size: int = 0x10000,
+        chunk_size: int = 0x4000,
+        battery_voltage: float | None = 12.6,
+        write_hardware_qualified: bool = True,
+        fail_write_after_blocks: int | None = None,
+        fail_verify: bool = False,
+    ) -> None:
+        self.provider_id = provider_id
+        self.display_name = display_name
+        self.supported_ecus = (ecu_id, rom_id) if rom_id != ecu_id else (ecu_id,)
+        self._memory = bytearray(initial_rom)
+        self.ecu_id = ecu_id
+        self.rom_id = rom_id
+        self.mcu = mcu
+        self.block_size = max(1, int(block_size))
+        self.chunk_size = max(1, int(chunk_size))
+        self.battery_voltage = battery_voltage
+        self.write_hardware_qualified = bool(write_hardware_qualified)
+        self.fail_write_after_blocks = fail_write_after_blocks
+        self.fail_verify = bool(fail_verify)
+        self.corrupted = False
+        self.read_calls = 0
+        self.write_calls = 0
+        self.recover_calls = 0
+        self.last_written_blocks: tuple[int, ...] = ()
+
+    @property
+    def rom_bytes(self) -> bytes:
+        return bytes(self._memory)
+
+    def capabilities(self) -> FlashCapabilities:
+        return FlashCapabilities(
+            supports_read=True,
+            supports_verify=True,
+            supports_write=True,
+            supports_block_write=True,
+            supports_recovery=True,
+            write_hardware_qualified=self.write_hardware_qualified,
+            read_only_default=True,
+            supported_transports=("simulated",),
+            expected_rom_sizes=(len(self._memory),),
+            block_size=self.block_size,
+            notes="Deterministic in-memory simulator for automated tests and workflow verification.",
+        )
+
+    def identify_ecu(self, connection: Any = None) -> FlashEcuIdentity:
+        return FlashEcuIdentity(
+            ecu_id=self.ecu_id,
+            rom_id=self.rom_id,
+            mcu=self.mcu,
+            rom_size=len(self._memory),
+            protocol="simulated",
+            battery_voltage=self.battery_voltage,
+            in_bootloader=self.corrupted,
+        )
+
+    def read_battery_voltage(self, connection: Any = None) -> float | None:
+        return self.battery_voltage
+
+    def read_rom(
+        self,
+        connection: Any,
+        *,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> bytes:
+        self.read_calls += 1
+        total = len(self._memory)
+        out = bytearray()
+        for off in range(0, total, self.chunk_size):
+            end = min(total, off + self.chunk_size)
+            out.extend(self._memory[off:end])
+            if on_progress is not None:
+                on_progress(end, total)
+        return bytes(out)
+
+    def write_blocks(
+        self,
+        connection: Any,
+        image: bytes,
+        blocks: Sequence[int],
+        *,
+        confirmed: bool = False,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> FlashResult:
+        if not confirmed:
+            return FlashResult(ok=False, detail="write_blocks rejected: confirmed=True required")
+        if len(image) != len(self._memory):
+            return FlashResult(
+                ok=False,
+                detail=f"image size {len(image)} does not match simulated flash size {len(self._memory)}",
+            )
+        self.write_calls += 1
+        block_list = tuple(sorted({int(b) for b in blocks}))
+        total = len(image)
+        written_bytes = 0
+        written_blocks: list[int] = []
+        for idx, blk in enumerate(block_list):
+            start = blk * self.block_size
+            end = min(total, start + self.block_size)
+            if start >= total:
+                continue
+            if self.fail_write_after_blocks is not None and idx >= self.fail_write_after_blocks:
+                # Simulate interrupted erase/write leaving ECU corrupted until recovery.
+                self._memory[start:end] = b"\xff" * (end - start)
+                self.corrupted = True
+                self.last_written_blocks = tuple(written_blocks)
+                return FlashResult(
+                    ok=False,
+                    bytes_transferred=written_bytes,
+                    detail=f"simulated write fault at block {blk} (ECU flash corrupted; recovery required)",
+                )
+            self._memory[start:end] = image[start:end]
+            written_bytes += end - start
+            written_blocks.append(blk)
+            if on_progress is not None:
+                on_progress(end, total)
+        self.corrupted = False
+        self.last_written_blocks = tuple(written_blocks)
+        return FlashResult(
+            ok=True,
+            bytes_transferred=written_bytes,
+            sha256=hashlib.sha256(self._memory).hexdigest(),
+            detail=f"Simulated write of {len(written_blocks)} block(s) complete.",
+        )
+
+    def write_rom(
+        self,
+        connection: Any,
+        image: bytes,
+        *,
+        confirmed: bool = False,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> FlashResult:
+        total_blocks = max(1, (len(image) + self.block_size - 1) // self.block_size)
+        return self.write_blocks(
+            connection,
+            image,
+            range(total_blocks),
+            confirmed=confirmed,
+            on_progress=on_progress,
+        )
+
+    def recover_ecu(
+        self,
+        connection: Any,
+        backup_image: bytes,
+        *,
+        confirmed: bool = False,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> FlashResult:
+        if not confirmed:
+            return FlashResult(ok=False, detail="recover_ecu rejected: confirmed=True required")
+        if len(backup_image) != len(self._memory):
+            return FlashResult(
+                ok=False,
+                detail=f"backup size {len(backup_image)} != flash size {len(self._memory)}",
+            )
+        self.recover_calls += 1
+        total = len(backup_image)
+        for off in range(0, total, self.block_size):
+            end = min(total, off + self.block_size)
+            self._memory[off:end] = backup_image[off:end]
+            if on_progress is not None:
+                on_progress(end, total)
+        self.corrupted = False
+        return FlashResult(
+            ok=True,
+            bytes_transferred=total,
+            sha256=hashlib.sha256(self._memory).hexdigest(),
+            detail="Simulated full ECU recovery complete.",
+        )
+
+    def verify_rom(self, connection: Any, image: bytes) -> FlashResult:
+        if self.fail_verify:
+            return FlashResult(ok=False, detail="simulated verification failure")
+        ecu_sha = hashlib.sha256(self._memory).hexdigest()
+        img_sha = hashlib.sha256(image).hexdigest()
+        if bytes(self._memory) == bytes(image):
+            return FlashResult(
+                ok=True,
+                bytes_transferred=len(image),
+                sha256=ecu_sha,
+                detail=f"Verified SHA-256 {ecu_sha[:12]}.",
+            )
+        return FlashResult(
+            ok=False,
+            bytes_transferred=len(self._memory),
+            sha256=ecu_sha,
+            detail=f"SHA-256 mismatch: ecu={ecu_sha[:12]} image={img_sha[:12]}",
+        )
+
+
+__all__ = ["SimulatedFlashProvider"]

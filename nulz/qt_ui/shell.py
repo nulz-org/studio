@@ -3051,6 +3051,44 @@ class DashboardMainWindow(QMainWindow):
         self.mount_plugin_ui_contributions()
         self._sync_workspace_ui()
 
+    def _set_flashing_active(self, active: bool) -> None:
+        self._flashing_active = bool(active)
+
+    def open_flash_dialog(self) -> None:
+        from tools.can_dashboard.qt_ui.dialogs.flash_dialog import FlashDialog
+
+        rom_plugin = getattr(self, "rom_plugin", None)
+        rom_session = getattr(rom_plugin, "session", None)
+        active_bytes: bytes | None = None
+        active_def = None
+        active_label = ""
+        if rom_session is not None:
+            active_bytes = bytes(rom_session.image)
+            active_def = rom_session.definition
+            active_label = f"{rom_session.definition.rom_id.xmlid} (active editor ROM)"
+        default_backup_dir = (
+            (Path(self.controller.settings_path).parent / "flash_backups")
+            if self.controller.settings_path is not None
+            else (self._plugins_dir.parent / "flash_backups")
+        )
+        dlg = FlashDialog(
+            self.plugin_host.flash_providers,
+            checksum_registry=self.plugin_host.checksums,
+            active_rom_bytes=active_bytes,
+            active_rom_definition=active_def,
+            active_rom_label=active_label,
+            backup_dir=default_backup_dir,
+            on_flashing_active_changed=self._set_flashing_active,
+            get_dir=self.dialog_dir,
+            remember_dir=self.remember_dialog_dir,
+            parent=self,
+        )
+        try:
+            dlg.exec()
+        finally:
+            self._set_flashing_active(False)
+            dlg.deleteLater()
+
     def open_plugins_dialog(self) -> None:
         from tools.can_dashboard.qt_ui.dialogs.plugins_dialog import PluginManagerDialog
 
@@ -3365,6 +3403,11 @@ class DashboardMainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         if not self.closed:
+            if self._flashing_active:
+                if hasattr(self, "toasts"):
+                    self.toasts.push("Cannot close while ECU flashing is active.")
+                event.ignore()
+                return
             if self._update_quit_approved:
                 self._apply_pending_workspace_discard()
             else:

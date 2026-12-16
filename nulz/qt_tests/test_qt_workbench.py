@@ -2759,6 +2759,152 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 live_win.deleteLater()
                 self.app.processEvents()
 
+    def test_phase4c_flash_dialog_read_verify_compare_write_abort_and_recovery(self) -> None:
+        import hashlib
+        from tools.can_dashboard.flashing import (
+            SimulatedFlashProvider,
+            expected_confirmation_token,
+        )
+        from tools.can_dashboard.qt_ui.dialogs.flash_dialog import FlashDialog
+        from tools.can_dashboard.rom.checksums import ChecksumDomainStatus, ChecksumReport
+
+        stock = bytes(range(256)) * 16  # 4 KiB
+        tuned = bytearray(stock)
+        tuned[0x400:0x420] = b"\xAB" * 0x20
+        tuned_bytes = bytes(tuned)
+        valid_cs = lambda _img: ChecksumReport(
+            layout_key="sim",
+            domains=(ChecksumDomainStatus("main", "sum16", 0, 1, 1),),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "flash_env" / "settings.json"
+            backup_dir = root / "flash_backups"
+            win = DashboardMainWindow(_make_plan(settings_path))
+            try:
+                self.app.processEvents()
+                # Built-in flasher plugins + Tools -> ECU Flasher... menu action exist.
+                self.assertIn("tools.flasher", win._menu_actions)
+                self.assertIsNotNone(win.plugin_host.flash_providers.get("nisprog.sh705x"))
+                self.assertIsNotNone(win.plugin_host.flash_providers.get("j2534.uds"))
+
+                sim = SimulatedFlashProvider(
+                    stock,
+                    provider_id="sim.qt",
+                    ecu_id="JK08A",
+                    rom_id="JK08A",
+                    block_size=0x400,
+                    chunk_size=0x200,
+                    battery_voltage=12.6,
+                    write_hardware_qualified=True,
+                )
+                win.plugin_host.flash_providers.register(sim)
+
+                dlg = FlashDialog(
+                    win.plugin_host.flash_providers,
+                    checksum_registry=win.plugin_host.checksums,
+                    active_rom_bytes=tuned_bytes,
+                    active_rom_label="JK08A tuned.bin",
+                    backup_dir=backup_dir,
+                    on_flashing_active_changed=win._set_flashing_active,
+                    parent=win,
+                )
+                try:
+                    dlg.set_checksum_verifier(valid_cs)
+                    self.assertTrue(dlg.select_provider("sim.qt"))
+                    # Fail-closed defaults verified.
+                    self.assertTrue(dlg.read_only_checkbox.isChecked())
+                    self.assertTrue(dlg.dry_run_checkbox.isChecked())
+                    self.assertTrue(dlg.auto_backup_checkbox.isChecked())
+                    self.assertFalse(dlg.confirm_checkbox.isChecked())
+
+                    # Read, Verify, Compare
+                    read_out = dlg.run_read(output_path=root / "qt_dump.bin")
+                    self.assertTrue(read_out.ok)
+                    self.assertEqual((root / "qt_dump.bin").read_bytes(), stock)
+
+                    cmp_out = dlg.run_compare()
+                    self.assertTrue(cmp_out.ok)
+                    assert cmp_out.compare_report is not None
+                    self.assertEqual(cmp_out.compare_report.differing_blocks, (1,))
+
+                    ver_mismatch = dlg.run_verify()
+                    self.assertFalse(ver_mismatch.ok)
+
+                    # Dry-run write succeeds without modifying ECU.
+                    dry_out = dlg.run_write()
+                    self.assertTrue(dry_out.ok)
+                    self.assertTrue(dry_out.dry_run)
+                    self.assertEqual(sim.rom_bytes, stock)
+
+                    # Live write without confirmation token is blocked by preflight.
+                    dlg.read_only_checkbox.setChecked(False)
+                    dlg.dry_run_checkbox.setChecked(False)
+                    blocked = dlg.run_write()
+                    self.assertFalse(blocked.ok)
+                    self.assertGreater(dlg.preflight_table.rowCount(), 0)
+
+                    # Write-abort cleanly aborts during readback backup without modifying ECU.
+                    write_tok = expected_confirmation_token(
+                        "JK08A", hashlib.sha256(tuned_bytes).hexdigest(), operation="write"
+                    )
+                    dlg.confirm_checkbox.setChecked(True)
+                    dlg.confirm_token_edit.setText(write_tok)
+                    orig_on_prog = dlg._on_progress
+
+                    def _abort_once(prog) -> None:
+                        orig_on_prog(prog)
+                        if prog.state == "backup" and prog.bytes_done > 0:
+                            dlg.request_abort()
+
+                    dlg._on_progress = _abort_once  # type: ignore[method-assign]
+                    abort_out = dlg.run_write()
+                    dlg._on_progress = orig_on_prog  # type: ignore[method-assign]
+                    self.assertFalse(abort_out.ok)
+                    self.assertEqual(abort_out.state, "aborted")
+                    self.assertFalse(win._flashing_active)
+                    self.assertEqual(sim.rom_bytes, stock)
+
+                    # Real block write + Verify PASS + backup captured.
+                    ok_write = dlg.run_write()
+                    self.assertTrue(ok_write.ok, ok_write.error)
+                    self.assertEqual(sim.rom_bytes, tuned_bytes)
+                    self.assertTrue(dlg.run_verify().ok)
+                    self.assertIsNotNone(dlg.last_backup_path)
+
+                    # Simulated mid-write fault followed by Recovery from automatic backup.
+                    sim.fail_write_after_blocks = 0
+                    tuned2 = bytearray(tuned_bytes)
+                    tuned2[0x800] ^= 0xFF
+                    dlg.set_target_image(bytes(tuned2), label="tuned2.bin")
+                    dlg.confirm_token_edit.setText(
+                        expected_confirmation_token(
+                            "JK08A", hashlib.sha256(bytes(tuned2)).hexdigest(), operation="write"
+                        )
+                    )
+                    fault_out = dlg.run_write()
+                    self.assertFalse(fault_out.ok)
+                    self.assertTrue(sim.corrupted)
+
+                    sim.fail_write_after_blocks = None
+                    rec_tok = expected_confirmation_token(
+                        "JK08A", hashlib.sha256(stock).hexdigest(), operation="recovery"
+                    )
+                    dlg.confirm_token_edit.setText(rec_tok)
+                    rec_out = dlg.run_recovery(backup_image=stock)
+                    self.assertTrue(rec_out.ok, rec_out.error)
+                    self.assertFalse(sim.corrupted)
+                    self.assertEqual(sim.rom_bytes, stock)
+                    self.assertFalse(win._flashing_active)
+                    self.assertFalse(win.install_safety_state().flashing)
+                finally:
+                    dlg.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
