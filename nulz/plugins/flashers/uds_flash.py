@@ -22,6 +22,7 @@ from tools.can_dashboard.plugins.api import (
 from tools.can_dashboard.plugins.host import PluginContext
 from tools.can_dashboard.protocols.base import IsoTpRequestClient, ProtocolError
 from tools.can_dashboard.transport.base import TransportConnection
+from tools.can_dashboard.transport.isotp import IsoTpError
 
 UDS_FLASH_PLUGIN_ID = "uds_flash"
 UDS_FLASH_PROVIDER_ID = "j2534.uds"
@@ -94,6 +95,8 @@ class UdsFlashConfig:
     security_level: int = 0x01
     seed_key_fn: Callable[[bytes], bytes] | None = None
     erase_routine_id: int | None = 0xFF00
+    erase_include_alfid: bool = False
+    erase_ok_status: int = 0x00
     check_memory_routine_id: int | None = None
     check_memory_ok_status: int = 0x00
     reset_after_write: bool = True
@@ -141,17 +144,37 @@ class UdsFlashProvider:
         )
 
     def _client(self, connection: Any) -> IsoTpRequestClient:
+        want_tx = int(self.config.tx_id)
+        want_rx = int(self.config.rx_id)
+        want_ext = bool(self.config.is_extended_id)
         if isinstance(connection, IsoTpRequestClient):
-            return connection
+            cur_tx = getattr(connection, "tx_id", None)
+            cur_rx = getattr(connection, "rx_id", None)
+            cur_ext = bool(getattr(connection, "is_extended_id", False))
+            if cur_tx == want_tx and cur_rx == want_rx and cur_ext == want_ext:
+                return connection
+            inner = getattr(connection, "connection", None) or getattr(connection, "_connection", None)
+            if isinstance(inner, TransportConnection):
+                return IsoTpRequestClient(
+                    inner,
+                    tx_id=want_tx,
+                    rx_id=want_rx,
+                    is_extended_id=want_ext,
+                    clock=self._clock,
+                )
+            raise ProtocolError(
+                f"IsoTpRequestClient is bound to 0x{cur_tx or 0:X}/0x{cur_rx or 0:X} (ext={cur_ext}), "
+                f"cannot route to 0x{want_tx:X}/0x{want_rx:X} (ext={want_ext})"
+            )
         if not isinstance(connection, TransportConnection):
             raise ProtocolError(
                 f"UDS flasher requires a TransportConnection or IsoTpRequestClient, got {type(connection).__name__}"
             )
         return IsoTpRequestClient(
             connection,
-            tx_id=self.config.tx_id,
-            rx_id=self.config.rx_id,
-            is_extended_id=self.config.is_extended_id,
+            tx_id=want_tx,
+            rx_id=want_rx,
+            is_extended_id=want_ext,
             clock=self._clock,
         )
 
@@ -205,10 +228,15 @@ class UdsFlashProvider:
         return "", f"unexpected 0x22 response for DID 0x{did:04X}: {resp.hex()}"
 
     def read_battery_voltage(self, connection: Any) -> float | None:
-        fn = getattr(connection, "read_battery_voltage", None)
-        if callable(fn):
-            val = fn()
-            return None if val is None else float(val)
+        targets = [connection]
+        inner = getattr(connection, "connection", None)
+        if inner is not None and inner is not connection:
+            targets.append(inner)
+        for obj in targets:
+            fn = getattr(obj, "read_battery_voltage", None)
+            if callable(fn):
+                val = fn()
+                return None if val is None else float(val)
         return None
 
     def identify_ecu(self, connection: Any) -> FlashEcuIdentity:
@@ -292,9 +320,15 @@ class UdsFlashProvider:
         if self.config.erase_routine_id is not None:
             rid = self.config.erase_routine_id & 0xFFFF
             rid_bytes = struct.pack(">H", rid)
+            alfid_prefix = (
+                bytes((self.config.address_len_format & 0xFF,))
+                if self.config.erase_include_alfid
+                else b""
+            )
             erase_req = (
                 bytes((UDS_SID_ROUTINE_CONTROL, 0x01))
                 + rid_bytes
+                + alfid_prefix
                 + encoded_addr_len
             )
             erase_resp = client.request(erase_req, timeout_s=self.config.timeout_s)
@@ -303,6 +337,10 @@ class UdsFlashProvider:
                 or erase_resp[0] != (UDS_SID_ROUTINE_CONTROL + 0x40)
                 or erase_resp[1] != 0x01
                 or erase_resp[2:4] != rid_bytes
+                or (
+                    len(erase_resp) >= 5
+                    and erase_resp[4] != (self.config.erase_ok_status & 0xFF)
+                )
             ):
                 raise ProtocolError(
                     f"UDS 0x31 EraseMemory rejected at 0x{address:08X}: {erase_resp.hex()}"
@@ -381,6 +419,8 @@ class UdsFlashProvider:
                 ok=False,
                 detail="UDS write blocked: target hardware qualification is not enabled",
             )
+        if not image:
+            return FlashResult(ok=False, detail="UDS write rejected: image is empty")
         if int(self.config.block_size) <= 0:
             return FlashResult(
                 ok=False,
@@ -391,27 +431,25 @@ class UdsFlashProvider:
                 ok=False,
                 detail=f"image size {len(image)} != configured ROM size {self.config.rom_size}",
             )
+        block_size = int(self.config.block_size)
+        total = len(image)
         block_list = tuple(sorted({int(b) for b in blocks}))
         if not block_list:
             return FlashResult(ok=False, detail="UDS write rejected: block list is empty")
-        if any(b < 0 for b in block_list):
+        if any(b < 0 or (b * block_size) >= total for b in block_list):
             return FlashResult(
                 ok=False,
-                detail=f"UDS write rejected: negative block index in {block_list!r}",
+                detail=f"UDS write rejected: out-of-range block index in {block_list!r}",
             )
 
         client = self._client(connection)
         self._enter_session(client, 0x02)
         self._security_unlock(client)
 
-        block_size = int(self.config.block_size)
-        total = len(image)
         written = 0
         for blk in block_list:
             start = blk * block_size
             end = min(total, start + block_size)
-            if start >= total:
-                continue
             self._download_region(
                 client,
                 self.config.base_address + start,
@@ -444,9 +482,22 @@ class UdsFlashProvider:
 
         if self.config.reset_after_write:
             try:
-                client.request(bytes((UDS_SID_ECU_RESET, 0x01)), timeout_s=self.config.timeout_s)
-            except Exception:
-                pass
+                rst_resp = client.request(
+                    bytes((UDS_SID_ECU_RESET, 0x01)), timeout_s=self.config.timeout_s
+                )
+            except (IsoTpError, TimeoutError):
+                # Some UDS bootloaders reset immediately without sending 0x51 0x01.
+                rst_resp = None
+            if rst_resp is not None and (
+                len(rst_resp) < 2
+                or rst_resp[0] != (UDS_SID_ECU_RESET + 0x40)
+                or rst_resp[1] != 0x01
+            ):
+                return FlashResult(
+                    ok=False,
+                    bytes_transferred=written,
+                    detail=f"UDS 0x11 HardReset rejected: {rst_resp.hex()}",
+                )
             if self.config.post_reset_delay_s > 0:
                 self._sleep(self.config.post_reset_delay_s)
 

@@ -55,6 +55,7 @@ class FlashCapabilities:
     supported_transports: tuple[str, ...] = ()
     expected_rom_sizes: tuple[int, ...] = ()
     block_size: int = 0x10000
+    erase_blocks: tuple[tuple[int, int], ...] = ()
     notes: str = ""
 
 

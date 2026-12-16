@@ -38,9 +38,55 @@ from tools.can_dashboard.transport.base import TransportConnection
 NISPROG_PLUGIN_ID = "nisprog_flash"
 NISPROG_PROVIDER_ID = "nisprog.sh705x"
 
-SH7058_ROM_SIZE = 0x100000  # 1 MiB (16 x 64 KiB blocks)
-SH7059_ROM_SIZE = 0x180000  # 1.5 MiB (24 x 64 KiB blocks)
+SH7058_ROM_SIZE = 0x100000  # 1 MiB (16 non-uniform hardware erase blocks EB0..EB15)
+SH7059_ROM_SIZE = 0x180000  # 1.5 MiB (16 non-uniform hardware erase blocks EB0..EB15)
 SH705X_BLOCK_SIZE = 0x10000
+
+# Exact Renesas SH7058 / SH7059 hardware erase-block boundaries from npkern pl_flash_705x_180nm.c:
+# EB0..EB7: 8 x 4 KiB (0x00000..0x07FFF, primary bootloader)
+# EB8:      96 KiB    (0x08000..0x1FFFF)
+# SH7058 EB9..EB15: 7 x 128 KiB (0x20000..0xFFFFF)
+# SH7059 EB9..EB11: 3 x 128 KiB (0x20000..0x7FFFF), EB12..EB15: 4 x 256 KiB (0x80000..0x17FFFF)
+SH7058_ERASE_BLOCKS: tuple[tuple[int, int], ...] = (
+    (0x000000, 0x001000),
+    (0x001000, 0x002000),
+    (0x002000, 0x003000),
+    (0x003000, 0x004000),
+    (0x004000, 0x005000),
+    (0x005000, 0x006000),
+    (0x006000, 0x007000),
+    (0x007000, 0x008000),
+    (0x008000, 0x020000),
+    (0x020000, 0x040000),
+    (0x040000, 0x060000),
+    (0x060000, 0x080000),
+    (0x080000, 0x0A0000),
+    (0x0A0000, 0x0C0000),
+    (0x0C0000, 0x0E0000),
+    (0x0E0000, 0x100000),
+)
+SH7059_ERASE_BLOCKS: tuple[tuple[int, int], ...] = (
+    (0x000000, 0x001000),
+    (0x001000, 0x002000),
+    (0x002000, 0x003000),
+    (0x003000, 0x004000),
+    (0x004000, 0x005000),
+    (0x005000, 0x006000),
+    (0x006000, 0x007000),
+    (0x007000, 0x008000),
+    (0x008000, 0x020000),
+    (0x020000, 0x040000),
+    (0x040000, 0x060000),
+    (0x060000, 0x080000),
+    (0x080000, 0x0C0000),
+    (0x0C0000, 0x100000),
+    (0x100000, 0x140000),
+    (0x140000, 0x180000),
+)
+
+_CAN_ISOTP_MAX_READ_PAYLOAD = 4094  # 4095 - 1 byte (0x63)
+_KLINE_MAX_READ_PAYLOAD = 254  # 255 - 1 byte (0x63)
+_NPKERN_MAX_24BIT_ADDR = 0x1000000
 
 NISSAN_DIAG_TX_ID = 0x7E0
 NISSAN_DIAG_RX_ID = 0x7E8
@@ -182,6 +228,19 @@ def _recv_kline_frame(
     return payload
 
 
+def _encode_read_alfid(alfid: int, address: int, length: int) -> bytes:
+    val = int(alfid) & 0xFF
+    addr_len = val & 0x0F
+    size_len = (val >> 4) & 0x0F
+    if not (1 <= addr_len <= 4) or not (1 <= size_len <= 4):
+        raise ProtocolError(f"invalid read_alfid 0x{val:02X} (addr_len={addr_len}, size_len={size_len})")
+    if address < 0 or address >= (1 << (8 * addr_len)):
+        raise ProtocolError(f"address 0x{address:X} out of range for {addr_len}-byte ALFID 0x{val:02X}")
+    if length <= 0 or length >= (1 << (8 * size_len)):
+        raise ProtocolError(f"length {length} out of range for {size_len}-byte ALFID 0x{val:02X}")
+    return address.to_bytes(addr_len, "big") + length.to_bytes(size_len, "big")
+
+
 @dataclass(frozen=True)
 class NisprogConfig:
     """Target configuration for Hitachi SH7058/SH7059 nisprog/npkern flashing."""
@@ -189,7 +248,8 @@ class NisprogConfig:
     mcu: str = "SH7058"
     rom_size: int = SH7058_ROM_SIZE
     block_size: int = SH705X_BLOCK_SIZE
-    transport_mode: str = "can"  # "can" | "kline"
+    erase_blocks: tuple[tuple[int, int], ...] = ()
+    transport_mode: str = "auto"  # "auto" | "can" | "kline"
     diag_tx_id: int = NISSAN_DIAG_TX_ID
     diag_rx_id: int = NISSAN_DIAG_RX_ID
     # Never hardcode bench-test kernel IDs (0x700/0x708); callers must supply captured/configured IDs.
@@ -209,6 +269,39 @@ class NisprogConfig:
     timeout_s: float = 2.0
     keepalive_interval_s: float = 1.5
     hardware_qualified: bool = False
+
+    def __post_init__(self) -> None:
+        mode = str(self.transport_mode).strip().lower()
+        if mode not in ("auto", "can", "kline"):
+            raise ValueError(
+                f"invalid NisprogConfig.transport_mode={self.transport_mode!r}; expected 'auto', 'can', or 'kline'"
+            )
+        object.__setattr__(self, "transport_mode", mode)
+        for name, cid in (
+            ("diag_tx_id", self.diag_tx_id),
+            ("diag_rx_id", self.diag_rx_id),
+            ("kernel_tx_id", self.kernel_tx_id),
+            ("kernel_rx_id", self.kernel_rx_id),
+        ):
+            if cid is not None and not (0 <= int(cid) <= 0x7FF):
+                raise ValueError(f"{name} must be a 11-bit standard CAN ID (0..0x7FF), got {cid!r}")
+        if (
+            self.kernel_tx_id is not None
+            and self.kernel_rx_id is not None
+            and int(self.kernel_tx_id) == int(self.kernel_rx_id)
+        ):
+            raise ValueError(f"kernel_tx_id and kernel_rx_id must differ (both {self.kernel_tx_id:#x})")
+
+    def resolved_erase_blocks(self) -> tuple[tuple[int, int], ...]:
+        """Return explicit hardware erase-block boundaries when applicable for the configured MCU/size."""
+        if self.erase_blocks:
+            return tuple((int(s), int(e)) for s, e in self.erase_blocks)
+        mcu_u = self.mcu.strip().upper()
+        if mcu_u == "SH7058" and self.rom_size == SH7058_ROM_SIZE:
+            return SH7058_ERASE_BLOCKS
+        if mcu_u == "SH7059" and self.rom_size == SH7059_ROM_SIZE:
+            return SH7059_ERASE_BLOCKS
+        return ()
 
 
 class NisprogFlashProvider:
@@ -230,6 +323,7 @@ class NisprogFlashProvider:
         self._sleep = sleep
 
     def capabilities(self) -> FlashCapabilities:
+        eb = self.config.resolved_erase_blocks()
         return FlashCapabilities(
             supports_read=True,
             supports_verify=True,
@@ -241,12 +335,30 @@ class NisprogFlashProvider:
             supported_transports=("j2534", "python-can", "serial-kline"),
             expected_rom_sizes=(self.config.rom_size,) if self.config.rom_size > 0 else (),
             block_size=self.config.block_size,
+            erase_blocks=eb,
             notes=(
                 "Bench hardware-qualified RW enabled."
                 if self.config.hardware_qualified
                 else "Read-only dump active; RW requires bench hardware qualification."
             ),
         )
+
+    def _effective_transport_mode(self, connection: Any) -> str:
+        if self.config.transport_mode in ("can", "kline"):
+            return self.config.transport_mode
+        # "auto": inspect TransportConnection config/capabilities to route K-Line vs CAN cleanly.
+        if isinstance(connection, TransportConnection):
+            cfg = getattr(connection, "config", None)
+            pid = str(getattr(cfg, "provider_id", "") or "").strip().lower()
+            proto = str(getattr(cfg, "protocol", "") or "").strip().lower()
+            caps = getattr(connection, "capabilities", None)
+            if (
+                pid == "serial-kline"
+                or proto in ("kline", "iso9141", "iso14230", "kwp2000")
+                or (bool(getattr(caps, "kline_bytes", False)) and not bool(getattr(caps, "raw_tx", False)))
+            ):
+                return "kline"
+        return "can"
 
     def _client(
         self,
@@ -312,7 +424,7 @@ class NisprogFlashProvider:
         *,
         client: IsoTpRequestClient | None = None,
     ) -> bytes:
-        if self.config.transport_mode == "kline":
+        if self._effective_transport_mode(connection) == "kline":
             return self._kline_exchange(connection, payload)
         eff_client = client if client is not None else self._client(connection)
         return eff_client.request(payload, timeout_s=self.config.timeout_s)
@@ -381,21 +493,33 @@ class NisprogFlashProvider:
             raise ProtocolError(f"0x27 SecurityAccess key rejected: {key_resp.hex()}")
 
     def read_battery_voltage(self, connection: Any) -> float | None:
-        fn = getattr(connection, "read_battery_voltage", None)
-        if callable(fn):
-            val = fn()
-            return None if val is None else float(val)
+        targets = [connection]
+        inner = getattr(connection, "connection", None)
+        if inner is not None and inner is not connection:
+            targets.append(inner)
+        for obj in targets:
+            fn = getattr(obj, "read_battery_voltage", None)
+            if callable(fn):
+                val = fn()
+                return None if val is None else float(val)
         return None
 
     def identify_ecu(self, connection: Any) -> FlashEcuIdentity:
-        client = self._client(connection) if self.config.transport_mode == "can" else None
+        mode = self._effective_transport_mode(connection)
+        client = self._client(connection) if mode == "can" else None
         self._enter_session(connection, 0xC0, client=client)
         resp = self._exchange(connection, bytes((SID_READ_LOCAL_ID, 0x10)), client=client)
         if len(resp) < 3 or resp[0] != (SID_READ_LOCAL_ID + 0x40) or resp[1] != 0x10:
             raise ProtocolError(f"0x21 0x10 ECU identification failed: {resp.hex()}")
-        ecu_id = resp[2:].decode("ascii", errors="ignore").strip("\x00 ")
-        if not ecu_id:
+        raw_id = resp[2:].decode("ascii", errors="ignore").strip("\x00 ")
+        if not raw_id:
             raise ProtocolError("0x21 0x10 returned empty ECU identifier")
+        # Match sources._decode_nissan_21_10: real JDM ECUs reply e.g. "1JK08A00000" -> "1JK08A".
+        extra: dict[str, str] = {}
+        ecu_id = raw_id
+        if len(raw_id) == 11 and raw_id.endswith("00000"):
+            ecu_id = raw_id[:6]
+            extra["raw_21_10"] = raw_id
         vbatt: float | None = None
         try:
             vbatt = self.read_battery_voltage(connection)
@@ -406,8 +530,9 @@ class NisprogFlashProvider:
             rom_id=ecu_id,
             mcu=self.config.mcu,
             rom_size=self.config.rom_size,
-            protocol=f"nisprog-{self.config.transport_mode}",
+            protocol=f"nisprog-{mode}",
             battery_voltage=vbatt,
+            extra=extra,
         )
 
     def read_rom(
@@ -417,12 +542,20 @@ class NisprogFlashProvider:
         on_progress: Callable[[int, int], None] | None = None,
     ) -> bytes:
         """Dump full SH7058/SH7059 ROM image via chunked ``0x23`` ReadMemoryByAddress."""
-        client = self._client(connection) if self.config.transport_mode == "can" else None
+        mode = self._effective_transport_mode(connection)
+        client = self._client(connection) if mode == "can" else None
         self._enter_session(connection, 0xC0, client=client)
         total = int(self.config.rom_size)
         if total <= 0:
             raise ProtocolError(f"configured rom_size must be positive, got {total}")
-        max_chunk = 0xFF if self.config.read_use_alfid else 0xFFFF
+        transport_max = _KLINE_MAX_READ_PAYLOAD if mode == "kline" else _CAN_ISOTP_MAX_READ_PAYLOAD
+        if self.config.read_use_alfid:
+            size_len = (int(self.config.read_alfid) >> 4) & 0x0F
+            if not (1 <= size_len <= 4):
+                raise ProtocolError(f"invalid read_alfid 0x{self.config.read_alfid & 0xFF:02X}")
+            max_chunk = min(transport_max, (1 << (8 * size_len)) - 1)
+        else:
+            max_chunk = min(transport_max, 0xFFFF)
         chunk_sz = max(1, min(max_chunk, int(self.config.read_chunk_size)))
         out = bytearray()
         last_ka = self._clock()
@@ -432,7 +565,7 @@ class NisprogFlashProvider:
             if self.config.read_use_alfid:
                 req = (
                     bytes((SID_READ_MEM_BY_ADDR, self.config.read_alfid & 0xFF))
-                    + struct.pack(">IB", addr, nbytes)
+                    + _encode_read_alfid(self.config.read_alfid, addr, nbytes)
                 )
             else:
                 # Nissan NCS CAN 6-byte 0x23 format: <0x23> <addr:4B> <len:2B>
@@ -502,25 +635,70 @@ class NisprogFlashProvider:
                 ok=False,
                 detail="nisprog write blocked: bench hardware qualification is not enabled",
             )
-        if int(self.config.block_size) <= 0:
-            return FlashResult(
-                ok=False,
-                detail=f"nisprog write rejected: invalid block_size={self.config.block_size}",
-            )
+        if not image:
+            return FlashResult(ok=False, detail="nisprog write rejected: image is empty")
         if len(image) != self.config.rom_size:
             return FlashResult(
                 ok=False,
                 detail=f"image size {len(image)} != configured ROM size {self.config.rom_size}",
             )
+        erase_blocks = self.config.resolved_erase_blocks()
+        if not erase_blocks and int(self.config.block_size) <= 0:
+            return FlashResult(
+                ok=False,
+                detail=f"nisprog write rejected: invalid block_size={self.config.block_size}",
+            )
         block_list = tuple(sorted({int(b) for b in blocks}))
         if not block_list:
             return FlashResult(ok=False, detail="nisprog write rejected: block list is empty")
-        if any(b < 0 for b in block_list):
+
+        total = len(image)
+        if total > _NPKERN_MAX_24BIT_ADDR:
             return FlashResult(
                 ok=False,
-                detail=f"nisprog write rejected: negative block index in {block_list!r}",
+                detail=f"image size {total} exceeds 24-bit npkern SIDFL_WB address space",
             )
-        if self.config.transport_mode == "can":
+        group_bytes = NPKERN_ROMCRC_NUMCHUNKS * NPKERN_ROMCRC_CHUNKSIZE  # 1024 B
+        block_ranges: list[tuple[int, int, int]] = []
+        block_size = int(self.config.block_size)
+        for blk in block_list:
+            if erase_blocks:
+                if not (0 <= blk < len(erase_blocks)):
+                    return FlashResult(
+                        ok=False,
+                        detail=f"nisprog write rejected: erase block {blk} out of range (0..{len(erase_blocks) - 1})",
+                    )
+                start, end = erase_blocks[blk]
+                if start < 0 or end <= start or end > total:
+                    return FlashResult(
+                        ok=False,
+                        detail=f"nisprog write rejected: erase block {blk} range 0x{start:X}..0x{end:X} outside image size 0x{total:X}",
+                    )
+            else:
+                if blk < 0 or (blk * block_size) >= total:
+                    return FlashResult(
+                        ok=False,
+                        detail=f"nisprog write rejected: block index {blk} out of range",
+                    )
+                start = blk * block_size
+                end = min(total, start + block_size)
+            if (end - start) % NPKERN_SIDFL_WB_DLEN != 0:
+                return FlashResult(
+                    ok=False,
+                    detail=f"block {blk} length {end - start} is not a multiple of {NPKERN_SIDFL_WB_DLEN} bytes",
+                )
+            if (start % group_bytes) != 0 or ((end - start) % group_bytes) != 0:
+                return FlashResult(
+                    ok=False,
+                    detail=(
+                        f"block {blk} range 0x{start:X}..0x{end:X} is not 1024-byte aligned "
+                        f"for npkern SID_CONF_CKS1 (validated before erase)"
+                    ),
+                )
+            block_ranges.append((blk, start, end))
+
+        mode = self._effective_transport_mode(connection)
+        if mode == "can":
             if self.config.kernel_tx_id is None or self.config.kernel_rx_id is None:
                 return FlashResult(
                     ok=False,
@@ -530,7 +708,7 @@ class NisprogFlashProvider:
                     ),
                 )
 
-        diag_client = self._client(connection) if self.config.transport_mode == "can" else None
+        diag_client = self._client(connection) if mode == "can" else None
         # 1. Enter programming session + 0x27 SecurityAccess + optional custom kernel upload
         self._enter_session(connection, 0x85, client=diag_client)
         self._security_unlock(connection, client=diag_client)
@@ -543,7 +721,7 @@ class NisprogFlashProvider:
                 tx_id=self.config.kernel_tx_id,
                 rx_id=self.config.kernel_rx_id,
             )
-            if self.config.transport_mode == "can"
+            if mode == "can"
             else None
         )
 
@@ -562,20 +740,8 @@ class NisprogFlashProvider:
         if not unp_resp or unp_resp[0] != (NPKERN_SID_FLASH + 0x40):
             return FlashResult(ok=False, detail=f"npkern SIDFL_UNPROTECT rejected: {unp_resp.hex()}")
 
-        block_size = int(self.config.block_size)
-        total = len(image)
         written = 0
-        for blk in block_list:
-            start = blk * block_size
-            end = min(total, start + block_size)
-            if start >= total:
-                continue
-            if (end - start) % NPKERN_SIDFL_WB_DLEN != 0:
-                return FlashResult(
-                    ok=False,
-                    bytes_transferred=written,
-                    detail=f"block {blk} length {end - start} is not a multiple of {NPKERN_SIDFL_WB_DLEN} bytes",
-                )
+        for blk, start, end in block_ranges:
             # Erase block: <0xBC> <SIDFL_EB=0x01> <blockno>
             erase_resp = self._exchange(
                 connection,
@@ -630,7 +796,7 @@ class NisprogFlashProvider:
             ok=True,
             bytes_transferred=written,
             sha256=hashlib.sha256(image).hexdigest(),
-            detail=f"Programmed {len(block_list)} SH705x block(s) ({written} bytes).",
+            detail=f"Programmed {len(block_ranges)} SH705x block(s) ({written} bytes).",
         )
 
     def write_rom(
@@ -641,12 +807,16 @@ class NisprogFlashProvider:
         confirmed: bool = False,
         on_progress: Callable[[int, int], None] | None = None,
     ) -> FlashResult:
-        if int(self.config.block_size) <= 0:
-            return FlashResult(
-                ok=False,
-                detail=f"nisprog write rejected: invalid block_size={self.config.block_size}",
-            )
-        total_blocks = max(1, (len(image) + self.config.block_size - 1) // self.config.block_size)
+        erase_blocks = self.config.resolved_erase_blocks()
+        if erase_blocks:
+            total_blocks = len(erase_blocks)
+        else:
+            if int(self.config.block_size) <= 0:
+                return FlashResult(
+                    ok=False,
+                    detail=f"nisprog write rejected: invalid block_size={self.config.block_size}",
+                )
+            total_blocks = max(1, (len(image) + self.config.block_size - 1) // self.config.block_size)
         return self.write_blocks(
             connection,
             image,
@@ -741,7 +911,9 @@ __all__ = [
     "NisprogConfig",
     "NisprogFlashPlugin",
     "NisprogFlashProvider",
+    "SH7058_ERASE_BLOCKS",
     "SH7058_ROM_SIZE",
+    "SH7059_ERASE_BLOCKS",
     "SH7059_ROM_SIZE",
     "SH705X_BLOCK_SIZE",
     "boot_crc16_reflected",

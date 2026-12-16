@@ -2958,6 +2958,10 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertTrue(win.install_safety_state().flashing)
                     self.assertFalse(win.confirm_close_for_update())
                     self.assertFalse(win._menu_actions["tools.flasher"].isEnabled())
+                    self.assertFalse(win._menu_actions["conn.demo"].isEnabled())
+                    self.assertFalse(win._menu_actions["conn.auto"].isEnabled())
+                    self.assertFalse(win._menu_actions["app.check_updates"].isEnabled())
+                    self.assertFalse(win._menu_actions["tools.protocol"].isEnabled())
                     # reject / accept / done / close must all refuse while flashing is active.
                     dlg.reject()
                     dlg.accept()
@@ -3020,7 +3024,30 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertEqual(sim.rom_bytes, stock)
                     self.assertFalse(win._flashing_active)
                     self.assertFalse(win.install_safety_state().flashing)
+
+                    # 11) Round-2 UI safety checks:
+                    # (a) Recovery preflight without backup fails closed (no fallback to _target_image).
+                    dlg._last_backup_bytes = None
+                    self.assertIsNone(dlg.run_preflight("recovery"))
+                    # (b) Blocked run_read returns ok=False (never stale _pending_result from previous op).
+                    bus_conflict["reason"] = "active recording"
+                    self.assertTrue(dlg.select_provider("nisprog.sh705x"))
+                    blocked_read = dlg.run_read()
+                    self.assertFalse(blocked_read.ok)
+                    self.assertEqual(blocked_read.operation, "read")
+                    bus_conflict["reason"] = ""
+                    # (c) Throwing rom_definition_resolver during write finish never traps _operation_active!
+                    self.assertTrue(dlg.select_provider("sim.qt"))
+                    dlg.set_target_image(tuned_bytes, rom_definition=rom_def, label="tuned.bin")
+                    dlg._rom_definition_resolver = lambda _b: (_ for _ in ()).throw(RuntimeError("boom"))
+                    dlg.confirm_checkbox.setChecked(True)
+                    dlg.confirm_token_edit.setText(write_tok)
+                    ok_after_err = dlg.run_write()
+                    self.assertTrue(ok_after_err.ok, ok_after_err.error)
+                    self.assertFalse(dlg.is_operation_active)
+                    self.assertFalse(win._flashing_active)
                 finally:
+                    dlg.cleanup_signals()
                     dlg.deleteLater()
             finally:
                 win.shutdown()

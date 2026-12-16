@@ -39,7 +39,7 @@ from tools.can_dashboard.rom.checksums import (
     default_checksum_registry,
     verify_rom_definition_checksums,
 )
-from tools.can_dashboard.rom.defs import RomDefinition
+from tools.can_dashboard.rom.defs import RomDefinition, parse_hex_bytes
 
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _MAX_DIFF_REGIONS = 256
@@ -71,17 +71,67 @@ def provider_capabilities(provider: Any) -> FlashCapabilities:
     )
 
 
+def _validate_erase_blocks(erase_blocks: tuple[tuple[int, int], ...] | list[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    blocks = tuple((int(s), int(e)) for s, e in erase_blocks)
+    prev_end = -1
+    for idx, (start, end) in enumerate(blocks):
+        if start < 0 or end <= start:
+            raise ValueError(f"invalid erase block {idx}: ({start:#x}, {end:#x})")
+        if start < prev_end:
+            raise ValueError(
+                f"erase blocks must be sorted and non-overlapping at index {idx}: "
+                f"({start:#x}, {end:#x}) < {prev_end:#x}"
+            )
+        prev_end = end
+    return blocks
+
+
+def _block_index_for_offset(
+    offset: int,
+    *,
+    block_size: int,
+    erase_blocks: tuple[tuple[int, int], ...] = (),
+) -> int:
+    if erase_blocks:
+        lo = 0
+        hi = len(erase_blocks) - 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            s, e = erase_blocks[mid]
+            if offset < s:
+                hi = mid - 1
+            elif offset >= e:
+                lo = mid + 1
+            else:
+                return mid
+        return len(erase_blocks)
+    return offset // block_size
+
+
+def _total_blocks_for_image(
+    image_size: int,
+    *,
+    block_size: int,
+    erase_blocks: tuple[tuple[int, int], ...] = (),
+) -> int:
+    if erase_blocks:
+        return len(erase_blocks)
+    return max(1, (image_size + block_size - 1) // block_size)
+
+
 def compare_rom_images(
     ecu_bytes: bytes | bytearray,
     image_bytes: bytes | bytearray,
     *,
     block_size: int = 0x10000,
+    erase_blocks: tuple[tuple[int, int], ...] = (),
 ) -> FlashCompareReport:
     """Compare ECU readback bytes against a candidate ROM image and erase blocks."""
     ecu = bytes(ecu_bytes)
     img = bytes(image_bytes)
+    norm_blocks = _validate_erase_blocks(erase_blocks) if erase_blocks else ()
     bsize = int(block_size)
-    if bsize <= 0:
+    if not norm_blocks and bsize <= 0:
         raise ValueError(f"block_size must be positive, got {block_size}")
     ecu_sha = _sha256_hex(ecu)
     img_sha = _sha256_hex(img)
@@ -107,6 +157,9 @@ def compare_rom_images(
     truncated = False
     diff_blocks: set[int] = set()
 
+    def _blk_of(off: int) -> int:
+        return _block_index_for_offset(off, block_size=bsize, erase_blocks=norm_blocks)
+
     def _append_region(offset: int, length: int) -> None:
         nonlocal truncated
         if len(regions) < _MAX_DIFF_REGIONS:
@@ -114,7 +167,7 @@ def compare_rom_images(
                 FlashDiffRegion(
                     offset=offset,
                     length=length,
-                    block_index=offset // bsize,
+                    block_index=_blk_of(offset),
                 )
             )
         else:
@@ -124,7 +177,7 @@ def compare_rom_images(
     for idx in range(common_len):
         if ecu[idx] != img[idx]:
             diff_bytes += 1
-            diff_blocks.add(idx // bsize)
+            diff_blocks.add(_blk_of(idx))
             if run_start is None:
                 run_start = idx
         elif run_start is not None:
@@ -136,9 +189,16 @@ def compare_rom_images(
             run_start = None
         else:
             _append_region(common_len, max_len - common_len)
-        for offset in range(common_len, max_len, bsize):
-            diff_blocks.add(offset // bsize)
-        diff_blocks.add((max_len - 1) // bsize)
+        if norm_blocks:
+            for bidx, (s, e) in enumerate(norm_blocks):
+                if e > common_len and s < max_len:
+                    diff_blocks.add(bidx)
+            if norm_blocks[-1][1] < max_len:
+                diff_blocks.add(len(norm_blocks))
+        else:
+            for offset in range(common_len, max_len, bsize):
+                diff_blocks.add(offset // bsize)
+            diff_blocks.add((max_len - 1) // bsize)
     elif run_start is not None:
         _append_region(run_start, common_len - run_start)
 
@@ -214,10 +274,10 @@ def _atomic_write_bytes(target: Path, payload: bytes, *, exclusive: bool = False
         raise
 
 
-def _check_backup_dir_writable(path: Path) -> tuple[bool, str]:
+def _check_backup_dir_writable(path: Path | str) -> tuple[bool, str]:
     """Check whether ``path`` (or its nearest existing parent) is a writable directory without mutating disk."""
     try:
-        resolved = path.expanduser()
+        resolved = Path(path).expanduser()
         if resolved.exists() or resolved.is_symlink():
             if not resolved.is_dir():
                 return False, f"Backup path exists and is not a directory: {resolved}"
@@ -253,7 +313,7 @@ def write_atomic_backup(
     payload = bytes(rom_bytes)
     if not payload:
         raise ValueError("cannot write empty ROM backup")
-    root = Path(backup_dir)
+    root = Path(backup_dir).expanduser()
     root.mkdir(parents=True, exist_ok=True)
 
     digest = _sha256_hex(payload)
@@ -263,6 +323,11 @@ def write_atomic_backup(
     )
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     base_name = f"{tag}_{stamp}_{digest[:8]}"
+
+    # Validate extra_meta serialization BEFORE creating any file on disk.
+    extra_copy = dict(extra_meta) if extra_meta else None
+    if extra_copy is not None:
+        json.dumps(extra_copy)
 
     bin_path: Path | None = None
     meta_path: Path | None = None
@@ -281,38 +346,52 @@ def write_atomic_backup(
             _atomic_write_bytes(cand_bin, payload, exclusive=True)
         except FileExistsError:
             continue
+        verified = cand_bin.read_bytes()
+        if len(verified) != len(payload) or _sha256_hex(verified) != digest:
+            cand_bin.unlink(missing_ok=True)
+            raise OSError(f"backup verification failed for {cand_bin}")
+        meta_doc: dict[str, Any] = {
+            "created_utc": stamp,
+            "ecu_id": ecu_id,
+            "rom_id": rom_id,
+            "provider_id": provider_id,
+            "size_bytes": len(payload),
+            "sha256": digest,
+            "file": cand_bin.name,
+        }
+        if extra_copy is not None:
+            meta_doc["extra"] = extra_copy
+        meta_bytes = (json.dumps(meta_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        try:
+            _atomic_write_bytes(cand_meta, meta_bytes, exclusive=True)
+        except FileExistsError:
+            cand_bin.unlink(missing_ok=True)
+            continue
+        except BaseException:
+            cand_bin.unlink(missing_ok=True)
+            raise
         bin_path = cand_bin
         meta_path = cand_meta
         break
     if bin_path is None or meta_path is None:
         raise OSError(f"could not allocate unique backup filename in {root}")
-
-    verified = bin_path.read_bytes()
-    if len(verified) != len(payload) or _sha256_hex(verified) != digest:
-        bin_path.unlink(missing_ok=True)
-        raise OSError(f"backup verification failed for {bin_path}")
-
-    meta_doc: dict[str, Any] = {
-        "created_utc": stamp,
-        "ecu_id": ecu_id,
-        "rom_id": rom_id,
-        "provider_id": provider_id,
-        "size_bytes": len(payload),
-        "sha256": digest,
-        "file": bin_path.name,
-    }
-    if extra_meta:
-        meta_doc["extra"] = dict(extra_meta)
-    _atomic_write_bytes(
-        meta_path,
-        (json.dumps(meta_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-        exclusive=True,
-    )
     return bin_path, meta_path
 
 
 def _extract_embedded_rom_id(image: bytes, definition: RomDefinition) -> str:
     addr = definition.rom_id.internal_id_address
+    # Follow RomDefinition.match_image priority: internal_id_hex first, then internal_id_string.
+    if definition.rom_id.internal_id_hex:
+        try:
+            expected_bytes = parse_hex_bytes(
+                definition.rom_id.internal_id_hex, strict_single_token=True
+            )
+        except ValueError:
+            return ""
+        expected_len = len(expected_bytes)
+        if expected_len <= 0 or addr < 0 or addr + expected_len > len(image):
+            return ""
+        return image[addr : addr + expected_len].hex().upper()
     if definition.rom_id.internal_id_string:
         try:
             expected_len = len(definition.rom_id.internal_id_string.encode("latin-1"))
@@ -325,14 +404,6 @@ def _extract_embedded_rom_id(image: bytes, definition: RomDefinition) -> str:
             return raw.decode("latin-1").strip("\x00 ")
         except Exception:
             return ""
-    if definition.rom_id.internal_id_hex:
-        cleaned = re.sub(r"[^0-9A-Fa-f]", "", definition.rom_id.internal_id_hex)
-        if not cleaned or len(cleaned) % 2 != 0:
-            return ""
-        expected_len = len(cleaned) // 2
-        if addr < 0 or addr + expected_len > len(image):
-            return ""
-        return image[addr : addr + expected_len].hex().upper()
     return ""
 
 
@@ -348,16 +419,32 @@ def _probe_ecu_identity(provider: Any, connection: Any) -> tuple[FlashEcuIdentit
     return None, ""
 
 
+def _parse_finite_voltage(value: Any) -> tuple[float | None, str]:
+    if value is None:
+        return None, ""
+    if isinstance(value, bool):
+        return None, f"invalid boolean battery voltage reading: {value!r}"
+    try:
+        v = float(value)
+    except (TypeError, ValueError) as exc:
+        return None, f"non-numeric battery voltage reading {value!r}: {exc}"
+    if not math.isfinite(v):
+        return None, f"non-finite battery voltage reading: {value!r}"
+    return v, ""
+
+
 def _probe_battery_voltage(
     provider: Any,
     connection: Any,
     ecu_identity: FlashEcuIdentity | None,
 ) -> tuple[float | None, str]:
-    if ecu_identity is not None and ecu_identity.battery_voltage is not None:
-        v = float(ecu_identity.battery_voltage)
-        if math.isfinite(v):
-            return v, ""
     last_err = ""
+    if ecu_identity is not None and ecu_identity.battery_voltage is not None:
+        v, err = _parse_finite_voltage(ecu_identity.battery_voltage)
+        if v is not None:
+            return v, ""
+        if err:
+            last_err = err
     for obj in (provider, connection):
         if obj is None:
             continue
@@ -374,10 +461,11 @@ def _probe_battery_voltage(
             except Exception as exc:
                 last_err = str(exc)
                 continue
-            if val is not None:
-                v = float(val)
-                if math.isfinite(v):
-                    return v, ""
+            v, err = _parse_finite_voltage(val)
+            if v is not None:
+                return v, ""
+            if err:
+                last_err = err
     return None, last_err
 
 
@@ -606,7 +694,19 @@ class FlashStateMachine:
                 ),
             )
         )
-        if caps.block_size <= 0:
+        if caps.erase_blocks:
+            try:
+                _validate_erase_blocks(caps.erase_blocks)
+            except ValueError as exc:
+                checks.append(
+                    FlashPreflightCheck(
+                        code="block_size_valid",
+                        passed=False,
+                        blocking=True,
+                        detail=f"Provider declared invalid erase_blocks geometry: {exc}",
+                    )
+                )
+        elif caps.block_size <= 0:
             checks.append(
                 FlashPreflightCheck(
                     code="block_size_valid",
@@ -824,6 +924,10 @@ class FlashStateMachine:
             elif ecu_rom_id and not (
                 _ids_compatible(ecu_rom_id, image_rom_id)
                 or _ids_compatible(ecu_rom_id, rom_definition.rom_id.xmlid)
+                or (
+                    bool(rom_definition.rom_id.ecu_id)
+                    and _ids_compatible(ecu_rom_id, rom_definition.rom_id.ecu_id)
+                )
             ):
                 checks.append(
                     FlashPreflightCheck(
@@ -1121,7 +1225,7 @@ class FlashStateMachine:
             digest = _sha256_hex(data)
             saved_path: Path | None = None
             if output_path is not None:
-                saved_path = Path(output_path)
+                saved_path = Path(output_path).expanduser()
                 _atomic_write_bytes(saved_path, data)
                 if _sha256_hex(saved_path.read_bytes()) != digest:
                     saved_path.unlink(missing_ok=True)
@@ -1182,6 +1286,15 @@ class FlashStateMachine:
             )
         self._cancel_event.clear()
         try:
+            caps = provider_capabilities(provider)
+            if not caps.supports_verify:
+                self._set_state("error", on_progress=on_progress, message="Provider cannot verify ROM.")
+                return FlashSessionOutcome(
+                    ok=False,
+                    operation="verify",
+                    state="error",
+                    error=f"provider {provider.provider_id!r} does not support ROM verify",
+                )
             img = bytes(image)
             if not img:
                 raise ValueError("cannot verify an empty image")
@@ -1279,7 +1392,20 @@ class FlashStateMachine:
             if not img:
                 raise ValueError("cannot compare against an empty image")
             caps = provider_capabilities(provider)
+            if not caps.supports_read:
+                self._set_state("error", on_progress=on_progress, message="Provider cannot read ROM.")
+                return FlashSessionOutcome(
+                    ok=False,
+                    operation="compare",
+                    state="error",
+                    error=f"provider {provider.provider_id!r} does not support ROM read",
+                )
+            use_erase_blocks = caps.erase_blocks if block_size is None else ()
             eff_block_size = int(block_size) if block_size is not None else caps.block_size
+            if use_erase_blocks:
+                _validate_erase_blocks(use_erase_blocks)
+            elif eff_block_size <= 0:
+                raise ValueError(f"block_size must be positive, got {eff_block_size}")
             self._set_state("preflight", on_progress=on_progress, message="Reading ECU for compare...")
             self._check_cancelled()
 
@@ -1295,7 +1421,14 @@ class FlashStateMachine:
 
             ecu_bytes = bytes(provider.read_rom(connection, on_progress=_prog))
             self._check_cancelled()
-            report = compare_rom_images(ecu_bytes, img, block_size=eff_block_size)
+            if not ecu_bytes:
+                raise RuntimeError("ECU returned empty ROM image during compare")
+            report = compare_rom_images(
+                ecu_bytes,
+                img,
+                block_size=eff_block_size,
+                erase_blocks=use_erase_blocks,
+            )
             summary = (
                 "ECU flash and target image are byte-identical."
                 if report.identical
@@ -1405,7 +1538,9 @@ class FlashStateMachine:
                     error=f"preflight failed: {reasons}",
                 )
 
-            if caps.block_size <= 0:
+            if caps.erase_blocks:
+                _validate_erase_blocks(caps.erase_blocks)
+            elif caps.block_size <= 0:
                 raise ValueError(f"invalid provider block_size={caps.block_size}")
 
             # Automatic stock/readback backup before ANY erase/write.
@@ -1466,7 +1601,10 @@ class FlashStateMachine:
                         provider_id=provider.provider_id,
                     )
                 compare_report = compare_rom_images(
-                    ecu_readback, img, block_size=caps.block_size
+                    ecu_readback,
+                    img,
+                    block_size=caps.block_size,
+                    erase_blocks=caps.erase_blocks,
                 )
                 if compare_report.identical:
                     self._set_state(
@@ -1494,13 +1632,24 @@ class FlashStateMachine:
                     "automatic readback backup required, but provider cannot read ECU ROM"
                 )
 
-            total_blocks = max(1, (len(img) + caps.block_size - 1) // caps.block_size)
+            total_blocks = _total_blocks_for_image(
+                len(img), block_size=caps.block_size, erase_blocks=caps.erase_blocks
+            )
             write_blocks_fn = getattr(provider, "write_blocks", None)
             use_block_write = (
                 mode == "block" and caps.supports_block_write and callable(write_blocks_fn)
             )
             if use_block_write and compare_report is not None and compare_report.differing_blocks:
+                if ecu_readback is not None and len(ecu_readback) != len(img):
+                    raise RuntimeError(
+                        f"cannot perform block write when ECU readback size ({len(ecu_readback)}) "
+                        f"differs from target image size ({len(img)}); use full write or matching image"
+                    )
                 target_blocks = tuple(b for b in compare_report.differing_blocks if 0 <= b < total_blocks)
+                if not target_blocks:
+                    raise RuntimeError(
+                        "block diff yielded no valid in-range erase blocks for target image; aborting before erase"
+                    )
             else:
                 target_blocks = tuple(range(total_blocks))
             actual_blocks = target_blocks if use_block_write else tuple(range(total_blocks))
@@ -1518,8 +1667,11 @@ class FlashStateMachine:
                 )
                 for i, blk in enumerate(actual_blocks):
                     self._check_cancelled()
-                    b_start = blk * caps.block_size
-                    b_end = min(len(img), b_start + caps.block_size)
+                    if caps.erase_blocks and 0 <= blk < len(caps.erase_blocks):
+                        b_end = min(len(img), caps.erase_blocks[blk][1])
+                    else:
+                        b_start = blk * caps.block_size
+                        b_end = min(len(img), b_start + caps.block_size)
                     self._set_state(
                         "writing",
                         on_progress=on_progress,
@@ -1783,9 +1935,13 @@ class FlashStateMachine:
                     error=f"recovery preflight failed: {reasons}",
                 )
 
-            if caps.block_size <= 0:
+            if caps.erase_blocks:
+                _validate_erase_blocks(caps.erase_blocks)
+            elif caps.block_size <= 0:
                 raise ValueError(f"invalid provider block_size={caps.block_size}")
-            total_blocks = max(1, (len(img) + caps.block_size - 1) // caps.block_size)
+            total_blocks = _total_blocks_for_image(
+                len(img), block_size=caps.block_size, erase_blocks=caps.erase_blocks
+            )
             all_blocks = tuple(range(total_blocks))
             self._check_cancelled()
 

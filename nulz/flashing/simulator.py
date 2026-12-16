@@ -109,6 +109,8 @@ class SimulatedFlashProvider:
     ) -> FlashResult:
         if not confirmed:
             return FlashResult(ok=False, detail="write_blocks rejected: confirmed=True required")
+        if not image:
+            return FlashResult(ok=False, detail="write_blocks rejected: image is empty")
         if len(image) != len(self._memory):
             return FlashResult(
                 ok=False,
@@ -117,8 +119,11 @@ class SimulatedFlashProvider:
         block_list = tuple(sorted({int(b) for b in blocks}))
         if not block_list:
             return FlashResult(ok=False, detail="write_blocks rejected: block list is empty")
-        if any(b < 0 for b in block_list):
-            return FlashResult(ok=False, detail=f"write_blocks rejected: negative block index in {block_list!r}")
+        if any(b < 0 or (b * self.block_size) >= len(image) for b in block_list):
+            return FlashResult(
+                ok=False,
+                detail=f"write_blocks rejected: out-of-range block index in {block_list!r}",
+            )
         self.write_calls += 1
         total = len(image)
         written_bytes = 0

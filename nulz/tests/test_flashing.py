@@ -1069,6 +1069,161 @@ class FlashingSubsystemTests(unittest.TestCase):
             self.assertEqual(len(seen), 260)
             self.assertEqual(seen[253:258], [0xFE, 0xFF, 0x00, 0x01, 0x02])
 
+    def test_round2_sh705x_erase_geometry_jdm_2110_and_strict_protocol_guards(self) -> None:
+        from tools.can_dashboard.plugins.flashers import (
+            SH7058_ERASE_BLOCKS,
+            SH7058_ROM_SIZE,
+            SH7059_ERASE_BLOCKS,
+            SH7059_ROM_SIZE,
+        )
+        from tools.can_dashboard.protocols.base import IsoTpRequestClient
+
+        # 1) SH7058 / SH7059 exact non-uniform hardware erase blocks (16 blocks EB0..EB15).
+        self.assertEqual(len(SH7058_ERASE_BLOCKS), 16)
+        self.assertEqual(len(SH7059_ERASE_BLOCKS), 16)
+        self.assertEqual(SH7058_ERASE_BLOCKS[-1][1], SH7058_ROM_SIZE)
+        self.assertEqual(SH7059_ERASE_BLOCKS[-1][1], SH7059_ROM_SIZE)
+        self.assertEqual(SH7058_ERASE_BLOCKS[8], (0x008000, 0x020000))  # 96 KiB calibration block
+
+        # Modifying 0x10000 in 1 MiB SH7058 ROM maps to EB8 (0x8000..0x20000), NEVER bootloader EB1!
+        base_1m = bytearray(SH7058_ROM_SIZE)
+        mod_1m = bytearray(base_1m)
+        mod_1m[0x10000] = 0x42
+        cmp_1m = compare_rom_images(base_1m, mod_1m, erase_blocks=SH7058_ERASE_BLOCKS)
+        self.assertEqual(cmp_1m.differing_blocks, (8,))
+        self.assertEqual(cmp_1m.diff_regions[0].block_index, 8)
+
+        # Default NisprogFlashProvider exposes SH7058_ERASE_BLOCKS in capabilities().
+        nis_1m = NisprogFlashProvider(NisprogConfig(mcu="SH7058", rom_size=SH7058_ROM_SIZE))
+        self.assertEqual(nis_1m.capabilities().erase_blocks, SH7058_ERASE_BLOCKS)
+
+        # 2) Real JDM 23710-JK08A 0x21 0x10 reply ("1JK08A00000") matches vq-rom-defs RomIdDef(ecu_id="1JK08A").
+        rom_size = 0x800
+        jdm_rom = bytearray(_make_rom_image(rom_size, rom_id="JK08A"))
+        jdm_def = RomDefinition(
+            rom_id=RomIdDef(
+                xmlid="JK08A",
+                ecu_id="1JK08A",
+                internal_id_address=0x10,
+                internal_id_string="JK08A",
+                file_size=rom_size,
+            ),
+            checksum_layout=None,
+            tables=(),
+        )
+        jdm_conn = _LoopbackIsoTpConnection(
+            lambda _rid, pdu: (
+                bytes((0x50, pdu[1]))
+                if pdu[0] == 0x10
+                else (bytes((0x61, 0x10)) + b"1JK08A00000")
+                if pdu[0] == 0x21
+                else bytes((0x7F, pdu[0], 0x11))
+            ),
+            battery_voltage=12.6,
+        )
+        nis_jdm = NisprogFlashProvider(NisprogConfig(rom_size=rom_size, block_size=0x400, hardware_qualified=True))
+        ident = nis_jdm.identify_ecu(jdm_conn)
+        self.assertEqual(ident.rom_id, "1JK08A")
+        self.assertEqual(ident.extra.get("raw_21_10"), "1JK08A00000")
+        fsm = FlashStateMachine()
+        pf_jdm = fsm.preflight_write(
+            nis_jdm,
+            jdm_conn,
+            bytes(jdm_rom),
+            rom_definition=jdm_def,
+            policy=FlashPolicy(read_only=True, dry_run=True),
+            checksum_verifier=_valid_checksum_report,
+        )
+        self.assertTrue(pf_jdm.passed, [c.detail for c in pf_jdm.blocking_failures])
+
+        # 3) IsoTpRequestClient battery voltage unwrapping + NaN/bool voltage blocking live writes!
+        wrapped = IsoTpRequestClient(jdm_conn, tx_id=0x7E0, rx_id=0x7E8)
+        self.assertAlmostEqual(nis_jdm.read_battery_voltage(wrapped) or 0.0, 12.6)
+        self.assertAlmostEqual(UdsFlashProvider().read_battery_voltage(wrapped) or 0.0, 12.6)
+
+        jdm_conn._battery_voltage = float("nan")
+        pf_nan = fsm.preflight_write(
+            nis_jdm,
+            jdm_conn,
+            bytes(jdm_rom),
+            rom_definition=jdm_def,
+            policy=FlashPolicy(read_only=False, dry_run=False, backup_dir=Path(tempfile.gettempdir())),
+            confirmed=True,
+            confirm_token=expected_confirmation_token("1JK08A", hashlib.sha256(bytes(jdm_rom)).hexdigest()),
+            checksum_verifier=_valid_checksum_report,
+        )
+        self.assertFalse(pf_nan.passed)
+        self.assertIn("battery_voltage", {c.code for c in pf_nan.blocking_failures})
+        jdm_conn._battery_voltage = 12.6
+
+        # 4) NisprogConfig invalid transport_mode rejected; "auto" detects K-Line TransportConnection!
+        with self.assertRaises(ValueError):
+            NisprogConfig(transport_mode="isotp")
+        kconn = _LoopbackKlineConnection(
+            lambda pdu: bytes((0x50, pdu[1])) if pdu[0] == 0x10 else bytes((0x61, 0x10)) + b"1JK08A00000"
+        )
+        nis_auto = NisprogFlashProvider(NisprogConfig(rom_size=rom_size, block_size=0x400))
+        self.assertEqual(nis_auto.identify_ecu(kconn).protocol, "nisprog-kline")
+
+        # 5) UdsFlashProvider._client rejects mismatched IsoTpRequestClient CAN IDs;
+        #    EraseMemory non-zero status and 0x11 HardReset 0x7F both fail; out-of-range blocks rejected.
+        wrong_client = IsoTpRequestClient(jdm_conn, tx_id=0x7E1, rx_id=0x7E9)
+        uds_prov = UdsFlashProvider(
+            UdsFlashConfig(
+                tx_id=0x7E0,
+                rx_id=0x7E8,
+                rom_size=0x400,
+                block_size=0x200,
+                hardware_qualified=True,
+            )
+        )
+        # Re-wraps underlying TransportConnection to target 0x7E0/0x7E8 instead of sending to 0x7E1!
+        rebound = uds_prov._client(wrong_client)
+        self.assertEqual((rebound.tx_id, rebound.rx_id), (0x7E0, 0x7E8))
+        # Out-of-range block index rejected before touching bus.
+        oob = uds_prov.write_blocks(jdm_conn, b"\x00" * 0x400, (99,), confirmed=True)
+        self.assertFalse(oob.ok)
+        self.assertIn("out-of-range", oob.detail)
+
+        # EraseMemory returning non-zero status byte 0x01 fails!
+        bad_erase_conn = _LoopbackIsoTpConnection(
+            lambda _rid, pdu: (
+                bytes((0x50, pdu[1]))
+                if pdu[0] == 0x10
+                else bytes((0x71, 0x01, 0xFF, 0x00, 0x01))
+                if pdu[0] == 0x31
+                else bytes((0x7F, pdu[0], 0x11))
+            ),
+            rx_ids=(0x7E0,),
+            tx_map={0x7E0: 0x7E8},
+        )
+        with self.assertRaises(ProtocolError):
+            uds_prov.write_blocks(bad_erase_conn, b"\x00" * 0x400, (0,), confirmed=True)
+
+        # 0x11 HardReset returning 0x7F 0x11 0x22 returns ok=False!
+        bad_reset_conn = _LoopbackIsoTpConnection(
+            lambda _rid, pdu: (
+                bytes((0x50, pdu[1]))
+                if pdu[0] == 0x10
+                else bytes((0x71, 0x01, 0xFF, 0x00, 0x00))
+                if pdu[0] == 0x31
+                else bytes((0x74, 0x20, 0x01, 0x02))
+                if pdu[0] == 0x34
+                else bytes((0x76, pdu[1]))
+                if pdu[0] == 0x36
+                else bytes((0x77,))
+                if pdu[0] == 0x37
+                else bytes((0x7F, 0x11, 0x22))
+                if pdu[0] == 0x11
+                else bytes((0x7F, pdu[0], 0x11))
+            ),
+            rx_ids=(0x7E0,),
+            tx_map={0x7E0: 0x7E8},
+        )
+        res_rst = uds_prov.write_blocks(bad_reset_conn, b"\x00" * 0x400, (0,), confirmed=True)
+        self.assertFalse(res_rst.ok)
+        self.assertIn("HardReset", res_rst.detail)
+
 
 if __name__ == "__main__":
     unittest.main()

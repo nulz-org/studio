@@ -1284,10 +1284,11 @@ class DashboardMainWindow(QMainWindow):
         recording = self.controller.recorder is not None
         connected = view.source_active and not in_replay and loading_replay is None
 
-        self.connect_btn.setEnabled(not in_replay)
-        self.stream_btn.setEnabled(not in_replay and connected and self._ack)
-        self.rec_btn.setEnabled(not in_replay and (recording or connected))
-        self.mark_btn.setEnabled(recording and not in_replay)
+        flashing = bool(self._flashing_active)
+        self.connect_btn.setEnabled(not in_replay and not flashing)
+        self.stream_btn.setEnabled(not in_replay and not flashing and connected and self._ack)
+        self.rec_btn.setEnabled(not in_replay and not flashing and (recording or connected))
+        self.mark_btn.setEnabled(recording and not in_replay and not flashing)
         self.update_ecu_identity_label()
 
         streaming = connected and self.controller.stream_command == "stop"
@@ -1733,7 +1734,7 @@ class DashboardMainWindow(QMainWindow):
         )
 
     def toggle_connect(self) -> None:
-        if self.controller.player is not None:
+        if self._flashing_active or self.controller.player is not None:
             return
         if self._demo:
             if self.controller.source_is_active():
@@ -1747,9 +1748,13 @@ class DashboardMainWindow(QMainWindow):
             self._start_live_transport()
 
     def toggle_stream(self) -> None:
+        if self._flashing_active:
+            return
         self.controller.toggle_stream()
 
     def set_interface_channel(self, channel: str) -> None:
+        if self._flashing_active:
+            return
         switch_to_pcan = channel.strip().upper().startswith("PCAN_USBBUS") and (
             self._transport_provider != "python-can" or self._transport_interface != "pcan"
         )
@@ -1765,11 +1770,15 @@ class DashboardMainWindow(QMainWindow):
         self.toasts.push(f"Interface selected \u00b7 {channel}")
 
     def toggle_ack(self) -> None:
+        if self._flashing_active:
+            return
         self._ack = not self._ack
         if self.controller.source_is_active() and not self._demo and self.controller.player is None:
             self._start_live_transport()
 
     def toggle_demo(self) -> None:
+        if self._flashing_active:
+            return
         self._demo = not self._demo
         if self._demo:
             self._start_demo_checked()
@@ -1777,10 +1786,12 @@ class DashboardMainWindow(QMainWindow):
             self.controller.stop_source()
 
     def toggle_record_trc(self) -> None:
+        if self._flashing_active:
+            return
         self.controller.toggle_record_trc()
 
     def toggle_record(self) -> None:
-        if self.controller.player is not None:
+        if self._flashing_active or self.controller.player is not None:
             return
         if self.controller.recorder is not None:
             self.controller.stop_recording()
@@ -3006,6 +3017,8 @@ class DashboardMainWindow(QMainWindow):
             self.channel_dock.refresh_values(self.controller)
 
     def open_dtc_manager_dialog(self) -> None:
+        if self._flashing_active:
+            return
         rom_plugin = getattr(self, "rom_plugin", None)
         rom_session = getattr(rom_plugin, "session", None)
         dlg = DtcManagerDialog(
@@ -3019,6 +3032,8 @@ class DashboardMainWindow(QMainWindow):
             dlg.deleteLater()
 
     def open_ecu_tools_dialog(self) -> None:
+        if self._flashing_active:
+            return
         dlg = EcuToolsDialog(self.controller, parent=self)
         try:
             dlg.exec()
@@ -3068,12 +3083,40 @@ class DashboardMainWindow(QMainWindow):
         return ", ".join(reasons)
 
     def _disconnect_live_bus_for_flashing(self) -> None:
+        worker = getattr(self.controller, "worker", None)
         self.controller.stop_all_protocol_sessions()
+        self.controller.stop_all_external_sensors()
+        bus_rec = getattr(self.controller, "bus_recording", None)
+        if bus_rec is not None and bus_rec.is_active():
+            try:
+                bus_rec.stop()
+            except Exception:
+                pass
         if self.controller.source_is_active() or self.controller.recorder is not None:
             self.controller.stop_source()
+        if worker is not None and worker.is_alive():
+            try:
+                worker.join(timeout=2.0)
+            except Exception:
+                pass
+        try:
+            self.controller.drain_until_idle(timeout=2.0)
+        except Exception:
+            pass
         self._sync_menu_states(force=True)
 
     def open_flash_dialog(self) -> None:
+        existing = getattr(self, "_active_flash_dialog", None)
+        if existing is not None:
+            try:
+                existing.raise_()
+                existing.activateWindow()
+            except RuntimeError:
+                pass
+            return
+        if self._flashing_active:
+            return
+
         from tools.can_dashboard.qt_ui.dialogs.flash_dialog import FlashDialog
 
         rom_plugin = getattr(self, "rom_plugin", None)
@@ -3104,7 +3147,13 @@ class DashboardMainWindow(QMainWindow):
             rp = getattr(self, "rom_plugin", None)
             if rp is not None and getattr(rp, "pack", None) is not None:
                 try:
-                    rp.open_rom(saved_path, persist=False, reveal_dock=True, interactive=False)
+                    rp.open_rom(
+                        saved_path,
+                        persist=False,
+                        reveal_dock=True,
+                        interactive=False,
+                        reuse_existing=True,
+                    )
                 except Exception:
                     pass
 
@@ -3136,14 +3185,19 @@ class DashboardMainWindow(QMainWindow):
             remember_dir=self.remember_dialog_dir,
             parent=self,
         )
+        self._active_flash_dialog = dlg
         try:
             dlg.exec()
         finally:
+            self._active_flash_dialog = None
+            dlg.cleanup_signals()
             if not dlg.is_operation_active:
                 self._set_flashing_active(False)
             dlg.deleteLater()
 
     def open_plugins_dialog(self) -> None:
+        if self._flashing_active:
+            return
         from tools.can_dashboard.qt_ui.dialogs.plugins_dialog import PluginManagerDialog
 
         dlg = PluginManagerDialog(
