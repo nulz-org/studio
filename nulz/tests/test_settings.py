@@ -418,6 +418,49 @@ class FileTest(unittest.TestCase):
         self.assertEqual(bad.update_channel, "stable")
         self.assertEqual(bad.skipped_version, "")
 
+    def test_neutral_hero_and_unregistered_plugin_widgets_survive_settings_round_trip(self):
+        path = self.directory / "settings.json"
+        self.assertEqual(
+            settings.normalize_hero(["rpm", "gear", "rpm", "ack", "speed"], None),
+            ("rpm", "gear", "speed"),
+        )
+        custom_ws = Workspace(
+            active_tab_id="tab-1",
+            tabs=(
+                TabSpec(
+                    id="tab-1",
+                    name="Custom",
+                    widgets=(
+                        WidgetSpec(
+                            id="w-ui",
+                            type="ext.ui_only_card",
+                            title="UI Plugin Card",
+                            ids=("rpm",),
+                            x=0,
+                            y=0,
+                            w=6,
+                            h=4,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        preset = SessionPreset(id="p-ext", name="Plugin Preset", workspace=custom_ws)
+        saved = settings.Settings(
+            hero=("rpm", "coolant_temp_c"),
+            workspace=custom_ws,
+            presets=(preset,),
+        )
+        settings.save(path, saved)
+        # Loading without catalog or plugin widget registry preserves hero, workspace, and presets.
+        loaded = settings.load(path)
+        self.assertEqual(loaded.hero, ("rpm", "coolant_temp_c"))
+        self.assertIsNotNone(loaded.workspace)
+        assert loaded.workspace is not None
+        self.assertEqual(loaded.workspace.tabs[0].widgets[0].type, "ext.ui_only_card")
+        self.assertEqual(len(loaded.presets), 1)
+        self.assertEqual(loaded.presets[0].workspace.tabs[0].widgets[0].type, "ext.ui_only_card")
+
 
 if __name__ == "__main__":
     unittest.main()

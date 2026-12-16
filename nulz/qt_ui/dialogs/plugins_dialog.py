@@ -22,7 +22,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.plugins.api import PLUGIN_API_VERSION, validate_plugin_id
+from tools.can_dashboard.plugins.api import (
+    PLUGIN_API_VERSION,
+    is_api_compatible,
+    validate_plugin_id,
+)
 from tools.can_dashboard.plugins.host import PluginHost, PluginRecord
 from tools.can_dashboard.plugins.sdk import (
     ContractReport,
@@ -260,6 +264,18 @@ class PluginManagerDialog(QDialog):
         )
         self.remove_btn.setEnabled(self._is_managed_external(rec))
 
+    def _reload_host(self) -> None:
+        disabled_tuple = self.disabled_plugins
+        if self._on_reload_plugins is not None:
+            self._on_reload_plugins(disabled_tuple)
+        else:
+            all_dirs = tuple(dict.fromkeys((self._plugins_dir, *self._plugin_dirs)))
+            self._host.load_core(
+                include_entry_points=False,
+                plugin_dirs=all_dirs,
+                disabled_ids=self._effective_disabled(),
+            )
+
     def set_plugin_enabled(self, plugin_id: str, enabled: bool) -> bool:
         """Enable or disable ``plugin_id``, persist preference, and apply live to ``PluginHost``."""
         pid = plugin_id.strip().lower()
@@ -287,12 +303,7 @@ class PluginManagerDialog(QDialog):
         if self._on_reload_plugins is not None:
             self._on_reload_plugins(disabled_tuple)
         elif enabled:
-            all_dirs = tuple(dict.fromkeys((self._plugins_dir, *self._plugin_dirs)))
-            self._host.load_core(
-                include_entry_points=False,
-                plugin_dirs=all_dirs,
-                disabled_ids=self._effective_disabled(),
-            )
+            self._reload_host()
         rec = self._host.status(pid)
         restart_note = (
             " Restart required to apply full profile change."
@@ -303,7 +314,12 @@ class PluginManagerDialog(QDialog):
             if rec is not None and rec.state == "loaded":
                 if self._on_disabled_changed is not None:
                     self._on_disabled_changed(disabled_tuple)
-                self.status_label.setText(f"Enabled plugin {pid!r}.{restart_note}")
+                if rec.ui_error:
+                    self.status_label.setText(
+                        f"Enabled plugin {pid!r}, but UI failed: {rec.ui_error}{restart_note}"
+                    )
+                else:
+                    self.status_label.setText(f"Enabled plugin {pid!r}.{restart_note}")
                 self.refresh(select_id=pid)
                 return True
             if was_disabled:
@@ -329,6 +345,7 @@ class PluginManagerDialog(QDialog):
     ) -> tuple[bool, str]:
         """Validate, install, and load a ``.zip`` or directory plugin into ``self._plugins_dir``."""
         src = Path(source)
+        unloaded_before_install = False
         try:
             inspected_manifest, _ = inspect_plugin_package(src)
             if (
@@ -338,6 +355,15 @@ class PluginManagerDialog(QDialog):
                 raise ValueError(
                     f"plugin ID {inspected_manifest.plugin_id!r} is reserved by a built-in plugin"
                 )
+            if not is_api_compatible(inspected_manifest.api_version, self._host.api_version):
+                raise ValueError(
+                    f"plugin {inspected_manifest.plugin_id!r} requires Plugin API "
+                    f"{inspected_manifest.api_version}, incompatible with host API "
+                    f"{self._host.api_version}"
+                )
+            if overwrite and self._host.get_plugin(inspected_manifest.plugin_id) is not None:
+                self._host.unload_plugin(inspected_manifest.plugin_id)
+                unloaded_before_install = True
             installed_path, manifest = install_plugin_package(
                 src,
                 self._plugins_dir,
@@ -345,8 +371,11 @@ class PluginManagerDialog(QDialog):
                 api_version=self._host.api_version,
             )
         except Exception as exc:
+            if unloaded_before_install:
+                self._reload_host()
             msg = f"Plugin install rejected: {exc}"
             self.status_label.setText(msg)
+            self.refresh()
             return False, msg
 
         pid = manifest.plugin_id
@@ -355,18 +384,16 @@ class PluginManagerDialog(QDialog):
         disabled_tuple = self.disabled_plugins
         if self._on_disabled_changed is not None:
             self._on_disabled_changed(disabled_tuple)
-        if self._on_reload_plugins is not None:
-            self._on_reload_plugins(disabled_tuple)
-        else:
-            all_dirs = tuple(dict.fromkeys((self._plugins_dir, *self._plugin_dirs)))
-            self._host.load_core(
-                include_entry_points=False,
-                plugin_dirs=all_dirs,
-                disabled_ids=self._effective_disabled(),
-            )
+        self._reload_host()
         rec = self._host.status(pid)
         if rec is not None and rec.state == "loaded":
-            msg = f"Installed and loaded {manifest.name} v{manifest.version} ({installed_path.name})."
+            if rec.ui_error:
+                msg = (
+                    f"Installed {manifest.name} v{manifest.version} ({installed_path.name}), "
+                    f"but UI failed: {rec.ui_error}"
+                )
+            else:
+                msg = f"Installed and loaded {manifest.name} v{manifest.version} ({installed_path.name})."
         elif rec is not None and rec.state == "disabled" and pid in self._cli_disabled:
             msg = f"Installed {pid!r}, currently disabled via CLI (--disable-plugin) for this session."
         elif rec is not None:
@@ -415,8 +442,9 @@ class PluginManagerDialog(QDialog):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
-            if ans == QMessageBox.StandardButton.Yes:
-                ok, msg = self.install_from_path(path, overwrite=True)
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+            ok, msg = self.install_from_path(path, overwrite=True)
         if not ok:
             QMessageBox.warning(self, "Plugin Install Failed", msg)
 
@@ -452,8 +480,7 @@ class PluginManagerDialog(QDialog):
         try:
             removed = uninstall_plugin_package(rec.source_path, self._plugins_dir)
         except Exception as exc:
-            if self._on_reload_plugins is not None:
-                self._on_reload_plugins(self.disabled_plugins)
+            self._reload_host()
             self.status_label.setText(f"Failed to remove plugin {rec.plugin_id!r}: {exc}")
             self.refresh(select_id=rec.plugin_id)
             return False

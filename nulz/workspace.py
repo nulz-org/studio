@@ -40,6 +40,7 @@ MAX_WIDGETS_PER_TAB = 250
 MAX_PRESETS = 100
 
 _ID_RE = re.compile(r"^[\w-]{1,80}$")
+_WIDGET_TYPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
 DEFAULT_TIMER_RANGES: tuple[tuple[float, float], ...] = (
     (0.0, 100.0),
     (100.0, 200.0),
@@ -295,6 +296,7 @@ class WidgetSpec:
         data: Mapping[str, Any],
         *,
         registry: WidgetRegistry | None = None,
+        allow_unknown_types: bool = False,
     ) -> WidgetSpec:
         if not isinstance(data, Mapping):
             raise ValueError("widget must be an object")
@@ -307,7 +309,10 @@ class WidgetSpec:
         raw_options = data.get("options", {})
         if not isinstance(widget_id, str) or not _ID_RE.fullmatch(widget_id):
             raise ValueError(f"invalid widget id {widget_id!r}")
-        if not isinstance(widget_type, str) or not reg.has(widget_type):
+        if not isinstance(widget_type, str) or (
+            not reg.has(widget_type)
+            and not (allow_unknown_types and _WIDGET_TYPE_RE.fullmatch(widget_type))
+        ):
             raise ValueError(f"unknown widget type {widget_type!r}")
         if not isinstance(title, str) or len(title) > 120:
             raise ValueError("widget title must be a string <= 120 chars")
@@ -365,6 +370,7 @@ class TabSpec:
         data: Mapping[str, Any],
         *,
         registry: WidgetRegistry | None = None,
+        allow_unknown_types: bool = False,
     ) -> TabSpec:
         if not isinstance(data, Mapping):
             raise ValueError("tab must be an object")
@@ -380,7 +386,11 @@ class TabSpec:
         widgets: list[WidgetSpec] = []
         seen_widget_ids: set[str] = set()
         for item in raw_widgets:
-            widget = WidgetSpec.from_dict(item, registry=registry)
+            widget = WidgetSpec.from_dict(
+                item,
+                registry=registry,
+                allow_unknown_types=allow_unknown_types,
+            )
             if widget.id in seen_widget_ids:
                 raise ValueError(f"duplicate widget id {widget.id!r}")
             for existing in widgets:
@@ -436,6 +446,7 @@ class Workspace:
         data: Mapping[str, Any],
         *,
         registry: WidgetRegistry | None = None,
+        allow_unknown_types: bool = False,
     ) -> Workspace:
         if not isinstance(data, Mapping):
             raise ValueError("workspace must be an object")
@@ -480,7 +491,11 @@ class Workspace:
         tabs: list[TabSpec] = []
         seen_ids: set[str] = set()
         for raw_tab in raw_tabs:
-            tab = TabSpec.from_dict(raw_tab, registry=registry)
+            tab = TabSpec.from_dict(
+                raw_tab,
+                registry=registry,
+                allow_unknown_types=allow_unknown_types,
+            )
             if tab.id in seen_ids:
                 raise ValueError(f"duplicate tab id {tab.id!r}")
             seen_ids.add(tab.id)
@@ -550,6 +565,7 @@ class SessionPreset:
         data: Mapping[str, Any],
         *,
         registry: WidgetRegistry | None = None,
+        allow_unknown_types: bool = False,
     ) -> SessionPreset:
         if not isinstance(data, Mapping):
             raise ValueError("preset must be an object")
@@ -563,7 +579,11 @@ class SessionPreset:
             raise ValueError("preset name must be 1..64 characters")
         if not isinstance(raw_desc, str) or len(raw_desc) > 256:
             raise ValueError("preset description must be <= 256 characters")
-        ws = Workspace.from_dict(raw_workspace, registry=registry)
+        ws = Workspace.from_dict(
+            raw_workspace,
+            registry=registry,
+            allow_unknown_types=allow_unknown_types,
+        )
         return cls(
             id=preset_id,
             name=name.strip(),

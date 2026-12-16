@@ -96,6 +96,9 @@ class MyPlugin:
 | `register_mcp_extension(provider)` | `mcp_extension` | Read-only MCP servers and agent prompt fragment |
 | `register_flash(provider)` | `flash` / `flasher` | ECU flashing backend (fail-closed) |
 | `register_live_tuning(provider)` | `live_tuning` | Live RAM calibration editing backend |
+| `register_widget(spec)` | `widget` | Declarative widget metadata (toolkit-free; bind Qt factory in `register_ui`) |
+| `register_dock(spec)` | `dock` | Declarative dock metadata (toolkit-free; bind Qt factory in `register_ui`) |
+| `register_menu(contribution)` | `menu` | Declarative menu structure (prefer `register_ui` for Qt action handlers) |
 
 ### UI (`UiPluginContext`, optional)
 

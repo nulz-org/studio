@@ -123,7 +123,11 @@ def inspect_plugin_package(source: Path | str) -> tuple[PluginManifest, str]:
             raise ValueError(f"plugin directory {src.name!r} is missing plugin.toml")
         if toml_path.stat().st_size > _MAX_MANIFEST_BYTES:
             raise ValueError("plugin.toml exceeds maximum manifest size")
-        raw = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        with toml_path.open("rb") as fh:
+            raw_bytes = fh.read(_MAX_MANIFEST_BYTES + 1)
+        if len(raw_bytes) > _MAX_MANIFEST_BYTES:
+            raise ValueError("plugin.toml exceeds maximum manifest size")
+        raw = tomllib.loads(raw_bytes.decode("utf-8"))
         return _validate_manifest_toml(raw, source=f"dir:{src.name}")
 
     raise ValueError(f"unsupported plugin package path: {src}")
@@ -172,10 +176,10 @@ def install_plugin_package(
     if dest_path.parent != dest_root or alt_path.parent != dest_root:
         raise ValueError(f"unsafe destination path derived from plugin_id {manifest.plugin_id!r}")
 
-    if src.parent == dest_root and src != dest_path:
+    if src.is_relative_to(dest_root) and src != dest_path:
         raise ValueError(
             f"cannot install plugin {manifest.plugin_id!r} from inside {dest_root} under "
-            f"different name {src.name!r}; move source outside target directory first"
+            f"different path {src.name!r}; move source outside target directory first"
         )
 
     alt_exists = alt_path.exists() or alt_path.is_symlink()
@@ -200,22 +204,35 @@ def install_plugin_package(
         fd, tmp_name = tempfile.mkstemp(prefix=".plugin_install_", suffix=".zip", dir=dest_root)
         tmp_path = Path(tmp_name)
         backup_path: Path | None = None
+        alt_backup_path: Path | None = None
+        swapped_dest = False
         try:
             with open(fd, "wb") as out_fh, src.open("rb") as in_fh:
                 shutil.copyfileobj(in_fh, out_fh)
+            if alt_exists:
+                alt_backup_path = dest_root / f".plugin_alt_backup_{manifest.plugin_id}_{tmp_path.stem}"
+                alt_path.rename(alt_backup_path)
             if dest_path.is_symlink():
                 dest_path.unlink(missing_ok=True)
-            elif dest_path.is_dir():
+            elif dest_path.is_dir() or (alt_exists and dest_path.exists()):
                 backup_path = dest_root / f".plugin_backup_{manifest.plugin_id}_{tmp_path.stem}"
                 dest_path.rename(backup_path)
             tmp_path.replace(dest_path)
+            swapped_dest = True
             if backup_path is not None and (backup_path.exists() or backup_path.is_symlink()):
                 _remove_path_entry(backup_path)
-            if alt_exists:
-                _remove_path_entry(alt_path)
+            if alt_backup_path is not None and (
+                alt_backup_path.exists() or alt_backup_path.is_symlink()
+            ):
+                _remove_path_entry(alt_backup_path)
             _clear_zip_import_cache(dest_path)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
+            if swapped_dest and (dest_path.exists() or dest_path.is_symlink()):
+                try:
+                    _remove_path_entry(dest_path)
+                except OSError:
+                    pass
             if (
                 backup_path is not None
                 and (backup_path.exists() or backup_path.is_symlink())
@@ -225,12 +242,23 @@ def install_plugin_package(
                     backup_path.rename(dest_path)
                 except OSError:
                     pass
+            if (
+                alt_backup_path is not None
+                and (alt_backup_path.exists() or alt_backup_path.is_symlink())
+                and not (alt_path.exists() or alt_path.is_symlink())
+            ):
+                try:
+                    alt_backup_path.rename(alt_path)
+                except OSError:
+                    pass
             raise
         return dest_path, manifest
 
     tmp_dir = Path(tempfile.mkdtemp(prefix=".plugin_install_", dir=dest_root))
     staged = tmp_dir / manifest.plugin_id
     backup_path = None
+    alt_backup_path = None
+    swapped_dest = False
     try:
         shutil.copytree(
             src,
@@ -238,16 +266,27 @@ def install_plugin_package(
             symlinks=False,
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
         )
+        if alt_exists:
+            alt_backup_path = dest_root / f".plugin_alt_backup_{manifest.plugin_id}_{tmp_dir.name}"
+            alt_path.rename(alt_backup_path)
         if dest_path.exists() or dest_path.is_symlink():
             backup_path = dest_root / f".plugin_backup_{manifest.plugin_id}_{tmp_dir.name}"
             dest_path.rename(backup_path)
         staged.rename(dest_path)
+        swapped_dest = True
         if backup_path is not None and (backup_path.exists() or backup_path.is_symlink()):
             _remove_path_entry(backup_path)
-        if alt_exists:
-            _remove_path_entry(alt_path)
+        if alt_backup_path is not None and (
+            alt_backup_path.exists() or alt_backup_path.is_symlink()
+        ):
+            _remove_path_entry(alt_backup_path)
             _clear_zip_import_cache(alt_path)
     except BaseException:
+        if swapped_dest and (dest_path.exists() or dest_path.is_symlink()):
+            try:
+                _remove_path_entry(dest_path)
+            except OSError:
+                pass
         if (
             backup_path is not None
             and (backup_path.exists() or backup_path.is_symlink())
@@ -255,6 +294,15 @@ def install_plugin_package(
         ):
             try:
                 backup_path.rename(dest_path)
+            except OSError:
+                pass
+        if (
+            alt_backup_path is not None
+            and (alt_backup_path.exists() or alt_backup_path.is_symlink())
+            and not (alt_path.exists() or alt_path.is_symlink())
+        ):
+            try:
+                alt_backup_path.rename(alt_path)
             except OSError:
                 pass
         raise

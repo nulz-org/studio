@@ -205,7 +205,12 @@ class WorkspaceGridCanvas(QWidget):
                 if existing is None:
                     existing = self._cached_cards.pop(spec.id, None)
                     reused_from_cache = existing is not None
-                if existing is not None and existing.spec.type == spec.type:
+                expected_factory = self._factory_registry.factory_for(spec.type)
+                if (
+                    existing is not None
+                    and existing.spec.type == spec.type
+                    and getattr(existing, "_vq_factory_ref", None) is expected_factory
+                ):
                     if getattr(existing, "_theme", None) is not self._theme:
                         existing.set_theme(self._theme)
                     existing.update_spec(spec)

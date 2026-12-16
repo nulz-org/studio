@@ -2121,6 +2121,294 @@ VAL_ 384 IgnTiming 0 "TDC" ;
             with self.assertRaises(ValueError):
                 inspect_plugin_package(dup_zip)
 
+    def test_round3_review_invariants_rollback_duplicates_recording_replay_and_sdk(self) -> None:
+        import os
+        import stat
+        import sys
+        import zipfile
+        from unittest import mock
+
+        from tools.can_dashboard.controller import DashboardController
+        from tools.can_dashboard.inbox import Origin
+        from tools.can_dashboard.model import FrameRecord
+        from tools.can_dashboard.plugins import create_plugin_host
+        from tools.can_dashboard.plugins.dbc_can import DbcCanPlugin
+        from tools.can_dashboard.plugins.host import (
+            _load_entrypoint_from_dir,
+            _load_entrypoint_from_zip,
+            _parse_entrypoint,
+            _unique_mod_name,
+        )
+        from tools.can_dashboard.plugins.sdk import (
+            inspect_plugin_package,
+            install_plugin_package,
+        )
+        from tools.can_dashboard.protocols import ProtocolParameter, ProtocolSample
+        from tools.can_dashboard.recording import TelemetryMlgRecorder
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1) _load_entrypoint_from_dir & _load_entrypoint_from_zip clean up submodules on
+            #    import error AND on missing entrypoint AttributeError.
+            bad_dir = root / "bad_sub_dir"
+            (bad_dir / "pkg").mkdir(parents=True)
+            (bad_dir / "pkg" / "__init__.py").write_text("from . import helper\n", encoding="utf-8")
+            (bad_dir / "pkg" / "helper.py").write_text("VAL = 1\n", encoding="utf-8")
+            (bad_dir / "pkg" / "entry.py").write_text("raise RuntimeError('boom')\n", encoding="utf-8")
+            dir_root_mod = _unique_mod_name("pkg", f"{bad_dir.resolve()}::pkg")
+            with self.assertRaises(RuntimeError):
+                _load_entrypoint_from_dir(bad_dir, "pkg.entry:create_plugin")
+            self.assertEqual(
+                [k for k in sys.modules if k == dir_root_mod or k.startswith(f"{dir_root_mod}.")],
+                [],
+            )
+
+            # Missing attribute must also roll back loaded modules.
+            (bad_dir / "pkg" / "entry.py").write_text("OK = 1\n", encoding="utf-8")
+            with self.assertRaises(AttributeError):
+                _load_entrypoint_from_dir(bad_dir, "pkg.entry:missing_attr")
+            self.assertEqual(
+                [k for k in sys.modules if k == dir_root_mod or k.startswith(f"{dir_root_mod}.")],
+                [],
+            )
+
+            bad_zip = root / "bad_sub.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("pkg/__init__.py", "from . import helper\n")
+                zf.writestr("pkg/helper.py", "VAL = 1\n")
+                zf.writestr("pkg/entry.py", "OK = 1\n")
+            zip_root_mod = _unique_mod_name("zip", str(bad_zip.resolve()))
+            with self.assertRaises(AttributeError):
+                _load_entrypoint_from_zip(bad_zip, "pkg.entry:missing_attr")
+            self.assertEqual(
+                [k for k in sys.modules if k == zip_root_mod or k.startswith(f"{zip_root_mod}.")],
+                [],
+            )
+
+            # 2) _parse_entrypoint rejects non-identifier module segments and NUL bytes.
+            for bad_ep in ("bad name:fn", "a\x00b:fn", "123mod:fn"):
+                with self.assertRaises(ValueError):
+                    _parse_entrypoint(bad_ep)
+
+            # 3) ZIP validation rejects dot-segment duplicates ("./plugin.toml") and
+            #    directory/file collisions ("plugin.toml/" + "plugin.toml") and Unix S_ISDIR.
+            dot_dup_zip = root / "dot_dup.zip"
+            with zipfile.ZipFile(dot_dup_zip, "w") as zf:
+                zf.writestr("plugin.toml", '[plugin]\nid="a.b"\nname="A"\nversion="1"\nentrypoint="p:c"\n')
+                zf.writestr("./plugin.toml", '[plugin]\nid="a.b"\nname="B"\nversion="1"\nentrypoint="p:c"\n')
+            with self.assertRaises(ValueError):
+                inspect_plugin_package(dot_dup_zip)
+
+            dir_collide_zip = root / "dir_collide.zip"
+            with zipfile.ZipFile(dir_collide_zip, "w") as zf:
+                zf.writestr("plugin.toml/", "")
+                zf.writestr("plugin.toml", '[plugin]\nid="a.b"\nname="A"\nversion="1"\nentrypoint="p:c"\n')
+            with self.assertRaises(ValueError):
+                inspect_plugin_package(dir_collide_zip)
+
+            unix_dir_zip = root / "unix_dir.zip"
+            with zipfile.ZipFile(unix_dir_zip, "w") as zf:
+                zi = zipfile.ZipInfo("plugin.toml")
+                zi.external_attr = (stat.S_IFDIR | 0o755) << 16
+                zf.writestr(zi, b"")
+            with self.assertRaises(ValueError):
+                inspect_plugin_package(unix_dir_zip)
+
+            # 4) Disabled external plugin is not overwritten by a second duplicate external
+            #    plugin, AND fixing a corrupt .zip prunes its stale fallback zip:<stem> record.
+            pdir = root / "plugins"
+            pdir.mkdir()
+            for folder_name, ver in (("a_first", "1.0.0"), ("b_second", "2.0.0")):
+                d = pdir / folder_name
+                d.mkdir()
+                (d / "plugin.toml").write_text(
+                    f'[plugin]\nid = "acme.dup"\nname = "Dup {ver}"\nversion = "{ver}"\n'
+                    'api_version = "1.0"\nentrypoint = "mod:create_plugin"\n',
+                    encoding="utf-8",
+                )
+                (d / "mod.py").write_text(
+                    "from tools.can_dashboard.plugins.api import PluginManifest\n"
+                    "class P:\n"
+                    f"    manifest = PluginManifest(plugin_id='acme.dup', name='Dup', version='{ver}')\n"
+                    "    def register_core(self, ctx): pass\n"
+                    "def create_plugin(): return P()\n",
+                    encoding="utf-8",
+                )
+            fix_zip = pdir / "acme.fix.zip"
+            with zipfile.ZipFile(fix_zip, "w") as zf:
+                zf.writestr("plugin.toml", "broken toml [[[")
+
+            h = create_plugin_host(
+                include_vq_defaults=False,
+                plugin_dirs=(pdir,),
+                disabled_ids=("acme.dup",),
+            )
+            dup_rec = h.status("acme.dup")
+            assert dup_rec is not None
+            self.assertEqual(dup_rec.state, "disabled")
+            self.assertEqual(dup_rec.source, "dir:a_first")
+            self.assertIsNotNone(h.status("acme.dup@dir:b_second"))
+            self.assertIsNotNone(h.status("zip:acme.fix"))
+
+            # Replace corrupt acme.fix.zip with a valid archive and reload -> stale zip:acme.fix pruned.
+            with zipfile.ZipFile(fix_zip, "w") as zf:
+                zf.writestr(
+                    "plugin.toml",
+                    '[plugin]\nid = "acme.fix"\nname = "Fix"\nversion = "1.0.0"\n'
+                    'api_version = "1.0"\nentrypoint = "mod:create_plugin"\n',
+                )
+                zf.writestr(
+                    "mod.py",
+                    "from tools.can_dashboard.plugins.api import PluginManifest\n"
+                    "class P:\n"
+                    "    manifest = PluginManifest(plugin_id='acme.fix', name='Fix', version='1.0.0')\n"
+                    "    def register_core(self, ctx): pass\n"
+                    "def create_plugin(): return P()\n",
+                )
+            h.load_core(include_entry_points=False, plugin_dirs=(pdir,), disabled_ids=("acme.dup",))
+            self.assertEqual(h.status("acme.fix").state, "loaded")
+            self.assertIsNone(h.status("zip:acme.fix"))
+
+            # 5) sdk.install_plugin_package rejects nested src inside target_dir and rolls back
+            #    cleanly if cross-format alt cleanup fails.
+            target_dir = root / "install_target"
+            nested_src = target_dir / "acme.nested" / "sub"
+            nested_src.mkdir(parents=True)
+            (nested_src / "plugin.toml").write_text(
+                '[plugin]\nid = "acme.nested"\nname = "Nested"\nversion = "1.0.0"\n'
+                'api_version = "1.0"\nentrypoint = "m:create_plugin"\n',
+                encoding="utf-8",
+            )
+            (nested_src / "m.py").write_text("x = 1\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                install_plugin_package(nested_src, target_dir, overwrite=True)
+            self.assertTrue(nested_src.exists())
+
+            ext_dir = root / "ext_cross"
+            ext_dir.mkdir()
+            (ext_dir / "plugin.toml").write_text(
+                '[plugin]\nid = "acme.cross"\nname = "Cross"\nversion = "1.0.0"\n'
+                'api_version = "1.0"\nentrypoint = "m:create_plugin"\n',
+                encoding="utf-8",
+            )
+            (ext_dir / "m.py").write_text("x = 1\n", encoding="utf-8")
+            ext_zip = root / "ext_cross.zip"
+            with zipfile.ZipFile(ext_zip, "w") as zf:
+                zf.writestr("plugin.toml", (ext_dir / "plugin.toml").read_text(encoding="utf-8"))
+                zf.writestr("m.py", "x = 1\n")
+            installed_dir, _ = install_plugin_package(ext_dir, target_dir)
+            self.assertTrue(installed_dir.is_dir())
+            orig_remove = __import__(
+                "tools.can_dashboard.plugins.sdk", fromlist=["_remove_path_entry"]
+            )._remove_path_entry
+
+            def _fail_only_alt_backup(path: Path) -> None:
+                if ".plugin_alt_backup_" in Path(path).name:
+                    raise PermissionError("locked")
+                orig_remove(path)
+
+            with mock.patch(
+                "tools.can_dashboard.plugins.sdk._remove_path_entry",
+                side_effect=_fail_only_alt_backup,
+            ):
+                with self.assertRaises(PermissionError):
+                    install_plugin_package(ext_zip, target_dir, overwrite=True)
+            # Rollback must leave only the original directory, not both .zip and dir.
+            self.assertTrue(installed_dir.is_dir())
+            self.assertFalse((target_dir / "acme.cross.zip").exists())
+
+            # 6) Neutral apply_hero_keys preserves keys; CAN tap does NOT double-record on
+            #    source_state != 'connected', does NOT emit out-of-band MLG rows for
+            #    TelemetryMlgRecorder, and unregister_can_protocol_tap preserves replay values.
+            ctrl = DashboardController(
+                schema=None,
+                watch_catalog=None,
+                settings_path=root / "neutral_r3" / "settings.json",
+                plugin_host=create_plugin_host(include_vq_defaults=False),
+            )
+            try:
+                ctrl.apply_hero_keys(["rpm", "coolant_temp_c"])
+                self.assertEqual(ctrl.settings.hero, ("rpm", "coolant_temp_c"))
+
+                tap_param = ProtocolParameter(
+                    param_id="eng.rpm",
+                    key="dbc:eng.rpm",
+                    label="RPM",
+                    unit="rpm",
+                    logparam="dbc:eng.rpm",
+                )
+                ctrl.register_can_protocol_tap(
+                    "dbc_can",
+                    lambda frame, now: ProtocolSample(
+                        protocol_id="dbc_can",
+                        timestamp=now,
+                        values={"dbc:eng.rpm": 2500.0},
+                        logparam_values={"dbc:eng.rpm": 2500.0},
+                    ),
+                    (tap_param,),
+                )
+                recorded_csv: list[tuple[object, float]] = []
+                ctrl.source_state = "stopped"
+                ctrl.recorder = object()  # type: ignore[assignment]
+                origin = Origin("source", 1, ctrl.generation)
+                port = ctrl.inbox.producer(origin)
+                port.post(
+                    FrameRecord(
+                        timestamp=1.0,
+                        arbitration_id=0x123,
+                        data=b"\x01\x02\x03\x04\x05\x06\x07\x08",
+                        is_extended_id=False,
+                    )
+                )
+                ctrl.pump_step(
+                    on_record_snapshot=lambda item, now: recorded_csv.append((item, now)),
+                )
+                # Exactly ONE call via on_record_snapshot (no duplicate record_snapshot(None, ts)).
+                self.assertEqual(len(recorded_csv), 1)
+                self.assertIsInstance(recorded_csv[0][0], FrameRecord)
+
+                # With an MLG recorder, passive tap frames must NOT emit out-of-band MLG rows.
+                recorded_mlg: list[tuple[object, float]] = []
+                ctrl.recorder = mock.create_autospec(TelemetryMlgRecorder, instance=True)
+                port.post(
+                    FrameRecord(
+                        timestamp=2.0,
+                        arbitration_id=0x123,
+                        data=b"\x01\x02\x03\x04\x05\x06\x07\x08",
+                        is_extended_id=False,
+                    )
+                )
+                ctrl.pump_step(
+                    on_record_snapshot=lambda item, now: recorded_mlg.append((item, now)),
+                )
+                self.assertEqual(recorded_mlg, [])
+                ctrl.recorder = None
+
+                # Unregistering a tap while replay values are present preserves replay values.
+                ctrl._replay_channel_defs["replay:afr"] = mock.MagicMock()
+                ctrl.model.update_protocol_values({"replay:afr": 14.7}, now=3.0)
+                ctrl.unregister_can_protocol_tap("dbc_can")
+                self.assertAlmostEqual(ctrl.model.protocol_values["replay:afr"], 14.7)
+                self.assertNotIn("dbc:eng.rpm", ctrl.model.protocol_values)
+
+                # 7) DbcCanPlugin._attach_live_tap unregisters stale tap when loading signal-less DBC.
+                import types
+
+                dbc_pl = DbcCanPlugin()
+                fake_win = types.SimpleNamespace(controller=ctrl)
+                dbc_pl.protocol.add_dbc_text(
+                    'BO_ 256 MSG1: 8 ECU\n SG_ Sig1 : 0|8@1+ (1,0) [0|255] "" Vector__XXX\n'
+                )
+                dbc_pl._attach_live_tap(fake_win)
+                self.assertIn("dbc:msg1.sig1", ctrl.catalog)
+                dbc_pl.protocol.clear_dbc()
+                dbc_pl.protocol.add_dbc_text("BO_ 256 EMPTY_MSG: 8 ECU\n")
+                dbc_pl._attach_live_tap(fake_win)
+                self.assertNotIn("dbc:msg1.sig1", ctrl.catalog)
+            finally:
+                ctrl.close(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

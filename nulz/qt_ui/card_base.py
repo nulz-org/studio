@@ -678,8 +678,11 @@ class WidgetFactoryRegistry:
     def has(self, type_id: str) -> bool:
         return type_id in self._factories
 
+    def factory_for(self, type_id: str) -> WidgetFactory | None:
+        return self._factories.get(type_id)
+
     def create(self, spec: WidgetSpec, parent: QWidget | None = None) -> WidgetCardBase:
         factory = self._factories.get(spec.type)
-        if factory is not None:
-            return factory(spec, parent)
-        return PlaceholderWidgetCard(spec, parent)
+        card = factory(spec, parent) if factory is not None else PlaceholderWidgetCard(spec, parent)
+        card._vq_factory_ref = factory  # type: ignore[attr-defined]
+        return card

@@ -602,7 +602,10 @@ class DashboardController(
             self._on_replay_note(text)
 
     def apply_hero_keys(self, keys) -> OSError | None:
-        normalized = dashboard_settings.normalize_hero(keys, self.hero_catalog)
+        normalized = dashboard_settings.normalize_hero(
+            keys,
+            self.hero_catalog if self.presentation is not None else None,
+        )
         error = self.store_settings(hero=normalized)
         self.hero_history = {
             key: self.hero_history.get(key, deque(maxlen=HERO_HISTORY_LIMIT))
@@ -1417,10 +1420,16 @@ class DashboardController(
 
         stale_keys = removed_keys - still_keys
         stale_lps = removed_lps - still_lps
-        if not self._protocol_sessions and not self._can_protocol_taps:
+        replay_active = self.player is not None or bool(self._replay_channel_defs)
+        if not self._protocol_sessions and not self._can_protocol_taps and not replay_active:
             self.model.clear_protocol_values()
         elif stale_keys or stale_lps:
-            self.model.clear_protocol_values(stale_keys, logparams=stale_lps)
+            if replay_active:
+                replay_keys = set(self._replay_channel_defs.keys())
+                stale_keys = stale_keys - replay_keys
+                stale_lps = stale_lps - replay_keys
+            if stale_keys or stale_lps:
+                self.model.clear_protocol_values(stale_keys, logparams=stale_lps)
         self._rebuild_protocol_channel_defs()
         self._rebuild_external_runtime()
         self.data_epoch += 1
@@ -1579,10 +1588,16 @@ class DashboardController(
 
         stale_keys = removed_keys - still_keys
         stale_lps = removed_lps - still_lps
-        if not self._protocol_sessions and not self._can_protocol_taps:
+        replay_active = self.player is not None or bool(self._replay_channel_defs)
+        if not self._protocol_sessions and not self._can_protocol_taps and not replay_active:
             self.model.clear_protocol_values()
         elif stale_keys or stale_lps:
-            self.model.clear_protocol_values(stale_keys, logparams=stale_lps)
+            if replay_active:
+                replay_keys = set(self._replay_channel_defs.keys())
+                stale_keys = stale_keys - replay_keys
+                stale_lps = stale_lps - replay_keys
+            if stale_keys or stale_lps:
+                self.model.clear_protocol_values(stale_keys, logparams=stale_lps)
         self._rebuild_protocol_channel_defs()
         self._rebuild_external_runtime()
         self.data_epoch += 1
@@ -1599,6 +1614,7 @@ class DashboardController(
         channels: tuple[ProtocolParameter, ...] = (),
         session_id: str | None = None,
         now: float | None = None,
+        record: bool = True,
     ) -> bool:
         """Merge one diagnostic protocol sample onto the live model, timeline, and tracker."""
         if self.player is not None or self.replay_loading is not None:
@@ -1615,7 +1631,7 @@ class DashboardController(
         )
         if updated:
             self._record_live_sample(ts)
-            if self.recorder is not None and self.source_state != "connected":
+            if record and self.recorder is not None and self.source_state != "connected":
                 self.record_snapshot(None, ts)
         return updated
 
@@ -2337,6 +2353,7 @@ class DashboardController(
                             channels=(),
                             session_id=tid,
                             now=frame_now,
+                            record=False,
                         ):
                             new_snapshot = True
                             tap_updated = True
@@ -2362,7 +2379,11 @@ class DashboardController(
                     )
                     self._record_live_sample(frame_now)
                     record_snapshot_fn(event, frame_now)
-                elif tap_updated and self.recorder is not None:
+                elif (
+                    tap_updated
+                    and self.recorder is not None
+                    and not isinstance(self.recorder, (AsyncMlgWriter, TelemetryMlgRecorder))
+                ):
                     record_snapshot_fn(event, frame_now)
             self._last_watermark = envelope.accepted_at
             self.evaluate_watch_timeouts(envelope.accepted_at)

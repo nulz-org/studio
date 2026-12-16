@@ -428,6 +428,7 @@ def _validate_zip_members(archive: zipfile.ZipFile) -> None:
         )
     total_size = 0
     seen_files: set[str] = set()
+    seen_dirs: set[str] = set()
     for info in infos:
         name = info.filename
         if "\x00" in name:
@@ -438,14 +439,21 @@ def _validate_zip_members(archive: zipfile.ZipFile) -> None:
         norm = name.replace("\\", "/")
         if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
             raise ValueError(f"unsafe absolute path in plugin archive: {name!r}")
-        parts = [p for p in norm.split("/") if p]
-        if any(p == ".." for p in parts):
+        raw_parts = [p for p in norm.split("/") if p]
+        if any(p == ".." for p in raw_parts):
             raise ValueError(f"unsafe path traversal in plugin archive: {name!r}")
-        if not info.is_dir():
-            canonical = "/".join(parts)
-            if canonical in seen_files:
-                raise ValueError(f"duplicate member in plugin archive: {name!r}")
-            seen_files.add(canonical)
+        parts = [p for p in raw_parts if p != "."]
+        is_dir = info.is_dir() or stat.S_ISDIR(mode)
+        canonical = "/".join(parts)
+        if canonical:
+            if is_dir:
+                if canonical in seen_files:
+                    raise ValueError(f"conflicting directory/file member in plugin archive: {name!r}")
+                seen_dirs.add(canonical)
+            else:
+                if canonical in seen_files or canonical in seen_dirs:
+                    raise ValueError(f"duplicate member in plugin archive: {name!r}")
+                seen_files.add(canonical)
         if info.file_size < 0:
             raise ValueError(f"invalid negative size for zip member {name!r}")
         total_size += info.file_size
@@ -457,10 +465,12 @@ def _validate_zip_members(archive: zipfile.ZipFile) -> None:
 
 def _read_zip_manifest_bytes(archive: zipfile.ZipFile) -> bytes:
     """Read top-level ``plugin.toml`` with a hard byte cap independent of ZIP headers."""
+    if "plugin.toml/" in archive.namelist():
+        raise ValueError("plugin.toml in zip archive must be a file, not a directory")
     if "plugin.toml" not in archive.namelist():
         raise ValueError("plugin zip archive is missing top-level plugin.toml")
     info = archive.getinfo("plugin.toml")
-    if info.is_dir():
+    if info.is_dir() or stat.S_ISDIR(info.external_attr >> 16):
         raise ValueError("plugin.toml in zip archive must be a file, not a directory")
     if info.file_size > _MAX_MANIFEST_BYTES:
         raise ValueError("plugin.toml exceeds maximum manifest size")
@@ -510,7 +520,7 @@ def _parse_entrypoint(entrypoint: str) -> tuple[str, list[str], list[str]]:
     if not mod_part:
         raise ValueError(f"invalid plugin entrypoint {entrypoint!r}")
     rel_parts = mod_part.split(".")
-    if any(not p or p in (".", "..") or "/" in p or "\\" in p for p in rel_parts):
+    if any(not p.isidentifier() for p in rel_parts):
         raise ValueError(f"unsafe module path in plugin entrypoint {entrypoint!r}")
     attr_parts: list[str] = []
     if sep:
@@ -556,14 +566,12 @@ def _load_entrypoint_from_dir(plugin_dir: Path, entrypoint: str) -> Any:
                         raise ImportError(f"cannot load plugin package from {init_py}")
                     pkg_mod = importlib.util.module_from_spec(spec)
                     pkg_mod.__package__ = mod_name
-                    saved_mods.append((mod_name, sys.modules.get(mod_name), mod_name in sys.modules))
                     sys.modules[mod_name] = pkg_mod
                     spec.loader.exec_module(pkg_mod)
                 elif pkg_dir.is_dir():
                     ns_mod = ModuleType(mod_name)
                     ns_mod.__path__ = [str(pkg_dir)]  # type: ignore[attr-defined]
                     ns_mod.__package__ = mod_name
-                    saved_mods.append((mod_name, sys.modules.get(mod_name), mod_name in sys.modules))
                     sys.modules[mod_name] = ns_mod
                 else:
                     raise FileNotFoundError(
@@ -592,19 +600,18 @@ def _load_entrypoint_from_dir(plugin_dir: Path, entrypoint: str) -> Any:
                 raise ImportError(f"cannot load plugin entrypoint from {target}")
             module = importlib.util.module_from_spec(spec)
             module.__package__ = pkg_val
-            saved_mods.append((mod_name, sys.modules.get(mod_name), mod_name in sys.modules))
             sys.modules[mod_name] = module
             spec.loader.exec_module(module)
+        if attr_parts:
+            obj: Any = module
+            for attr in attr_parts:
+                obj = getattr(obj, attr)
+            return obj
+        return module
     except BaseException:
         _clear_module_prefix(root_mod)
         _restore_sys_modules(saved_mods)
         raise
-    if attr_parts:
-        obj: Any = module
-        for attr in attr_parts:
-            obj = getattr(obj, attr)
-        return obj
-    return module
 
 
 def _load_entrypoint_from_zip(zip_path: Path, entrypoint: str) -> Any:
@@ -618,7 +625,6 @@ def _load_entrypoint_from_zip(zip_path: Path, entrypoint: str) -> Any:
         ns_root = ModuleType(root_mod)
         ns_root.__path__ = [str(resolved_zip)]  # type: ignore[attr-defined]
         ns_root.__package__ = root_mod
-        saved_mods.append((root_mod, sys.modules.get(root_mod), root_mod in sys.modules))
         sys.modules[root_mod] = ns_root
         for idx, part in enumerate(rel_parts):
             prefix = "/".join(rel_parts[:idx])
@@ -638,19 +644,18 @@ def _load_entrypoint_from_zip(zip_path: Path, entrypoint: str) -> Any:
                 if is_pkg
                 else (".".join([root_mod, *rel_parts[:idx]]) if idx > 0 else root_mod)
             )
-            saved_mods.append((mod_name, sys.modules.get(mod_name), mod_name in sys.modules))
             sys.modules[mod_name] = module
             spec.loader.exec_module(module)
+        if attr_parts:
+            obj: Any = module
+            for attr in attr_parts:
+                obj = getattr(obj, attr)
+            return obj
+        return module
     except BaseException:
         _clear_module_prefix(root_mod)
         _restore_sys_modules(saved_mods)
         raise
-    if attr_parts:
-        obj: Any = module
-        for attr in attr_parts:
-            obj = getattr(obj, attr)
-        return obj
-    return module
 
 
 class PluginHost:
@@ -743,8 +748,24 @@ class PluginHost:
         """Queue a built-in plugin instance or factory to be loaded on ``load_core()``."""
         self._builtins.append((plugin_or_factory, source))
 
+    def _prune_stale_records_for_source_path(
+        self, keep_key: str, source_path: str
+    ) -> None:
+        if not source_path:
+            return
+        for rec_key in list(self._record_order):
+            if rec_key == keep_key or rec_key in self._loaded_instances:
+                continue
+            existing = self._records.get(rec_key)
+            if existing is not None and existing.source_path == source_path:
+                self._records.pop(rec_key, None)
+                if rec_key in self._record_order:
+                    self._record_order.remove(rec_key)
+
     def _record_status(self, record: PluginRecord) -> None:
         key = _record_key(record.plugin_id)
+        if record.source_path:
+            self._prune_stale_records_for_source_path(key, record.source_path)
         if key not in self._records:
             self._record_order.append(key)
         self._records[key] = record
@@ -754,6 +775,31 @@ class PluginHost:
 
     def _is_reserved_by_builtin(self, plugin_id: str, *, is_builtin: bool) -> bool:
         return (not is_builtin) and (_record_key(plugin_id) in self._builtin_slot_by_id)
+
+    def _is_slot_occupied(
+        self,
+        plugin_id: str,
+        *,
+        source: str,
+        source_path: str,
+        is_builtin: bool,
+    ) -> bool:
+        key = _record_key(plugin_id)
+        if key in self._loaded_instances:
+            return True
+        if self._is_reserved_by_builtin(key, is_builtin=is_builtin):
+            return True
+        if is_builtin:
+            return False
+        existing = self._records.get(key)
+        if existing is None or existing.state not in ("disabled", "loaded", "incompatible"):
+            return False
+        if existing.source_path:
+            if existing.source_path == source_path:
+                return False
+            # If the previous file was removed (e.g. cross-format upgrade), allow replacement.
+            return Path(existing.source_path).exists()
+        return existing.source != source
 
     def _purge_unowned_caches(self, mod_prefix: str, zip_path: str) -> None:
         owned_mods: set[str] = set()
@@ -833,8 +879,8 @@ class PluginHost:
 
         if pre_manifest is not None:
             pid = pre_manifest.plugin_id
-            if pid in self._loaded_instances or self._is_reserved_by_builtin(
-                pid, is_builtin=is_builtin
+            if self._is_slot_occupied(
+                pid, source=source, source_path=source_path, is_builtin=is_builtin
             ):
                 existing = self._records.get(pid)
                 if (
@@ -890,8 +936,8 @@ class PluginHost:
             self._purge_unowned_caches(mod_prefix, zip_path)
             fail_id = pre_manifest.plugin_id if pre_manifest else fallback_id
             fail_key = _record_key(fail_id)
-            if fail_key in self._loaded_instances or self._is_reserved_by_builtin(
-                fail_key, is_builtin=is_builtin
+            if self._is_slot_occupied(
+                fail_key, source=source, source_path=source_path, is_builtin=is_builtin
             ):
                 return self._duplicate_record(
                     fail_key,
@@ -911,8 +957,8 @@ class PluginHost:
             return rec
 
         pid = manifest.plugin_id
-        if pid in self._loaded_instances or self._is_reserved_by_builtin(
-            pid, is_builtin=is_builtin
+        if self._is_slot_occupied(
+            pid, source=source, source_path=source_path, is_builtin=is_builtin
         ):
             existing = self._records.get(pid)
             if (
@@ -1126,8 +1172,8 @@ class PluginHost:
                 manifest, entrypoint = _validate_manifest_toml(raw, source=source)
             except Exception as exc:
                 fail_key = _record_key(fail_id)
-                if fail_key in self._loaded_instances or self._is_reserved_by_builtin(
-                    fail_key, is_builtin=False
+                if self._is_slot_occupied(
+                    fail_key, source=source, source_path=resolved_dir, is_builtin=False
                 ):
                     return self._duplicate_record(
                         fail_key,
@@ -1226,8 +1272,8 @@ class PluginHost:
                 manifest, entrypoint = _validate_manifest_toml(raw, source=source)
         except Exception as exc:
             fail_key = _record_key(fail_id)
-            if fail_key in self._loaded_instances or self._is_reserved_by_builtin(
-                fail_key, is_builtin=False
+            if self._is_slot_occupied(
+                fail_key, source=source, source_path=resolved_zip, is_builtin=False
             ):
                 return self._duplicate_record(
                     fail_key,

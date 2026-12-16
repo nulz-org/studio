@@ -259,9 +259,13 @@ class DashboardMainWindow(QMainWindow):
         self.status_pill_registry = self.plugin_host.status_pills
         self.settings_section_registry = self.plugin_host.settings_sections
         self._mounted_plugin_pills: dict[str, QWidget] = {}
+        self._mounted_plugin_pill_factories: dict[str, Any] = {}
         self._mounted_plugin_toolbar_items: dict[str, QWidget] = {}
+        self._mounted_plugin_toolbar_keys: dict[str, tuple[Any, str, bool]] = {}
         self._mounted_plugin_docks: dict[str, QWidget] = {}
+        self._mounted_plugin_dock_factories: dict[str, Any] = {}
         self._mounted_plugin_widget_factories: set[str] = set()
+        self._mounted_plugin_widget_factory_refs: dict[str, Any] = {}
         self._last_plugin_menu_sig: tuple | None = None
         self.map_badge: QLabel | None = None
         self.page_switch_btn: QToolButton | None = None
@@ -586,7 +590,19 @@ class DashboardMainWindow(QMainWindow):
                 c.title,
                 c.order,
                 c.parent_menu,
-                tuple(i.item_id for i in c.items),
+                tuple(
+                    (
+                        i.item_id,
+                        i.action_id,
+                        i.label,
+                        i.shortcut,
+                        i.checkable,
+                        i.order,
+                        i.separator_before,
+                        id(i.handler) if i.handler is not None else 0,
+                    )
+                    for i in c.items
+                ),
             )
             for c in self.menu_registry.menus()
         )
@@ -741,8 +757,13 @@ class DashboardMainWindow(QMainWindow):
         """Sync status pills, toolbar items, widgets, docks, and menus from ``self.plugin_host``."""
         active_pills = {pill.pill_id: pill for pill in self.status_pill_registry.all()}
         for stale_id in list(self._mounted_plugin_pills):
-            if stale_id not in active_pills:
+            active_pill = active_pills.get(stale_id)
+            if (
+                active_pill is None
+                or active_pill.factory is not self._mounted_plugin_pill_factories.get(stale_id)
+            ):
                 widget = self._mounted_plugin_pills.pop(stale_id)
+                self._mounted_plugin_pill_factories.pop(stale_id, None)
                 if widget is self.map_badge:
                     self.map_badge = None
                 if widget is self.page_switch_btn:
@@ -759,11 +780,19 @@ class DashboardMainWindow(QMainWindow):
             if isinstance(widget, QWidget):
                 self.add_topbar_extension_widget(widget)
                 self._mounted_plugin_pills[pill.pill_id] = widget
+                self._mounted_plugin_pill_factories[pill.pill_id] = pill.factory
 
         active_tb = {item.item_id: item for item in self.toolbar_registry.all()}
         for stale_id in list(self._mounted_plugin_toolbar_items):
-            if stale_id not in active_tb:
+            active_item = active_tb.get(stale_id)
+            cur_key = (
+                (active_item.factory, active_item.location, active_item.prepend)
+                if active_item is not None
+                else None
+            )
+            if active_item is None or cur_key != self._mounted_plugin_toolbar_keys.get(stale_id):
                 widget = self._mounted_plugin_toolbar_items.pop(stale_id)
+                self._mounted_plugin_toolbar_keys.pop(stale_id, None)
                 if self._top_bar_layout.indexOf(widget) >= 0:
                     self._unmount_topbar_widget(widget)
                 else:
@@ -781,21 +810,38 @@ class DashboardMainWindow(QMainWindow):
                 else:
                     self.add_tabbar_tool_button(widget, prepend=item.prepend)
                 self._mounted_plugin_toolbar_items[item.item_id] = widget
+                self._mounted_plugin_toolbar_keys[item.item_id] = (
+                    item.factory,
+                    item.location,
+                    item.prepend,
+                )
 
         active_widgets = {wspec.type_id: wspec for wspec in self.widget_registry.all()}
         for stale_tid in list(self._mounted_plugin_widget_factories):
-            if stale_tid not in active_widgets:
+            active_wspec = active_widgets.get(stale_tid)
+            if (
+                active_wspec is None
+                or active_wspec.factory
+                is not self._mounted_plugin_widget_factory_refs.get(stale_tid)
+            ):
                 self._mounted_plugin_widget_factories.discard(stale_tid)
+                self._mounted_plugin_widget_factory_refs.pop(stale_tid, None)
                 self.factory_registry.unregister(stale_tid)
         for wspec in self.widget_registry.all():
             if callable(wspec.factory) and not self.factory_registry.has(wspec.type_id):
                 self.factory_registry.register(wspec.type_id, wspec.factory)
                 self._mounted_plugin_widget_factories.add(wspec.type_id)
+                self._mounted_plugin_widget_factory_refs[wspec.type_id] = wspec.factory
 
         active_docks = {dspec.dock_id: dspec for dspec in self.dock_registry.all()}
         for stale_did in list(self._mounted_plugin_docks):
-            if stale_did not in active_docks:
+            active_dspec = active_docks.get(stale_did)
+            if (
+                active_dspec is None
+                or active_dspec.factory is not self._mounted_plugin_dock_factories.get(stale_did)
+            ):
                 self._mounted_plugin_docks.pop(stale_did, None)
+                self._mounted_plugin_dock_factories.pop(stale_did, None)
                 self.dock_host.unregister_dock_widget(stale_did)
         for dspec in self.dock_registry.all():
             if not callable(dspec.factory):
@@ -809,6 +855,7 @@ class DashboardMainWindow(QMainWindow):
             if isinstance(dock_widget, QWidget):
                 self.dock_host.register_dock_widget(dspec.dock_id, dock_widget, visible=False)
                 self._mounted_plugin_docks[dspec.dock_id] = dock_widget
+                self._mounted_plugin_dock_factories[dspec.dock_id] = dspec.factory
 
         menu_changed = False
         if self.menu_registry is not self.plugin_host.menus:

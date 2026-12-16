@@ -687,12 +687,17 @@ def normalize_workspace(
     document: Any,
     *,
     registry: WidgetRegistry | None = None,
+    allow_unknown_types: bool = True,
 ) -> Workspace | None:
     """Decode a stored workspace or return None when absent or invalid."""
     if document is None or not isinstance(document, Mapping):
         return None
     try:
-        return Workspace.from_dict(document, registry=registry)
+        return Workspace.from_dict(
+            document,
+            registry=registry,
+            allow_unknown_types=allow_unknown_types,
+        )
     except ValueError:
         return None
 
@@ -701,6 +706,7 @@ def normalize_presets(
     document: Any,
     *,
     registry: WidgetRegistry | None = None,
+    allow_unknown_types: bool = True,
 ) -> tuple[SessionPreset, ...]:
     """Decode user presets, skipping invalid entries and duplicate IDs."""
     if not isinstance(document, list):
@@ -711,7 +717,11 @@ def normalize_presets(
         if len(result) >= MAX_PRESETS:
             break
         try:
-            preset = SessionPreset.from_dict(item, registry=registry)
+            preset = SessionPreset.from_dict(
+                item,
+                registry=registry,
+                allow_unknown_types=allow_unknown_types,
+            )
         except ValueError:
             continue
         if preset.id in seen_ids:
@@ -724,7 +734,7 @@ def normalize_presets(
 def normalize(
     document,
     *,
-    catalog=(),
+    catalog=None,
     default_hero=(),
     limit=HERO_LIMIT,
     registry: WidgetRegistry | None = None,
@@ -783,7 +793,7 @@ def normalize(
 def load(
     path,
     *,
-    catalog=(),
+    catalog=None,
     default_hero=(),
     limit=HERO_LIMIT,
     registry: WidgetRegistry | None = None,

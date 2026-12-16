@@ -44,6 +44,8 @@ class DbcCanPlugin:
             return
         params = self.protocol.supported_parameters()
         if not params:
+            if hasattr(controller, "unregister_can_protocol_tap"):
+                controller.unregister_can_protocol_tap(DBC_CAN_PLUGIN_ID)
             return
 
         def _decode_live_frame(frame: Any, now: float) -> Any:

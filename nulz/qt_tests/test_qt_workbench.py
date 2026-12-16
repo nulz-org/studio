@@ -2615,6 +2615,150 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 pm_win2.deleteLater()
                 self.app.processEvents()
 
+            # Round-3 Qt regressions:
+            # 1) Live upgrade (v1 -> v2) remounts pills, toolbar items, docks, widget cards, and
+            #    menu handlers; UI-registered plugin widgets survive settings reload.
+            # 2) Failed remove without on_reload_plugins restores the plugin; ui_error is surfaced.
+            live_settings = root / "live_upgrade_env" / "settings.json"
+            live_plugins_dir = live_settings.parent / "plugins"
+            live_plugins_dir.mkdir(parents=True, exist_ok=True)
+            v1_src = root / "acme_live_v1"
+            v2_src = root / "acme_live_v2"
+            for src_dir, ver in ((v1_src, "1.0.0"), (v2_src, "2.0.0")):
+                src_dir.mkdir()
+                (src_dir / "plugin.toml").write_text(
+                    f'[plugin]\nid = "acme.live"\nname = "Live {ver}"\nversion = "{ver}"\n'
+                    'api_version = "1.0"\nentrypoint = "mod:create_plugin"\n'
+                    'capabilities = ["status_pill", "menu", "widget"]\n',
+                    encoding="utf-8",
+                )
+                (src_dir / "mod.py").write_text(
+                    "from PySide6.QtWidgets import QLabel\n"
+                    "from tools.can_dashboard.extensions import (\n"
+                    "    MenuContribution, MenuItemSpec, StatusPillSpec, WidgetTypeSpec,\n"
+                    ")\n"
+                    "from tools.can_dashboard.plugins.api import PluginManifest\n"
+                    "from tools.can_dashboard.qt_ui.card_base import WidgetCardBase\n"
+                    f"VER = {ver!r}\n"
+                    "class _Card(WidgetCardBase):\n"
+                    "    def __init__(self, spec, parent=None):\n"
+                    "        super().__init__(spec, parent)\n"
+                    "        self.plugin_ver = VER\n"
+                    "class _Plugin:\n"
+                    "    manifest = PluginManifest(\n"
+                    "        plugin_id='acme.live', name='Live', version=VER,\n"
+                    "        capabilities=('status_pill', 'menu', 'widget'),\n"
+                    "    )\n"
+                    "    def register_core(self, ctx): pass\n"
+                    "    def register_ui(self, ctx):\n"
+                    "        win = ctx.window\n"
+                    "        ctx.register_status_pill(StatusPillSpec(\n"
+                    "            pill_id='acme.live.pill', label='Live',\n"
+                    "            factory=lambda w, v=VER: QLabel(f'v{v}', w),\n"
+                    "        ))\n"
+                    "        ctx.register_widget(WidgetTypeSpec(\n"
+                    "            type_id='acme.live_card', label='Live Card', default_w=6, default_h=4,\n"
+                    "            factory=lambda spec, parent=None: _Card(spec, parent),\n"
+                    "        ))\n"
+                    "        ctx.register_menu(MenuContribution(\n"
+                    "            menu_id='tools', title='Tools',\n"
+                    "            items=(MenuItemSpec(\n"
+                    "                item_id='acme.live.ping', action_id='acme.live.ping',\n"
+                    "                label=f'Ping {VER}',\n"
+                    "                handler=lambda w=win, v=VER: setattr(w, '_last_live_ping', v),\n"
+                    "            ),),\n"
+                    "        ))\n"
+                    "def create_plugin(): return _Plugin()\n",
+                    encoding="utf-8",
+                )
+
+            from tools.can_dashboard import settings as dash_settings
+            from tools.can_dashboard.workspace import TabSpec, WidgetSpec, Workspace
+
+            ui_ws = Workspace(
+                active_tab_id="tab-live",
+                tabs=(
+                    TabSpec(
+                        id="tab-live",
+                        name="Live Tab",
+                        widgets=(
+                            WidgetSpec(
+                                id="w-live",
+                                type="acme.live_card",
+                                title="Live Card",
+                                ids=("rpm",),
+                                x=0,
+                                y=0,
+                                w=6,
+                                h=4,
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            dash_settings.save(live_settings, dash_settings.Settings(workspace=ui_ws))
+
+            live_win = DashboardMainWindow(_make_plan(live_settings))
+            try:
+                self.app.processEvents()
+                # Workspace with UI-only plugin widget survived load before plugin was installed!
+                self.assertEqual(live_win._workspace.tabs[0].widgets[0].type, "acme.live_card")
+                dlg2 = PluginManagerDialog(
+                    live_win.plugin_host,
+                    plugins_dir=live_win._plugins_dir,
+                    plugin_dirs=live_win._plugin_dirs,
+                    disabled_plugins=live_win.controller.settings.disabled_plugins,
+                    on_disabled_changed=lambda ids: live_win.controller.store_settings(
+                        disabled_plugins=ids
+                    ),
+                    on_reload_plugins=live_win._reload_plugins_live,
+                    parent=live_win,
+                )
+                try:
+                    ok1, _ = dlg2.install_from_path(v1_src)
+                    self.assertTrue(ok1)
+                    self.app.processEvents()
+                    self.assertEqual(live_win._mounted_plugin_pills["acme.live.pill"].text(), "v1.0.0")
+                    live_win._menu_actions["acme.live.ping"].trigger()
+                    self.assertEqual(getattr(live_win, "_last_live_ping", None), "1.0.0")
+                    card_v1 = live_win.workspace_area.canvas._cards["w-live"]
+                    self.assertEqual(getattr(card_v1, "plugin_ver", None), "1.0.0")
+
+                    # Live overwrite upgrade v1 -> v2 must remount pill, menu handler, and card.
+                    ok2, _ = dlg2.install_from_path(v2_src, overwrite=True)
+                    self.assertTrue(ok2)
+                    self.app.processEvents()
+                    self.assertEqual(live_win._mounted_plugin_pills["acme.live.pill"].text(), "v2.0.0")
+                    live_win._menu_actions["acme.live.ping"].trigger()
+                    self.assertEqual(getattr(live_win, "_last_live_ping", None), "2.0.0")
+                    card_v2 = live_win.workspace_area.canvas._cards["w-live"]
+                    self.assertEqual(getattr(card_v2, "plugin_ver", None), "2.0.0")
+
+                    # Failed remove without on_reload_plugins restores the plugin via fallback load_core.
+                    dlg_no_cb = PluginManagerDialog(
+                        live_win.plugin_host,
+                        plugins_dir=live_win._plugins_dir,
+                        plugin_dirs=live_win._plugin_dirs,
+                        parent=live_win,
+                    )
+                    try:
+                        from unittest import mock as _mock
+
+                        with _mock.patch(
+                            "tools.can_dashboard.qt_ui.dialogs.plugins_dialog.uninstall_plugin_package",
+                            side_effect=PermissionError("busy"),
+                        ):
+                            self.assertFalse(dlg_no_cb.remove_plugin("acme.live"))
+                        self.assertEqual(live_win.plugin_host.status("acme.live").state, "loaded")
+                    finally:
+                        dlg_no_cb.deleteLater()
+                finally:
+                    dlg2.deleteLater()
+            finally:
+                live_win.shutdown()
+                live_win.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
