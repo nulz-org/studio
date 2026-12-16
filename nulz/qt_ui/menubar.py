@@ -364,6 +364,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         )
         else ""
     )
+    flashing = bool(getattr(window, "_flashing_active", False))
     sig = (
         in_replay,
         recording,
@@ -384,6 +385,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         window.controller.settings.unit_system,
         rom_sig,
         avail_ver,
+        flashing,
     )
     if not force and getattr(window, "_last_menu_sync_sig", None) == sig:
         return
@@ -414,22 +416,26 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
     _set_en("file.presets", True)
 
     _set_txt("conn.connect", "Disconnect" if connected else "Connect")
-    _set_en("conn.connect", not in_replay)
+    _set_en("conn.connect", not in_replay and not flashing)
     _set_txt("conn.stream", "Stop Stream" if streaming else "Start Stream")
-    _set_en("conn.stream", not in_replay and connected and window._ack)
+    _set_en("conn.stream", not in_replay and not flashing and connected and window._ack)
     _set_chk("conn.iface.usbbus1", window._channel == "PCAN_USBBUS1")
-    _set_en("conn.iface.usbbus1", not in_replay and not window._demo)
+    _set_en("conn.iface.usbbus1", not in_replay and not flashing and not window._demo)
     _set_chk("conn.iface.usbbus2", window._channel == "PCAN_USBBUS2")
-    _set_en("conn.iface.usbbus2", not in_replay and not window._demo)
+    _set_en("conn.iface.usbbus2", not in_replay and not flashing and not window._demo)
     _set_chk("conn.ack", window._ack)
-    _set_en("conn.ack", not in_replay and not window._demo)
+    _set_en("conn.ack", not in_replay and not flashing and not window._demo)
     _set_chk("conn.demo", window._demo)
     _set_chk("conn.auto", autostart)
 
     _set_txt("rec.toggle", "Stop Recording" if recording else "Start Recording")
-    _set_en("rec.toggle", not in_replay)
-    _set_en("rec.csv", not in_replay and not recording)
-    _set_en("rec.mark", recording and not in_replay)
+    _set_en("rec.toggle", not in_replay and not flashing)
+    _set_en("rec.csv", not in_replay and not flashing and not recording)
+    _set_en("rec.mark", recording and not in_replay and not flashing)
+    _set_en("tools.flasher", not flashing)
+    _set_en("tools.dtc_manager", not flashing)
+    _set_en("tools.ecu_tools", not flashing)
+    _set_en("tools.plugins", not flashing)
     _set_chk("rec.trc", window.controller.settings.record_trc)
     _set_txt("rec.replay", "Switch to Live Mode" if in_replay else "Switch to Replay Mode")
     _set_txt("rec.play", "Pause Playback (Space)" if playing else "Play Playback (Space)")

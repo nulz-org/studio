@@ -35,7 +35,9 @@ class SimulatedFlashProvider:
         self.ecu_id = ecu_id
         self.rom_id = rom_id
         self.mcu = mcu
-        self.block_size = max(1, int(block_size))
+        if int(block_size) <= 0:
+            raise ValueError(f"block_size must be positive, got {block_size}")
+        self.block_size = int(block_size)
         self.chunk_size = max(1, int(chunk_size))
         self.battery_voltage = battery_voltage
         self.write_hardware_qualified = bool(write_hardware_qualified)
@@ -112,31 +114,43 @@ class SimulatedFlashProvider:
                 ok=False,
                 detail=f"image size {len(image)} does not match simulated flash size {len(self._memory)}",
             )
-        self.write_calls += 1
         block_list = tuple(sorted({int(b) for b in blocks}))
+        if not block_list:
+            return FlashResult(ok=False, detail="write_blocks rejected: block list is empty")
+        if any(b < 0 for b in block_list):
+            return FlashResult(ok=False, detail=f"write_blocks rejected: negative block index in {block_list!r}")
+        self.write_calls += 1
         total = len(image)
         written_bytes = 0
         written_blocks: list[int] = []
-        for idx, blk in enumerate(block_list):
-            start = blk * self.block_size
-            end = min(total, start + self.block_size)
-            if start >= total:
-                continue
-            if self.fail_write_after_blocks is not None and idx >= self.fail_write_after_blocks:
-                # Simulate interrupted erase/write leaving ECU corrupted until recovery.
-                self._memory[start:end] = b"\xff" * (end - start)
+        modified = False
+        try:
+            for idx, blk in enumerate(block_list):
+                start = blk * self.block_size
+                end = min(total, start + self.block_size)
+                if start >= total:
+                    continue
+                if self.fail_write_after_blocks is not None and idx >= self.fail_write_after_blocks:
+                    # Simulate interrupted erase/write leaving ECU corrupted until recovery.
+                    self._memory[start:end] = b"\xff" * (end - start)
+                    self.corrupted = True
+                    self.last_written_blocks = tuple(written_blocks)
+                    return FlashResult(
+                        ok=False,
+                        bytes_transferred=written_bytes,
+                        detail=f"simulated write fault at block {blk} (ECU flash corrupted; recovery required)",
+                    )
+                self._memory[start:end] = image[start:end]
+                modified = True
+                written_bytes += end - start
+                written_blocks.append(blk)
+                if on_progress is not None:
+                    on_progress(end, total)
+        except BaseException:
+            if modified:
                 self.corrupted = True
                 self.last_written_blocks = tuple(written_blocks)
-                return FlashResult(
-                    ok=False,
-                    bytes_transferred=written_bytes,
-                    detail=f"simulated write fault at block {blk} (ECU flash corrupted; recovery required)",
-                )
-            self._memory[start:end] = image[start:end]
-            written_bytes += end - start
-            written_blocks.append(blk)
-            if on_progress is not None:
-                on_progress(end, total)
+            raise
         self.corrupted = False
         self.last_written_blocks = tuple(written_blocks)
         return FlashResult(
@@ -193,9 +207,19 @@ class SimulatedFlashProvider:
             detail="Simulated full ECU recovery complete.",
         )
 
-    def verify_rom(self, connection: Any, image: bytes) -> FlashResult:
+    def verify_rom(
+        self,
+        connection: Any,
+        image: bytes,
+        *,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> FlashResult:
         if self.fail_verify:
             return FlashResult(ok=False, detail="simulated verification failure")
+        total = len(self._memory)
+        if on_progress is not None:
+            for off in range(0, total, self.chunk_size):
+                on_progress(min(total, off + self.chunk_size), total)
         ecu_sha = hashlib.sha256(self._memory).hexdigest()
         img_sha = hashlib.sha256(image).hexdigest()
         if bytes(self._memory) == bytes(image):

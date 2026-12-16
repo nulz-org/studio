@@ -2677,7 +2677,7 @@ class DashboardMainWindow(QMainWindow):
         a failed installer launch never destroys unsaved work or weakens close guards.
         """
         self._pending_discard_workspace = False
-        if self.closed:
+        if self.closed or self._flashing_active:
             return False
         for guard in tuple(self._close_guards):
             if not guard():
@@ -3052,7 +3052,26 @@ class DashboardMainWindow(QMainWindow):
         self._sync_workspace_ui()
 
     def _set_flashing_active(self, active: bool) -> None:
-        self._flashing_active = bool(active)
+        new_val = bool(active)
+        if self._flashing_active == new_val:
+            return
+        self._flashing_active = new_val
+        self._sync_menu_states(force=True)
+
+    def _flash_bus_conflict_reason(self) -> str:
+        safety = self.install_safety_state()
+        reasons: list[str] = []
+        if safety.live_connected:
+            reasons.append("active live CAN/diagnostic connection")
+        if safety.recording:
+            reasons.append("active telemetry recording")
+        return ", ".join(reasons)
+
+    def _disconnect_live_bus_for_flashing(self) -> None:
+        self.controller.stop_all_protocol_sessions()
+        if self.controller.source_is_active() or self.controller.recorder is not None:
+            self.controller.stop_source()
+        self._sync_menu_states(force=True)
 
     def open_flash_dialog(self) -> None:
         from tools.can_dashboard.qt_ui.dialogs.flash_dialog import FlashDialog
@@ -3062,10 +3081,33 @@ class DashboardMainWindow(QMainWindow):
         active_bytes: bytes | None = None
         active_def = None
         active_label = ""
+        active_dirty = False
+        active_mirror_mismatches = 0
         if rom_session is not None:
-            active_bytes = bytes(rom_session.image)
+            active_bytes = bytes(rom_session.working)
             active_def = rom_session.definition
-            active_label = f"{rom_session.definition.rom_id.xmlid} (active editor ROM)"
+            active_dirty = bool(rom_session.is_dirty)
+            active_mirror_mismatches = len(rom_session.check_mirror_parity(source="current"))
+            dirty_suffix = " (unsaved edits)" if active_dirty else ""
+            active_label = f"{rom_session.definition.rom_id.xmlid} (active editor ROM{dirty_suffix})"
+
+        def _resolve_rom_def(data: bytes):
+            rp = getattr(self, "rom_plugin", None)
+            pack = getattr(rp, "pack", None)
+            if pack is not None:
+                return pack.match_image(data)
+            return None
+
+        def _on_rom_read(_data: bytes, saved_path: Path | None) -> None:
+            if saved_path is None:
+                return
+            rp = getattr(self, "rom_plugin", None)
+            if rp is not None and getattr(rp, "pack", None) is not None:
+                try:
+                    rp.open_rom(saved_path, persist=False, reveal_dock=True, interactive=False)
+                except Exception:
+                    pass
+
         default_backup_dir = (
             (Path(self.controller.settings_path).parent / "flash_backups")
             if self.controller.settings_path is not None
@@ -3074,11 +3116,22 @@ class DashboardMainWindow(QMainWindow):
         dlg = FlashDialog(
             self.plugin_host.flash_providers,
             checksum_registry=self.plugin_host.checksums,
+            transport_registry=self.plugin_host.transports,
+            default_transport_provider=self._transport_provider,
+            default_channel=self._channel,
+            default_interface=self._transport_interface,
+            default_bitrate=self._bitrate,
             active_rom_bytes=active_bytes,
             active_rom_definition=active_def,
             active_rom_label=active_label,
+            active_rom_dirty=active_dirty,
+            active_rom_mirror_mismatches=active_mirror_mismatches,
+            rom_definition_resolver=_resolve_rom_def,
+            live_bus_conflict_provider=self._flash_bus_conflict_reason,
+            on_disconnect_live_bus=self._disconnect_live_bus_for_flashing,
             backup_dir=default_backup_dir,
             on_flashing_active_changed=self._set_flashing_active,
+            on_rom_read=_on_rom_read,
             get_dir=self.dialog_dir,
             remember_dir=self.remember_dialog_dir,
             parent=self,
@@ -3086,7 +3139,8 @@ class DashboardMainWindow(QMainWindow):
         try:
             dlg.exec()
         finally:
-            self._set_flashing_active(False)
+            if not dlg.is_operation_active:
+                self._set_flashing_active(False)
             dlg.deleteLater()
 
     def open_plugins_dialog(self) -> None:

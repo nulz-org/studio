@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
+import threading
+import time
 from typing import Any, Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -29,6 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from tools.can_dashboard.flashing import (
+    FlashCompareReport,
     FlashOperation,
     FlashPolicy,
     FlashPreflightReport,
@@ -37,11 +42,25 @@ from tools.can_dashboard.flashing import (
     FlashState,
     FlashStateMachine,
     FlashWriteMode,
+    is_point_of_no_return_state,
     provider_capabilities,
 )
-from tools.can_dashboard.plugins.api import FlashProvider, FlashRegistry
+from tools.can_dashboard.plugins.api import FlashProvider, FlashRegistry, TransportRegistry
 from tools.can_dashboard.rom.checksums import ChecksumRegistry
 from tools.can_dashboard.rom.defs import RomDefinition
+from tools.can_dashboard.rom.engine import MAX_ROM_IMAGE_BYTES, safe_read_file_bytes
+from tools.can_dashboard.transport.base import TransportConfig
+
+_UNSET: Any = object()
+
+
+class _FlashWorkerSignals(QObject):
+    """Unparented signal bridge carrying background worker updates safely to the Qt GUI thread."""
+
+    state_changed = Signal(str, bool)
+    progress = Signal(object)
+    preflight_finished = Signal(int, object)
+    op_finished = Signal(int, object)
 
 
 class FlashDialog(QDialog):
@@ -52,10 +71,20 @@ class FlashDialog(QDialog):
         flash_registry: FlashRegistry,
         *,
         checksum_registry: ChecksumRegistry | None = None,
+        transport_registry: TransportRegistry | None = None,
         connection_factory: Callable[[FlashProvider], Any] | None = None,
+        default_transport_provider: str = "",
+        default_channel: str = "",
+        default_interface: str = "",
+        default_bitrate: int = 500_000,
         active_rom_bytes: bytes | None = None,
         active_rom_definition: RomDefinition | None = None,
         active_rom_label: str = "",
+        active_rom_dirty: bool = False,
+        active_rom_mirror_mismatches: int = 0,
+        rom_definition_resolver: Callable[[bytes], RomDefinition | None] | None = None,
+        live_bus_conflict_provider: Callable[[], str] | None = None,
+        on_disconnect_live_bus: Callable[[], None] | None = None,
         backup_dir: Path | str | None = None,
         on_flashing_active_changed: Callable[[bool], None] | None = None,
         on_rom_read: Callable[[bytes, Path | None], None] | None = None,
@@ -65,7 +94,15 @@ class FlashDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self._registry = flash_registry
+        self._transport_registry = transport_registry
         self._connection_factory = connection_factory
+        self._default_transport_provider = default_transport_provider.strip()
+        self._default_channel = default_channel.strip()
+        self._default_interface = default_interface.strip()
+        self._default_bitrate = int(default_bitrate) if default_bitrate else 500_000
+        self._rom_definition_resolver = rom_definition_resolver
+        self._live_bus_conflict_provider = live_bus_conflict_provider
+        self._on_disconnect_live_bus = on_disconnect_live_bus
         self._on_flashing_active_changed = on_flashing_active_changed
         self._on_rom_read = on_rom_read
         self._get_dir = get_dir
@@ -74,24 +111,73 @@ class FlashDialog(QDialog):
         self._target_image: bytes = bytes(active_rom_bytes) if active_rom_bytes else b""
         self._rom_definition: RomDefinition | None = active_rom_definition
         self._target_label: str = active_rom_label
+        self._target_dirty: bool = bool(active_rom_dirty)
+        self._target_mirror_mismatches: int = int(active_rom_mirror_mismatches)
+        if self._target_image and self._rom_definition is None and self._rom_definition_resolver is not None:
+            try:
+                self._rom_definition = self._rom_definition_resolver(self._target_image)
+            except Exception:
+                self._rom_definition = None
+
         self._last_backup_path: Path | None = None
         self._last_backup_bytes: bytes | None = None
+        self._last_backup_definition: RomDefinition | None = None
         self._last_read_bytes: bytes | None = None
+        self._last_read_path: Path | None = None
         self._last_preflight: FlashPreflightReport | None = None
+        self._last_outcome: FlashSessionOutcome | None = None
         self._checksum_verifier: Callable[[bytes], Any] | None = None
+
+        self._closed = False
+        self._operation_active = False
+        self._current_state: FlashState = "idle"
+        self._op_seq = 0
+        self._worker_thread: threading.Thread | None = None
+        self._pending_op_seq: int | None = None
+        self._pending_result: Any = None
+        self._pending_done = False
+
+        self._signals = _FlashWorkerSignals()
+        self._signals.state_changed.connect(
+            self._handle_state_changed, Qt.ConnectionType.QueuedConnection
+        )
+        self._signals.progress.connect(
+            self._handle_progress, Qt.ConnectionType.QueuedConnection
+        )
+        self._signals.preflight_finished.connect(
+            self._handle_preflight_finished, Qt.ConnectionType.QueuedConnection
+        )
+        self._signals.op_finished.connect(
+            self._handle_op_finished, Qt.ConnectionType.QueuedConnection
+        )
 
         self._machine = FlashStateMachine(
             checksum_registry=checksum_registry,
-            on_state_change=self._on_machine_state_change,
+            on_state_change=self._on_machine_state_change_threadsafe,
         )
 
         self.setWindowTitle("ECU Flasher (Fail-Closed)")
-        self.resize(840, 660)
+        self.resize(900, 740)
 
         root = QVBoxLayout(self)
         root.setSpacing(10)
 
-        # 1. Provider & ROM image selection
+        # 0. Live bus conflict banner (hidden unless a conflict exists)
+        self._bus_banner = QWidget(self)
+        bus_row = QHBoxLayout(self._bus_banner)
+        bus_row.setContentsMargins(6, 4, 6, 4)
+        self.bus_conflict_label = QLabel("", self._bus_banner)
+        self.bus_conflict_label.setWordWrap(True)
+        self.disconnect_bus_btn = QPushButton(
+            "Disconnect Live Telemetry & Stop Recording", self._bus_banner
+        )
+        self.disconnect_bus_btn.clicked.connect(self._on_disconnect_bus_clicked)
+        bus_row.addWidget(self.bus_conflict_label, 1)
+        bus_row.addWidget(self.disconnect_bus_btn)
+        self._bus_banner.setVisible(False)
+        root.addWidget(self._bus_banner)
+
+        # 1. Provider, transport & ROM image selection
         top_box = QGroupBox("Target & Flasher Backend", self)
         top_form = QFormLayout(top_box)
 
@@ -103,6 +189,17 @@ class FlashDialog(QDialog):
         self.provider_info_label.setWordWrap(True)
         top_form.addRow("Capabilities:", self.provider_info_label)
 
+        tr_row = QHBoxLayout()
+        self.transport_combo = QComboBox(top_box)
+        self.transport_combo.currentIndexChanged.connect(self._on_config_changed)
+        self.channel_edit = QLineEdit(top_box)
+        self.channel_edit.setText(self._default_channel)
+        self.channel_edit.setPlaceholderText("Adapter channel / serial port (e.g. PCAN_USBBUS1)")
+        self.channel_edit.textChanged.connect(self._on_config_changed)
+        tr_row.addWidget(self.transport_combo, 1)
+        tr_row.addWidget(self.channel_edit, 1)
+        top_form.addRow("Transport / Channel:", tr_row)
+
         img_row = QHBoxLayout()
         self.image_path_edit = QLineEdit(top_box)
         self.image_path_edit.setReadOnly(True)
@@ -113,10 +210,15 @@ class FlashDialog(QDialog):
         img_row.addWidget(self.browse_image_btn)
         top_form.addRow("Target Image:", img_row)
 
+        self.rom_status_label = QLabel("", top_box)
+        self.rom_status_label.setWordWrap(True)
+        top_form.addRow("Image Metadata:", self.rom_status_label)
+
         bkp_row = QHBoxLayout()
         self.backup_dir_edit = QLineEdit(top_box)
         self.backup_dir_edit.setText(str(Path(backup_dir)) if backup_dir is not None else "")
         self.backup_dir_edit.setPlaceholderText("Directory for mandatory automatic readback backups")
+        self.backup_dir_edit.textChanged.connect(self._on_config_changed)
         self.browse_backup_btn = QPushButton("Browse...", top_box)
         self.browse_backup_btn.clicked.connect(self._on_browse_backup_dir)
         bkp_row.addWidget(self.backup_dir_edit, 1)
@@ -139,10 +241,21 @@ class FlashDialog(QDialog):
         self.write_mode_combo = QComboBox(safety_box)
         self.write_mode_combo.addItem("Block Write (Changed Blocks)", "block")
         self.write_mode_combo.addItem("Full Write (All Blocks)", "full")
+        self.preflight_op_combo = QComboBox(safety_box)
+        self.preflight_op_combo.addItem("Preflight: Write", "write")
+        self.preflight_op_combo.addItem("Preflight: Recovery", "recovery")
+
+        self.read_only_checkbox.toggled.connect(self._on_config_changed)
+        self.dry_run_checkbox.toggled.connect(self._on_config_changed)
+        self.auto_backup_checkbox.toggled.connect(self._on_config_changed)
+        self.write_mode_combo.currentIndexChanged.connect(self._on_config_changed)
+        self.preflight_op_combo.currentIndexChanged.connect(self._on_config_changed)
+
         toggles_row.addWidget(self.read_only_checkbox)
         toggles_row.addWidget(self.dry_run_checkbox)
         toggles_row.addWidget(self.auto_backup_checkbox)
         toggles_row.addWidget(self.write_mode_combo)
+        toggles_row.addWidget(self.preflight_op_combo)
         safety_layout.addLayout(toggles_row)
 
         confirm_row = QHBoxLayout()
@@ -180,16 +293,37 @@ class FlashDialog(QDialog):
         self.compare_btn = QPushButton("Compare ECU", self)
         self.write_btn = QPushButton("Write ROM", self)
         self.recover_btn = QPushButton("Recover ECU", self)
+        self.open_readback_btn = QPushButton("Open Readback...", self)
+        self.open_readback_btn.setEnabled(False)
         self.abort_btn = QPushButton("Abort", self)
         self.abort_btn.setEnabled(False)
         self.close_btn = QPushButton("Close", self)
 
-        self.preflight_btn.clicked.connect(lambda: self.run_preflight("write"))
+        # Disable autoDefault on every button so Return inside QLineEdit never triggers an action.
+        for btn in (
+            self.disconnect_bus_btn,
+            self.browse_image_btn,
+            self.browse_backup_btn,
+            self.preflight_btn,
+            self.read_btn,
+            self.verify_btn,
+            self.compare_btn,
+            self.write_btn,
+            self.recover_btn,
+            self.open_readback_btn,
+            self.abort_btn,
+            self.close_btn,
+        ):
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
+
+        self.preflight_btn.clicked.connect(self._on_preflight_clicked)
         self.read_btn.clicked.connect(self._on_read_clicked)
-        self.verify_btn.clicked.connect(lambda: self.run_verify())
-        self.compare_btn.clicked.connect(lambda: self.run_compare())
-        self.write_btn.clicked.connect(lambda: self.run_write())
+        self.verify_btn.clicked.connect(self._on_verify_clicked)
+        self.compare_btn.clicked.connect(self._on_compare_clicked)
+        self.write_btn.clicked.connect(self._on_write_clicked)
         self.recover_btn.clicked.connect(self._on_recover_clicked)
+        self.open_readback_btn.clicked.connect(self._on_open_readback_clicked)
         self.abort_btn.clicked.connect(self.request_abort)
         self.close_btn.clicked.connect(self.accept)
 
@@ -200,6 +334,7 @@ class FlashDialog(QDialog):
             self.compare_btn,
             self.write_btn,
             self.recover_btn,
+            self.open_readback_btn,
             self.abort_btn,
         ):
             btn_row.addWidget(btn)
@@ -219,17 +354,21 @@ class FlashDialog(QDialog):
 
         self.log_box = QPlainTextEdit(self)
         self.log_box.setReadOnly(True)
-        self.log_box.setMaximumHeight(130)
+        self.log_box.setMaximumHeight(140)
         root.addWidget(self.log_box)
 
+        self._refresh_target_display()
         self.refresh_providers()
-        if self._target_image:
-            lbl = self._target_label or f"Active ROM ({len(self._target_image)} bytes)"
-            self.image_path_edit.setText(lbl)
+        self._refresh_bus_conflict_banner()
+        self._sync_controls()
 
     @property
     def state_machine(self) -> FlashStateMachine:
         return self._machine
+
+    @property
+    def is_operation_active(self) -> bool:
+        return self._operation_active or self._machine.is_active
 
     @property
     def last_backup_path(self) -> Path | None:
@@ -239,8 +378,115 @@ class FlashDialog(QDialog):
     def last_read_bytes(self) -> bytes | None:
         return self._last_read_bytes
 
+    @property
+    def last_read_path(self) -> Path | None:
+        return self._last_read_path
+
     def set_checksum_verifier(self, verifier: Callable[[bytes], Any] | None) -> None:
         self._checksum_verifier = verifier
+        self._invalidate_confirmation_and_preflight(clear_token=False)
+
+    def _invalidate_confirmation_and_preflight(self, *, clear_token: bool = True) -> None:
+        self._last_preflight = None
+        self.preflight_table.setRowCount(0)
+        self.confirm_checkbox.setChecked(False)
+        if clear_token:
+            self.confirm_token_edit.clear()
+        self.confirm_token_edit.setPlaceholderText("Confirmation token (shown by Preflight)")
+
+    def _on_config_changed(self, *_args: Any) -> None:
+        self._invalidate_confirmation_and_preflight(clear_token=True)
+        self._sync_controls()
+
+    def _refresh_target_display(self) -> None:
+        if not self._target_image:
+            self.image_path_edit.clear()
+            self.image_path_edit.setToolTip("")
+            self.rom_status_label.setText("No ROM image selected.")
+            return
+        sha8 = hashlib.sha256(self._target_image).hexdigest()[:8].upper()
+        lbl = self._target_label or f"ROM ({len(self._target_image)} bytes)"
+        self.image_path_edit.setText(f"{lbl} [sha256={sha8}]")
+        self.image_path_edit.setToolTip(f"{lbl} ({len(self._target_image)} bytes, sha256={sha8})")
+        parts: list[str] = [f"Size: {len(self._target_image)} B", f"SHA-256: {sha8}"]
+        if self._rom_definition is not None:
+            parts.append(f"Definition: {self._rom_definition.rom_id.xmlid}")
+        else:
+            parts.append("Definition: unmatched (checksum/ID gates will fail-closed unless resolved)")
+        if self._target_dirty:
+            parts.append("WARNING: unsaved editor edits (save/export to recalculate checksums)")
+        if self._target_mirror_mismatches > 0:
+            parts.append(
+                f"WARNING: {self._target_mirror_mismatches} mirrored copy mismatch(es) in editor ROM"
+            )
+        self.rom_status_label.setText(" | ".join(parts))
+
+    def _bus_conflict_reason(self, prov: FlashProvider | None = None) -> str:
+        if self._live_bus_conflict_provider is None:
+            return ""
+        eff_prov = prov if prov is not None else self.selected_provider()
+        if eff_prov is not None:
+            caps = provider_capabilities(eff_prov)
+            if caps.supported_transports == ("simulated",):
+                return ""
+        try:
+            return str(self._live_bus_conflict_provider() or "").strip()
+        except Exception:
+            return ""
+
+    def _refresh_bus_conflict_banner(self) -> None:
+        reason = self._bus_conflict_reason()
+        has_conflict = bool(reason)
+        self._bus_banner.setVisible(has_conflict)
+        if has_conflict:
+            self.bus_conflict_label.setText(
+                f"Live CAN bus conflict: {reason}. Disconnect live telemetry and stop recording before flashing."
+            )
+            self.disconnect_bus_btn.setVisible(self._on_disconnect_live_bus is not None)
+        else:
+            self.bus_conflict_label.clear()
+
+    def _on_disconnect_bus_clicked(self) -> None:
+        if self._on_disconnect_live_bus is not None:
+            try:
+                self._on_disconnect_live_bus()
+            except Exception as exc:
+                self._append_log(f"Failed to disconnect live telemetry: {exc}")
+        self._refresh_bus_conflict_banner()
+        self._sync_controls()
+
+    def _refresh_transport_combo(self, prov: FlashProvider | None) -> None:
+        prev_tid = str(self.transport_combo.currentData() or "")
+        self.transport_combo.blockSignals(True)
+        self.transport_combo.clear()
+        if prov is None:
+            self.transport_combo.addItem("(No provider)", "")
+        elif self._connection_factory is not None:
+            self.transport_combo.addItem("Custom connection factory", "__custom__")
+        else:
+            caps = provider_capabilities(prov)
+            if caps.supported_transports == ("simulated",):
+                self.transport_combo.addItem("In-memory simulator", "simulated")
+            elif self._transport_registry is not None:
+                allowed = set(caps.supported_transports)
+                for tp in self._transport_registry.providers():
+                    if allowed and tp.provider_id not in allowed:
+                        continue
+                    self.transport_combo.addItem(
+                        f"{tp.display_name} ({tp.provider_id})",
+                        tp.provider_id,
+                    )
+                if self.transport_combo.count() == 0:
+                    self.transport_combo.addItem("(No compatible transport plugin)", "")
+            else:
+                self.transport_combo.addItem("(No transport configured)", "")
+        preferred = prev_tid or self._default_transport_provider
+        if preferred:
+            for idx in range(self.transport_combo.count()):
+                if str(self.transport_combo.itemData(idx) or "") == preferred:
+                    self.transport_combo.setCurrentIndex(idx)
+                    break
+        self.transport_combo.blockSignals(False)
 
     def refresh_providers(self) -> None:
         current = self.selected_provider()
@@ -274,8 +520,12 @@ class FlashDialog(QDialog):
 
     def _on_provider_changed(self) -> None:
         prov = self.selected_provider()
+        self._invalidate_confirmation_and_preflight(clear_token=True)
+        self._refresh_transport_combo(prov)
+        self._refresh_bus_conflict_banner()
         if prov is None:
             self.provider_info_label.setText("No FlashProvider plugins registered.")
+            self._sync_controls()
             return
         caps = provider_capabilities(prov)
         qual = "Bench-Qualified RW" if caps.write_hardware_qualified else "Read-Only / Unqualified RW"
@@ -283,21 +533,36 @@ class FlashDialog(QDialog):
         trans = ", ".join(caps.supported_transports) or "custom"
         self.provider_info_label.setText(
             f"{qual} | ECUs: {ecus} | Transports: {trans} | Block: 0x{caps.block_size:X}"
-            + (f" — {caps.notes}" if caps.notes else "")
+            + (f" - {caps.notes}" if caps.notes else "")
         )
+        self._sync_controls()
 
     def set_target_image(
         self,
         image: bytes | bytearray,
         *,
-        rom_definition: RomDefinition | None = None,
+        rom_definition: RomDefinition | None | Any = _UNSET,
         label: str = "",
+        dirty: bool = False,
+        mirror_mismatches: int = 0,
     ) -> None:
         self._target_image = bytes(image)
-        if rom_definition is not None:
+        if rom_definition is _UNSET or rom_definition is None:
+            resolved: RomDefinition | None = None
+            if self._target_image and self._rom_definition_resolver is not None:
+                try:
+                    resolved = self._rom_definition_resolver(self._target_image)
+                except Exception:
+                    resolved = None
+            self._rom_definition = resolved
+        else:
             self._rom_definition = rom_definition
         self._target_label = label or f"ROM ({len(self._target_image)} bytes)"
-        self.image_path_edit.setText(self._target_label)
+        self._target_dirty = bool(dirty)
+        self._target_mirror_mismatches = int(mirror_mismatches)
+        self._refresh_target_display()
+        self._invalidate_confirmation_and_preflight(clear_token=True)
+        self._sync_controls()
 
     def current_policy(self) -> FlashPolicy:
         bdir_text = self.backup_dir_edit.text().strip()
@@ -314,30 +579,121 @@ class FlashDialog(QDialog):
             backup_dir=bdir,
         )
 
-    def _append_log(self, text: str) -> None:
-        self.log_box.appendPlainText(text)
+    def _sync_controls(self) -> None:
+        active = self.is_operation_active
+        ponr = is_point_of_no_return_state(self._current_state)
+        prov = self.selected_provider()
+        caps = provider_capabilities(prov) if prov is not None else None
+        has_img = bool(self._target_image)
+        has_conflict = bool(self._bus_conflict_reason(prov))
+        can_run = (not active) and (prov is not None) and (not has_conflict)
 
-    def _on_machine_state_change(self, state: FlashState, active: bool) -> None:
-        self.state_label.setText(f"State: {state.upper()}")
-        self.abort_btn.setEnabled(active)
+        for widget in (
+            self.provider_combo,
+            self.transport_combo,
+            self.channel_edit,
+            self.browse_image_btn,
+            self.backup_dir_edit,
+            self.browse_backup_btn,
+            self.read_only_checkbox,
+            self.dry_run_checkbox,
+            self.auto_backup_checkbox,
+            self.write_mode_combo,
+            self.preflight_op_combo,
+            self.confirm_checkbox,
+            self.confirm_token_edit,
+        ):
+            widget.setEnabled(not active)
+
+        self.disconnect_bus_btn.setEnabled(not active)
+        self.preflight_btn.setEnabled(can_run)
+        self.read_btn.setEnabled(can_run and bool(caps and caps.supports_read))
+        self.verify_btn.setEnabled(can_run and has_img and bool(caps and caps.supports_verify))
+        self.compare_btn.setEnabled(can_run and has_img and bool(caps and caps.supports_read))
+        self.write_btn.setEnabled(can_run and has_img and bool(caps and caps.supports_write))
+        self.recover_btn.setEnabled(can_run and bool(caps and caps.supports_recovery))
+        self.open_readback_btn.setEnabled(
+            (not active)
+            and (self._on_rom_read is not None)
+            and (self._last_read_bytes is not None)
+        )
+        # Abort is enabled during active pre-erase/read/backup/verify phases, and locked once
+        # real erasing/writing/recovering has started to avoid bricking the ECU.
+        self.abort_btn.setEnabled(active and not ponr)
+        if active and ponr:
+            self.abort_btn.setToolTip(
+                "Abort locked during active flash erase/write to prevent corrupting the ECU."
+            )
+        else:
+            self.abort_btn.setToolTip("Cancel the current operation at the next safe checkpoint.")
         self.close_btn.setEnabled(not active)
-        if self._on_flashing_active_changed is not None:
-            self._on_flashing_active_changed(active)
 
-    def _on_progress(self, prog: FlashProgress) -> None:
+    def _append_log(self, text: str) -> None:
+        if not self._closed:
+            self.log_box.appendPlainText(text)
+
+    def _on_machine_state_change_threadsafe(self, state: FlashState, active: bool) -> None:
+        if not self._closed:
+            self._signals.state_changed.emit(state, bool(active))
+
+    def _on_progress_threadsafe(self, prog: FlashProgress) -> None:
+        if not self._closed:
+            self._signals.progress.emit(prog)
+
+    def _handle_state_changed(self, state: str, active: bool) -> None:
+        if self._closed:
+            return
+        self._current_state = state  # type: ignore[assignment]
+        self.state_label.setText(f"State: {state.upper()}")
+        eff_active = bool(active) or self._operation_active
+        if self._on_flashing_active_changed is not None:
+            self._on_flashing_active_changed(eff_active)
+        self._sync_controls()
+
+    def _handle_progress(self, prog: FlashProgress) -> None:
+        if self._closed:
+            return
+        self._current_state = prog.state
         self.state_label.setText(f"State: {prog.state.upper()}")
         if prog.bytes_total > 0:
             self.progress_bar.setValue(int(round(prog.fraction * 100.0)))
         if prog.message:
             self._append_log(prog.message)
+        self._sync_controls()
 
-    def _open_connection(self, provider: FlashProvider) -> Any:
+    def _open_connection(self, provider: FlashProvider) -> tuple[Any, bool]:
+        """Open a transport connection for ``provider`` returning ``(conn, owns_conn)``."""
         if self._connection_factory is not None:
-            return self._connection_factory(provider)
-        return None
+            return self._connection_factory(provider), True
+        caps = provider_capabilities(provider)
+        if caps.supported_transports == ("simulated",):
+            return None, False
+        tid = str(self.transport_combo.currentData() or "").strip()
+        if not tid or self._transport_registry is None:
+            raise RuntimeError(
+                f"No compatible transport selected for {provider.provider_id!r}; "
+                f"supported transports: {', '.join(caps.supported_transports) or 'none'}."
+            )
+        channel = self.channel_edit.text().strip() or self._default_channel
+        if not channel:
+            raise RuntimeError(
+                f"Transport {tid!r} requires a channel/device name (e.g. PCAN_USBBUS1 or serial port)."
+            )
+        tp = self._transport_registry.get(tid)
+        if tp is None:
+            raise RuntimeError(f"Transport provider {tid!r} is not registered.")
+        cfg = TransportConfig(
+            provider_id=tid,
+            channel=channel,
+            interface=self._default_interface if tid == self._default_transport_provider else "",
+            bitrate=self._default_bitrate,
+            listen_only=False,
+        )
+        conn = tp.open(cfg)
+        return conn, True
 
-    def _close_connection(self, conn: Any) -> None:
-        if conn is not None and self._connection_factory is not None:
+    def _close_connection(self, conn: Any, owns_conn: bool) -> None:
+        if conn is not None and owns_conn:
             close_fn = getattr(conn, "close", None)
             if callable(close_fn):
                 try:
@@ -356,163 +712,520 @@ class FlashDialog(QDialog):
         if report.expected_token:
             self.confirm_token_edit.setPlaceholderText(f"Type {report.expected_token}")
 
+    def _log_compare_report(self, report: FlashCompareReport) -> None:
+        self._append_log(
+            f"Compare SHA-256: ecu={report.ecu_sha256[:12]} ({report.ecu_size} B) vs "
+            f"image={report.image_sha256[:12]} ({report.image_size} B)"
+        )
+        if report.identical:
+            return
+        self._append_log(
+            f"Differing bytes: {report.differing_bytes} across blocks: "
+            + ", ".join(str(b) for b in report.differing_blocks)
+        )
+        for region in report.diff_regions[:32]:
+            end = region.offset + region.length
+            self._append_log(
+                f"  diff 0x{region.offset:06X}..0x{end:06X} ({region.length} B, block {region.block_index})"
+            )
+        if len(report.diff_regions) > 32:
+            self._append_log(
+                f"  ... {len(report.diff_regions) - 32} additional region(s) omitted from log"
+            )
+        if report.diff_regions_truncated:
+            self._append_log("  (diff region list truncated at 256 contiguous runs)")
+
+    def _begin_worker(
+        self,
+        *,
+        is_preflight: bool,
+        target_fn: Callable[[], Any],
+    ) -> int:
+        self._op_seq += 1
+        seq = self._op_seq
+        self._operation_active = True
+        self._pending_op_seq = seq
+        self._pending_result = None
+        self._pending_done = False
+        self.progress_bar.setValue(0)
+        if self._on_flashing_active_changed is not None:
+            self._on_flashing_active_changed(True)
+        self._sync_controls()
+
+        def _runner() -> None:
+            try:
+                res = target_fn()
+            except Exception as exc:
+                if is_preflight:
+                    res = None
+                    if not self._closed:
+                        self._signals.progress.emit(
+                            FlashProgress(state="error", message=f"Preflight error: {exc}")
+                        )
+                else:
+                    res = FlashSessionOutcome(
+                        ok=False,
+                        operation="write",
+                        state="error",
+                        error=str(exc),
+                    )
+            if not self._closed:
+                if is_preflight:
+                    self._signals.preflight_finished.emit(seq, res)
+                else:
+                    self._signals.op_finished.emit(seq, res)
+
+        th = threading.Thread(target=_runner, name=f"vq-flash-{seq}", daemon=True)
+        self._worker_thread = th
+        th.start()
+        return seq
+
+    def _finish_worker_common(self, seq: int, result: Any) -> None:
+        self._operation_active = False
+        self._worker_thread = None
+        if self._pending_op_seq == seq:
+            self._pending_result = result
+            self._pending_done = True
+        if self._on_flashing_active_changed is not None:
+            self._on_flashing_active_changed(self._machine.is_active)
+        self._sync_controls()
+
+    def _handle_preflight_finished(self, seq: int, report: FlashPreflightReport | None) -> None:
+        if self._closed:
+            return
+        if report is not None:
+            self._render_preflight(report)
+            verdict = (
+                "PASS" if report.passed else f"BLOCKED ({len(report.blocking_failures)} failure(s))"
+            )
+            self._append_log(
+                f"Preflight ({report.operation}): {verdict}; token={report.expected_token}"
+            )
+        self._finish_worker_common(seq, report)
+
+    def _handle_op_finished(self, seq: int, outcome: FlashSessionOutcome) -> None:
+        if self._closed:
+            return
+        self._last_outcome = outcome
+        self._current_state = outcome.state
+        self.state_label.setText(f"State: {outcome.state.upper()}")
+        if outcome.preflight is not None:
+            self._render_preflight(outcome.preflight)
+        if outcome.operation == "read" and outcome.ok and outcome.rom_bytes is not None:
+            self._last_read_bytes = outcome.rom_bytes
+            self._last_read_path = outcome.backup_path
+            if self._on_rom_read is not None:
+                try:
+                    self._on_rom_read(outcome.rom_bytes, outcome.backup_path)
+                except Exception as exc:
+                    self._append_log(f"on_rom_read callback error: {exc}")
+        if outcome.operation == "compare" and outcome.compare_report is not None:
+            self._log_compare_report(outcome.compare_report)
+        if outcome.operation == "write" and outcome.backup_path is not None:
+            try:
+                b_bytes = outcome.backup_path.read_bytes()
+            except OSError as exc:
+                self._last_backup_path = outcome.backup_path
+                self._last_backup_bytes = None
+                self._last_backup_definition = None
+                self._append_log(f"Warning: backup saved at {outcome.backup_path} but unreadable: {exc}")
+            else:
+                self._last_backup_path = outcome.backup_path
+                self._last_backup_bytes = b_bytes
+                self._last_backup_definition = (
+                    self._rom_definition_resolver(b_bytes)
+                    if self._rom_definition_resolver is not None
+                    else self._rom_definition
+                )
+        if outcome.operation in ("write", "recovery"):
+            # Always clear confirmation checkbox & token after any write/recovery attempt.
+            self.confirm_checkbox.setChecked(False)
+            self.confirm_token_edit.clear()
+        if not outcome.ok and outcome.error:
+            self._append_log(f"{outcome.operation.upper()} failed: {outcome.error}")
+            if outcome.ecu_corrupted_possible:
+                self._append_log(
+                    "CRITICAL: ECU flash erase/write was interrupted or failed. "
+                    "Do NOT cycle ignition off; run Recover ECU with a verified stock backup."
+                )
+        self._finish_worker_common(seq, outcome)
+
+    def wait_for_operation(self, timeout_s: float = 30.0) -> Any:
+        """Pump Qt events until the current background flash operation completes."""
+        deadline = time.monotonic() + max(0.1, float(timeout_s))
+        app = QApplication.instance()
+        while not self._pending_done and time.monotonic() < deadline:
+            if app is not None:
+                app.processEvents()
+            time.sleep(0.005)
+        if app is not None:
+            app.processEvents()
+        return self._pending_result
+
+    def _preflight_guard_check(self, operation: FlashOperation) -> tuple[FlashProvider | None, str]:
+        if self.is_operation_active:
+            msg = "Another flashing operation is already in progress."
+            self._append_log(msg)
+            return None, msg
+        prov = self.selected_provider()
+        if prov is None:
+            msg = f"{operation.upper()} aborted: no flasher provider selected."
+            self._append_log(msg)
+            return None, msg
+        self._refresh_bus_conflict_banner()
+        conflict = self._bus_conflict_reason(prov)
+        if conflict:
+            msg = f"{operation.upper()} blocked by live bus conflict: {conflict}"
+            self._append_log(msg)
+            return None, msg
+        return prov, ""
+
+    def start_preflight(
+        self,
+        operation: FlashOperation = "write",
+        *,
+        image: bytes | None = None,
+        rom_definition: RomDefinition | None | Any = _UNSET,
+    ) -> bool:
+        prov, err = self._preflight_guard_check(operation)
+        if prov is None or err:
+            return False
+        if image is not None:
+            payload = bytes(image)
+            defn = self._rom_definition if rom_definition is _UNSET else rom_definition
+        elif operation == "recovery" and self._last_backup_bytes is not None:
+            payload = self._last_backup_bytes
+            defn = (
+                self._last_backup_definition
+                if rom_definition is _UNSET
+                else rom_definition
+            )
+        else:
+            payload = self._target_image
+            defn = self._rom_definition if rom_definition is _UNSET else rom_definition
+        policy = self.current_policy()
+        confirmed = self.confirm_checkbox.isChecked()
+        token = self.confirm_token_edit.text()
+        cs_verifier = self._checksum_verifier
+
+        def _work() -> FlashPreflightReport | None:
+            conn = None
+            owns = False
+            try:
+                conn, owns = self._open_connection(prov)
+                return self._machine.preflight_write(
+                    prov,
+                    conn,
+                    payload,
+                    rom_definition=defn,
+                    policy=policy,
+                    confirmed=confirmed,
+                    confirm_token=token,
+                    operation=operation,
+                    checksum_verifier=cs_verifier,
+                )
+            except Exception as exc:
+                self._on_progress_threadsafe(
+                    FlashProgress(state="error", message=f"Preflight connection/probe error: {exc}")
+                )
+                return None
+            finally:
+                self._close_connection(conn, owns)
+
+        self._begin_worker(is_preflight=True, target_fn=_work)
+        return True
+
     def run_preflight(
         self,
         operation: FlashOperation = "write",
         *,
         image: bytes | None = None,
+        rom_definition: RomDefinition | None | Any = _UNSET,
     ) -> FlashPreflightReport | None:
-        prov = self.selected_provider()
-        if prov is None:
-            self._append_log("Preflight aborted: no flasher provider selected.")
+        if not self.start_preflight(operation, image=image, rom_definition=rom_definition):
             return None
-        payload = self._target_image if image is None else bytes(image)
-        conn = self._open_connection(prov)
-        try:
-            report = self._machine.preflight_write(
-                prov,
-                conn,
-                payload,
-                rom_definition=self._rom_definition,
-                policy=self.current_policy(),
-                confirmed=self.confirm_checkbox.isChecked(),
-                confirm_token=self.confirm_token_edit.text(),
-                operation=operation,
-                checksum_verifier=self._checksum_verifier,
-            )
-            self._render_preflight(report)
-            verdict = "PASS" if report.passed else f"BLOCKED ({len(report.blocking_failures)} failure(s))"
-            self._append_log(
-                f"Preflight ({operation}): {verdict}; token={report.expected_token}"
-            )
-            return report
-        finally:
-            self._close_connection(conn)
+        return self.wait_for_operation()
+
+    def start_read(self, output_path: Path | str | None = None) -> bool:
+        prov, err = self._preflight_guard_check("read")
+        if prov is None or err:
+            return False
+
+        def _work() -> FlashSessionOutcome:
+            conn = None
+            owns = False
+            try:
+                conn, owns = self._open_connection(prov)
+                return self._machine.read_rom(
+                    prov,
+                    conn,
+                    output_path=output_path,
+                    on_progress=self._on_progress_threadsafe,
+                )
+            except Exception as exc:
+                return FlashSessionOutcome(
+                    ok=False, operation="read", state="error", error=str(exc)
+                )
+            finally:
+                self._close_connection(conn, owns)
+
+        self._begin_worker(is_preflight=False, target_fn=_work)
+        return True
 
     def run_read(self, output_path: Path | str | None = None) -> FlashSessionOutcome:
-        prov = self.selected_provider()
-        if prov is None:
-            return FlashSessionOutcome(
-                ok=False, operation="read", state="error", error="no flasher provider selected"
-            )
-        conn = self._open_connection(prov)
-        try:
-            outcome = self._machine.read_rom(
-                prov,
-                conn,
-                output_path=output_path,
-                on_progress=self._on_progress,
-            )
-            if outcome.ok and outcome.rom_bytes is not None:
-                self._last_read_bytes = outcome.rom_bytes
-                if self._on_rom_read is not None:
-                    self._on_rom_read(outcome.rom_bytes, outcome.backup_path)
-            return outcome
-        finally:
-            self._close_connection(conn)
+        prov, err = self._preflight_guard_check("read")
+        if prov is None or err:
+            return FlashSessionOutcome(ok=False, operation="read", state="error", error=err)
+        self.start_read(output_path=output_path)
+        res = self.wait_for_operation()
+        return res if isinstance(res, FlashSessionOutcome) else FlashSessionOutcome(
+            ok=False, operation="read", state="error", error="read operation timed out"
+        )
+
+    def start_verify(self) -> bool:
+        prov, err = self._preflight_guard_check("verify")
+        if prov is None or err:
+            return False
+        payload = self._target_image
+
+        def _work() -> FlashSessionOutcome:
+            conn = None
+            owns = False
+            try:
+                conn, owns = self._open_connection(prov)
+                return self._machine.verify_rom(
+                    prov,
+                    conn,
+                    payload,
+                    on_progress=self._on_progress_threadsafe,
+                )
+            except Exception as exc:
+                return FlashSessionOutcome(
+                    ok=False, operation="verify", state="error", error=str(exc)
+                )
+            finally:
+                self._close_connection(conn, owns)
+
+        self._begin_worker(is_preflight=False, target_fn=_work)
+        return True
 
     def run_verify(self) -> FlashSessionOutcome:
-        prov = self.selected_provider()
-        if prov is None:
-            return FlashSessionOutcome(
-                ok=False, operation="verify", state="error", error="no flasher provider selected"
-            )
-        conn = self._open_connection(prov)
-        try:
-            return self._machine.verify_rom(
-                prov,
-                conn,
-                self._target_image,
-                on_progress=self._on_progress,
-            )
-        finally:
-            self._close_connection(conn)
+        prov, err = self._preflight_guard_check("verify")
+        if prov is None or err:
+            return FlashSessionOutcome(ok=False, operation="verify", state="error", error=err)
+        self.start_verify()
+        res = self.wait_for_operation()
+        return res if isinstance(res, FlashSessionOutcome) else FlashSessionOutcome(
+            ok=False, operation="verify", state="error", error="verify operation timed out"
+        )
+
+    def start_compare(self) -> bool:
+        prov, err = self._preflight_guard_check("compare")
+        if prov is None or err:
+            return False
+        payload = self._target_image
+
+        def _work() -> FlashSessionOutcome:
+            conn = None
+            owns = False
+            try:
+                conn, owns = self._open_connection(prov)
+                return self._machine.compare_rom(
+                    prov,
+                    conn,
+                    payload,
+                    on_progress=self._on_progress_threadsafe,
+                )
+            except Exception as exc:
+                return FlashSessionOutcome(
+                    ok=False, operation="compare", state="error", error=str(exc)
+                )
+            finally:
+                self._close_connection(conn, owns)
+
+        self._begin_worker(is_preflight=False, target_fn=_work)
+        return True
 
     def run_compare(self) -> FlashSessionOutcome:
-        prov = self.selected_provider()
-        if prov is None:
-            return FlashSessionOutcome(
-                ok=False, operation="compare", state="error", error="no flasher provider selected"
-            )
-        conn = self._open_connection(prov)
-        try:
-            return self._machine.compare_rom(
-                prov,
-                conn,
-                self._target_image,
-                on_progress=self._on_progress,
-            )
-        finally:
-            self._close_connection(conn)
+        prov, err = self._preflight_guard_check("compare")
+        if prov is None or err:
+            return FlashSessionOutcome(ok=False, operation="compare", state="error", error=err)
+        self.start_compare()
+        res = self.wait_for_operation()
+        return res if isinstance(res, FlashSessionOutcome) else FlashSessionOutcome(
+            ok=False, operation="compare", state="error", error="compare operation timed out"
+        )
 
-    def run_write(self) -> FlashSessionOutcome:
-        prov = self.selected_provider()
-        if prov is None:
-            return FlashSessionOutcome(
-                ok=False, operation="write", state="error", error="no flasher provider selected"
-            )
+    def start_write(self) -> bool:
+        prov, err = self._preflight_guard_check("write")
+        if prov is None or err:
+            return False
         mode: FlashWriteMode = (
             "full" if str(self.write_mode_combo.currentData()) == "full" else "block"
         )
-        conn = self._open_connection(prov)
-        try:
-            outcome = self._machine.write_rom(
-                prov,
-                conn,
-                self._target_image,
-                rom_definition=self._rom_definition,
-                policy=self.current_policy(),
-                confirmed=self.confirm_checkbox.isChecked(),
-                confirm_token=self.confirm_token_edit.text(),
-                mode=mode,
-                checksum_verifier=self._checksum_verifier,
-                on_progress=self._on_progress,
-            )
-            if outcome.preflight is not None:
-                self._render_preflight(outcome.preflight)
-            if outcome.backup_path is not None:
-                self._last_backup_path = outcome.backup_path
-                try:
-                    self._last_backup_bytes = outcome.backup_path.read_bytes()
-                except OSError:
-                    pass
-            return outcome
-        finally:
-            self._close_connection(conn)
+        payload = self._target_image
+        defn = self._rom_definition
+        policy = self.current_policy()
+        confirmed = self.confirm_checkbox.isChecked()
+        token = self.confirm_token_edit.text()
+        cs_verifier = self._checksum_verifier
 
-    def run_recovery(self, backup_image: bytes | None = None) -> FlashSessionOutcome:
-        prov = self.selected_provider()
-        if prov is None:
-            return FlashSessionOutcome(
-                ok=False, operation="recovery", state="error", error="no flasher provider selected"
-            )
-        payload = (
-            bytes(backup_image)
-            if backup_image is not None
-            else (self._last_backup_bytes if self._last_backup_bytes is not None else self._target_image)
+        def _work() -> FlashSessionOutcome:
+            conn = None
+            owns = False
+            try:
+                conn, owns = self._open_connection(prov)
+                return self._machine.write_rom(
+                    prov,
+                    conn,
+                    payload,
+                    rom_definition=defn,
+                    policy=policy,
+                    confirmed=confirmed,
+                    confirm_token=token,
+                    mode=mode,
+                    checksum_verifier=cs_verifier,
+                    on_progress=self._on_progress_threadsafe,
+                )
+            except Exception as exc:
+                return FlashSessionOutcome(
+                    ok=False, operation="write", state="error", error=str(exc)
+                )
+            finally:
+                self._close_connection(conn, owns)
+
+        self._begin_worker(is_preflight=False, target_fn=_work)
+        return True
+
+    def run_write(self) -> FlashSessionOutcome:
+        prov, err = self._preflight_guard_check("write")
+        if prov is None or err:
+            return FlashSessionOutcome(ok=False, operation="write", state="error", error=err)
+        self.start_write()
+        res = self.wait_for_operation()
+        return res if isinstance(res, FlashSessionOutcome) else FlashSessionOutcome(
+            ok=False, operation="write", state="error", error="write operation timed out"
         )
-        conn = self._open_connection(prov)
-        try:
-            outcome = self._machine.recover_ecu(
-                prov,
-                conn,
-                payload,
-                rom_definition=self._rom_definition,
-                policy=self.current_policy(),
-                confirmed=self.confirm_checkbox.isChecked(),
-                confirm_token=self.confirm_token_edit.text(),
-                checksum_verifier=self._checksum_verifier,
-                on_progress=self._on_progress,
+
+    def start_recovery(
+        self,
+        backup_image: bytes | None = None,
+        *,
+        rom_definition: RomDefinition | None | Any = _UNSET,
+    ) -> bool:
+        prov, err = self._preflight_guard_check("recovery")
+        if prov is None or err:
+            return False
+        if backup_image is not None:
+            payload = bytes(backup_image)
+            if rom_definition is not _UNSET:
+                defn = rom_definition
+            elif self._rom_definition_resolver is not None:
+                try:
+                    defn = self._rom_definition_resolver(payload)
+                except Exception:
+                    defn = None
+            else:
+                defn = self._last_backup_definition or self._rom_definition
+        elif self._last_backup_bytes is not None:
+            payload = self._last_backup_bytes
+            defn = (
+                self._last_backup_definition
+                if rom_definition is _UNSET
+                else rom_definition
             )
-            if outcome.preflight is not None:
-                self._render_preflight(outcome.preflight)
-            return outcome
-        finally:
-            self._close_connection(conn)
+        else:
+            self._append_log(
+                "RECOVERY blocked: no verified backup ROM selected (will not fall back to target image)."
+            )
+            return False
+
+        policy = self.current_policy()
+        confirmed = self.confirm_checkbox.isChecked()
+        token = self.confirm_token_edit.text()
+        cs_verifier = self._checksum_verifier
+
+        def _work() -> FlashSessionOutcome:
+            conn = None
+            owns = False
+            try:
+                conn, owns = self._open_connection(prov)
+                return self._machine.recover_ecu(
+                    prov,
+                    conn,
+                    payload,
+                    rom_definition=defn,
+                    policy=policy,
+                    confirmed=confirmed,
+                    confirm_token=token,
+                    checksum_verifier=cs_verifier,
+                    on_progress=self._on_progress_threadsafe,
+                )
+            except Exception as exc:
+                return FlashSessionOutcome(
+                    ok=False, operation="recovery", state="error", error=str(exc)
+                )
+            finally:
+                self._close_connection(conn, owns)
+
+        self._begin_worker(is_preflight=False, target_fn=_work)
+        return True
+
+    def run_recovery(
+        self,
+        backup_image: bytes | None = None,
+        *,
+        rom_definition: RomDefinition | None | Any = _UNSET,
+    ) -> FlashSessionOutcome:
+        prov, err = self._preflight_guard_check("recovery")
+        if prov is None or err:
+            return FlashSessionOutcome(ok=False, operation="recovery", state="error", error=err)
+        if backup_image is None and self._last_backup_bytes is None:
+            return FlashSessionOutcome(
+                ok=False,
+                operation="recovery",
+                state="error",
+                error="no verified backup ROM selected for recovery",
+            )
+        self.start_recovery(backup_image=backup_image, rom_definition=rom_definition)
+        res = self.wait_for_operation()
+        return res if isinstance(res, FlashSessionOutcome) else FlashSessionOutcome(
+            ok=False, operation="recovery", state="error", error="recovery operation timed out"
+        )
 
     def request_abort(self) -> None:
+        if is_point_of_no_return_state(self._current_state):
+            self._append_log(
+                "Abort ignored: active flash erase/write has passed point of no return."
+            )
+            return
         self._machine.abort()
         self._append_log("Abort requested by operator...")
+
+    def _on_preflight_clicked(self) -> None:
+        op: FlashOperation = (
+            "recovery" if str(self.preflight_op_combo.currentData()) == "recovery" else "write"
+        )
+        if op == "recovery" and self._last_backup_bytes is None:
+            if not self._prompt_select_recovery_backup():
+                return
+        self.start_preflight(op)
+
+    def _on_verify_clicked(self) -> None:
+        self.start_verify()
+
+    def _on_compare_clicked(self) -> None:
+        self.start_compare()
+
+    def _on_write_clicked(self) -> None:
+        self.start_write()
+
+    def _on_open_readback_clicked(self) -> None:
+        if self._on_rom_read is not None and self._last_read_bytes is not None:
+            try:
+                self._on_rom_read(self._last_read_bytes, self._last_read_path)
+            except Exception as exc:
+                self._append_log(f"Failed to open readback in editor: {exc}")
 
     def _on_browse_image(self) -> None:
         start_dir = self._get_dir("rom") if self._get_dir is not None else ""
@@ -528,11 +1241,11 @@ class FlashDialog(QDialog):
             self._remember_dir("rom", chosen)
         path = Path(chosen)
         try:
-            data = path.read_bytes()
-        except OSError as exc:
+            data = safe_read_file_bytes(path, max_bytes=MAX_ROM_IMAGE_BYTES)
+        except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "ROM Read Error", f"Failed to read {path}:\n{exc}")
             return
-        self.set_target_image(data, label=f"{path.name} ({len(data)} bytes)")
+        self.set_target_image(data, rom_definition=None, label=str(path))
 
     def _on_browse_backup_dir(self) -> None:
         start_dir = self.backup_dir_edit.text().strip() or (
@@ -543,6 +1256,9 @@ class FlashDialog(QDialog):
             self.backup_dir_edit.setText(chosen)
 
     def _on_read_clicked(self) -> None:
+        if self.selected_provider() is None:
+            self._append_log("Read aborted: no flasher provider selected.")
+            return
         start_dir = self._get_dir("rom") if self._get_dir is not None else ""
         chosen, _ = QFileDialog.getSaveFileName(
             self,
@@ -550,43 +1266,80 @@ class FlashDialog(QDialog):
             start_dir,
             "ROM Images (*.bin);;All files (*)",
         )
-        out_path = Path(chosen) if chosen else None
-        if out_path is not None and self._remember_dir is not None:
+        if not chosen:
+            self._append_log("ROM read cancelled (no output file selected).")
+            return
+        out_path = Path(chosen)
+        if self._remember_dir is not None:
             self._remember_dir("rom", out_path)
-        self.run_read(output_path=out_path)
+        self.start_read(output_path=out_path)
+
+    def _prompt_select_recovery_backup(self) -> bool:
+        start_dir = self.backup_dir_edit.text().strip() or (
+            self._get_dir("rom") if self._get_dir is not None else ""
+        )
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Verified Backup ROM for Recovery",
+            start_dir,
+            "ROM Images (*.bin);;All files (*)",
+        )
+        if not chosen:
+            return False
+        path = Path(chosen)
+        try:
+            data = safe_read_file_bytes(path, max_bytes=MAX_ROM_IMAGE_BYTES)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Backup Read Error", f"Failed to read backup:\n{exc}")
+            return False
+        self._last_backup_path = path
+        self._last_backup_bytes = data
+        self._last_backup_definition = (
+            self._rom_definition_resolver(data)
+            if self._rom_definition_resolver is not None
+            else None
+        )
+        self._append_log(
+            f"Recovery backup loaded: {path.name} ({len(data)} bytes, "
+            f"sha256={hashlib.sha256(data).hexdigest()[:8].upper()})"
+        )
+        return True
 
     def _on_recover_clicked(self) -> None:
-        if self._last_backup_bytes is None and not self._target_image:
-            start_dir = self.backup_dir_edit.text().strip() or (
-                self._get_dir("rom") if self._get_dir is not None else ""
-            )
-            chosen, _ = QFileDialog.getOpenFileName(
-                self,
-                "Select Verified Backup ROM for Recovery",
-                start_dir,
-                "ROM Images (*.bin);;All files (*)",
-            )
-            if not chosen:
+        if self._last_backup_bytes is None:
+            if not self._prompt_select_recovery_backup():
                 return
-            try:
-                self._last_backup_bytes = Path(chosen).read_bytes()
-                self._last_backup_path = Path(chosen)
-            except OSError as exc:
-                QMessageBox.warning(self, "Backup Read Error", f"Failed to read backup:\n{exc}")
-                return
-        self.run_recovery()
+        self.start_recovery()
+
+    def _guard_close(self) -> bool:
+        if self.is_operation_active:
+            self._append_log("Cannot close Flasher dialog while an operation is active.")
+            return False
+        return True
+
+    def accept(self) -> None:
+        if not self._guard_close():
+            return
+        self._closed = True
+        super().accept()
 
     def reject(self) -> None:
-        if self._machine.is_active:
-            self._append_log("Cannot close Flasher dialog while an operation is active.")
+        if not self._guard_close():
             return
+        self._closed = True
         super().reject()
 
+    def done(self, result: int) -> None:
+        if not self._guard_close():
+            return
+        self._closed = True
+        super().done(result)
+
     def closeEvent(self, event) -> None:  # type: ignore[override]
-        if self._machine.is_active:
-            self._append_log("Cannot close Flasher dialog while an operation is active.")
+        if not self._guard_close():
             event.ignore()
             return
+        self._closed = True
         super().closeEvent(event)
 
 

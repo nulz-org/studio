@@ -631,7 +631,17 @@ class FlashResult:
 
 @runtime_checkable
 class FlashProvider(Protocol):
-    """Interface stub for future ECU read/flash/verify plugins."""
+    """ECU read/verify/write/recovery plugin contract consumed by ``FlashStateMachine``.
+
+    Required methods: ``read_rom``, ``write_rom``, ``verify_rom``.
+    Optional extended capabilities/methods recognized by ``FlashStateMachine``:
+    - ``capabilities() -> FlashCapabilities`` (or ``capabilities: FlashCapabilities`` attribute)
+    - ``identify_ecu(connection) -> FlashEcuIdentity``
+    - ``read_battery_voltage(connection) -> float | None``
+    - ``write_blocks(connection, image, blocks, *, confirmed=False, on_progress=None) -> FlashResult``
+    - ``recover_ecu(connection, backup_image, *, confirmed=False, on_progress=None) -> FlashResult``
+    - ``verify_rom(connection, image, *, on_progress=None) -> FlashResult`` (optional ``on_progress``)
+    """
 
     provider_id: str
     display_name: str

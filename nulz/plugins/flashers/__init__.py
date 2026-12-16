@@ -9,8 +9,9 @@ from tools.can_dashboard.plugins.flashers.nisprog import (
     SH7058_ROM_SIZE,
     SH7059_ROM_SIZE,
     SH705X_BLOCK_SIZE,
-    crc16_ccitt,
-    nissan_security_key_27,
+    boot_crc16_reflected,
+    npkern_cks_add8,
+    npkern_crc16_baad,
 )
 from tools.can_dashboard.plugins.flashers.uds_flash import (
     UDS_FLASH_PLUGIN_ID,
@@ -34,6 +35,7 @@ __all__ = [
     "UdsFlashConfig",
     "UdsFlashPlugin",
     "UdsFlashProvider",
-    "crc16_ccitt",
-    "nissan_security_key_27",
+    "boot_crc16_reflected",
+    "npkern_cks_add8",
+    "npkern_crc16_baad",
 ]

@@ -27,6 +27,9 @@ FlashWriteMode = Literal["block", "full"]
 _ACTIVE_STATES: frozenset[str] = frozenset(
     {"preflight", "backup", "erasing", "writing", "verifying", "recovering"}
 )
+_POINT_OF_NO_RETURN_STATES: frozenset[str] = frozenset(
+    {"erasing", "writing", "recovering"}
+)
 _TOKEN_ID_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
@@ -95,6 +98,7 @@ class FlashCompareReport:
     diff_regions: tuple[FlashDiffRegion, ...] = ()
     differing_blocks: tuple[int, ...] = ()
     block_size: int = 0x10000
+    diff_regions_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -186,6 +190,7 @@ class FlashSessionOutcome:
     compare_report: FlashCompareReport | None = None
     preflight: FlashPreflightReport | None = None
     blocks_written: tuple[int, ...] = ()
+    ecu_corrupted_possible: bool = False
     detail: str = ""
     error: str = ""
 
@@ -208,6 +213,11 @@ def is_active_flash_state(state: FlashState) -> bool:
     return state in _ACTIVE_STATES
 
 
+def is_point_of_no_return_state(state: FlashState) -> bool:
+    """Return True when flash erase/write is underway and aborting risks corrupting the ECU."""
+    return state in _POINT_OF_NO_RETURN_STATES
+
+
 __all__ = [
     "FlashAbortedError",
     "FlashCapabilities",
@@ -225,4 +235,5 @@ __all__ = [
     "FlashWriteMode",
     "expected_confirmation_token",
     "is_active_flash_state",
+    "is_point_of_no_return_state",
 ]

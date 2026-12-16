@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -29,10 +30,10 @@ from tools.can_dashboard.flashing.types import (
     FlashWriteMode,
     expected_confirmation_token,
     is_active_flash_state,
+    is_point_of_no_return_state,
 )
 from tools.can_dashboard.plugins.api import FlashProvider, FlashResult
 from tools.can_dashboard.rom.checksums import (
-    ChecksumError,
     ChecksumRegistry,
     ChecksumReport,
     default_checksum_registry,
@@ -42,6 +43,7 @@ from tools.can_dashboard.rom.defs import RomDefinition
 
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _MAX_DIFF_REGIONS = 256
+_NISSAN_PART_PREFIXES: tuple[str, ...] = ("23710", "2371M", "23703", "2371A", "2371B")
 
 
 def _sha256_hex(data: bytes | bytearray) -> str:
@@ -49,10 +51,12 @@ def _sha256_hex(data: bytes | bytearray) -> str:
 
 
 def provider_capabilities(provider: Any) -> FlashCapabilities:
-    """Query optional ``provider.capabilities()`` with fail-closed defaults."""
-    cap_fn = getattr(provider, "capabilities", None)
-    if callable(cap_fn):
-        caps = cap_fn()
+    """Query optional ``provider.capabilities()`` or ``provider.capabilities`` with fail-closed defaults."""
+    cap_attr = getattr(provider, "capabilities", None)
+    if isinstance(cap_attr, FlashCapabilities):
+        return cap_attr
+    if callable(cap_attr):
+        caps = cap_attr()
         if isinstance(caps, FlashCapabilities):
             return caps
     return FlashCapabilities(
@@ -76,7 +80,9 @@ def compare_rom_images(
     """Compare ECU readback bytes against a candidate ROM image and erase blocks."""
     ecu = bytes(ecu_bytes)
     img = bytes(image_bytes)
-    bsize = max(1, int(block_size))
+    bsize = int(block_size)
+    if bsize <= 0:
+        raise ValueError(f"block_size must be positive, got {block_size}")
     ecu_sha = _sha256_hex(ecu)
     img_sha = _sha256_hex(img)
 
@@ -91,13 +97,28 @@ def compare_rom_images(
             diff_regions=(),
             differing_blocks=(),
             block_size=bsize,
+            diff_regions_truncated=False,
         )
 
     common_len = min(len(ecu), len(img))
     max_len = max(len(ecu), len(img))
     diff_bytes = max_len - common_len
     regions: list[FlashDiffRegion] = []
+    truncated = False
     diff_blocks: set[int] = set()
+
+    def _append_region(offset: int, length: int) -> None:
+        nonlocal truncated
+        if len(regions) < _MAX_DIFF_REGIONS:
+            regions.append(
+                FlashDiffRegion(
+                    offset=offset,
+                    length=length,
+                    block_index=offset // bsize,
+                )
+            )
+        else:
+            truncated = True
 
     run_start: int | None = None
     for idx in range(common_len):
@@ -107,35 +128,19 @@ def compare_rom_images(
             if run_start is None:
                 run_start = idx
         elif run_start is not None:
-            if len(regions) < _MAX_DIFF_REGIONS:
-                regions.append(
-                    FlashDiffRegion(
-                        offset=run_start,
-                        length=idx - run_start,
-                        block_index=run_start // bsize,
-                    )
-                )
+            _append_region(run_start, idx - run_start)
             run_start = None
-    if run_start is not None and len(regions) < _MAX_DIFF_REGIONS:
-        regions.append(
-            FlashDiffRegion(
-                offset=run_start,
-                length=common_len - run_start,
-                block_index=run_start // bsize,
-            )
-        )
     if max_len > common_len:
-        if len(regions) < _MAX_DIFF_REGIONS:
-            regions.append(
-                FlashDiffRegion(
-                    offset=common_len,
-                    length=max_len - common_len,
-                    block_index=common_len // bsize,
-                )
-            )
+        if run_start is not None:
+            _append_region(run_start, max_len - run_start)
+            run_start = None
+        else:
+            _append_region(common_len, max_len - common_len)
         for offset in range(common_len, max_len, bsize):
             diff_blocks.add(offset // bsize)
         diff_blocks.add((max_len - 1) // bsize)
+    elif run_start is not None:
+        _append_region(run_start, common_len - run_start)
 
     return FlashCompareReport(
         ecu_sha256=ecu_sha,
@@ -147,10 +152,30 @@ def compare_rom_images(
         diff_regions=tuple(regions),
         differing_blocks=tuple(sorted(diff_blocks)),
         block_size=bsize,
+        diff_regions_truncated=truncated,
     )
 
 
-def _atomic_write_bytes(target: Path, payload: bytes) -> None:
+def _fsync_dir(directory: Path) -> None:
+    if not hasattr(os, "O_RDONLY"):
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(str(directory), flags)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+
+def _atomic_write_bytes(target: Path, payload: bytes, *, exclusive: bool = False) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{target.name}.",
@@ -163,10 +188,52 @@ def _atomic_write_bytes(target: Path, payload: bytes) -> None:
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
+        if exclusive:
+            try:
+                os.link(tmp_path, target)
+            except FileExistsError:
+                raise
+            except OSError:
+                # Fallback for filesystems without hard links: O_CREAT | O_EXCL write.
+                ex_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+                ex_fd = os.open(str(target), ex_flags, 0o600)
+                try:
+                    with os.fdopen(ex_fd, "wb") as efh:
+                        efh.write(payload)
+                        efh.flush()
+                        os.fsync(efh.fileno())
+                except BaseException:
+                    target.unlink(missing_ok=True)
+                    raise
+            tmp_path.unlink(missing_ok=True)
+        else:
+            os.replace(tmp_path, target)
+        _fsync_dir(target.parent)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _check_backup_dir_writable(path: Path) -> tuple[bool, str]:
+    """Check whether ``path`` (or its nearest existing parent) is a writable directory without mutating disk."""
+    try:
+        resolved = path.expanduser()
+        if resolved.exists() or resolved.is_symlink():
+            if not resolved.is_dir():
+                return False, f"Backup path exists and is not a directory: {resolved}"
+            if not os.access(resolved, os.W_OK | os.X_OK):
+                return False, f"Backup directory is not writable: {resolved}"
+            return True, f"Backup directory ready: {resolved}"
+        probe = resolved.parent
+        while probe != probe.parent and not (probe.exists() or probe.is_symlink()):
+            probe = probe.parent
+        if not probe.is_dir():
+            return False, f"Backup parent path is not a directory: {probe}"
+        if not os.access(probe, os.W_OK | os.X_OK):
+            return False, f"Backup parent directory is not writable: {probe}"
+        return True, f"Backup directory ready (will create under {probe}): {resolved}"
+    except OSError as exc:
+        return False, f"Backup directory check failed: {exc}"
 
 
 def write_atomic_backup(
@@ -178,7 +245,7 @@ def write_atomic_backup(
     provider_id: str = "",
     extra_meta: Mapping[str, Any] | None = None,
 ) -> tuple[Path, Path]:
-    """Persist an ECU readback backup atomically and verify its SHA-256 on disk.
+    """Persist an ECU readback backup atomically without overwriting existing backups and verify SHA-256 on disk.
 
     Returns ``(bin_path, meta_path)``. Raises ``OSError`` or ``ValueError`` if the
     image is empty, cannot be persisted, or fails read-back verification.
@@ -190,17 +257,36 @@ def write_atomic_backup(
     root.mkdir(parents=True, exist_ok=True)
 
     digest = _sha256_hex(payload)
-    tag = _SAFE_FILENAME_RE.sub("_", (rom_id or ecu_id or "ecu").strip())[:32].strip("_") or "ecu"
+    tag = (
+        _SAFE_FILENAME_RE.sub("_", (rom_id or ecu_id or "ecu").strip())[:32].strip("._-")
+        or "ecu"
+    )
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     base_name = f"{tag}_{stamp}_{digest[:8]}"
-    bin_path = root / f"{base_name}.bin"
-    counter = 1
-    while bin_path.exists():
-        bin_path = root / f"{base_name}_{counter}.bin"
-        counter += 1
-    meta_path = bin_path.with_suffix(".meta.json")
 
-    _atomic_write_bytes(bin_path, payload)
+    bin_path: Path | None = None
+    meta_path: Path | None = None
+    for counter in range(0, 10000):
+        suffix = "" if counter == 0 else f"_{counter}"
+        cand_bin = root / f"{base_name}{suffix}.bin"
+        cand_meta = cand_bin.with_suffix(".meta.json")
+        if (
+            cand_bin.exists()
+            or cand_bin.is_symlink()
+            or cand_meta.exists()
+            or cand_meta.is_symlink()
+        ):
+            continue
+        try:
+            _atomic_write_bytes(cand_bin, payload, exclusive=True)
+        except FileExistsError:
+            continue
+        bin_path = cand_bin
+        meta_path = cand_meta
+        break
+    if bin_path is None or meta_path is None:
+        raise OSError(f"could not allocate unique backup filename in {root}")
+
     verified = bin_path.read_bytes()
     if len(verified) != len(payload) or _sha256_hex(verified) != digest:
         bin_path.unlink(missing_ok=True)
@@ -220,20 +306,34 @@ def write_atomic_backup(
     _atomic_write_bytes(
         meta_path,
         (json.dumps(meta_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        exclusive=True,
     )
     return bin_path, meta_path
 
 
 def _extract_embedded_rom_id(image: bytes, definition: RomDefinition) -> str:
-    addr = definition.rom_id.internalidaddress
-    expected = definition.rom_id.internalidstring
-    if not expected or addr < 0 or addr + len(expected) > len(image):
-        return ""
-    raw = image[addr : addr + len(expected)]
-    try:
-        return raw.decode("ascii", errors="ignore").strip("\x00 ")
-    except Exception:
-        return ""
+    addr = definition.rom_id.internal_id_address
+    if definition.rom_id.internal_id_string:
+        try:
+            expected_len = len(definition.rom_id.internal_id_string.encode("latin-1"))
+        except UnicodeEncodeError:
+            return ""
+        if expected_len <= 0 or addr < 0 or addr + expected_len > len(image):
+            return ""
+        raw = image[addr : addr + expected_len]
+        try:
+            return raw.decode("latin-1").strip("\x00 ")
+        except Exception:
+            return ""
+    if definition.rom_id.internal_id_hex:
+        cleaned = re.sub(r"[^0-9A-Fa-f]", "", definition.rom_id.internal_id_hex)
+        if not cleaned or len(cleaned) % 2 != 0:
+            return ""
+        expected_len = len(cleaned) // 2
+        if addr < 0 or addr + expected_len > len(image):
+            return ""
+        return image[addr : addr + expected_len].hex().upper()
+    return ""
 
 
 def _probe_ecu_identity(provider: Any, connection: Any) -> tuple[FlashEcuIdentity | None, str]:
@@ -257,7 +357,10 @@ def _probe_battery_voltage(
         v = float(ecu_identity.battery_voltage)
         if math.isfinite(v):
             return v, ""
+    last_err = ""
     for obj in (provider, connection):
+        if obj is None:
+            continue
         fn = getattr(obj, "read_battery_voltage", None)
         if callable(fn):
             try:
@@ -266,14 +369,16 @@ def _probe_battery_voltage(
                 try:
                     val = fn()
                 except Exception as exc:
-                    return None, str(exc)
+                    last_err = str(exc)
+                    continue
             except Exception as exc:
-                return None, str(exc)
+                last_err = str(exc)
+                continue
             if val is not None:
                 v = float(val)
                 if math.isfinite(v):
                     return v, ""
-    return None, ""
+    return None, last_err
 
 
 def _normalize_id_token(value: str) -> str:
@@ -284,8 +389,37 @@ def _ids_compatible(left: str, right: str) -> bool:
     a = _normalize_id_token(left)
     b = _normalize_id_token(right)
     if not a or not b:
+        return False
+    if a == b:
         return True
-    return a == b or a.endswith(b) or b.endswith(a)
+    # Allow exact Nissan ECU part-number prefix match (e.g. "23710JK08A" <-> "JK08A").
+    for full, short in ((a, b), (b, a)):
+        if len(short) >= 5:
+            for prefix in _NISSAN_PART_PREFIXES:
+                if full == f"{prefix}{short}":
+                    return True
+    return False
+
+
+def _call_verify_rom(
+    provider: Any,
+    connection: Any,
+    image: bytes,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> FlashResult:
+    verify_fn = provider.verify_rom
+    if on_progress is not None:
+        try:
+            sig = inspect.signature(verify_fn)
+            params = sig.parameters
+            accepts_kw = "on_progress" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_kw = False
+        if accepts_kw:
+            return verify_fn(connection, image, on_progress=on_progress)
+    return verify_fn(connection, image)
 
 
 class FlashStateMachine:
@@ -318,6 +452,10 @@ class FlashStateMachine:
     def is_active(self) -> bool:
         return is_active_flash_state(self.state)
 
+    @property
+    def is_point_of_no_return(self) -> bool:
+        return is_point_of_no_return_state(self.state)
+
     def abort(self) -> None:
         """Signal the active flashing operation to abort at the next safe checkpoint."""
         self._cancel_event.set()
@@ -341,16 +479,23 @@ class FlashStateMachine:
             except Exception:
                 pass
         if on_progress is not None:
-            on_progress(
-                FlashProgress(
-                    state=new_state,
-                    bytes_done=bytes_done,
-                    bytes_total=bytes_total,
-                    block_index=block_index,
-                    block_total=block_total,
-                    message=message,
+            try:
+                on_progress(
+                    FlashProgress(
+                        state=new_state,
+                        bytes_done=bytes_done,
+                        bytes_total=bytes_total,
+                        block_index=block_index,
+                        block_total=block_total,
+                        message=message,
+                    )
                 )
-            )
+            except Exception:
+                pass
+
+    def _ensure_terminal_state(self) -> None:
+        if is_active_flash_state(self.state):
+            self._set_state("error", message="Flashing operation terminated unexpectedly.")
 
     def _check_cancelled(self) -> None:
         if self._cancel_event.is_set():
@@ -371,6 +516,53 @@ class FlashStateMachine:
         ecu_identity: FlashEcuIdentity | None = None,
     ) -> FlashPreflightReport:
         """Evaluate every fail-closed preflight safety gate without touching ECU flash."""
+        if not self._op_lock.acquire(blocking=False):
+            img = bytes(image)
+            img_sha = _sha256_hex(img) if img else ""
+            return FlashPreflightReport(
+                passed=False,
+                operation=operation,
+                checks=(
+                    FlashPreflightCheck(
+                        code="operation_busy",
+                        passed=False,
+                        blocking=True,
+                        detail="Another flashing operation is already in progress.",
+                    ),
+                ),
+                image_size=len(img),
+                image_sha256=img_sha,
+            )
+        try:
+            return self._preflight_write_unlocked(
+                provider,
+                connection,
+                image,
+                rom_definition=rom_definition,
+                policy=policy,
+                confirmed=confirmed,
+                confirm_token=confirm_token,
+                operation=operation,
+                checksum_verifier=checksum_verifier,
+                ecu_identity=ecu_identity,
+            )
+        finally:
+            self._op_lock.release()
+
+    def _preflight_write_unlocked(
+        self,
+        provider: FlashProvider,
+        connection: Any,
+        image: bytes | bytearray,
+        *,
+        rom_definition: RomDefinition | None = None,
+        policy: FlashPolicy | None = None,
+        confirmed: bool = False,
+        confirm_token: str = "",
+        operation: FlashOperation = "write",
+        checksum_verifier: Callable[[bytes], ChecksumReport | bool] | None = None,
+        ecu_identity: FlashEcuIdentity | None = None,
+    ) -> FlashPreflightReport:
         eff_policy = policy if policy is not None else FlashPolicy()
         img = bytes(image)
         img_sha = _sha256_hex(img) if img else ""
@@ -400,7 +592,7 @@ class FlashStateMachine:
                 )
             )
 
-        # 2. Provider write / recovery support
+        # 2. Provider write / recovery support & valid block geometry
         capable = caps.supports_recovery if is_recovery else caps.supports_write
         checks.append(
             FlashPreflightCheck(
@@ -414,6 +606,39 @@ class FlashStateMachine:
                 ),
             )
         )
+        if caps.block_size <= 0:
+            checks.append(
+                FlashPreflightCheck(
+                    code="block_size_valid",
+                    passed=False,
+                    blocking=True,
+                    detail=f"Provider declared invalid erase block_size={caps.block_size}.",
+                )
+            )
+        if (not is_recovery) and eff_policy.require_readback_backup and real_write and not caps.supports_read:
+            checks.append(
+                FlashPreflightCheck(
+                    code="readback_capable",
+                    passed=False,
+                    blocking=True,
+                    detail=(
+                        f"Automatic readback backup is required, but provider {provider.provider_id!r} "
+                        f"does not support ROM read."
+                    ),
+                )
+            )
+        if eff_policy.verify_after_write and real_write and not caps.supports_verify:
+            checks.append(
+                FlashPreflightCheck(
+                    code="verify_capable",
+                    passed=False,
+                    blocking=True,
+                    detail=(
+                        f"Post-write verification is required, but provider {provider.provider_id!r} "
+                        f"does not support ROM verify."
+                    ),
+                )
+            )
 
         # 3. Read-only mode gate
         if real_write and eff_policy.read_only:
@@ -519,11 +744,11 @@ class FlashStateMachine:
                 )
             if (
                 rom_definition is not None
-                and rom_definition.rom_id.filesize > 0
-                and len(img) != rom_definition.rom_id.filesize
+                and rom_definition.rom_id.file_size > 0
+                and len(img) != rom_definition.rom_id.file_size
             ):
                 size_issues.append(
-                    f"image size {len(img)} != definition filesize {rom_definition.rom_id.filesize}"
+                    f"image size {len(img)} != definition file_size {rom_definition.rom_id.file_size}"
                 )
         if size_issues:
             checks.append(
@@ -544,61 +769,71 @@ class FlashStateMachine:
                 )
             )
 
-        # 7. ROM ID match
+        # 7. ROM ID match (fail-closed when require_rom_id_match=True)
         image_rom_id = ""
-        if rom_definition is not None:
+        def_matches_image = False
+        if rom_definition is not None and img:
+            def_matches_image = bool(rom_definition.match_image(img))
             embedded = _extract_embedded_rom_id(img, rom_definition)
-            image_rom_id = embedded or rom_definition.rom_id.xmlid
-        ecu_rom_id = ident.rom_id or ident.ecu_id if ident is not None else ""
+            if def_matches_image:
+                image_rom_id = embedded or rom_definition.rom_id.xmlid
+            else:
+                image_rom_id = embedded
+        ecu_rom_id = (ident.rom_id or ident.ecu_id) if ident is not None else ""
         if eff_policy.require_rom_id_match:
-            if (
-                rom_definition is not None
-                and rom_definition.rom_id.internalidstring
-                and img
-            ):
-                embedded = _extract_embedded_rom_id(img, rom_definition)
-                if embedded and not _ids_compatible(embedded, rom_definition.rom_id.internalidstring):
-                    checks.append(
-                        FlashPreflightCheck(
-                            code="rom_id_match",
-                            passed=False,
-                            blocking=True,
-                            detail=(
-                                f"Embedded image ID {embedded!r} does not match ROM definition "
-                                f"{rom_definition.rom_id.internalidstring!r}."
-                            ),
-                        )
-                    )
-                elif ecu_rom_id and image_rom_id and not _ids_compatible(ecu_rom_id, image_rom_id):
-                    checks.append(
-                        FlashPreflightCheck(
-                            code="rom_id_match",
-                            passed=False,
-                            blocking=True,
-                            detail=(
-                                f"ECU ROM ID {ecu_rom_id!r} does not match target image "
-                                f"{image_rom_id!r}."
-                            ),
-                        )
-                    )
-                else:
-                    checks.append(
-                        FlashPreflightCheck(
-                            code="rom_id_match",
-                            passed=True,
-                            blocking=True,
-                            detail=(
-                                f"ROM ID match verified ({ecu_rom_id or image_rom_id or 'unconstrained'})."
-                            ),
-                        )
-                    )
-            elif ecu_rom_id and image_rom_id and not _ids_compatible(ecu_rom_id, image_rom_id):
+            if rom_definition is None:
                 checks.append(
                     FlashPreflightCheck(
                         code="rom_id_match",
                         passed=False,
                         blocking=True,
-                        detail=f"ECU ROM ID {ecu_rom_id!r} does not match target image {image_rom_id!r}.",
+                        detail=(
+                            "ROM ID match required, but no RomDefinition was supplied "
+                            "(fail-closed; load a definition or disable require_rom_id_match)."
+                        ),
+                    )
+                )
+            elif not img or not def_matches_image:
+                expected_id = (
+                    rom_definition.rom_id.internal_id_string
+                    or rom_definition.rom_id.internal_id_hex
+                    or rom_definition.rom_id.xmlid
+                )
+                checks.append(
+                    FlashPreflightCheck(
+                        code="rom_id_match",
+                        passed=False,
+                        blocking=True,
+                        detail=(
+                            f"Target image does not match ROM definition {rom_definition.rom_id.xmlid!r} "
+                            f"(expected embedded ID {expected_id!r}, found {image_rom_id!r})."
+                        ),
+                    )
+                )
+            elif (not is_recovery) and not ecu_rom_id:
+                checks.append(
+                    FlashPreflightCheck(
+                        code="rom_id_match",
+                        passed=False,
+                        blocking=True,
+                        detail=(
+                            "ROM ID match required, but ECU did not report a ROM/ECU identifier (fail-closed)."
+                        ),
+                    )
+                )
+            elif ecu_rom_id and not (
+                _ids_compatible(ecu_rom_id, image_rom_id)
+                or _ids_compatible(ecu_rom_id, rom_definition.rom_id.xmlid)
+            ):
+                checks.append(
+                    FlashPreflightCheck(
+                        code="rom_id_match",
+                        passed=False,
+                        blocking=True,
+                        detail=(
+                            f"ECU ROM ID {ecu_rom_id!r} does not match target image "
+                            f"{image_rom_id or rom_definition.rom_id.xmlid!r}."
+                        ),
                     )
                 )
             else:
@@ -607,7 +842,9 @@ class FlashStateMachine:
                         code="rom_id_match",
                         passed=True,
                         blocking=True,
-                        detail=f"ROM ID check passed ({ecu_rom_id or image_rom_id or 'no ECU ID constraint'}).",
+                        detail=(
+                            f"ROM ID match verified ({ecu_rom_id or image_rom_id or rom_definition.rom_id.xmlid})."
+                        ),
                     )
                 )
 
@@ -627,16 +864,18 @@ class FlashStateMachine:
                     vres = checksum_verifier(img)
                     if isinstance(vres, ChecksumReport):
                         checksum_report = vres
-                        ok_cs = vres.valid
-                        detail_cs = (
-                            f"Checksums valid ({vres.layout_key}, {len(vres.domains)} domain(s))."
-                            if ok_cs
-                            else "Checksum mismatch: "
-                            + ", ".join(
+                        ok_cs = bool(vres.domains) and vres.valid
+                        if not vres.domains:
+                            detail_cs = f"Checksum report ({vres.layout_key}) verified 0 domains (fail-closed)."
+                        elif ok_cs:
+                            detail_cs = (
+                                f"Checksums valid ({vres.layout_key}, {len(vres.domains)} domain(s))."
+                            )
+                        else:
+                            detail_cs = "Checksum mismatch: " + ", ".join(
                                 f"{d.key}={d.stored:#x}/{d.calculated:#x}"
                                 for d in vres.mismatches
                             )
-                        )
                     else:
                         ok_cs = bool(vres)
                         detail_cs = (
@@ -659,7 +898,7 @@ class FlashStateMachine:
                 reg = self._checksum_registry or default_checksum_registry()
                 try:
                     report = verify_rom_definition_checksums(img, rom_definition, registry=reg)
-                except ChecksumError as exc:
+                except Exception as exc:
                     checks.append(
                         FlashPreflightCheck(
                             code="checksum_valid",
@@ -678,6 +917,18 @@ class FlashStateMachine:
                                 detail=(
                                     f"No ChecksumProvider handles ROM definition "
                                     f"{rom_definition.rom_id.xmlid!r} (fail-closed)."
+                                ),
+                            )
+                        )
+                    elif not report.domains:
+                        checksum_report = report
+                        checks.append(
+                            FlashPreflightCheck(
+                                code="checksum_valid",
+                                passed=False,
+                                blocking=True,
+                                detail=(
+                                    f"Checksum report ({report.layout_key}) verified 0 domains (fail-closed)."
                                 ),
                             )
                         )
@@ -721,7 +972,7 @@ class FlashStateMachine:
                     )
                 )
 
-        # 9. Battery voltage check (blocking when readable & out of range; advisory when unavailable)
+        # 9. Battery voltage check (blocking when readable & out of range or probe error on live write)
         vbatt, vbatt_err = _probe_battery_voltage(provider, connection, ident)
         if vbatt is not None:
             in_range = eff_policy.min_battery_voltage <= vbatt <= eff_policy.max_battery_voltage
@@ -741,21 +992,26 @@ class FlashStateMachine:
                     ),
                 )
             )
+        elif vbatt_err:
+            checks.append(
+                FlashPreflightCheck(
+                    code="battery_voltage",
+                    passed=False,
+                    blocking=real_write,
+                    detail=f"Battery voltage probe error ({vbatt_err}); blocking live write.",
+                )
+            )
         else:
             checks.append(
                 FlashPreflightCheck(
                     code="battery_voltage",
                     passed=False,
                     blocking=False,
-                    detail=(
-                        f"Battery voltage probe failed ({vbatt_err}); verify charger connected manually."
-                        if vbatt_err
-                        else "Adapter does not report battery voltage; verify stable >= 12.0 V supply."
-                    ),
+                    detail="Adapter does not report battery voltage; verify stable >= 12.0 V supply.",
                 )
             )
 
-        # 10. Automatic readback backup directory check
+        # 10. Automatic readback backup directory check (non-mutating during preflight)
         if (not is_recovery) and eff_policy.require_readback_backup and real_write:
             if eff_policy.backup_dir is None:
                 checks.append(
@@ -767,31 +1023,21 @@ class FlashStateMachine:
                     )
                 )
             else:
-                try:
-                    eff_policy.backup_dir.mkdir(parents=True, exist_ok=True)
-                    checks.append(
-                        FlashPreflightCheck(
-                            code="backup_dir_ready",
-                            passed=True,
-                            blocking=True,
-                            detail=f"Backup directory ready: {eff_policy.backup_dir}",
-                        )
+                ok_dir, dir_detail = _check_backup_dir_writable(eff_policy.backup_dir)
+                checks.append(
+                    FlashPreflightCheck(
+                        code="backup_dir_ready",
+                        passed=ok_dir,
+                        blocking=True,
+                        detail=dir_detail,
                     )
-                except OSError as exc:
-                    checks.append(
-                        FlashPreflightCheck(
-                            code="backup_dir_ready",
-                            passed=False,
-                            blocking=True,
-                            detail=f"Backup directory is not writable: {exc}",
-                        )
-                    )
+                )
 
         # 11. Explicit operator confirmation & confirmation token
         token_ecu = ident.display_id if ident is not None else (image_rom_id or "ECU")
         exp_token = expected_confirmation_token(token_ecu, img_sha, operation=operation)
         if real_write:
-            token_ok = bool(confirmed) and (confirm_token.strip().upper() == exp_token)
+            token_ok = bool(confirmed) and ((confirm_token or "").strip().upper() == exp_token)
             checks.append(
                 FlashPreflightCheck(
                     code="operator_confirmation",
@@ -878,13 +1124,15 @@ class FlashStateMachine:
                 saved_path = Path(output_path)
                 _atomic_write_bytes(saved_path, data)
                 if _sha256_hex(saved_path.read_bytes()) != digest:
+                    saved_path.unlink(missing_ok=True)
                     raise OSError(f"saved ROM file failed SHA-256 verification: {saved_path}")
+            saved_note = f", saved to {saved_path}" if saved_path is not None else ""
             self._set_state(
                 "complete",
                 on_progress=on_progress,
                 bytes_done=len(data),
                 bytes_total=len(data),
-                message=f"ROM read complete ({len(data)} bytes, sha256={digest[:12]}).",
+                message=f"ROM read complete ({len(data)} bytes, sha256={digest[:12]}{saved_note}).",
             )
             return FlashSessionOutcome(
                 ok=True,
@@ -894,7 +1142,7 @@ class FlashStateMachine:
                 sha256=digest,
                 rom_bytes=data,
                 backup_path=saved_path,
-                detail=f"Read {len(data)} bytes (sha256={digest[:12]}).",
+                detail=f"Read {len(data)} bytes (sha256={digest[:12]}{saved_note}).",
             )
         except FlashAbortedError as exc:
             self._set_state("aborted", on_progress=on_progress, message=str(exc))
@@ -913,6 +1161,7 @@ class FlashStateMachine:
                 error=str(exc),
             )
         finally:
+            self._ensure_terminal_state()
             self._op_lock.release()
 
     def verify_rom(
@@ -944,7 +1193,18 @@ class FlashStateMachine:
                 message="Verifying ECU flash against target image...",
             )
             self._check_cancelled()
-            res: FlashResult = provider.verify_rom(connection, img)
+
+            def _ver_prog(done: int, total: int) -> None:
+                self._check_cancelled()
+                self._set_state(
+                    "verifying",
+                    on_progress=on_progress,
+                    bytes_done=done,
+                    bytes_total=total,
+                    message=f"Verifying ECU flash ({done}/{total} bytes)...",
+                )
+
+            res: FlashResult = _call_verify_rom(provider, connection, img, _ver_prog)
             self._check_cancelled()
             digest = res.sha256 or _sha256_hex(img)
             if res.ok:
@@ -993,6 +1253,7 @@ class FlashStateMachine:
                 error=str(exc),
             )
         finally:
+            self._ensure_terminal_state()
             self._op_lock.release()
 
     def compare_rom(
@@ -1078,6 +1339,7 @@ class FlashStateMachine:
                 error=str(exc),
             )
         finally:
+            self._ensure_terminal_state()
             self._op_lock.release()
 
     def write_rom(
@@ -1111,10 +1373,14 @@ class FlashStateMachine:
         backup_path: Path | None = None
         compare_report: FlashCompareReport | None = None
         preflight: FlashPreflightReport | None = None
+        past_ponr = False
+        actual_blocks: tuple[int, ...] = ()
         try:
             self._set_state("preflight", on_progress=on_progress, message="Running preflight gates...")
             self._check_cancelled()
-            preflight = self.preflight_write(
+            # On live writes never trust a stale caller-supplied ECU identity or battery voltage.
+            live_ident = ecu_identity if eff_policy.dry_run else None
+            preflight = self._preflight_write_unlocked(
                 provider,
                 connection,
                 img,
@@ -1124,7 +1390,7 @@ class FlashStateMachine:
                 confirm_token=confirm_token,
                 operation="write",
                 checksum_verifier=checksum_verifier,
-                ecu_identity=ecu_identity,
+                ecu_identity=live_ident,
             )
             if not preflight.passed:
                 reasons = "; ".join(f"{c.code}: {c.detail}" for c in preflight.blocking_failures)
@@ -1139,16 +1405,26 @@ class FlashStateMachine:
                     error=f"preflight failed: {reasons}",
                 )
 
+            if caps.block_size <= 0:
+                raise ValueError(f"invalid provider block_size={caps.block_size}")
+
             # Automatic stock/readback backup before ANY erase/write.
             ecu_readback: bytes | None = None
-            need_readback = eff_policy.require_readback_backup or (mode == "block")
+            need_readback = (
+                (not eff_policy.dry_run and eff_policy.require_readback_backup)
+                or (mode == "block")
+            )
             if need_readback and caps.supports_read:
                 self._set_state(
                     "backup",
                     on_progress=on_progress,
                     bytes_done=0,
                     bytes_total=len(img),
-                    message="Reading current ECU ROM for automatic backup...",
+                    message=(
+                        "Reading ECU ROM for dry-run diff..."
+                        if eff_policy.dry_run
+                        else "Reading current ECU ROM for automatic backup..."
+                    ),
                 )
                 self._check_cancelled()
 
@@ -1159,14 +1435,28 @@ class FlashStateMachine:
                         on_progress=on_progress,
                         bytes_done=done,
                         bytes_total=total,
-                        message=f"Backing up ECU ROM ({done}/{total} bytes)...",
+                        message=(
+                            f"Reading ECU ROM ({done}/{total} bytes)..."
+                            if eff_policy.dry_run
+                            else f"Backing up ECU ROM ({done}/{total} bytes)..."
+                        ),
                     )
 
                 ecu_readback = bytes(provider.read_rom(connection, on_progress=_backup_prog))
                 self._check_cancelled()
                 if not ecu_readback:
                     raise RuntimeError("ECU readback backup returned empty data; aborting before erase")
-                if eff_policy.require_readback_backup and eff_policy.backup_dir is not None:
+                if eff_policy.require_size_match and len(ecu_readback) != len(img):
+                    raise RuntimeError(
+                        f"ECU readback size {len(ecu_readback)} != target image size {len(img)}; "
+                        f"aborting before erase"
+                    )
+                # Persist backup atomically only for live writes (dry-run stays side-effect-free on disk).
+                if (
+                    (not eff_policy.dry_run)
+                    and eff_policy.require_readback_backup
+                    and eff_policy.backup_dir is not None
+                ):
                     ident = preflight.ecu_identity
                     backup_path, _meta_path = write_atomic_backup(
                         ecu_readback,
@@ -1205,11 +1495,15 @@ class FlashStateMachine:
                 )
 
             total_blocks = max(1, (len(img) + caps.block_size - 1) // caps.block_size)
-            target_blocks = (
-                compare_report.differing_blocks
-                if (mode == "block" and compare_report is not None and compare_report.differing_blocks)
-                else tuple(range(total_blocks))
+            write_blocks_fn = getattr(provider, "write_blocks", None)
+            use_block_write = (
+                mode == "block" and caps.supports_block_write and callable(write_blocks_fn)
             )
+            if use_block_write and compare_report is not None and compare_report.differing_blocks:
+                target_blocks = tuple(b for b in compare_report.differing_blocks if 0 <= b < total_blocks)
+            else:
+                target_blocks = tuple(range(total_blocks))
+            actual_blocks = target_blocks if use_block_write else tuple(range(total_blocks))
 
             self._check_cancelled()
             if eff_policy.dry_run:
@@ -1219,10 +1513,10 @@ class FlashStateMachine:
                     bytes_done=0,
                     bytes_total=len(img),
                     block_index=0,
-                    block_total=len(target_blocks),
-                    message=f"[DRY-RUN] Simulating erase of {len(target_blocks)} block(s)...",
+                    block_total=len(actual_blocks),
+                    message=f"[DRY-RUN] Simulating erase of {len(actual_blocks)} block(s)...",
                 )
-                for i, blk in enumerate(target_blocks):
+                for i, blk in enumerate(actual_blocks):
                     self._check_cancelled()
                     b_start = blk * caps.block_size
                     b_end = min(len(img), b_start + caps.block_size)
@@ -1232,17 +1526,17 @@ class FlashStateMachine:
                         bytes_done=b_end,
                         bytes_total=len(img),
                         block_index=i + 1,
-                        block_total=len(target_blocks),
-                        message=f"[DRY-RUN] Simulating write block {blk} ({i + 1}/{len(target_blocks)})...",
+                        block_total=len(actual_blocks),
+                        message=f"[DRY-RUN] Simulating write block {blk} ({i + 1}/{len(actual_blocks)})...",
                     )
                 self._set_state(
                     "complete",
                     on_progress=on_progress,
                     bytes_done=len(img),
                     bytes_total=len(img),
-                    block_index=len(target_blocks),
-                    block_total=len(target_blocks),
-                    message=f"[DRY-RUN] Simulation succeeded ({len(target_blocks)} block(s)); ECU not modified.",
+                    block_index=len(actual_blocks),
+                    block_total=len(actual_blocks),
+                    message=f"[DRY-RUN] Simulation succeeded ({len(actual_blocks)} block(s)); ECU not modified.",
                 )
                 return FlashSessionOutcome(
                     ok=True,
@@ -1254,23 +1548,24 @@ class FlashStateMachine:
                     backup_path=backup_path,
                     compare_report=compare_report,
                     preflight=preflight,
-                    blocks_written=target_blocks,
-                    detail=f"Dry-run simulation passed ({len(target_blocks)} block(s) planned).",
+                    blocks_written=actual_blocks,
+                    detail=f"Dry-run simulation passed ({len(actual_blocks)} block(s) planned).",
                 )
 
-            # Real ECU erase & write (preflight + backup passed).
+            # Point of no return: real ECU erase & write (preflight + backup passed).
+            # Never raise FlashAbortedError inside mid-write callbacks to avoid bricking the ECU.
+            past_ponr = True
             self._set_state(
                 "erasing",
                 on_progress=on_progress,
                 bytes_done=0,
                 bytes_total=len(img),
                 block_index=0,
-                block_total=len(target_blocks),
-                message=f"Erasing and programming {len(target_blocks)} block(s)...",
+                block_total=len(actual_blocks),
+                message=f"Erasing and programming {len(actual_blocks)} block(s) (do not interrupt)...",
             )
 
             def _write_prog(done: int, total: int) -> None:
-                self._check_cancelled()
                 self._set_state(
                     "writing",
                     on_progress=on_progress,
@@ -1279,12 +1574,11 @@ class FlashStateMachine:
                     message=f"Programming ECU flash ({done}/{total} bytes)...",
                 )
 
-            write_blocks_fn = getattr(provider, "write_blocks", None)
-            if mode == "block" and caps.supports_block_write and callable(write_blocks_fn):
+            if use_block_write:
                 res: FlashResult = write_blocks_fn(
                     connection,
                     img,
-                    target_blocks,
+                    actual_blocks,
                     confirmed=True,
                     on_progress=_write_prog,
                 )
@@ -1311,12 +1605,18 @@ class FlashStateMachine:
                     backup_path=backup_path,
                     compare_report=compare_report,
                     preflight=preflight,
-                    blocks_written=target_blocks,
+                    blocks_written=actual_blocks,
+                    ecu_corrupted_possible=True,
                     error=res.detail or "ECU flash write failed",
                 )
 
             # Post-write verification
-            if eff_policy.verify_after_write and caps.supports_verify:
+            verified = False
+            if eff_policy.verify_after_write:
+                if not caps.supports_verify:
+                    raise RuntimeError(
+                        f"post-write verification required, but provider {provider.provider_id!r} cannot verify"
+                    )
                 self._set_state(
                     "verifying",
                     on_progress=on_progress,
@@ -1324,7 +1624,18 @@ class FlashStateMachine:
                     bytes_total=len(img),
                     message="Verifying programmed ECU flash...",
                 )
-                vres = provider.verify_rom(connection, img)
+                vres = _call_verify_rom(
+                    provider,
+                    connection,
+                    img,
+                    lambda d, t: self._set_state(
+                        "verifying",
+                        on_progress=on_progress,
+                        bytes_done=d,
+                        bytes_total=t,
+                        message=f"Verifying programmed ECU flash ({d}/{t} bytes)...",
+                    ),
+                )
                 if not vres.ok:
                     self._set_state(
                         "error",
@@ -1341,18 +1652,25 @@ class FlashStateMachine:
                         backup_path=backup_path,
                         compare_report=compare_report,
                         preflight=preflight,
-                        blocks_written=target_blocks,
+                        blocks_written=actual_blocks,
+                        ecu_corrupted_possible=True,
                         error=f"post-write verification failed: {vres.detail}",
                     )
+                verified = True
 
+            complete_msg = (
+                f"ECU write complete and verified ({len(actual_blocks)} block(s))."
+                if verified
+                else f"ECU write complete ({len(actual_blocks)} block(s); post-write verify disabled)."
+            )
             self._set_state(
                 "complete",
                 on_progress=on_progress,
                 bytes_done=len(img),
                 bytes_total=len(img),
-                block_index=len(target_blocks),
-                block_total=len(target_blocks),
-                message=f"ECU write complete and verified ({len(target_blocks)} block(s)).",
+                block_index=len(actual_blocks),
+                block_total=len(actual_blocks),
+                message=complete_msg,
             )
             return FlashSessionOutcome(
                 ok=True,
@@ -1364,8 +1682,8 @@ class FlashStateMachine:
                 backup_path=backup_path,
                 compare_report=compare_report,
                 preflight=preflight,
-                blocks_written=target_blocks,
-                detail=res.detail or f"Programmed and verified {len(target_blocks)} block(s).",
+                blocks_written=actual_blocks,
+                detail=res.detail or complete_msg,
             )
         except FlashAbortedError as exc:
             self._set_state("aborted", on_progress=on_progress, message=str(exc))
@@ -1378,6 +1696,8 @@ class FlashStateMachine:
                 backup_path=backup_path,
                 compare_report=compare_report,
                 preflight=preflight,
+                blocks_written=actual_blocks if past_ponr else (),
+                ecu_corrupted_possible=past_ponr,
                 error=str(exc),
             )
         except Exception as exc:
@@ -1391,9 +1711,12 @@ class FlashStateMachine:
                 backup_path=backup_path,
                 compare_report=compare_report,
                 preflight=preflight,
+                blocks_written=actual_blocks if past_ponr else (),
+                ecu_corrupted_possible=past_ponr,
                 error=str(exc),
             )
         finally:
+            self._ensure_terminal_state()
             self._op_lock.release()
 
     def recover_ecu(
@@ -1424,10 +1747,14 @@ class FlashStateMachine:
         img_sha = _sha256_hex(img) if img else ""
         caps = provider_capabilities(provider)
         preflight: FlashPreflightReport | None = None
+        past_ponr = False
+        all_blocks: tuple[int, ...] = ()
         try:
             self._set_state("preflight", on_progress=on_progress, message="Running recovery preflight...")
             self._check_cancelled()
-            preflight = self.preflight_write(
+            # On live recovery never trust stale cached voltage or ECU identity.
+            live_ident = ecu_identity if eff_policy.dry_run else None
+            preflight = self._preflight_write_unlocked(
                 provider,
                 connection,
                 img,
@@ -1437,7 +1764,7 @@ class FlashStateMachine:
                 confirm_token=confirm_token,
                 operation="recovery",
                 checksum_verifier=checksum_verifier,
-                ecu_identity=ecu_identity,
+                ecu_identity=live_ident,
             )
             if not preflight.passed:
                 reasons = "; ".join(f"{c.code}: {c.detail}" for c in preflight.blocking_failures)
@@ -1456,6 +1783,8 @@ class FlashStateMachine:
                     error=f"recovery preflight failed: {reasons}",
                 )
 
+            if caps.block_size <= 0:
+                raise ValueError(f"invalid provider block_size={caps.block_size}")
             total_blocks = max(1, (len(img) + caps.block_size - 1) // caps.block_size)
             all_blocks = tuple(range(total_blocks))
             self._check_cancelled()
@@ -1489,16 +1818,16 @@ class FlashStateMachine:
                     detail="Dry-run recovery simulation passed.",
                 )
 
+            past_ponr = True
             self._set_state(
                 "recovering",
                 on_progress=on_progress,
                 bytes_done=0,
                 bytes_total=len(img),
-                message="Restoring backup image to ECU...",
+                message="Restoring backup image to ECU (do not interrupt)...",
             )
 
             def _rec_prog(done: int, total: int) -> None:
-                self._check_cancelled()
                 self._set_state(
                     "recovering",
                     on_progress=on_progress,
@@ -1537,10 +1866,16 @@ class FlashStateMachine:
                     sha256=img_sha,
                     preflight=preflight,
                     blocks_written=all_blocks,
+                    ecu_corrupted_possible=True,
                     error=res.detail or "ECU recovery write failed",
                 )
 
-            if eff_policy.verify_after_write and caps.supports_verify:
+            verified = False
+            if eff_policy.verify_after_write:
+                if not caps.supports_verify:
+                    raise RuntimeError(
+                        f"post-recovery verification required, but provider {provider.provider_id!r} cannot verify"
+                    )
                 self._set_state(
                     "verifying",
                     on_progress=on_progress,
@@ -1548,7 +1883,18 @@ class FlashStateMachine:
                     bytes_total=len(img),
                     message="Verifying recovered ECU flash...",
                 )
-                vres = provider.verify_rom(connection, img)
+                vres = _call_verify_rom(
+                    provider,
+                    connection,
+                    img,
+                    lambda d, t: self._set_state(
+                        "verifying",
+                        on_progress=on_progress,
+                        bytes_done=d,
+                        bytes_total=t,
+                        message=f"Verifying recovered ECU flash ({d}/{t} bytes)...",
+                    ),
+                )
                 if not vres.ok:
                     self._set_state(
                         "error",
@@ -1564,15 +1910,22 @@ class FlashStateMachine:
                         sha256=img_sha,
                         preflight=preflight,
                         blocks_written=all_blocks,
+                        ecu_corrupted_possible=True,
                         error=f"post-recovery verification failed: {vres.detail}",
                     )
+                verified = True
 
+            rec_msg = (
+                "ECU recovery complete and verified."
+                if verified
+                else "ECU recovery complete (post-write verify disabled)."
+            )
             self._set_state(
                 "complete",
                 on_progress=on_progress,
                 bytes_done=len(img),
                 bytes_total=len(img),
-                message="ECU recovery complete and verified.",
+                message=rec_msg,
             )
             return FlashSessionOutcome(
                 ok=True,
@@ -1583,7 +1936,7 @@ class FlashStateMachine:
                 sha256=img_sha,
                 preflight=preflight,
                 blocks_written=all_blocks,
-                detail=res.detail or "ECU recovered and verified from backup image.",
+                detail=res.detail or rec_msg,
             )
         except FlashAbortedError as exc:
             self._set_state("aborted", on_progress=on_progress, message=str(exc))
@@ -1594,6 +1947,8 @@ class FlashStateMachine:
                 dry_run=eff_policy.dry_run,
                 sha256=img_sha,
                 preflight=preflight,
+                blocks_written=all_blocks if past_ponr else (),
+                ecu_corrupted_possible=past_ponr,
                 error=str(exc),
             )
         except Exception as exc:
@@ -1605,9 +1960,12 @@ class FlashStateMachine:
                 dry_run=eff_policy.dry_run,
                 sha256=img_sha,
                 preflight=preflight,
+                blocks_written=all_blocks if past_ponr else (),
+                ecu_corrupted_possible=past_ponr,
                 error=str(exc),
             )
         finally:
+            self._ensure_terminal_state()
             self._op_lock.release()
 
 

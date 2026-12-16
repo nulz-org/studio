@@ -2761,17 +2761,36 @@ class QtWorkbenchShellTest(unittest.TestCase):
 
     def test_phase4c_flash_dialog_read_verify_compare_write_abort_and_recovery(self) -> None:
         import hashlib
+        import threading
+        import time
+        import types
+        from unittest import mock
+
         from tools.can_dashboard.flashing import (
             SimulatedFlashProvider,
             expected_confirmation_token,
         )
         from tools.can_dashboard.qt_ui.dialogs.flash_dialog import FlashDialog
         from tools.can_dashboard.rom.checksums import ChecksumDomainStatus, ChecksumReport
+        from tools.can_dashboard.rom.defs import RomDefinition, RomIdDef
+        from tools.can_dashboard.rom.engine import RomSession
 
-        stock = bytes(range(256)) * 16  # 4 KiB
+        stock_buf = bytearray(bytes(range(256)) * 16)  # 4 KiB
+        stock_buf[0x10:0x15] = b"JK08A"
+        stock = bytes(stock_buf)
         tuned = bytearray(stock)
         tuned[0x400:0x420] = b"\xAB" * 0x20
         tuned_bytes = bytes(tuned)
+        rom_def = RomDefinition(
+            rom_id=RomIdDef(
+                xmlid="JK08A",
+                internal_id_address=0x10,
+                internal_id_string="JK08A",
+                file_size=len(stock),
+            ),
+            checksum_layout=None,
+            tables=(),
+        )
         valid_cs = lambda _img: ChecksumReport(
             layout_key="sim",
             domains=(ChecksumDomainStatus("main", "sum16", 0, 1, 1),),
@@ -2789,7 +2808,47 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertIsNotNone(win.plugin_host.flash_providers.get("nisprog.sh705x"))
                 self.assertIsNotNone(win.plugin_host.flash_providers.get("j2534.uds"))
 
-                sim = SimulatedFlashProvider(
+                # 1) Verify open_flash_dialog() works with an active dirty RomSession (uses .working, no crash!)
+                dirty_sess = RomSession(rom_def, stock)
+                dirty_sess.working[0x400] ^= 0xFF
+                self.assertTrue(dirty_sess.is_dirty)
+                fake_rom_plugin = types.SimpleNamespace(session=dirty_sess, pack=None)
+                orig_rom_plugin = getattr(win, "rom_plugin", None)
+                win.rom_plugin = fake_rom_plugin  # type: ignore[attr-defined]
+                captured_dlgs: list[FlashDialog] = []
+
+                def _fake_exec(dlg_self: FlashDialog) -> int:
+                    captured_dlgs.append(dlg_self)
+                    self.assertEqual(dlg_self._target_image, bytes(dirty_sess.working))
+                    self.assertIn("unsaved", dlg_self.rom_status_label.text().lower())
+                    return 0
+
+                try:
+                    with mock.patch.object(FlashDialog, "exec", _fake_exec):
+                        win.open_flash_dialog()
+                    self.assertEqual(len(captured_dlgs), 1)
+                finally:
+                    win.rom_plugin = orig_rom_plugin  # type: ignore[attr-defined]
+
+                # 2) Slow-read simulator to exercise REAL threaded Abort, close-guard, and _flashing_active!
+                read_started = threading.Event()
+                allow_next_chunk = threading.Event()
+
+                class _SlowAbortSim(SimulatedFlashProvider):
+                    def read_rom(self, connection, *, on_progress=None):
+                        total = len(self._memory)
+                        out = bytearray()
+                        for idx, off in enumerate(range(0, total, self.chunk_size)):
+                            end = min(total, off + self.chunk_size)
+                            out.extend(self._memory[off:end])
+                            if on_progress is not None:
+                                on_progress(end, total)
+                            if idx == 0 and self.pause_on_first_chunk:
+                                read_started.set()
+                                allow_next_chunk.wait(timeout=3.0)
+                        return bytes(out)
+
+                sim = _SlowAbortSim(
                     stock,
                     provider_id="sim.qt",
                     ecu_id="JK08A",
@@ -2799,13 +2858,21 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     battery_voltage=12.6,
                     write_hardware_qualified=True,
                 )
+                sim.pause_on_first_chunk = False
                 win.plugin_host.flash_providers.register(sim)
 
+                bus_conflict = {"reason": ""}
+                resolver = lambda data: rom_def if rom_def.match_image(data) else None
                 dlg = FlashDialog(
                     win.plugin_host.flash_providers,
                     checksum_registry=win.plugin_host.checksums,
+                    transport_registry=win.plugin_host.transports,
                     active_rom_bytes=tuned_bytes,
+                    active_rom_definition=rom_def,
                     active_rom_label="JK08A tuned.bin",
+                    rom_definition_resolver=resolver,
+                    live_bus_conflict_provider=lambda: bus_conflict["reason"],
+                    on_disconnect_live_bus=lambda: bus_conflict.__setitem__("reason", ""),
                     backup_dir=backup_dir,
                     on_flashing_active_changed=win._set_flashing_active,
                     parent=win,
@@ -2813,71 +2880,123 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 try:
                     dlg.set_checksum_verifier(valid_cs)
                     self.assertTrue(dlg.select_provider("sim.qt"))
-                    # Fail-closed defaults verified.
+                    # Fail-closed defaults and autoDefault=False on all buttons.
                     self.assertTrue(dlg.read_only_checkbox.isChecked())
                     self.assertTrue(dlg.dry_run_checkbox.isChecked())
                     self.assertTrue(dlg.auto_backup_checkbox.isChecked())
                     self.assertFalse(dlg.confirm_checkbox.isChecked())
+                    self.assertFalse(dlg.write_btn.autoDefault())
+                    self.assertFalse(dlg.close_btn.autoDefault())
 
-                    # Read, Verify, Compare
+                    # 3) Cancel in Read ROM QFileDialog must NOT start a dump.
+                    with mock.patch(
+                        "tools.can_dashboard.qt_ui.dialogs.flash_dialog.QFileDialog.getSaveFileName",
+                        return_value=("", ""),
+                    ):
+                        dlg._on_read_clicked()
+                        self.app.processEvents()
+                    self.assertIsNone(dlg.last_read_bytes)
+
+                    # 4) Live bus conflict blocks real-bus provider (nisprog.sh705x) and Disconnect clears it.
+                    bus_conflict["reason"] = "active live CAN connection"
+                    self.assertTrue(dlg.select_provider("nisprog.sh705x"))
+                    self.assertFalse(dlg.read_btn.isEnabled())
+                    self.assertFalse(dlg.run_read().ok)
+                    dlg.disconnect_bus_btn.click()
+                    self.assertEqual(bus_conflict["reason"], "")
+                    self.assertTrue(dlg.read_btn.isEnabled())
+                    self.assertTrue(dlg.select_provider("sim.qt"))
+
+                    # 5) Read, Compare (detailed regions in log), Verify
                     read_out = dlg.run_read(output_path=root / "qt_dump.bin")
-                    self.assertTrue(read_out.ok)
+                    self.assertTrue(read_out.ok, read_out.error)
                     self.assertEqual((root / "qt_dump.bin").read_bytes(), stock)
 
                     cmp_out = dlg.run_compare()
                     self.assertTrue(cmp_out.ok)
                     assert cmp_out.compare_report is not None
                     self.assertEqual(cmp_out.compare_report.differing_blocks, (1,))
+                    self.assertIn("0x000400..0x000420", dlg.log_box.toPlainText())
 
                     ver_mismatch = dlg.run_verify()
                     self.assertFalse(ver_mismatch.ok)
 
-                    # Dry-run write succeeds without modifying ECU.
+                    # 6) Dry-run write succeeds without modifying ECU or writing backup files on disk.
                     dry_out = dlg.run_write()
-                    self.assertTrue(dry_out.ok)
+                    self.assertTrue(dry_out.ok, dry_out.error)
                     self.assertTrue(dry_out.dry_run)
                     self.assertEqual(sim.rom_bytes, stock)
+                    self.assertFalse(backup_dir.exists())
 
-                    # Live write without confirmation token is blocked by preflight.
+                    # 7) Toggling policy invalidates confirmation & preflight; live write without token blocked.
+                    dlg.confirm_checkbox.setChecked(True)
+                    dlg.confirm_token_edit.setText("STALE-TOKEN")
                     dlg.read_only_checkbox.setChecked(False)
+                    self.assertFalse(dlg.confirm_checkbox.isChecked())
+                    self.assertEqual(dlg.confirm_token_edit.text(), "")
                     dlg.dry_run_checkbox.setChecked(False)
                     blocked = dlg.run_write()
                     self.assertFalse(blocked.ok)
                     self.assertGreater(dlg.preflight_table.rowCount(), 0)
 
-                    # Write-abort cleanly aborts during readback backup without modifying ECU.
+                    # 8) Real threaded Abort via abort_btn.click() + active close guards + install_safety_state!
                     write_tok = expected_confirmation_token(
                         "JK08A", hashlib.sha256(tuned_bytes).hexdigest(), operation="write"
                     )
                     dlg.confirm_checkbox.setChecked(True)
                     dlg.confirm_token_edit.setText(write_tok)
-                    orig_on_prog = dlg._on_progress
-
-                    def _abort_once(prog) -> None:
-                        orig_on_prog(prog)
-                        if prog.state == "backup" and prog.bytes_done > 0:
-                            dlg.request_abort()
-
-                    dlg._on_progress = _abort_once  # type: ignore[method-assign]
-                    abort_out = dlg.run_write()
-                    dlg._on_progress = orig_on_prog  # type: ignore[method-assign]
+                    sim.pause_on_first_chunk = True
+                    read_started.clear()
+                    allow_next_chunk.clear()
+                    self.assertTrue(dlg.start_write())
+                    self.assertTrue(read_started.wait(timeout=3.0))
+                    # Pump queued state_changed signal onto GUI thread.
+                    for _ in range(10):
+                        self.app.processEvents()
+                        time.sleep(0.01)
+                    self.assertTrue(win._flashing_active)
+                    self.assertTrue(win.install_safety_state().flashing)
+                    self.assertFalse(win.confirm_close_for_update())
+                    self.assertFalse(win._menu_actions["tools.flasher"].isEnabled())
+                    # reject / accept / done / close must all refuse while flashing is active.
+                    dlg.reject()
+                    dlg.accept()
+                    dlg.done(0)
+                    self.assertTrue(dlg.is_operation_active)
+                    # Click real Abort button on GUI thread and release worker.
+                    self.assertTrue(dlg.abort_btn.isEnabled())
+                    dlg.abort_btn.click()
+                    allow_next_chunk.set()
+                    abort_out = dlg.wait_for_operation(timeout_s=5.0)
+                    sim.pause_on_first_chunk = False
                     self.assertFalse(abort_out.ok)
                     self.assertEqual(abort_out.state, "aborted")
                     self.assertFalse(win._flashing_active)
+                    self.assertTrue(win._menu_actions["tools.flasher"].isEnabled())
                     self.assertEqual(sim.rom_bytes, stock)
+                    # Confirmation was cleared after write attempt.
+                    self.assertFalse(dlg.confirm_checkbox.isChecked())
+                    self.assertEqual(dlg.confirm_token_edit.text(), "")
 
-                    # Real block write + Verify PASS + backup captured.
+                    # 9) Real block write + Verify PASS + backup captured.
+                    dlg.confirm_checkbox.setChecked(True)
+                    dlg.confirm_token_edit.setText(write_tok)
                     ok_write = dlg.run_write()
                     self.assertTrue(ok_write.ok, ok_write.error)
                     self.assertEqual(sim.rom_bytes, tuned_bytes)
                     self.assertTrue(dlg.run_verify().ok)
                     self.assertIsNotNone(dlg.last_backup_path)
 
-                    # Simulated mid-write fault followed by Recovery from automatic backup.
+                    # 10) Stale RomDefinition is cleared when switching to an unmatched ROM image.
+                    dlg.set_target_image(b"\x00" * 64, rom_definition=None, label="unknown.bin")
+                    self.assertIsNone(dlg._rom_definition)
+                    # Restore matched tuned2 image for fault + recovery test.
                     sim.fail_write_after_blocks = 0
                     tuned2 = bytearray(tuned_bytes)
                     tuned2[0x800] ^= 0xFF
-                    dlg.set_target_image(bytes(tuned2), label="tuned2.bin")
+                    dlg.set_target_image(bytes(tuned2), rom_definition=None, label="tuned2.bin")
+                    self.assertIs(dlg._rom_definition, rom_def)
+                    dlg.confirm_checkbox.setChecked(True)
                     dlg.confirm_token_edit.setText(
                         expected_confirmation_token(
                             "JK08A", hashlib.sha256(bytes(tuned2)).hexdigest(), operation="write"
@@ -2885,12 +3004,15 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     )
                     fault_out = dlg.run_write()
                     self.assertFalse(fault_out.ok)
+                    self.assertTrue(fault_out.ecu_corrupted_possible)
                     self.assertTrue(sim.corrupted)
 
+                    # Recovery restores exact stock image from verified backup (and refuses if backup missing).
                     sim.fail_write_after_blocks = None
                     rec_tok = expected_confirmation_token(
                         "JK08A", hashlib.sha256(stock).hexdigest(), operation="recovery"
                     )
+                    dlg.confirm_checkbox.setChecked(True)
                     dlg.confirm_token_edit.setText(rec_tok)
                     rec_out = dlg.run_recovery(backup_image=stock)
                     self.assertTrue(rec_out.ok, rec_out.error)

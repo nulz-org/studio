@@ -41,6 +41,40 @@ UDS_DID_VIN = 0xF190
 UDS_DID_ECU_SW_VER = 0xF189
 UDS_DID_PART_NUM = 0xF187
 
+# Classic ISO 15765-2 single-message payload max (4095) minus 2-byte 0x36 header.
+UDS_ISOTP_MAX_TRANSFER_DATA = 4093
+
+
+def _decode_alfid(alfid: int) -> tuple[int, int]:
+    """Decode ISO 14229-1 addressAndLengthFormatIdentifier into ``(addr_len, size_len)``."""
+    val = int(alfid) & 0xFF
+    addr_len = val & 0x0F
+    size_len = (val >> 4) & 0x0F
+    if not (1 <= addr_len <= 4) or not (1 <= size_len <= 4):
+        raise ProtocolError(
+            f"invalid UDS addressAndLengthFormatIdentifier 0x{val:02X} "
+            f"(addr_len={addr_len}, size_len={size_len}; each must be 1..4)"
+        )
+    return addr_len, size_len
+
+
+def _encode_addr_len(alfid: int, address: int, length: int) -> bytes:
+    """Validate and big-endian encode ``(address, length)`` according to ``alfid``."""
+    addr_len, size_len = _decode_alfid(alfid)
+    addr_i = int(address)
+    len_i = int(length)
+    max_addr = (1 << (8 * addr_len)) - 1
+    max_len = (1 << (8 * size_len)) - 1
+    if not (0 <= addr_i <= max_addr):
+        raise ProtocolError(
+            f"address 0x{addr_i:X} out of range for {addr_len}-byte ALFID 0x{alfid & 0xFF:02X}"
+        )
+    if not (1 <= len_i <= max_len):
+        raise ProtocolError(
+            f"length {len_i} out of range for {size_len}-byte ALFID 0x{alfid & 0xFF:02X}"
+        )
+    return addr_i.to_bytes(addr_len, "big") + len_i.to_bytes(size_len, "big")
+
 
 @dataclass(frozen=True)
 class UdsFlashConfig:
@@ -61,7 +95,9 @@ class UdsFlashConfig:
     seed_key_fn: Callable[[bytes], bytes] | None = None
     erase_routine_id: int | None = 0xFF00
     check_memory_routine_id: int | None = None
+    check_memory_ok_status: int = 0x00
     reset_after_write: bool = True
+    post_reset_delay_s: float = 0.0
     timeout_s: float = 2.0
     keepalive_interval_s: float = 1.5
     hardware_qualified: bool = False
@@ -79,9 +115,11 @@ class UdsFlashProvider:
         config: UdsFlashConfig | None = None,
         *,
         clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.config = config if config is not None else UdsFlashConfig()
         self._clock = clock
+        self._sleep = sleep
 
     def capabilities(self) -> FlashCapabilities:
         return FlashCapabilities(
@@ -92,7 +130,7 @@ class UdsFlashProvider:
             supports_recovery=True,
             write_hardware_qualified=bool(self.config.hardware_qualified),
             read_only_default=True,
-            supported_transports=("j2534", "python_can"),
+            supported_transports=("j2534", "python-can"),
             expected_rom_sizes=(self.config.rom_size,) if self.config.rom_size > 0 else (),
             block_size=self.config.block_size,
             notes=(
@@ -117,15 +155,15 @@ class UdsFlashProvider:
             clock=self._clock,
         )
 
-    def _maybe_keepalive(self, client: IsoTpRequestClient, last_ka: float) -> float:
-        now = self._clock()
-        if now - last_ka >= self.config.keepalive_interval_s:
-            try:
-                client.send_only(bytes((UDS_SID_TESTER_PRESENT, 0x80)))
-            except Exception:
-                pass
-            return now
-        return last_ka
+    def _enter_session(self, client: IsoTpRequestClient, session: int) -> None:
+        resp = client.request(
+            bytes((UDS_SID_DIAG_SESSION, session & 0xFF)),
+            timeout_s=self.config.timeout_s,
+        )
+        if len(resp) < 2 or resp[0] != (UDS_SID_DIAG_SESSION + 0x40) or resp[1] != (session & 0xFF):
+            raise ProtocolError(
+                f"UDS 0x10 DiagnosticSessionControl (0x{session:02X}) rejected: {resp.hex()}"
+            )
 
     def _security_unlock(self, client: IsoTpRequestClient) -> None:
         if self.config.seed_key_fn is None:
@@ -141,48 +179,58 @@ class UdsFlashProvider:
         if not seed or all(b == 0 for b in seed):
             return
         key = bytes(self.config.seed_key_fn(seed))
+        expected_sub = (lvl + 1) & 0xFF
         kresp = client.request(
-            bytes((UDS_SID_SECURITY_ACCESS, (lvl + 1) & 0xFF)) + key,
+            bytes((UDS_SID_SECURITY_ACCESS, expected_sub)) + key,
             timeout_s=self.config.timeout_s,
         )
-        if len(kresp) < 2 or kresp[0] != (UDS_SID_SECURITY_ACCESS + 0x40):
+        if (
+            len(kresp) < 2
+            or kresp[0] != (UDS_SID_SECURITY_ACCESS + 0x40)
+            or kresp[1] != expected_sub
+        ):
             raise ProtocolError(f"UDS 0x27 key rejected: {kresp.hex()}")
 
-    def _read_did_ascii(self, client: IsoTpRequestClient, did: int) -> str:
+    def _read_did_ascii(self, client: IsoTpRequestClient, did: int) -> tuple[str, str]:
+        did_bytes = struct.pack(">H", did & 0xFFFF)
         try:
             resp = client.request(
-                bytes((UDS_SID_READ_DID, (did >> 8) & 0xFF, did & 0xFF)),
+                bytes((UDS_SID_READ_DID,)) + did_bytes,
                 timeout_s=self.config.timeout_s,
             )
-        except Exception:
-            return ""
-        if len(resp) >= 3 and resp[0] == (UDS_SID_READ_DID + 0x40):
-            return resp[3:].decode("ascii", errors="ignore").strip("\x00 ")
-        return ""
+        except Exception as exc:
+            return "", str(exc)
+        if len(resp) >= 3 and resp[0] == (UDS_SID_READ_DID + 0x40) and resp[1:3] == did_bytes:
+            return resp[3:].decode("ascii", errors="ignore").strip("\x00 "), ""
+        return "", f"unexpected 0x22 response for DID 0x{did:04X}: {resp.hex()}"
 
     def read_battery_voltage(self, connection: Any) -> float | None:
         fn = getattr(connection, "read_battery_voltage", None)
         if callable(fn):
-            try:
-                val = fn()
-                return None if val is None else float(val)
-            except Exception:
-                return None
+            val = fn()
+            return None if val is None else float(val)
         return None
 
     def identify_ecu(self, connection: Any) -> FlashEcuIdentity:
         client = self._client(connection)
-        sw = self._read_did_ascii(client, UDS_DID_ECU_SW_VER)
-        part = self._read_did_ascii(client, UDS_DID_PART_NUM)
-        vin = self._read_did_ascii(client, UDS_DID_VIN)
-        vbatt = self.read_battery_voltage(connection)
+        sw, sw_err = self._read_did_ascii(client, UDS_DID_ECU_SW_VER)
+        part, part_err = self._read_did_ascii(client, UDS_DID_PART_NUM)
+        vin, vin_err = self._read_did_ascii(client, UDS_DID_VIN)
+        if not (sw or part or vin):
+            errors = "; ".join(e for e in (sw_err, part_err, vin_err) if e)
+            raise ProtocolError(f"UDS ECU identification failed (no DID responded): {errors}")
+        vbatt: float | None = None
+        try:
+            vbatt = self.read_battery_voltage(connection)
+        except Exception:
+            vbatt = None
         extra: dict[str, str] = {}
         if vin:
             extra["vin"] = vin
         if part:
             extra["part_number"] = part
         return FlashEcuIdentity(
-            ecu_id=part or sw or "UDS-ECU",
+            ecu_id=part or sw or vin,
             rom_id=sw or part,
             mcu="UDS",
             rom_size=self.config.rom_size,
@@ -199,20 +247,21 @@ class UdsFlashProvider:
     ) -> bytes:
         """Read ECU memory over UDS ``0x10 0x03`` + optional ``0x27`` + chunked ``0x23``."""
         client = self._client(connection)
-        client.request(bytes((UDS_SID_DIAG_SESSION, 0x03)), timeout_s=self.config.timeout_s)
+        self._enter_session(client, 0x03)
         self._security_unlock(client)
 
         total = int(self.config.rom_size)
+        if total <= 0:
+            raise ProtocolError(f"configured rom_size must be positive, got {total}")
         base = int(self.config.base_address)
-        chunk_sz = max(1, min(0xFF, int(self.config.read_chunk_size)))
+        _addr_len, size_len = _decode_alfid(self.config.read_alfid)
+        max_len_for_alfid = min(UDS_ISOTP_MAX_TRANSFER_DATA, (1 << (8 * size_len)) - 1)
+        chunk_sz = max(1, min(max_len_for_alfid, int(self.config.read_chunk_size)))
         out = bytearray()
-        last_ka = self._clock()
         for off in range(0, total, chunk_sz):
             nbytes = min(chunk_sz, total - off)
-            last_ka = self._maybe_keepalive(client, last_ka)
-            req = (
-                bytes((UDS_SID_READ_MEM, self.config.read_alfid & 0xFF))
-                + struct.pack(">IB", base + off, nbytes)
+            req = bytes((UDS_SID_READ_MEM, self.config.read_alfid & 0xFF)) + _encode_addr_len(
+                self.config.read_alfid, base + off, nbytes
             )
             resp = client.request(req, timeout_s=self.config.timeout_s)
             if not resp or resp[0] != (UDS_SID_READ_MEM + 0x40):
@@ -239,39 +288,66 @@ class UdsFlashProvider:
         progress_total: int,
         on_progress: Callable[[int, int], None] | None = None,
     ) -> None:
+        encoded_addr_len = _encode_addr_len(self.config.address_len_format, address, len(payload))
         if self.config.erase_routine_id is not None:
             rid = self.config.erase_routine_id & 0xFFFF
+            rid_bytes = struct.pack(">H", rid)
             erase_req = (
-                bytes((UDS_SID_ROUTINE_CONTROL, 0x01, (rid >> 8) & 0xFF, rid & 0xFF))
-                + struct.pack(">II", address, len(payload))
+                bytes((UDS_SID_ROUTINE_CONTROL, 0x01))
+                + rid_bytes
+                + encoded_addr_len
             )
             erase_resp = client.request(erase_req, timeout_s=self.config.timeout_s)
-            if not erase_resp or erase_resp[0] != (UDS_SID_ROUTINE_CONTROL + 0x40):
-                raise ProtocolError(f"UDS 0x31 EraseMemory rejected at 0x{address:08X}: {erase_resp.hex()}")
+            if (
+                len(erase_resp) < 4
+                or erase_resp[0] != (UDS_SID_ROUTINE_CONTROL + 0x40)
+                or erase_resp[1] != 0x01
+                or erase_resp[2:4] != rid_bytes
+            ):
+                raise ProtocolError(
+                    f"UDS 0x31 EraseMemory rejected at 0x{address:08X}: {erase_resp.hex()}"
+                )
 
         dl_req = (
-            bytes((UDS_SID_REQUEST_DOWNLOAD, self.config.data_format_id & 0xFF, self.config.address_len_format & 0xFF))
-            + struct.pack(">II", address, len(payload))
+            bytes(
+                (
+                    UDS_SID_REQUEST_DOWNLOAD,
+                    self.config.data_format_id & 0xFF,
+                    self.config.address_len_format & 0xFF,
+                )
+            )
+            + encoded_addr_len
         )
         dl_resp = client.request(dl_req, timeout_s=self.config.timeout_s)
-        if len(dl_resp) < 2 or dl_resp[0] != (UDS_SID_REQUEST_DOWNLOAD + 0x40):
+        if len(dl_resp) < 3 or dl_resp[0] != (UDS_SID_REQUEST_DOWNLOAD + 0x40):
             raise ProtocolError(f"UDS 0x34 RequestDownload rejected: {dl_resp.hex()}")
 
-        # Parse maxNumberOfBlockLength from 0x74 response when present (ISO 14229-1).
-        max_block = int(self.config.transfer_chunk_size)
+        # Strictly parse maxNumberOfBlockLength from 0x74 response (ISO 14229-1).
         len_fmt = (dl_resp[1] >> 4) & 0x0F
-        if len_fmt > 0 and len(dl_resp) >= 2 + len_fmt:
-            ecu_max = int.from_bytes(dl_resp[2 : 2 + len_fmt], "big")
-            # Subtract 2-byte header (0x36 + BSC)
-            if ecu_max > 2:
-                max_block = min(max_block, ecu_max - 2)
-        max_block = max(1, max_block)
+        if len_fmt == 0 or len(dl_resp) < 2 + len_fmt:
+            raise ProtocolError(
+                f"UDS 0x74 RequestDownload response has invalid lengthFormatIdentifier: {dl_resp.hex()}"
+            )
+        ecu_max = int.from_bytes(dl_resp[2 : 2 + len_fmt], "big")
+        if ecu_max <= 2:
+            raise ProtocolError(
+                f"UDS 0x74 RequestDownload reported invalid maxNumberOfBlockLength={ecu_max}"
+            )
+        max_block = min(
+            int(self.config.transfer_chunk_size),
+            ecu_max - 2,
+            UDS_ISOTP_MAX_TRANSFER_DATA,
+        )
+        if max_block <= 0:
+            raise ProtocolError(
+                f"invalid transfer chunk size (config={self.config.transfer_chunk_size}, ecu_max={ecu_max})"
+            )
 
+        # ISO 14229-1 Table 404: BSC starts at 0x01 and wraps 0xFF -> 0x00 -> 0x01.
+        # Active 0x36 traffic refreshes S3Server; never inject 0x3E 0x80 mid-transfer.
         bsc = 1
-        last_ka = self._clock()
         for off in range(0, len(payload), max_block):
             chunk = payload[off : off + max_block]
-            last_ka = self._maybe_keepalive(client, last_ka)
             td_resp = client.request(
                 bytes((UDS_SID_TRANSFER_DATA, bsc)) + chunk,
                 timeout_s=self.config.timeout_s,
@@ -280,7 +356,7 @@ class UdsFlashProvider:
                 raise ProtocolError(
                     f"UDS 0x36 TransferData rejected at block {bsc}: {td_resp.hex()}"
                 )
-            bsc = (bsc % 255) + 1
+            bsc = (bsc + 1) & 0xFF
             if on_progress is not None:
                 on_progress(min(progress_total, progress_offset + off + len(chunk)), progress_total)
 
@@ -305,18 +381,30 @@ class UdsFlashProvider:
                 ok=False,
                 detail="UDS write blocked: target hardware qualification is not enabled",
             )
+        if int(self.config.block_size) <= 0:
+            return FlashResult(
+                ok=False,
+                detail=f"UDS write rejected: invalid block_size={self.config.block_size}",
+            )
         if self.config.rom_size > 0 and len(image) != self.config.rom_size:
             return FlashResult(
                 ok=False,
                 detail=f"image size {len(image)} != configured ROM size {self.config.rom_size}",
             )
+        block_list = tuple(sorted({int(b) for b in blocks}))
+        if not block_list:
+            return FlashResult(ok=False, detail="UDS write rejected: block list is empty")
+        if any(b < 0 for b in block_list):
+            return FlashResult(
+                ok=False,
+                detail=f"UDS write rejected: negative block index in {block_list!r}",
+            )
 
         client = self._client(connection)
-        client.request(bytes((UDS_SID_DIAG_SESSION, 0x02)), timeout_s=self.config.timeout_s)
+        self._enter_session(client, 0x02)
         self._security_unlock(client)
 
-        block_size = max(1, int(self.config.block_size))
-        block_list = tuple(sorted({int(b) for b in blocks}))
+        block_size = int(self.config.block_size)
         total = len(image)
         written = 0
         for blk in block_list:
@@ -336,11 +424,18 @@ class UdsFlashProvider:
 
         if self.config.check_memory_routine_id is not None:
             rid = self.config.check_memory_routine_id & 0xFFFF
+            rid_bytes = struct.pack(">H", rid)
             chk = client.request(
-                bytes((UDS_SID_ROUTINE_CONTROL, 0x01, (rid >> 8) & 0xFF, rid & 0xFF)),
+                bytes((UDS_SID_ROUTINE_CONTROL, 0x01)) + rid_bytes,
                 timeout_s=self.config.timeout_s,
             )
-            if not chk or chk[0] != (UDS_SID_ROUTINE_CONTROL + 0x40):
+            if (
+                len(chk) < 4
+                or chk[0] != (UDS_SID_ROUTINE_CONTROL + 0x40)
+                or chk[1] != 0x01
+                or chk[2:4] != rid_bytes
+                or (len(chk) >= 5 and chk[4] != (self.config.check_memory_ok_status & 0xFF))
+            ):
                 return FlashResult(
                     ok=False,
                     bytes_transferred=written,
@@ -352,6 +447,8 @@ class UdsFlashProvider:
                 client.request(bytes((UDS_SID_ECU_RESET, 0x01)), timeout_s=self.config.timeout_s)
             except Exception:
                 pass
+            if self.config.post_reset_delay_s > 0:
+                self._sleep(self.config.post_reset_delay_s)
 
         return FlashResult(
             ok=True,
@@ -368,6 +465,11 @@ class UdsFlashProvider:
         confirmed: bool = False,
         on_progress: Callable[[int, int], None] | None = None,
     ) -> FlashResult:
+        if int(self.config.block_size) <= 0:
+            return FlashResult(
+                ok=False,
+                detail=f"UDS write rejected: invalid block_size={self.config.block_size}",
+            )
         total_blocks = max(1, (len(image) + self.config.block_size - 1) // self.config.block_size)
         return self.write_blocks(
             connection,
@@ -392,8 +494,14 @@ class UdsFlashProvider:
             on_progress=on_progress,
         )
 
-    def verify_rom(self, connection: Any, image: bytes) -> FlashResult:
-        ecu_bytes = self.read_rom(connection)
+    def verify_rom(
+        self,
+        connection: Any,
+        image: bytes,
+        *,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> FlashResult:
+        ecu_bytes = self.read_rom(connection, on_progress=on_progress)
         ecu_sha = hashlib.sha256(ecu_bytes).hexdigest()
         img_sha = hashlib.sha256(image).hexdigest()
         if ecu_bytes == bytes(image):
@@ -439,6 +547,7 @@ class UdsFlashPlugin:
 __all__ = [
     "UDS_FLASH_PLUGIN_ID",
     "UDS_FLASH_PROVIDER_ID",
+    "UDS_ISOTP_MAX_TRANSFER_DATA",
     "UdsFlashConfig",
     "UdsFlashPlugin",
     "UdsFlashProvider",

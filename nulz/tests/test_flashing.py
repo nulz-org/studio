@@ -5,21 +5,28 @@ from __future__ import annotations
 from collections import deque
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import tempfile
+import threading
 import unittest
 
 from tools.can_dashboard.flashing import (
+    FlashCapabilities,
+    FlashEcuIdentity,
     FlashPolicy,
     FlashStateMachine,
     SimulatedFlashProvider,
     compare_rom_images,
     expected_confirmation_token,
+    provider_capabilities,
     write_atomic_backup,
 )
+from tools.can_dashboard.flashing.engine import _ids_compatible
 from tools.can_dashboard.model import FrameRecord
 from tools.can_dashboard.plugins import (
+    FlashResult,
     NisprogConfig,
     NisprogFlashPlugin,
     NisprogFlashProvider,
@@ -30,19 +37,52 @@ from tools.can_dashboard.plugins import (
     verify_plugin_contract,
 )
 from tools.can_dashboard.plugins.flashers.nisprog import (
-    NPKERN_SID_FLASHERASE,
-    NPKERN_SID_FLASHSUM,
-    NPKERN_SID_FLASHWRITE,
-    crc16_ccitt,
-    nissan_security_key_27,
+    NPKERN_ROMCRC_CHUNKSIZE,
+    NPKERN_ROMCRC_NUMCHUNKS,
+    NPKERN_SIDFL_EB,
+    NPKERN_SIDFL_UNPROTECT,
+    NPKERN_SIDFL_WB,
+    NPKERN_SIDFL_WB_DLEN,
+    NPKERN_SID_CONF,
+    NPKERN_SID_CONF_CKS1,
+    NPKERN_SID_FLASH,
+    NPKERN_SID_FLREQ,
+    NPKERN_SID_RESET,
+    NPKERN_SID_STARTCOMM,
+    _build_kline_frame,
+    boot_crc16_reflected,
+    npkern_cks_add8,
+    npkern_crc16_baad,
 )
+from tools.can_dashboard.protocols.base import ProtocolError
 from tools.can_dashboard.rom.checksums import ChecksumDomainStatus, ChecksumReport
+from tools.can_dashboard.rom.defs import RomDefinition, RomIdDef
 from tools.can_dashboard.transport.base import (
     TransportCapabilities,
     TransportConfig,
     TransportConnection,
 )
 from tools.can_dashboard.transport.isotp import IsoTpChannel, IsoTpConfig
+
+
+def _make_rom_image(size: int, *, rom_id: str = "JK08A", id_offset: int = 0x10) -> bytes:
+    buf = bytearray((i * 7 + 3) & 0xFF for i in range(size))
+    encoded = rom_id.encode("latin-1")
+    buf[id_offset : id_offset + len(encoded)] = encoded
+    return bytes(buf)
+
+
+def _make_rom_def(size: int, *, rom_id: str = "JK08A", id_offset: int = 0x10) -> RomDefinition:
+    return RomDefinition(
+        rom_id=RomIdDef(
+            xmlid=rom_id,
+            internal_id_address=id_offset,
+            internal_id_string=rom_id,
+            file_size=size,
+        ),
+        checksum_layout=None,
+        tables=(),
+    )
 
 
 class _LoopbackIsoTpConnection(TransportConnection):
@@ -55,14 +95,16 @@ class _LoopbackIsoTpConnection(TransportConnection):
         rx_ids: tuple[int, ...] = (0x7E0, 0x700),
         tx_map: dict[int, int] | None = None,
         battery_voltage: float | None = 12.6,
+        voltage_error: Exception | None = None,
     ) -> None:
+        super().__init__(TransportConfig(provider_id="mock", interface="mock0", protocol="can"))
         self._responder = responder
         self._tx_map = tx_map or {0x7E0: 0x7E8, 0x700: 0x708}
         self._battery_voltage = battery_voltage
+        self._voltage_error = voltage_error
         self._inbox: deque[FrameRecord] = deque()
         self._rx_channels: dict[int, IsoTpChannel] = {}
         self._pending_ecu_rx: dict[int, deque[tuple[int, bytes, bool]]] = {}
-        self._config = TransportConfig(provider_id="mock", interface="mock0", protocol="can")
         self._caps = TransportCapabilities(raw_tx=True)
         for req_id in rx_ids:
             resp_id = self._tx_map[req_id]
@@ -75,14 +117,12 @@ class _LoopbackIsoTpConnection(TransportConnection):
             )
 
     @property
-    def config(self) -> TransportConfig:
-        return self._config
-
-    @property
     def capabilities(self) -> TransportCapabilities:
         return self._caps
 
     def read_battery_voltage(self) -> float | None:
+        if self._voltage_error is not None:
+            raise self._voltage_error
         return self._battery_voltage
 
     def _ecu_send_frame(self, can_id: int, data: bytes, is_ext: bool) -> None:
@@ -95,30 +135,27 @@ class _LoopbackIsoTpConnection(TransportConnection):
             )
         )
 
-    def send_frame(self, arbitration_id: int, data: bytes, *, is_extended_id: bool = False) -> None:
-        if arbitration_id not in self._pending_ecu_rx:
+    def send_frame(self, can_id: int, data: bytes, *, is_extended_id: bool = False) -> None:
+        if can_id not in self._pending_ecu_rx:
             return
-        self._pending_ecu_rx[arbitration_id].append((arbitration_id, bytes(data), is_extended_id))
-        # Try to reassemble complete ISO-TP PDU on ECU side.
-        ch = self._rx_channels[arbitration_id]
-        # Peek PCI type: SF (0) completes immediately; FF (1) emits FC; CF completes when len met.
+        self._pending_ecu_rx[can_id].append((can_id, bytes(data), is_extended_id))
+        ch = self._rx_channels[can_id]
         pci = data[0] >> 4
         if pci == 0:
             pdu = ch.receive(timeout_s=0.05)
-            reply = self._responder(arbitration_id, pdu)
+            reply = self._responder(can_id, pdu)
             if reply is not None:
-                self._send_reply_isotp(self._tx_map[arbitration_id], reply, is_extended_id)
+                self._send_reply_isotp(self._tx_map[can_id], reply, is_extended_id)
         elif pci == 1:
-            # First frame -> send flow control CTS back to host so host sends CFs.
-            resp_id = self._tx_map[arbitration_id]
+            resp_id = self._tx_map[can_id]
             self._ecu_send_frame(resp_id, bytes((0x30, 0x00, 0x00, 0, 0, 0, 0, 0)), is_extended_id)
             total_len = ((data[0] & 0x0F) << 8) | data[1]
             self._multi_buf = bytearray(data[2:])
             self._multi_expected = total_len
-            self._multi_req_id = arbitration_id
-            self._pending_ecu_rx[arbitration_id].clear()
+            self._multi_req_id = can_id
+            self._pending_ecu_rx[can_id].clear()
         elif pci == 2 and hasattr(self, "_multi_buf"):
-            self._pending_ecu_rx[arbitration_id].clear()
+            self._pending_ecu_rx[can_id].clear()
             self._multi_buf.extend(data[1:])
             if len(self._multi_buf) >= self._multi_expected:
                 pdu = bytes(self._multi_buf[: self._multi_expected])
@@ -128,8 +165,7 @@ class _LoopbackIsoTpConnection(TransportConnection):
                 if reply is not None:
                     self._send_reply_isotp(self._tx_map[req_id], reply, is_extended_id)
         elif pci == 3:
-            # Host Flow Control frame -> drain any queued ECU CFs.
-            self._pending_ecu_rx[arbitration_id].clear()
+            self._pending_ecu_rx[can_id].clear()
             if hasattr(self, "_pending_tx_cfs"):
                 while self._pending_tx_cfs:
                     self._inbox.append(self._pending_tx_cfs.popleft())
@@ -158,10 +194,59 @@ class _LoopbackIsoTpConnection(TransportConnection):
         return None
 
     def open(self) -> None:
-        pass
+        self._open = True
 
     def close(self) -> None:
-        pass
+        self._open = False
+
+
+class _LoopbackKlineConnection(TransportConnection):
+    """Real ISO 14230 byte-stream K-Line TransportConnection over write_bytes/read_bytes."""
+
+    def __init__(self, responder, *, pending_once_for_sid: int | None = None) -> None:
+        super().__init__(TransportConfig(provider_id="serial-kline", channel="/dev/mock", protocol="kline"))
+        self._responder = responder
+        self._pending_once_for_sid = pending_once_for_sid
+        self._pending_sent = False
+        self._rx_buf = bytearray()
+        self._caps = TransportCapabilities(kline_bytes=True)
+
+    @property
+    def capabilities(self) -> TransportCapabilities:
+        return self._caps
+
+    def open(self) -> None:
+        self._open = True
+
+    def close(self) -> None:
+        self._open = False
+
+    def read_battery_voltage(self) -> float | None:
+        return 12.5
+
+    def write_bytes(self, data: bytes) -> int:
+        # Parse ISO 14230 frame: fmt, tgt, src, [len], payload, cs
+        fmt = data[0]
+        length = fmt & 0x3F
+        idx = 3
+        if length == 0:
+            length = data[3]
+            idx = 4
+        payload = bytes(data[idx : idx + length])
+        cs = data[idx + length]
+        assert cs == (sum(data[: idx + length]) & 0xFF)
+        if self._pending_once_for_sid is not None and payload[0] == self._pending_once_for_sid and not self._pending_sent:
+            self._pending_sent = True
+            self._rx_buf.extend(_build_kline_frame(bytes((0x7F, payload[0], 0x78)), target=0xFC, source=0x10))
+        reply = self._responder(payload)
+        self._rx_buf.extend(_build_kline_frame(reply, target=0xFC, source=0x10))
+        return len(data)
+
+    def read_bytes(self, size: int, *, timeout_s: float = 0.05) -> bytes:
+        n = min(size, len(self._rx_buf))
+        out = bytes(self._rx_buf[:n])
+        del self._rx_buf[:n]
+        return out
 
 
 def _valid_checksum_report(_img: bytes) -> ChecksumReport:
@@ -178,6 +263,10 @@ def _invalid_checksum_report(_img: bytes) -> ChecksumReport:
     )
 
 
+def _empty_checksum_report(_img: bytes) -> ChecksumReport:
+    return ChecksumReport(layout_key="empty-layout", domains=())
+
+
 class FlashingSubsystemTests(unittest.TestCase):
     def test_compare_rom_images_and_atomic_backup(self) -> None:
         stock = bytearray(b"\x11" * 0x4000)
@@ -189,6 +278,7 @@ class FlashingSubsystemTests(unittest.TestCase):
         self.assertTrue(same.identical)
         self.assertEqual(same.differing_bytes, 0)
         self.assertEqual(same.differing_blocks, ())
+        self.assertFalse(same.diff_regions_truncated)
 
         diff = compare_rom_images(stock, tuned, block_size=0x1000)
         self.assertFalse(diff.identical)
@@ -196,21 +286,57 @@ class FlashingSubsystemTests(unittest.TestCase):
         self.assertEqual(diff.differing_blocks, (0, 2))
         self.assertEqual(len(diff.diff_regions), 2)
 
+        # Invalid block_size raises ValueError instead of silent clamping.
+        with self.assertRaises(ValueError):
+            compare_rom_images(stock, tuned, block_size=0)
+
+        # Mismatched lengths with active trailing diff coalesce into one contiguous region.
+        a = b"\x00\x00\xAA\xAA"
+        b = b"\x00\x00\xBB\xBB\xCC\xCC"
+        tail_cmp = compare_rom_images(a, b, block_size=0x100)
+        self.assertEqual(len(tail_cmp.diff_regions), 1)
+        self.assertEqual(tail_cmp.diff_regions[0].offset, 2)
+        self.assertEqual(tail_cmp.diff_regions[0].length, 4)
+
         with tempfile.TemporaryDirectory() as tmp:
+            # Dotfile rom_id sanitization ("..") must never create hidden dotfiles.
             bpath, mpath = write_atomic_backup(
                 stock,
                 Path(tmp),
-                ecu_id="JK08A",
-                rom_id="JK08A",
+                ecu_id="..",
+                rom_id="..",
                 provider_id="sim.flash",
             )
+            self.assertFalse(bpath.name.startswith("."))
             self.assertEqual(bpath.read_bytes(), bytes(stock))
             meta = json.loads(mpath.read_text(encoding="utf-8"))
             self.assertEqual(meta["sha256"], hashlib.sha256(stock).hexdigest())
             self.assertEqual(meta["size_bytes"], len(stock))
 
+            # Second write never overwrites existing stock backup.
+            bpath2, _mpath2 = write_atomic_backup(
+                stock,
+                Path(tmp),
+                ecu_id="..",
+                rom_id="..",
+                provider_id="sim.flash",
+            )
+            self.assertNotEqual(bpath, bpath2)
+            self.assertTrue(bpath.exists())
+            self.assertTrue(bpath2.exists())
+
+    def test_ids_compatible_strict_matching(self) -> None:
+        self.assertTrue(_ids_compatible("JK08A", "JK08A"))
+        self.assertTrue(_ids_compatible("23710-JK08A", "JK08A"))
+        self.assertTrue(_ids_compatible("JK08A", "23710JK08A"))
+        self.assertFalse(_ids_compatible("", "JK08A"))
+        self.assertFalse(_ids_compatible("1", "SW-UDS-1"))
+        self.assertFalse(_ids_compatible("A", "23710JK08A"))
+        self.assertFalse(_ids_compatible("JK78C", "JK08A"))
+
     def test_fail_closed_preflight_gates_block_unsafe_writes(self) -> None:
-        stock = bytes(range(256)) * 16  # 4 KiB
+        stock = _make_rom_image(0x1000, rom_id="JK08A")
+        rom_def = _make_rom_def(0x1000, rom_id="JK08A")
         tuned = bytearray(stock)
         tuned[0x410] ^= 0xFF
         tuned_bytes = bytes(tuned)
@@ -237,6 +363,7 @@ class FlashingSubsystemTests(unittest.TestCase):
                 sim,
                 None,
                 tuned_bytes,
+                rom_definition=rom_def,
                 policy=p_ro,
                 confirmed=True,
                 confirm_token=good_token,
@@ -246,16 +373,48 @@ class FlashingSubsystemTests(unittest.TestCase):
             codes = {c.code for c in out_ro.preflight.blocking_failures}
             self.assertIn("read_only_mode", codes)
             self.assertIn("hardware_qualification", codes)
+            # Preflight must NOT have created backup_dir as a side effect.
+            self.assertFalse(bdir.exists())
             self.assertEqual(sim.write_calls, 0)
             self.assertEqual(sim.rom_bytes, stock)
 
-            # 2) Missing checksum verifier/definition fails closed.
+            # 2) Missing RomDefinition fails closed on rom_id_match AND checksum_valid.
             sim.write_hardware_qualified = True
             p_live = FlashPolicy(read_only=False, dry_run=False, backup_dir=bdir)
+            out_no_def = fsm.write_rom(
+                sim,
+                None,
+                tuned_bytes,
+                policy=p_live,
+                confirmed=True,
+                confirm_token=good_token,
+                checksum_verifier=_valid_checksum_report,
+            )
+            self.assertFalse(out_no_def.ok)
+            self.assertIn("rom_id_match", {c.code for c in out_no_def.preflight.blocking_failures})
+
+            # 3) Corrupted/blank embedded ROM ID bytes in target image fail closed (no silent xmlid fallback).
+            bad_id_img = bytearray(tuned_bytes)
+            bad_id_img[0x10:0x15] = b"\x00\x00\x00\x00\x00"
+            out_bad_id = fsm.write_rom(
+                sim,
+                None,
+                bytes(bad_id_img),
+                rom_definition=rom_def,
+                policy=p_live,
+                confirmed=True,
+                confirm_token=expected_confirmation_token("JK08A", hashlib.sha256(bytes(bad_id_img)).hexdigest()),
+                checksum_verifier=_valid_checksum_report,
+            )
+            self.assertFalse(out_bad_id.ok)
+            self.assertIn("rom_id_match", {c.code for c in out_bad_id.preflight.blocking_failures})
+
+            # 4) Missing checksum verifier / 0-domain ChecksumReport / invalid checksum fail closed.
             out_no_cs = fsm.write_rom(
                 sim,
                 None,
                 tuned_bytes,
+                rom_definition=rom_def,
                 policy=p_live,
                 confirmed=True,
                 confirm_token=good_token,
@@ -263,11 +422,24 @@ class FlashingSubsystemTests(unittest.TestCase):
             self.assertFalse(out_no_cs.ok)
             self.assertIn("checksum_valid", {c.code for c in out_no_cs.preflight.blocking_failures})
 
-            # 3) Invalid checksum fails closed.
+            out_zero_cs = fsm.write_rom(
+                sim,
+                None,
+                tuned_bytes,
+                rom_definition=rom_def,
+                policy=p_live,
+                confirmed=True,
+                confirm_token=good_token,
+                checksum_verifier=_empty_checksum_report,
+            )
+            self.assertFalse(out_zero_cs.ok)
+            self.assertIn("checksum_valid", {c.code for c in out_zero_cs.preflight.blocking_failures})
+
             out_bad_cs = fsm.write_rom(
                 sim,
                 None,
                 tuned_bytes,
+                rom_definition=rom_def,
                 policy=p_live,
                 confirmed=True,
                 confirm_token=good_token,
@@ -276,11 +448,12 @@ class FlashingSubsystemTests(unittest.TestCase):
             self.assertFalse(out_bad_cs.ok)
             self.assertIn("checksum_valid", {c.code for c in out_bad_cs.preflight.blocking_failures})
 
-            # 4) Wrong confirmation token fails closed.
+            # 5) Wrong confirmation token fails closed.
             out_bad_tok = fsm.write_rom(
                 sim,
                 None,
                 tuned_bytes,
+                rom_definition=rom_def,
                 policy=p_live,
                 confirmed=True,
                 confirm_token="FLASH-WRONG",
@@ -292,26 +465,30 @@ class FlashingSubsystemTests(unittest.TestCase):
                 {c.code for c in out_bad_tok.preflight.blocking_failures},
             )
 
-            # 5) Low battery voltage fails closed.
+            # 6) Low battery voltage fails closed AND stale caller ecu_identity cannot bypass live voltage check!
             sim.battery_voltage = 11.1
+            stale_ident = FlashEcuIdentity(ecu_id="JK08A", rom_id="JK08A", rom_size=0x1000, battery_voltage=13.0)
             out_low_v = fsm.write_rom(
                 sim,
                 None,
                 tuned_bytes,
+                rom_definition=rom_def,
                 policy=p_live,
                 confirmed=True,
                 confirm_token=good_token,
                 checksum_verifier=_valid_checksum_report,
+                ecu_identity=stale_ident,
             )
             self.assertFalse(out_low_v.ok)
             self.assertIn("battery_voltage", {c.code for c in out_low_v.preflight.blocking_failures})
             sim.battery_voltage = 12.6
 
-            # 6) Wrong image size fails closed.
+            # 7) Wrong image size fails closed.
             out_size = fsm.write_rom(
                 sim,
                 None,
                 tuned_bytes[:1024],
+                rom_definition=rom_def,
                 policy=p_live,
                 confirmed=True,
                 confirm_token=expected_confirmation_token(
@@ -322,12 +499,13 @@ class FlashingSubsystemTests(unittest.TestCase):
             self.assertFalse(out_size.ok)
             self.assertIn("image_size_match", {c.code for c in out_size.preflight.blocking_failures})
 
-            # 7) Missing backup_dir fails closed when automatic backup is required.
+            # 8) Missing backup_dir fails closed when automatic backup is required.
             p_nobkp = FlashPolicy(read_only=False, dry_run=False, backup_dir=None)
             out_nobkp = fsm.write_rom(
                 sim,
                 None,
                 tuned_bytes,
+                rom_definition=rom_def,
                 policy=p_nobkp,
                 confirmed=True,
                 confirm_token=good_token,
@@ -335,10 +513,53 @@ class FlashingSubsystemTests(unittest.TestCase):
             )
             self.assertFalse(out_nobkp.ok)
             self.assertIn("backup_dir_ready", {c.code for c in out_nobkp.preflight.blocking_failures})
+
+            # 9) Provider without supports_verify or supports_read fails closed when policy requires them.
+            class _NoVerifyReadProv:
+                provider_id = "bare.prov"
+                display_name = "Bare"
+                supported_ecus = ("JK08A",)
+                capabilities = FlashCapabilities(
+                    supports_read=False,
+                    supports_verify=False,
+                    supports_write=True,
+                    write_hardware_qualified=True,
+                    expected_rom_sizes=(0x1000,),
+                    block_size=0x400,
+                )
+
+                def identify_ecu(self, _conn):
+                    return FlashEcuIdentity(ecu_id="JK08A", rom_id="JK08A", rom_size=0x1000, battery_voltage=12.6)
+
+                def read_rom(self, _conn, *, on_progress=None):
+                    raise NotImplementedError
+
+                def write_rom(self, _conn, _img, *, confirmed=False, on_progress=None):
+                    return FlashResult(ok=True)
+
+                def verify_rom(self, _conn, _img):
+                    raise NotImplementedError
+
+            self.assertFalse(provider_capabilities(_NoVerifyReadProv()).supports_verify)
+            pf_novr = fsm.preflight_write(
+                _NoVerifyReadProv(),
+                None,
+                tuned_bytes,
+                rom_definition=rom_def,
+                policy=p_live,
+                confirmed=True,
+                confirm_token=good_token,
+                checksum_verifier=_valid_checksum_report,
+            )
+            self.assertFalse(pf_novr.passed)
+            novr_codes = {c.code for c in pf_novr.blocking_failures}
+            self.assertIn("readback_capable", novr_codes)
+            self.assertIn("verify_capable", novr_codes)
             self.assertEqual(sim.write_calls, 0)
 
     def test_simulated_read_verify_compare_dry_run_block_write_abort_and_recovery(self) -> None:
-        stock = bytes(range(256)) * 16  # 4 KiB = 4 blocks x 1 KiB
+        stock = _make_rom_image(0x1000, rom_id="JK08A")
+        rom_def = _make_rom_def(0x1000, rom_id="JK08A")
         tuned = bytearray(stock)
         tuned[0x400:0x420] = b"\xAA" * 0x20  # block 1 only
         tuned_bytes = bytes(tuned)
@@ -381,23 +602,30 @@ class FlashingSubsystemTests(unittest.TestCase):
             self.assertEqual(cmp_out.compare_report.differing_blocks, (1,))
             self.assertEqual(cmp_out.compare_report.differing_bytes, 32)
 
-            # 2) Dry-run simulation plans block 1 without modifying ECU flash.
+            # 2) Dry-run simulation plans block 1 without modifying ECU flash OR writing disk backups.
             dry_out = fsm.write_rom(
                 sim,
                 None,
                 tuned_bytes,
+                rom_definition=rom_def,
                 policy=FlashPolicy(read_only=True, dry_run=True, backup_dir=bdir),
                 checksum_verifier=_valid_checksum_report,
             )
-            self.assertTrue(dry_out.ok)
+            self.assertTrue(dry_out.ok, dry_out.error)
             self.assertTrue(dry_out.dry_run)
             self.assertEqual(dry_out.blocks_written, (1,))
+            self.assertIsNone(dry_out.backup_path)
+            self.assertFalse(bdir.exists())
             self.assertEqual(sim.write_calls, 0)
             self.assertEqual(sim.rom_bytes, stock)
 
-            # 3) Write-abort during backup stage aborts cleanly before any erase/write.
+            # 3) Write-abort during backup stage aborts cleanly before erase; concurrent preflight blocked.
+            busy_check: list[bool] = []
+
             def _abort_on_backup(prog) -> None:
                 if prog.state == "backup" and prog.bytes_done > 0:
+                    pf_busy = fsm.preflight_write(sim, None, tuned_bytes, rom_definition=rom_def)
+                    busy_check.append("operation_busy" in {c.code for c in pf_busy.blocking_failures})
                     fsm.abort()
 
             live_policy = FlashPolicy(read_only=False, dry_run=False, backup_dir=bdir)
@@ -406,6 +634,7 @@ class FlashingSubsystemTests(unittest.TestCase):
                 sim,
                 None,
                 tuned_bytes,
+                rom_definition=rom_def,
                 policy=live_policy,
                 confirmed=True,
                 confirm_token=write_token,
@@ -414,28 +643,36 @@ class FlashingSubsystemTests(unittest.TestCase):
             )
             self.assertFalse(abort_out.ok)
             self.assertEqual(abort_out.state, "aborted")
+            self.assertFalse(abort_out.ecu_corrupted_possible)
+            self.assertTrue(busy_check and busy_check[0])
             self.assertFalse(fsm.is_active)
             self.assertEqual(sim.write_calls, 0)
 
-            # 4) Real block write creates automatic readback backup, writes only block 1, verifies.
+            # 4) Abort requested AFTER entering point-of-no-return (writing) does NOT raise mid-write!
+            def _abort_after_ponr(prog) -> None:
+                if prog.state == "writing":
+                    fsm.abort()
+
             ok_out = fsm.write_rom(
                 sim,
                 None,
                 tuned_bytes,
+                rom_definition=rom_def,
                 policy=live_policy,
                 confirmed=True,
                 confirm_token=write_token,
                 mode="block",
                 checksum_verifier=_valid_checksum_report,
+                on_progress=_abort_after_ponr,
             )
-            self.assertTrue(ok_out.ok)
+            self.assertTrue(ok_out.ok, ok_out.error)
             self.assertEqual(ok_out.blocks_written, (1,))
             self.assertEqual(sim.last_written_blocks, (1,))
             self.assertEqual(sim.rom_bytes, tuned_bytes)
             assert ok_out.backup_path is not None
             self.assertEqual(ok_out.backup_path.read_bytes(), stock)
 
-            # 5) Fault during write corrupts ECU; Recovery restores exact stock image from backup.
+            # 5) Fault during write corrupts ECU and sets ecu_corrupted_possible=True; Recovery restores stock.
             tuned2 = bytearray(tuned_bytes)
             tuned2[0x800:0x810] = b"\x55" * 0x10
             tuned2_bytes = bytes(tuned2)
@@ -447,12 +684,14 @@ class FlashingSubsystemTests(unittest.TestCase):
                 sim,
                 None,
                 tuned2_bytes,
+                rom_definition=rom_def,
                 policy=live_policy,
                 confirmed=True,
                 confirm_token=tuned2_token,
                 checksum_verifier=_valid_checksum_report,
             )
             self.assertFalse(fault_out.ok)
+            self.assertTrue(fault_out.ecu_corrupted_possible)
             self.assertTrue(sim.corrupted)
             assert fault_out.backup_path is not None
 
@@ -463,114 +702,170 @@ class FlashingSubsystemTests(unittest.TestCase):
                 sim,
                 None,
                 backup_bytes,
+                rom_definition=rom_def,
                 policy=live_policy,
                 confirmed=True,
                 confirm_token=rec_token,
                 checksum_verifier=_valid_checksum_report,
             )
-            self.assertTrue(rec_out.ok)
+            self.assertTrue(rec_out.ok, rec_out.error)
             self.assertFalse(sim.corrupted)
             self.assertEqual(sim.rom_bytes, stock)
             self.assertEqual(active_transitions[-1], ("complete", False))
 
-    def test_nisprog_plugin_read_only_dump_and_gated_rw_flow(self) -> None:
-        # 1) Plugin contract + built-in host registration
+    def test_nisprog_plugin_real_npkern_protocol_and_kline(self) -> None:
+        # 1) Verified CRC & checksum primitives
+        self.assertEqual(boot_crc16_reflected(b"123456789"), 0x6F91)
+        self.assertEqual(npkern_cks_add8(b"\xFF\x01"), 0x01)  # 0x100 -> carry wrap -> 0x01
+        self.assertNotEqual(npkern_crc16_baad(b"123456789"), 0)
+
+        # 2) Plugin contract + built-in host registration + real hyphenated transport IDs
         report = verify_plugin_contract(NisprogFlashPlugin())
         self.assertTrue(report.passed, [i.message for i in report.issues])
         host = create_plugin_host(include_vq_defaults=False)
-        self.assertIsNotNone(host.flash_providers.get("nisprog.sh705x"))
-        self.assertIsNotNone(host.flash_providers.get("j2534.uds"))
+        nis_default = host.flash_providers.get("nisprog.sh705x")
+        self.assertIsNotNone(nis_default)
+        self.assertEqual(
+            provider_capabilities(nis_default).supported_transports,
+            ("j2534", "python-can", "serial-kline"),
+        )
+        self.assertEqual(provider_capabilities(nis_default).expected_rom_sizes, (0x100000,))
 
-        # 2) Mocked SH7058 CAN ECU (4 KiB scaled ROM for fast test)
-        rom = bytearray(bytes((i * 7) & 0xFF for i in range(0x400)))
+        # 3) Mocked SH7058 ECU speaking real Nissan NCS 0x23 (6-byte, no ALFID) + real npkern iso_cmds.h
+        rom_size = 0x800  # 2 KiB = 2 x 1 KiB blocks (1024 B aligned for SID_CONF_CKS1)
+        block_size = 0x400
+        rom = bytearray(_make_rom_image(rom_size, rom_id="JK08A"))
+        rom_def = _make_rom_def(rom_size, rom_id="JK08A")
         tuned = bytearray(rom)
-        tuned[0x200:0x220] = b"\xCC" * 0x20
+        tuned[0x400:0x440] = b"\xCC" * 0x40  # block 1 only
         tuned_bytes = bytes(tuned)
         seed_bytes = b"\x12\x34\x56\x78"
-        expected_key = nissan_security_key_27(seed_bytes)
-        kernel_bin = b"\xDE\xAD\xBE\xEF" * 8
-        state = {"unlocked": False, "kernel_loaded": False, "erased": set(), "kernel_buf": bytearray()}
+        seed_key_fn = lambda s: bytes(b ^ 0xA5 for b in s)
+        state = {
+            "unlocked": False,
+            "kernel_started": False,
+            "fl_ready": False,
+            "unprotected": False,
+            "erased": set(),
+            "reset": False,
+            "reject_session": False,
+        }
 
         def _ecu_responder(req_id: int, pdu: bytes) -> bytes:
             sid = pdu[0]
-            if sid == 0x10:
-                return bytes((0x50, pdu[1]))
-            if sid == 0x3E:
-                return bytes((0x7E, 0x00))
-            if sid == 0x21 and pdu[1] == 0x10:
-                return bytes((0x61, 0x10)) + b"JK08A"
-            if sid == 0x23:
-                addr, nbytes = struct.unpack(">IB", pdu[2:7])
-                return bytes((0x63,)) + bytes(rom[addr : addr + nbytes])
-            if sid == 0x27 and pdu[1] == 0x01:
-                return bytes((0x67, 0x01)) + seed_bytes
-            if sid == 0x27 and pdu[1] == 0x02:
-                if pdu[2:] == expected_key:
-                    state["unlocked"] = True
-                    return bytes((0x67, 0x02))
-                return bytes((0x7F, 0x27, 0x35))
-            if sid == 0x34 and state["unlocked"]:
-                state["kernel_buf"].clear()
-                return bytes((0x74, 0x10, 0x80))
-            if sid == 0x36 and state["unlocked"]:
-                state["kernel_buf"].extend(pdu[2:])
-                return bytes((0x76, pdu[1]))
-            if sid == 0x37 and state["unlocked"]:
-                state["kernel_loaded"] = bytes(state["kernel_buf"]) == kernel_bin
-                return bytes((0x77,))
-            if req_id == 0x700 and state["kernel_loaded"]:
-                if sid == NPKERN_SID_FLASHERASE:
-                    blk = pdu[1]
-                    state["erased"].add(blk)
-                    rom[blk * 0x200 : (blk + 1) * 0x200] = b"\xFF" * 0x200
-                    return bytes((NPKERN_SID_FLASHERASE + 0x40, blk))
-                if sid == NPKERN_SID_FLASHWRITE:
-                    off, length, crc = struct.unpack(">IHH", pdu[1:9])
-                    chunk = pdu[9 : 9 + length]
-                    if crc16_ccitt(chunk) != crc:
-                        return bytes((0x7F, sid, 0x72))
-                    rom[off : off + length] = chunk
-                    return bytes((NPKERN_SID_FLASHWRITE + 0x40,))
-                if sid == NPKERN_SID_FLASHSUM:
-                    start, length = struct.unpack(">II", pdu[1:9])
-                    return bytes((NPKERN_SID_FLASHSUM + 0x40,)) + struct.pack(
-                        ">H", crc16_ccitt(rom[start : start + length])
-                    )
+            if req_id == 0x7E0:
+                if sid == 0x10:
+                    if state["reject_session"]:
+                        return bytes((0x7F, 0x10, 0x22))
+                    return bytes((0x50, pdu[1]))
+                if sid == 0x3E:
+                    return bytes((0x7E, pdu[1] if len(pdu) > 1 else 0x01))
+                if sid == 0x21 and len(pdu) >= 2 and pdu[1] == 0x10:
+                    return bytes((0x61, 0x10)) + b"JK08A"
+                if sid == 0x23:
+                    # Nissan NCS 6-byte format: <0x23> <addr:4B> <len:2B>
+                    addr, nbytes = struct.unpack(">IH", pdu[1:7])
+                    return bytes((0x63,)) + bytes(rom[addr : addr + nbytes])
+                if sid == 0x27 and pdu[1] == 0x01:
+                    return bytes((0x67, 0x01)) + seed_bytes
+                if sid == 0x27 and pdu[1] == 0x02:
+                    if pdu[2:] == seed_key_fn(seed_bytes):
+                        state["unlocked"] = True
+                        return bytes((0x67, 0x02))
+                    return bytes((0x7F, 0x27, 0x35))
+            if req_id == 0x700 and state["unlocked"]:
+                if sid == NPKERN_SID_STARTCOMM:
+                    state["kernel_started"] = True
+                    return bytes((0xC1, 0x67, 0x8F))
+                if not state["kernel_started"]:
+                    return bytes((0x7F, sid, 0x22))
+                if sid == NPKERN_SID_FLREQ:
+                    state["fl_ready"] = True
+                    return bytes((0x74,))
+                if sid == NPKERN_SID_FLASH and state["fl_ready"]:
+                    sub = pdu[1]
+                    if sub == NPKERN_SIDFL_UNPROTECT and len(pdu) == 3 and pdu[2] == 0xAA:
+                        state["unprotected"] = True
+                        return bytes((0xFC,))
+                    if sub == NPKERN_SIDFL_EB and len(pdu) == 3 and state["unprotected"]:
+                        blk = pdu[2]
+                        state["erased"].add(blk)
+                        rom[blk * block_size : (blk + 1) * block_size] = b"\xFF" * block_size
+                        return bytes((0xFC,))
+                    if sub == NPKERN_SIDFL_WB and len(pdu) == NPKERN_SIDFL_WB_DLEN + 6 and state["unprotected"]:
+                        body = pdu[2 : 2 + 3 + NPKERN_SIDFL_WB_DLEN]
+                        if npkern_cks_add8(body) != pdu[-1]:
+                            return bytes((0x7F, sid, 0x99))
+                        addr = (body[0] << 16) | (body[1] << 8) | body[2]
+                        rom[addr : addr + NPKERN_SIDFL_WB_DLEN] = body[3:]
+                        return bytes((0xFC,))
+                    return bytes((0x7F, sid, 0x12))
+                if sid == NPKERN_SID_CONF and len(pdu) == 12 and pdu[1] == NPKERN_SID_CONF_CKS1:
+                    chunkno, c0, c1, c2, c3 = struct.unpack(">HHHHH", pdu[2:12])
+                    for i, want in enumerate((c0, c1, c2, c3)):
+                        start = (chunkno + i) * NPKERN_ROMCRC_CHUNKSIZE
+                        got = npkern_crc16_baad(rom[start : start + NPKERN_ROMCRC_CHUNKSIZE])
+                        if got != want:
+                            return bytes((0x7F, sid, 0x99))
+                    return bytes((0xFE,))
+                if sid == NPKERN_SID_RESET:
+                    state["reset"] = True
+                    return bytes((0x51,))
             return bytes((0x7F, sid, 0x11))
 
         conn = _LoopbackIsoTpConnection(_ecu_responder, battery_voltage=12.7)
-        # Default nisprog provider is NOT hardware_qualified -> read works, live write blocked!
         ro_prov = NisprogFlashProvider(
-            NisprogConfig(rom_size=0x400, block_size=0x200, read_chunk_size=0x40, hardware_qualified=False)
+            NisprogConfig(rom_size=rom_size, block_size=block_size, read_chunk_size=0x40, hardware_qualified=False)
         )
         fsm = FlashStateMachine()
         with tempfile.TemporaryDirectory() as tmp:
             bdir = Path(tmp) / "bkp"
+            # 0x10 negative response must NOT be silently ignored!
+            state["reject_session"] = True
+            fail_sess = fsm.read_rom(ro_prov, conn)
+            self.assertFalse(fail_sess.ok)
+            state["reject_session"] = False
+
             dump = fsm.read_rom(ro_prov, conn)
-            self.assertTrue(dump.ok)
+            self.assertTrue(dump.ok, dump.error)
             self.assertEqual(dump.rom_bytes, bytes(rom))
 
-            tok = expected_confirmation_token("JK08A", hashlib.sha256(tuned_bytes).hexdigest())
-            blocked = fsm.write_rom(
-                ro_prov,
-                conn,
-                tuned_bytes,
-                policy=FlashPolicy(read_only=False, dry_run=False, backup_dir=bdir),
-                confirmed=True,
-                confirm_token=tok,
-                checksum_verifier=_valid_checksum_report,
+            # Missing kernel_tx_id/kernel_rx_id fails closed even when hardware_qualified=True!
+            no_kid_prov = NisprogFlashProvider(
+                NisprogConfig(
+                    rom_size=rom_size,
+                    block_size=block_size,
+                    seed_key_fn=seed_key_fn,
+                    hardware_qualified=True,
+                )
             )
-            self.assertFalse(blocked.ok)
-            self.assertIn("hardware_qualification", {c.code for c in blocked.preflight.blocking_failures})
+            res_nokid = no_kid_prov.write_blocks(conn, tuned_bytes, (1,), confirmed=True)
+            self.assertFalse(res_nokid.ok)
+            self.assertIn("kernel_tx_id", res_nokid.detail)
 
-            # Bench-qualified RW executes full npkern block write via FlashStateMachine!
+            # Missing seed_key_fn fails closed on 0x27 unlock (no fake POSIX LCG fallback).
+            no_sk_prov = NisprogFlashProvider(
+                NisprogConfig(
+                    rom_size=rom_size,
+                    block_size=block_size,
+                    kernel_tx_id=0x700,
+                    kernel_rx_id=0x708,
+                    hardware_qualified=True,
+                )
+            )
+            with self.assertRaises(ProtocolError):
+                no_sk_prov.write_blocks(conn, tuned_bytes, (1,), confirmed=True)
+
+            # Full bench-qualified real npkern flow via FlashStateMachine!
+            tok = expected_confirmation_token("JK08A", hashlib.sha256(tuned_bytes).hexdigest())
             rw_prov = NisprogFlashProvider(
                 NisprogConfig(
-                    rom_size=0x400,
-                    block_size=0x200,
+                    rom_size=rom_size,
+                    block_size=block_size,
                     read_chunk_size=0x40,
-                    write_chunk_size=0x40,
-                    kernel_image=kernel_bin,
+                    kernel_tx_id=0x700,
+                    kernel_rx_id=0x708,
+                    seed_key_fn=seed_key_fn,
                     hardware_qualified=True,
                 )
             )
@@ -578,6 +873,7 @@ class FlashingSubsystemTests(unittest.TestCase):
                 rw_prov,
                 conn,
                 tuned_bytes,
+                rom_definition=rom_def,
                 policy=FlashPolicy(read_only=False, dry_run=False, backup_dir=bdir),
                 confirmed=True,
                 confirm_token=tok,
@@ -587,46 +883,67 @@ class FlashingSubsystemTests(unittest.TestCase):
             self.assertTrue(written.ok, written.error)
             self.assertEqual(written.blocks_written, (1,))
             self.assertEqual(state["erased"], {1})
+            self.assertTrue(state["reset"])
             self.assertEqual(bytes(rom), tuned_bytes)
 
-            # K-Line transport mode read-only dump (ISO 14230 / SCI1 exchange hook).
-            class _MockKlineConn:
-                def read_battery_voltage(self) -> float:
-                    return 12.5
-
-                def kline_exchange(self, payload: bytes, *, timeout_s: float = 2.0) -> bytes:
-                    return _ecu_responder(0x7E0, payload)
-
+            # Real ISO 14230 K-Line transport over write_bytes/read_bytes (with NRC 0x78 handling!).
+            kconn = _LoopbackKlineConnection(
+                lambda pdu: _ecu_responder(0x7E0, pdu),
+                pending_once_for_sid=0x23,
+            )
             kline_prov = NisprogFlashProvider(
                 NisprogConfig(
-                    rom_size=0x400,
-                    block_size=0x200,
+                    rom_size=rom_size,
+                    block_size=block_size,
                     read_chunk_size=0x40,
                     transport_mode="kline",
                     hardware_qualified=False,
                 )
             )
-            kdump = fsm.read_rom(kline_prov, _MockKlineConn())
+            kdump = fsm.read_rom(kline_prov, kconn)
             self.assertTrue(kdump.ok, kdump.error)
             self.assertEqual(kdump.rom_bytes, tuned_bytes)
 
-    def test_uds_flasher_plugin_read_verify_and_write(self) -> None:
+    def test_uds_flasher_plugin_bsc_wrap_alfid_and_strict_checks(self) -> None:
         report = verify_plugin_contract(UdsFlashPlugin())
         self.assertTrue(report.passed, [i.message for i in report.issues])
+        self.assertEqual(
+            provider_capabilities(UdsFlashProvider()).supported_transports,
+            ("j2534", "python-can"),
+        )
 
-        rom = bytearray(b"\x33" * 0x400)
+        # Size chosen so 4-byte chunks produce 260 consecutive 0x36 transfers, exercising 0xFE->0xFF->0x00->0x01!
+        rom_size = 0x820  # 2080 B; block 0 = 1040 B (260 x 4 B chunks)
+        block_size = 0x410
+        rom = bytearray(_make_rom_image(rom_size, rom_id="SW-UDS-1"))
+        rom_def = _make_rom_def(rom_size, rom_id="SW-UDS-1")
         tuned = bytearray(rom)
-        tuned[0x000:0x020] = b"\x77" * 0x20
+        tuned[0x040:0x060] = b"\x77" * 0x20
         tuned_bytes = bytes(tuned)
         seed = b"\xAA\xBB\xCC\xDD"
         key_fn = lambda s: bytes(b ^ 0x5A for b in s)
-        st = {"unlocked": False, "dl_addr": 0, "dl_off": 0, "erased": [], "reset": False}
+        st: dict[str, object] = {
+            "unlocked": False,
+            "dl_addr": 0,
+            "dl_off": 0,
+            "expected_bsc": 1,
+            "seen_bscs": [],
+            "erased": [],
+            "reset": False,
+            "check_mem_status": 0x00,
+            "reject_session": False,
+            "dead_dids": False,
+        }
 
         def _uds_ecu(_req_id: int, pdu: bytes) -> bytes:
             sid = pdu[0]
             if sid == 0x10:
+                if st["reject_session"]:
+                    return bytes((0x7F, 0x10, 0x22))
                 return bytes((0x50, pdu[1]))
             if sid == 0x22:
+                if st["dead_dids"]:
+                    return bytes((0x7F, 0x22, 0x31))
                 did = (pdu[1] << 8) | pdu[2]
                 if did == 0xF189:
                     return bytes((0x62, 0xF1, 0x89)) + b"SW-UDS-1"
@@ -642,25 +959,41 @@ class FlashingSubsystemTests(unittest.TestCase):
                     return bytes((0x67, 0x02))
                 return bytes((0x7F, 0x27, 0x35))
             if sid == 0x23:
-                addr, nbytes = struct.unpack(">IB", pdu[2:7])
+                # Supports dynamic read_alfid (test uses 0x24: 4B addr + 2B len)
+                alfid = pdu[1]
+                alen = alfid & 0x0F
+                slen = (alfid >> 4) & 0x0F
+                addr = int.from_bytes(pdu[2 : 2 + alen], "big")
+                nbytes = int.from_bytes(pdu[2 + alen : 2 + alen + slen], "big")
                 return bytes((0x63,)) + bytes(rom[addr : addr + nbytes])
             if sid == 0x31 and pdu[1] == 0x01 and pdu[2:4] == b"\xFF\x00":
-                addr, length = struct.unpack(">II", pdu[4:12])
-                st["erased"].append((addr, length))
+                # Matches address_len_format=0x23 (3B addr + 2B len)
+                addr = int.from_bytes(pdu[4:7], "big")
+                length = int.from_bytes(pdu[7:9], "big")
+                st["erased"].append((addr, length))  # type: ignore[union-attr]
                 rom[addr : addr + length] = b"\xFF" * length
                 return bytes((0x71, 0x01, 0xFF, 0x00))
+            if sid == 0x31 and pdu[1] == 0x01 and pdu[2:4] == b"\x02\x02":
+                return bytes((0x71, 0x01, 0x02, 0x02, int(st["check_mem_status"])))
             if sid == 0x34 and st["unlocked"]:
-                addr, _length = struct.unpack(">II", pdu[3:11])
+                alfid = pdu[2]
+                alen = alfid & 0x0F
+                addr = int.from_bytes(pdu[3 : 3 + alen], "big")
                 st["dl_addr"] = addr
                 st["dl_off"] = 0
-                # maxNumberOfBlockLength = 0x42 (64 payload + 2 header)
-                return bytes((0x74, 0x20, 0x00, 0x42))
+                st["expected_bsc"] = 1
+                # maxNumberOfBlockLength = 6 (4 payload + 2 header) -> 260 packets for 1040 B!
+                return bytes((0x74, 0x10, 0x06))
             if sid == 0x36 and st["unlocked"]:
                 bsc = pdu[1]
+                if bsc != st["expected_bsc"]:
+                    return bytes((0x7F, 0x36, 0x73))  # wrongBlockSequenceCounter
+                st["seen_bscs"].append(bsc)  # type: ignore[union-attr]
+                st["expected_bsc"] = (bsc + 1) & 0xFF
                 chunk = pdu[2:]
-                pos = st["dl_addr"] + st["dl_off"]
+                pos = int(st["dl_addr"]) + int(st["dl_off"])
                 rom[pos : pos + len(chunk)] = chunk
-                st["dl_off"] += len(chunk)
+                st["dl_off"] = int(st["dl_off"]) + len(chunk)
                 return bytes((0x76, bsc))
             if sid == 0x37 and st["unlocked"]:
                 return bytes((0x77,))
@@ -672,27 +1005,54 @@ class FlashingSubsystemTests(unittest.TestCase):
         conn = _LoopbackIsoTpConnection(_uds_ecu, rx_ids=(0x7E0,), tx_map={0x7E0: 0x7E8})
         prov = UdsFlashProvider(
             UdsFlashConfig(
-                rom_size=0x400,
-                block_size=0x200,
-                read_chunk_size=0x40,
-                transfer_chunk_size=0x80,
+                rom_size=rom_size,
+                block_size=block_size,
+                read_chunk_size=0x104,  # > 255 bytes, requires read_alfid=0x24
+                read_alfid=0x24,
+                address_len_format=0x23,
+                transfer_chunk_size=0x40,
                 seed_key_fn=key_fn,
+                check_memory_routine_id=0x0202,
                 hardware_qualified=True,
             )
         )
         fsm = FlashStateMachine()
         with tempfile.TemporaryDirectory() as tmp:
             bdir = Path(tmp) / "bkp"
+
+            # Dead DIDs must raise ProtocolError instead of passing identify_ecu!
+            st["dead_dids"] = True
+            with self.assertRaises(ProtocolError):
+                prov.identify_ecu(conn)
+            st["dead_dids"] = False
+
+            # Rejected 0x10 session must fail!
+            st["reject_session"] = True
+            with self.assertRaises(ProtocolError):
+                prov.read_rom(conn)
+            st["reject_session"] = False
+
             ident = prov.identify_ecu(conn)
             self.assertEqual(ident.rom_id, "SW-UDS-1")
             self.assertEqual(ident.extra.get("vin"), "JN1CV6AR000000001")
-            self.assertAlmostEqual(ident.battery_voltage or 0.0, 12.6)
+
+            # CheckMemory positive SID with non-zero status byte must fail!
+            st["check_mem_status"] = 0x01
+            bad_cm = prov.write_blocks(conn, tuned_bytes, (0,), confirmed=True)
+            self.assertFalse(bad_cm.ok)
+            self.assertIn("CheckMemory", bad_cm.detail)
+            # Reset ECU ROM back to original before full FSM run
+            rom[:] = _make_rom_image(rom_size, rom_id="SW-UDS-1")
+            st["seen_bscs"].clear()  # type: ignore[union-attr]
+            st["erased"].clear()  # type: ignore[union-attr]
+            st["check_mem_status"] = 0x00
 
             tok = expected_confirmation_token("SW-UDS-1", hashlib.sha256(tuned_bytes).hexdigest())
             out = fsm.write_rom(
                 prov,
                 conn,
                 tuned_bytes,
+                rom_definition=rom_def,
                 policy=FlashPolicy(read_only=False, dry_run=False, backup_dir=bdir),
                 confirmed=True,
                 confirm_token=tok,
@@ -701,9 +1061,13 @@ class FlashingSubsystemTests(unittest.TestCase):
             )
             self.assertTrue(out.ok, out.error)
             self.assertEqual(out.blocks_written, (0,))
-            self.assertEqual(st["erased"], [(0, 0x200)])
+            self.assertEqual(st["erased"], [(0, block_size)])
             self.assertTrue(st["reset"])
             self.assertEqual(bytes(rom), tuned_bytes)
+            # Verify exact ISO 14229-1 BSC sequence wrap 0xFE -> 0xFF -> 0x00 -> 0x01!
+            seen = list(st["seen_bscs"])  # type: ignore[arg-type]
+            self.assertEqual(len(seen), 260)
+            self.assertEqual(seen[253:258], [0xFE, 0xFF, 0x00, 0x01, 0x02])
 
 
 if __name__ == "__main__":
