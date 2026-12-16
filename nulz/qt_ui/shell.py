@@ -1063,11 +1063,18 @@ class DashboardMainWindow(QMainWindow):
         for div in self._dividers:
             div.setStyleSheet(f"background-color: {t.line}; border: none;")
 
+    def _start_demo_checked(self) -> bool:
+        if self.controller.start_demo(self._can_id):
+            return True
+        self._demo = False
+        self.toasts.push(self.controller.source_detail or "Demo source unavailable")
+        return False
+
     def _start_initial_source(self) -> None:
         if self.plan.replay is not None:
             self.controller.start_replay(self.plan.replay, self._can_id)
         elif self._demo:
-            self.controller.start_demo(self._can_id)
+            self._start_demo_checked()
         elif not self.plan.no_auto_connect:
             self._start_live_transport()
         if self.plan.record is not None:
@@ -1655,7 +1662,7 @@ class DashboardMainWindow(QMainWindow):
             if self.controller.source_is_active():
                 self.controller.stop_source()
             else:
-                self.controller.start_demo(self._can_id)
+                self._start_demo_checked()
             return
         if self.controller.source_is_active():
             self.controller.stop_source()
@@ -1688,9 +1695,7 @@ class DashboardMainWindow(QMainWindow):
     def toggle_demo(self) -> None:
         self._demo = not self._demo
         if self._demo:
-            if not self.controller.start_demo(self._can_id):
-                self._demo = False
-                self.toasts.push(self.controller.source_detail or "Demo source unavailable")
+            self._start_demo_checked()
         else:
             self.controller.stop_source()
 
@@ -1775,7 +1780,7 @@ class DashboardMainWindow(QMainWindow):
         if self.controller.player is not None:
             self.controller.stop_source()
             if self._demo:
-                self.controller.start_demo(self._can_id)
+                self._start_demo_checked()
             return
         self.open_replay_file_dialog()
 
@@ -2845,7 +2850,7 @@ class DashboardMainWindow(QMainWindow):
 
         if self._demo != prev_demo:
             if self._demo:
-                self.controller.start_demo(self._can_id)
+                self._start_demo_checked()
             else:
                 self.controller.stop_source()
         elif (

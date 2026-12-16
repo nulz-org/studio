@@ -96,7 +96,6 @@ class VqTelemetryV3Session(ProtocolSession):
         )
         req: bytes | None = CALIBRATION_REQUEST
         stage_timeout = min(0.25, max(0.02, budget / 4.0))
-        poll_slice = min(0.05, stage_timeout)
         try:
             for _attempt in range(5):
                 if req is None or time.monotonic() >= deadline:
@@ -116,9 +115,7 @@ class VqTelemetryV3Session(ProtocolSession):
                         fallback_triggered = True
                         break
                     try:
-                        frame = self.connection.recv_frame(
-                            timeout_s=min(poll_slice, remaining)
-                        )
+                        frame = self.connection.recv_frame(timeout_s=remaining)
                     except Exception as exc:
                         raise ProtocolError(
                             f"failed to receive ECU identity response: {exc}"

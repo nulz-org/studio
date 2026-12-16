@@ -1336,6 +1336,18 @@ class PluginHostTests(unittest.TestCase):
         busy_sess = proto.create_session(_ScriptedCanConn(_busy_bus_script))
         self.assertEqual(busy_sess.read_ecu_info(timeout_s=0.5).cal_id, "JK08A")
 
+        # Stage recv_frame must receive the full remaining stage timeout (not prematurely capped at 50 ms).
+        seen_timeouts: list[float] = []
+
+        class _TimeoutInspectConn(_ScriptedCanConn):
+            def recv_frame(self, timeout_s: float = 0.0) -> FrameRecord | None:
+                seen_timeouts.append(timeout_s)
+                return super().recv_frame(timeout_s=timeout_s)
+
+        inspect_sess = proto.create_session(_TimeoutInspectConn(_ecu_script))
+        self.assertEqual(inspect_sess.read_ecu_info(timeout_s=0.8).cal_id, "JK08A")
+        self.assertTrue(any(t > 0.10 for t in seen_timeouts))
+
         class _BrokenRecvConn(_ScriptedCanConn):
             def recv_frame(self, timeout_s: float = 0.0) -> FrameRecord | None:
                 del timeout_s
