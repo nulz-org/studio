@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import math
 import time
 from typing import Any, Mapping, Sequence
 
@@ -74,71 +75,127 @@ class VqTelemetryV3Session(ProtocolSession):
         return self._parameters
 
     def read_ecu_info(self, *, timeout_s: float = 1.0) -> EcuInfo:
-        """Probe ECU calibration/ROM identity via OBD 09 04 -> Nissan 0x10 0xC0 / 0x21 0x10."""
+        """Probe ECU calibration/ROM identity via OBD 09 04 -> Nissan 0x21 0x10 / 0x10 0xC0 / 0x1A 0x81."""
         from tools.can_dashboard.sources import (
             CALIBRATION_FLOW_CONTROL,
             CALIBRATION_REQUEST,
             CALIBRATION_REQUEST_ID,
             CALIBRATION_RESPONSE_ID,
-            CalibrationProbe,
+            NISSAN_DEFAULT_SESSION_REQUEST,
+            CalibrationRead,
             _FallbackToNextProbe,
         )
 
-        probe = CalibrationProbe()
-        req = CALIBRATION_REQUEST
-        step_timeout = min(0.15, max(0.01, float(timeout_s) / 8.0))
-        for _attempt in range(4):
-            try:
-                self.connection.send_can(CALIBRATION_REQUEST_ID, req)
-            except Exception as exc:
-                raise ProtocolError(f"failed to send ECU identity probe: {exc}") from exc
-            for _step in range(12):
-                frame = self.connection.recv_can(timeout=step_timeout)
-                if frame is None:
+        budget = max(0.05, float(timeout_s))
+        now = time.monotonic()
+        deadline = now + budget
+        probe = CalibrationRead(
+            run=0,
+            deadline=deadline,
+            fallback_deadline=now + min(0.5, budget / 2.0),
+        )
+        req: bytes | None = CALIBRATION_REQUEST
+        step_timeout = min(0.15, max(0.01, budget / 8.0))
+        try:
+            for _attempt in range(5):
+                if req is None or time.monotonic() >= deadline:
                     break
-                if frame.arbitration_id != CALIBRATION_RESPONSE_ID:
-                    continue
                 try:
-                    need_fc, ids = probe.receive(bytes(frame.data))
-                except _FallbackToNextProbe as fb:
-                    req = probe.next_request(target_mode=fb.target_mode)
+                    self.connection.send_frame(CALIBRATION_REQUEST_ID, req)
+                except Exception as exc:
+                    raise ProtocolError(f"failed to send ECU identity probe: {exc}") from exc
+                fallback_triggered = False
+                for _step in range(16):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    frame = self.connection.recv_frame(timeout_s=min(step_timeout, remaining))
+                    if frame is None:
+                        req = probe.switch_to_next(
+                            time.monotonic(), f"{probe.probe_label()} timeout"
+                        )
+                        fallback_triggered = True
+                        break
+                    if (
+                        frame.arbitration_id != CALIBRATION_RESPONSE_ID
+                        or frame.is_extended_id
+                        or frame.is_remote_frame
+                        or frame.is_error_frame
+                    ):
+                        continue
+                    try:
+                        need_fc, ids = probe.receive(bytes(frame.data))
+                    except _FallbackToNextProbe as fb:
+                        req = probe.switch_to_next(
+                            time.monotonic(), str(fb), target_mode=fb.target_mode
+                        )
+                        fallback_triggered = True
+                        break
+                    except ValueError as exc:
+                        raise ProtocolError(str(exc)) from exc
+                    if need_fc:
+                        try:
+                            self.connection.send_frame(
+                                CALIBRATION_REQUEST_ID, CALIBRATION_FLOW_CONTROL
+                            )
+                        except Exception as exc:
+                            raise ProtocolError(
+                                f"failed to send ISO-TP flow control: {exc}"
+                            ) from exc
+                    if ids:
+                        return EcuInfo(
+                            protocol_id=VQ_TELEMETRY_V3_PROTOCOL_ID,
+                            cal_id=ids[0],
+                            ecu_id=ids[0],
+                            extra={"calibration_ids": ",".join(ids)},
+                        )
+                if not fallback_triggered:
                     break
-                except ValueError as exc:
-                    raise ProtocolError(str(exc)) from exc
-                if need_fc:
-                    self.connection.send_can(CALIBRATION_REQUEST_ID, CALIBRATION_FLOW_CONTROL)
-                if ids:
-                    return EcuInfo(
-                        protocol_id=VQ_TELEMETRY_V3_PROTOCOL_ID,
-                        cal_id=ids[0],
-                        ecu_id=ids[0],
-                        extra={"calibration_ids": ",".join(ids)},
+        finally:
+            if probe.session_opened:
+                try:
+                    self.connection.send_frame(
+                        CALIBRATION_REQUEST_ID, NISSAN_DEFAULT_SESSION_REQUEST
                     )
-            else:
-                break
+                except Exception:
+                    pass
         return EcuInfo(protocol_id=VQ_TELEMETRY_V3_PROTOCOL_ID)
 
     def poll_once(self, *, timeout_s: float = 1.0) -> ProtocolSample:
         """Drain waiting CAN frames into the v3 decoder and return selected metric values."""
+        from tools.logs.telemetry_model import FrameRecord
+
         now = time.monotonic()
         if self._model is None:
             return ProtocolSample(protocol_id=self.protocol_id, timestamp=now, values={})
         first_timeout = min(0.02, max(0.0, float(timeout_s)))
         for idx in range(32):
-            frame = self.connection.recv_can(timeout=first_timeout if idx == 0 else 0.0)
+            frame = self.connection.recv_frame(timeout_s=first_timeout if idx == 0 else 0.0)
             if frame is None:
                 break
-            self._model.ingest_frame(
-                frame.timestamp,
-                frame.arbitration_id,
-                bytes(frame.data),
-                is_extended_id=frame.is_extended_id,
+            rec = (
+                frame
+                if isinstance(frame, FrameRecord)
+                else FrameRecord(
+                    arbitration_id=frame.arbitration_id,
+                    data=bytes(frame.data),
+                    timestamp=frame.timestamp,
+                    received_monotonic=now,
+                    is_extended_id=frame.is_extended_id,
+                    is_remote_frame=frame.is_remote_frame,
+                    is_error_frame=frame.is_error_frame,
+                )
             )
+            self._model.process_frame(rec, now=now)
         selected = self.selected_parameters() or tuple(p.key for p in self._parameters)
         values: dict[str, float] = {}
         for key in selected:
             val = self._model.value(key)
-            if isinstance(val, (int, float)):
+            if (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(val)
+            ):
                 values[key] = float(val)
         return ProtocolSample(
             protocol_id=self.protocol_id,

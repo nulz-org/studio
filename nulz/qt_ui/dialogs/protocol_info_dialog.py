@@ -81,14 +81,24 @@ class ProtocolInfoDialog(QDialog):
         ctrl = self.controller
         model = ctrl.model
         stats = model.stats(ctrl.clock.monotonic())
-        expected = model.decoder.expected_identity
-        received = model.decoder.reported_identity
-        exp_text = f"v{expected[0]} / 0x{expected[1]:04X}"
-        rec_text = (
-            f"v{received[0]} / 0x{received[1]:04X}"
-            if received is not None
-            else "waiting"
-        )
+        decoder = getattr(model, "decoder", None)
+        if decoder is not None:
+            expected = decoder.expected_identity
+            received = decoder.reported_identity
+            exp_text = f"v{expected[0]} / 0x{expected[1]:04X}"
+            rec_text = (
+                f"v{received[0]} / 0x{received[1]:04X}"
+                if received is not None
+                else "waiting"
+            )
+            can_id_text = (
+                f"{self._channel} · {ctrl.bitrate // 1000} kbit/s · "
+                f"0x{model.can_id:03X}..0x{model.can_id + 9:03X} (ctrl 0x{model.can_id + 0x0F:03X})"
+            )
+        else:
+            exp_text = "Neutral (no active telemetry schema)"
+            rec_text = "--"
+            can_id_text = f"{self._channel} · {ctrl.bitrate // 1000} kbit/s"
         mode = (
             "Replay file"
             if ctrl.player is not None
@@ -107,11 +117,13 @@ class ProtocolInfoDialog(QDialog):
             ("Schema verification", f"{schema_status(model)} (mismatch {stats.schema_mismatches})"),
             (
                 "ECU Dynamic Watch",
-                f"{watch_status} (echo: {watch_echo}, cmd: {cmd_status})",
+                f"{watch_status} (echo: {watch_echo}, cmd: {cmd_status})"
+                if decoder is not None
+                else "unavailable (no telemetry plugin)",
             ),
             (
                 "CAN channel & base ID",
-                f"{self._channel} · {ctrl.bitrate // 1000} kbit/s · 0x{model.can_id:03X}..0x{model.can_id + 9:03X} (ctrl 0x{model.can_id + 0x0F:03X})",
+                can_id_text,
             ),
             ("Transport mode", f"{mode} ({ctrl.source_state}: {ctrl.source_detail})"),
             (

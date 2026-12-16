@@ -484,7 +484,10 @@ class HeadlessWorkbenchBridge:
     def workspace(self) -> Workspace:
         if self._workspace is not None:
             return self._workspace
-        return dashboard_settings.effective_workspace(self._controller.settings)
+        return dashboard_settings.effective_workspace(
+            self._controller.settings,
+            preset_registry=self._controller.plugin_host.presets,
+        )
 
     def rom_session(self) -> RomSession | None:
         return self._rom_session

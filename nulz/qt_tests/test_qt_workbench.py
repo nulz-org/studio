@@ -2364,7 +2364,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertNotIn("test.menu_item", win._menu_actions)
 
                 # 6. VQ HR reference plugin parity: MAP/WATCH pills and Dynamic Watch menu live in vq_hr;
-                #    unloading vq_hr cleanly unmounts them without crashing subsequent paint/theme ticks.
+                #    unloading vq_hr cleanly unmounts them and removes listeners without leaks.
                 self.assertIsNotNone(win.map_badge)
                 self.assertIsNotNone(win.page_switch_btn)
                 self.assertIn("ch.dynpage", win._menu_actions)
@@ -2373,6 +2373,9 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     act.text().replace("&", "") for act in win.menuBar().actions() if act.menu() is not None
                 ]
                 self.assertEqual(top_titles.count("Tools"), 1)
+                chrome_before = len(win._chrome_sync_listeners)
+                theme_before = len(win._theme_listeners)
+                menu_state_before = len(win._menu_state_listeners)
                 win.plugin_host.unload_plugin("vq_hr")
                 win.mount_plugin_ui_contributions()
                 self.app.processEvents()
@@ -2380,20 +2383,49 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertIsNone(win.page_switch_btn)
                 self.assertNotIn("ch.dynpage", win._menu_actions)
                 self.assertTrue(win.channel_dock.dyn_page_btn.isHidden())
+                self.assertEqual(len(win._chrome_sync_listeners), chrome_before - 1)
+                self.assertEqual(len(win._theme_listeners), theme_before - 1)
+                self.assertEqual(len(win._menu_state_listeners), menu_state_before - 1)
                 win.apply_theme_name("day")
                 win._paint_tick()
                 self.app.processEvents()
+
+                # Inline File menu contribution must not duplicate across rebuilds on persistent File menu.
+                win.menu_registry.register(
+                    MenuContribution(
+                        menu_id="file",
+                        title="File",
+                        items=(MenuItemSpec(item_id="test.file_inline", label="Inline File Action"),),
+                    )
+                )
+                win._build_menubar()
+                win._build_menubar()
+                file_actions = [
+                    a for a in win.menuBar().actions()[0].menu().actions()
+                    if a.text() == "Inline File Action"
+                ]
+                self.assertEqual(len(file_actions), 1)
+                win.menu_registry.unregister_item("file", "test.file_inline")
+                win._build_menubar()
+                file_actions_after = [
+                    a for a in win.menuBar().actions()[0].menu().actions()
+                    if a.text() == "Inline File Action"
+                ]
+                self.assertEqual(len(file_actions_after), 0)
             finally:
                 win.shutdown()
                 win.deleteLater()
                 self.app.processEvents()
 
-            # 7. Zero-plugin neutral workbench boot with vq_hr disabled via LaunchDashboard.
+            # 7. Zero-plugin neutral workbench boot with vq_hr disabled via LaunchDashboard,
+            #    including ProtocolInfoDialog rendering and ignored --vq-data-pack when vq_hr is disabled.
             from dataclasses import replace as _dc_replace
+            from tools.can_dashboard.qt_ui.dialogs.protocol_info_dialog import ProtocolInfoDialog
 
             neutral_plan = _dc_replace(
                 _make_plan(root / "neutral_settings.json"),
                 disabled_plugins=("vq_hr",),
+                vq_data_pack=root / "nonexistent_pack",
             )
             neutral_win = DashboardMainWindow(neutral_plan)
             try:
@@ -2409,6 +2441,16 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertEqual(len(neutral_win.workspace.tabs), 1)
                 self.assertEqual(neutral_win.workspace.tabs[0].name, "Overview")
                 self.assertEqual(neutral_win.workspace.virtuals, ())
+                proto_dlg = ProtocolInfoDialog(
+                    neutral_win.controller,
+                    channel="PCAN_USBBUS1",
+                    ack=False,
+                    parent=neutral_win,
+                )
+                try:
+                    self.assertIn("Neutral", proto_dlg.table.item(0, 1).text())
+                finally:
+                    proto_dlg.deleteLater()
                 neutral_win.apply_theme_name("day")
                 neutral_win._paint_tick()
                 self.app.processEvents()

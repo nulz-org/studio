@@ -665,12 +665,19 @@ class DashboardController(
             if self._protocol_sessions
             else {}
         )
-        self.model = DashboardModel(
-            can_id,
-            self.tick_divisor,
-            self.schema,
-            timer_ranges=self._timer_ranges,
-        )
+        if self.has_vq_profile and self.schema is not None:
+            self.model = DashboardModel(
+                can_id,
+                self.tick_divisor,
+                self.schema,
+                timer_ranges=self._timer_ranges,
+            )
+        else:
+            self.model = NeutralTelemetryModel(
+                can_id,
+                self.tick_divisor,
+                timer_ranges=self._timer_ranges,
+            )
         if prev_ext:
             self.model.external_values.update(prev_ext)
             self.model.external_updated_at.update(prev_ext_at)
@@ -1582,6 +1589,9 @@ class DashboardController(
         on_clear_player: Callable[[], None] | None = None,
         on_new_model: Callable[[int], None] | None = None,
     ) -> bool:
+        if not self.has_vq_profile or self.schema is None:
+            self.set_source_status("stopped", "No telemetry schema active for demo source")
+            return False
         self.stop_source(
             on_stop_recording=on_stop_recording,
             on_clear_player=on_clear_player,
@@ -1671,13 +1681,17 @@ class DashboardController(
 
     def describe_metric(self, key: str) -> str:
         """What a metric means; the selected map adds its source."""
-        text = self.presentation.describe(key)
+        if self.presentation is not None:
+            text = self.presentation.describe(key)
+        else:
+            spec = self.catalog.get(key) if self.catalog is not None else None
+            text = spec.description if spec is not None and spec.description else ""
         if key == "selected_map":
-            if self.model.telemetry_map is None:
+            if getattr(self.model, "telemetry_map", None) is None:
                 source = f"Last observation: {self.model.drive.map.reason}."
             else:
                 source = f"Source: {TELEMETRY_MAP_SOURCE}."
-            text = f"{text}\n\n{source}"
+            text = f"{text}\n\n{source}" if text else source
         return text
 
     def snapshot(self, now: float | None = None) -> ViewSnapshot:

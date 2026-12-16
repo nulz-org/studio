@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import json
 import math
@@ -20,14 +21,31 @@ from tools.logs.can_telemetry import WatchSession
 class NeutralTelemetryModel:
     """Protocol-agnostic zero-schema telemetry model used when no VQ telemetry plugin is loaded."""
 
-    def __init__(self, can_id: int = 0x6F0, tick_divisor: int = 1) -> None:
+    def __init__(
+        self,
+        can_id: int = 0x6F0,
+        tick_divisor: int = 1,
+        *,
+        timer_ranges=None,
+    ) -> None:
         self.can_id = int(can_id)
         self.tick_divisor = int(tick_divisor)
         self.decoder = None
+        self.clock = None
         self.schema_verified = True
         self.protocol_version: int | None = None
         self.schema_crc16: int | None = None
         self.selected_map: int | None = None
+        self.telemetry_map: int | None = None
+        self.stock_rpm: float | None = None
+        self.vehicle_speed_kmh: float | None = None
+        self.gear: str | None = None
+        self.tcm_gear: str | None = None
+        self.ascd_button: str | None = None
+        self.dashboard_state: str | None = None
+        self.gps_lat: float | None = None
+        self.gps_lon: float | None = None
+        self.gps_status: str | None = None
         self.watch_session = None
         self.watch_active_generation: int | None = None
         self.watch_active_groups: int = 0
@@ -37,22 +55,37 @@ class NeutralTelemetryModel:
         self.telemetry_autostart_enabled: bool | None = None
         self.telemetry_autostart_saved: bool | None = None
         self.telemetry_status_flags: dict[str, bool] = {}
-        self.last_cmd_error: int | None = None
+        self.cmd_last_error: int | None = None
         self.last_tick: int | None = None
         self.completed_groups: int = 0
-        self.drive = DriveObserver(DEFAULT_RANGES)
+        self.error_frames: int = 0
+        self.drive = DriveObserver(
+            can_id=self.can_id,
+            timer_ranges=DEFAULT_RANGES if timer_ranges is None else timer_ranges,
+        )
         self.values: dict[str, object] = {}
+        self.protocol_values: dict[str, float] = {}
+        self.protocol_updated_at: dict[str, float] = {}
+        self.logparam_values: dict[str, float] = {}
+        self.external_values: dict[str, float] = {}
+        self.external_updated_at: dict[str, float] = {}
 
     def set_timer_ranges(self, ranges) -> None:
-        self.drive = DriveObserver(ranges)
+        self.drive = DriveObserver(can_id=self.can_id, timer_ranges=ranges)
 
     def set_watch_session(self, session) -> None:
         self.watch_session = session
 
     def reset(self) -> None:
         self.values.clear()
+        self.protocol_values.clear()
+        self.protocol_updated_at.clear()
+        self.logparam_values.clear()
+        self.external_values.clear()
+        self.external_updated_at.clear()
         self.last_tick = None
         self.completed_groups = 0
+        self.error_frames = 0
 
     def reset_live(self) -> None:
         self.reset()
@@ -60,16 +93,180 @@ class NeutralTelemetryModel:
     def clear_recorded_state(self) -> None:
         self.reset()
 
-    def value(self, name: str, default=None):
-        return self.values.get(name, default)
-
-    def field_age(self, name: str, now=None):
-        del name, now
+    def process_frame(self, frame, now=None):
+        del now
+        if getattr(frame, "is_error_frame", False):
+            self.error_frames += 1
         return None
 
-    def ingest_frame(self, *args, **kwargs):
+    def process_record(self, record, now=None):
+        del record, now
+        return None
+
+    def process_record_columns(self, *args, **kwargs):
         del args, kwargs
         return None
+
+    def update_external_values(
+        self, values: Mapping[str, float], now: float | None = None
+    ) -> bool:
+        ts = time.monotonic() if now is None else float(now)
+        changed = False
+        for raw_key, raw_val in values.items():
+            if isinstance(raw_val, bool):
+                continue
+            try:
+                num = float(raw_val)
+            except (TypeError, ValueError):
+                continue
+            key = str(raw_key).strip()
+            if not key:
+                continue
+            if not key.startswith("ext:"):
+                key = f"ext:{key}"
+            if math.isnan(num):
+                if key in self.external_values:
+                    del self.external_values[key]
+                    self.external_updated_at[key] = ts
+                    changed = True
+                continue
+            if not math.isfinite(num):
+                continue
+            self.external_values[key] = num
+            self.external_updated_at[key] = ts
+            changed = True
+        return changed
+
+    def clear_external_values(self, keys: Iterable[str] | None = None) -> bool:
+        changed = False
+        if keys is None:
+            if self.external_values or self.external_updated_at:
+                self.external_values.clear()
+                self.external_updated_at.clear()
+                changed = True
+        else:
+            for key in keys:
+                if key in self.external_values:
+                    del self.external_values[key]
+                    changed = True
+                if key in self.external_updated_at:
+                    del self.external_updated_at[key]
+                    changed = True
+        return changed
+
+    def update_protocol_values(
+        self,
+        values: Mapping[str, float],
+        *,
+        logparam_values: Mapping[str, float] | None = None,
+        now: float | None = None,
+    ) -> bool:
+        ts = time.monotonic() if now is None else float(now)
+        changed = False
+        for raw_key, raw_val in values.items():
+            if isinstance(raw_val, bool):
+                continue
+            try:
+                num = float(raw_val)
+            except (TypeError, ValueError):
+                continue
+            key = str(raw_key).strip()
+            if not key:
+                continue
+            if math.isnan(num):
+                if key in self.protocol_values:
+                    del self.protocol_values[key]
+                    self.protocol_updated_at[key] = ts
+                    changed = True
+                continue
+            if not math.isfinite(num):
+                continue
+            self.protocol_values[key] = num
+            self.protocol_updated_at[key] = ts
+            changed = True
+        if logparam_values:
+            for lp_key, lp_val in logparam_values.items():
+                if isinstance(lp_val, bool):
+                    continue
+                try:
+                    num = float(lp_val)
+                except (TypeError, ValueError):
+                    continue
+                lp = str(lp_key).strip()
+                if not lp:
+                    continue
+                if math.isnan(num):
+                    if lp in self.logparam_values:
+                        del self.logparam_values[lp]
+                        changed = True
+                    continue
+                if math.isfinite(num):
+                    self.logparam_values[lp] = num
+                    changed = True
+        return changed
+
+    def clear_protocol_values(
+        self,
+        keys: Iterable[str] | None = None,
+        *,
+        logparams: Iterable[str] | None = None,
+    ) -> bool:
+        changed = False
+        if keys is None:
+            if self.protocol_values or self.protocol_updated_at or self.logparam_values:
+                self.protocol_values.clear()
+                self.protocol_updated_at.clear()
+                self.logparam_values.clear()
+                changed = True
+        else:
+            for key in keys:
+                if key in self.protocol_values:
+                    del self.protocol_values[key]
+                    changed = True
+                if key in self.protocol_updated_at:
+                    del self.protocol_updated_at[key]
+                    changed = True
+            if logparams is not None:
+                for lp in logparams:
+                    if lp in self.logparam_values:
+                        del self.logparam_values[lp]
+                        changed = True
+        return changed
+
+    def value(self, name: str, default=None):
+        if name in self.external_values:
+            return self.external_values[name]
+        if name in self.protocol_values:
+            return self.protocol_values[name]
+        if name in self.logparam_values:
+            return self.logparam_values[name]
+        return self.values.get(name, default)
+
+    def numeric_values(self) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for mapping in (
+            self.values,
+            self.logparam_values,
+            self.protocol_values,
+            self.external_values,
+        ):
+            for key, val in mapping.items():
+                if (
+                    isinstance(val, (int, float))
+                    and not isinstance(val, bool)
+                    and math.isfinite(val)
+                ):
+                    out[key] = float(val)
+        return out
+
+    def field_age(self, name: str, now=None):
+        current = time.monotonic() if now is None else float(now)
+        ts = self.external_updated_at.get(name)
+        if ts is None:
+            ts = self.protocol_updated_at.get(name)
+        if ts is None:
+            return None
+        return max(0.0, current - ts)
 
     def stats(self, now=None) -> LiveStats:
         del now
@@ -83,7 +280,7 @@ class NeutralTelemetryModel:
             incomplete_groups=0,
             malformed_frames=0,
             schema_mismatches=0,
-            error_frames=0,
+            error_frames=self.error_frames,
             last_snapshot_age=None,
         )
 

@@ -21,10 +21,11 @@ def _populate_contribution_menu(
     window: DashboardMainWindow,
     menu: QMenu,
     contrib: MenuContribution,
-) -> None:
+) -> list[QAction]:
+    added: list[QAction] = []
     for item in contrib.items:
         if item.separator_before:
-            menu.addSeparator()
+            added.append(menu.addSeparator())
         action = QAction(item.label, menu)
         if item.shortcut:
             action.setShortcut(QKeySequence(item.shortcut))
@@ -33,7 +34,9 @@ def _populate_contribution_menu(
         if item.handler is not None:
             action.triggered.connect(lambda _checked=False, fn=item.handler: fn())
         menu.addAction(action)
+        added.append(action)
         window._menu_actions[item.action_id or item.item_id] = action
+    return added
 
 
 def _clear_menu_tree(menu: QMenu) -> None:
@@ -266,8 +269,11 @@ def build_menubar(window: DashboardMainWindow) -> None:
     for menu_key, contribs in inline_core_contribs.items():
         target = core_menus.get(menu_key)
         if target is not None:
+            is_persistent_file = target is getattr(window, "_persistent_file_menu", None)
             for contrib in contribs:
-                _populate_contribution_menu(window, target, contrib)
+                added = _populate_contribution_menu(window, target, contrib)
+                if is_persistent_file and added:
+                    window._persistent_file_ext_actions.extend(added)  # type: ignore[attr-defined]
     for parent_key, contribs in nested_by_parent.items():
         target = core_menus.get(parent_key)
         for contrib in contribs:

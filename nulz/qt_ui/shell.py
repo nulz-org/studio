@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import html
 import json
 from pathlib import Path
 import shutil
@@ -167,16 +168,19 @@ class DashboardMainWindow(QMainWindow):
             if eff_host is None:
                 from tools.can_dashboard.plugins import create_plugin_host, load_data_pack
 
+                disabled_ids = tuple(getattr(plan, "disabled_plugins", ()))
+                disabled_set = {str(pid).strip().lower() for pid in disabled_ids if str(pid).strip()}
                 vq_pack = (
                     load_data_pack(plan.vq_data_pack)
                     if getattr(plan, "vq_data_pack", None) is not None
+                    and "vq_hr" not in disabled_set
                     else None
                 )
                 eff_host = create_plugin_host(
                     include_vq_defaults=True,
                     include_entry_points=False,
                     plugin_dirs=getattr(plan, "plugin_dirs", ()),
-                    disabled_ids=getattr(plan, "disabled_plugins", ()),
+                    disabled_ids=disabled_ids,
                     vq_data_pack=vq_pack,
                 )
             schema_arg = plan.schema
@@ -577,6 +581,12 @@ class DashboardMainWindow(QMainWindow):
         if callback not in self._menu_state_listeners:
             self._menu_state_listeners.append(callback)
 
+    def unregister_menu_state_listener(
+        self, callback: Callable[[dict[str, QAction]], None]
+    ) -> None:
+        if callback in self._menu_state_listeners:
+            self._menu_state_listeners.remove(callback)
+
     def _install_shortcuts(self) -> None:
         def _bind(seq: str, fn: Callable[[], None]) -> None:
             sc = QShortcut(QKeySequence(seq), self)
@@ -795,11 +805,21 @@ class DashboardMainWindow(QMainWindow):
             self._theme_listeners.append(callback)
         callback(self._theme)
 
+    def unregister_theme_listener(self, callback: Callable[[ThemeTokens], None]) -> None:
+        if callback in self._theme_listeners:
+            self._theme_listeners.remove(callback)
+
     def register_chrome_sync_listener(
         self, callback: Callable[[ViewSnapshot, ThemeTokens], None]
     ) -> None:
         if callback not in self._chrome_sync_listeners:
             self._chrome_sync_listeners.append(callback)
+
+    def unregister_chrome_sync_listener(
+        self, callback: Callable[[ViewSnapshot, ThemeTokens], None]
+    ) -> None:
+        if callback in self._chrome_sync_listeners:
+            self._chrome_sync_listeners.remove(callback)
 
     def set_dynamic_watch_ui_available(self, available: bool) -> None:
         if hasattr(self, "channel_dock"):
@@ -2358,7 +2378,7 @@ class DashboardMainWindow(QMainWindow):
         py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
         qt_ver = getattr(PySide6, "__version__", "")
         loaded_plugins = [
-            f"{rec.manifest.name} v{rec.manifest.version}"
+            html.escape(f"{rec.manifest.name} v{rec.manifest.version}")
             for rec in self.plugin_host.statuses()
             if rec.state == "loaded" and rec.manifest is not None
         ]

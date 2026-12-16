@@ -2018,6 +2018,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
             ctrl = bridge.controller()
             presets = list(ctrl.settings.presets)
             if action == "list":
+                default_preset = ctrl.plugin_host.presets.default_preset()
                 return {
                     "presets": [
                         {
@@ -2028,14 +2029,26 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                         }
                         for p in presets
                     ],
-                    "builtin": {
-                        "id": dashboard_presets.BUILTIN_PRESET_ID,
-                        "name": dashboard_presets.BUILTIN_PRESET_NAME,
-                    },
+                    "builtin": (
+                        {
+                            "id": default_preset.id,
+                            "name": default_preset.name,
+                        }
+                        if default_preset is not None
+                        else None
+                    ),
                 }
             if action == "restore_default":
-                default_ws = dashboard_presets.default_workspace()
-                bridge.commit_workspace(default_ws, notice="Restored VQ HR Standard preset")
+                default_preset = ctrl.plugin_host.presets.default_preset()
+                if default_preset is not None:
+                    default_ws = default_preset.workspace
+                    notice = f"Restored {default_preset.name} preset"
+                else:
+                    from tools.can_dashboard.workspace import neutral_default_workspace
+
+                    default_ws = neutral_default_workspace()
+                    notice = "Restored default workspace"
+                bridge.commit_workspace(default_ws, notice=notice)
                 return {"action": "restore_default", "tabs": len(default_ws.tabs)}
 
             if action == "save":

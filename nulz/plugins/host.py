@@ -104,6 +104,8 @@ class _ScopedOwnership:
     def summary(self) -> dict[str, tuple[str, ...]]:
         grouped: dict[str, list[str]] = {}
         for kind, key, _undo in self._ops:
+            if kind.startswith("_"):
+                continue
             grouped.setdefault(kind, []).append(str(key))
         return {k: tuple(v) for k, v in grouped.items()}
 
@@ -286,6 +288,12 @@ class UiPluginContext:
             spec.section_id,
             lambda: self._host.settings_sections.unregister(spec.section_id),
         )
+
+    def add_cleanup(self, callback: Callable[[], None]) -> None:
+        """Register an idempotent cleanup callback invoked when the plugin's UI rolls back or unloads."""
+        if not callable(callback):
+            raise TypeError("cleanup callback must be callable")
+        self._own.track("_cleanup", id(callback), callback)
 
 
 def _materialize_plugin(obj: Any) -> Any:

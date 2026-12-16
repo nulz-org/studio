@@ -213,7 +213,7 @@ class _ControllerPageControlMixin:
         now: float | None = None,
     ) -> bool:
         """Pack, install, and commit a Dynamic Watch layout on the fly via 0x6FF."""
-        if not self.control_ready():
+        if not self.control_ready() or getattr(self.model, "decoder", None) is None:
             return False
         if self.watch_request is not None and self.watch_request.active:
             self.set_control_status(
@@ -279,7 +279,7 @@ class _ControllerPageControlMixin:
 
     def clear_watch(self, *, now: float | None = None) -> bool:
         """Stop the active Dynamic Watch stream on the ECU via WATCH_CLEAR (0x6FF)."""
-        if not self.control_ready():
+        if not self.control_ready() or getattr(self.model, "decoder", None) is None:
             return False
         if self.watch_request is not None and self.watch_request.active:
             self.set_control_status(

@@ -1123,6 +1123,185 @@ class PluginHostTests(unittest.TestCase):
         self.assertEqual(plan.disabled_plugins, ("vq_hr",))
         self.assertEqual(plan.plugin_dirs, (Path("/tmp/custom_plugins"),))
 
+    def test_phase1b_review_round1_vq_protocol_and_neutral_runtime_fixes(self):
+        from tools.can_dashboard.controller import DashboardController
+        from tools.can_dashboard.controller_types import NeutralTelemetryModel
+        from tools.can_dashboard.plugins import (
+            VqTelemetryV3Protocol,
+            create_plugin_host,
+            load_data_pack,
+        )
+        from tools.can_dashboard.protocols.base import ProtocolParameter, ProtocolSample
+        from tools.can_dashboard.transport.base import (
+            ExternalChannelDef,
+            ExternalSensorSample,
+            TransportConfig,
+            TransportConnection,
+        )
+        from tools.can_dashboard.virtuals import VirtualParam
+        from tools.logs.telemetry_model import FrameRecord
+
+        # 1. load_data_pack rejects non-string path fields in pack.toml.
+        with tempfile.TemporaryDirectory() as td:
+            pack_dir = Path(td) / "bad_pack"
+            pack_dir.mkdir()
+            (pack_dir / "pack.toml").write_text(
+                '[pack]\nid = "bad"\nversion = "1.0"\ntelemetry_schema = 123\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_data_pack(pack_dir)
+
+        # 2. VqTelemetryV3Session.read_ecu_info uses CalibrationRead + switch_to_next across
+        #    OBD 09 04 NRC -> Nissan 21 10 NRC 0x80 -> 10 C0 -> 21 10 -> closes diag session.
+        class _ScriptedCanConn(TransportConnection):
+            def __init__(self, script):
+                super().__init__(
+                    TransportConfig(
+                        provider_id="mock",
+                        interface="mock",
+                        channel="mock0",
+                    )
+                )
+                self.sent: list[tuple[int, bytes]] = []
+                self._rx: list[FrameRecord] = []
+                self._script = script
+
+            def open(self) -> None:
+                self._open = True
+
+            def close(self) -> None:
+                self._open = False
+
+            def send_frame(self, can_id: int, data: bytes, **kwargs) -> None:
+                del kwargs
+                self.sent.append((can_id, bytes(data)))
+                for reply in self._script(can_id, bytes(data)):
+                    self._rx.append(reply)
+
+            def recv_frame(self, timeout_s: float = 0.0) -> FrameRecord | None:
+                del timeout_s
+                return self._rx.pop(0) if self._rx else None
+
+        def _ecu_script(_cid: int, payload: bytes) -> list[FrameRecord]:
+            if payload[:3] == b"\x02\x09\x04":
+                # OBD 09 04 NRC 0x11 -> fallback to Nissan 21 10
+                return [FrameRecord(0x7E8, bytes.fromhex("03 7F 09 11 00 00 00 00"), 0.0, 0.0)]
+            if payload[:3] == b"\x02\x21\x10":
+                if not hasattr(_ecu_script, "opened"):
+                    # NRC 0x80 -> open 10 C0 diag session
+                    return [FrameRecord(0x7E8, bytes.fromhex("03 7F 21 80 00 00 00 00"), 0.0, 0.0)]
+                # Single-frame positive response 61 10 JK08A
+                return [FrameRecord(0x7E8, bytes.fromhex("07 61 10 4A 4B 30 38 41"), 0.0, 0.0)]
+            if payload[:3] == b"\x02\x10\xc0":
+                _ecu_script.opened = True
+                return [FrameRecord(0x7E8, bytes.fromhex("02 50 C0 00 00 00 00 00"), 0.0, 0.0)]
+            return []
+
+        proto = VqTelemetryV3Protocol()
+        conn = _ScriptedCanConn(_ecu_script)
+        sess = proto.create_session(conn)
+        info = sess.read_ecu_info(timeout_s=0.5)
+        self.assertEqual(info.cal_id, "JK08A")
+        self.assertEqual(info.ecu_id, "JK08A")
+        # Default session reset (10 81) must be transmitted when diag session was opened.
+        self.assertTrue(any(p[:3] == b"\x02\x10\x81" for _cid, p in conn.sent))
+
+        # 3. VqTelemetryV3Session.poll_once ingests real DemoGenerator frames via process_frame().
+        demo = proto.create_demo_generator()
+        poll_conn = _ScriptedCanConn(lambda _cid, _p: [])
+        for tick in range(1, 10):
+            for f in demo.group(tick, tick * 0.05):
+                poll_conn._rx.append(
+                    FrameRecord(f.arbitration_id, bytes(f.data), f.timestamp, f.timestamp)
+                )
+        poll_sess = proto.create_session(poll_conn)
+        sample = None
+        while poll_conn._rx:
+            sample = poll_sess.poll_once(timeout_s=0.05)
+        assert sample is not None
+        self.assertTrue(poll_sess.model.schema_verified)
+        self.assertGreater(len(sample.values), 10)
+
+        # 4. Neutral DashboardController survives new_model, start_demo, live frames,
+        #    protocol/external ingestion, virtuals, metric queries, and watch guards.
+        neutral_host = create_plugin_host(include_vq_defaults=False)
+        ctrl = DashboardController(plugin_host=neutral_host)
+        try:
+            ctrl.new_model(0x6F0)
+            self.assertIsInstance(ctrl.model, NeutralTelemetryModel)
+            self.assertFalse(ctrl.start_demo(0x6F0))
+            self.assertIsNone(ctrl.model.process_frame(FrameRecord(0x180, b"\x00" * 8, 1.0, 1.0)))
+            self.assertIsNone(ctrl.metric_value("rpm"))
+            self.assertIsNone(ctrl.metric_value("vehicle_speed_kmh"))
+            self.assertIsNone(ctrl.metric_value("gps_lat"))
+            self.assertIn("Last observation", ctrl.describe_metric("selected_map"))
+            self.assertIsNone(ctrl.watch_metric("watch_status"))
+            self.assertFalse(ctrl.clear_watch())
+            self.assertFalse(ctrl.send_watch_slots(()))
+
+            proto_param = ProtocolParameter(
+                key="obd:rpm",
+                param_id="010C",
+                label="OBD RPM",
+                group="OBD-II",
+                unit="rpm",
+                digits=0,
+                logparam="Engine Speed",
+            )
+            self.assertTrue(
+                ctrl.ingest_protocol_sample(
+                    ProtocolSample(
+                        protocol_id="obd2",
+                        timestamp=2.0,
+                        values={"obd:rpm": 3250.0},
+                        logparam_values={"Engine Speed": 3250.0},
+                    ),
+                    channels=(proto_param,),
+                    session_id="obd-1",
+                    now=2.0,
+                )
+            )
+            self.assertEqual(ctrl.metric_value("obd:rpm"), 3250.0)
+            self.assertEqual(ctrl.model.numeric_values().get("obd:rpm"), 3250.0)
+            self.assertAlmostEqual(ctrl.model.field_age("obd:rpm", now=2.5), 0.5, places=3)
+
+            ext_ch = ExternalChannelDef(
+                key="ext:wb_afr", label="Wideband AFR", unit="AFR", digits=2
+            )
+            self.assertTrue(
+                ctrl.ingest_external_sample(
+                    ExternalSensorSample(
+                        source_id="wb-1", timestamp=2.1, values={"ext:wb_afr": 12.8}
+                    ),
+                    channels=(ext_ch,),
+                    sensor_id="wb-1",
+                    now=2.1,
+                )
+            )
+            self.assertEqual(ctrl.metric_value("ext:wb_afr"), 12.8)
+
+            # Virtual parameter evaluation over protocol/external values works in neutral mode.
+            from dataclasses import replace as _dc_replace
+            from tools.can_dashboard.workspace import neutral_default_workspace
+
+            ws_with_fx = _dc_replace(
+                neutral_default_workspace(),
+                virtuals=(
+                    VirtualParam(
+                        id="double_afr",
+                        name="2x AFR",
+                        alias="double_afr",
+                        formula="[ext:wb_afr] * 2",
+                    ),
+                ),
+            )
+            ctrl.store_settings(workspace=ws_with_fx)
+            ctrl.sync_workspace_runtime()
+            self.assertAlmostEqual(ctrl.metric_value("fx:double_afr"), 25.6, places=2)
+        finally:
+            ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main()

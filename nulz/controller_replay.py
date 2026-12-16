@@ -535,7 +535,10 @@ class _ControllerReplayMixin:
         start, stop = player.region()
         target = Path(output)
         if virtuals is None:
-            workspace = dashboard_settings.effective_workspace(self.settings)
+            workspace = dashboard_settings.effective_workspace(
+                self.settings,
+                preset_registry=self.plugin_host.presets,
+            )
             active_virtuals = workspace.virtuals if workspace is not None else ()
         else:
             active_virtuals = tuple(virtuals)

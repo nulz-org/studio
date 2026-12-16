@@ -44,10 +44,17 @@ class VqDataPack:
         return self.rom_defs_path is not None and self.rom_defs_path.is_file()
 
 
-def _resolve_optional_path(base: Path, raw: Any) -> Path | None:
-    if not raw or not isinstance(raw, str):
+def _resolve_optional_path(base: Path, raw: Any, *, field_name: str) -> Path | None:
+    if raw is None:
         return None
-    cand = Path(raw)
+    if not isinstance(raw, str):
+        raise ValueError(
+            f"data pack field {field_name!r} must be a string path (got {type(raw).__name__})"
+        )
+    text = raw.strip()
+    if not text:
+        return None
+    cand = Path(text)
     if not cand.is_absolute():
         cand = (base / cand).resolve()
     return cand
@@ -66,9 +73,15 @@ def load_data_pack(path: Path | str) -> VqDataPack:
             raise ValueError(f"invalid data pack manifest: {manifest_file}")
         pack_id = str(pack_tbl.get("id") or base_dir.name).strip()
         version = str(pack_tbl.get("version") or "0.0.0").strip()
-        schema_path = _resolve_optional_path(base_dir, pack_tbl.get("telemetry_schema"))
-        watch_path = _resolve_optional_path(base_dir, pack_tbl.get("watch_catalog"))
-        rom_defs_path = _resolve_optional_path(base_dir, pack_tbl.get("rom_defs"))
+        schema_path = _resolve_optional_path(
+            base_dir, pack_tbl.get("telemetry_schema"), field_name="telemetry_schema"
+        )
+        watch_path = _resolve_optional_path(
+            base_dir, pack_tbl.get("watch_catalog"), field_name="watch_catalog"
+        )
+        rom_defs_path = _resolve_optional_path(
+            base_dir, pack_tbl.get("rom_defs"), field_name="rom_defs"
+        )
         return VqDataPack(
             pack_id=pack_id,
             version=version,
