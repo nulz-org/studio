@@ -88,12 +88,16 @@ class DbcCanPlugin:
             )
             if not chosen:
                 return
+            if hasattr(window, "remember_dialog_dir"):
+                window.remember_dialog_dir("defs", chosen)
             try:
                 parsed = self.protocol.load_dbc(chosen)
             except Exception as exc:
                 QMessageBox.warning(window, "DBC Load Error", f"Failed to load DBC file:\n{exc}")
                 return
             self._attach_live_tap(window)
+            if hasattr(window, "_sync_workspace_ui"):
+                window._sync_workspace_ui()
             if hasattr(window, "toasts"):
                 sig_count = sum(len(m.signals) for m in parsed.messages())
                 window.toasts.push(

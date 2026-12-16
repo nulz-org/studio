@@ -1845,7 +1845,7 @@ VAL_ 384 IgnTiming 0 "TDC" ;
             sess.select_parameters(("dbc:sensor_0x64.temp",))
             filtered = sess.poll_once(timeout_s=0.01)
             self.assertEqual(set(filtered.values.keys()), {"dbc:sensor_0x64.temp"})
-            self.assertEqual(set(filtered.logparam_values.keys()), {"dbc_sensor_0x64_temp"})
+            self.assertEqual(set(filtered.logparam_values.keys()), {"dbc:sensor_0x64.temp"})
             # Dynamic clear_dbc() propagates to existing session.
             proto.clear_dbc()
             self.assertEqual(sess.available_parameters(), ())
@@ -1891,6 +1891,235 @@ VAL_ 384 IgnTiming 0 "TDC" ;
                 self.assertIsNone(ctrl.metric_value("dbc:sensor_0x64.temp"))
             finally:
                 ctrl.close()
+
+    def test_phase4e_round2_review_fixes_neutral_hero_live_csv_host_and_dbc(self):
+        import os
+        import sys
+        import zipfile
+        from tools.can_dashboard import settings as dashboard_settings
+        from tools.can_dashboard.controller import DashboardController
+        from tools.can_dashboard.extensions import WidgetTypeSpec
+        from tools.can_dashboard.inbox import Origin
+        from tools.can_dashboard.plugins import (
+            DbcCanProtocol,
+            PluginHost,
+            PluginManifest,
+            create_plugin_host,
+            inspect_plugin_package,
+        )
+        from tools.can_dashboard.workspace import TabSpec, WidgetSpec, Workspace
+        from tools.logs.telemetry_model import FrameRecord
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. Neutral mode preserves persisted hero + plugin widgets across settings load/save.
+            class _WidgetPlugin:
+                manifest = PluginManifest(
+                    plugin_id="acme.custom_widget",
+                    name="Custom Widget",
+                    version="1.0.0",
+                    capabilities=("widget",),
+                )
+
+                def register_core(self, ctx):
+                    ctx.register_widget(
+                        WidgetTypeSpec(
+                            type_id="acme.gauge",
+                            label="Acme Gauge",
+                            default_w=4,
+                            default_h=3,
+                        )
+                    )
+
+            s_path = root / "settings.json"
+            custom_ws = Workspace(
+                tabs=(
+                    TabSpec(
+                        id="t1",
+                        name="Custom",
+                        widgets=(
+                            WidgetSpec(
+                                id="w1",
+                                type="acme.gauge",
+                                title="Acme",
+                                ids=(),
+                                x=0,
+                                y=0,
+                                w=4,
+                                h=3,
+                            ),
+                        ),
+                    ),
+                ),
+                active_tab_id="t1",
+            )
+            dashboard_settings.save(
+                s_path,
+                dashboard_settings.Settings(
+                    hero=("rpm", "coolant_temp_c"),
+                    workspace=custom_ws,
+                    disabled_plugins=("vq_hr",),
+                ),
+            )
+            neutral_host = create_plugin_host(include_vq_defaults=True, disabled_ids=("vq_hr",))
+            neutral_host.register_builtin(_WidgetPlugin())
+            neutral_host.load_core(include_entry_points=False, disabled_ids=("vq_hr",))
+            ctrl = DashboardController(settings_path=s_path, plugin_host=neutral_host)
+            try:
+                self.assertEqual(ctrl.settings.hero, ("rpm", "coolant_temp_c"))
+                self.assertIsNotNone(ctrl.settings.workspace)
+                self.assertEqual(ctrl.settings.workspace.tabs[0].widgets[0].type, "acme.gauge")
+                ctrl.store_settings(theme="day")
+                ctrl.flush_settings(timeout=2.0)
+                raw_doc = dashboard_settings.load(
+                    s_path,
+                    catalog=None,
+                    registry=neutral_host.widgets,
+                    dock_registry=neutral_host.docks,
+                )
+                self.assertEqual(raw_doc.hero, ("rpm", "coolant_temp_c"))
+                self.assertEqual(raw_doc.disabled_plugins, ("vq_hr",))
+
+                # 2. Live CSV recording captures passive DBC tap rows when source_state == "connected"
+                #    and re-registering tap clears dropped/renamed keys from model.
+                proto = DbcCanProtocol()
+                proto.add_dbc_text(
+                    'BO_ 100 Sensor: 8 ECU\n'
+                    ' SG_ Temp : 0|8@1+ (1,0) [0|255] "degC" Vector__XXX\n'
+                )
+                ctrl.register_can_protocol_tap(
+                    "dbc_can",
+                    lambda f, now: proto.decode_frame(
+                        int(f.arbitration_id),
+                        bytes(f.data),
+                        is_extended_id=bool(f.is_extended_id),
+                        timestamp=now,
+                    ),
+                    proto.supported_parameters(),
+                )
+                ctrl.set_source_status("connected", "live mock")
+                csv_out = root / "live_dbc.csv"
+                self.assertTrue(ctrl.start_csv_recording(csv_out, force=True))
+                t0 = ctrl.clock.monotonic() + 0.05
+                port = ctrl.inbox.producer(Origin("source", 1, ctrl.generation))
+                port.post(FrameRecord(100, bytes([37, 0, 0, 0, 0, 0, 0, 0]), t0, t0))
+                ctrl.pump_step(now=t0)
+                ctrl.stop_recording()
+                self.assertTrue(csv_out.is_file())
+                csv_text = csv_out.read_text(encoding="utf-8")
+                self.assertIn("37", csv_text)
+                self.assertAlmostEqual(ctrl.metric_value("dbc:sensor.temp"), 37.0, places=2)
+
+                # Adding colliding message renames 0x64 to dbc:sensor_0x64.temp; old key must be cleared.
+                proto.add_dbc_text(
+                    'BO_ 200 Sensor: 8 ECU\n'
+                    ' SG_ Press : 0|8@1+ (1,0) [0|255] "kPa" Vector__XXX\n'
+                )
+                ctrl.register_can_protocol_tap(
+                    "dbc_can",
+                    lambda f, now: proto.decode_frame(
+                        int(f.arbitration_id),
+                        bytes(f.data),
+                        is_extended_id=bool(f.is_extended_id),
+                        timestamp=now,
+                    ),
+                    proto.supported_parameters(),
+                )
+                self.assertNotIn("dbc:sensor.temp", ctrl.catalog)
+                self.assertIsNone(ctrl.metric_value("dbc:sensor.temp"))
+            finally:
+                ctrl.close()
+
+            # 3. DBC collision disambiguation: signals (Foo/foo/foo_2), messages (Eng/ENG/Eng_0x100),
+            #    and logparam separator (Eng.Temp_Oil vs Eng_Temp.Oil).
+            col_proto = DbcCanProtocol()
+            col_proto.add_dbc_text(
+                'BO_ 256 Eng: 8 ECU\n'
+                ' SG_ Foo : 0|8@1+ (1,0) [0|255] "" Vector__XXX\n'
+                ' SG_ foo : 8|8@1+ (1,0) [0|255] "" Vector__XXX\n'
+                ' SG_ foo_2 : 16|8@1+ (1,0) [0|255] "" Vector__XXX\n'
+                ' SG_ Temp_Oil : 24|8@1+ (1,0) [0|255] "" Vector__XXX\n'
+                'BO_ 512 ENG: 8 ECU\n'
+                ' SG_ Bar : 0|8@1+ (1,0) [0|255] "" Vector__XXX\n'
+                'BO_ 768 Eng_0x100: 8 ECU\n'
+                ' SG_ Baz : 0|8@1+ (1,0) [0|255] "" Vector__XXX\n'
+                'BO_ 1024 Eng_Temp: 8 ECU\n'
+                ' SG_ Oil : 0|8@1+ (1,0) [0|255] "" Vector__XXX\n'
+            )
+            col_params = col_proto.supported_parameters()
+            self.assertEqual(len(col_params), 7)
+            self.assertEqual(len({p.key for p in col_params}), 7)
+            self.assertEqual(len({p.logparam for p in col_params}), 7)
+
+            # 4. PluginHost: standalone .py idempotent load (no re-exec), no duplicate record explosion,
+            #    symlink rejection in plugins_dir, disabled built-in protection, duplicate zip entry check.
+            pdir = root / "ext_plugins"
+            pdir.mkdir()
+            counter_file = root / "py_loads.txt"
+            py_plug = pdir / "standalone.py"
+            py_plug.write_text(
+                f"from pathlib import Path\n"
+                f"from tools.can_dashboard.plugins import PluginManifest\n"
+                f"p = Path({str(counter_file)!r})\n"
+                f"p.write_text((p.read_text() if p.exists() else '') + 'x', encoding='utf-8')\n"
+                f"class _P:\n"
+                f"    manifest = PluginManifest(plugin_id='ext.standalone', name='Standalone', version='1.0.0')\n"
+                f"    def register_core(self, ctx):\n"
+                f"        del ctx\n"
+                f"def create_plugin():\n"
+                f"    return _P()\n",
+                encoding="utf-8",
+            )
+            # Duplicate spoofing core.workbench AND spoofing disabled built-in vq_hr.
+            for folder_name, target_id in (("spoof_core", "core.workbench"), ("spoof_vq", "vq_hr")):
+                sd = pdir / folder_name
+                sd.mkdir()
+                (sd / "plugin.toml").write_text(
+                    f'[plugin]\nid = "{target_id}"\nname = "Spoof"\nversion = "1.0.0"\n'
+                    'api_version = "99.0"\nentrypoint = "m:create_plugin"\n',
+                    encoding="utf-8",
+                )
+            # Symlink inside plugin directory must be rejected by PluginHost before import.
+            outside_py = root / "outside_evil.py"
+            outside_py.write_text("raise RuntimeError('should never execute')\n", encoding="utf-8")
+            sym_plug = pdir / "sym_dir_plug"
+            sym_plug.mkdir()
+            (sym_plug / "plugin.toml").write_text(
+                '[plugin]\nid = "ext.sym_evil"\nname = "Sym"\nversion = "1.0.0"\n'
+                'api_version = "1.0"\nentrypoint = "evil:create_plugin"\n',
+                encoding="utf-8",
+            )
+            os.symlink(outside_py, sym_plug / "evil.py")
+
+            h = create_plugin_host(
+                include_vq_defaults=True,
+                plugin_dirs=(pdir,),
+                disabled_ids=("vq_hr",),
+            )
+            # Run load_core three more times: standalone.py must execute only once,
+            # and duplicate records must not multiply.
+            for _ in range(3):
+                h.load_core(include_entry_points=False, plugin_dirs=(pdir,), disabled_ids=("vq_hr",))
+            self.assertEqual(counter_file.read_text(encoding="utf-8"), "x")
+            vq_rec = h.status("vq_hr")
+            assert vq_rec is not None
+            self.assertEqual(vq_rec.state, "disabled")
+            self.assertTrue(vq_rec.manifest is not None and vq_rec.manifest.builtin)
+            dup_core = [r for r in h.statuses() if r.plugin_id.startswith("core.workbench@")]
+            self.assertEqual(len(dup_core), 1)
+            sym_rec = h.status("dir:sym_dir_plug")
+            assert sym_rec is not None
+            self.assertEqual(sym_rec.state, "failed")
+            self.assertIn("symlink", sym_rec.error.lower())
+
+            # Duplicate zip entry rejected by inspect_plugin_package.
+            dup_zip = root / "dup_entry.zip"
+            with zipfile.ZipFile(dup_zip, "w") as zf:
+                zf.writestr("plugin.toml", '[plugin]\nid="a.b"\nname="A"\nversion="1"\nentrypoint="p:c"\n')
+                zf.writestr("plugin.toml", '[plugin]\nid="a.b"\nname="B"\nversion="1"\nentrypoint="p:c"\n')
+            with self.assertRaises(ValueError):
+                inspect_plugin_package(dup_zip)
 
 
 if __name__ == "__main__":

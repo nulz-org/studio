@@ -563,12 +563,23 @@ def normalize_dock_widths(
 
 
 def normalize_hero(keys, catalog, *, limit=HERO_LIMIT):
-    """Keep known metric keys once each, in order, up to the row limit."""
-    known = set(catalog)
+    """Keep known metric keys once each, in order, up to the row limit.
+
+    When ``catalog`` is ``None`` (e.g. neutral mode with no ECU telemetry schema
+    loaded), preserve valid persisted key names intact so saving unrelated
+    settings does not wipe the user's hero selection.
+    """
+    known = None if catalog is None else set(catalog)
     result = []
     for key in keys:
-        if isinstance(key, str) and key in known and key not in result:
-            result.append(key)
+        if not isinstance(key, str):
+            continue
+        cleaned = key.strip()
+        if not cleaned or cleaned in FORBIDDEN_PERSISTED_KEYS or cleaned in result:
+            continue
+        if known is not None and cleaned not in known:
+            continue
+        result.append(cleaned)
         if len(result) == limit:
             break
     return tuple(result)

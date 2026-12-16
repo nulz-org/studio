@@ -259,24 +259,34 @@ class DbcDatabase:
             mslug = _slug(self._messages[fk].name)
             slug_counts[mslug] = slug_counts.get(mslug, 0) + 1
         cache: dict[tuple[int, bool], dict[str, tuple[str, str]]] = {}
+        used_msg_prefixes: set[str] = set()
         for fk in self._order:
             msg = self._messages[fk]
             mslug = _slug(msg.name)
-            if slug_counts.get(mslug, 0) > 1:
+            if slug_counts.get(mslug, 0) > 1 or mslug in used_msg_prefixes:
                 ext_tag = "x" if msg.is_extended_id else ""
-                msg_prefix = f"{mslug}_{ext_tag}0x{msg.can_id:x}"
+                base_prefix = f"{mslug}_{ext_tag}0x{msg.can_id:x}"
             else:
-                msg_prefix = mslug
+                base_prefix = mslug
+            msg_prefix = base_prefix
+            suffix = 2
+            while msg_prefix in used_msg_prefixes:
+                msg_prefix = f"{base_prefix}_{suffix}"
+                suffix += 1
+            used_msg_prefixes.add(msg_prefix)
+
             sig_map: dict[str, tuple[str, str]] = {}
-            used_sslugs: dict[str, int] = {}
+            used_sslugs: set[str] = set()
             for sig in msg.signals:
                 base_sslug = _slug(sig.name)
-                count = used_sslugs.get(base_sslug, 0)
-                used_sslugs[base_sslug] = count + 1
-                sslug = base_sslug if count == 0 else f"{base_sslug}_{count + 1}"
+                sslug = base_sslug
+                sig_suffix = 2
+                while sslug in used_sslugs:
+                    sslug = f"{base_sslug}_{sig_suffix}"
+                    sig_suffix += 1
+                used_sslugs.add(sslug)
                 ch_key = f"dbc:{msg_prefix}.{sslug}"
-                logparam = f"dbc_{msg_prefix}_{sslug}"
-                sig_map[sig.name] = (ch_key, logparam)
+                sig_map[sig.name] = (ch_key, ch_key)
             cache[fk] = sig_map
         self._key_cache = cache
         return cache
@@ -290,7 +300,7 @@ class DbcDatabase:
                 return dict(found)
         mslug = _slug(msg.name)
         return {
-            sig.name: (msg.channel_key(sig.name), f"dbc_{mslug}_{_slug(sig.name)}")
+            sig.name: (msg.channel_key(sig.name), f"dbc:{mslug}.{_slug(sig.name)}")
             for sig in msg.signals
         }
 
@@ -320,7 +330,7 @@ class DbcDatabase:
             else:
                 sslug = _slug(name)
                 ch_key = f"dbc:{mslug}.{sslug}"
-                lp = f"dbc_{mslug}_{sslug}"
+                lp = ch_key
             by_key[ch_key] = val
             by_lp[lp] = val
         return by_key, by_lp

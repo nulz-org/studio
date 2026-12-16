@@ -283,8 +283,10 @@ class DashboardController(
         elif self.settings_path is not None or self.presentation is not None:
             self.settings = dashboard_settings.load(
                 self.settings_path,
-                catalog=self.hero_catalog,
+                catalog=self.hero_catalog if self.presentation is not None else None,
                 default_hero=default_hero,
+                registry=self.plugin_host.widgets,
+                dock_registry=self.plugin_host.docks,
             )
         else:
             self.settings = dashboard_settings.Settings()
@@ -1334,11 +1336,46 @@ class DashboardController(
             raise ValueError("tap_id cannot be empty")
         if not callable(decoder_fn):
             raise TypeError("decoder_fn must be callable")
+        prev_defs = self._static_protocol_channel_defs.get(tid, {})
+        prev_keys = set(self._protocol_keys.get(tid, ())) | set(prev_defs.keys())
+        prev_lps = set(self._protocol_logparams.get(tid, ())) | {
+            ch.logparam for ch in prev_defs.values() if ch.logparam
+        }
         ch_tuple = tuple(channels)
+        new_keys = {ch.key for ch in ch_tuple}
+        new_lps = {ch.logparam for ch in ch_tuple if ch.logparam}
         self._can_protocol_taps[tid] = (decoder_fn, ch_tuple)
         self._static_protocol_channel_defs[tid] = {ch.key: ch for ch in ch_tuple}
-        self._protocol_keys[tid] = {ch.key for ch in ch_tuple}
-        self._protocol_logparams[tid] = {ch.logparam for ch in ch_tuple if ch.logparam}
+        self._protocol_keys[tid] = new_keys
+        self._protocol_logparams[tid] = new_lps
+
+        dropped_keys = prev_keys - new_keys
+        dropped_lps = prev_lps - new_lps
+        if dropped_keys or dropped_lps:
+            still_keys: set[str] = set()
+            still_lps: set[str] = set()
+            for other_sid, (other_sess, _ev, _th, _p, _orig) in self._protocol_sessions.items():
+                for ch in other_sess.channel_defs():
+                    still_keys.add(ch.key)
+                    if ch.logparam:
+                        still_lps.add(ch.logparam)
+                still_keys.update(self._protocol_keys.get(other_sid, ()))
+                still_lps.update(self._protocol_logparams.get(other_sid, ()))
+            for other_tid, defs in self._static_protocol_channel_defs.items():
+                if other_tid == tid:
+                    continue
+                for ch in defs.values():
+                    still_keys.add(ch.key)
+                    if ch.logparam:
+                        still_lps.add(ch.logparam)
+                still_keys.update(self._protocol_keys.get(other_tid, ()))
+                still_lps.update(self._protocol_logparams.get(other_tid, ()))
+            stale_keys = dropped_keys - still_keys
+            stale_lps = dropped_lps - still_lps
+            if stale_keys or stale_lps:
+                self.model.clear_protocol_values(stale_keys, logparams=stale_lps)
+                self.data_epoch += 1
+
         self._rebuild_protocol_channel_defs()
         self._rebuild_external_runtime()
 
@@ -2287,8 +2324,9 @@ class DashboardController(
                                 now=frame_now,
                             ):
                                 new_snapshot = True
+                tap_updated = False
                 if self._can_protocol_taps:
-                    for tid, (tap_fn, tap_channels) in tuple(self._can_protocol_taps.items()):
+                    for tid, (tap_fn, _tap_channels) in tuple(self._can_protocol_taps.items()):
                         try:
                             tap_sample = tap_fn(event, frame_now)
                         except Exception as exc:
@@ -2296,11 +2334,12 @@ class DashboardController(
                             continue
                         if tap_sample is not None and self.ingest_protocol_sample(
                             tap_sample,
-                            channels=tap_channels,
+                            channels=(),
                             session_id=tid,
                             now=frame_now,
                         ):
                             new_snapshot = True
+                            tap_updated = True
                 snapshot = self.model.process_frame(event, now=frame_now)
                 if snapshot is not None:
                     new_snapshot = True
@@ -2322,6 +2361,8 @@ class DashboardController(
                         accepted_at=envelope.accepted_at,
                     )
                     self._record_live_sample(frame_now)
+                    record_snapshot_fn(event, frame_now)
+                elif tap_updated and self.recorder is not None:
                     record_snapshot_fn(event, frame_now)
             self._last_watermark = envelope.accepted_at
             self.evaluate_watch_timeouts(envelope.accepted_at)

@@ -26,6 +26,7 @@ from tools.can_dashboard.plugins.api import PLUGIN_API_VERSION, validate_plugin_
 from tools.can_dashboard.plugins.host import PluginHost, PluginRecord
 from tools.can_dashboard.plugins.sdk import (
     ContractReport,
+    inspect_plugin_package,
     install_plugin_package,
     uninstall_plugin_package,
     verify_plugin_contract,
@@ -146,6 +147,9 @@ class PluginManagerDialog(QDialog):
     def disabled_plugins(self) -> tuple[str, ...]:
         return tuple(sorted(self._disabled))
 
+    def _effective_disabled(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys((*self.disabled_plugins, *sorted(self._cli_disabled))))
+
     def _is_managed_external(self, rec: PluginRecord | None) -> bool:
         if rec is None or not rec.source_path:
             return False
@@ -200,7 +204,7 @@ class PluginManagerDialog(QDialog):
                 item = QTableWidgetItem(text)
                 item.setData(Qt.ItemDataRole.UserRole, rec.plugin_id)
                 self.table.setItem(row, col, item)
-            if prev_sel is not None and rec.plugin_id == prev_sel:
+            if prev_sel is not None and rec.plugin_id.strip().lower() == prev_sel.strip().lower():
                 selected_row = row
 
         if selected_row >= 0:
@@ -271,13 +275,14 @@ class PluginManagerDialog(QDialog):
             )
             self.refresh(select_id=pid)
             return False
+        was_disabled = pid in self._disabled
         if enabled:
             self._disabled.discard(pid)
         else:
             self._disabled.add(pid)
             self._host.unload_plugin(pid)
         disabled_tuple = self.disabled_plugins
-        if self._on_disabled_changed is not None:
+        if not enabled and self._on_disabled_changed is not None:
             self._on_disabled_changed(disabled_tuple)
         if self._on_reload_plugins is not None:
             self._on_reload_plugins(disabled_tuple)
@@ -286,7 +291,7 @@ class PluginManagerDialog(QDialog):
             self._host.load_core(
                 include_entry_points=False,
                 plugin_dirs=all_dirs,
-                disabled_ids=disabled_tuple,
+                disabled_ids=self._effective_disabled(),
             )
         rec = self._host.status(pid)
         restart_note = (
@@ -296,9 +301,15 @@ class PluginManagerDialog(QDialog):
         )
         if enabled:
             if rec is not None and rec.state == "loaded":
+                if self._on_disabled_changed is not None:
+                    self._on_disabled_changed(disabled_tuple)
                 self.status_label.setText(f"Enabled plugin {pid!r}.{restart_note}")
                 self.refresh(select_id=pid)
                 return True
+            if was_disabled:
+                self._disabled.add(pid)
+                if self._on_disabled_changed is not None:
+                    self._on_disabled_changed(self.disabled_plugins)
             detail = (rec.error or rec.ui_error or rec.state) if rec is not None else "not found"
             self.status_label.setText(f"Failed to enable plugin {pid!r}: {detail}")
             self.refresh(select_id=pid)
@@ -319,6 +330,14 @@ class PluginManagerDialog(QDialog):
         """Validate, install, and load a ``.zip`` or directory plugin into ``self._plugins_dir``."""
         src = Path(source)
         try:
+            inspected_manifest, _ = inspect_plugin_package(src)
+            if (
+                inspected_manifest.plugin_id == _CORE_PROTECTED_PLUGIN_ID
+                or self._host.is_builtin_plugin(inspected_manifest.plugin_id)
+            ):
+                raise ValueError(
+                    f"plugin ID {inspected_manifest.plugin_id!r} is reserved by a built-in plugin"
+                )
             installed_path, manifest = install_plugin_package(
                 src,
                 self._plugins_dir,
@@ -343,13 +362,16 @@ class PluginManagerDialog(QDialog):
             self._host.load_core(
                 include_entry_points=False,
                 plugin_dirs=all_dirs,
-                disabled_ids=disabled_tuple,
+                disabled_ids=self._effective_disabled(),
             )
         rec = self._host.status(pid)
         if rec is not None and rec.state == "loaded":
             msg = f"Installed and loaded {manifest.name} v{manifest.version} ({installed_path.name})."
+        elif rec is not None and rec.state == "disabled" and pid in self._cli_disabled:
+            msg = f"Installed {pid!r}, currently disabled via CLI (--disable-plugin) for this session."
         elif rec is not None:
-            msg = f"Installed {pid!r}, state={rec.state}: {rec.error or rec.ui_error}"
+            detail = rec.error or rec.ui_error or rec.state
+            msg = f"Installed {pid!r}, state={rec.state}: {detail}"
         else:
             msg = f"Installed {manifest.name} v{manifest.version}."
         self.status_label.setText(msg)
@@ -426,13 +448,16 @@ class PluginManagerDialog(QDialog):
         if not self._is_managed_external(rec):
             return False
         assert rec is not None
-        self._host.forget_plugin(rec.plugin_id)
+        self._host.unload_plugin(rec.plugin_id)
         try:
             removed = uninstall_plugin_package(rec.source_path, self._plugins_dir)
         except Exception as exc:
+            if self._on_reload_plugins is not None:
+                self._on_reload_plugins(self.disabled_plugins)
             self.status_label.setText(f"Failed to remove plugin {rec.plugin_id!r}: {exc}")
-            self.refresh()
+            self.refresh(select_id=rec.plugin_id)
             return False
+        self._host.forget_plugin(rec.plugin_id)
         self._disabled.discard(rec.plugin_id.strip().lower())
         disabled_tuple = self.disabled_plugins
         if self._on_disabled_changed is not None:

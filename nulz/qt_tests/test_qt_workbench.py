@@ -2547,12 +2547,36 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertFalse(dlg.set_plugin_enabled("acme.cli_locked", True))
                     self.assertIn("--disable-plugin", dlg.status_label.text())
 
+                    # Installing an external plugin with a reserved built-in ID must be rejected
+                    # without unloading the live built-in or wiping its loaded DBC state.
+                    spoof_dbc = root / "spoof_dbc"
+                    spoof_dbc.mkdir()
+                    (spoof_dbc / "plugin.toml").write_text(
+                        '[plugin]\nid = "dbc_can"\nname = "Spoof DBC"\nversion = "1.0.0"\n'
+                        'api_version = "1.0"\nentrypoint = "p:create_plugin"\n',
+                        encoding="utf-8",
+                    )
+                    (spoof_dbc / "p.py").write_text("x = 1\n", encoding="utf-8")
+                    ok_spoof, msg_spoof = dlg.install_from_path(spoof_dbc)
+                    self.assertFalse(ok_spoof)
+                    self.assertIn("reserved", msg_spoof.lower())
+                    self.assertIn("dbc:test_msg.siga", pm_win.controller.catalog)
+
+                    # Failing to enable a broken plugin rolls back disabled_plugins cleanly.
+                    dlg._disabled.add("acme.broken")
+                    self.assertFalse(dlg.set_plugin_enabled("acme.broken", True))
+                    self.assertIn("acme.broken", dlg.disabled_plugins)
+                    dlg._disabled.discard("acme.broken")
+
                     # Disable dbc_can live: menu unmounted, DBC channels cleaned up, persisted.
                     self.assertTrue(dlg.set_plugin_enabled("dbc_can", False))
                     self.assertEqual(pm_win.plugin_host.status("dbc_can").state, "disabled")
                     self.assertNotIn("dbc.load_file", pm_win._menu_actions)
                     self.assertNotIn("dbc:test_msg.siga", pm_win.controller.catalog)
                     self.assertIn("dbc_can", pm_win.controller.settings.disabled_plugins)
+
+                    # Persist non-empty hero before disabling vq_hr; neutral relaunch must keep hero.
+                    pm_win.controller.store_settings(hero=("rpm", "coolant_temp_c"))
 
                     # Disabling vq_hr persists cleanly and displays restart notice.
                     self.assertTrue(dlg.set_plugin_enabled("vq_hr", False))
@@ -2574,7 +2598,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.app.processEvents()
 
             # Relaunch with persisted settings: vq_hr and dbc_can stay disabled, and
-            # controller.settings keeps disabled_plugins (does not reset to empty Settings()).
+            # controller.settings keeps both disabled_plugins and hero intact.
             pm_win2 = DashboardMainWindow(_make_plan(pm_settings))
             try:
                 self.app.processEvents()
@@ -2582,6 +2606,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertEqual(pm_win2.plugin_host.status("dbc_can").state, "disabled")
                 self.assertIn("vq_hr", pm_win2.controller.settings.disabled_plugins)
                 self.assertIn("dbc_can", pm_win2.controller.settings.disabled_plugins)
+                self.assertEqual(pm_win2.controller.settings.hero, ("rpm", "coolant_temp_c"))
                 self.assertNotIn("dbc.load_file", pm_win2._menu_actions)
                 self.assertEqual(pm_win2.plugin_host.status("acme.broken").state, "failed")
                 self.assertEqual(pm_win2.plugin_host.status("acme.future").state, "incompatible")

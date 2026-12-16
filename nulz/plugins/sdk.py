@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
 from pathlib import Path
 import shutil
 import sys
@@ -21,6 +20,7 @@ from tools.can_dashboard.plugins.api import (
 from tools.can_dashboard.plugins.host import (
     _MAX_MANIFEST_BYTES,
     PluginHost,
+    _assert_no_symlinks_in_dir,
     _clear_zip_import_cache,
     _read_zip_manifest_bytes,
     _validate_manifest_toml,
@@ -82,19 +82,6 @@ class ContractReport:
     @property
     def warnings(self) -> tuple[ContractIssue, ...]:
         return tuple(i for i in self.issues if i.severity == "warning")
-
-
-def _assert_no_symlinks_in_dir(root: Path) -> None:
-    if root.is_symlink():
-        raise ValueError(f"unsafe symlink plugin directory: {root}")
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        base = Path(dirpath)
-        for name in (*dirnames, *filenames):
-            entry = base / name
-            if entry.is_symlink():
-                raise ValueError(
-                    f"unsafe symlink entry in plugin directory: {entry.relative_to(root)}"
-                )
 
 
 def _remove_path_entry(path: Path) -> None:
