@@ -2466,6 +2466,99 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 neutral_win.deleteLater()
                 self.app.processEvents()
 
+    def test_phase4e_plugin_manager_ui_persistence_and_isolation(self) -> None:
+        # Phase 4E Plugin Manager UI: lists built-in & external plugins, installs starter
+        # template, persists enable/disable across restart, verifies contract, and isolates
+        # broken/incompatible external plugins without crashing startup.
+        from tools.can_dashboard.qt_ui.dialogs.plugins_dialog import PluginManagerDialog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pm_settings = root / "pm_env" / "settings.json"
+            pm_plugins_dir = pm_settings.parent / "plugins"
+            pm_plugins_dir.mkdir(parents=True, exist_ok=True)
+            # Place one broken plugin and one API-2.0 incompatible plugin before startup.
+            broken_dir = pm_plugins_dir / "broken_ext"
+            broken_dir.mkdir()
+            (broken_dir / "plugin.toml").write_text(
+                '[plugin]\nid = "acme.broken"\nname = "Broken"\nversion = "1.0.0"\n'
+                'api_version = "1.0"\nentrypoint = "missing_mod:create_plugin"\n',
+                encoding="utf-8",
+            )
+            incompat_dir = pm_plugins_dir / "incompat_ext"
+            incompat_dir.mkdir()
+            (incompat_dir / "plugin.toml").write_text(
+                '[plugin]\nid = "acme.future"\nname = "Future"\nversion = "1.0.0"\n'
+                'api_version = "2.0"\nentrypoint = "mod:create_plugin"\n',
+                encoding="utf-8",
+            )
+
+            pm_win = DashboardMainWindow(_make_plan(pm_settings))
+            try:
+                self.app.processEvents()
+                self.assertIn("tools.plugins", pm_win._menu_actions)
+                self.assertIn("dbc.load_file", pm_win._menu_actions)
+                self.assertEqual(pm_win.plugin_host.status("acme.broken").state, "failed")
+                self.assertEqual(pm_win.plugin_host.status("acme.future").state, "incompatible")
+
+                dlg = PluginManagerDialog(
+                    pm_win.plugin_host,
+                    plugins_dir=pm_win._plugins_dir,
+                    plugin_dirs=pm_win._plugin_dirs,
+                    disabled_plugins=pm_win.controller.settings.disabled_plugins,
+                    on_disabled_changed=lambda ids: pm_win.controller.store_settings(
+                        disabled_plugins=ids
+                    ),
+                    on_reload_plugins=pm_win._reload_plugins_live,
+                    parent=pm_win,
+                )
+                try:
+                    # Install starter template directory live via Plugin Manager.
+                    starter_dir = Path(__file__).resolve().parents[1] / "plugins" / "starter_template"
+                    ok, _msg = dlg.install_from_path(starter_dir)
+                    self.assertTrue(ok)
+                    self.assertEqual(pm_win.plugin_host.status("example.starter").state, "loaded")
+                    self.assertIn("example.starter.pill", pm_win._mounted_plugin_pills)
+
+                    # Verify contract on installed starter plugin.
+                    report = dlg.verify_selected_plugin()
+                    assert report is not None
+                    self.assertTrue(report.passed)
+
+                    # Disable dbc_can live and verify menu action is unmounted and persisted.
+                    self.assertTrue(dlg.set_plugin_enabled("dbc_can", False))
+                    self.assertEqual(pm_win.plugin_host.status("dbc_can").state, "disabled")
+                    self.assertNotIn("dbc.load_file", pm_win._menu_actions)
+                    self.assertIn("dbc_can", pm_win.controller.settings.disabled_plugins)
+
+                    # Core plugin cannot be disabled.
+                    self.assertFalse(dlg.set_plugin_enabled("core.workbench", False))
+
+                    # Remove installed starter plugin cleanly.
+                    self.assertTrue(dlg.remove_plugin("example.starter"))
+                    self.assertIsNone(pm_win.plugin_host.status("example.starter"))
+                    self.assertNotIn("example.starter.pill", pm_win._mounted_plugin_pills)
+                finally:
+                    dlg.deleteLater()
+                pm_win.controller.flush_settings(timeout=2.0)
+            finally:
+                pm_win.shutdown()
+                pm_win.deleteLater()
+                self.app.processEvents()
+
+            # Relaunch with persisted settings: dbc_can stays disabled, broken/incompatible stay isolated.
+            pm_win2 = DashboardMainWindow(_make_plan(pm_settings))
+            try:
+                self.app.processEvents()
+                self.assertEqual(pm_win2.plugin_host.status("dbc_can").state, "disabled")
+                self.assertNotIn("dbc.load_file", pm_win2._menu_actions)
+                self.assertEqual(pm_win2.plugin_host.status("acme.broken").state, "failed")
+                self.assertEqual(pm_win2.plugin_host.status("acme.future").state, "incompatible")
+            finally:
+                pm_win2.shutdown()
+                pm_win2.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

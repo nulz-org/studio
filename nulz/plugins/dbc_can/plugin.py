@@ -1,0 +1,98 @@
+"""Optional DBC CAN Protocol plugin built strictly on Plugin API v1.0."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Sequence
+
+from tools.can_dashboard.extensions import MenuContribution, MenuItemSpec
+from tools.can_dashboard.plugins.api import PLUGIN_API_VERSION, PluginManifest
+from tools.can_dashboard.plugins.dbc_can.protocol import DbcCanProtocol
+from tools.can_dashboard.plugins.host import PluginContext, UiPluginContext
+
+DBC_CAN_PLUGIN_ID = "dbc_can"
+DBC_CAN_PLUGIN_VERSION = "1.0.0"
+
+
+class DbcCanPlugin:
+    """Optional plugin decoding arbitrary CAN bus signals from standard ``.dbc`` files."""
+
+    manifest = PluginManifest(
+        plugin_id=DBC_CAN_PLUGIN_ID,
+        name="DBC CAN Signal Decoder",
+        version=DBC_CAN_PLUGIN_VERSION,
+        api_version=PLUGIN_API_VERSION,
+        description=(
+            "Decodes Intel/Motorola signed/unsigned CAN signals from standard .dbc files "
+            "into ChannelCatalog, live plots, and MLG/CSV recordings."
+        ),
+        author="Workbench",
+        capabilities=("protocol", "menu"),
+        builtin=True,
+        source="builtin",
+    )
+
+    def __init__(self, *, dbc_paths: Sequence[Path | str] = ()) -> None:
+        self.protocol = DbcCanProtocol(dbc_paths=dbc_paths)
+
+    def register_core(self, ctx: PluginContext) -> None:
+        ctx.register_protocol(self.protocol)
+
+    def register_ui(self, ctx: UiPluginContext) -> None:
+        window = ctx.window
+
+        def _open_dbc_file() -> None:
+            from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+            start_dir = window.dialog_dir("defs") if hasattr(window, "dialog_dir") else ""
+            chosen, _ = QFileDialog.getOpenFileName(
+                window,
+                "Load CAN DBC File",
+                start_dir,
+                "CAN DBC Files (*.dbc);;All files (*)",
+            )
+            if not chosen:
+                return
+            try:
+                parsed = self.protocol.load_dbc(chosen)
+            except Exception as exc:
+                QMessageBox.warning(window, "DBC Load Error", f"Failed to load DBC file:\n{exc}")
+                return
+            params = self.protocol.supported_parameters()
+            if hasattr(window, "controller") and params:
+                window.controller._register_protocol_channel_defs(
+                    params, session_id=DBC_CAN_PLUGIN_ID
+                )
+            if hasattr(window, "toasts"):
+                sig_count = sum(len(m.signals) for m in parsed.messages())
+                window.toasts.push(
+                    f"Loaded DBC {Path(chosen).name} ({len(parsed.messages())} msgs, {sig_count} signals)"
+                )
+
+        ctx.register_menu(
+            MenuContribution(
+                menu_id="tools",
+                title="Tools",
+                items=(
+                    MenuItemSpec(
+                        item_id="dbc.load_file",
+                        action_id="dbc.load_file",
+                        label="Load DBC File (.dbc)...",
+                        order=45,
+                        handler=_open_dbc_file,
+                    ),
+                ),
+            )
+        )
+
+
+def create_plugin(*, dbc_paths: Sequence[Path | str] = ()) -> DbcCanPlugin:
+    return DbcCanPlugin(dbc_paths=dbc_paths)
+
+
+__all__ = [
+    "DBC_CAN_PLUGIN_ID",
+    "DBC_CAN_PLUGIN_VERSION",
+    "DbcCanPlugin",
+    "create_plugin",
+]

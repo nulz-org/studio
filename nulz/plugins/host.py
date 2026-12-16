@@ -82,6 +82,7 @@ class PluginRecord:
     ui_loaded: bool = False
     ui_error: str = ""
     owned_capabilities: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    source_path: str = ""
 
 
 class _ScopedOwnership:
@@ -601,6 +602,7 @@ class PluginHost:
 
         self._builtins: list[tuple[Any, str]] = []
         self._processed_builtins: set[int] = set()
+        self._builtin_slot_by_id: dict[str, int] = {}
         self._records: dict[str, PluginRecord] = {}
         self._record_order: list[str] = []
         self._loaded_instances: dict[str, Any] = {}
@@ -628,6 +630,7 @@ class PluginHost:
         disabled_ids: frozenset[str] = frozenset(),
         allow_same_source_idempotent: bool = True,
         origin: str | None = None,
+        source_path: str = "",
     ) -> PluginRecord:
         if pre_manifest is not None:
             pid = pre_manifest.plugin_id
@@ -637,6 +640,7 @@ class PluginHost:
                     manifest=pre_manifest,
                     state="disabled",
                     source=source,
+                    source_path=source_path,
                 )
                 self._record_status(rec)
                 return rec
@@ -650,6 +654,7 @@ class PluginHost:
                         f"plugin requires API {pre_manifest.api_version}, "
                         f"host supports {self.api_version}"
                     ),
+                    source_path=source_path,
                 )
                 self._record_status(rec)
                 return rec
@@ -672,6 +677,7 @@ class PluginHost:
                 state="failed",
                 source=source,
                 error=str(exc),
+                source_path=source_path,
             )
             self._record_status(rec)
             return rec
@@ -683,6 +689,7 @@ class PluginHost:
                 manifest=manifest,
                 state="disabled",
                 source=source,
+                source_path=source_path,
             )
             self._record_status(rec)
             return rec
@@ -697,6 +704,7 @@ class PluginHost:
                     f"plugin requires API {manifest.api_version}, "
                     f"host supports {self.api_version}"
                 ),
+                source_path=source_path,
             )
             self._record_status(rec)
             return rec
@@ -719,6 +727,7 @@ class PluginHost:
                 state="failed",
                 source=source,
                 error=f"duplicate plugin_id {pid!r} already loaded from {self._records[pid].source}",
+                source_path=source_path,
             )
             self._record_status(rec)
             return rec
@@ -735,6 +744,7 @@ class PluginHost:
                 state="failed",
                 source=source,
                 error=str(exc),
+                source_path=source_path,
             )
             self._record_status(rec)
             return rec
@@ -748,6 +758,7 @@ class PluginHost:
             state="loaded",
             source=source,
             owned_capabilities=ownership.summary(),
+            source_path=source_path,
         )
         self._record_status(rec)
         return rec
@@ -766,20 +777,22 @@ class PluginHost:
         )
         results: list[PluginRecord] = []
 
-        # 1. Bundled built-in plugins (each registered slot runs once; duplicate IDs across distinct slots still fail).
+        # 1. Bundled built-in plugins (each loaded slot runs once; disabled slots remain re-enableable).
         for idx, (entry, source) in enumerate(self._builtins):
             if idx in self._processed_builtins:
                 continue
-            self._processed_builtins.add(idx)
-            results.append(
-                self._load_one_core(
-                    lambda e=entry: e,
-                    source=source,
-                    fallback_id=f"builtin-{idx}",
-                    disabled_ids=disabled,
-                    allow_same_source_idempotent=False,
-                )
+            rec = self._load_one_core(
+                lambda e=entry: e,
+                source=source,
+                fallback_id=f"builtin-{idx}",
+                disabled_ids=disabled,
+                allow_same_source_idempotent=False,
             )
+            if rec.state != "disabled":
+                self._processed_builtins.add(idx)
+            if rec.state in ("loaded", "disabled") and rec.manifest is not None:
+                self._builtin_slot_by_id[rec.plugin_id] = idx
+            results.append(rec)
 
         # 2. Installed Python package entry points (importlib.metadata).
         if include_entry_points and entry_point_group:
@@ -808,13 +821,15 @@ class PluginHost:
                 if item.name.startswith((".", "_")):
                     continue
                 if item.is_file() and item.suffix.lower() == ".py":
+                    resolved_str = str(item.resolve())
                     results.append(
                         self._load_one_core(
                             lambda p=item: _load_py_file(p),
                             source=f"file:{item.name}",
                             fallback_id=f"file:{item.stem}",
                             disabled_ids=disabled,
-                            origin=f"file:{item.resolve()}",
+                            origin=f"file:{resolved_str}",
+                            source_path=resolved_str,
                         )
                     )
                 elif item.is_dir():
@@ -828,6 +843,7 @@ class PluginHost:
         self, plugin_dir: Path, *, disabled: frozenset[str]
     ) -> PluginRecord:
         source = f"dir:{plugin_dir.name}"
+        resolved_dir = str(plugin_dir.resolve())
         manifest_path = plugin_dir / "plugin.toml"
         if manifest_path.is_file():
             try:
@@ -843,6 +859,7 @@ class PluginHost:
                     state="failed",
                     source=source,
                     error=str(exc),
+                    source_path=resolved_dir,
                 )
                 self._record_status(rec)
                 return rec
@@ -852,7 +869,8 @@ class PluginHost:
                 fallback_id=manifest.plugin_id,
                 pre_manifest=manifest,
                 disabled_ids=disabled,
-                origin=f"dir:{plugin_dir.resolve()}",
+                origin=f"dir:{resolved_dir}",
+                source_path=resolved_dir,
             )
 
         init_py = plugin_dir / "__init__.py"
@@ -879,7 +897,8 @@ class PluginHost:
                 source=source,
                 fallback_id=f"dir:{plugin_dir.name}",
                 disabled_ids=disabled,
-                origin=f"dir:{plugin_dir.resolve()}",
+                origin=f"dir:{resolved_dir}",
+                source_path=resolved_dir,
             )
         rec = PluginRecord(
             plugin_id=f"dir:{plugin_dir.name}",
@@ -887,6 +906,7 @@ class PluginHost:
             state="failed",
             source=source,
             error="plugin directory has neither plugin.toml nor __init__.py",
+            source_path=resolved_dir,
         )
         self._record_status(rec)
         return rec
@@ -895,6 +915,7 @@ class PluginHost:
         self, zip_path: Path, *, disabled: frozenset[str]
     ) -> PluginRecord:
         source = f"zip:{zip_path.name}"
+        resolved_zip = str(zip_path.resolve())
         try:
             with zipfile.ZipFile(zip_path, "r") as archive:
                 _validate_zip_members(archive)
@@ -912,6 +933,7 @@ class PluginHost:
                 state="failed",
                 source=source,
                 error=str(exc),
+                source_path=resolved_zip,
             )
             self._record_status(rec)
             return rec
@@ -922,7 +944,8 @@ class PluginHost:
             fallback_id=manifest.plugin_id,
             pre_manifest=manifest,
             disabled_ids=disabled,
-            origin=f"zip:{zip_path.resolve()}",
+            origin=f"zip:{resolved_zip}",
+            source_path=resolved_zip,
         )
 
     def load_ui(self, window: Any) -> tuple[PluginRecord, ...]:
@@ -953,6 +976,7 @@ class PluginHost:
                     ui_loaded=False,
                     ui_error=str(exc),
                     owned_capabilities=rec.owned_capabilities,
+                    source_path=rec.source_path,
                 )
                 self._record_status(new_rec)
                 updated.append(new_rec)
@@ -975,6 +999,7 @@ class PluginHost:
                 ui_loaded=True,
                 ui_error="",
                 owned_capabilities=merged_caps,
+                source_path=rec.source_path,
             )
             self._record_status(new_rec)
             updated.append(new_rec)
@@ -993,6 +1018,9 @@ class PluginHost:
             core_own.rollback()
         self._loaded_instances.pop(pid, None)
         self._loaded_origins.pop(pid, None)
+        slot_idx = self._builtin_slot_by_id.get(pid)
+        if slot_idx is not None:
+            self._processed_builtins.discard(slot_idx)
         rec = self._records.get(pid)
         if rec is not None:
             self._record_status(
@@ -1002,9 +1030,22 @@ class PluginHost:
                     state="disabled",
                     source=rec.source,
                     owned_capabilities={},
+                    source_path=rec.source_path,
                 )
             )
         return True
+
+    def forget_plugin(self, plugin_id: str) -> bool:
+        """Unload (if active) and remove status tracking for an uninstalled external plugin."""
+        pid = plugin_id.strip().lower()
+        if pid in self._builtin_slot_by_id:
+            return False
+        self.unload_plugin(pid)
+        existed = pid in self._records
+        self._records.pop(pid, None)
+        if pid in self._record_order:
+            self._record_order.remove(pid)
+        return existed
 
     def statuses(self) -> tuple[PluginRecord, ...]:
         return tuple(self._records[k] for k in self._record_order if k in self._records)

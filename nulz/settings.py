@@ -16,7 +16,7 @@ import sys
 import tempfile
 from typing import Any, Mapping
 
-from tools.can_dashboard import PRODUCT_NAME, PRODUCT_SLUG
+from tools.can_dashboard import PLUGIN_DIR_NAME, PRODUCT_NAME, PRODUCT_SLUG
 from tools.can_dashboard import presets as dashboard_presets
 from tools.can_dashboard import units as dashboard_units
 from tools.can_dashboard.extensions import (
@@ -66,6 +66,7 @@ LAST_DIR_KEYS: frozenset[str] = frozenset({
     "export_csv",
     "export_loop",
     "logs",
+    "plugins",
 })
 
 # CAN connection and bus-control keys that must never be persisted to disk.
@@ -245,6 +246,9 @@ class Settings:
     auto_check_updates: bool = True
     update_channel: str = DEFAULT_UPDATE_CHANNEL
     skipped_version: str = ""
+    # Plugin Manager preferences (never holds CAN transport or transmit settings).
+    disabled_plugins: tuple[str, ...] = ()
+    plugin_dirs: tuple[str, ...] = ()
 
 
 def _windows_documents_dir() -> Path | None:
@@ -447,6 +451,58 @@ def default_path(product_name, product_slug, *, platform=None, environ=None):
     base = environ.get("XDG_CONFIG_HOME")
     root = Path(base) if base else home / ".config"
     return root / product_slug / FILE_NAME
+
+
+def default_plugins_dir(
+    product_name: str = PRODUCT_NAME,
+    product_slug: str = PRODUCT_SLUG,
+    *,
+    platform: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """Return the per-user directory for installed external workbench plugins."""
+    return default_path(
+        product_name, product_slug, platform=platform, environ=environ
+    ).parent / PLUGIN_DIR_NAME
+
+
+def normalize_disabled_plugins(raw: Any) -> tuple[str, ...]:
+    """Normalize persisted disabled plugin IDs (never allowing core.workbench)."""
+    if not isinstance(raw, (list, tuple, set)):
+        return ()
+    from tools.can_dashboard.plugins.api import validate_plugin_id
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if len(out) >= 128 or not isinstance(item, str):
+            continue
+        try:
+            pid = validate_plugin_id(item)
+        except ValueError:
+            continue
+        if pid == "core.workbench" or pid in seen:
+            continue
+        seen.add(pid)
+        out.append(pid)
+    return tuple(out)
+
+
+def normalize_plugin_dirs(raw: Any) -> tuple[str, ...]:
+    """Normalize persisted extra plugin discovery directories."""
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if len(out) >= 32:
+            break
+        cleaned = normalize_path_str(item)
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        out.append(cleaned)
+    return tuple(out)
 
 
 def effective_workspace(settings: Settings, *, preset_registry=None) -> Workspace:
@@ -708,6 +764,8 @@ def normalize(
         auto_check_updates=document.get("auto_check_updates") is not False,
         update_channel=normalize_update_channel(document.get("update_channel")),
         skipped_version=normalize_skipped_version(document.get("skipped_version")),
+        disabled_plugins=normalize_disabled_plugins(document.get("disabled_plugins")),
+        plugin_dirs=normalize_plugin_dirs(document.get("plugin_dirs")),
     )
 
 
@@ -804,6 +862,8 @@ def to_document(settings: Settings) -> dict[str, Any]:
         "auto_check_updates": bool(settings.auto_check_updates),
         "update_channel": normalize_update_channel(settings.update_channel),
         "skipped_version": normalize_skipped_version(settings.skipped_version),
+        "disabled_plugins": list(normalize_disabled_plugins(settings.disabled_plugins)),
+        "plugin_dirs": list(normalize_plugin_dirs(settings.plugin_dirs)),
     }
 
 

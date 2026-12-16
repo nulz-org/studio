@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard import PRODUCT_NAME, __version__
+from tools.can_dashboard import PLUGIN_DIR_NAME, PRODUCT_NAME, __version__
 from tools.can_dashboard import presets as dashboard_presets
 from tools.can_dashboard import settings as dashboard_settings
 from tools.can_dashboard.audio import AudioCuePlayer
@@ -163,13 +163,43 @@ class DashboardMainWindow(QMainWindow):
         self._session_started_mono: float | None = None
         self._record_started_mono: float | None = None
 
+        if plan.settings is not None:
+            self._plugins_dir = Path(plan.settings).resolve().parent / PLUGIN_DIR_NAME
+        else:
+            self._plugins_dir = dashboard_settings.default_plugins_dir()
+        preloaded_settings = dashboard_settings.load(plan.settings)
+        merged_disabled = tuple(
+            dict.fromkeys(
+                pid
+                for pid in (
+                    *preloaded_settings.disabled_plugins,
+                    *(
+                        str(x).strip().lower()
+                        for x in getattr(plan, "disabled_plugins", ())
+                        if str(x).strip()
+                    ),
+                )
+                if pid != "core.workbench"
+            )
+        )
+        merged_plugin_dirs = tuple(
+            dict.fromkeys(
+                Path(p).resolve()
+                for p in (
+                    self._plugins_dir,
+                    *(Path(p) for p in preloaded_settings.plugin_dirs),
+                    *(Path(p) for p in getattr(plan, "plugin_dirs", ())),
+                )
+            )
+        )
+        self._plugin_dirs: tuple[Path, ...] = merged_plugin_dirs
+
         if controller is None:
             eff_host = plugin_host
             if eff_host is None:
                 from tools.can_dashboard.plugins import create_plugin_host, load_data_pack
 
-                disabled_ids = tuple(getattr(plan, "disabled_plugins", ()))
-                disabled_set = {str(pid).strip().lower() for pid in disabled_ids if str(pid).strip()}
+                disabled_set = set(merged_disabled)
                 vq_pack = (
                     load_data_pack(plan.vq_data_pack)
                     if getattr(plan, "vq_data_pack", None) is not None
@@ -179,8 +209,8 @@ class DashboardMainWindow(QMainWindow):
                 eff_host = create_plugin_host(
                     include_vq_defaults=True,
                     include_entry_points=False,
-                    plugin_dirs=getattr(plan, "plugin_dirs", ()),
-                    disabled_ids=disabled_ids,
+                    plugin_dirs=merged_plugin_dirs,
+                    disabled_ids=merged_disabled,
                     vq_data_pack=vq_pack,
                 )
             schema_arg = plan.schema
@@ -2957,6 +2987,43 @@ class DashboardMainWindow(QMainWindow):
             parent=self,
         )
         dlg.exec()
+
+    def _reload_plugins_live(self, disabled_ids: tuple[str, ...]) -> None:
+        cli_disabled = tuple(
+            str(x).strip().lower()
+            for x in getattr(self.plan, "disabled_plugins", ())
+            if str(x).strip()
+        )
+        effective_disabled = tuple(dict.fromkeys((*disabled_ids, *cli_disabled)))
+        self.plugin_host.load_core(
+            include_entry_points=False,
+            plugin_dirs=self._plugin_dirs,
+            disabled_ids=effective_disabled,
+        )
+        self.plugin_host.load_ui(self)
+        self.mount_plugin_ui_contributions()
+        self._sync_workspace_ui()
+
+    def open_plugins_dialog(self) -> None:
+        from tools.can_dashboard.qt_ui.dialogs.plugins_dialog import PluginManagerDialog
+
+        dlg = PluginManagerDialog(
+            self.plugin_host,
+            plugins_dir=self._plugins_dir,
+            plugin_dirs=self._plugin_dirs,
+            disabled_plugins=self.controller.settings.disabled_plugins,
+            on_disabled_changed=lambda ids: self.controller.store_settings(
+                disabled_plugins=ids
+            ),
+            on_reload_plugins=self._reload_plugins_live,
+            get_dir=self.dialog_dir,
+            remember_dir=self.remember_dialog_dir,
+            parent=self,
+        )
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def open_events_dialog(self) -> None:
         dlg = EventsDialog(

@@ -10,6 +10,7 @@ from tools.can_dashboard.plugins.api import (
     PLUGIN_API_VERSION,
     PluginManifest,
 )
+from tools.can_dashboard.plugins.dbc_can import DbcCanPlugin
 from tools.can_dashboard.plugins.host import PluginContext, PluginHost
 from tools.can_dashboard.plugins.vq_hr import (
     KNOCK_RETARD_THRESHOLD_DEG,
@@ -88,16 +89,19 @@ BuiltinVqDefaultsPlugin = VqHrPlugin
 def create_plugin_host(
     *,
     include_vq_defaults: bool = True,
+    include_dbc: bool = True,
     include_entry_points: bool = False,
     plugin_dirs: Sequence[Path | str] = (),
     disabled_ids: Iterable[str] = (),
     vq_data_pack: VqDataPack | None = None,
 ) -> PluginHost:
-    """Create and load a fresh ``PluginHost`` with core (and optional VQ HR) built-in plugins."""
+    """Create and load a fresh ``PluginHost`` with core (and optional VQ HR / DBC) built-in plugins."""
     host = PluginHost()
     host.register_builtin(BuiltinCorePlugin())
     if include_vq_defaults:
         host.register_builtin(VqHrPlugin(data_pack=vq_data_pack))
+    if include_dbc:
+        host.register_builtin(DbcCanPlugin())
     host.load_core(
         include_entry_points=include_entry_points,
         plugin_dirs=plugin_dirs,
@@ -120,6 +124,7 @@ def default_plugin_host() -> PluginHost:
 __all__ = [
     "BuiltinCorePlugin",
     "BuiltinVqDefaultsPlugin",
+    "DbcCanPlugin",
     "KNOCK_RETARD_THRESHOLD_DEG",
     "VQ_QH0_AXIS_RULES",
     "VqEventRuleProvider",

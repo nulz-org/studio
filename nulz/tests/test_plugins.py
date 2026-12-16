@@ -571,9 +571,9 @@ class PluginHostTests(unittest.TestCase):
         from tools.can_dashboard.rom.defs import AxisDef, ScalingDef
         from tools.can_dashboard.rom.tracker import _infer_axis_binding
 
-        # Neutral host has zero VQ/Nissan/Hitachi assumptions.
+        # Neutral host has zero VQ/Nissan/Hitachi assumptions (only generic core + optional DBC).
         neutral = create_plugin_host(include_vq_defaults=False)
-        self.assertEqual(neutral.loaded_plugin_ids(), ("core.workbench",))
+        self.assertEqual(neutral.loaded_plugin_ids(), ("core.workbench", "dbc_can"))
         self.assertEqual(neutral.event_rules.event_kinds(), ("Manual",))
         self.assertEqual(EventDetector(rule_registry=neutral.event_rules).rules, ())
         qh0_axis = AxisDef(
@@ -612,7 +612,7 @@ class PluginHostTests(unittest.TestCase):
 
         # VQ built-in host supplies QH0 rules, Knock/MAP/LC event rules, and VQ prompt fragment via public PluginContext.
         vq_host = create_plugin_host(include_vq_defaults=True)
-        self.assertEqual(vq_host.loaded_plugin_ids(), ("core.workbench", "vq_hr"))
+        self.assertEqual(vq_host.loaded_plugin_ids(), ("core.workbench", "vq_hr", "dbc_can"))
         ch, scale = _infer_axis_binding(qh0_axis, axis_bindings=vq_host.axis_bindings)
         self.assertEqual(ch, "alpha_n_flow")
         self.assertAlmostEqual(scale, 100.0 / 256.0)
@@ -1358,6 +1358,227 @@ class PluginHostTests(unittest.TestCase):
             broken_sess.read_ecu_info(timeout_s=0.1)
         with self.assertRaises(ProtocolError):
             broken_sess.poll_once(timeout_s=0.01)
+
+    def test_phase4e_plugin_sdk_starter_template_and_settings_persistence(self):
+        import zipfile
+        from tools.can_dashboard import settings as dashboard_settings
+        from tools.can_dashboard.plugins import (
+            DBC_CAN_PLUGIN_ID,
+            DbcCanPlugin,
+            VqHrPlugin,
+            create_plugin_host,
+            install_plugin_package,
+            uninstall_plugin_package,
+            verify_plugin_contract,
+        )
+
+        # 1. Starter plugin template passes frozen Plugin API v1.0 contract verification.
+        starter_dir = Path(__file__).resolve().parents[1] / "plugins" / "starter_template"
+        report = verify_plugin_contract(starter_dir)
+        self.assertTrue(report.passed, msg=str(report.issues))
+        self.assertEqual(report.plugin_id, "example.starter")
+        self.assertEqual(report.warnings, ())
+        self.assertIn("event_rule", report.owned_capabilities)
+        self.assertIn("preset", report.owned_capabilities)
+
+        # Built-in reference plugins also pass Plugin API v1.0 contract verification.
+        self.assertTrue(verify_plugin_contract(VqHrPlugin()).passed)
+        self.assertTrue(verify_plugin_contract(DbcCanPlugin()).passed)
+
+        # 2. Package starter template as .zip, install into managed plugins dir, load, verify, uninstall.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            zip_src = root / "starter.zip"
+            with zipfile.ZipFile(zip_src, "w") as zf:
+                zf.write(starter_dir / "plugin.toml", "plugin.toml")
+                zf.write(starter_dir / "plugin.py", "plugin.py")
+
+            plugins_dir = root / "user_plugins"
+            installed_path, manifest = install_plugin_package(zip_src, plugins_dir)
+            self.assertEqual(manifest.plugin_id, "example.starter")
+            self.assertEqual(installed_path, (plugins_dir / "example.starter.zip").resolve())
+            self.assertTrue(verify_plugin_contract(installed_path).passed)
+
+            # Duplicate install without overwrite raises FileExistsError; overwrite=True succeeds.
+            with self.assertRaises(FileExistsError):
+                install_plugin_package(zip_src, plugins_dir, overwrite=False)
+            installed_again, _ = install_plugin_package(zip_src, plugins_dir, overwrite=True)
+            self.assertEqual(installed_again, installed_path)
+
+            host = create_plugin_host(include_vq_defaults=False, plugin_dirs=(plugins_dir,))
+            rec = host.status("example.starter")
+            assert rec is not None
+            self.assertEqual(rec.state, "loaded")
+            self.assertEqual(rec.source_path, str(installed_path))
+
+            # Uninstall refuses paths outside plugins_dir, succeeds for managed zip.
+            with self.assertRaises(ValueError):
+                uninstall_plugin_package(zip_src, plugins_dir)
+            self.assertTrue(uninstall_plugin_package(installed_path, plugins_dir))
+            self.assertFalse(installed_path.exists())
+            self.assertTrue(host.forget_plugin("example.starter"))
+            self.assertIsNone(host.status("example.starter"))
+
+            # Incompatible API version (2.0) fails contract verification and install_plugin_package.
+            bad_dir = root / "future_plugin"
+            bad_dir.mkdir()
+            (bad_dir / "plugin.toml").write_text(
+                '[plugin]\nid = "acme.future"\nname = "Future"\nversion = "1.0.0"\n'
+                'api_version = "2.0"\nentrypoint = "p:create_plugin"\n',
+                encoding="utf-8",
+            )
+            bad_report = verify_plugin_contract(bad_dir)
+            self.assertFalse(bad_report.passed)
+            self.assertTrue(any(i.code == "api_incompatible" for i in bad_report.errors))
+            with self.assertRaises(ValueError):
+                install_plugin_package(bad_dir, plugins_dir)
+
+            # Live unload + re-enable of a built-in plugin (dbc_can).
+            self.assertIsNotNone(host.get_plugin(DBC_CAN_PLUGIN_ID))
+            self.assertTrue(host.unload_plugin(DBC_CAN_PLUGIN_ID))
+            self.assertIsNone(host.get_plugin(DBC_CAN_PLUGIN_ID))
+            host.load_core(include_entry_points=False, disabled_ids=())
+            self.assertIsNotNone(host.get_plugin(DBC_CAN_PLUGIN_ID))
+
+            # 3. Settings persist disabled_plugins (never core.workbench) and plugin_dirs.
+            settings_path = root / "settings.json"
+            saved = dashboard_settings.Settings(
+                disabled_plugins=("dbc_can", "core.workbench", "example.starter"),
+                plugin_dirs=(str(plugins_dir),),
+            )
+            dashboard_settings.save(settings_path, saved)
+            reloaded = dashboard_settings.load(settings_path)
+            self.assertEqual(reloaded.disabled_plugins, ("dbc_can", "example.starter"))
+            self.assertEqual(reloaded.plugin_dirs, (str(plugins_dir),))
+
+    def test_phase4e_dbc_can_protocol_intel_motorola_signed_mux_and_controller_recording(self):
+        from tools.can_dashboard.controller import DashboardController
+        from tools.can_dashboard.plugins import (
+            DBC_CAN_PROTOCOL_ID,
+            DbcCanProtocol,
+            create_plugin_host,
+        )
+        from tools.can_dashboard.transport.base import TransportConfig, TransportConnection
+        from tools.logs.telemetry_model import FrameRecord
+
+        dbc_text = """
+VERSION ""
+NS_ :
+BS_:
+BU_: ECU ABS
+
+BO_ 384 ENGINE_DATA: 8 ECU
+ SG_ EngineSpeed : 0|16@1+ (0.25,0) [0|16383.75] "rpm" Vector__XXX
+ SG_ IgnTiming : 16|8@1- (0.5,-10) [-74|53.5] "deg" Vector__XXX
+ SG_ WheelTorque : 31|16@0- (0.1,0) [-3276.8|3276.7] "Nm" Vector__XXX
+ SG_ BoostRaw12 : 43|12@0+ (1,0) [0|4095] "counts" Vector__XXX
+
+BO_ 2147484160 EXT_MUX_MSG: 8 ECU
+ SG_ MuxSel M : 0|8@1+ (1,0) [0|255] "" Vector__XXX
+ SG_ Bank1Afr m0 : 8|16@1+ (0.01,0) [0|655.35] "AFR" Vector__XXX
+ SG_ Bank2Afr m1 : 8|16@1+ (0.01,0) [0|655.35] "AFR" Vector__XXX
+
+CM_ SG_ 384 EngineSpeed "Crankshaft rotational speed";
+VAL_ 384 IgnTiming 0 "TDC" ;
+"""
+        proto = DbcCanProtocol()
+        db = proto.add_dbc_text(dbc_text, source_name="test.dbc")
+        self.assertEqual(len(db.messages()), 2)
+        params = proto.supported_parameters()
+        keys = {p.key for p in params}
+        self.assertIn("dbc:engine_data.enginespeed", keys)
+        self.assertIn("dbc:engine_data.igntiming", keys)
+        self.assertIn("dbc:engine_data.wheeltorque", keys)
+        self.assertIn("dbc:engine_data.boostraw12", keys)
+        self.assertIn("dbc:ext_mux_msg.bank1afr", keys)
+        self.assertIn("dbc:ext_mux_msg.bank2afr", keys)
+
+        # Build exact payload for 0x180 (384):
+        # - EngineSpeed: 3200.0 rpm -> raw 12800 = 0x3200 -> Intel bytes[0:2] = 00 32
+        # - IgnTiming: -15.0 deg -> (-15 - (-10))/0.5 = -10 -> signed 8-bit 0xF6 -> byte[2] = F6
+        # - WheelTorque: -25.0 Nm -> raw -250 = 0xFF06 -> Motorola start_bit=31 len=16 -> bytes[3:5] = FF 06
+        # - BoostRaw12: 0xABC = 2748 -> Motorola start_bit=43 (byte 5 bit 3) len=12 -> byte[5]=0A, byte[6]=BC
+        frame_180 = FrameRecord(
+            0x180,
+            bytes([0x00, 0x32, 0xF6, 0xFF, 0x06, 0x0A, 0xBC, 0x00]),
+            1.0,
+            1.0,
+        )
+        # Extended 29-bit ID 0x200 (2147484160 = 0x80000200):
+        # Mux=0 -> Bank1Afr = 1470 * 0.01 = 14.70 (0x05BE -> Intel BE 05)
+        frame_ext_m0 = FrameRecord(
+            0x200,
+            bytes([0x00, 0xBE, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00]),
+            1.1,
+            1.1,
+            is_extended_id=True,
+        )
+        # Mux=1 -> Bank2Afr = 1280 * 0.01 = 12.80 (0x0500 -> Intel 00 05)
+        frame_ext_m1 = FrameRecord(
+            0x200,
+            bytes([0x01, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00]),
+            1.2,
+            1.2,
+            is_extended_id=True,
+        )
+
+        class _MemCanConn(TransportConnection):
+            def __init__(self, frames):
+                super().__init__(TransportConfig("mock", "mock", "mock0"))
+                self._frames = list(frames)
+
+            def open(self) -> None:
+                self._open = True
+
+            def close(self) -> None:
+                self._open = False
+
+            def recv_frame(self, timeout_s: float = 0.0):
+                del timeout_s
+                return self._frames.pop(0) if self._frames else None
+
+        # Live poll_once decoding:
+        sess = proto.create_session(_MemCanConn([frame_180, frame_ext_m0, frame_ext_m1]))
+        sample = sess.poll_once(timeout_s=0.01)
+        self.assertEqual(sample.protocol_id, DBC_CAN_PROTOCOL_ID)
+        self.assertAlmostEqual(sample.values["dbc:engine_data.enginespeed"], 3200.0, places=3)
+        self.assertAlmostEqual(sample.values["dbc:engine_data.igntiming"], -15.0, places=3)
+        self.assertAlmostEqual(sample.values["dbc:engine_data.wheeltorque"], -25.0, places=3)
+        self.assertAlmostEqual(sample.values["dbc:engine_data.boostraw12"], 2748.0, places=3)
+        self.assertAlmostEqual(sample.values["dbc:ext_mux_msg.bank1afr"], 14.70, places=3)
+        self.assertAlmostEqual(sample.values["dbc:ext_mux_msg.bank2afr"], 12.80, places=3)
+
+        # Trace replay decoding:
+        trace_samples = sess.decode_trace_frames([frame_180, frame_ext_m0])
+        self.assertEqual(len(trace_samples), 2)
+        self.assertIn("dbc:ext_mux_msg.bank1afr", trace_samples[1].values)
+        self.assertNotIn("dbc:ext_mux_msg.bank2afr", trace_samples[1].values)
+
+        # Feed decoded DBC sample into neutral DashboardController -> ChannelCatalog + CSV recording.
+        host = create_plugin_host(include_vq_defaults=False)
+        ctrl = DashboardController(plugin_host=host)
+        try:
+            self.assertTrue(
+                ctrl.ingest_protocol_sample(
+                    sample,
+                    channels=params,
+                    session_id="dbc-live",
+                    now=2.0,
+                )
+            )
+            self.assertIn("dbc:engine_data.enginespeed", ctrl.catalog)
+            self.assertAlmostEqual(ctrl.metric_value("dbc:engine_data.enginespeed"), 3200.0, places=2)
+            self.assertAlmostEqual(ctrl.metric_value("dbc:engine_data.wheeltorque"), -25.0, places=2)
+            with tempfile.TemporaryDirectory() as td:
+                csv_path = Path(td) / "dbc_capture.csv"
+                self.assertTrue(ctrl.start_csv_recording(csv_path, force=True))
+                ctrl.record_snapshot(None, ctrl.clock.monotonic() + 0.05)
+                ctrl.stop_recording()
+                csv_text = csv_path.read_text(encoding="utf-8")
+                self.assertIn("EngineSpeed", csv_text)
+                self.assertIn("3200", csv_text)
+        finally:
+            ctrl.close()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,9 @@
+[plugin]
+id = "example.starter"
+name = "Starter Example Plugin"
+version = "1.0.0"
+api_version = "1.0"
+entrypoint = "plugin:create_plugin"
+description = "Minimal reference plugin demonstrating Plugin API v1.0 event rules, presets, and UI cleanup."
+author = "Workbench SDK"
+capabilities = ["event_rule", "preset", "status_pill"]
