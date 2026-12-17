@@ -268,3 +268,66 @@ def test_default_auto_provider_supports_sh7059_1536k_preflight_and_cal_block_wri
     assert provider._matching_reference(conn, len(cal_bytes)) is not None  # set by post-write verify_rom
     other_conn = _SimulatorDashboardConnection(sim)
     assert provider._matching_reference(other_conn, len(cal_bytes)) is None
+
+
+def test_real_jk08a_rom_with_definition_and_checksums_e2e(tmp_path: Path) -> None:
+    """Full FlashDialog-equivalent path: real JK08A ROM, vq-rom-defs.json, require_checksum=True, require_rom_id_match=True."""
+    repo_root = Path(__file__).resolve().parents[3]
+    jk08a_path = repo_root / "rom-images" / "23710-JK08A" / "1JK08A-20260726-stock.bin"
+    defs_path = repo_root / "defs" / "vq-rom-defs.json"
+    if not jk08a_path.is_file() or not defs_path.is_file():
+        pytest.skip("JK08A stock ROM or vq-rom-defs.json not present")
+
+    from tools.can_dashboard.rom.checksums import recalculate_rom_definition_checksums
+    from tools.can_dashboard.rom.defs import load_definition_pack
+
+    stock = jk08a_path.read_bytes()
+    pack = load_definition_pack(defs_path)
+    rom_def = pack.match_image(stock)
+    assert rom_def is not None, "expected vq-rom-defs.json to match stock JK08A"
+
+    # Mutate one calibration byte inside EB8 [0x8200..0x1FFFF] and recalculate all ROM checksums (runtime32 + SUM16).
+    tune = bytearray(stock)
+    tune[0x8500] ^= 0x01
+    tuned_bytes = recalculate_rom_definition_checksums(bytes(tune), rom_def)
+    tuned_ba = bytearray(tuned_bytes)
+    recalc_dual_sum16(tuned_ba)
+    # Re-apply runtime32 checksums in case SUM16 word at 0x8200 falls inside a runtime32 domain.
+    tuned_bytes = recalculate_rom_definition_checksums(bytes(tuned_ba), rom_def)
+
+    sim = HitachiEcuSimulator(stock, part_number=b"1JK08A00000")
+    conn = _SimulatorDashboardConnection(sim)
+    conn.open()
+    provider = _fast_provider(mcu="auto", qualified=True)
+    ident = provider.identify_ecu(conn)
+    assert ident.rom_id == "JK08A"
+    assert ident.mcu == "SH7058"
+
+    policy = FlashPolicy(
+        read_only=False,
+        dry_run=False,
+        require_checksum=True,
+        require_rom_id_match=True,
+        require_size_match=True,
+        require_readback_backup=True,
+        verify_after_write=True,
+        backup_dir=tmp_path / "backups_jk08a",
+    )
+    progress_events: list[tuple[str, int, int]] = []
+    fsm = FlashStateMachine()
+    token = expected_confirmation_token(ident.display_id, hashlib.sha256(tuned_bytes).hexdigest(), operation="write")
+    out = fsm.write_rom(
+        provider,
+        conn,
+        tuned_bytes,
+        rom_definition=rom_def,
+        policy=policy,
+        confirmed=True,
+        confirm_token=token,
+        mode="block",
+        on_progress=lambda p: progress_events.append((p.state, p.bytes_done, p.bytes_total)),
+    )
+    assert out.ok is True, out.error or out.detail
+    assert bytes(sim.flash) == tuned_bytes
+    # Ensure erase polls never emit a synthetic "writing (0/1 bytes)" progress event.
+    assert not any(state == "writing" and total <= 1 for state, _done, total in progress_events)

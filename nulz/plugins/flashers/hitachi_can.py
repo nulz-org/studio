@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import hashlib
 import time
 from typing import Any, Callable, Iterable
+import weakref
 
 from tools.can_dashboard.flashing.types import FlashCapabilities, FlashEcuIdentity
 from tools.can_dashboard.plugins.api import (
@@ -133,7 +134,7 @@ class HitachiCanFlashProvider:
         self.config = config if config is not None else HitachiCanPluginConfig()
         self._clock = clock
         self._sleep = sleep
-        self._last_read: tuple[int, bytes] | None = None
+        self._last_read: tuple[weakref.ReferenceType[Any], bytes] | None = None
 
     def _mcu_mode(self) -> str:
         val = self.config.mcu.strip().upper()
@@ -211,12 +212,19 @@ class HitachiCanFlashProvider:
         )
 
     def _wrap_progress(
-        self, on_progress: Callable[[int, int], None] | None
+        self,
+        on_progress: Callable[[int, int], None] | None,
+        *,
+        skip_erase_polls: bool = False,
     ) -> Callable[[int, int, str], None] | None:
         if on_progress is None:
             return None
 
         def _cb(done: int, total: int, _msg: str) -> None:
+            # FlashStateMachine already sets state="erasing" before calling write_rom/write_blocks/recover_ecu;
+            # forwarding synthetic (0, 1) erase-poll progress would prematurely flip the UI into "writing (0/1 bytes)".
+            if skip_erase_polls and done == 0 and total <= 1:
+                return
             on_progress(done, total)
 
         return _cb
@@ -253,14 +261,17 @@ class HitachiCanFlashProvider:
     ) -> bytes:
         flasher = self._build_flasher(connection)
         data = flasher.read_rom(on_progress=self._wrap_progress(on_progress))
-        self._last_read = (id(connection), data)
+        try:
+            self._last_read = (weakref.ref(connection), data)
+        except TypeError:
+            self._last_read = None
         return data
 
     def _matching_reference(self, connection: Any, image_len: int) -> bytes | None:
         if self._last_read is None:
             return None
-        conn_id, data = self._last_read
-        if conn_id == id(connection) and len(data) == image_len:
+        conn_ref, data = self._last_read
+        if conn_ref() is connection and len(data) == image_len:
             return data
         return None
 
@@ -316,7 +327,7 @@ class HitachiCanFlashProvider:
             rep = flasher.write_rom(
                 image,
                 reference_image=ref,
-                on_progress=self._wrap_progress(on_progress),
+                on_progress=self._wrap_progress(on_progress, skip_erase_polls=True),
             )
             return FlashResult(
                 ok=rep.ok,
@@ -379,13 +390,13 @@ class HitachiCanFlashProvider:
                 rep = flasher.write_calibrations(
                     image,
                     reference_image=ref,
-                    on_progress=self._wrap_progress(on_progress),
+                    on_progress=self._wrap_progress(on_progress, skip_erase_polls=True),
                 )
             else:
                 rep = flasher.write_rom(
                     image,
                     reference_image=ref,
-                    on_progress=self._wrap_progress(on_progress),
+                    on_progress=self._wrap_progress(on_progress, skip_erase_polls=True),
                 )
             return FlashResult(
                 ok=rep.ok,
@@ -422,7 +433,7 @@ class HitachiCanFlashProvider:
         try:
             rep = flasher.recover_ecu(
                 backup_image,
-                on_progress=self._wrap_progress(on_progress),
+                on_progress=self._wrap_progress(on_progress, skip_erase_polls=True),
             )
             return FlashResult(
                 ok=rep.ok,
