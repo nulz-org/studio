@@ -19,6 +19,7 @@ from tools.can_dashboard.plugins.flashers import (
     HitachiCanPluginConfig,
 )
 from tools.can_dashboard.model import FrameRecord
+from tools.can_dashboard.rom.defs import RomDefinition, RomIdDef
 from tools.can_dashboard.transport.base import TransportConfig, TransportConnection
 from tools.hitachi_flasher import (
     CanFrame as FlasherCanFrame,
@@ -73,7 +74,7 @@ class _SimulatorDashboardConnection(TransportConnection):
         )
 
 
-def _fast_provider(*, mcu: str = "SH7058", qualified: bool = True) -> HitachiCanFlashProvider:
+def _fast_provider(*, mcu: str = "auto", qualified: bool = True) -> HitachiCanFlashProvider:
     t = [0.0]
 
     def _clk() -> float:
@@ -181,13 +182,26 @@ def test_flash_state_machine_recovers_ecu_stuck_in_low_rom_bootloader(tmp_path: 
     provider = _fast_provider(mcu="SH7058", qualified=True)
     ident = provider.identify_ecu(conn)
     assert ident.in_bootloader is True
+    assert ident.rom_id == ""
+    assert ident.ecu_id == ""
 
+    rom_def = RomDefinition(
+        rom_id=RomIdDef(
+            xmlid="JK08A",
+            internal_id_address=0x8300,
+            internal_id_string="1JK08A00000",
+            ecu_id="23710-JK08A",
+            file_size=0x100000,
+        ),
+        checksum_layout=None,
+        tables=(),
+    )
     policy = FlashPolicy(
         read_only=False,
         dry_run=False,
         require_checksum=False,
-        require_rom_id_match=False,
-        require_size_match=False,  # rom_size=0 when 0x23 unavailable in low-ROM
+        require_rom_id_match=True,  # must pass recovery even when ECU in low-ROM reports empty rom_id!
+        require_size_match=True,
         require_readback_backup=False,
         verify_after_write=True,
         backup_dir=tmp_path / "backups",
@@ -198,6 +212,7 @@ def test_flash_state_machine_recovers_ecu_stuck_in_low_rom_bootloader(tmp_path: 
         provider,
         conn,
         stock,
+        rom_definition=rom_def,
         policy=policy,
         confirmed=True,
         confirm_token=token,
@@ -205,3 +220,51 @@ def test_flash_state_machine_recovers_ecu_stuck_in_low_rom_bootloader(tmp_path: 
     assert rec_out.ok is True, rec_out.error or rec_out.detail
     assert sim.in_bootloader is False
     assert bytes(sim.flash) == stock
+
+
+def test_default_auto_provider_supports_sh7059_1536k_preflight_and_cal_block_write(tmp_path: Path) -> None:
+    """Regression: default builtin provider (mcu='auto') must handle 1.5 MiB SH7059 in FlashStateMachine."""
+    stock = build_synthetic_rom(rom_size=0x180000, key32=0x04C9BD9F, part_tag=b"11ME3B00000")
+    sim = HitachiEcuSimulator(stock, part_number=b"11ME3B00000")
+    conn = _SimulatorDashboardConnection(sim)
+    conn.open()
+
+    provider = _fast_provider(mcu="auto", qualified=True)
+    cal_tune = bytearray(stock)
+    cal_tune[0x8500:0x8540] = b"\x5A\xA5" * 32
+    recalc_dual_sum16(cal_tune)
+    cal_bytes = bytes(cal_tune)
+
+    policy = FlashPolicy(
+        read_only=False,
+        dry_run=False,
+        require_checksum=False,
+        require_rom_id_match=False,
+        require_size_match=True,
+        require_readback_backup=True,
+        verify_after_write=True,
+        backup_dir=tmp_path / "backups_7059",
+    )
+    fsm = FlashStateMachine()
+    ident = provider.identify_ecu(conn)
+    assert ident.mcu == "SH7059"
+    assert ident.rom_size == 0x180000
+    token = expected_confirmation_token(ident.display_id, hashlib.sha256(cal_bytes).hexdigest(), operation="write")
+
+    out = fsm.write_rom(
+        provider,
+        conn,
+        cal_bytes,
+        policy=policy,
+        confirmed=True,
+        confirm_token=token,
+        mode="block",
+    )
+    assert out.ok is True, out.error or out.detail
+    assert "cal_only" in out.detail
+    assert bytes(sim.flash) == cal_bytes
+
+    # Reference cache is cleared after write and never leaks across connections.
+    assert provider._matching_reference(conn, len(cal_bytes)) is not None  # set by post-write verify_rom
+    other_conn = _SimulatorDashboardConnection(sim)
+    assert provider._matching_reference(other_conn, len(cal_bytes)) is None

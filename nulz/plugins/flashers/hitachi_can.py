@@ -26,12 +26,20 @@ from tools.can_dashboard.plugins.flashers.nisprog import (
     SH705X_BLOCK_SIZE,
 )
 from tools.can_dashboard.plugins.host import PluginContext
-from tools.can_dashboard.protocols.base import IsoTpRequestClient, ProtocolError
-from tools.can_dashboard.transport.base import TransportConnection
+from tools.can_dashboard.protocols.base import (
+    IsoTpRequestClient,
+    NegativeResponseError,
+    ProtocolError,
+)
+from tools.can_dashboard.transport.base import (
+    TransportConnection,
+    TransportError as DashboardTransportError,
+)
 from tools.can_dashboard.transport.isotp import IsoTpError, IsoTpTimeoutError
 from tools.hitachi_flasher import (
     DEFAULT_RX_ID,
     DEFAULT_TX_ID,
+    FlashCancelledError,
     FlashProtocolError,
     FlashSafetyViolationError,
     FlashWriteInterruptedError,
@@ -40,6 +48,7 @@ from tools.hitachi_flasher import (
     IsoTpTransport,
     PduTransport,
     RawCanBus,
+    TransportDisconnectedError,
     TransportError as HitachiTransportError,
     TransportTimeoutError as HitachiTimeoutError,
 )
@@ -47,10 +56,16 @@ from tools.hitachi_flasher import (
 HITACHI_CAN_PLUGIN_ID = "hitachi_can_flash"
 HITACHI_CAN_PROVIDER_ID = "hitachi.can_native"
 
-# Low-ROM occupies EB0..EB7 (0x0000..0x7FFF) on both SH7058 and SH7059;
-# calibrations live in EB8 (0x8000..0x1FFFF); code lives in EB9..EB15.
+# Auto mode uses 4 KiB blocks (0x1000) so:
+# - blocks 0..7   == 0x00000..0x07FFF (protected low-ROM EB0..EB7 on both SH7058 and SH7059)
+# - blocks 8..31  == 0x08000..0x1FFFF (calibrations EB8 -> fast 34 81 write)
+# - blocks >= 32  == 0x20000..ROM_END (main code -> full 34 82 write)
+# Explicit SH7058/SH7059 mode uses the exact non-uniform hardware erase blocks
+# where blocks 0..7 are still EB0..EB7 and block 8 is EB8.
+_AUTO_BLOCK_SIZE = 0x1000
 _LOW_ROM_BLOCK_INDICES = frozenset(range(0, 8))
-_CAL_BLOCK_INDEX = 8
+_EXPLICIT_CAL_BLOCK_INDICES = frozenset({8})
+_AUTO_CAL_BLOCK_INDICES = frozenset(range(8, 32))
 
 
 class _DashboardIsoTpAdapter:
@@ -64,11 +79,18 @@ class _DashboardIsoTpAdapter:
             return self._client.request(pdu, timeout_s=timeout_s)
         except IsoTpTimeoutError as exc:
             raise HitachiTimeoutError(str(exc)) from exc
-        except (IsoTpError, ProtocolError) as exc:
-            msg = str(exc)
-            if "timeout" in msg.lower():
-                raise HitachiTimeoutError(msg) from exc
-            raise HitachiTransportError(msg) from exc
+        except NegativeResponseError as exc:
+            # IsoTpRequestClient only raises NegativeResponseError when NRC 0x78 max_pending is exceeded.
+            raise HitachiTimeoutError(str(exc)) from exc
+        except ProtocolError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, IsoTpTimeoutError) or "timeout" in str(exc).lower():
+                raise HitachiTimeoutError(str(exc)) from exc
+            if isinstance(cause, DashboardTransportError):
+                raise TransportDisconnectedError(str(exc)) from exc
+            raise HitachiTransportError(str(exc)) from exc
+        except IsoTpError as exc:
+            raise HitachiTransportError(str(exc)) from exc
 
     def flush(self) -> None:
         conn = getattr(self._client, "connection", None)
@@ -86,7 +108,7 @@ class HitachiCanPluginConfig:
 
     tx_id: int = DEFAULT_TX_ID
     rx_id: int = DEFAULT_RX_ID
-    mcu: str = "SH7058"  # "SH7058" (1 MiB) or "SH7059" (1.5 MiB)
+    mcu: str = "auto"  # "auto" (SH7058 + SH7059), "SH7058" (1 MiB), or "SH7059" (1.5 MiB)
     hardware_qualified: bool = False
     flasher: HitachiFlasherConfig = HitachiFlasherConfig()
 
@@ -111,11 +133,28 @@ class HitachiCanFlashProvider:
         self.config = config if config is not None else HitachiCanPluginConfig()
         self._clock = clock
         self._sleep = sleep
-        self._last_read_rom: bytes | None = None
+        self._last_read: tuple[int, bytes] | None = None
+
+    def _mcu_mode(self) -> str:
+        val = self.config.mcu.strip().upper()
+        if val in ("SH7058", "SH7059"):
+            return val
+        return "AUTO"
 
     def capabilities(self) -> FlashCapabilities:
-        is_7059 = self.config.mcu.strip().upper() == "SH7059"
-        erase_blocks = SH7059_ERASE_BLOCKS if is_7059 else SH7058_ERASE_BLOCKS
+        mode = self._mcu_mode()
+        if mode == "SH7058":
+            erase_blocks = SH7058_ERASE_BLOCKS
+            expected_sizes: tuple[int, ...] = (SH7058_ROM_SIZE,)
+            block_size = SH705X_BLOCK_SIZE
+        elif mode == "SH7059":
+            erase_blocks = SH7059_ERASE_BLOCKS
+            expected_sizes = (SH7059_ROM_SIZE,)
+            block_size = SH705X_BLOCK_SIZE
+        else:
+            erase_blocks = ()
+            expected_sizes = (SH7058_ROM_SIZE, SH7059_ROM_SIZE)
+            block_size = _AUTO_BLOCK_SIZE
         return FlashCapabilities(
             supports_read=True,
             supports_verify=True,
@@ -125,8 +164,8 @@ class HitachiCanFlashProvider:
             write_hardware_qualified=bool(self.config.hardware_qualified),
             read_only_default=True,
             supported_transports=("python-can", "j2534"),
-            expected_rom_sizes=(SH7058_ROM_SIZE, SH7059_ROM_SIZE),
-            block_size=SH705X_BLOCK_SIZE,
+            expected_rom_sizes=expected_sizes,
+            block_size=block_size,
             erase_blocks=erase_blocks,
             notes=(
                 "Native Hitachi CAN protocol (10 FB / 0x23 read, 10 85 / 34 81-82 write & low-ROM recovery)."
@@ -194,10 +233,12 @@ class HitachiCanFlashProvider:
             extra["key32_5fe0"] = f"0x{ident.key32_5fe0:08X}"
         if ident.sec27_c_ners is not None:
             extra["sec27_c_ners"] = f"0x{ident.sec27_c_ners:04X}"
+        mode = self._mcu_mode()
+        fallback_mcu = "" if mode == "AUTO" else mode
         return FlashEcuIdentity(
             ecu_id=ident.part_number or ident.rom_id,
             rom_id=ident.rom_id,
-            mcu=ident.mcu or self.config.mcu,
+            mcu=ident.mcu or fallback_mcu,
             rom_size=ident.rom_size,
             protocol="hitachi-can-native",
             in_bootloader=ident.in_bootloader,
@@ -212,8 +253,16 @@ class HitachiCanFlashProvider:
     ) -> bytes:
         flasher = self._build_flasher(connection)
         data = flasher.read_rom(on_progress=self._wrap_progress(on_progress))
-        self._last_read_rom = data
+        self._last_read = (id(connection), data)
         return data
+
+    def _matching_reference(self, connection: Any, image_len: int) -> bytes | None:
+        if self._last_read is None:
+            return None
+        conn_id, data = self._last_read
+        if conn_id == id(connection) and len(data) == image_len:
+            return data
+        return None
 
     def read_eeprom(
         self,
@@ -262,8 +311,8 @@ class HitachiCanFlashProvider:
                 detail="Hitachi CAN write rejected: confirmed=True required.",
             )
         flasher = self._build_flasher(connection)
+        ref = self._matching_reference(connection, len(image))
         try:
-            ref = self._last_read_rom if (self._last_read_rom is not None and len(self._last_read_rom) == len(image)) else None
             rep = flasher.write_rom(
                 image,
                 reference_image=ref,
@@ -275,8 +324,17 @@ class HitachiCanFlashProvider:
                 sha256=rep.sha256,
                 detail=rep.detail,
             )
-        except (FlashSafetyViolationError, FlashWriteInterruptedError, FlashProtocolError) as exc:
+        except (
+            FlashSafetyViolationError,
+            FlashWriteInterruptedError,
+            FlashCancelledError,
+            FlashProtocolError,
+            HitachiTransportError,
+            ProtocolError,
+        ) as exc:
             return FlashResult(ok=False, detail=str(exc))
+        finally:
+            self._last_read = None
 
     def write_blocks(
         self,
@@ -310,9 +368,14 @@ class HitachiCanFlashProvider:
             )
 
         flasher = self._build_flasher(connection)
-        ref = self._last_read_rom if (self._last_read_rom is not None and len(self._last_read_rom) == len(image)) else None
+        ref = self._matching_reference(connection, len(image))
+        cal_blocks = (
+            _AUTO_CAL_BLOCK_INDICES
+            if self._mcu_mode() == "AUTO"
+            else _EXPLICIT_CAL_BLOCK_INDICES
+        )
         try:
-            if block_set == {_CAL_BLOCK_INDEX} and ref is not None:
+            if block_set <= cal_blocks and ref is not None:
                 rep = flasher.write_calibrations(
                     image,
                     reference_image=ref,
@@ -330,8 +393,17 @@ class HitachiCanFlashProvider:
                 sha256=rep.sha256,
                 detail=rep.detail,
             )
-        except (FlashSafetyViolationError, FlashWriteInterruptedError, FlashProtocolError) as exc:
+        except (
+            FlashSafetyViolationError,
+            FlashWriteInterruptedError,
+            FlashCancelledError,
+            FlashProtocolError,
+            HitachiTransportError,
+            ProtocolError,
+        ) as exc:
             return FlashResult(ok=False, detail=str(exc))
+        finally:
+            self._last_read = None
 
     def recover_ecu(
         self,
@@ -358,8 +430,17 @@ class HitachiCanFlashProvider:
                 sha256=rep.sha256,
                 detail=rep.detail,
             )
-        except (FlashSafetyViolationError, FlashWriteInterruptedError, FlashProtocolError) as exc:
+        except (
+            FlashSafetyViolationError,
+            FlashWriteInterruptedError,
+            FlashCancelledError,
+            FlashProtocolError,
+            HitachiTransportError,
+            ProtocolError,
+        ) as exc:
             return FlashResult(ok=False, detail=str(exc))
+        finally:
+            self._last_read = None
 
 
 class HitachiCanFlashPlugin:
