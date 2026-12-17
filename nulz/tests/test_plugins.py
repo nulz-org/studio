@@ -575,7 +575,7 @@ class PluginHostTests(unittest.TestCase):
         neutral = create_plugin_host(include_vq_defaults=False)
         self.assertEqual(
             neutral.loaded_plugin_ids(),
-            ("core.workbench", "dbc_can", "nisprog_flash", "uds_flash"),
+            ("core.workbench", "dbc_can", "hitachi_can_flash", "nisprog_flash", "uds_flash"),
         )
         self.assertEqual(neutral.event_rules.event_kinds(), ("Manual",))
         self.assertEqual(EventDetector(rule_registry=neutral.event_rules).rules, ())
@@ -617,7 +617,7 @@ class PluginHostTests(unittest.TestCase):
         vq_host = create_plugin_host(include_vq_defaults=True)
         self.assertEqual(
             vq_host.loaded_plugin_ids(),
-            ("core.workbench", "vq_hr", "dbc_can", "nisprog_flash", "uds_flash"),
+            ("core.workbench", "vq_hr", "dbc_can", "hitachi_can_flash", "nisprog_flash", "uds_flash"),
         )
         ch, scale = _infer_axis_binding(qh0_axis, axis_bindings=vq_host.axis_bindings)
         self.assertEqual(ch, "alpha_n_flow")

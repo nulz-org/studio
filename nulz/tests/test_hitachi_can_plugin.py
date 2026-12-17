@@ -1,0 +1,207 @@
+"""Integration tests for ``HitachiCanFlashPlugin`` inside workbench ``FlashStateMachine``."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+import pytest
+
+from tools.can_dashboard.flashing.engine import FlashStateMachine
+from tools.can_dashboard.flashing.types import (
+    FlashPolicy,
+    expected_confirmation_token,
+)
+from tools.can_dashboard.plugins.builtins import create_plugin_host
+from tools.can_dashboard.plugins.flashers import (
+    HITACHI_CAN_PLUGIN_ID,
+    HITACHI_CAN_PROVIDER_ID,
+    HitachiCanFlashProvider,
+    HitachiCanPluginConfig,
+)
+from tools.can_dashboard.model import FrameRecord
+from tools.can_dashboard.transport.base import TransportConfig, TransportConnection
+from tools.hitachi_flasher import (
+    CanFrame as FlasherCanFrame,
+    FaultScript,
+    HitachiEcuSimulator,
+    HitachiFlasherConfig,
+    build_synthetic_rom,
+    recalc_dual_sum16,
+)
+
+
+class _SimulatorDashboardConnection(TransportConnection):
+    """Wraps ``HitachiEcuSimulator`` as a workbench ``TransportConnection`` to test full ISO-TP adapter path."""
+
+    def __init__(self, sim: HitachiEcuSimulator) -> None:
+        super().__init__(TransportConfig(provider_id="sim", channel="sim0", listen_only=False))
+        self.sim = sim
+
+    def open(self) -> None:
+        self._is_open = True
+
+    def close(self) -> None:
+        self._is_open = False
+
+    def send_frame(
+        self,
+        can_id: int,
+        data: bytes,
+        *,
+        is_extended_id: bool = False,
+        is_remote_frame: bool = False,
+        timeout_s: float = 0.1,
+    ) -> None:
+        del is_remote_frame, timeout_s
+        self.sim.send(
+            FlasherCanFrame(
+                arbitration_id=int(can_id),
+                data=bytes(data),
+                is_extended_id=bool(is_extended_id),
+            )
+        )
+
+    def recv_frame(self, timeout_s: float = 0.05) -> FrameRecord | None:
+        frame = self.sim.recv(timeout_s)
+        if frame is None:
+            return None
+        return FrameRecord(
+            timestamp=frame.timestamp_s,
+            arbitration_id=frame.arbitration_id,
+            data=frame.data,
+            is_extended_id=frame.is_extended_id,
+        )
+
+
+def _fast_provider(*, mcu: str = "SH7058", qualified: bool = True) -> HitachiCanFlashProvider:
+    t = [0.0]
+
+    def _clk() -> float:
+        t[0] += 0.001
+        return t[0]
+
+    cfg = HitachiCanPluginConfig(
+        mcu=mcu,
+        hardware_qualified=qualified,
+        flasher=HitachiFlasherConfig(
+            erase_poll_interval_s=0.0,
+            verify_poll_interval_s=0.0,
+            post_reset_delay_s=0.0,
+        ),
+    )
+    return HitachiCanFlashProvider(config=cfg, clock=_clk, sleep=lambda _s: None)
+
+
+def test_builtin_plugin_host_registers_hitachi_can_flasher() -> None:
+    host = create_plugin_host(include_vq_defaults=True, include_flashers=True)
+    assert HITACHI_CAN_PLUGIN_ID in host.loaded_plugin_ids()
+    provider = host.flash_providers.get(HITACHI_CAN_PROVIDER_ID)
+    assert isinstance(provider, HitachiCanFlashProvider)
+    caps = provider.capabilities()
+    assert caps.supports_read is True
+    assert caps.supports_write is True
+    assert caps.supports_block_write is True
+    assert caps.supports_recovery is True
+    # Fail-closed default: live write unqualified until explicitly enabled
+    assert caps.write_hardware_qualified is False
+    assert caps.read_only_default is True
+
+
+def test_flash_state_machine_read_verify_compare_and_cal_block_write(tmp_path: Path) -> None:
+    stock = build_synthetic_rom(rom_size=0x100000, key32=0xCA908466, part_tag=b"1JK08A00000")
+    sim = HitachiEcuSimulator(stock, part_number=b"1JK08A00000")
+    conn = _SimulatorDashboardConnection(sim)
+    conn.open()
+
+    provider = _fast_provider(mcu="SH7058", qualified=True)
+    policy = FlashPolicy(
+        read_only=False,
+        dry_run=False,
+        require_checksum=False,  # synthetic ROM has no vq-rom-defs runtime32 layout; dual-SUM16 still enforced by hitachi_flasher
+        require_rom_id_match=False,
+        require_size_match=True,
+        require_readback_backup=True,
+        verify_after_write=True,
+        backup_dir=tmp_path / "backups",
+    )
+    fsm = FlashStateMachine()
+
+    # 1. Read + Verify
+    read_out = fsm.read_rom(provider, conn)
+    assert read_out.ok is True
+    assert read_out.rom_bytes == stock
+
+    ver_out = fsm.verify_rom(provider, conn, stock)
+    assert ver_out.ok is True
+
+    # 2. Calibration-only block write (EB8 only -> uses fast 34 81!)
+    cal_tune = bytearray(stock)
+    cal_tune[0x8500:0x8540] = b"\x33\xCC" * 32
+    recalc_dual_sum16(cal_tune)
+    cal_bytes = bytes(cal_tune)
+
+    cmp_out = fsm.compare_rom(provider, conn, cal_bytes)
+    assert cmp_out.ok is True
+    assert cmp_out.compare_report is not None
+    assert cmp_out.compare_report.differing_blocks == (8,)
+
+    ident = provider.identify_ecu(conn)
+    token = expected_confirmation_token(ident.display_id, hashlib.sha256(cal_bytes).hexdigest(), operation="write")
+    write_out = fsm.write_rom(
+        provider,
+        conn,
+        cal_bytes,
+        policy=policy,
+        confirmed=True,
+        confirm_token=token,
+        mode="block",
+    )
+    assert write_out.ok is True, write_out.error or write_out.detail
+    assert write_out.backup_path is not None
+    assert write_out.backup_path.read_bytes() == stock
+    assert bytes(sim.flash) == cal_bytes
+
+    # 3. Direct provider safety: refuses low-ROM block 0..7 and unconfirmed writes
+    assert provider.write_rom(conn, cal_bytes, confirmed=False).ok is False
+    bad_blk = provider.write_blocks(conn, cal_bytes, [0, 8], confirmed=True)
+    assert bad_blk.ok is False
+    assert "low-ROM" in bad_blk.detail
+
+
+def test_flash_state_machine_recovers_ecu_stuck_in_low_rom_bootloader(tmp_path: Path) -> None:
+    stock = build_synthetic_rom(rom_size=0x100000, key32=0xCA908466, part_tag=b"1JK08A00000")
+    sim = HitachiEcuSimulator(stock, part_number=b"1JK08A00000")
+    # Simulate an ECU bricked mid-write (erased [0x8200..end], stuck in low-ROM bootloader!)
+    sim.flash[0x8200:] = b"\xFF" * (len(sim.flash) - 0x8200)
+    sim.power_on_reset()
+    assert sim.in_bootloader is True
+
+    conn = _SimulatorDashboardConnection(sim)
+    conn.open()
+    provider = _fast_provider(mcu="SH7058", qualified=True)
+    ident = provider.identify_ecu(conn)
+    assert ident.in_bootloader is True
+
+    policy = FlashPolicy(
+        read_only=False,
+        dry_run=False,
+        require_checksum=False,
+        require_rom_id_match=False,
+        require_size_match=False,  # rom_size=0 when 0x23 unavailable in low-ROM
+        require_readback_backup=False,
+        verify_after_write=True,
+        backup_dir=tmp_path / "backups",
+    )
+    fsm = FlashStateMachine()
+    token = expected_confirmation_token(ident.display_id, hashlib.sha256(stock).hexdigest(), operation="recovery")
+    rec_out = fsm.recover_ecu(
+        provider,
+        conn,
+        stock,
+        policy=policy,
+        confirmed=True,
+        confirm_token=token,
+    )
+    assert rec_out.ok is True, rec_out.error or rec_out.detail
+    assert sim.in_bootloader is False
+    assert bytes(sim.flash) == stock

@@ -1,5 +1,12 @@
-"""Built-in ECU flasher plugins (Hitachi SH705x nisprog/npkern and generic J2534/UDS)."""
+"""Built-in ECU flasher plugins (Hitachi Native CAN, nisprog/npkern, and generic J2534/UDS)."""
 
+from tools.can_dashboard.plugins.flashers.hitachi_can import (
+    HITACHI_CAN_PLUGIN_ID,
+    HITACHI_CAN_PROVIDER_ID,
+    HitachiCanFlashPlugin,
+    HitachiCanFlashProvider,
+    HitachiCanPluginConfig,
+)
 from tools.can_dashboard.plugins.flashers.nisprog import (
     NISPROG_PLUGIN_ID,
     NISPROG_PROVIDER_ID,
@@ -24,6 +31,11 @@ from tools.can_dashboard.plugins.flashers.uds_flash import (
 )
 
 __all__ = [
+    "HITACHI_CAN_PLUGIN_ID",
+    "HITACHI_CAN_PROVIDER_ID",
+    "HitachiCanFlashPlugin",
+    "HitachiCanFlashProvider",
+    "HitachiCanPluginConfig",
     "NISPROG_PLUGIN_ID",
     "NISPROG_PROVIDER_ID",
     "NisprogConfig",

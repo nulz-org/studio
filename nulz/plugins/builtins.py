@@ -12,6 +12,7 @@ from tools.can_dashboard.plugins.api import (
 )
 from tools.can_dashboard.plugins.dbc_can import DbcCanPlugin
 from tools.can_dashboard.plugins.flashers import (
+    HitachiCanFlashPlugin,
     NisprogFlashPlugin,
     UdsFlashPlugin,
 )
@@ -108,6 +109,7 @@ def create_plugin_host(
     if include_dbc:
         host.register_builtin(DbcCanPlugin())
     if include_flashers:
+        host.register_builtin(HitachiCanFlashPlugin())
         host.register_builtin(NisprogFlashPlugin())
         host.register_builtin(UdsFlashPlugin())
     host.load_core(
@@ -133,6 +135,7 @@ __all__ = [
     "BuiltinCorePlugin",
     "BuiltinVqDefaultsPlugin",
     "DbcCanPlugin",
+    "HitachiCanFlashPlugin",
     "KNOCK_RETARD_THRESHOLD_DEG",
     "NisprogFlashPlugin",
     "UdsFlashPlugin",
