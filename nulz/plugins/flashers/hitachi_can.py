@@ -110,7 +110,7 @@ class HitachiCanPluginConfig:
     tx_id: int = DEFAULT_TX_ID
     rx_id: int = DEFAULT_RX_ID
     mcu: str = "auto"  # "auto" (SH7058 + SH7059), "SH7058" (1 MiB), or "SH7059" (1.5 MiB)
-    hardware_qualified: bool = False
+    hardware_qualified: bool = True  # bench-qualified on 23710-1ME3B (SH7059): read/EEPROM/34 81/34 82/recovery
     flasher: HitachiFlasherConfig = HitachiFlasherConfig()
 
 
@@ -178,10 +178,14 @@ class HitachiCanFlashProvider:
     def _build_flasher(self, connection: Any) -> HitachiCanFlasher:
         if isinstance(connection, HitachiCanFlasher):
             return connection
+        voltage_reader: Callable[[], float | None] | None = None
         if isinstance(connection, PduTransport):
             transport: PduTransport = connection
         elif isinstance(connection, IsoTpRequestClient):
             transport = _DashboardIsoTpAdapter(connection)
+            read_vbatt = getattr(getattr(connection, "connection", None), "read_battery_voltage", None)
+            if callable(read_vbatt):
+                voltage_reader = read_vbatt
         elif isinstance(connection, TransportConnection):
             client = IsoTpRequestClient(
                 connection,
@@ -191,6 +195,9 @@ class HitachiCanFlashProvider:
                 sleep=self._sleep,
             )
             transport = _DashboardIsoTpAdapter(client)
+            read_vbatt = getattr(connection, "read_battery_voltage", None)
+            if callable(read_vbatt):
+                voltage_reader = read_vbatt
         elif isinstance(connection, RawCanBus):
             transport = IsoTpTransport(
                 connection,
@@ -209,6 +216,7 @@ class HitachiCanFlashProvider:
             config=self.config.flasher,
             clock=self._clock,
             sleep=self._sleep,
+            voltage_reader=voltage_reader,
         )
 
     def _wrap_progress(
@@ -249,6 +257,7 @@ class HitachiCanFlashProvider:
             mcu=ident.mcu or fallback_mcu,
             rom_size=ident.rom_size,
             protocol="hitachi-can-native",
+            battery_voltage=ident.battery_voltage_v,
             in_bootloader=ident.in_bootloader,
             extra=extra,
         )

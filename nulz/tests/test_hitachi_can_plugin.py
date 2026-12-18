@@ -103,8 +103,8 @@ def test_builtin_plugin_host_registers_hitachi_can_flasher() -> None:
     assert caps.supports_write is True
     assert caps.supports_block_write is True
     assert caps.supports_recovery is True
-    # Fail-closed default: live write unqualified until explicitly enabled
-    assert caps.write_hardware_qualified is False
+    # Bench-qualified on 23710-1ME3B (SH7059); FlashStateMachine still defaults to read-only policy.
+    assert caps.write_hardware_qualified is True
     assert caps.read_only_default is True
 
 
@@ -368,3 +368,28 @@ def test_write_blocks_rejects_out_of_range_and_empty_images_before_can_io() -> N
     res_empty_v = auto_provider.verify_rom(_NoTouchTransport(), b"")
     assert res_empty_v.ok is False
     assert "empty" in res_empty_v.detail
+
+
+def test_dashboard_plugin_propagates_ecu_battery_voltage_into_preflight() -> None:
+    """identify_ecu() must surface CAN 22 11 03 VBAT so FlashStateMachine enforces min_battery_voltage on PCAN."""
+    stock = build_synthetic_rom(rom_size=0x100000)
+    sim_low = HitachiEcuSimulator(stock, battery_voltage_v=11.20)
+    conn = _SimulatorDashboardConnection(sim_low)
+    conn.open()
+    provider = _fast_provider(mcu="auto", qualified=True)
+
+    ident = provider.identify_ecu(conn)
+    assert ident.battery_voltage == pytest.approx(11.20, abs=0.08)
+
+    fsm = FlashStateMachine()
+    policy = FlashPolicy(
+        read_only=False,
+        dry_run=True,
+        require_checksum=False,
+        require_rom_id_match=False,
+        min_battery_voltage=11.8,
+    )
+    out = fsm.write_rom(provider, conn, stock, policy=policy, confirmed=True)
+    assert out.ok is False
+    assert out.preflight is not None
+    assert any(c.code == "battery_voltage" and not c.passed for c in out.preflight.checks)
