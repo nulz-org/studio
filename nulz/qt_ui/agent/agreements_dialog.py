@@ -6,6 +6,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
+    QDialogButtonBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -106,16 +107,13 @@ class AgreementsDialog(QDialog):
         self.active_check.setChecked(True)
         right_lay.addWidget(self.active_check)
 
-        right_btns = QHBoxLayout()
-        right_btns.setSpacing(6)
-        self.save_btn = QPushButton("Save", right)
+        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, right)
+        self.save_btn = box.addButton("Save", QDialogButtonBox.ButtonRole.AcceptRole)
         self.save_btn.clicked.connect(self._on_save)
-        right_btns.addWidget(self.save_btn)
-        right_btns.addStretch(1)
-        self.close_btn = QPushButton("Close", right)
-        self.close_btn.clicked.connect(self.accept)
-        right_btns.addWidget(self.close_btn)
-        right_lay.addLayout(right_btns)
+        self.close_btn = box.button(QDialogButtonBox.StandardButton.Close)
+        assert self.close_btn is not None
+        box.rejected.connect(self.accept)
+        right_lay.addWidget(box)
 
         splitter.setSizes([240, 360])
         self._reload_list()

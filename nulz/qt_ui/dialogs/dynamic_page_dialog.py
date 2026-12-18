@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -189,19 +190,18 @@ class DynamicPageDialog(QDialog):
         self.status_label.setProperty("role", "muted")
         root.addWidget(self.status_label)
 
-        footer = QHBoxLayout()
-        self.clear_ecu_btn = QPushButton("Clear ECU Watch (OFF)")
+        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
+        self.clear_ecu_btn = box.addButton(
+            "Clear ECU Watch (OFF)", QDialogButtonBox.ButtonRole.ResetRole
+        )
         self.clear_ecu_btn.clicked.connect(self._on_clear_ecu_watch)
-        footer.addWidget(self.clear_ecu_btn)
-        footer.addStretch(1)
-        self.apply_btn = QPushButton("Apply Watch to ECU")
-        self.apply_btn.setProperty("accent", "true")
+        self.apply_btn = box.addButton(
+            "Apply Watch to ECU", QDialogButtonBox.ButtonRole.ApplyRole
+        )
+        self.apply_btn.setDefault(True)
         self.apply_btn.clicked.connect(self._on_apply_watch)
-        footer.addWidget(self.apply_btn)
-        close_btn = QPushButton("Close")
-        close_btn.clicked.connect(self.accept)
-        footer.addWidget(close_btn)
-        root.addLayout(footer)
+        box.rejected.connect(self.accept)
+        root.addWidget(box)
 
         self._rebuild_catalog_list()
         self._rebuild_selected_list()

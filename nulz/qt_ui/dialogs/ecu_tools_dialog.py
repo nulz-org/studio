@@ -32,6 +32,7 @@ from tools.can_dashboard.diagnostics import (
     SsmLtvProfile,
 )
 from tools.can_dashboard.protocols.base import ProtocolSession
+from tools.can_dashboard.qt_ui.theme import configure_form_layout
 
 
 class EcuToolsDialog(QDialog):
@@ -77,7 +78,7 @@ class EcuToolsDialog(QDialog):
 
         # ECU Identity summary
         id_box = QGroupBox("ECU Identification", self)
-        id_form = QFormLayout(id_box)
+        id_form = configure_form_layout(QFormLayout(id_box), spacing=6)
         self.vin_label = QLabel("--", self)
         self.cal_label = QLabel("--", self)
         self.ecu_id_label = QLabel("--", self)

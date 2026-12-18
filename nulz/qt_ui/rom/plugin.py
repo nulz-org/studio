@@ -6,8 +6,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Sequence
 import uuid
 
-from PySide6.QtCore import QSize
-from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox, QPushButton
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox, QPushButton, QToolButton
 
 from tools.can_dashboard import settings as dashboard_settings
 from tools.can_dashboard.extensions import (
@@ -102,13 +102,12 @@ ROM_WIDGET_SPECS: tuple[WidgetTypeSpec, ...] = (
 ROM_DOCK_SPEC = DockSpec(
     dock_id=ROM_DOCK_ID,
     title="ROM Calibration",
-    side="right",
+    side="left",
     default_width=264,
     min_width=190,
     max_width=580,
     shortcut="Alt+M",
-    exclusive_group="right_dock",
-    order=20,
+    order=10,
 )
 
 
@@ -157,22 +156,25 @@ class RomWorkbenchPlugin:
             ROM_TABLE_MIME_TYPE, self._on_table_dropped
         )
 
-        # Add compact ROM status pill to the top bar (matches prototype .rom-bar-pill).
-        self.status_pill = QPushButton("ROM: None", window)
+        # Add uniform native raised QToolButton for ROM status in the Extensions toolbar.
+        self.status_pill = QToolButton(window)
         self.status_pill.setObjectName("RomPillBtn")
-        self.status_pill.setFixedHeight(20)
+        self.status_pill.setAutoRaise(False)
+        self.status_pill.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.status_pill.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.status_pill.setText("ROM: None")
         self.status_pill.setToolTip("ROM session status (click for ROM Info or Open ROM)")
         self.status_pill.clicked.connect(self._on_pill_clicked)
         window.add_topbar_extension_widget(self.status_pill)
 
-        # Add ROM Calibration Tree toggle button next to Channels in the tab bar (matches prototype #romToggle).
+        # Keep rom_toggle_btn off the tab strip now that PySide6-QtAds provides the side Auto-Hide tab.
         self.rom_toggle_btn = QPushButton("ROM", window.tab_bar)
         self.rom_toggle_btn.setObjectName("DockToolBtn")
         self.rom_toggle_btn.setIconSize(QSize(14, 14))
         self.rom_toggle_btn.setFixedHeight(24)
         self.rom_toggle_btn.setToolTip("ROM Calibration Tree (Alt+M)")
         self.rom_toggle_btn.clicked.connect(self.toggle_tree_dock)
-        window.add_tabbar_tool_button(self.rom_toggle_btn, prepend=True)
+        self.rom_toggle_btn.hide()
 
         # Register top-level ROM menu contribution and dynamic state sync.
         window.menu_registry.register(self._build_menu_contribution())
@@ -1345,7 +1347,9 @@ class RomWorkbenchPlugin:
             updates: dict[str, Any] = {}
             if reloaded.presets and reloaded.presets != cur.presets:
                 updates["presets"] = reloaded.presets
-            if cur.workspace is None and reloaded.workspace is not None:
+            if reloaded.workspace is not None and (
+                cur.workspace is None or reloaded.workspace != cur.workspace
+            ):
                 updates["workspace"] = reloaded.workspace
                 self.window._workspace = reloaded.workspace
             if updates:
@@ -1360,6 +1364,10 @@ class RomWorkbenchPlugin:
                 self.window._workspace = ws
                 self.window._sync_workspace_ui()
                 self.window.reset_clean_session_baseline(ws)
+                return
+        # Always sync once after registering ROM widget factories so any saved ROM cards
+        # rendered as PlaceholderWidgetCard during DashboardMainWindow.__init__ are upgraded.
+        self.window._sync_workspace_ui()
 
     def _autobind_rom_placeholders(self) -> None:
         if self.session is None:
@@ -1662,17 +1670,19 @@ class RomWorkbenchPlugin:
         t = self.window.theme
         rom_open = self.window.dock_host.is_dock_visible(ROM_DOCK_ID)
         ico_s = scaled_px(14)
-        self.status_pill.setFixedHeight(scaled_px(20))
-        self.status_pill.setMaximumWidth(scaled_px(240))
+        self.status_pill.setMaximumWidth(scaled_px(260))
         self.rom_toggle_btn.setFixedHeight(scaled_px(24))
         self.rom_toggle_btn.setIconSize(QSize(ico_s, ico_s))
-        self.rom_toggle_btn.setIcon(render_icon("chip", t.cyan if rom_open else t.soft, ico_s))
+        rom_icon = render_icon("chip", t.text if rom_open else t.soft, ico_s)
+        self.rom_toggle_btn.setIcon(rom_icon)
+        self.window.dock_host.set_dock_icon(ROM_DOCK_ID, rom_icon)
         self.rom_toggle_btn.setProperty("active", "true" if rom_open else "false")
         self.rom_toggle_btn.style().unpolish(self.rom_toggle_btn)
         self.rom_toggle_btn.style().polish(self.rom_toggle_btn)
 
         if self.session is None:
             self.rom_toggle_btn.setText("ROM")
+            self.window.dock_host.set_dock_title(ROM_DOCK_ID, "ROM")
             self.status_pill.setText("ROM: None")
             self.status_pill.setToolTip("No ROM image loaded (click to open ROM)")
             self.status_pill.setStyleSheet("")
@@ -1685,9 +1695,9 @@ class RomWorkbenchPlugin:
         mod_bytes = self.session.modified_byte_count()
         has_mods = mod_n > 0 or mod_bytes > 0
         open_n = len(self.session_manager)
-        self.rom_toggle_btn.setText(
-            f"ROM *{mod_n}" if mod_n > 0 else ("ROM *" if mod_bytes > 0 else "ROM")
-        )
+        dock_label = f"ROM *{mod_n}" if mod_n > 0 else ("ROM *" if mod_bytes > 0 else "ROM")
+        self.rom_toggle_btn.setText(dock_label)
+        self.window.dock_host.set_dock_title(ROM_DOCK_ID, dock_label)
         parts = [f"ROM {rid}"]
         if open_n > 1:
             parts.append(f"[{open_n}]")
@@ -1717,12 +1727,7 @@ class RomWorkbenchPlugin:
             )
             tip_lines.append(f"Compare: {cmp_lbl}")
         self.status_pill.setToolTip("\n".join(tip_lines))
-        accent = t.amber if (self.session.warnings or has_mods) else t.text
-        border = t.amber if (self.session.warnings or has_mods) else t.line
-        self.status_pill.setStyleSheet(
-            f"color: {accent}; border: 1px solid {border}; border-radius: 2px; "
-            f"padding: 0 7px; font-size: {scaled_px(10)}px;"
-        )
+        self.status_pill.setStyleSheet("")
         self.window._sync_menu_states(force=True)
 
 

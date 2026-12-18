@@ -8,6 +8,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QFormLayout,
     QGridLayout,
     QHBoxLayout,
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
 
 from tools.can_dashboard.channels import ChannelCatalog, sanitize_alias
 from tools.can_dashboard.controller import DashboardController
+from tools.can_dashboard.qt_ui.theme import MONO_CSS, configure_form_layout
 from tools.can_dashboard.virtuals import (
     VirtualEngine,
     VirtualParam,
@@ -66,19 +68,27 @@ class VirtualsDialog(QDialog):
         self.result_virtuals: tuple[VirtualParam, ...] | None = None
 
         root = QVBoxLayout(self)
-        root.setSpacing(8)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(10)
 
-        splitter = QSplitter(self)
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(14)
         # Left pane: list + CRUD buttons
-        left = QWidget(splitter)
+        left = QWidget(self)
+        left.setFixedWidth(250)
         lbox = QVBoxLayout(left)
-        lbox.setContentsMargins(0, 0, 4, 0)
-        lbox.addWidget(QLabel("Virtual Parameters"))
+        lbox.setContentsMargins(0, 0, 0, 0)
+        lbox.setSpacing(8)
+        left_hdr = QLabel("Virtual Parameters", left)
+        left_hdr.setStyleSheet("font-size: 13px; font-weight: 600;")
+        lbox.addWidget(left_hdr)
         self.list_widget = QListWidget(left)
         self.list_widget.currentRowChanged.connect(self._on_select_row)
         lbox.addWidget(self.list_widget, 1)
 
         lbtns = QHBoxLayout()
+        lbtns.setSpacing(6)
         self.add_btn = QPushButton("Add")
         self.add_btn.clicked.connect(self._add_param)
         self.dup_btn = QPushButton("Duplicate")
@@ -91,28 +101,34 @@ class VirtualsDialog(QDialog):
         lbox.addLayout(lbtns)
 
         # Right pane: form + operator chips + alias picker + live preview
-        right = QWidget(splitter)
+        right = QWidget(self)
         rbox = QVBoxLayout(right)
-        rbox.setContentsMargins(6, 0, 0, 0)
-        rbox.setSpacing(6)
+        rbox.setContentsMargins(0, 0, 0, 0)
+        rbox.setSpacing(8)
 
-        form = QFormLayout()
+        right_hdr = QLabel("Parameter Details", right)
+        right_hdr.setStyleSheet("font-size: 13px; font-weight: 600;")
+        rbox.addWidget(right_hdr)
+
+        form = configure_form_layout(QFormLayout(), spacing=8)
         self.name_edit = QLineEdit()
         self.alias_edit = QLineEdit()
         self.unit_edit = QLineEdit()
         self.digits_spin = QSpinBox()
         self.digits_spin.setRange(0, 6)
+        self.digits_spin.setMaximumWidth(96)
         self.desc_edit = QLineEdit()
-        form.addRow("Name", self.name_edit)
-        form.addRow("Alias (fx:<alias>)", self.alias_edit)
-        form.addRow("Unit", self.unit_edit)
-        form.addRow("Digits", self.digits_spin)
-        form.addRow("Description", self.desc_edit)
+        form.addRow("Name:", self.name_edit)
+        form.addRow("Alias (fx:<alias>):", self.alias_edit)
+        form.addRow("Unit:", self.unit_edit)
+        form.addRow("Digits:", self.digits_spin)
+        form.addRow("Description:", self.desc_edit)
         rbox.addLayout(form)
 
         # Channel alias insert picker
         insert_row = QHBoxLayout()
-        insert_row.addWidget(QLabel("Insert channel"))
+        insert_row.setSpacing(8)
+        insert_row.addWidget(QLabel("Insert channel:"))
         self.channel_picker = QComboBox()
         for spec in base_catalog:
             if spec.numeric:
@@ -125,20 +141,21 @@ class VirtualsDialog(QDialog):
 
         # Operator / template chips arranged in 2 neat rows so labels never clip.
         chips_grid = QGridLayout()
-        chips_grid.setContentsMargins(0, 0, 0, 0)
-        chips_grid.setHorizontalSpacing(4)
-        chips_grid.setVerticalSpacing(4)
+        chips_grid.setContentsMargins(0, 2, 0, 2)
+        chips_grid.setHorizontalSpacing(6)
+        chips_grid.setVerticalSpacing(6)
         per_row = 5
         for idx, (caption, snippet) in enumerate(OPERATOR_CHIPS):
             chip = QPushButton(caption)
+            chip.setObjectName("VirtualChipBtn")
             chip.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-            chip.setFixedHeight(22)
-            chip.setStyleSheet("padding: 1px 6px; font-size: 11px;")
             chip.clicked.connect(lambda _c=False, sn=snippet: self._insert_snippet(sn))
             chips_grid.addWidget(chip, idx // per_row, idx % per_row)
         rbox.addLayout(chips_grid)
 
-        rbox.addWidget(QLabel("Formula"))
+        formula_hdr = QLabel("Formula")
+        formula_hdr.setStyleSheet("font-weight: 600;")
+        rbox.addWidget(formula_hdr)
         fn_hint = QLabel(
             "Functions: abs, min, max, avg, clamp, sqrt, pow, round, if, and, or, not"
         )
@@ -146,7 +163,8 @@ class VirtualsDialog(QDialog):
         rbox.addWidget(fn_hint)
         self.formula_edit = QTextEdit()
         self.formula_edit.setTabChangesFocus(True)
-        self.formula_edit.setMaximumHeight(90)
+        self.formula_edit.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 12px;")
+        self.formula_edit.setMaximumHeight(92)
         self.formula_edit.setPlaceholderText("e.g. (mafb1 + mafb2) / 2")
         rbox.addWidget(self.formula_edit)
 
@@ -160,21 +178,16 @@ class VirtualsDialog(QDialog):
         rbox.addWidget(self.preview_label)
         rbox.addStretch(1)
 
-        splitter.addWidget(left)
-        splitter.addWidget(right)
-        splitter.setSizes([250, 490])
-        root.addWidget(splitter, 1)
+        body.addWidget(left)
+        body.addWidget(right, 1)
+        root.addLayout(body, 1)
 
-        footer = QHBoxLayout()
-        footer.addStretch(1)
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.clicked.connect(self.reject)
-        self.save_btn = QPushButton("Save && Apply")
-        self.save_btn.setProperty("accent", "true")
+        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel, self)
+        self.save_btn = box.addButton("Save && Apply", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.save_btn.setDefault(True)
         self.save_btn.clicked.connect(self._on_save)
-        footer.addWidget(cancel_btn)
-        footer.addWidget(self.save_btn)
-        root.addLayout(footer)
+        box.rejected.connect(self.reject)
+        root.addWidget(box)
 
         for widget in (self.name_edit, self.alias_edit, self.unit_edit, self.desc_edit):
             widget.textChanged.connect(self._on_form_edited)

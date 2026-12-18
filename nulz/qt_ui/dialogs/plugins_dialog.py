@@ -9,6 +9,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -137,13 +138,12 @@ class PluginManagerDialog(QDialog):
         self.remove_btn = QPushButton("Remove")
         self.remove_btn.clicked.connect(self._on_remove_selected)
         actions.addWidget(self.remove_btn)
-
         actions.addStretch(1)
-        close_btn = QPushButton("Close")
-        close_btn.setProperty("accent", "true")
-        close_btn.clicked.connect(self.accept)
-        actions.addWidget(close_btn)
         root.addLayout(actions)
+
+        close_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
+        close_box.rejected.connect(self.accept)
+        root.addWidget(close_box)
 
         self.refresh()
 

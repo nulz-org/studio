@@ -6,6 +6,7 @@ from pathlib import Path
 
 from PySide6.QtWidgets import (
     QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
@@ -97,17 +98,12 @@ class ExportLoopDialog(QDialog):
         self.error_label.hide()
         root.addWidget(self.error_label)
 
-        footer = QHBoxLayout()
-        footer.addStretch(1)
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.clicked.connect(self.reject)
-        self.export_btn = QPushButton("Export")
-        self.export_btn.setProperty("accent", "true")
+        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel, self)
+        self.export_btn = box.addButton("Export", QDialogButtonBox.ButtonRole.AcceptRole)
         self.export_btn.setDefault(True)
         self.export_btn.clicked.connect(self._export)
-        footer.addWidget(cancel_btn)
-        footer.addWidget(self.export_btn)
-        root.addLayout(footer)
+        box.rejected.connect(self.reject)
+        root.addWidget(box)
 
         self._update_default_path()
 

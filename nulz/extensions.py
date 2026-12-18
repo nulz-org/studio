@@ -388,13 +388,12 @@ BUILTIN_DOCK_SPECS: tuple[DockSpec, ...] = (
     DockSpec(
         dock_id="channels",
         title="Channels",
-        side="right",
+        side="left",
         default_width=244,
         min_width=180,
         max_width=580,
         shortcut="Alt+C",
-        exclusive_group="right_dock",
-        order=10,
+        order=20,
     ),
 )
 

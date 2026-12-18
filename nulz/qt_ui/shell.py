@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import html
 import json
@@ -13,7 +14,7 @@ import time
 from typing import Callable
 import uuid
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QByteArray, QEvent, QObject, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -27,6 +28,8 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
+    QToolBar,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -94,6 +97,7 @@ from tools.can_dashboard.qt_ui.theme import (
     ThemeTokens,
     apply_theme,
     current_ui_scale,
+    ensure_fusion_style,
     scaled_px,
     theme_tokens,
 )
@@ -151,6 +155,7 @@ class DashboardMainWindow(QMainWindow):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        ensure_fusion_style()
         self.plan = plan
         self.closed = False
         self._transport_provider: str = "python-can"
@@ -290,6 +295,12 @@ class DashboardMainWindow(QMainWindow):
         self._extension_menus: list[QMenu] = []
         self._theme_listeners: list[Callable[[ThemeTokens], None]] = []
         self._chrome_sync_listeners: list[Callable[[ViewSnapshot, ThemeTokens], None]] = []
+        self._status_bar_contributors: list[
+            Callable[[ViewSnapshot, ThemeTokens], list[tuple[str, str]]]
+        ] = []
+        self._protocol_info_contributors: list[
+            Callable[[], tuple[list[tuple[str, str]], str]]
+        ] = []
         self._shutdown_listeners: list[Callable[[], None]] = []
         self._close_guards: list[Callable[[], bool]] = []
         self._menu_state_listeners: list[Callable[[dict[str, QAction]], None]] = []
@@ -390,85 +401,141 @@ class DashboardMainWindow(QMainWindow):
         self._dividers.append(div)
         return div
 
+    def _init_shared_actions(self) -> None:
+        """Create window-owned QActions shared between QMenuBar and the main QToolBar."""
+        def _mk(
+            text: str,
+            icon_text: str,
+            tooltip: str,
+            slot: Callable[[], None],
+            *,
+            shortcut: str | None = None,
+            checkable: bool = False,
+        ) -> QAction:
+            act = QAction(text, self)
+            act.setIconText(icon_text)
+            act.setToolTip(tooltip)
+            act.setCheckable(checkable)
+            if shortcut:
+                act.setShortcut(QKeySequence(shortcut))
+            act.triggered.connect(lambda _checked=False: slot())
+            return act
+
+        self.act_connect = _mk(
+            "Connect",
+            "Connect",
+            "Connect / Disconnect (F5)",
+            self.toggle_connect,
+            shortcut="F5",
+        )
+        self.act_stream = _mk(
+            "Start Stream",
+            "Stream",
+            "Start / Stop Stream (F6)",
+            self.toggle_stream,
+            shortcut="F6",
+        )
+        self.act_record = _mk(
+            "Start Recording",
+            "Record",
+            "Start / Stop Recording (F9)",
+            self.toggle_record,
+            shortcut="F9",
+        )
+        self.act_mark = _mk(
+            "Set Manual Marker (M)",
+            "Mark",
+            "Set Manual Marker (M)",
+            self.mark_now,
+        )
+        self.act_replay = _mk(
+            "Toggle Replay Bar",
+            "Replay",
+            "Show / Hide Replay Bar (Alt+R)",
+            self.toggle_replay_mode,
+            shortcut="Alt+R",
+            checkable=True,
+        )
+        self.act_settings = _mk(
+            "Settings...",
+            "Settings",
+            "Settings (Ctrl+,)",
+            self.open_settings_dialog,
+        )
+
     def _build_ui(self) -> None:
         self._dividers: list[QFrame] = []
-        central = QWidget(self)
-        self.setCentralWidget(central)
-        main_layout = QVBoxLayout(central)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
+        self._topbar_widget_actions: dict[QWidget, QAction] = {}
+        self._topbar_widget_owners: dict[QWidget, QToolBar] = {}
+        self._plugin_toolbars: dict[str, QToolBar] = {}
+        self._replay_bar_open: bool = False
+        self._init_shared_actions()
+        self.act_stream.setVisible(False)
 
-        # Compact 30px prototype top bar.
-        self.top_bar = QFrame(self)
-        self.top_bar.setObjectName("TopBar")
-        self.top_bar.setFixedHeight(30)
-        self.top_bar.setMinimumWidth(240)
-        top = QHBoxLayout(self.top_bar)
-        top.setContentsMargins(10, 2, 10, 2)
-        top.setSpacing(4)
+        # Native core QToolBar backed by shared QActions rendered as raised Fusion QToolButtons.
+        self.top_bar = QToolBar("Main Toolbar", self)
+        self.top_bar.setObjectName("MainToolBar")
+        self.top_bar.setMovable(True)
+        self.top_bar.setFloatable(True)
+        self.top_bar.setIconSize(QSize(14, 14))
+        self.top_bar.setContentsMargins(0, 0, 0, 0)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.top_bar)
 
-        self.connect_btn = self._icon_button("Connect / Disconnect (F5)", self.toggle_connect)
-        self.stream_btn = self._icon_button("Start / Stop Stream (F6)", self.toggle_stream)
-        self.rec_btn = self._icon_button("Start / Stop Recording (F9)", self.toggle_record)
-        self.mark_btn = self._icon_button("Set Manual Marker (M)", self.mark_now)
-        self.replay_btn = self._icon_button("Switch Replay / Live (Alt+R)", self.toggle_replay_mode)
-        self.settings_btn = self._icon_button("Settings (Ctrl+,)", self.open_settings_dialog)
+        self.connect_btn = self.add_toolbar_action_button(self.top_bar, self.act_connect)
+        self.stream_btn = None
+        self.rec_btn = self.add_toolbar_action_button(self.top_bar, self.act_record)
+        self.mark_btn = self.add_toolbar_action_button(self.top_bar, self.act_mark)
+        self.replay_btn = self.add_toolbar_action_button(self.top_bar, self.act_replay)
+        self.top_bar.addSeparator()
+        self.settings_btn = self.add_toolbar_action_button(self.top_bar, self.act_settings)
 
-        for btn in (
-            self.connect_btn,
-            self.stream_btn,
-            self.rec_btn,
-            self.mark_btn,
-            self.replay_btn,
-            self.settings_btn,
-        ):
-            top.addWidget(btn)
-
-        top.addSpacing(6)
-        top.addWidget(self._make_vdivider())
-        top.addSpacing(6)
-
-        self.source_badge = QLabel("\u25cf DISCONNECTED")
+        # Off-toolbar labels kept updated for status queries; live state lives in QStatusBar.
+        self.source_badge = QLabel("\u25cf DISCONNECTED", self)
         self.source_badge.setTextFormat(Qt.TextFormat.RichText)
-        top.addWidget(self.source_badge)
+        self.source_badge.hide()
 
-        top.addStretch(1)
-
-        self.schema_warn_badge = QLabel("SCHEMA MISMATCH")
+        self.schema_warn_badge = QLabel("SCHEMA MISMATCH", self)
         self.schema_warn_badge.setTextFormat(Qt.TextFormat.RichText)
         self.schema_warn_badge.hide()
-        top.addWidget(self.schema_warn_badge)
 
-        self._top_bar_layout = top
-        self._topbar_ext_anchor_index = top.count() - 1
-
-        self.brand_label = QLabel("")
-        self.brand_label.setMaximumWidth(scaled_px(180))
-        self.brand_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
-        self.brand_label.hide()
-        top.addWidget(self.brand_label)
-
-        self.trc_badge = QLabel("TRC")
+        self.trc_badge = QLabel("TRC", self)
         self.trc_badge.hide()
-        top.addWidget(self.trc_badge)
 
+        # Recording timer mounted inside QStatusBar (ProtocolFooter) while recording is active.
         self._clock_group = QWidget(self)
         clock_lay = QHBoxLayout(self._clock_group)
-        clock_lay.setContentsMargins(4, 0, 0, 0)
-        clock_lay.setSpacing(3)
+        clock_lay.setContentsMargins(4, 0, 4, 0)
+        clock_lay.setSpacing(4)
         self.clock_icon_label = QLabel(self._clock_group)
-        self.clock_icon_label.setFixedSize(13, 13)
+        self.clock_icon_label.setFixedSize(10, 10)
         clock_lay.addWidget(self.clock_icon_label)
         self.clock_title_label = QLabel("REC", self._clock_group)
         clock_lay.addWidget(self.clock_title_label)
         self.clock_label = QLabel("00:00", self._clock_group)
         clock_lay.addWidget(self.clock_label)
         self._clock_group.hide()
-        top.addWidget(self._clock_group)
-        main_layout.addWidget(self.top_bar)
 
-        # Replay transport bar (hidden in live mode).
+        # Secondary movable toolbar on the same top row for extension status controls.
+        self.ext_bar = QToolBar("Extensions", self)
+        self.ext_bar.setObjectName("ExtensionsToolBar")
+        self.ext_bar.setProperty("plugin_toolbar", "true")
+        self.ext_bar.setMovable(True)
+        self.ext_bar.setFloatable(True)
+        self.ext_bar.setIconSize(QSize(14, 14))
+        self.ext_bar.setContentsMargins(0, 0, 0, 0)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.ext_bar)
+
+        # Off-toolbar ROM model/MCU metadata label (kept hidden; ROM pill and ROM Info cover this).
+        self.brand_label = QLabel("", self)
+        self.brand_label.hide()
+        self._topbar_ext_anchor_action = None
+        self.ext_bar.hide()
+
+        self._apply_toolbar_button_style(self.controller.settings.toolbar_button_style)
+
+        # Native bottom QToolBar for Replay transport (toggled by the Replay button or file open).
         self.replay_bar = ReplayTransportBar(self)
+        self.addToolBar(Qt.ToolBarArea.BottomToolBarArea, self.replay_bar)
         self.replay_bar.hide()
         self.replay_bar.play_toggled.connect(self.controller.toggle_play)
         self.replay_bar.loop_toggled.connect(self.controller.toggle_loop)
@@ -480,23 +547,35 @@ class DashboardMainWindow(QMainWindow):
         self.replay_bar.export_clicked.connect(self.open_export_loop_dialog)
         self.replay_bar.open_file_clicked.connect(self.open_replay_file_dialog)
         self.replay_bar.cancel_load_clicked.connect(self.controller.cancel_replay_load)
-        main_layout.addWidget(self.replay_bar)
 
-        # Signal-nav tab strip spans full width above the left docks + grid (matches prototype).
-        self.tab_bar = WorkspaceTabBar(self)
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        main_layout = QVBoxLayout(central)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
+
+        # Central container inside PySide6-QtAds: workspace tab bar directly above the grid canvas.
+        workspace_host = QWidget(self)
+        ws_layout = QVBoxLayout(workspace_host)
+        ws_layout.setContentsMargins(0, 0, 0, 0)
+        ws_layout.setSpacing(0)
+
+        self.tab_bar = WorkspaceTabBar(workspace_host)
+        # Keep channels_btn off the tab strip now that PySide6-QtAds provides the side Auto-Hide tab.
         self.channels_btn = QPushButton("Channels", self.tab_bar)
         self.channels_btn.setObjectName("DockToolBtn")
         self.channels_btn.setIconSize(QSize(14, 14))
         self.channels_btn.setFixedHeight(24)
         self.channels_btn.setToolTip("Toggle Channel Catalog (Ctrl+K)")
         self.channels_btn.clicked.connect(self.toggle_channel_catalog)
-        self.tab_bar.add_tool_button(self.channels_btn)
-        main_layout.addWidget(self.tab_bar)
+        self.channels_btn.hide()
+        ws_layout.addWidget(self.tab_bar)
 
-        # Center workspace area + extensible DockHost.
+        # Center workspace area + extensible PySide6-QtAds DockHost.
         self.workspace_area = WorkspaceArea(
-            self.factory_registry, self, tab_bar=self.tab_bar
+            self.factory_registry, workspace_host, tab_bar=self.tab_bar
         )
+        ws_layout.addWidget(self.workspace_area, 1)
         self.workspace_area.load_preset_requested.connect(self.open_presets_dialog)
         self.workspace_area.new_tab_requested.connect(self.new_tab)
         self.workspace_area.add_widget_requested.connect(lambda: self.open_widget_editor(None))
@@ -533,12 +612,14 @@ class DashboardMainWindow(QMainWindow):
         self._last_scroll_refresh_mono: float = 0.0
 
         self.dock_host = DockHost(
-            self.workspace_area,
+            workspace_host,
             registry=self.dock_registry,
             initial_widths=self.controller.settings.dock_widths,
+            hover_open=bool(self.controller.settings.dock_hover_open),
             parent=self,
         )
         self.dock_host.dock_width_changed.connect(self._on_dock_width_changed)
+        self.dock_host.dock_visibility_changed.connect(self._on_dock_visibility_changed)
 
         self.channel_dock = ChannelCatalogDock(self)
         self.channel_dock.channel_add_requested.connect(self.add_channel_widget)
@@ -548,23 +629,27 @@ class DashboardMainWindow(QMainWindow):
         self.dock_host.register_dock_widget("channels", self.channel_dock, visible=False)
         main_layout.addWidget(self.dock_host, 1)
 
-        # Protocol footer.
+        # Native QStatusBar protocol footer.
         self.footer = ProtocolFooter(self)
         self.footer.info_requested.connect(self.open_protocol_info_dialog)
-        main_layout.addWidget(self.footer)
+        self.footer.add_recording_widget(self._clock_group)
+        self.setStatusBar(self.footer)
 
         # Toast stack overlay.
         self.toasts = ToastStack(self)
 
-        # Optional live FPS + frametime sparkline HUD docked in the tab bar so it
-        # never overlaps QScrollArea and never disables backing-store scroll-blit.
-        self.fps_overlay = FpsOverlay(self.tab_bar, inline=True)
-        self.tab_bar.add_hud_widget(self.fps_overlay)
+        # Optional live FPS + frametime sparkline HUD docked in the QStatusBar footer so it
+        # never clutters the tab strip and never overlaps QScrollArea.
+        self.fps_overlay = FpsOverlay(self.footer, inline=True)
+        self.footer.add_fps_widget(self.fps_overlay)
         if self.controller.settings.show_fps_overlay:
             self.fps_overlay.show()
         else:
             self.fps_overlay.hide()
         self.workspace_area.installEventFilter(self)
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.save_window_layout)
 
     def _icon_button(self, tooltip: str, slot: Callable[[], None]) -> QToolButton:
         btn = QToolButton(self)
@@ -574,6 +659,94 @@ class DashboardMainWindow(QMainWindow):
         btn.setToolTip(tooltip)
         btn.clicked.connect(slot)
         return btn
+
+    def _on_dock_visibility_changed(self, _dock_id: str, _visible: bool) -> None:
+        if not self.closed:
+            self._refresh_top_icons()
+            self._sync_menu_states(force=True)
+
+    def toggle_dock_hover_open(self) -> None:
+        """Toggle Visual Studio style Auto-Hide open-on-hover and persist it."""
+        new_val = not bool(self.controller.settings.dock_hover_open)
+        self.dock_host.set_hover_open(new_val)
+        self.controller.store_settings(dock_hover_open=new_val)
+        self._sync_menu_states(force=True)
+
+    def reset_dock_layout(self) -> None:
+        """Reset side panels, toolbars, and window state to their default positions."""
+        self.dock_host.reset_layout()
+        self.controller.store_settings(
+            dock_layout_state="",
+            window_state="",
+            window_geometry="",
+        )
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.top_bar)
+        self.top_bar.show()
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.ext_bar)
+        self._sync_ext_toolbar_visibility()
+        for tb in self._plugin_toolbars.values():
+            self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
+            tb.show()
+        self.addToolBar(Qt.ToolBarArea.BottomToolBarArea, self.replay_bar)
+        self._refresh_top_icons(force=True)
+        self._sync_menu_states(force=True)
+        self.toasts.push("Reset panel and toolbar layout to defaults")
+
+    def save_window_layout(self) -> None:
+        """Persist window geometry, QToolBar positions, and PySide6-QtAds dock layout."""
+        if getattr(self.plan, "smoke_test", False):
+            return
+        updates: dict[str, str] = {}
+        if hasattr(self, "dock_host"):
+            try:
+                layout_blob = self.dock_host.save_layout_state()
+                if layout_blob and layout_blob != self.controller.settings.dock_layout_state:
+                    updates["dock_layout_state"] = layout_blob
+            except Exception:
+                pass
+        try:
+            state_raw = bytes(self.saveState())
+            state_b64 = base64.b64encode(state_raw).decode("ascii") if state_raw else ""
+            if state_b64 and state_b64 != self.controller.settings.window_state:
+                updates["window_state"] = state_b64
+        except Exception:
+            pass
+        try:
+            geom_raw = bytes(self.saveGeometry())
+            geom_b64 = base64.b64encode(geom_raw).decode("ascii") if geom_raw else ""
+            if geom_b64 and geom_b64 != self.controller.settings.window_geometry:
+                updates["window_geometry"] = geom_b64
+        except Exception:
+            pass
+        if updates:
+            try:
+                self.controller.store_settings(**updates)
+                self.controller.flush_settings()
+            except Exception:
+                pass
+
+    def restore_saved_dock_layout(self) -> None:
+        """Restore persisted window geometry, QToolBar state, and PySide6-QtAds layout."""
+        geom_b64 = (self.controller.settings.window_geometry or "").strip()
+        if geom_b64:
+            try:
+                self.restoreGeometry(QByteArray(base64.b64decode(geom_b64.encode("ascii"))))
+            except Exception:
+                pass
+        state_b64 = (self.controller.settings.window_state or "").strip()
+        if state_b64:
+            try:
+                self.restoreState(QByteArray(base64.b64decode(state_b64.encode("ascii"))))
+            except Exception:
+                pass
+            if self.controller.player is None and not self._replay_bar_open:
+                self.replay_bar.hide()
+            self._sync_ext_toolbar_visibility()
+        saved = self.controller.settings.dock_layout_state
+        if saved:
+            self.dock_host.restore_layout_state(saved)
+        self._refresh_top_icons(force=True)
+        self._sync_menu_states(force=True)
 
     def _hide_channel_catalog(self) -> None:
         self.dock_host.set_dock_visible("channels", False)
@@ -738,20 +911,140 @@ class DashboardMainWindow(QMainWindow):
         if not self._focus_in_text_input() and self.controller.player is not None:
             self.controller.toggle_loop_out()
 
-    def add_topbar_extension_widget(self, widget: QWidget) -> None:
-        """Insert an extension status widget into the top bar before the right-hand spacer."""
-        self._top_bar_layout.insertWidget(self._topbar_ext_anchor_index, widget)
-        self._topbar_ext_anchor_index += 1
+    def add_toolbar_action_button(
+        self, toolbar: QToolBar, action: QAction
+    ) -> QToolButton | None:
+        """Mount ``action`` inside ``toolbar`` as a native raised QToolButton."""
+        if action not in toolbar.actions():
+            toolbar.addAction(action)
+        btn = toolbar.widgetForAction(action)
+        if isinstance(btn, QToolButton):
+            btn.setAutoRaise(False)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            return btn
+        return None
+
+    def ensure_plugin_toolbar(self, toolbar_id: str, title: str) -> QToolBar:
+        """Create or return a movable plugin-owned QToolBar on the same top row."""
+        existing = self._plugin_toolbars.get(toolbar_id)
+        if existing is not None:
+            return existing
+        tb = QToolBar(title, self)
+        tb.setObjectName(f"PluginToolBar_{toolbar_id}")
+        tb.setProperty("plugin_toolbar", "true")
+        tb.setMovable(True)
+        tb.setFloatable(True)
+        ico_s = scaled_px(14)
+        tb.setIconSize(QSize(ico_s, ico_s))
+        tb.setContentsMargins(0, 0, 0, 0)
+        tb.setToolButtonStyle(self.top_bar.toolButtonStyle())
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
+        self._plugin_toolbars[toolbar_id] = tb
+        return tb
+
+    def remove_plugin_toolbar(self, toolbar_id: str) -> None:
+        """Remove and delete a plugin-owned QToolBar cleanly."""
+        tb = self._plugin_toolbars.pop(toolbar_id, None)
+        if tb is None:
+            return
+        for widget, owner in list(self._topbar_widget_owners.items()):
+            if owner is tb:
+                self._unmount_topbar_widget(widget)
+        self.removeToolBar(tb)
+        tb.hide()
+        tb.setParent(None)
+        tb.deleteLater()
+
+    def _sync_ext_toolbar_visibility(self) -> None:
+        """Hide ExtensionsToolBar when all of its widgets are hidden, show when any is visible."""
+        if not hasattr(self, "ext_bar"):
+            return
+        has_visible = any(
+            act.isVisible()
+            for widget, act in self._topbar_widget_actions.items()
+            if self._topbar_widget_owners.get(widget) is self.ext_bar
+        )
+        if self.ext_bar.isVisible() != has_visible:
+            self.ext_bar.setVisible(has_visible)
+
+    def _register_topbar_widget(
+        self,
+        widget: QWidget,
+        *,
+        toolbar: QToolBar | None = None,
+        before: QAction | None = None,
+        visible: bool | None = None,
+    ) -> QAction:
+        bar = self.top_bar if toolbar is None else toolbar
+        want_visible = (not widget.isHidden()) if visible is None else bool(visible)
+        act = (
+            bar.insertWidget(before, widget)
+            if before is not None
+            else bar.addWidget(widget)
+        )
+        if isinstance(widget, QToolButton):
+            widget.setAutoRaise(False)
+            widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._topbar_widget_actions[widget] = act
+        self._topbar_widget_owners[widget] = bar
+        act.setVisible(want_visible)
+        if bar is getattr(self, "ext_bar", None):
+            self._sync_ext_toolbar_visibility()
+        return act
+
+    def set_topbar_widget_visible(self, widget: QWidget, visible: bool) -> None:
+        """Explicitly show or hide a toolbar-mounted widget via its owning QAction."""
+        act = self._topbar_widget_actions.get(widget)
+        if act is not None:
+            want = bool(visible)
+            if act.isVisible() != want:
+                act.setVisible(want)
+                if self._topbar_widget_owners.get(widget) is getattr(self, "ext_bar", None):
+                    self._sync_ext_toolbar_visibility()
+        else:
+            widget.setVisible(bool(visible))
+
+    def add_topbar_extension_widget(
+        self, widget: QWidget, *, toolbar_id: str | None = None
+    ) -> None:
+        """Insert an extension status widget into its plugin QToolBar or the Extensions toolbar."""
+        if toolbar_id and toolbar_id in self._plugin_toolbars:
+            self._register_topbar_widget(widget, toolbar=self._plugin_toolbars[toolbar_id])
+            return
+        self._register_topbar_widget(
+            widget, toolbar=self.ext_bar, before=self._topbar_ext_anchor_action
+        )
 
     def _unmount_topbar_widget(self, widget: QWidget) -> None:
-        idx = self._top_bar_layout.indexOf(widget)
-        if idx >= 0:
-            self._top_bar_layout.removeWidget(widget)
-            if idx < self._topbar_ext_anchor_index:
-                self._topbar_ext_anchor_index = max(0, self._topbar_ext_anchor_index - 1)
+        act = self._topbar_widget_actions.pop(widget, None)
+        owner = self._topbar_widget_owners.pop(widget, self.top_bar)
+        if act is not None:
+            owner.removeAction(act)
         widget.hide()
         widget.setParent(None)
         widget.deleteLater()
+        if owner is self.ext_bar:
+            self._sync_ext_toolbar_visibility()
+
+    def _all_top_toolbars(self) -> tuple[QToolBar, ...]:
+        return (self.top_bar, *self._plugin_toolbars.values(), self.ext_bar)
+
+    def _apply_toolbar_button_style(self, style_name: str) -> None:
+        norm = dashboard_settings.normalize_toolbar_button_style(style_name)
+        qt_style = (
+            Qt.ToolButtonStyle.ToolButtonIconOnly
+            if norm == "icon_only"
+            else Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        for tb in self._all_top_toolbars():
+            tb.setToolButtonStyle(qt_style)
+
+    def set_toolbar_button_style(self, style_name: str) -> None:
+        """Switch main QToolBar button display mode and persist it."""
+        norm = dashboard_settings.normalize_toolbar_button_style(style_name)
+        self._apply_toolbar_button_style(norm)
+        self.controller.store_settings(toolbar_button_style=norm)
+        self._sync_menu_states(force=True)
 
     def mount_plugin_ui_contributions(self) -> None:
         """Sync status pills, toolbar items, widgets, docks, and menus from ``self.plugin_host``."""
@@ -778,7 +1071,9 @@ class DashboardMainWindow(QMainWindow):
             except Exception:
                 continue
             if isinstance(widget, QWidget):
-                self.add_topbar_extension_widget(widget)
+                prefix = pill.pill_id.split(".", 1)[0] if "." in pill.pill_id else ""
+                tb_id = prefix if prefix in self._plugin_toolbars else None
+                self.add_topbar_extension_widget(widget, toolbar_id=tb_id)
                 self._mounted_plugin_pills[pill.pill_id] = widget
                 self._mounted_plugin_pill_factories[pill.pill_id] = pill.factory
 
@@ -793,7 +1088,7 @@ class DashboardMainWindow(QMainWindow):
             if active_item is None or cur_key != self._mounted_plugin_toolbar_keys.get(stale_id):
                 widget = self._mounted_plugin_toolbar_items.pop(stale_id)
                 self._mounted_plugin_toolbar_keys.pop(stale_id, None)
-                if self._top_bar_layout.indexOf(widget) >= 0:
+                if widget in self._topbar_widget_actions:
                     self._unmount_topbar_widget(widget)
                 else:
                     self.tab_bar.remove_tool_button(widget)
@@ -897,6 +1192,30 @@ class DashboardMainWindow(QMainWindow):
     ) -> None:
         if callback in self._chrome_sync_listeners:
             self._chrome_sync_listeners.remove(callback)
+
+    def register_status_bar_contributor(
+        self, callback: Callable[[ViewSnapshot, ThemeTokens], list[tuple[str, str]]]
+    ) -> None:
+        if callback not in self._status_bar_contributors:
+            self._status_bar_contributors.append(callback)
+
+    def unregister_status_bar_contributor(
+        self, callback: Callable[[ViewSnapshot, ThemeTokens], list[tuple[str, str]]]
+    ) -> None:
+        if callback in self._status_bar_contributors:
+            self._status_bar_contributors.remove(callback)
+
+    def register_protocol_info_contributor(
+        self, callback: Callable[[], tuple[list[tuple[str, str]], str]]
+    ) -> None:
+        if callback not in self._protocol_info_contributors:
+            self._protocol_info_contributors.append(callback)
+
+    def unregister_protocol_info_contributor(
+        self, callback: Callable[[], tuple[list[tuple[str, str]], str]]
+    ) -> None:
+        if callback in self._protocol_info_contributors:
+            self._protocol_info_contributors.remove(callback)
 
     def set_dynamic_watch_ui_available(self, available: bool) -> None:
         if hasattr(self, "channel_dock"):
@@ -1007,6 +1326,7 @@ class DashboardMainWindow(QMainWindow):
         self._theme = apply_theme(target, norm_name, ui_scale=norm_scale)
         self._apply_chrome_scale()
         self.channel_dock.set_theme(self._theme)
+        self.dock_host.set_theme(self._theme)
         self.workspace_area.set_theme(self._theme)
         self.replay_bar.set_theme(self._theme)
         self.footer.set_theme(self._theme)
@@ -1018,7 +1338,7 @@ class DashboardMainWindow(QMainWindow):
         self._refresh_top_icons(force=True)
         for listener in tuple(self._theme_listeners):
             listener(self._theme)
-        for bar in (self.top_bar, self.tab_bar, self.footer, self.replay_bar):
+        for bar in (*self._all_top_toolbars(), self.tab_bar, self.footer, self.replay_bar):
             bar.style().unpolish(bar)
             bar.style().polish(bar)
             bar.updateGeometry()
@@ -1053,23 +1373,13 @@ class DashboardMainWindow(QMainWindow):
             cw.update()
 
     def _apply_chrome_scale(self) -> None:
-        """Resize fixed top-bar chrome controls cleanly to match the live UI scale."""
-        self.top_bar.setFixedHeight(scaled_px(30))
+        """Resize toolbar icon metrics and badge bounds cleanly to match the live UI scale."""
         self.brand_label.setMaximumWidth(scaled_px(180))
-        btn_s = scaled_px(24)
         ico_s = scaled_px(14)
-        for btn in (
-            self.connect_btn,
-            self.stream_btn,
-            self.rec_btn,
-            self.mark_btn,
-            self.replay_btn,
-            self.settings_btn,
-        ):
-            btn.setFixedSize(btn_s, btn_s)
-            btn.setIconSize(QSize(ico_s, ico_s))
+        for tb in self._all_top_toolbars():
+            tb.setIconSize(QSize(ico_s, ico_s))
         self.channels_btn.setFixedHeight(scaled_px(24))
-        self.channels_btn.setIconSize(QSize(ico_s, ico_s))
+        self.channels_btn.setIconSize(QSize(scaled_px(14), scaled_px(14)))
         clk_s = scaled_px(13)
         self.clock_icon_label.setFixedSize(clk_s, clk_s)
         for div in self._dividers:
@@ -1091,51 +1401,58 @@ class DashboardMainWindow(QMainWindow):
         connected = self.controller.source_is_active() and self.controller.player is None
         recording = self.controller.recorder is not None
         in_replay = self.controller.player is not None
+        replay_open = bool(in_replay or self._replay_bar_open or self.controller.replay_loading is not None)
         streaming = self.controller.stream_command == "stop" and connected
         conn_active = connected
         ch_open = self.dock_host.is_dock_visible("channels")
-        sig = (t.name, connected, recording, in_replay, streaming, conn_active, ch_open)
+        sig = (t.name, connected, recording, in_replay, replay_open, streaming, conn_active, ch_open)
         if not force and sig == self._last_icon_sig:
             return
         self._last_icon_sig = sig
 
         fs = scaled_px(11)
         ico_s = scaled_px(14)
-        self.connect_btn.setIcon(
+        self.act_connect.setIcon(
             render_icon("plug" if connected else "plugOff", t.green if conn_active else t.soft, ico_s)
         )
-        self._set_btn_prop(self.connect_btn, "state", "conn" if conn_active else "")
+        self.act_connect.setIconText("Disconnect" if connected else "Connect")
 
-        self.stream_btn.setIcon(
-            render_icon("streamStop" if streaming else "streamPlay", t.cyan if streaming else t.soft, ico_s)
+        self.act_stream.setIcon(
+            render_icon("streamStop" if streaming else "streamPlay", t.green if streaming else t.soft, ico_s)
         )
-        self._set_btn_prop(self.stream_btn, "state", "stream" if streaming else "")
+        self.act_stream.setIconText("Stop" if streaming else "Stream")
 
-        self.rec_btn.setIcon(render_icon("rec", t.red if recording else t.soft, ico_s))
-        self._set_btn_prop(self.rec_btn, "state", "rec" if recording else "")
+        self.act_record.setIcon(render_icon("rec", t.red if recording else t.soft, ico_s))
+        self.act_record.setIconText("Stop Rec" if recording else "Record")
 
-        self.mark_btn.setIcon(render_icon("mark", t.amber if recording else t.muted, ico_s))
+        self.act_mark.setIcon(render_icon("mark", t.soft, ico_s))
 
-        self.replay_btn.setIcon(render_icon("replay", t.amber if in_replay else t.soft, ico_s))
-        self._set_btn_prop(self.replay_btn, "state", "replay" if in_replay else "")
+        self.act_replay.setIcon(render_icon("replay", t.amber if in_replay else t.soft, ico_s))
+        self.act_replay.setIconText("Live" if in_replay else "Replay")
+        self.act_replay.blockSignals(True)
+        self.act_replay.setChecked(replay_open)
+        self.act_replay.blockSignals(False)
 
-        self.settings_btn.setIcon(render_icon("gear", t.soft, ico_s))
+        self.act_settings.setIcon(render_icon("gear", t.soft, ico_s))
 
-        self.channels_btn.setIcon(render_icon("channels", t.cyan if ch_open else t.soft, ico_s))
+        ch_icon = render_icon("channels", t.text if ch_open else t.soft, scaled_px(14))
+        self.channels_btn.setIcon(ch_icon)
+        self.dock_host.set_dock_icon("channels", ch_icon)
         self._set_btn_prop(self.channels_btn, "active", "true" if ch_open else "false")
 
-        self.clock_icon_label.setPixmap(render_pixmap("clock", t.soft, scaled_px(13)))
+        self.clock_icon_label.setPixmap(render_pixmap("rec", t.red, scaled_px(10)))
         self.brand_label.setStyleSheet(
             f"color: {t.muted}; font-family: {MONO_CSS}; font-size: {fs}px;"
         )
         self.trc_badge.setStyleSheet(
             f"color: {t.amber}; font-family: {MONO_CSS}; font-size: {fs}px; font-weight: 700;"
         )
+        clk_fs = scaled_px(10)
         self.clock_title_label.setStyleSheet(
-            f"color: {t.soft}; font-family: {MONO_CSS}; font-size: {fs}px;"
+            f"color: {t.soft}; font-family: {MONO_CSS}; font-size: {clk_fs}px; font-weight: 600;"
         )
         self.clock_label.setStyleSheet(
-            f"color: {t.text}; font-family: {MONO_CSS}; font-size: {fs}px; font-weight: 700;"
+            f"color: {t.text}; font-family: {MONO_CSS}; font-size: {clk_fs}px; font-weight: 700;"
         )
         for div in self._dividers:
             div.setStyleSheet(f"background-color: {t.line}; border: none;")
@@ -1268,14 +1585,10 @@ class DashboardMainWindow(QMainWindow):
             if self.brand_label.text() != label:
                 self.brand_label.setText(label)
                 self.brand_label.setToolTip(tip)
-            if self.brand_label.isHidden():
-                self.brand_label.show()
         else:
             if self.brand_label.text():
                 self.brand_label.setText("")
                 self.brand_label.setToolTip("")
-            if not self.brand_label.isHidden():
-                self.brand_label.hide()
 
     def _sync_topbar_button_states(
         self,
@@ -1294,14 +1607,12 @@ class DashboardMainWindow(QMainWindow):
             else bool(connected)
         )
         flashing = bool(self._flashing_active)
-        self.connect_btn.setEnabled(not eff_in_replay and not flashing)
-        self.stream_btn.setEnabled(not eff_in_replay and not flashing and eff_connected and self._ack)
-        self.rec_btn.setEnabled(not eff_in_replay and not flashing and (eff_recording or eff_connected))
-        self.mark_btn.setEnabled(eff_recording and not eff_in_replay and not flashing)
-        if hasattr(self, "replay_btn"):
-            self.replay_btn.setEnabled(not flashing)
-        if hasattr(self, "settings_btn"):
-            self.settings_btn.setEnabled(not flashing)
+        self.act_connect.setEnabled(not eff_in_replay and not flashing)
+        self.act_stream.setEnabled(not eff_in_replay and not flashing and eff_connected and self._ack)
+        self.act_record.setEnabled(not eff_in_replay and not flashing and (eff_recording or eff_connected))
+        self.act_mark.setEnabled(eff_recording and not eff_in_replay and not flashing)
+        self.act_replay.setEnabled(not flashing)
+        self.act_settings.setEnabled(not flashing)
         if getattr(self, "page_switch_btn", None) is not None:
             self.page_switch_btn.setEnabled(not flashing)
 
@@ -1374,6 +1685,7 @@ class DashboardMainWindow(QMainWindow):
             self.replay_bar.show()
             self.replay_bar.sync_loading(loading_replay, now)
         elif in_replay:
+            self._replay_bar_open = True
             player = self.controller.player
             self.replay_bar.show()
             self.replay_bar.sync(
@@ -1388,6 +1700,9 @@ class DashboardMainWindow(QMainWindow):
                 events=self.controller.events(),
                 note=self.controller.replay_note,
             )
+        elif self._replay_bar_open:
+            self.replay_bar.show()
+            self.replay_bar.sync_empty()
         else:
             self.replay_bar.hide()
 
@@ -1416,26 +1731,24 @@ class DashboardMainWindow(QMainWindow):
             self._last_dock_refresh_mono = now
             self.channel_dock.refresh_values(self.controller)
         source_short = "Trace" if in_replay else ("Demo" if self._demo else self._channel)
-        protocol_version = self.controller.model.protocol_version
-        schema_crc = self.controller.model.schema_crc16
-        watch_label = (
-            self.controller.watch_metric("watch_status") or "OFF"
-            if getattr(self.controller, "has_vq_profile", True)
-            else ""
-        )
+        plugin_segments: list[tuple[str, str]] = []
+        for contributor in tuple(self._status_bar_contributors):
+            try:
+                segs = contributor(view, t)
+                if segs:
+                    plugin_segments.extend(segs)
+            except Exception:
+                continue
         self.footer.update_from_snapshot(
             view,
             record_status=self.controller.record_status,
             raw_record_status=self.controller.raw_record_status,
             control_status=self.controller.control_status,
             source_short=source_short,
-            can_id=self._can_id,
-            ui_rate=self.controller.settings.ui_rate,
-            watch_label=watch_label,
-            protocol_version=protocol_version,
-            schema_crc=schema_crc,
+            bitrate=self._bitrate,
             in_replay=in_replay,
             demo=self._demo,
+            plugin_segments=plugin_segments,
         )
         self._refresh_top_icons()
         self._sync_menu_states()
@@ -1884,12 +2197,14 @@ class DashboardMainWindow(QMainWindow):
 
     def _flash_mark_button(self) -> None:
         t = self._theme
-        self.mark_btn.setIcon(render_icon("mark", t.cyan, scaled_px(14)))
-        self._set_btn_prop(self.mark_btn, "active", "true")
+        self.act_mark.setIcon(render_icon("mark", t.cyan, scaled_px(16)))
+        if self.mark_btn is not None:
+            self._set_btn_prop(self.mark_btn, "active", "true")
 
         def _clear() -> None:
             if not self.closed:
-                self._set_btn_prop(self.mark_btn, "active", "false")
+                if self.mark_btn is not None:
+                    self._set_btn_prop(self.mark_btn, "active", "false")
                 self._last_icon_sig = None
                 self._refresh_top_icons()
 
@@ -1898,12 +2213,30 @@ class DashboardMainWindow(QMainWindow):
     def toggle_replay_mode(self) -> None:
         if self._flashing_active:
             return
+        if self.controller.replay_loading is not None:
+            self.controller.cancel_replay_load()
+            self._replay_bar_open = False
+            self.replay_bar.hide()
+            self._refresh_top_icons()
+            self._sync_menu_states(force=True)
+            return
         if self.controller.player is not None:
             self.controller.stop_source()
+            self._replay_bar_open = False
+            self.replay_bar.hide()
             if self._demo:
                 self._start_demo_checked()
+            self._refresh_top_icons()
+            self._sync_menu_states(force=True)
             return
-        self.open_replay_file_dialog()
+        self._replay_bar_open = not self._replay_bar_open
+        if self._replay_bar_open:
+            self.replay_bar.sync_empty()
+            self.replay_bar.show()
+        else:
+            self.replay_bar.hide()
+        self._refresh_top_icons()
+        self._sync_menu_states(force=True)
 
     def start_csv_recording_dialog(self) -> None:
         if self._flashing_active:
@@ -2928,15 +3261,13 @@ class DashboardMainWindow(QMainWindow):
             auto_check_updates=bool(self.controller.settings.auto_check_updates),
             update_channel=self.controller.settings.update_channel,
             skipped_version=self.controller.settings.skipped_version,
+            toolbar_button_style=self.controller.settings.toolbar_button_style,
+            dock_hover_open=bool(self.controller.settings.dock_hover_open),
             on_check_updates=_check_updates_from_settings,
             on_preview_appearance=lambda th, sc: self.apply_theme_name(th, ui_scale=sc),
             plugin_sections=self.settings_section_registry.all(),
             parent=self,
         )
-        dlg_ref.append(dlg)
-        if dlg.exec() != dlg.DialogCode.Accepted or dlg.result_value is None or self.closed:
-            return
-        res = dlg.result_value
         prev_demo = self._demo
         prev_conn = (
             self._transport_provider,
@@ -2946,11 +3277,14 @@ class DashboardMainWindow(QMainWindow):
             self._can_id,
             self._ack,
         )
+        dlg_ref.append(dlg)
+        if dlg.exec() != dlg.DialogCode.Accepted or dlg.result_value is None or self.closed:
+            return
+        res = dlg.result_value
         self._transport_provider = res.provider_id
         self._transport_interface = res.interface
         self._channel = res.channel
         self._bitrate = res.bitrate
-        self._can_id = res.can_id
         self._ack = res.ack
         self._demo = res.demo
 
@@ -2969,7 +3303,11 @@ class DashboardMainWindow(QMainWindow):
             auto_check_updates=res.auto_check_updates,
             update_channel=res.update_channel,
             skipped_version=res.skipped_version,
+            toolbar_button_style=res.toolbar_button_style,
+            dock_hover_open=res.dock_hover_open,
         )
+        self._apply_toolbar_button_style(res.toolbar_button_style)
+        self.dock_host.set_hover_open(res.dock_hover_open)
         self._reconcile_available_update()
         self.controller.sync_workspace_runtime()
         self._sync_workspace_ui()
@@ -3004,10 +3342,8 @@ class DashboardMainWindow(QMainWindow):
             and self.controller.player is None
         ):
             self._start_live_transport()
-        if res.autostart != bool(self.controller.model.telemetry_autostart_enabled):
-            self.controller.toggle_autostart()
         self.toasts.push(
-            f"Settings updated \u00b7 {res.theme.title()} {int(round(res.ui_scale * 100))}% \u00b7 {res.channel} (0x{res.can_id:03X})"
+            f"Settings updated \u00b7 {res.theme.title()} {int(round(res.ui_scale * 100))}% \u00b7 {res.channel}"
         )
 
     def _open_page_quick_menu(self) -> None:
@@ -3105,6 +3441,7 @@ class DashboardMainWindow(QMainWindow):
             channel=self._channel,
             ack=self._ack,
             on_open_settings=self.open_settings_dialog,
+            plugin_contributors=tuple(self._protocol_info_contributors),
             parent=self,
         )
         dlg.exec()
@@ -3604,9 +3941,18 @@ class DashboardMainWindow(QMainWindow):
             self._update_bridge.check_finished.disconnect()
         except (RuntimeError, TypeError):
             pass
+        self.save_window_layout()
+        app = QApplication.instance()
+        if app is not None:
+            try:
+                app.aboutToQuit.disconnect(self.save_window_layout)
+            except (RuntimeError, TypeError):
+                pass
         self.notifier.shutdown()
         for listener in tuple(self._shutdown_listeners):
             listener()
+        if hasattr(self, "dock_host"):
+            self.dock_host.shutdown()
         self.controller.request_close()
         self.controller.drain_until_idle(timeout=2.0)
 

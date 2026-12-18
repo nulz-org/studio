@@ -158,6 +158,7 @@ def _keep_toc_entry(entry):
 
 
 hiddenimports = [
+    "PySide6QtAds",
     "can.interfaces.pcan",
     "sqlite3",
     "tomllib",

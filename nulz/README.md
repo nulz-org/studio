@@ -205,7 +205,7 @@ the arm64 architecture. `CAN_DASHBOARD_MACOS_APP_OUTPUT=<path>` and
 The target first creates the build environment
 `CAN_DASHBOARD_MACOS_BUILD_ENV`, by default an ignored `tmp/` directory, from
 `requirements-macos-build.lock` with `--require-hashes --no-deps` and
-`MACOSX_DEPLOYMENT_TARGET=13.0`: the pinned `setuptools` installs first and
+`MACOSX_DEPLOYMENT_TARGET=14.0`: the pinned `setuptools` installs first and
 builds the `uptime` source distribution without build isolation, and every
 other distribution is a wheel. The packager refuses an environment whose
 distributions differ from the lock. The build generates a PyInstaller `.spec`
@@ -215,7 +215,7 @@ file in `onedir`, `windowed` mode with an explicit Qt plugin filter on
 `tkinter`, `QtQml`, `QtQuick`, `QtWebEngine*`, `QtMultimedia*`, `QtTest`, and
 other unused modules. It embeds Python, `PySide6-Essentials`, and `python-can`,
 preserves bundle symlinks in the ZIP, records the dashboard version and
-`LSMinimumSystemVersion=13.0` in `Info.plist`, and applies an ad-hoc signature.
+`LSMinimumSystemVersion=14.0` in `Info.plist`, and applies an ad-hoc signature.
 The build gate verifies the `arm64` architecture (`lipo -archs`), the exact Qt
 plugin allowlist, Mach-O dependency and `LC_RPATH` closure (`otool -L`/`-l`),
 deep code signature (`codesign --verify --deep --strict`), `--pcan-driver-check`

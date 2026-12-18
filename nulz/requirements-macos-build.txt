@@ -1,6 +1,7 @@
-PySide6-Essentials==6.11.3
+PySide6-Essentials==6.12.0
+PySide6-QtAds==5.1.1.1
 pyinstaller==6.21.0
 pyinstaller-hooks-contrib==2026.6
 python-can[pcan]==4.6.1
 setuptools==84.2.1
-shiboken6==6.11.3
+shiboken6==6.12.0

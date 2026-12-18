@@ -29,9 +29,9 @@ if str(ROOT) not in sys.path:
 from tools.version_index import python_version
 
 WRITE_COMMAND = "python tools/can_dashboard/package_locks.py --write"
-MACOSX_DEPLOYMENT_TARGET = "13.0"
+MACOSX_DEPLOYMENT_TARGET = "14.0"
 QT_REQUIREMENTS = "tools/can_dashboard/requirements-qt.txt"
-QT_PACKAGES = ("pyside6-essentials", "shiboken6")
+QT_PACKAGES = ("pyside6-essentials", "pyside6-qtads", "shiboken6")
 FORBIDDEN_PACKAGES = frozenset({
     "numpy",
     "pyqtgraph",

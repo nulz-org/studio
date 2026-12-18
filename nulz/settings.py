@@ -53,6 +53,8 @@ CLI_TOOL_POLICY_ALIASES: dict[str, str] = {"full": "allow_all"}
 ROM_EDIT_POLICIES: tuple[str, ...] = ("direct_in_memory", "confirm")
 UPDATE_CHANNELS: tuple[str, ...] = ("stable", "prerelease")
 DEFAULT_UPDATE_CHANNEL = "stable"
+TOOLBAR_BUTTON_STYLES: tuple[str, ...] = ("icon_text", "icon_only")
+DEFAULT_TOOLBAR_BUTTON_STYLE = "icon_text"
 HERO_LIMIT = 12
 FILE_NAME = "settings.json"
 DEFAULT_DOCK_WIDTHS: dict[str, int] = {"channels": 244}
@@ -249,6 +251,12 @@ class Settings:
     # Plugin Manager preferences (never holds CAN transport or transmit settings).
     disabled_plugins: tuple[str, ...] = ()
     plugin_dirs: tuple[str, ...] = ()
+    # Native Qt chrome preferences (toolbar button style, PySide6-QtAds dock layout, window & toolbar state).
+    toolbar_button_style: str = DEFAULT_TOOLBAR_BUTTON_STYLE
+    dock_layout_state: str = ""
+    window_state: str = ""
+    window_geometry: str = ""
+    dock_hover_open: bool = False
 
 
 def _windows_documents_dir() -> Path | None:
@@ -324,6 +332,24 @@ def normalize_update_channel(raw: Any) -> str:
         if cleaned in UPDATE_CHANNELS:
             return cleaned
     return DEFAULT_UPDATE_CHANNEL
+
+
+def normalize_toolbar_button_style(raw: Any) -> str:
+    """Normalize toolbar button style to 'icon_text' or 'icon_only'."""
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in TOOLBAR_BUTTON_STYLES:
+            return cleaned
+    return DEFAULT_TOOLBAR_BUTTON_STYLE
+
+
+def normalize_dock_layout_state(raw: Any) -> str:
+    """Normalize base64-encoded PySide6-QtAds dock layout blob."""
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if len(cleaned) <= 131072 and cleaned.isascii():
+            return cleaned
+    return ""
 
 
 def normalize_skipped_version(raw: Any) -> str:
@@ -787,6 +813,15 @@ def normalize(
         skipped_version=normalize_skipped_version(document.get("skipped_version")),
         disabled_plugins=normalize_disabled_plugins(document.get("disabled_plugins")),
         plugin_dirs=normalize_plugin_dirs(document.get("plugin_dirs")),
+        toolbar_button_style=normalize_toolbar_button_style(
+            document.get("toolbar_button_style")
+        ),
+        dock_layout_state=normalize_dock_layout_state(
+            document.get("dock_layout_state")
+        ),
+        window_state=normalize_dock_layout_state(document.get("window_state")),
+        window_geometry=normalize_dock_layout_state(document.get("window_geometry")),
+        dock_hover_open=document.get("dock_hover_open") is True,
     )
 
 
@@ -885,6 +920,13 @@ def to_document(settings: Settings) -> dict[str, Any]:
         "skipped_version": normalize_skipped_version(settings.skipped_version),
         "disabled_plugins": list(normalize_disabled_plugins(settings.disabled_plugins)),
         "plugin_dirs": list(normalize_plugin_dirs(settings.plugin_dirs)),
+        "toolbar_button_style": normalize_toolbar_button_style(
+            settings.toolbar_button_style
+        ),
+        "dock_layout_state": normalize_dock_layout_state(settings.dock_layout_state),
+        "window_state": normalize_dock_layout_state(settings.window_state),
+        "window_geometry": normalize_dock_layout_state(settings.window_geometry),
+        "dock_hover_open": bool(settings.dock_hover_open),
     }
 
 

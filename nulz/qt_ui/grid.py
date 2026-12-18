@@ -681,9 +681,11 @@ class WorkspaceArea(QWidget):
             self._layout.addWidget(self.tab_bar)
 
         self.scroll = QScrollArea(self)
+        self.scroll.setObjectName("WorkspaceScroll")
         self.scroll.setWidgetResizable(False)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.canvas = WorkspaceGridCanvas(factory_registry, self.scroll, self)
+        self.canvas.setObjectName("WorkspaceCanvas")
         self.scroll.setWidget(self.canvas)
         self.scroll.viewport().installEventFilter(self)
         self._layout.addWidget(self.scroll, 1)

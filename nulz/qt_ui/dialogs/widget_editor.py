@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -39,7 +40,7 @@ from tools.can_dashboard.channels import (
     sanitize_alerts,
 )
 from tools.can_dashboard.extensions import WidgetRegistry
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens
+from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens, configure_form_layout
 from tools.can_dashboard.workspace import (
     TimerRange,
     WidgetSpec,
@@ -103,7 +104,7 @@ class WidgetEditorDialog(QDialog):
         root.setSpacing(8)
 
         # Header fields: Type & Title
-        hdr = QFormLayout()
+        hdr = configure_form_layout(QFormLayout(), spacing=8)
         self.type_combo = QComboBox()
         for spec in widget_registry.all():
             self.type_combo.addItem(spec.label, spec.type_id)
@@ -112,7 +113,7 @@ class WidgetEditorDialog(QDialog):
             if idx >= 0:
                 self.type_combo.setCurrentIndex(idx)
         self.type_combo.currentIndexChanged.connect(self._on_type_changed)
-        hdr.addRow("Widget Type", self.type_combo)
+        hdr.addRow("Widget Type:", self.type_combo)
 
         initial_title = widget.title if widget is not None else ""
         if widget is not None and initial_title:
@@ -120,7 +121,7 @@ class WidgetEditorDialog(QDialog):
                 initial_title = ""
         self.title_edit = QLineEdit(initial_title)
         self.title_edit.setPlaceholderText("Auto from channel or ROM table")
-        hdr.addRow("Title", self.title_edit)
+        hdr.addRow("Title:", self.title_edit)
         root.addLayout(hdr)
 
         # Channel selector (hidden for timers and calibration widgets)
@@ -133,6 +134,8 @@ class WidgetEditorDialog(QDialog):
 
         lists_row = QHBoxLayout()
         self.avail_list = QListWidget()
+        self.avail_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.avail_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.avail_list.itemDoubleClicked.connect(lambda _it: self._add_selected_channel())
         lists_row.addWidget(self.avail_list, 1)
 
@@ -156,6 +159,8 @@ class WidgetEditorDialog(QDialog):
         lists_row.addLayout(mid_btns)
 
         self.selected_list = QListWidget()
+        self.selected_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.selected_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.selected_list.itemDoubleClicked.connect(lambda _it: self._remove_selected_channel())
         lists_row.addWidget(self.selected_list, 1)
         cbox.addLayout(lists_row)
@@ -198,23 +203,20 @@ class WidgetEditorDialog(QDialog):
         self.error_label.setProperty("role", "error")
         root.addWidget(self.error_label)
 
-        footer = QHBoxLayout()
+        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel, self)
         if widget is not None:
-            self.dup_btn = QPushButton("Duplicate")
+            self.dup_btn = box.addButton("Duplicate", QDialogButtonBox.ButtonRole.ActionRole)
             self.dup_btn.clicked.connect(self._on_duplicate)
-            footer.addWidget(self.dup_btn)
-            self.remove_btn = QPushButton("Remove")
+            self.remove_btn = box.addButton("Remove", QDialogButtonBox.ButtonRole.DestructiveRole)
             self.remove_btn.clicked.connect(self._on_remove)
-            footer.addWidget(self.remove_btn)
-        footer.addStretch(1)
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.clicked.connect(self.reject)
-        save_btn = QPushButton("Save" if widget is not None else "Add Widget")
-        save_btn.setProperty("accent", "true")
+        save_btn = box.addButton(
+            "Save" if widget is not None else "Add Widget",
+            QDialogButtonBox.ButtonRole.AcceptRole,
+        )
+        save_btn.setDefault(True)
         save_btn.clicked.connect(self._on_save)
-        footer.addWidget(cancel_btn)
-        footer.addWidget(save_btn)
-        root.addLayout(footer)
+        box.rejected.connect(self.reject)
+        root.addWidget(box)
 
         self._rebuild_channel_lists()
         self._rebuild_alerts()
@@ -232,13 +234,13 @@ class WidgetEditorDialog(QDialog):
         spark_on = opts.get("face", "history") != "plain" and bool(opts.get("sparkline", True))
         self.spark_check.setChecked(spark_on)
         nbox.addWidget(self.spark_check)
-        self._scale_min_lbl = QLabel("Scale Min")
+        self._scale_min_lbl = QLabel("Scale Min:")
         nbox.addWidget(self._scale_min_lbl)
         self.scale_min_edit = QLineEdit("" if opts.get("min") is None else str(opts.get("min")))
         self.scale_min_edit.setPlaceholderText("auto")
         self.scale_min_edit.setMaximumWidth(110)
         nbox.addWidget(self.scale_min_edit)
-        self._scale_max_lbl = QLabel("Max")
+        self._scale_max_lbl = QLabel("Max:")
         nbox.addWidget(self._scale_max_lbl)
         self.scale_max_edit = QLineEdit("" if opts.get("max") is None else str(opts.get("max")))
         self.scale_max_edit.setPlaceholderText("auto")

@@ -4,26 +4,30 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from pathlib import Path
 import re
 import sys
-import tempfile
 
-from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QComboBox,
+    QFormLayout,
     QLabel,
     QProxyStyle,
     QPushButton,
     QStyle,
+    QStyleFactory,
+    QStyleOptionComboBox,
+    QStyleOptionFrame,
+    QStyleOptionSpinBox,
+    QStyleOptionToolButton,
+    QToolButton,
     QToolTip,
     QWidget,
 )
 
-from tools.can_dashboard.qt_ui.icons import render_pixmap
 from tools.can_dashboard.settings import normalize_theme, normalize_ui_scale
 
 _TRACE_COLOR_CACHE: dict[tuple[str, str], QColor] = {}
@@ -336,164 +340,202 @@ def format_axis_value(val: float, span: float) -> str:
     return text if text != "-0" else "0"
 
 
+def configure_form_layout(form: QFormLayout, *, spacing: int = 8) -> QFormLayout:
+    """Apply consistent left-aligned expanding-field QFormLayout policy across platforms (incl. macOS)."""
+    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+    form.setFormAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+    form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    form.setHorizontalSpacing(12)
+    form.setVerticalSpacing(spacing)
+    return form
+
+
 def theme_tokens(name: str) -> ThemeTokens:
     """Return ThemeTokens for ``dark`` or ``day`` (normalizing legacy ``light``)."""
     return THEMES[normalize_theme(name)]
 
 
 def build_qpalette(tokens: ThemeTokens) -> QPalette:
-    """Build a QPalette aligned with ``tokens``."""
+    """Build a clean neutral monochrome Fusion QPalette aligned with ``tokens``."""
     palette = QPalette()
-    bg = QColor(tokens.bg)
-    surface = QColor(tokens.surface)
-    raised = QColor(tokens.raised)
-    text = QColor(tokens.text)
-    muted = QColor(tokens.muted)
-    cyan = QColor(tokens.cyan)
-    line = QColor(tokens.line)
+    if tokens.is_dark:
+        win_bg = QColor("#1e1e1e")
+        base_bg = QColor("#131313")
+        alt_bg = QColor("#191919")
+        btn_bg = QColor("#2a2a2a")
+        light = QColor("#3a3a3a")
+        midlight = QColor("#2f2f2f")
+        mid = QColor("#222222")
+        dark = QColor("#121212")
+        text = QColor(tokens.text)
+        muted = QColor("#787878")
+        disabled = QColor("#666666")
+        cyan = QColor(tokens.cyan)
 
-    palette.setColor(QPalette.ColorRole.Window, bg)
+        palette.setColor(QPalette.ColorRole.Window, win_bg)
+        palette.setColor(QPalette.ColorRole.WindowText, text)
+        palette.setColor(QPalette.ColorRole.Base, base_bg)
+        palette.setColor(QPalette.ColorRole.AlternateBase, alt_bg)
+        palette.setColor(QPalette.ColorRole.ToolTipBase, QColor("#242424"))
+        palette.setColor(QPalette.ColorRole.ToolTipText, text)
+        palette.setColor(QPalette.ColorRole.Text, text)
+        palette.setColor(QPalette.ColorRole.PlaceholderText, muted)
+        palette.setColor(QPalette.ColorRole.Button, btn_bg)
+        palette.setColor(QPalette.ColorRole.ButtonText, text)
+        palette.setColor(QPalette.ColorRole.BrightText, QColor(tokens.red))
+        palette.setColor(QPalette.ColorRole.Link, cyan)
+        palette.setColor(QPalette.ColorRole.Highlight, QColor("#3a3a3a"))
+        palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+        palette.setColor(QPalette.ColorRole.Light, light)
+        palette.setColor(QPalette.ColorRole.Midlight, midlight)
+        palette.setColor(QPalette.ColorRole.Mid, mid)
+        palette.setColor(QPalette.ColorRole.Dark, dark)
+        palette.setColor(QPalette.ColorRole.Shadow, QColor("#000000"))
+        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, disabled)
+        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, disabled)
+        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, disabled)
+        return palette
+
+    win_bg = QColor("#f2f2f2")
+    base_bg = QColor("#ffffff")
+    alt_bg = QColor("#f7f7f7")
+    btn_bg = QColor("#e9e9e9")
+    text = QColor(tokens.text)
+    muted = QColor("#686868")
+    disabled = QColor("#969696")
+    cyan = QColor(tokens.cyan)
+    line = QColor("#c8c8c8")
+
+    palette.setColor(QPalette.ColorRole.Window, win_bg)
     palette.setColor(QPalette.ColorRole.WindowText, text)
-    palette.setColor(QPalette.ColorRole.Base, surface)
-    palette.setColor(QPalette.ColorRole.AlternateBase, raised)
-    palette.setColor(QPalette.ColorRole.ToolTipBase, raised)
+    palette.setColor(QPalette.ColorRole.Base, base_bg)
+    palette.setColor(QPalette.ColorRole.AlternateBase, alt_bg)
+    palette.setColor(QPalette.ColorRole.ToolTipBase, base_bg)
     palette.setColor(QPalette.ColorRole.ToolTipText, text)
     palette.setColor(QPalette.ColorRole.Text, text)
-    palette.setColor(QPalette.ColorRole.Button, surface)
+    palette.setColor(QPalette.ColorRole.PlaceholderText, muted)
+    palette.setColor(QPalette.ColorRole.Button, btn_bg)
     palette.setColor(QPalette.ColorRole.ButtonText, text)
     palette.setColor(QPalette.ColorRole.BrightText, QColor(tokens.red))
     palette.setColor(QPalette.ColorRole.Link, cyan)
-    palette.setColor(QPalette.ColorRole.Highlight, cyan)
-    palette.setColor(QPalette.ColorRole.HighlightedText, bg if tokens.is_dark else QColor("#ffffff"))
+    palette.setColor(QPalette.ColorRole.Highlight, QColor("#d0d0d0"))
+    palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#111111"))
+    palette.setColor(QPalette.ColorRole.Light, QColor("#ffffff"))
+    palette.setColor(QPalette.ColorRole.Midlight, QColor("#e6e6e6"))
     palette.setColor(QPalette.ColorRole.Mid, line)
-    palette.setColor(QPalette.ColorRole.Dark, line)
-    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, muted)
-    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, muted)
-    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, muted)
+    palette.setColor(QPalette.ColorRole.Dark, QColor("#b8b8b8"))
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, disabled)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, disabled)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, disabled)
     return palette
 
 
-def _combo_arrow_png_path(theme_name: str, color: str) -> str:
-    """Write and return a POSIX path to a HiDPI PNG chevron (no Qt SVG imageformat plugin needed)."""
-    if QApplication.instance() is None:
-        return ""
-    target = Path(tempfile.gettempdir()) / f"vq_can_combo_down_{theme_name}_v2.png"
-    try:
-        if not target.is_file() or target.stat().st_size == 0:
-            pix = render_pixmap("down", color, size=11, dpr=2.0)
-            if not pix.save(str(target), "PNG"):
-                return ""
-    except OSError:
-        return ""
-    return target.as_posix()
-
-
 def build_stylesheet(tokens: ThemeTokens, *, ui_scale: float | None = None) -> str:
-    """Generate the application-wide QSS for ``tokens`` scaled live by ``ui_scale``."""
+    """Generate targeted hybrid QSS for instrument cards, badges, and custom chrome.
+
+    Standard Qt controls (QPushButton, QToolButton, QLineEdit, QComboBox, QSpinBox,
+    QCheckBox, QRadioButton, QMenu, QMenuBar, QTabBar, QScrollBar, QTreeWidget,
+    QTableWidget, QListWidget, QGroupBox, QDialog) are intentionally left unstyled so
+    the platform QStyle and Qt.ColorScheme render them natively.
+    """
     t = tokens
     scale = _UI_SCALE if ui_scale is None else normalize_ui_scale(ui_scale)
-    arrow_path = _combo_arrow_png_path(t.name, t.soft)
-    arrow_rule = (
-        f"image: url({arrow_path});\n    width: 11px;\n    height: 11px;"
-        if arrow_path
-        else "width: 10px;\n    height: 10px;"
+    dark_surface_qss = (
+        """
+/* Pure dark telemetry cockpit; all standard Qt controls render natively via Fusion + QPalette */
+QMainWindow {
+    background-color: #000000;
+}
+QToolBar {
+    background-color: #161616;
+    border: none;
+    border-bottom: 1px solid #282828;
+    padding: 2px 4px 2px 2px;
+    spacing: 4px;
+}
+QToolBar#ReplayTransportBar {
+    border-bottom: none;
+    border-top: 1px solid #282828;
+}
+QToolBar::separator {
+    width: 1px;
+    background-color: #2e2e2e;
+    margin: 4px 4px;
+}
+QStatusBar {
+    background-color: #161616;
+    border-top: 1px solid #282828;
+}
+QFrame#ChannelCatalogDock, QFrame#RomTreeDock, QFrame#AgentChatDock {
+    background-color: #161616;
+}
+"""
+        if t.is_dark
+        else """
+QToolBar {
+    background-color: #f0f0f0;
+    border: none;
+    border-bottom: 1px solid #d0d0d0;
+    padding: 2px 4px 2px 2px;
+    spacing: 4px;
+}
+QToolBar#ReplayTransportBar {
+    border-bottom: none;
+    border-top: 1px solid #d0d0d0;
+}
+QToolBar::separator {
+    width: 1px;
+    background-color: #d0d0d0;
+    margin: 4px 4px;
+}
+QStatusBar {
+    background-color: #f0f0f0;
+    border-top: 1px solid #d0d0d0;
+}
+QFrame#ChannelCatalogDock, QFrame#RomTreeDock, QFrame#AgentChatDock {
+    background-color: #f2f2f2;
+}
+"""
     )
+    tab_bg = "#161616" if t.is_dark else "#f0f0f0"
+    tab_border = "#282828" if t.is_dark else "#d0d0d0"
+    tab_hover = "#242424" if t.is_dark else "rgba(0, 0, 0, 0.06)"
     raw_qss = f"""
-QMainWindow {{
+{dark_surface_qss}
+/* Instrument canvas surface */
+QScrollArea#WorkspaceScroll {{
     background-color: {t.bg};
-    color: {t.text};
-    font-size: 12px;
+    border: none;
 }}
-QDialog, QMessageBox, QInputDialog {{
-    background-color: {t.dialog_bg};
-    color: {t.text};
-    font-size: 12px;
+
+/* Native Fusion workspace tab strip */
+QWidget#WorkspaceTabBar {{
+    background-color: {tab_bg};
+    border-bottom: 1px solid {tab_border};
 }}
-QDialog QGroupBox {{
-    background-color: transparent;
-}}
-QDialog QLabel {{
-    background-color: transparent;
-}}
-*:focus, QAbstractItemView, QPushButton, QToolButton, QCheckBox, QRadioButton, QComboBox {{
-    outline: none;
-}}
-QWidget {{
-    color: {t.text};
-}}
-QToolTip {{
-    background-color: {t.dialog_bg if t.is_dark else t.surface};
-    color: {t.text};
-    border: 1px solid {t.line};
-    border-radius: 3px;
-    padding: 4px 7px;
-    font-size: 11px;
-}}
-QMenuBar {{
-    background-color: {t.surface};
-    color: {t.text};
-    border-bottom: 1px solid {t.line};
-    padding: 0 4px;
-    font-size: 12px;
-}}
-QMenuBar::item {{
+QToolButton#NewTabBtn {{
     background: transparent;
-    padding: 3px 8px;
-    border-radius: 2px;
-}}
-QMenuBar::item:selected {{
-    background-color: {t.raised};
-}}
-QMenu {{
-    background-color: {t.surface};
-    color: {t.text};
-    border: 1px solid {t.line};
-    padding: 4px;
-    font-size: 12px;
-}}
-QMenu::item {{
-    padding: 4px 22px 4px 12px;
-    border-radius: 2px;
-}}
-QMenu::item:selected {{
-    background-color: {t.raised};
-    color: {t.cyan};
-}}
-QMenu::item:disabled {{
-    color: {t.muted};
-}}
-QMenu::separator {{
-    height: 1px;
-    background: {t.thin};
-    margin: 4px 6px;
-}}
-QPushButton, QToolButton {{
-    background-color: {t.cell};
-    color: {t.text};
-    border: 1px solid {t.line};
+    border: none;
     border-radius: 3px;
-    padding: 3px 9px;
-    min-height: 20px;
-    font-size: 12px;
+    padding: 0px;
+    margin: 0px 0px 0px 2px;
 }}
-QDialog QPushButton {{
-    background-color: {'#22252b' if t.is_dark else t.cell};
+QToolButton#NewTabBtn:hover {{
+    background-color: {tab_hover};
 }}
-QPushButton:hover, QToolButton:hover {{
-    background-color: {t.raised};
-    border-color: {t.muted};
-}}
-QPushButton:disabled, QToolButton:disabled {{
-    color: {t.muted};
-    border-color: {t.thin};
-}}
+
+/* Semantic accents on buttons when explicitly flagged */
 QPushButton[accent="true"], QToolButton[accent="true"] {{
-    color: {t.cyan};
-    border-color: {t.cyan};
+    font-weight: 600;
 }}
 QPushButton[danger="true"], QToolButton[danger="true"] {{
     color: {t.red};
-    border-color: {t.red};
+    font-weight: 600;
+}}
+QPushButton[accent="true"]:disabled, QToolButton[accent="true"]:disabled,
+QPushButton[danger="true"]:disabled, QToolButton[danger="true"]:disabled {{
+    color: {"#666666" if t.is_dark else "#969696"};
+    font-weight: 400;
 }}
 QPushButton#RomUnitBtn {{
     background: transparent;
@@ -508,215 +550,22 @@ QPushButton#RomUnitBtn:hover {{
     background-color: {t.raised};
     border-color: {t.line};
 }}
-QPushButton[active="true"], QToolButton[active="true"] {{
-    color: {t.cyan};
-    border-color: {t.cyan};
-    background-color: {t.cell};
-}}
-QPushButton[recording="true"], QToolButton[recording="true"] {{
-    color: {t.red};
-    border-color: {t.red};
-    background-color: {t.cell};
-}}
 
-/* Top bar icon controls (24x24 exact prototype geometry) */
-QToolButton#IconBarBtn {{
-    padding: 0px;
-    margin: 0px;
-    min-width: 22px;
-    max-width: 22px;
-    min-height: 22px;
-    max-height: 22px;
-    border-radius: 3px;
-    border: 1px solid {t.line};
-    background-color: {t.cell};
-}}
-QToolButton#IconBarBtn::menu-indicator {{
-    image: none;
-    width: 0px;
-}}
-QToolButton#IconBarBtn:hover:!disabled {{
-    background-color: {t.raised};
-    border-color: {t.muted};
-}}
-QToolButton#IconBarBtn[state="conn"] {{
-    border-color: {t.green};
-}}
-QToolButton#IconBarBtn[state="stream"] {{
-    border-color: {t.cyan};
-}}
-QToolButton#IconBarBtn[state="rec"] {{
-    border-color: {t.red};
-}}
-QToolButton#IconBarBtn[state="replay"] {{
-    border-color: {t.amber};
-}}
-
-/* Flat underlined workspace tabs (signal-nav) */
-QFrame#WorkspaceTabBar {{
-    background-color: {t.surface};
-    border-bottom: 1px solid {t.line};
-}}
-QPushButton#TabBtn {{
-    background: transparent;
-    border: none;
-    border-bottom: 2px solid transparent;
-    border-radius: 0;
-    padding: 0 11px;
-    margin: 0;
-    min-height: 28px;
-    color: {t.muted};
-    font-size: 12px;
-    font-weight: 600;
-}}
-QPushButton#TabBtn:hover {{
-    color: {t.text};
-    background: transparent;
-}}
-QPushButton#TabBtn[active="true"] {{
-    color: {t.text};
-    font-weight: 600;
-    border-bottom: 2px solid {t.cyan};
-    background: transparent;
-}}
-QPushButton#TabBtn[dragging="true"] {{
-    color: {t.cyan};
-    background-color: {t.raised};
-}}
-QToolButton#NewTabBtn {{
-    background: transparent;
-    border: none;
-    border-radius: 2px;
-    padding: 0px;
-    min-height: 0px;
-    min-width: 0px;
-    color: {t.soft};
-}}
-QToolButton#NewTabBtn:hover {{
-    background-color: {t.raised};
-    color: {t.text};
-}}
-QPushButton#DockToolBtn {{
-    background-color: {t.cell};
-    color: {t.text};
-    border: 1px solid {t.line};
-    border-radius: 3px;
-    padding: 0px 8px;
-    min-height: 22px;
-    max-height: 22px;
-    font-size: 11px;
-    font-weight: 500;
-}}
-QPushButton#DockToolBtn:hover {{
-    background-color: {t.raised};
-    border-color: {t.muted};
-}}
-QPushButton#DockToolBtn[active="true"] {{
-    color: {t.cyan};
-    border-color: {t.cyan};
-    background-color: {t.cell};
-}}
-
-/* Header ROM & MCP status pills (identical height & typography) */
-QPushButton#RomPillBtn, QPushButton#McpPillBtn {{
-    background-color: {t.cell};
-    color: {t.text};
-    border: 1px solid {t.line};
-    border-radius: 2px;
-    padding: 0px 7px;
-    min-height: 18px;
-    max-height: 20px;
-    font-family: {MONO_CSS};
-    font-size: 11px;
-    font-weight: 500;
-}}
-QPushButton#McpPillBtn[active="true"] {{
-    color: {t.cyan};
-}}
-QPushButton#McpPillBtn[active="false"] {{
-    color: {t.muted};
-}}
-QPushButton#RomPillBtn:hover, QPushButton#McpPillBtn:hover {{
-    border-color: {t.cyan};
-    color: {t.cyan};
-    background-color: {t.raised};
-}}
-
-/* Embedded AI chat dock compact controls */
+/* Embedded AI chat dock compact controls (keep native Fusion button rendering) */
 QComboBox#AgentSessionCombo {{
-    background-color: {t.bg};
-    color: {t.text};
-    border: 1px solid {t.line};
-    border-radius: 2px;
-    padding: 0px 22px 0px 6px;
-    min-height: 22px;
-    max-height: 22px;
     font-size: 11px;
-}}
-QToolButton#AgentHeadBtn {{
-    background-color: {t.cell};
-    color: {t.soft};
-    border: 1px solid {t.line};
-    border-radius: 2px;
-    padding: 0px;
-    min-height: 22px;
-    max-height: 22px;
-    min-width: 22px;
-    max-width: 22px;
-}}
-QToolButton#AgentHeadBtn:hover {{
-    background-color: {t.raised};
-    border-color: {t.muted};
-    color: {t.text};
 }}
 QPushButton#AgentSubBtn, QToolButton#AgentSubBtn {{
-    background-color: {t.cell};
-    color: {t.text};
-    border: 1px solid {t.line};
-    border-radius: 2px;
-    padding: 0px 8px;
-    min-height: 22px;
-    max-height: 22px;
     font-size: 11px;
-    font-weight: 500;
-}}
-QPushButton#AgentSubBtn:hover, QToolButton#AgentSubBtn:hover {{
-    background-color: {t.raised};
-    border-color: {t.cyan};
-    color: {t.cyan};
 }}
 QPushButton#AgentMiniBtn, QToolButton#AgentMiniBtn {{
-    background-color: {t.cell};
-    color: {t.soft};
-    border: 1px solid {t.line};
-    border-radius: 2px;
-    padding: 0px 5px;
-    min-height: 20px;
-    max-height: 20px;
     font-size: 10px;
-    font-weight: 500;
-}}
-QPushButton#AgentMiniBtn:hover, QToolButton#AgentMiniBtn:hover {{
-    background-color: {t.raised};
-    border-color: {t.muted};
-    color: {t.text};
-}}
-QPushButton#AgentMiniBtn:disabled, QToolButton#AgentMiniBtn:disabled {{
-    color: {t.muted};
-    border-color: {t.thin};
 }}
 QPushButton#AgentMiniBtn[warn="true"] {{
     color: {t.amber};
-    border-color: {t.amber};
 }}
 QPushButton#AgentMiniBtn[busy="true"] {{
     color: {t.cyan};
-    border-color: {t.cyan};
-}}
-QPushButton#AgentMiniBtn:checked, QToolButton#AgentMiniBtn:checked {{
-    color: {t.cyan};
-    border-color: {t.cyan};
-    background-color: {t.raised};
 }}
 QPushButton#AgentLinkBtn {{
     background: transparent;
@@ -753,10 +602,6 @@ QTextBrowser#AgentMarkdownView {{
     font-size: 12px;
 }}
 QPushButton#AgentSendBtn {{
-    background-color: {t.cell};
-    color: {t.soft};
-    border: 1px solid {t.line};
-    border-radius: 3px;
     padding: 0px;
     min-width: 38px;
     max-width: 38px;
@@ -767,34 +612,12 @@ QPushButton#AgentSendBtn[split="true"] {{
     min-height: 28px;
     max-height: 28px;
 }}
-QPushButton#AgentSendBtn:hover {{
-    background-color: {t.raised};
-    border-color: {t.muted};
-    color: {t.text};
-}}
-QPushButton#AgentSendBtn[busy="true"] {{
-    color: {t.text};
-    border-color: {t.line};
-}}
-QPushButton#AgentSendBtn[busy="true"]:hover {{
-    background-color: {t.raised};
-    border-color: {t.muted};
-}}
 QPushButton#AgentQueueBtn {{
-    background-color: {t.cell};
-    color: {t.soft};
-    border: 1px solid {t.line};
-    border-radius: 3px;
     padding: 0px;
     min-width: 38px;
     max-width: 38px;
     min-height: 28px;
     max-height: 28px;
-}}
-QPushButton#AgentQueueBtn:hover {{
-    background-color: {t.raised};
-    border-color: {t.muted};
-    color: {t.text};
 }}
 QToolButton#AgentScrollLatestBtn {{
     background-color: {t.raised};
@@ -844,6 +667,7 @@ QToolButton#AgentStepToggleBtn:hover {{
 /* Widget cards & flat borderless ellipsis menu button */
 QFrame#WidgetCard {{
     background-color: {t.surface};
+    color: {t.text};
     border: 1px solid {t.line};
     border-radius: 2px;
 }}
@@ -928,16 +752,6 @@ QPushButton#RomTbBtn[active="true"] {{
 QToolButton#HealthToggleBtn {{
     padding: 0;
     min-height: 20px;
-    border: 1px solid {t.line};
-    border-radius: 3px;
-    background-color: {t.cell};
-}}
-QToolButton#HealthToggleBtn:hover {{
-    background-color: {t.raised};
-    border-color: {t.muted};
-}}
-QToolButton#HealthToggleBtn:checked {{
-    border-color: {t.cyan};
 }}
 
 /* Small icon close buttons in docks */
@@ -952,161 +766,7 @@ QToolButton#DockCloseBtn:hover, QPushButton#DockCloseBtn:hover {{
     background-color: {t.raised};
 }}
 
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit, QPlainTextEdit {{
-    background-color: {t.bg};
-    color: {t.text};
-    border: 1px solid {t.line};
-    border-radius: 3px;
-    padding: 3px 6px;
-    min-height: 20px;
-    font-size: 12px;
-}}
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QTextEdit:focus, QPlainTextEdit:focus {{
-    border-color: {t.cyan};
-}}
-QDialog QPushButton:focus, QDialog QListWidget:focus, QDialog QTableWidget:focus {{
-    border: 1px solid {t.cyan};
-}}
-QDialog QCheckBox:focus, QDialog QRadioButton:focus {{
-    color: {t.cyan};
-}}
-QTabWidget::pane {{
-    border: 1px solid {t.line};
-    background-color: {t.dialog_bg if t.is_dark else t.surface};
-}}
-QTabBar::tab {{
-    background-color: {t.bg if t.is_dark else t.panel_head};
-    color: {t.muted};
-    border: 1px solid {t.line};
-    border-bottom: none;
-    padding: 5px 12px;
-}}
-QTabBar::tab:hover {{
-    background-color: {t.raised};
-    color: {t.text};
-}}
-QTabBar::tab:selected {{
-    background-color: {t.raised if t.is_dark else t.surface};
-    color: {t.text};
-    font-weight: 600;
-    border-bottom: 2px solid {t.cyan};
-}}
-QComboBox::drop-down {{
-    subcontrol-origin: padding;
-    subcontrol-position: top right;
-    width: 20px;
-    border-left: 1px solid {t.thin};
-    border-top-right-radius: 3px;
-    border-bottom-right-radius: 3px;
-    background: transparent;
-}}
-QComboBox::down-arrow {{
-    {arrow_rule}
-}}
-QComboBox QAbstractItemView {{
-    background-color: {t.surface};
-    color: {t.text};
-    border: 1px solid {t.line};
-    selection-background-color: {t.raised};
-    selection-color: {t.cyan};
-}}
-QCheckBox, QRadioButton {{
-    spacing: 6px;
-    color: {t.text};
-}}
-QCheckBox:disabled, QRadioButton:disabled {{
-    color: {t.muted};
-}}
-QGroupBox {{
-    border: 1px solid {t.line};
-    border-radius: 3px;
-    margin-top: 10px;
-    padding: 10px 8px 8px 8px;
-    font-size: 11px;
-    color: {t.muted};
-}}
-QGroupBox::title {{
-    subcontrol-origin: margin;
-    left: 8px;
-    padding: 0 4px;
-    color: {t.muted};
-}}
-QScrollArea {{
-    background-color: {t.bg};
-    border: none;
-}}
-QScrollBar:vertical {{
-    background: {t.bg};
-    width: 7px;
-    margin: 0;
-}}
-QScrollBar::handle:vertical {{
-    background: {t.line};
-    border-radius: 3px;
-    min-height: 24px;
-}}
-QScrollBar:horizontal {{
-    background: {t.bg};
-    height: 7px;
-    margin: 0;
-}}
-QScrollBar::handle:horizontal {{
-    background: {t.line};
-    border-radius: 3px;
-    min-width: 24px;
-}}
-QScrollBar::add-line, QScrollBar::sub-line {{
-    height: 0;
-    width: 0;
-}}
-QSplitter::handle {{
-    background-color: {t.line};
-}}
-QSplitter::handle:hover {{
-    background-color: {t.cyan};
-}}
-QTableWidget, QTreeWidget, QListWidget {{
-    background-color: {t.surface};
-    color: {t.text};
-    border: 1px solid {t.line};
-    gridline-color: {t.thin};
-    alternate-background-color: {t.raised};
-    selection-background-color: {t.raised};
-    selection-color: {t.cyan};
-}}
-QHeaderView::section {{
-    background-color: {t.surface};
-    color: {t.muted};
-    border: none;
-    border-right: 1px solid {t.thin};
-    border-bottom: 1px solid {t.line};
-    padding: 3px 6px;
-    font-size: 10px;
-}}
-QHeaderView::section:hover {{
-    background-color: {t.raised};
-    color: {t.text};
-}}
-QHeaderView::section:last {{
-    border-right: none;
-}}
-QFrame#TopBar {{
-    background-color: {t.surface};
-    border-bottom: 1px solid {t.line};
-}}
-QFrame#ProtocolFooter {{
-    background-color: {t.surface};
-    border-top: 1px solid {t.line};
-}}
-QFrame#ReplayTransportBar {{
-    background-color: {t.surface};
-    border-bottom: 1px solid {t.line};
-}}
-QFrame#ChannelCatalogDock, QFrame#RomTreeDock {{
-    background-color: {t.surface};
-    border: 1px solid {t.line};
-    border-radius: 2px;
-}}
+/* Semantic label roles */
 QLabel[role="chip"] {{
     border: 1px solid {t.line};
     border-radius: 3px;
@@ -1152,10 +812,13 @@ QLabel[role="mono"] {{
     font-family: {MONO_CSS};
     font-size: 11px;
 }}
+
+/* Transient toast stack */
 QFrame#ToastItem {{
     background-color: {t.raised};
+    color: {t.text};
     border: 1px solid {t.line};
-    border-radius: 3px;
+    border-radius: 4px;
 }}
 QPushButton#ToastActionBtn {{
     min-height: 0px;
@@ -1181,18 +844,290 @@ QToolButton#ToastCloseBtn:hover {{
     return _scale_stylesheet(raw_qss, scale)
 
 
+class WorkbenchFusionStyle(QProxyStyle):
+    """Cross-platform Fusion proxy style with symmetric QToolButton layout and crisp dark input frames."""
+
+    _LEFT_ALIGN_TOOLBUTTONS = frozenset({"AgentWorkToggleBtn", "AgentStepToggleBtn"})
+
+    def __init__(self) -> None:
+        super().__init__(QStyleFactory.create("Fusion"))
+        self.setObjectName("WorkbenchFusion")
+
+    @staticmethod
+    def _is_dark_palette(opt) -> bool:
+        try:
+            return opt.palette.window().color().lightness() < 96
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_raised_toolbar_button(widget: QWidget | None) -> bool:
+        return (
+            isinstance(widget, QToolButton)
+            and not widget.autoRaise()
+            and widget.maximumHeight() > 100
+        )
+
+    def pixelMetric(self, metric, opt=None, widget=None):  # type: ignore[override]
+        if metric == QStyle.PixelMetric.PM_ToolBarHandleExtent:
+            return scaled_px(12)
+        return super().pixelMetric(metric, opt, widget)
+
+    def sizeFromContents(self, ct, opt, size, widget=None):  # type: ignore[override]
+        if (
+            ct == QStyle.ContentsType.CT_ToolButton
+            and isinstance(opt, QStyleOptionToolButton)
+            and self._is_raised_toolbar_button(widget)
+        ):
+            style = opt.toolButtonStyle
+            has_icon = not opt.icon.isNull()
+            has_text = bool(opt.text)
+            h_pad = scaled_px(8)
+            gap = scaled_px(5)
+            has_menu = bool(
+                opt.features & QStyleOptionToolButton.ToolButtonFeature.HasMenu
+            ) or bool(widget is not None and widget.property("dropdown_indicator"))
+            menu_w = scaled_px(14) if has_menu else 0
+            icon_w = opt.iconSize.width() if has_icon else 0
+            icon_h = opt.iconSize.height() if has_icon else 0
+            text_w = (
+                opt.fontMetrics.horizontalAdvance(opt.text.replace("&", ""))
+                if has_text
+                else 0
+            )
+            text_h = opt.fontMetrics.height() if has_text else 0
+            h = max(scaled_px(26), max(icon_h, text_h) + scaled_px(8))
+            if style == Qt.ToolButtonStyle.ToolButtonIconOnly and has_icon:
+                w = max(h, icon_w + h_pad * 2 + menu_w)
+                return QSize(w, h)
+            if style == Qt.ToolButtonStyle.ToolButtonTextOnly or not has_icon:
+                return QSize(text_w + h_pad * 2 + menu_w, h)
+            if style == Qt.ToolButtonStyle.ToolButtonTextBesideIcon and has_icon and has_text:
+                return QSize(h_pad + icon_w + gap + text_w + h_pad + menu_w, h)
+        return super().sizeFromContents(ct, opt, size, widget)
+
+    def drawControl(self, element, opt, painter, widget=None):  # type: ignore[override]
+        if (
+            element == QStyle.ControlElement.CE_ToolButtonLabel
+            and isinstance(opt, QStyleOptionToolButton)
+            and (widget is None or widget.objectName() not in self._LEFT_ALIGN_TOOLBUTTONS)
+        ):
+            style = opt.toolButtonStyle
+            has_icon = not opt.icon.isNull()
+            has_text = bool(opt.text)
+            if style == Qt.ToolButtonStyle.ToolButtonTextBesideIcon and has_icon and has_text:
+                rect = QRect(opt.rect)
+                has_menu = bool(
+                    opt.features & QStyleOptionToolButton.ToolButtonFeature.HasMenu
+                )
+                split_menu = bool(
+                    opt.features & QStyleOptionToolButton.ToolButtonFeature.MenuButtonPopup
+                )
+                if has_menu and not split_menu:
+                    rect.adjust(0, 0, -scaled_px(10), 0)
+                if opt.state & QStyle.StateFlag.State_Sunken:
+                    rect.translate(1, 1)
+                gap = scaled_px(5)
+                icon_sz = opt.iconSize
+                text = opt.text
+                text_w = opt.fontMetrics.horizontalAdvance(text.replace("&", ""))
+                total_w = icon_sz.width() + gap + text_w
+                start_x = rect.x() + max(0, (rect.width() - total_w) // 2)
+                icon_y = rect.y() + (rect.height() - icon_sz.height()) // 2
+                mode = QIcon.Mode.Normal
+                if not (opt.state & QStyle.StateFlag.State_Enabled):
+                    mode = QIcon.Mode.Disabled
+                elif opt.state & QStyle.StateFlag.State_MouseOver:
+                    mode = QIcon.Mode.Active
+                state = (
+                    QIcon.State.On
+                    if (opt.state & QStyle.StateFlag.State_On)
+                    else QIcon.State.Off
+                )
+                pm = opt.icon.pixmap(icon_sz, mode, state)
+                painter.drawPixmap(start_x, icon_y, pm)
+                text_rect = QRect(
+                    start_x + icon_sz.width() + gap,
+                    rect.y(),
+                    text_w + 2,
+                    rect.height(),
+                )
+                self.drawItemText(
+                    painter,
+                    text_rect,
+                    int(
+                        Qt.AlignmentFlag.AlignLeft
+                        | Qt.AlignmentFlag.AlignVCenter
+                        | Qt.TextFlag.TextShowMnemonic
+                    ),
+                    opt.palette,
+                    bool(opt.state & QStyle.StateFlag.State_Enabled),
+                    text,
+                    QPalette.ColorRole.ButtonText,
+                )
+                return
+            if (
+                (style == Qt.ToolButtonStyle.ToolButtonTextOnly or not has_icon)
+                and has_text
+                and self._is_raised_toolbar_button(widget)
+            ):
+                rect = QRect(opt.rect)
+                has_menu = bool(
+                    opt.features & QStyleOptionToolButton.ToolButtonFeature.HasMenu
+                ) or bool(widget is not None and widget.property("dropdown_indicator"))
+                split_menu = bool(
+                    opt.features & QStyleOptionToolButton.ToolButtonFeature.MenuButtonPopup
+                )
+                if has_menu and not split_menu:
+                    rect.adjust(0, 0, -scaled_px(10), 0)
+                if opt.state & QStyle.StateFlag.State_Sunken:
+                    rect.translate(1, 1)
+                self.drawItemText(
+                    painter,
+                    rect,
+                    int(
+                        Qt.AlignmentFlag.AlignCenter
+                        | Qt.TextFlag.TextShowMnemonic
+                    ),
+                    opt.palette,
+                    bool(opt.state & QStyle.StateFlag.State_Enabled),
+                    opt.text,
+                    QPalette.ColorRole.ButtonText,
+                )
+                return
+        super().drawControl(element, opt, painter, widget)
+
+    def drawPrimitive(self, element, opt, painter, widget=None):  # type: ignore[override]
+        if element == QStyle.PrimitiveElement.PE_IndicatorToolBarHandle:
+            is_dark = self._is_dark_palette(opt)
+            dot_col = QColor("#555555" if is_dark else "#a0a0a0")
+            r = opt.rect
+            painter.save()
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(dot_col)
+            if opt.state & QStyle.StateFlag.State_Horizontal:
+                # 2 columns x 5 rows of 2px dots positioned for symmetric gap between adjacent toolbars.
+                cx = r.x() + 1
+                total_h = 5 * 2 + 4 * 2
+                cy = r.y() + (r.height() - total_h) // 2
+                for row in range(5):
+                    for col in range(2):
+                        painter.drawRect(cx + col * 3, cy + row * 4, 2, 2)
+            else:
+                total_w = 5 * 2 + 4 * 2
+                cx = r.x() + (r.width() - total_w) // 2
+                cy = r.y() + 1
+                for col in range(5):
+                    for row in range(2):
+                        painter.drawRect(cx + col * 4, cy + row * 3, 2, 2)
+            painter.restore()
+            return
+        super().drawPrimitive(element, opt, painter, widget)
+        if not self._is_dark_palette(opt):
+            return
+        if element == QStyle.PrimitiveElement.PE_FrameLineEdit:
+            line_w = getattr(opt, "lineWidth", 1)
+            if line_w <= 0:
+                return
+            focused = bool(opt.state & QStyle.StateFlag.State_HasFocus)
+            border = QColor("#686868" if focused else "#383838")
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(QPen(border, 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(QRectF(opt.rect).adjusted(0.5, 0.5, -0.5, -0.5), 2.5, 2.5)
+            painter.restore()
+        elif element == QStyle.PrimitiveElement.PE_Frame and isinstance(opt, QStyleOptionFrame):
+            if opt.lineWidth <= 0:
+                return
+            focused = bool(opt.state & QStyle.StateFlag.State_HasFocus)
+            border = QColor("#585858" if focused else "#2e2e2e")
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            painter.setPen(QPen(border, 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(QRectF(opt.rect).adjusted(0.5, 0.5, -0.5, -0.5))
+            painter.restore()
+
+    def drawComplexControl(self, control, opt, painter, widget=None):  # type: ignore[override]
+        super().drawComplexControl(control, opt, painter, widget)
+        if (
+            control == QStyle.ComplexControl.CC_ToolButton
+            and isinstance(opt, QStyleOptionToolButton)
+            and widget is not None
+            and widget.property("dropdown_indicator")
+        ):
+            arrow_opt = QStyleOptionToolButton(opt)
+            aw = scaled_px(10)
+            ah = scaled_px(8)
+            arrow_opt.rect = QRect(
+                opt.rect.right() - aw - scaled_px(5),
+                opt.rect.center().y() - ah // 2 + 1,
+                aw,
+                ah,
+            )
+            self.drawPrimitive(
+                QStyle.PrimitiveElement.PE_IndicatorArrowDown,
+                arrow_opt,
+                painter,
+                widget,
+            )
+        if not self._is_dark_palette(opt):
+            return
+        if control == QStyle.ComplexControl.CC_SpinBox and isinstance(opt, QStyleOptionSpinBox):
+            focused = bool(opt.state & QStyle.StateFlag.State_HasFocus)
+            border = QColor("#686868" if focused else "#383838")
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(QPen(border, 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(QRectF(opt.rect).adjusted(0.5, 0.5, -0.5, -0.5), 2.5, 2.5)
+            painter.restore()
+        elif (
+            control == QStyle.ComplexControl.CC_ComboBox
+            and isinstance(opt, QStyleOptionComboBox)
+            and opt.editable
+        ):
+            focused = bool(opt.state & QStyle.StateFlag.State_HasFocus)
+            border = QColor("#686868" if focused else "#383838")
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(QPen(border, 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(QRectF(opt.rect).adjusted(0.5, 0.5, -0.5, -0.5), 2.5, 2.5)
+            painter.restore()
+
+
+def ensure_fusion_style(app: QApplication | None = None) -> None:
+    """Switch the QApplication to the cross-platform WorkbenchFusion style once."""
+    target = app if app is not None else QApplication.instance()
+    if target is None:
+        return
+    try:
+        cur_style = target.style()
+        if cur_style is None or cur_style.objectName() != "WorkbenchFusion":
+            target.setStyle(WorkbenchFusionStyle())
+    except Exception:
+        pass
+
+
 def apply_theme(app_or_widget, name: str, *, ui_scale: float | None = None) -> ThemeTokens:
-    """Apply ``dark`` or ``day`` theme and live ``ui_scale`` to a QApplication or QWidget."""
+    """Apply ``dark`` or ``day`` hybrid native theme and live ``ui_scale``."""
     global _UI_SCALE, _BASE_APP_FONT_PT
     if ui_scale is not None:
         _UI_SCALE = normalize_ui_scale(ui_scale)
     scale = _UI_SCALE
     tokens = theme_tokens(name)
-    palette = build_qpalette(tokens)
     qss = build_stylesheet(tokens, ui_scale=scale)
     app = QApplication.instance()
     if app is not None:
         install_app_polish(app)
+        ensure_fusion_style(app)
+        try:
+            scheme = Qt.ColorScheme.Dark if tokens.is_dark else Qt.ColorScheme.Light
+            app.styleHints().setColorScheme(scheme)
+        except Exception:
+            pass
         base_font = app.font()
         if _BASE_APP_FONT_PT is None:
             pt = base_font.pointSizeF()
@@ -1201,7 +1136,7 @@ def apply_theme(app_or_widget, name: str, *, ui_scale: float | None = None) -> T
         scaled_font.setPointSizeF(round(_BASE_APP_FONT_PT * scale, 1))
         app.setFont(scaled_font)
     if hasattr(app_or_widget, "setPalette"):
-        app_or_widget.setPalette(palette)
+        app_or_widget.setPalette(build_qpalette(tokens))
     if hasattr(app_or_widget, "setStyleSheet"):
         app_or_widget.setStyleSheet(qss)
     return tokens

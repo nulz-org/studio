@@ -1,24 +1,28 @@
-"""Tabbed Settings dialog: Appearance, Connection, Recording, and Updates."""
+"""System-Settings style dialog (QListWidget + QStackedWidget): Appearance, Connection, Recording, Updates."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
     QRadioButton,
-    QTabWidget,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -31,7 +35,9 @@ from tools.can_dashboard.audio import (
 )
 from tools.can_dashboard.cli import parse_standard_can_id
 from tools.can_dashboard.model import DEFAULT_BITRATE
+from tools.can_dashboard.qt_ui.theme import configure_form_layout
 from tools.can_dashboard.settings import (
+    DEFAULT_TOOLBAR_BUTTON_STYLE,
     DEFAULT_UI_RATE,
     DEFAULT_UPDATE_CHANNEL,
     default_logs_dir,
@@ -39,6 +45,7 @@ from tools.can_dashboard.settings import (
     normalize_sound_overrides,
     normalize_sound_scheme,
     normalize_theme,
+    normalize_toolbar_button_style,
     normalize_ui_scale,
     normalize_update_channel,
 )
@@ -81,6 +88,11 @@ UPDATE_CHANNEL_OPTIONS: tuple[tuple[str, str], ...] = (
     ("Pre-releases (beta / rc)", "prerelease"),
 )
 
+TOOLBAR_STYLE_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("Icons & Text", "icon_text"),
+    ("Icons Only", "icon_only"),
+)
+
 
 @dataclass(frozen=True)
 class SettingsDialogResult:
@@ -105,6 +117,8 @@ class SettingsDialogResult:
     auto_check_updates: bool = True
     update_channel: str = DEFAULT_UPDATE_CHANNEL
     skipped_version: str = ""
+    toolbar_button_style: str = DEFAULT_TOOLBAR_BUTTON_STYLE
+    dock_hover_open: bool = False
 
 
 class SoundOverridesDialog(QDialog):
@@ -138,8 +152,7 @@ class SoundOverridesDialog(QDialog):
         hint.setWordWrap(True)
         root.addWidget(hint)
 
-        form = QFormLayout()
-        form.setSpacing(6)
+        form = configure_form_layout(QFormLayout(), spacing=6)
         sys_sounds = available_system_sounds()
         for cue_key, cue_label in CUE_LABELS:
             row = QHBoxLayout()
@@ -175,20 +188,22 @@ class SoundOverridesDialog(QDialog):
             form.addRow(cue_label, row)
         root.addLayout(form)
 
-        buttons = QHBoxLayout()
-        reset_btn = QPushButton("Reset to Defaults", self)
-        reset_btn.clicked.connect(self._reset_defaults)
-        buttons.addWidget(reset_btn)
-        buttons.addStretch(1)
-        cancel_btn = QPushButton("Cancel", self)
-        cancel_btn.clicked.connect(self.reject)
-        ok_btn = QPushButton("OK", self)
-        ok_btn.setProperty("accent", "true")
-        ok_btn.setDefault(True)
-        ok_btn.clicked.connect(self._on_ok)
-        buttons.addWidget(cancel_btn)
-        buttons.addWidget(ok_btn)
-        root.addLayout(buttons)
+        box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.RestoreDefaults
+            | QDialogButtonBox.StandardButton.Cancel
+            | QDialogButtonBox.StandardButton.Ok,
+            self,
+        )
+        reset_btn = box.button(QDialogButtonBox.StandardButton.RestoreDefaults)
+        if reset_btn is not None:
+            reset_btn.setText("Reset to Defaults")
+            reset_btn.clicked.connect(self._reset_defaults)
+        ok_btn = box.button(QDialogButtonBox.StandardButton.Ok)
+        if ok_btn is not None:
+            ok_btn.setDefault(True)
+        box.accepted.connect(self._on_ok)
+        box.rejected.connect(self.reject)
+        root.addWidget(box)
 
     def _preview_cue(self, cue_key: str, choice: str) -> None:
         prev_scheme = self._player.scheme
@@ -213,7 +228,7 @@ class SoundOverridesDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
-    """Tabbed Settings dialog: Appearance, Connection, Recording, and Updates."""
+    """Two-pane System-Settings style dialog (QListWidget + QStackedWidget)."""
 
     def __init__(
         self,
@@ -241,6 +256,8 @@ class SettingsDialog(QDialog):
         auto_check_updates: bool = True,
         update_channel: str = DEFAULT_UPDATE_CHANNEL,
         skipped_version: str = "",
+        toolbar_button_style: str = DEFAULT_TOOLBAR_BUTTON_STYLE,
+        dock_hover_open: bool = False,
         on_check_updates: Callable[[], None] | None = None,
         on_preview_theme: Callable[[str], None] | None = None,
         on_preview_appearance: Callable[[str, float], None] | None = None,
@@ -249,9 +266,12 @@ class SettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.setMinimumWidth(500)
+        self.setMinimumWidth(820)
+        self.setMinimumHeight(440)
         self._initial_theme = normalize_theme(theme)
         self._initial_scale = normalize_ui_scale(ui_scale)
+        self._initial_can_id = int(can_id)
+        self._initial_autostart = bool(autostart)
         self._last_previewed: tuple[str, float] = (self._initial_theme, self._initial_scale)
         self._on_preview_theme = on_preview_theme
         self._on_preview_appearance = on_preview_appearance
@@ -268,33 +288,55 @@ class SettingsDialog(QDialog):
         root.setContentsMargins(14, 14, 14, 14)
         root.setSpacing(10)
 
-        self.tabs = QTabWidget(self)
-        self.tabs.setDocumentMode(False)
-        root.addWidget(self.tabs, 1)
+        body = QHBoxLayout()
+        body.setSpacing(14)
 
-        # Tab 0: Appearance & Audio
-        appearance_tab = QWidget(self.tabs)
+        self.nav_list = QListWidget(self)
+        self.nav_list.setObjectName("SettingsNavList")
+        self.nav_list.setSpacing(1)
+        self.nav_list.setFixedWidth(148)
+        self.pages_stack = QStackedWidget(self)
+        self.nav_list.currentRowChanged.connect(self.pages_stack.setCurrentIndex)
+        body.addWidget(self.nav_list)
+        body.addWidget(self.pages_stack, 1)
+        root.addLayout(body, 1)
+
+        def _make_section_header(title: str, parent_w: QWidget) -> QLabel:
+            lbl = QLabel(title, parent_w)
+            lbl.setStyleSheet("font-size: 14px; font-weight: 600; padding-bottom: 2px;")
+            return lbl
+
+        def _add_page(widget: QWidget, title: str) -> int:
+            idx = self.pages_stack.addWidget(widget)
+            self.nav_list.addItem(QListWidgetItem(title))
+            return idx
+
+        # Page 0: Appearance & Audio
+        appearance_tab = QWidget(self.pages_stack)
         app_layout = QVBoxLayout(appearance_tab)
-        app_layout.setContentsMargins(12, 12, 12, 12)
-        app_layout.setSpacing(8)
-        self.dark_radio = QRadioButton("Dark Instrument - High-contrast black console for cabin / night", appearance_tab)
-        self.day_radio = QRadioButton("Daylight - Pure neutral white console for direct sunlight", appearance_tab)
+        app_layout.setContentsMargins(6, 4, 6, 4)
+        app_layout.setSpacing(10)
+
+        app_layout.addWidget(_make_section_header("Appearance & Audio", appearance_tab))
+
+        app_form = configure_form_layout(QFormLayout(), spacing=9)
+
+        theme_box = QWidget(appearance_tab)
+        theme_col = QVBoxLayout(theme_box)
+        theme_col.setContentsMargins(0, 0, 0, 0)
+        theme_col.setSpacing(4)
+        self.dark_radio = QRadioButton("Dark Instrument - High-contrast console for cabin / night", theme_box)
+        self.day_radio = QRadioButton("Daylight - Neutral light console for direct sunlight", theme_box)
         if self._initial_theme == "day":
             self.day_radio.setChecked(True)
         else:
             self.dark_radio.setChecked(True)
         self.dark_radio.toggled.connect(lambda checked: self._preview_appearance() if checked else None)
         self.day_radio.toggled.connect(lambda checked: self._preview_appearance() if checked else None)
-        app_layout.addWidget(self.dark_radio)
-        app_layout.addWidget(self.day_radio)
+        theme_col.addWidget(self.dark_radio)
+        theme_col.addWidget(self.day_radio)
+        app_form.addRow("Theme:", theme_box)
 
-        self.fps_check = QCheckBox("Show FPS && frame-time overlay", appearance_tab)
-        self.fps_check.setChecked(bool(show_fps_overlay))
-        app_layout.addWidget(self.fps_check)
-
-        scale_row = QHBoxLayout()
-        scale_row.setSpacing(8)
-        scale_lbl = QLabel("UI Scale:", appearance_tab)
         self.ui_scale_combo = QComboBox(appearance_tab)
         norm_scale = self._initial_scale
         matched_idx = 0
@@ -307,14 +349,18 @@ class SettingsDialog(QDialog):
             matched_idx = self.ui_scale_combo.count() - 1
         self.ui_scale_combo.setCurrentIndex(matched_idx)
         self.ui_scale_combo.currentIndexChanged.connect(self._preview_appearance)
-        scale_row.addWidget(scale_lbl)
-        scale_row.addWidget(self.ui_scale_combo)
-        scale_row.addStretch(1)
-        app_layout.addLayout(scale_row)
+        app_form.addRow("UI Scale:", self.ui_scale_combo)
 
-        unit_row = QHBoxLayout()
-        unit_row.setSpacing(8)
-        unit_lbl = QLabel("Display Units:", appearance_tab)
+        self.toolbar_style_combo = QComboBox(appearance_tab)
+        norm_tb = normalize_toolbar_button_style(toolbar_button_style)
+        tb_idx = 0
+        for idx, (lbl, val) in enumerate(TOOLBAR_STYLE_OPTIONS):
+            self.toolbar_style_combo.addItem(lbl, val)
+            if val == norm_tb:
+                tb_idx = idx
+        self.toolbar_style_combo.setCurrentIndex(tb_idx)
+        app_form.addRow("Toolbar Style:", self.toolbar_style_combo)
+
         self.unit_system_combo = QComboBox(appearance_tab)
         norm_units = "imperial" if str(unit_system or "").strip().lower() == "imperial" else "metric"
         unit_idx = 0
@@ -323,19 +369,10 @@ class SettingsDialog(QDialog):
             if val == norm_units:
                 unit_idx = idx
         self.unit_system_combo.setCurrentIndex(unit_idx)
-        unit_row.addWidget(unit_lbl)
-        unit_row.addWidget(self.unit_system_combo)
-        unit_row.addStretch(1)
-        app_layout.addLayout(unit_row)
-
-        self.sound_check = QCheckBox("Enable sound effects (connect, stream, record, marker, AI agent)", appearance_tab)
-        self.sound_check.setChecked(bool(sound_effects))
-        self.sound_check.toggled.connect(self._sync_sound_controls)
-        app_layout.addWidget(self.sound_check)
+        app_form.addRow("Display Units:", self.unit_system_combo)
 
         sound_row = QHBoxLayout()
         sound_row.setSpacing(8)
-        sound_lbl = QLabel("Sound pack:", appearance_tab)
         self.sound_scheme_combo = QComboBox(appearance_tab)
         norm_scheme = normalize_sound_scheme(sound_scheme)
         scheme_idx = 0
@@ -346,33 +383,52 @@ class SettingsDialog(QDialog):
         self.sound_scheme_combo.setCurrentIndex(scheme_idx)
         self.configure_sounds_btn = QPushButton("Configure Sounds...", appearance_tab)
         self.configure_sounds_btn.clicked.connect(self._open_sound_overrides)
-        sound_row.addWidget(sound_lbl)
         sound_row.addWidget(self.sound_scheme_combo)
         sound_row.addWidget(self.configure_sounds_btn)
         sound_row.addStretch(1)
-        app_layout.addLayout(sound_row)
+        app_form.addRow("Sound Pack:", sound_row)
+
+        opts_box = QWidget(appearance_tab)
+        opts_col = QVBoxLayout(opts_box)
+        opts_col.setContentsMargins(0, 2, 0, 0)
+        opts_col.setSpacing(6)
+        self.fps_check = QCheckBox("Show FPS && frame-time overlay", opts_box)
+        self.fps_check.setChecked(bool(show_fps_overlay))
+        opts_col.addWidget(self.fps_check)
+
+        self.dock_hover_check = QCheckBox("Auto-Hide side panels open on mouse hover", opts_box)
+        self.dock_hover_check.setChecked(bool(dock_hover_open))
+        opts_col.addWidget(self.dock_hover_check)
+
+        self.sound_check = QCheckBox("Enable sound effects (connect, stream, record, marker, AI)", opts_box)
+        self.sound_check.setChecked(bool(sound_effects))
+        self.sound_check.toggled.connect(self._sync_sound_controls)
+        opts_col.addWidget(self.sound_check)
+        app_form.addRow("Interface:", opts_box)
+
+        app_layout.addLayout(app_form)
         self._sync_sound_controls()
         app_layout.addStretch(1)
-        self.tabs.addTab(appearance_tab, "Appearance")
+        _add_page(appearance_tab, "Appearance")
 
-        # Tab 1: Connection & Protocol (memory-only for CAN/transport params)
-        conn_tab = QWidget(self.tabs)
+        # Page 1: Connection & Protocol (memory-only for CAN/transport params)
+        conn_tab = QWidget(self.pages_stack)
         conn_outer = QVBoxLayout(conn_tab)
-        conn_outer.setContentsMargins(12, 12, 12, 12)
-        conn_outer.setSpacing(8)
+        conn_outer.setContentsMargins(6, 4, 6, 4)
+        conn_outer.setSpacing(10)
+        conn_outer.addWidget(_make_section_header("Connection & Protocol", conn_tab))
         conn_hint = QLabel("Transport parameters are session-only and are not persisted to disk.", conn_tab)
         conn_hint.setProperty("role", "muted")
         conn_hint.setWordWrap(True)
         conn_outer.addWidget(conn_hint)
 
-        form = QFormLayout()
-        form.setSpacing(8)
+        form = configure_form_layout(QFormLayout(), spacing=9)
 
         self.provider_combo = QComboBox(conn_tab)
         self.provider_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
-        self.provider_combo.setMinimumContentsLength(32)
+        self.provider_combo.setMinimumContentsLength(24)
         init_prov = (provider_id or "python-can").strip().lower()
         matched_prov_idx = 0
         for prov in self._transport_registry.providers():
@@ -385,13 +441,14 @@ class SettingsDialog(QDialog):
                 matched_prov_idx = self.provider_combo.count() - 1
         self.provider_combo.setCurrentIndex(matched_prov_idx)
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
-        form.addRow("Adapter provider", self.provider_combo)
+        form.addRow("Adapter provider:", self.provider_combo)
 
         self.interface_combo = QComboBox(conn_tab)
         self.interface_combo.setEditable(True)
-        form.addRow("Backend / protocol", self.interface_combo)
+        form.addRow("Backend / protocol:", self.interface_combo)
 
         ch_row = QHBoxLayout()
+        ch_row.setContentsMargins(0, 0, 0, 0)
         ch_row.setSpacing(6)
         self.channel_combo = QComboBox(conn_tab)
         self.channel_combo.setEditable(True)
@@ -407,7 +464,7 @@ class SettingsDialog(QDialog):
         self.scan_adapters_btn.clicked.connect(self.scan_adapters)
         ch_row.addWidget(self.channel_combo, 1)
         ch_row.addWidget(self.scan_adapters_btn)
-        form.addRow("CAN interface", ch_row)
+        form.addRow("CAN interface:", ch_row)
 
         self.scan_status_label = QLabel("", conn_tab)
         self.scan_status_label.setProperty("role", "muted")
@@ -426,13 +483,9 @@ class SettingsDialog(QDialog):
             self.bitrate_combo.setCurrentIndex(matched_br)
         else:
             self.bitrate_combo.setCurrentText(str(init_bitrate))
-        form.addRow("Bitrate / baud", self.bitrate_combo)
+        form.addRow("Bitrate / baud:", self.bitrate_combo)
 
         self._populate_interfaces_for_provider(preferred_interface=interface)
-
-        self.can_id_edit = QLineEdit(f"0x{can_id:03X}", conn_tab)
-        self.can_id_edit.setPlaceholderText("0x6F0")
-        form.addRow("CAN Frame ID", self.can_id_edit)
 
         self.ack_check = QCheckBox("ACK \u00b7 active acknowledgement (required for control frames)", conn_tab)
         self.ack_check.setChecked(bool(ack))
@@ -441,53 +494,47 @@ class SettingsDialog(QDialog):
         self.demo_check = QCheckBox("DEMO \u00b7 deterministic software source", conn_tab)
         self.demo_check.setChecked(bool(demo))
         form.addRow("", self.demo_check)
-
-        self.auto_check = QCheckBox("AUTO \u00b7 ECU EEPROM telemetry autostart", conn_tab)
-        self.auto_check.setChecked(bool(autostart))
-        form.addRow("", self.auto_check)
         conn_outer.addLayout(form)
         conn_outer.addStretch(1)
-        self._conn_tab_index = self.tabs.addTab(conn_tab, "Connection")
+        self._conn_tab_index = _add_page(conn_tab, "Connection")
 
-        # Tab 2: Recording & Logs (persisted)
-        rec_tab = QWidget(self.tabs)
+        # Page 2: Recording & Logs (persisted)
+        rec_tab = QWidget(self.pages_stack)
         rec_outer = QVBoxLayout(rec_tab)
-        rec_outer.setContentsMargins(12, 12, 12, 12)
-        rec_outer.setSpacing(8)
-        rec_form = QFormLayout()
-        rec_form.setSpacing(8)
+        rec_outer.setContentsMargins(6, 4, 6, 4)
+        rec_outer.setSpacing(10)
+        rec_outer.addWidget(_make_section_header("Recording & Logs", rec_tab))
+        rec_form = configure_form_layout(QFormLayout(), spacing=9)
         dir_row = QHBoxLayout()
+        dir_row.setContentsMargins(0, 0, 0, 0)
         dir_row.setSpacing(6)
         self.logs_dir_edit = QLineEdit(logs_dir, rec_tab)
         self.logs_dir_edit.setPlaceholderText(str(default_logs_dir()))
+        self.logs_dir_edit.setCursorPosition(0)
         dir_row.addWidget(self.logs_dir_edit, 1)
         self.browse_logs_btn = QPushButton("Browse...", rec_tab)
         self.browse_logs_btn.clicked.connect(self._browse_logs_dir)
         dir_row.addWidget(self.browse_logs_btn)
-        rec_form.addRow("Logs folder", dir_row)
+        rec_form.addRow("Logs folder:", dir_row)
 
         self.trc_check = QCheckBox("TRC \u00b7 pair raw PCAN CAN trace on record", rec_tab)
         self.trc_check.setChecked(bool(record_trc))
         rec_form.addRow("", self.trc_check)
         rec_outer.addLayout(rec_form)
         rec_outer.addStretch(1)
-        self.tabs.addTab(rec_tab, "Recording")
+        _add_page(rec_tab, "Recording")
 
-        # Tab 3: Updates (persisted)
-        upd_tab = QWidget(self.tabs)
+        # Page 3: Updates (persisted)
+        upd_tab = QWidget(self.pages_stack)
         upd_layout = QVBoxLayout(upd_tab)
-        upd_layout.setContentsMargins(12, 12, 12, 12)
-        upd_layout.setSpacing(8)
-        self.auto_update_check = QCheckBox(
-            "Check for updates automatically",
-            upd_tab,
-        )
-        self.auto_update_check.setChecked(bool(auto_check_updates))
-        upd_layout.addWidget(self.auto_update_check)
+        upd_layout.setContentsMargins(6, 4, 6, 4)
+        upd_layout.setSpacing(10)
+        upd_layout.addWidget(_make_section_header("Software Updates", upd_tab))
 
+        upd_form = configure_form_layout(QFormLayout(), spacing=9)
         upd_row = QHBoxLayout()
+        upd_row.setContentsMargins(0, 0, 0, 0)
         upd_row.setSpacing(8)
-        upd_lbl = QLabel("Update channel:", upd_tab)
         self.update_channel_combo = QComboBox(upd_tab)
         norm_channel = normalize_update_channel(update_channel)
         ch_idx = 0
@@ -496,14 +543,20 @@ class SettingsDialog(QDialog):
             if val == norm_channel:
                 ch_idx = idx
         self.update_channel_combo.setCurrentIndex(ch_idx)
-        upd_row.addWidget(upd_lbl)
         upd_row.addWidget(self.update_channel_combo)
-        upd_row.addStretch(1)
         if on_check_updates is not None:
             self.check_updates_now_btn = QPushButton("Check Now...", upd_tab)
             self.check_updates_now_btn.clicked.connect(on_check_updates)
             upd_row.addWidget(self.check_updates_now_btn)
-        upd_layout.addLayout(upd_row)
+        upd_row.addStretch(1)
+        upd_form.addRow("Update channel:", upd_row)
+
+        self.auto_update_check = QCheckBox(
+            "Check for updates automatically",
+            upd_tab,
+        )
+        self.auto_update_check.setChecked(bool(auto_check_updates))
+        upd_form.addRow("", self.auto_update_check)
 
         self._skipped_row = QWidget(upd_tab)
         skipped_layout = QHBoxLayout(self._skipped_row)
@@ -515,10 +568,11 @@ class SettingsDialog(QDialog):
         self.clear_skipped_btn.clicked.connect(self._clear_skipped_version)
         skipped_layout.addWidget(self.skipped_version_label, 1)
         skipped_layout.addWidget(self.clear_skipped_btn)
-        upd_layout.addWidget(self._skipped_row)
+        upd_form.addRow("", self._skipped_row)
         self._sync_skipped_version_ui()
+        upd_layout.addLayout(upd_form)
         upd_layout.addStretch(1)
-        self.tabs.addTab(upd_tab, "Updates")
+        _add_page(upd_tab, "Updates")
 
         self.plugin_section_widgets: dict[str, QWidget] = {}
         self._plugin_sections_bound: list[tuple[Any, QWidget, int]] = []
@@ -527,15 +581,17 @@ class SettingsDialog(QDialog):
             if not callable(factory):
                 continue
             try:
-                widget = factory(self.tabs)
+                widget = factory(self.pages_stack)
             except Exception:
                 continue
             if isinstance(widget, QWidget):
-                tab_idx = self.tabs.addTab(
+                tab_idx = _add_page(
                     widget, str(getattr(section, "title", section.section_id))
                 )
                 self.plugin_section_widgets[str(section.section_id)] = widget
                 self._plugin_sections_bound.append((section, widget, tab_idx))
+
+        self.nav_list.setCurrentRow(0)
 
         self.error_label = QLabel("")
         self.error_label.setProperty("role", "error")
@@ -543,17 +599,19 @@ class SettingsDialog(QDialog):
         self.error_label.hide()
         root.addWidget(self.error_label)
 
-        buttons = QHBoxLayout()
-        buttons.addStretch(1)
-        self.cancel_btn = QPushButton("Cancel")
-        self.cancel_btn.clicked.connect(self.reject)
-        self.apply_btn = QPushButton("Apply")
-        self.apply_btn.setProperty("accent", "true")
+        self.button_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Cancel
+            | QDialogButtonBox.StandardButton.Ok,
+            self,
+        )
+        self.cancel_btn = self.button_box.button(QDialogButtonBox.StandardButton.Cancel)
+        self.apply_btn = self.button_box.button(QDialogButtonBox.StandardButton.Ok)
+        assert self.cancel_btn is not None and self.apply_btn is not None
+        self.apply_btn.setText("Apply")
         self.apply_btn.setDefault(True)
+        self.cancel_btn.clicked.connect(self.reject)
         self.apply_btn.clicked.connect(self._on_apply)
-        buttons.addWidget(self.cancel_btn)
-        buttons.addWidget(self.apply_btn)
-        root.addLayout(buttons)
+        root.addWidget(self.button_box)
 
     def _sync_sound_controls(self) -> None:
         enabled = self.sound_check.isChecked()
@@ -752,20 +810,15 @@ class SettingsDialog(QDialog):
             raise ValueError(f"Bitrate/baud rate out of range (1200..8000000): {val}")
         return val
 
+    def select_section(self, index: int) -> None:
+        if 0 <= index < self.nav_list.count():
+            self.nav_list.setCurrentRow(index)
+
     def _on_apply(self) -> None:
-        raw_id = self.can_id_edit.text().strip()
-        try:
-            can_id = parse_standard_can_id(raw_id)
-        except ValueError as error:
-            self.tabs.setCurrentIndex(self._conn_tab_index)
-            self.error_label.setText(str(error))
-            self.error_label.show()
-            self.can_id_edit.setFocus()
-            return
         try:
             bitrate = self._parse_bitrate()
         except ValueError as error:
-            self.tabs.setCurrentIndex(self._conn_tab_index)
+            self.select_section(self._conn_tab_index)
             self.error_label.setText(str(error))
             self.error_label.show()
             self.bitrate_combo.setFocus()
@@ -782,7 +835,7 @@ class SettingsDialog(QDialog):
                 live_ifaces = ()
             if live_ifaces and interface not in live_ifaces:
                 allowed = ", ".join(live_ifaces)
-                self.tabs.setCurrentIndex(self._conn_tab_index)
+                self.select_section(self._conn_tab_index)
                 self.error_label.setText(
                     f"Interface {interface!r} is not supported for live CAN on {provider_id} (supported: {allowed})"
                 )
@@ -794,7 +847,7 @@ class SettingsDialog(QDialog):
             if provider_id == "python-can" and interface == "pcan":
                 channel = "PCAN_USBBUS1"
             elif not self.demo_check.isChecked():
-                self.tabs.setCurrentIndex(self._conn_tab_index)
+                self.select_section(self._conn_tab_index)
                 self.error_label.setText(
                     f"Channel / DLL path is required for {provider_id}/{interface}"
                 )
@@ -810,7 +863,7 @@ class SettingsDialog(QDialog):
                 elif callable(widget_validate):
                     widget_validate()
             except Exception as error:
-                self.tabs.setCurrentIndex(tab_idx)
+                self.select_section(tab_idx)
                 self.error_label.setText(str(error))
                 self.error_label.show()
                 return
@@ -823,7 +876,7 @@ class SettingsDialog(QDialog):
                 elif callable(widget_apply):
                     widget_apply()
             except Exception as error:
-                self.tabs.setCurrentIndex(tab_idx)
+                self.select_section(tab_idx)
                 self.error_label.setText(str(error))
                 self.error_label.show()
                 return
@@ -833,10 +886,10 @@ class SettingsDialog(QDialog):
             logs_dir=self.logs_dir_edit.text().strip(),
             show_fps_overlay=self.fps_check.isChecked(),
             channel=channel,
-            can_id=can_id,
+            can_id=self._initial_can_id,
             ack=self.ack_check.isChecked(),
             demo=self.demo_check.isChecked(),
-            autostart=self.auto_check.isChecked(),
+            autostart=self._initial_autostart,
             record_trc=self.trc_check.isChecked(),
             ui_rate=DEFAULT_UI_RATE,
             ui_scale=self._selected_scale(),
@@ -850,6 +903,10 @@ class SettingsDialog(QDialog):
             auto_check_updates=self.auto_update_check.isChecked(),
             update_channel=normalize_update_channel(self.update_channel_combo.currentData()),
             skipped_version=self._skipped_version,
+            toolbar_button_style=normalize_toolbar_button_style(
+                self.toolbar_style_combo.currentData()
+            ),
+            dock_hover_open=self.dock_hover_check.isChecked(),
         )
         self._committed = True
         self.accept()

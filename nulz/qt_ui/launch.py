@@ -94,6 +94,7 @@ def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
     install_agent_plugin(window)
     window.plugin_host.load_ui(window)
     window.mount_plugin_ui_contributions()
+    window.restore_saved_dock_layout()
     signal_poll = _install_close_signals(app, window)
 
     try:

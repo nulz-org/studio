@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import math
 
-from PySide6.QtCore import QMimeData, QPoint, Qt, Signal
-from PySide6.QtGui import QColor, QDrag, QKeyEvent, QMouseEvent
+import PySide6QtAds as QtAds
+from PySide6.QtCore import QByteArray, QMimeData, QPoint, Qt, Signal
+from PySide6.QtGui import QAction, QColor, QDrag, QIcon, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -14,7 +16,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QSplitter,
-    QSplitterHandle,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -140,6 +141,8 @@ class ChannelCatalogDock(QFrame):
         self.close_btn.setToolTip("Hide Channel Catalog (Ctrl+K)")
         self.close_btn.clicked.connect(self.close_requested.emit)
         header.addWidget(self.close_btn)
+        # Hidden when hosted inside a PySide6-QtAds CDockWidget (which provides native title, Pin, Float, Close).
+        self._head_bar.hide()
         layout.addWidget(self._head_bar)
 
         inner = QVBoxLayout()
@@ -348,48 +351,62 @@ class ChannelCatalogDock(QFrame):
                 item.setText(1, txt)
 
 
-class _DockSplitterHandle(QSplitterHandle):
-    """Splitter handle supporting double-click width reset and Arrow/Shift+Arrow/Home keyboard resize."""
-
-    def __init__(self, orientation: Qt.Orientation, parent: DockHost) -> None:
-        super().__init__(orientation, parent)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setToolTip("Drag to resize · Double-click or Home to reset · Left/Right arrows resize")
-
-    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            host = self.splitter()
-            if isinstance(host, DockHost):
-                host.reset_visible_dock_width()
-                event.accept()
-                return
-        super().mouseDoubleClickEvent(event)
-
-    def keyPressEvent(self, event: QKeyEvent) -> None:
-        host = self.splitter()
-        if not isinstance(host, DockHost):
-            super().keyPressEvent(event)
-            return
-        key = event.key()
-        if key == Qt.Key.Key_Home:
-            host.reset_visible_dock_width()
-            event.accept()
-            return
-        if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
-            step = 36 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 12
-            delta = -step if key == Qt.Key.Key_Left else step
-            if host.visible_dock_side() == "right":
-                delta = -delta
-            host.nudge_visible_dock_width(delta)
-            event.accept()
-            return
-        super().keyPressEvent(event)
+_ADS_CONFIGURED = False
 
 
-class DockHost(QSplitter):
-    """Splitter hosting left/right DockRegistry side docks around a central workspace."""
+def _configure_ads_once() -> None:
+    """Configure process-wide PySide6-QtAds flags before creating a CDockManager."""
+    global _ADS_CONFIGURED
+    if _ADS_CONFIGURED:
+        return
+    QtAds.CDockManager.setConfigFlag(
+        QtAds.CDockManager.eConfigFlag.OpaqueSplitterResize, True
+    )
+    QtAds.CDockManager.setConfigFlag(
+        QtAds.CDockManager.eConfigFlag.DisableStylesheet, True
+    )
+    QtAds.CDockManager.setConfigFlag(
+        QtAds.CDockManager.eConfigFlag.XmlCompressionEnabled, False
+    )
+    QtAds.CDockManager.setConfigFlag(
+        QtAds.CDockManager.eConfigFlag.FocusHighlighting, True
+    )
+    QtAds.CDockManager.setConfigFlag(
+        QtAds.CDockManager.eConfigFlag.DockAreaHasUndockButton, False
+    )
+    QtAds.CDockManager.setConfigFlag(
+        QtAds.CDockManager.eConfigFlag.DockAreaHasTabsMenuButton, True
+    )
+    QtAds.CDockManager.setConfigFlag(
+        QtAds.CDockManager.eConfigFlag.DockAreaDynamicTabsMenuButtonVisibility, True
+    )
+    QtAds.CDockManager.setConfigFlag(
+        QtAds.CDockManager.eConfigFlag.ActiveTabHasCloseButton, False
+    )
+    QtAds.CDockManager.setConfigFlag(
+        QtAds.CDockManager.eConfigFlag.AllTabsHaveCloseButton, False
+    )
+    QtAds.CDockManager.setConfigFlag(
+        QtAds.CDockManager.eConfigFlag.DockAreaHasCloseButton, True
+    )
+    QtAds.CDockManager.setConfigFlag(
+        QtAds.CDockManager.eConfigFlag.AlwaysShowTabs, False
+    )
+    QtAds.CDockManager.setAutoHideConfigFlags(
+        QtAds.CDockManager.eAutoHideFlag.AutoHideFeatureEnabled
+        | QtAds.CDockManager.eAutoHideFlag.DockAreaHasAutoHideButton
+        | QtAds.CDockManager.eAutoHideFlag.AutoHideButtonCheckable
+        | QtAds.CDockManager.eAutoHideFlag.AutoHideHasCloseButton
+        | QtAds.CDockManager.eAutoHideFlag.AutoHideCloseOnOutsideMouseClick
+    )
+    _ADS_CONFIGURED = True
+
+
+class DockHost(QWidget):
+    """PySide6-QtAds dock manager hosting Auto-Hide/Pin sidebars around a central workspace."""
 
     dock_width_changed = Signal(str, int)
+    dock_visibility_changed = Signal(str, bool)
 
     def __init__(
         self,
@@ -397,18 +414,294 @@ class DockHost(QSplitter):
         *,
         registry: DockRegistry | None = None,
         initial_widths: dict[str, int] | None = None,
+        hover_open: bool = False,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(Qt.Orientation.Horizontal, parent)
-        self.setChildrenCollapsible(False)
-        self.setHandleWidth(4)
+        super().__init__(parent)
+        _configure_ads_once()
         self.registry = registry or default_dock_registry()
         self._widths: dict[str, int] = dict(initial_widths or {})
         self._dock_widgets: dict[str, QWidget] = {}
+        self._cdocks: dict[str, QtAds.CDockWidget] = {}
         self._center = center
         self._center.setMinimumWidth(240)
-        self.addWidget(center)
-        self.splitterMoved.connect(self._on_splitter_moved)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        self.manager = QtAds.CDockManager(self)
+        root.addWidget(self.manager, 1)
+
+        self._central_dock = self.manager.createDockWidget("Workspace")
+        self._central_dock.setObjectName("Dock_WorkspaceCentral")
+        self._central_dock.setFeature(
+            QtAds.CDockWidget.DockWidgetFeature.NoTab, True
+        )
+        self._central_dock.setWidget(center)
+        self._central_area = self.manager.setCentralWidget(self._central_dock)
+        self._central_area.setAllowedAreas(QtAds.OuterDockAreas)
+        self.set_hover_open(hover_open)
+
+    def _sidebar_for_side(self, side: str):
+        return QtAds.SideBarLeft if side == "left" else QtAds.SideBarRight
+
+    def _dock_area_for_side(self, side: str):
+        return (
+            QtAds.LeftDockWidgetArea
+            if side == "left"
+            else QtAds.RightDockWidgetArea
+        )
+
+    def set_hover_open(self, enabled: bool) -> None:
+        """Toggle Visual Studio style open-on-hover for Auto-Hide sidebar tabs."""
+        QtAds.CDockManager.setAutoHideConfigFlag(
+            QtAds.CDockManager.eAutoHideFlag.AutoHideShowOnMouseOver,
+            bool(enabled),
+        )
+
+    def set_theme(self, theme: ThemeTokens) -> None:
+        """Apply refined Auto-Hide tab chrome and theme surfaces to PySide6-QtAds."""
+        mgr = getattr(self, "manager", None)
+        if mgr is None:
+            return
+        if theme.is_dark:
+            bg = "#161616"
+            rail_bg = "#121212"
+            title_bg = "#1a1a1a"
+            tab_idle_bg = "transparent"
+            tab_active_bg = "#262626"
+            tab_hover_bg = "#1f1f1f"
+            border = "#282828"
+            hover_accent = "#555555"
+            active_accent = "#7a7a7a"
+            text_idle = theme.muted
+            text_active = theme.text
+            splitter_bg = "#242424"
+            title_btn_hover = "rgba(255, 255, 255, 32)"
+            title_btn_press = "rgba(255, 255, 255, 64)"
+            pin_icon = "url(:/ads/images/vs-pin-button-pinned-focused.svg)"
+            close_icon = "url(:/ads/images/close-button-focused.svg)"
+            min_icon = "url(:/ads/images/minimize-button-focused.svg)"
+            tabs_icon = "url(:/ads/images/tabs-menu-button_dark.svg)"
+        else:
+            bg = "#f2f2f2"
+            rail_bg = "#eaeaea"
+            title_bg = "#eaeaea"
+            tab_idle_bg = "transparent"
+            tab_active_bg = "#ffffff"
+            tab_hover_bg = "rgba(0, 0, 0, 0.06)"
+            border = "#d0d0d0"
+            hover_accent = "#999999"
+            active_accent = "#666666"
+            text_idle = theme.muted
+            text_active = theme.text
+            splitter_bg = "#d0d0d0"
+            title_btn_hover = "rgba(0, 0, 0, 20)"
+            title_btn_press = "rgba(0, 0, 0, 40)"
+            pin_icon = "url(:/ads/images/vs-pin-button.svg)"
+            close_icon = "url(:/ads/images/close-button.svg)"
+            min_icon = "url(:/ads/images/minimize-button.svg)"
+            tabs_icon = "url(:/ads/images/tabs-menu-button.svg)"
+
+        title_h = scaled_px(29)
+        override = f"""
+ads--CDockContainerWidget,
+ads--CDockAreaWidget,
+ads--CAutoHideDockContainer,
+ads--CDockWidget,
+QScrollArea#dockWidgetScrollArea {{
+    background: {bg};
+    border: none;
+}}
+ads--CAutoHideDockContainer[sideBarLocation="1"] {{
+    border-right: 1px solid {border};
+}}
+ads--CAutoHideDockContainer[sideBarLocation="2"] {{
+    border-left: 1px solid {border};
+}}
+ads--CDockAreaTitleBar {{
+    background: {title_bg};
+    border: none;
+    border-bottom: 1px solid {border};
+    padding: 0px 4px;
+    min-height: {title_h}px;
+}}
+ads--CDockWidgetTab {{
+    background: {title_bg};
+    border: none;
+    border-right: 1px solid {border};
+    border-bottom: 2px solid transparent;
+    padding: 4px 10px;
+    color: {text_idle};
+}}
+ads--CDockWidgetTab QLabel {{
+    color: {text_idle};
+}}
+ads--CDockWidgetTab:hover {{
+    background: {tab_hover_bg};
+    color: {text_active};
+}}
+ads--CDockWidgetTab:hover QLabel {{
+    color: {text_active};
+}}
+ads--CDockWidgetTab[activeTab="true"] {{
+    background: {tab_active_bg};
+    border-bottom: 2px solid {active_accent};
+    color: {text_active};
+}}
+ads--CDockWidgetTab[activeTab="true"] QLabel {{
+    color: {text_active};
+}}
+ads--CAutoHideSideBar {{
+    background-color: {rail_bg};
+    border: none;
+    qproperty-spacing: 0;
+    padding: 0px;
+}}
+ads--CAutoHideSideBar[sideBarLocation="0"] {{
+    border-bottom: 1px solid {border};
+}}
+ads--CAutoHideSideBar[sideBarLocation="1"] {{
+    border-right: 1px solid {border};
+}}
+ads--CAutoHideSideBar[sideBarLocation="2"] {{
+    border-left: 1px solid {border};
+}}
+ads--CAutoHideSideBar[sideBarLocation="3"] {{
+    border-top: 1px solid {border};
+}}
+ads--CAutoHideTab {{
+    qproperty-iconSize: 12px 12px;
+    background-color: {tab_idle_bg};
+    border: none;
+    padding: 4px 10px;
+    min-height: 20px;
+    text-align: center;
+    color: {text_idle};
+    font-size: 11px;
+    font-weight: 500;
+}}
+ads--CAutoHideTab[iconOnly="false"][sideBarLocation="0"],
+ads--CAutoHideTab[iconOnly="false"][sideBarLocation="2"] {{
+    border-top: 2px solid transparent;
+    border-bottom: 2px solid transparent;
+    border-right: 1px solid {border};
+}}
+ads--CAutoHideTab[iconOnly="false"][sideBarLocation="1"],
+ads--CAutoHideTab[iconOnly="false"][sideBarLocation="3"] {{
+    border-bottom: 2px solid transparent;
+    border-top: 2px solid transparent;
+    border-right: 1px solid {border};
+}}
+ads--CAutoHideTab[iconOnly="true"][sideBarLocation="0"] {{
+    border-top: 2px solid transparent;
+}}
+ads--CAutoHideTab[iconOnly="true"][sideBarLocation="1"] {{
+    border-left: 2px solid transparent;
+}}
+ads--CAutoHideTab[iconOnly="true"][sideBarLocation="2"] {{
+    border-right: 2px solid transparent;
+}}
+ads--CAutoHideTab[iconOnly="true"][sideBarLocation="3"] {{
+    border-bottom: 2px solid transparent;
+}}
+ads--CAutoHideTab:hover {{
+    background-color: {tab_hover_bg};
+    color: {text_active};
+}}
+ads--CAutoHideTab:hover[iconOnly="false"][sideBarLocation="0"],
+ads--CAutoHideTab:hover[iconOnly="false"][sideBarLocation="2"] {{
+    border-top: 2px solid {hover_accent};
+}}
+ads--CAutoHideTab:hover[iconOnly="false"][sideBarLocation="1"],
+ads--CAutoHideTab:hover[iconOnly="false"][sideBarLocation="3"] {{
+    border-bottom: 2px solid {hover_accent};
+}}
+ads--CAutoHideTab[activeTab="true"] {{
+    background-color: {tab_active_bg};
+    color: {text_active};
+}}
+ads--CAutoHideTab[iconOnly="false"][sideBarLocation="0"][activeTab="true"],
+ads--CAutoHideTab[iconOnly="false"][sideBarLocation="2"][activeTab="true"] {{
+    border-top: 2px solid {active_accent};
+}}
+ads--CAutoHideTab[iconOnly="false"][sideBarLocation="1"][activeTab="true"],
+ads--CAutoHideTab[iconOnly="false"][sideBarLocation="3"][activeTab="true"] {{
+    border-bottom: 2px solid {active_accent};
+}}
+ads--CAutoHideDockContainer ads--CDockAreaTitleBar,
+ads--CAutoHideDockContainer ads--CDockAreaWidget[focused="true"] ads--CDockAreaTitleBar {{
+    background: {title_bg};
+    border: none;
+    border-bottom: 1px solid {border};
+    padding: 0px 4px;
+    min-height: {title_h}px;
+}}
+ads--CAutoHideDockContainer #autoHideTitleLabel,
+ads--CAutoHideDockContainer ads--CDockAreaTitleBar QLabel {{
+    padding-left: 4px;
+    color: {text_active};
+    font-weight: 600;
+}}
+ads--CAutoHideDockContainer #dockAreaAutoHideButton,
+ads--CDockAreaTitleBar #dockAreaAutoHideButton {{
+    qproperty-icon: {pin_icon};
+    qproperty-iconSize: 14px;
+}}
+ads--CAutoHideDockContainer #dockAreaCloseButton,
+ads--CDockAreaTitleBar #dockAreaCloseButton {{
+    qproperty-icon: {close_icon};
+    qproperty-iconSize: 14px;
+}}
+ads--CAutoHideDockContainer #dockAreaMinimizeButton {{
+    qproperty-icon: {min_icon};
+    qproperty-iconSize: 14px;
+}}
+#tabsMenuButton {{
+    qproperty-icon: {tabs_icon};
+    qproperty-iconSize: 14px;
+}}
+#tabsMenuButton::menu-indicator {{
+    image: none;
+}}
+ads--CTitleBarButton {{
+    padding: 0px 0px;
+    border: none;
+    background: transparent;
+}}
+ads--CAutoHideDockContainer ads--CTitleBarButton:hover,
+ads--CDockAreaTitleBar ads--CTitleBarButton:hover {{
+    background: {title_btn_hover};
+}}
+ads--CAutoHideDockContainer ads--CTitleBarButton:pressed,
+ads--CDockAreaTitleBar ads--CTitleBarButton:pressed {{
+    background: {title_btn_press};
+}}
+ads--CResizeHandle {{
+    background: {bg};
+}}
+ads--CAutoHideDockContainer[sideBarLocation="0"] ads--CResizeHandle {{
+    border-top: 1px solid {border};
+}}
+ads--CAutoHideDockContainer[sideBarLocation="1"] ads--CResizeHandle {{
+    border-left: 1px solid {border};
+}}
+ads--CAutoHideDockContainer[sideBarLocation="2"] ads--CResizeHandle {{
+    border-right: 1px solid {border};
+}}
+ads--CAutoHideDockContainer[sideBarLocation="3"] ads--CResizeHandle {{
+    border-top: 1px solid {border};
+}}
+#sideTabsContainerWidget {{
+    background: transparent;
+}}
+ads--CDockContainerWidget ads--CDockSplitter::handle {{
+    background: {splitter_bg};
+}}
+"""
+        mgr.setStyleSheet(override)
+        mgr.update()
 
     def register_dock_widget(
         self,
@@ -416,147 +709,293 @@ class DockHost(QSplitter):
         widget: QWidget,
         *,
         visible: bool = False,
+        icon: QIcon | None = None,
     ) -> None:
         spec = self.registry.get(dock_id)
         if spec is None:
             raise KeyError(f"dock {dock_id!r} is not registered in DockRegistry")
+        if dock_id in self._cdocks:
+            self.unregister_dock_widget(dock_id)
         widget.setMinimumWidth(spec.min_width)
-        widget.setMaximumWidth(spec.max_width)
         width = self.registry.clamp_width(
             dock_id,
             self._widths.get(dock_id, spec.default_width),
         )
         self._widths[dock_id] = width
         self._dock_widgets[dock_id] = widget
-        if spec.side == "left":
-            self.insertWidget(0, widget)
-        else:
-            self.addWidget(widget)
-        widget.setVisible(visible)
-        self._apply_sizes()
+
+        cdock = self.manager.createDockWidget(spec.title)
+        cdock.setObjectName(f"Dock_{dock_id}")
+        if icon is not None and not icon.isNull():
+            cdock.setIcon(icon)
+        cdock.setWidget(widget)
+        cdock.viewToggled.connect(
+            lambda _open, did=dock_id: self.dock_visibility_changed.emit(
+                did, self.is_dock_visible(did)
+            )
+        )
+        self._cdocks[dock_id] = cdock
+
+        side_loc = self._sidebar_for_side(spec.side)
+        container = self.manager.addAutoHideDockWidget(side_loc, cdock)
+        if container is not None:
+            container.setSize(width)
+            container.collapseView(not bool(visible))
+        self._sync_sidebar_order(spec.side)
+
+    def _sync_sidebar_order(self, side: str) -> None:
+        """Order Auto-Hide tabs on ``side`` strictly by ``(DockSpec.order, dock_id)``."""
+        ordered: list[tuple[int, str, QtAds.CDockWidget]] = []
+        for did, cdock in self._cdocks.items():
+            spec = self.registry.get(did)
+            if spec is not None and spec.side == side and cdock.isAutoHide():
+                ordered.append((spec.order, did, cdock))
+        if len(ordered) < 2:
+            return
+        ordered.sort(key=lambda item: (item[0], item[1]))
+        sb = None
+        tabs = []
+        for _order, _did, cdock in ordered:
+            cont = cdock.autoHideDockContainer()
+            if cont is None:
+                continue
+            tab = cont.autoHideTab()
+            if tab is None:
+                continue
+            if sb is None:
+                sb = cont.autoHideSideBar()
+            if sb is not None and cont.autoHideSideBar() is sb:
+                tabs.append(tab)
+        if sb is None or len(tabs) < 2:
+            return
+        for idx, tab in enumerate(tabs):
+            if sb.indexOfTab(tab) != idx:
+                sb.insertTab(idx, tab)
 
     def dock_widget(self, dock_id: str) -> QWidget | None:
         return self._dock_widgets.get(dock_id)
 
+    def cdock_widget(self, dock_id: str) -> QtAds.CDockWidget | None:
+        return self._cdocks.get(dock_id)
+
+    def all_dock_ids(self) -> tuple[str, ...]:
+        return tuple(self._cdocks.keys())
+
+    def toggle_view_action(self, dock_id: str) -> QAction | None:
+        cdock = self._cdocks.get(dock_id)
+        if cdock is None:
+            return None
+        return cdock.toggleViewAction()
+
+    def set_dock_title(self, dock_id: str, title: str) -> None:
+        cdock = self._cdocks.get(dock_id)
+        if cdock is not None and cdock.windowTitle() != title:
+            cdock.setWindowTitle(title)
+
+    def dock_title(self, dock_id: str) -> str:
+        cdock = self._cdocks.get(dock_id)
+        return cdock.windowTitle() if cdock is not None else ""
+
+    def set_dock_icon(self, dock_id: str, icon: QIcon) -> None:
+        cdock = self._cdocks.get(dock_id)
+        if cdock is not None:
+            cdock.setIcon(icon)
+
     def unregister_dock_widget(self, dock_id: str) -> bool:
         widget = self._dock_widgets.pop(dock_id, None)
-        if widget is None:
+        cdock = self._cdocks.pop(dock_id, None)
+        if widget is None and cdock is None:
             return False
         self._widths.pop(dock_id, None)
-        widget.hide()
-        widget.setParent(None)
-        widget.deleteLater()
-        self._apply_sizes()
+        if cdock is not None:
+            try:
+                cdock.takeWidget()
+            except Exception:
+                pass
+            try:
+                self.manager.removeDockWidget(cdock)
+            except Exception:
+                pass
+            cdock.deleteLater()
+        if widget is not None:
+            widget.hide()
+            widget.setParent(None)
+            widget.deleteLater()
         return True
 
     def is_dock_visible(self, dock_id: str) -> bool:
-        widget = self._dock_widgets.get(dock_id)
-        return widget is not None and not widget.isHidden()
+        cdock = self._cdocks.get(dock_id)
+        if cdock is None or cdock.isClosed():
+            return False
+        if cdock.isAutoHide():
+            container = cdock.autoHideDockContainer()
+            return container is not None and not container.isHidden()
+        return not cdock.isHidden()
 
     def set_dock_visible(self, dock_id: str, visible: bool) -> bool:
-        widget = self._dock_widgets.get(dock_id)
-        if widget is None:
+        cdock = self._cdocks.get(dock_id)
+        if cdock is None:
             return False
-        if visible:
-            spec = self.registry.get(dock_id)
-            if spec is not None:
-                for other_id, other_widget in self._dock_widgets.items():
-                    if other_id == dock_id:
-                        continue
-                    other_spec = self.registry.get(other_id)
-                    if other_spec is not None and other_spec.side == spec.side:
-                        other_widget.setVisible(False)
-        widget.setVisible(visible)
-        self._apply_sizes()
+        want = bool(visible)
+        if want:
+            if cdock.isClosed():
+                cdock.toggleView(True)
+            if cdock.isAutoHide():
+                spec = self.registry.get(dock_id)
+                if spec is not None:
+                    for other_id, other_cdock in self._cdocks.items():
+                        if other_id == dock_id or not other_cdock.isAutoHide():
+                            continue
+                        other_spec = self.registry.get(other_id)
+                        if other_spec is not None and other_spec.side == spec.side:
+                            other_c = other_cdock.autoHideDockContainer()
+                            if other_c is not None and not other_c.isHidden():
+                                other_c.collapseView(True)
+                container = cdock.autoHideDockContainer()
+                if container is not None:
+                    container.collapseView(False)
+            else:
+                cdock.raise_()
+        else:
+            if cdock.isAutoHide():
+                container = cdock.autoHideDockContainer()
+                if container is not None:
+                    container.collapseView(True)
+            else:
+                cdock.toggleView(False)
+        self.dock_visibility_changed.emit(dock_id, self.is_dock_visible(dock_id))
         return True
-
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        self._apply_sizes()
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._apply_sizes()
 
     def toggle_dock(self, dock_id: str) -> bool:
         now_visible = not self.is_dock_visible(dock_id)
         self.set_dock_visible(dock_id, now_visible)
         return now_visible
 
-    def createHandle(self) -> QSplitterHandle:
-        return _DockSplitterHandle(self.orientation(), self)
+    def set_dock_width(self, dock_id: str, width: int) -> bool:
+        cdock = self._cdocks.get(dock_id)
+        if cdock is None:
+            return False
+        clamped = self.registry.clamp_width(dock_id, int(width))
+        self._widths[dock_id] = clamped
+        if cdock.isAutoHide():
+            container = cdock.autoHideDockContainer()
+            if container is not None:
+                container.setSize(clamped)
+                return True
+        area = cdock.dockAreaWidget()
+        if area is not None:
+            parent = area.parentWidget()
+            if isinstance(parent, QSplitter):
+                idx = parent.indexOf(area)
+                if idx >= 0:
+                    sizes = list(parent.sizes())
+                    total = sum(sizes)
+                    if total > 0:
+                        sizes[idx] = clamped
+                        others = [i for i in range(len(sizes)) if i != idx and sizes[i] > 0]
+                        if others:
+                            sizes[others[0]] = max(
+                                200,
+                                total - clamped - sum(sizes[i] for i in others[1:]),
+                            )
+                        parent.setSizes(sizes)
+                        return True
+        widget = self._dock_widgets.get(dock_id)
+        if widget is not None:
+            widget.resize(clamped, widget.height())
+            return True
+        return False
 
-    def reset_visible_dock_width(self) -> None:
-        for dock_id, widget in self._dock_widgets.items():
-            if not widget.isHidden():
-                spec = self.registry.get(dock_id)
-                if spec is not None:
-                    self._widths[dock_id] = spec.default_width
-                    self._apply_sizes()
-                    self.dock_width_changed.emit(dock_id, spec.default_width)
-                return
-
-    def visible_dock_side(self) -> str:
-        for dock_id, widget in self._dock_widgets.items():
-            if not widget.isHidden():
-                spec = self.registry.get(dock_id)
-                if spec is not None:
-                    return spec.side
-        return "left"
+    def dock_widths(self) -> dict[str, int]:
+        if self.isVisible():
+            for dock_id, cdock in self._cdocks.items():
+                if cdock.isAutoHide():
+                    c = cdock.autoHideDockContainer()
+                    if c is not None and not c.isHidden() and c.width() > 0:
+                        self._widths[dock_id] = self.registry.clamp_width(dock_id, c.width())
+                elif not cdock.isClosed() and not cdock.isHidden() and cdock.width() > 0:
+                    self._widths[dock_id] = self.registry.clamp_width(dock_id, cdock.width())
+        return dict(self._widths)
 
     def nudge_visible_dock_width(self, delta_px: int) -> None:
-        for dock_id, widget in self._dock_widgets.items():
-            if not widget.isHidden():
+        for dock_id in self._cdocks:
+            if self.is_dock_visible(dock_id):
                 spec = self.registry.get(dock_id)
                 cur = self._widths.get(dock_id, spec.default_width if spec else 244)
-                clamped = self.registry.clamp_width(dock_id, cur + delta_px)
+                clamped = self.registry.clamp_width(dock_id, cur + int(delta_px))
                 if clamped != cur:
-                    self._widths[dock_id] = clamped
-                    self._apply_sizes()
+                    self.set_dock_width(dock_id, clamped)
                     self.dock_width_changed.emit(dock_id, clamped)
                 return
 
-    def dock_widths(self) -> dict[str, int]:
-        return dict(self._widths)
+    def reset_visible_dock_width(self) -> None:
+        for dock_id in self._cdocks:
+            if self.is_dock_visible(dock_id):
+                spec = self.registry.get(dock_id)
+                if spec is not None:
+                    self.set_dock_width(dock_id, spec.default_width)
+                    self.dock_width_changed.emit(dock_id, spec.default_width)
+                return
 
-    def _apply_sizes(self) -> None:
-        total = self.width() if self.width() > 0 else 960
-        sizes: list[int] = []
-        used = 0
-        min_center = 260
-        for idx in range(self.count()):
-            widget = self.widget(idx)
-            if widget is self._center:
-                sizes.append(-1)
-                continue
-            dock_id = self._id_for_widget(widget)
-            if widget.isHidden() or dock_id is None:
-                sizes.append(0)
-            else:
-                w = self.registry.clamp_width(
-                    dock_id, self._widths.get(dock_id, 280)
-                )
-                max_avail = max(widget.minimumWidth(), total - used - min_center)
-                w = min(w, max_avail)
-                sizes.append(w)
-                used += w
-        center_w = max(min_center, total - used)
-        self.setSizes([center_w if s < 0 else s for s in sizes])
+    def save_layout_state(self) -> str:
+        """Return base64-encoded PySide6-QtAds layout state (docks, auto-hide, pin, sizes)."""
+        raw = bytes(self.manager.saveState())
+        if not raw:
+            return ""
+        return base64.b64encode(raw).decode("ascii")
 
-    def _id_for_widget(self, widget: QWidget) -> str | None:
-        for dock_id, item in self._dock_widgets.items():
-            if item is widget:
-                return dock_id
-        return None
+    def restore_layout_state(self, state_b64: str) -> bool:
+        """Restore a previously saved base64 PySide6-QtAds layout state."""
+        cleaned = (state_b64 or "").strip()
+        if not cleaned:
+            return False
+        try:
+            raw = base64.b64decode(cleaned.encode("ascii"), validate=True)
+        except Exception:
+            return False
+        if not raw:
+            return False
+        return bool(self.manager.restoreState(QByteArray(raw)))
 
-    def _on_splitter_moved(self, _pos: int, _index: int) -> None:
-        sizes = self.sizes()
-        for idx, size in enumerate(sizes):
-            widget = self.widget(idx)
-            dock_id = self._id_for_widget(widget)
-            if dock_id is None or widget.isHidden() or size <= 0:
-                continue
-            clamped = self.registry.clamp_width(dock_id, size)
-            if clamped != self._widths.get(dock_id):
-                self._widths[dock_id] = clamped
-                self.dock_width_changed.emit(dock_id, clamped)
+    def reset_layout(self) -> None:
+        """Return every registered dock to its default collapsed Auto-Hide sidebar."""
+        sides: set[str] = set()
+        for dock_id, cdock in list(self._cdocks.items()):
+            spec = self.registry.get(dock_id)
+            side = spec.side if spec is not None else "left"
+            sides.add(side)
+            width = self.registry.clamp_width(
+                dock_id,
+                spec.default_width if spec is not None else 280,
+            )
+            self._widths[dock_id] = width
+            side_loc = self._sidebar_for_side(side)
+            if cdock.isClosed():
+                cdock.toggleView(True)
+            cdock.setAutoHide(True, side_loc)
+            container = cdock.autoHideDockContainer()
+            if container is not None:
+                container.setSize(width)
+                container.collapseView(True)
+        for side in sides:
+            self._sync_sidebar_order(side)
+
+    def shutdown(self) -> None:
+        """Destroy the underlying CDockManager and its hidden overlay windows."""
+        self._cdocks.clear()
+        self._dock_widgets.clear()
+        mgr = getattr(self, "manager", None)
+        if mgr is None:
+            return
+        try:
+            import shiboken6
+
+            if shiboken6.isValid(mgr):
+                mgr.setStyleSheet("")
+                shiboken6.delete(mgr)
+        except Exception:
+            try:
+                mgr.deleteLater()
+            except Exception:
+                pass
+        self.manager = None  # type: ignore[assignment]

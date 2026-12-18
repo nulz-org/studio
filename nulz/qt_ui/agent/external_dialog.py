@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -105,7 +106,7 @@ class ExternalAgentDialog(QDialog):
         snippet_head.addWidget(self.filename_label, 1)
 
         self.copy_snippet_btn = QPushButton("Copy Configuration")
-        self.copy_snippet_btn.setProperty("accent", "true")
+        self.copy_snippet_btn.setDefault(True)
         self.copy_snippet_btn.clicked.connect(self._copy_snippet)
         snippet_head.addWidget(self.copy_snippet_btn)
         root.addLayout(snippet_head)
@@ -121,21 +122,14 @@ class ExternalAgentDialog(QDialog):
         self.hint_label.setProperty("role", "muted")
         root.addWidget(self.hint_label)
 
-        # Token & footer row
-        footer = QHBoxLayout()
-        self.copy_token_btn = QPushButton("Copy Token")
+        # Token & native QDialogButtonBox footer
+        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
+        self.copy_token_btn = box.addButton("Copy Token", QDialogButtonBox.ButtonRole.ActionRole)
         self.copy_token_btn.clicked.connect(self._copy_token)
-        footer.addWidget(self.copy_token_btn)
-
-        self.rotate_btn = QPushButton("Rotate Token...")
+        self.rotate_btn = box.addButton("Rotate Token...", QDialogButtonBox.ButtonRole.ResetRole)
         self.rotate_btn.clicked.connect(self._handle_rotate_token)
-        footer.addWidget(self.rotate_btn)
-
-        footer.addStretch(1)
-        close_btn = QPushButton("Close")
-        close_btn.clicked.connect(self.accept)
-        footer.addWidget(close_btn)
-        root.addLayout(footer)
+        box.rejected.connect(self.accept)
+        root.addWidget(box)
 
         self.refresh()
 

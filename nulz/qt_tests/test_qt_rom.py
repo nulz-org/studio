@@ -275,9 +275,9 @@ def test_rom_plugin_registers_via_extensions_and_renders_all_widgets_in_both_the
         # Verify dynamic engine/MCU identity label, hierarchical tree, current-tab opening,
         # group-scoped parameters + math input, right-side docks, menu actions, and AxisSetupDialog lock guard.
         assert window.brand_label.text() == "VQ25HR / SH7058"
-        assert not window.brand_label.isHidden()
-        assert window.dock_registry.get(ROM_DOCK_ID).side == "right"
-        assert window.dock_registry.get("channels").side == "right"
+        assert window.brand_label.isHidden()
+        assert window.dock_registry.get(ROM_DOCK_ID).side == "left"
+        assert window.dock_registry.get("channels").side == "left"
         assert "file.demo_recording" not in window._menu_actions
         assert "file.save_preset" not in window._menu_actions
         assert "app.about" in window._menu_actions

@@ -7,8 +7,8 @@ from pathlib import Path
 import tempfile
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEventLoop, QSize
-from PySide6.QtWidgets import QPushButton
+from PySide6.QtCore import QEventLoop, QSize, Qt
+from PySide6.QtWidgets import QPushButton, QToolButton
 
 from tools.can_dashboard.agent.chat_agent import ChatAgent, EngineFactory
 from tools.can_dashboard.agent.session_store import SessionStore
@@ -37,13 +37,13 @@ AGENT_DOCK_ID = "agent_chat"
 
 AGENT_DOCK_SPEC = DockSpec(
     dock_id=AGENT_DOCK_ID,
-    title="AI Chat",
+    title="AI Agent",
     side="left",
     default_width=380,
     min_width=300,
     max_width=640,
     shortcut="Alt+I",
-    order=10,
+    order=30,
 )
 
 
@@ -112,22 +112,22 @@ class AgentWorkbenchPlugin:
         # falling back to modal CanTxConfirmDialog for external MCP agents.
         self.bridge.set_can_tx_confirmer(self._confirm_can_tx_adaptive)
 
-        # Compact MCP status pill in the top bar
-        self.status_pill = QPushButton("MCP: off", window)
+        # Keep MCP status label updated off-toolbar (MCP controls live in Tools -> AI Agent & AI dock).
+        self.status_pill = QToolButton(window)
         self.status_pill.setObjectName("McpPillBtn")
-        self.status_pill.setFixedHeight(20)
+        self.status_pill.setText("MCP: off")
         self.status_pill.setToolTip("Local MCP server status (click to configure External Agent)")
         self.status_pill.clicked.connect(self.open_external_agent_dialog)
-        window.add_topbar_extension_widget(self.status_pill)
+        self.status_pill.hide()
 
-        # AI Chat toggle button in the tab bar (matches ROM and Channels icon style)
-        self.chat_toggle_btn = QPushButton("AI", window.tab_bar)
+        # Keep chat_toggle_btn off the tab strip now that PySide6-QtAds provides the side Auto-Hide tab.
+        self.chat_toggle_btn = QPushButton("AI Agent", window.tab_bar)
         self.chat_toggle_btn.setObjectName("DockToolBtn")
         self.chat_toggle_btn.setIconSize(QSize(14, 14))
         self.chat_toggle_btn.setFixedHeight(24)
         self.chat_toggle_btn.setToolTip("AI Chat Assistant (Alt+I)")
         self.chat_toggle_btn.clicked.connect(self.toggle_chat_dock)
-        window.add_tabbar_tool_button(self.chat_toggle_btn, prepend=True)
+        self.chat_toggle_btn.hide()
 
         # Register AI Agent submenu contribution under Tools
         window.menu_registry.register(self._build_menu_contribution())
@@ -400,28 +400,31 @@ class AgentWorkbenchPlugin:
         else:
             self.status_pill.setText("MCP: off")
             self.status_pill.setProperty("active", "false")
-        self.status_pill.setFixedHeight(scaled_px(20))
         self.status_pill.setStyleSheet("")
         self.status_pill.style().unpolish(self.status_pill)
         self.status_pill.style().polish(self.status_pill)
 
         chat_open = self.window.dock_host.is_dock_visible(AGENT_DOCK_ID)
-        icon_color = t.cyan if chat_open else t.soft
+        icon_color = t.text if chat_open else t.soft
         if self._chat_status == "waiting_question":
-            self.chat_toggle_btn.setText("AI ?")
+            dock_label = "AI Agent ?"
             icon_color = t.amber
             self.chat_toggle_btn.setStyleSheet(f"color: {t.amber}; font-weight: 700;")
         elif self._chat_status in {"running", "compacting"}:
-            self.chat_toggle_btn.setText("AI *")
+            dock_label = "AI Agent *"
             icon_color = t.cyan
             self.chat_toggle_btn.setStyleSheet(f"color: {t.cyan}; font-weight: 700;")
         else:
-            self.chat_toggle_btn.setText("AI")
+            dock_label = "AI Agent"
             self.chat_toggle_btn.setStyleSheet("")
+        self.chat_toggle_btn.setText(dock_label)
+        self.window.dock_host.set_dock_title(AGENT_DOCK_ID, dock_label)
         ico_s = scaled_px(14)
         self.chat_toggle_btn.setFixedHeight(scaled_px(24))
         self.chat_toggle_btn.setIconSize(QSize(ico_s, ico_s))
-        self.chat_toggle_btn.setIcon(render_icon("sparkle", icon_color, ico_s))
+        chat_icon = render_icon("sparkle", icon_color, ico_s)
+        self.chat_toggle_btn.setIcon(chat_icon)
+        self.window.dock_host.set_dock_icon(AGENT_DOCK_ID, chat_icon)
         self.chat_toggle_btn.setProperty("active", "true" if chat_open else "false")
         self.chat_toggle_btn.style().unpolish(self.chat_toggle_btn)
         self.chat_toggle_btn.style().polish(self.chat_toggle_btn)

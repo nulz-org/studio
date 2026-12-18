@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 import time
-from typing import Callable
+from typing import Callable, Sequence
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPainterPath, QPen
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
+    QStatusBar,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -96,14 +97,15 @@ class _ClickableLabel(QLabel):
         super().mousePressEvent(event)
 
 
-class ProtocolFooter(QFrame):
-    """Compact 1-row/2-row protocol status bar matching the prototype's protocol-bar."""
+class ProtocolFooter(QStatusBar):
+    """Native QStatusBar hosting protocol status summary and expandable health details."""
 
     info_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("ProtocolFooter")
+        self.setSizeGripEnabled(False)
         self._theme: ThemeTokens = DARK_THEME
         self._expanded = False
         self._last_badge_html: str = ""
@@ -113,28 +115,29 @@ class ProtocolFooter(QFrame):
         self._last_health_text: str = ""
         self._last_health_update_mono: float = 0.0
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(10, 3, 10, 3)
-        outer.setSpacing(3)
+        container = QWidget(self)
+        outer = QVBoxLayout(container)
+        outer.setContentsMargins(6, 2, 4, 2)
+        outer.setSpacing(2)
 
         row1 = QHBoxLayout()
         row1.setContentsMargins(0, 0, 0, 0)
         row1.setSpacing(8)
 
-        self.status_badge = QLabel("\u25cf OFF")
+        self.status_badge = QLabel("\u25cf OFF", container)
         self.status_badge.setTextFormat(Qt.TextFormat.RichText)
         row1.addWidget(self.status_badge)
 
-        self._sep = QFrame(self)
-        self._sep.setFrameShape(QFrame.Shape.VLine)
+        self._sep = QFrame(container)
+        self._sep.setFrameShape(QFrame.Shape.NoFrame)
         self._sep.setFixedSize(1, 13)
         row1.addWidget(self._sep)
 
-        self._health_icon = QLabel(self)
+        self._health_icon = QLabel(container)
         self._health_icon.setFixedSize(12, 12)
         row1.addWidget(self._health_icon)
 
-        self.meta_label = _ClickableLabel("")
+        self.meta_label = _ClickableLabel("", container)
         self.meta_label.setTextFormat(Qt.TextFormat.RichText)
         self.meta_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.meta_label.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -142,24 +145,51 @@ class ProtocolFooter(QFrame):
         self.meta_label.clicked.connect(self.info_requested.emit)
         row1.addWidget(self.meta_label, 1)
 
-        self.health_btn = QToolButton(self)
-        self.health_btn.setObjectName("HealthToggleBtn")
-        self.health_btn.setFixedSize(20, 20)
-        self.health_btn.setCheckable(True)
-        self.health_btn.setToolTip("Protocol health")
-        self.health_btn.toggled.connect(self.set_expanded)
-        row1.addWidget(self.health_btn)
         outer.addLayout(row1)
 
-        self.health_row = _ElidedLabel("")
+        self.health_row = _ElidedLabel("", container)
         self.health_row.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.health_row.setStyleSheet(
-            f"font-family: {MONO_CSS}; font-size: 10px; padding-top: 3px;"
+            f"font-family: {MONO_CSS}; font-size: 10px; padding-top: 2px;"
         )
         self.health_row.setVisible(False)
         outer.addWidget(self.health_row)
 
+        self.addWidget(container, 1)
+
+        self._right_box = QWidget(self)
+        self._right_layout = QHBoxLayout(self._right_box)
+        self._right_layout.setContentsMargins(0, 0, 2, 0)
+        self._right_layout.setSpacing(6)
+
+        self.health_btn = QToolButton(self._right_box)
+        self.health_btn.setObjectName("HealthToggleBtn")
+        self.health_btn.setAutoRaise(True)
+        self.health_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.health_btn.setFixedSize(20, 20)
+        self.health_btn.setCheckable(True)
+        self.health_btn.setToolTip("Protocol health details")
+        self.health_btn.toggled.connect(self.set_expanded)
+        self._right_layout.addWidget(self.health_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.addPermanentWidget(self._right_box)
+
         self.set_theme(DARK_THEME)
+
+    def add_recording_widget(self, widget: QWidget) -> None:
+        """Mount the active-recording timer widget on the right side of the status bar."""
+        widget.setParent(self._right_box)
+        self._right_layout.insertWidget(0, widget, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def add_fps_widget(self, widget: QWidget) -> None:
+        """Mount the optional FPS/frame-time HUD on the right side of the status bar."""
+        widget.setParent(self._right_box)
+        idx = max(0, self._right_layout.count() - 1)
+        self._right_layout.insertWidget(idx, widget, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def _sync_health_btn_icon(self) -> None:
+        icon_name = "up" if self._expanded else "down"
+        color = self._theme.text if self._expanded else self._theme.soft
+        self.health_btn.setIcon(render_icon(icon_name, color, scaled_px(11)))
 
     def set_theme(self, theme: ThemeTokens) -> None:
         self._theme = theme
@@ -167,20 +197,23 @@ class ProtocolFooter(QFrame):
         self._last_meta_html = ""
         self._last_meta_static_sig = None
         fs = scaled_px(10)
-        self._sep.setStyleSheet(f"background-color: {theme.line}; border: none;")
         self._sep.setFixedSize(1, scaled_px(13))
+        self._sep.setStyleSheet(f"background-color: {theme.line}; border: none;")
         ico_s = scaled_px(12)
         self._health_icon.setFixedSize(ico_s, ico_s)
         self._health_icon.setPixmap(render_pixmap("health", theme.cyan, ico_s))
         btn_s = scaled_px(20)
         self.health_btn.setFixedSize(btn_s, btn_s)
-        self.health_btn.setIcon(
-            render_icon("down", theme.cyan if self._expanded else theme.soft, scaled_px(11))
+        hover_bg = "#282828" if theme.is_dark else "#e0e0e0"
+        self.health_btn.setStyleSheet(
+            f"QToolButton#HealthToggleBtn {{ background: transparent; border: none; border-radius: 3px; padding: 0px; }}"
+            f"QToolButton#HealthToggleBtn:hover, QToolButton#HealthToggleBtn:checked {{ background-color: {hover_bg}; }}"
         )
+        self._sync_health_btn_icon()
         self.meta_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: {fs}px;")
         self.health_row.setStyleSheet(
             f"color: {theme.muted}; font-family: {MONO_CSS}; font-size: {fs}px; "
-            f"border-top: 1px solid {theme.thin}; padding-top: 3px;"
+            f"border-top: 1px solid {theme.thin}; padding-top: 2px;"
         )
 
     def set_expanded(self, expanded: bool) -> None:
@@ -189,9 +222,7 @@ class ProtocolFooter(QFrame):
         self.health_btn.blockSignals(True)
         self.health_btn.setChecked(self._expanded)
         self.health_btn.blockSignals(False)
-        self.health_btn.setIcon(
-            render_icon("down", self._theme.cyan if self._expanded else self._theme.soft, 11)
-        )
+        self._sync_health_btn_icon()
 
     @property
     def expanded(self) -> bool:
@@ -205,14 +236,17 @@ class ProtocolFooter(QFrame):
         raw_record_status: str,
         control_status: str,
         source_short: str = "CAN",
+        bitrate: int = 500_000,
         can_id: int = 0x6F0,
         ui_rate: int = 20,
-        watch_label: str = "OFF",
+        watch_label: str = "",
         protocol_version: int | None = None,
         schema_crc: int | None = None,
         in_replay: bool = False,
         demo: bool = False,
+        plugin_segments: Sequence[tuple[str, str]] = (),
     ) -> None:
+        del can_id, ui_rate, watch_label, protocol_version, schema_crc, raw_record_status
         t = self._theme
         if in_replay:
             short, tone = "FILE", "amber"
@@ -231,20 +265,18 @@ class ProtocolFooter(QFrame):
             self._last_badge_html = badge_html
             self.status_badge.setText(badge_html)
 
+        seg_tuple = tuple(plugin_segments)
         now_mono = time.monotonic()
         static_sig = (
             t.name,
             short,
             source_short,
-            can_id,
-            ui_rate,
-            watch_label,
-            protocol_version,
-            schema_crc,
+            int(bitrate),
             in_replay,
             demo,
             view.source_active,
             view.status.label,
+            seg_tuple,
         )
         if (
             static_sig == self._last_meta_static_sig
@@ -256,45 +288,60 @@ class ProtocolFooter(QFrame):
         self._last_meta_update_mono = now_mono
 
         sep = f'<span style="color:{t.muted};"> \u00b7 </span>'
-        prof_part = (
-            f"v{protocol_version} <b style='color:{t.soft}'>0x{schema_crc:04X}</b>"
-            if protocol_version is not None and schema_crc is not None
-            else view.schema_text
-        )
-        rate_short = (
-            view.rate_text.replace("Groups: ", "")
-            .replace(" | Frames: ", "/")
-            .replace(" Hz/", "/")
-        )
         health_map = dict(view.health.items())
-        err_cnt = health_map.get("errors", health_map.get("err", health_map.get("malformed", 0)))
-        ui_text = f"{ui_rate} Hz" if view.source_active else ("paused" if in_replay else "idle")
-        html = (
-            f'<span style="color:{t.cyan};">{source_short}</span>'
-            f'{sep}<span style="color:{t.muted};">500k</span>'
-            f'{sep}<span style="color:{t.muted};">{prof_part}</span>'
-            f'{sep}<span style="color:{t.muted};">Watch <b style="color:{t.soft};">{watch_label}</b></span>'
-            f'{sep}<span style="color:{t.muted};"><b style="color:{t.soft};">{rate_short}</b></span>'
-            f'{sep}<span style="color:{t.muted};">UI <b style="color:{t.soft};">{ui_text}</b></span>'
-            f'{sep}<span style="color:{t.muted};">Err <b style="color:{t.soft};">{err_cnt}</b></span>'
-            f'{sep}<span style="color:{t.muted};">ID <b style="color:{t.soft};">0x{can_id:03X}</b></span>'
+        err_cnt = int(
+            health_map.get("errors", health_map.get("err", health_map.get("malformed", 0))) or 0
         )
+
+        if not view.source_active and not in_replay:
+            html = f'<span style="color:{t.muted};">Disconnected</span>'
+            tip_lines = [
+                f"Status:     {view.status.label}",
+                f"Recording:  {record_status}",
+                "(Click for Protocol & Schema Info)",
+            ]
+        else:
+            parts: list[str] = [f'<span style="color:{t.cyan};">{source_short}</span>']
+            if not demo and not in_replay and bitrate > 0:
+                rate_k = f"{bitrate // 1000}k" if bitrate >= 1000 else f"{bitrate}bd"
+                parts.append(f'<span style="color:{t.muted};">{rate_k}</span>')
+            for seg_html, _seg_tip in seg_tuple:
+                if seg_html:
+                    parts.append(seg_html)
+            if not in_replay:
+                rate_short = (
+                    view.rate_text.replace("Groups: ", "")
+                    .replace(" | Frames: ", "/")
+                    .replace(" Hz/", "/")
+                )
+                if rate_short and rate_short != "--":
+                    parts.append(f'<b style="color:{t.soft};">{rate_short}</b>')
+            if err_cnt > 0:
+                parts.append(f'<span style="color:{t.red};font-weight:700;">Err {err_cnt}</span>')
+            html = sep.join(parts)
+            health_summary = " \u00b7 ".join(f"{k}={v}" for k, v in view.health.items()) or "ok"
+            tip_lines = [
+                f"Status:     {view.status.label}",
+                f"Source:     {source_short}"
+                + (f" \u00b7 {bitrate // 1000} kbit/s" if (not demo and not in_replay and bitrate > 0) else ""),
+            ]
+            for _seg_html, seg_tip in seg_tuple:
+                if seg_tip:
+                    tip_lines.append(seg_tip)
+            tip_lines.extend(
+                [
+                    f"Rate:       {view.rate_text}",
+                    f"Counters:   {view.loss_text} ({health_summary})",
+                    f"Control:    {control_status}",
+                    f"Recording:  {record_status}",
+                    "(Click for Protocol & Schema Info)",
+                ]
+            )
+
         if html != self._last_meta_html:
             self._last_meta_html = html
             self.meta_label.setText(html)
-            health_summary = " · ".join(f"{k}={v}" for k, v in view.health.items()) or "ok"
-            self.meta_label.set_dynamic_tooltip(
-                f"Status:       {view.status.label}\n"
-                f"Interface:    {source_short} · 500 kbit/s · ID 0x{can_id:03X}\n"
-                f"Protocol:     {view.schema_text}\n"
-                f"Dynamic Watch: {watch_label}\n"
-                f"CAN Rate:     {view.rate_text}\n"
-                f"UI Refresh:   {ui_text}\n"
-                f"Counters:     {view.loss_text} ({health_summary})\n"
-                f"Control:      {control_status}\n"
-                f"Recording:    {record_status}\n"
-                "(Click for Protocol & Schema Info)"
-            )
+            self.meta_label.set_dynamic_tooltip("\n".join(tip_lines))
         if self._expanded:
             now_mono = time.monotonic()
             if (now_mono - self._last_health_update_mono) >= 0.25 or not self._last_health_text:
@@ -481,8 +528,23 @@ class ToastStack(QWidget):
             hint_h = self.sizeHint().height()
         hint_h = max(scaled_px(32), hint_h)
         self.resize(width, hint_h)
-        x = max(12, parent.width() - self.width() - 16)
-        y = max(48, parent.height() - self.height() - 36)
+        bottom_inset = 12
+        footer = getattr(parent, "footer", None)
+        if footer is not None and footer.isVisible():
+            bottom_inset += footer.height()
+        else:
+            bottom_inset += 24
+        replay_bar = getattr(parent, "replay_bar", None)
+        if (
+            replay_bar is not None
+            and replay_bar.isVisible()
+            and hasattr(parent, "toolBarArea")
+            and parent.toolBarArea(replay_bar) == Qt.ToolBarArea.BottomToolBarArea
+        ):
+            bottom_inset += replay_bar.height()
+        right_inset = 16
+        x = max(12, parent.width() - self.width() - right_inset)
+        y = max(48, parent.height() - self.height() - bottom_inset)
         self.move(x, y)
         self.raise_()
 
@@ -512,7 +574,7 @@ class FpsOverlay(QWidget):
 
     def _apply_size(self) -> None:
         if self._inline:
-            self.setFixedSize(scaled_px(176), scaled_px(22))
+            self.setFixedSize(scaled_px(164), scaled_px(20))
         else:
             self.setFixedSize(scaled_px(148), scaled_px(48))
 

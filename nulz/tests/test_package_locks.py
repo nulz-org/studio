@@ -141,18 +141,18 @@ class LockTest(unittest.TestCase):
                 self.assertTrue(any("forbidden package" in p for p in problems))
 
     def test_qt_pin_parity_rejects_mismatched_target_version(self):
-        qt_reqs = "PySide6-Essentials==6.11.3\nshiboken6==6.11.3\n"
+        qt_reqs = "PySide6-Essentials==6.12.0\nPySide6-QtAds==5.1.1.1\nshiboken6==6.12.0\n"
         good = {
             locks.QT_REQUIREMENTS: qt_reqs,
             "tools/can_dashboard/requirements-windows.txt": (
-                "PySide6-Essentials==6.11.3\nshiboken6==6.11.3\npython-can[pcan]==4.6.1\n"
+                "PySide6-Essentials==6.12.0\nPySide6-QtAds==5.1.1.1\nshiboken6==6.12.0\npython-can[pcan]==4.6.1\n"
             ),
         }
         self.assertEqual(locks.check_qt_parity(good, qt_reqs), [])
         drifted = {
             locks.QT_REQUIREMENTS: qt_reqs,
             "tools/can_dashboard/requirements-windows.txt": (
-                "PySide6-Essentials==6.10.0\nshiboken6==6.11.3\n"
+                "PySide6-Essentials==6.10.0\nPySide6-QtAds==5.1.1.1\nshiboken6==6.12.0\n"
             ),
         }
         problems = locks.check_qt_parity(drifted, qt_reqs)
@@ -177,6 +177,9 @@ class LockTest(unittest.TestCase):
             entries = locks.parse_lock(locks._read(target.lock))
             self.assertEqual(
                 entries["pyside6-essentials"].version, qt_pins["pyside6-essentials"]
+            )
+            self.assertEqual(
+                entries["pyside6-qtads"].version, qt_pins["pyside6-qtads"]
             )
             self.assertEqual(entries["shiboken6"].version, qt_pins["shiboken6"])
             for forbidden in locks.FORBIDDEN_PACKAGES:

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QSizePolicy,
+    QToolBar,
     QToolButton,
     QToolTip,
     QVBoxLayout,
@@ -339,8 +341,8 @@ def _format_eta(seconds: float) -> str:
     return f"~{sec // 60}m {sec % 60:02d}s"
 
 
-class ReplayTransportBar(QFrame):
-    """Unified Replay transport strip matching the reference layout and single-rail scrubber."""
+class ReplayTransportBar(QToolBar):
+    """Native QToolBar hosting Replay transport controls and the single-rail event scrubber."""
 
     play_toggled = Signal()
     loop_toggled = Signal()
@@ -354,35 +356,52 @@ class ReplayTransportBar(QFrame):
     cancel_load_clicked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+        super().__init__("Replay Transport", parent)
         self.setObjectName("ReplayTransportBar")
+        self.setMovable(True)
+        self.setFloatable(False)
+        self.setAllowedAreas(
+            Qt.ToolBarArea.BottomToolBarArea | Qt.ToolBarArea.TopToolBarArea
+        )
         self._theme: ThemeTokens = DARK_THEME
         self._playing = False
         self._loading_mode = False
+        self._empty_mode = False
+        self._empty_mode_theme: str | None = None
         self._last_sync_sig: tuple | None = None
         self._last_load_sig: tuple | None = None
         self._last_btn_state_sig: tuple | None = None
         self._dividers: list[QFrame] = []
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(10, 5, 10, 4)
-        outer.setSpacing(4)
+        container = QWidget(self)
+        container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        outer = QVBoxLayout(container)
+        outer.setContentsMargins(6, 3, 6, 3)
+        outer.setSpacing(3)
 
-        self._transport_row = QWidget(self)
+        self._transport_row = QWidget(container)
         top = QHBoxLayout(self._transport_row)
         top.setContentsMargins(0, 0, 0, 0)
-        top.setSpacing(5)
+        top.setSpacing(4)
 
-        self.play_btn = QToolButton(self)
-        self.play_btn.setObjectName("IconBarBtn")
-        self.play_btn.setFixedSize(24, 24)
+        def _mk_btn(text: str = "", *, tip: str = "", checkable: bool = False) -> QToolButton:
+            b = QToolButton(self._transport_row)
+            b.setAutoRaise(False)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setCheckable(checkable)
+            if text:
+                b.setText(text)
+            if tip:
+                b.setToolTip(tip)
+            return b
+
+        self.play_btn = _mk_btn(tip="Play / Pause (Space)")
         self.play_btn.setIconSize(QSize(14, 14))
-        self.play_btn.setToolTip("Play / Pause (Space)")
         self.play_btn.clicked.connect(self.play_toggled.emit)
         top.addWidget(self.play_btn)
 
-        self.speed_combo = QComboBox(self)
-        self.speed_combo.setFixedSize(62, 24)
+        self.speed_combo = QComboBox(self._transport_row)
+        self.speed_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.speed_combo.setToolTip("Playback speed")
         for spd in SPEEDS:
             self.speed_combo.addItem(f"{spd:g}x", spd)
@@ -392,78 +411,62 @@ class ReplayTransportBar(QFrame):
 
         top.addWidget(self._make_div())
 
-        self.loop_btn = QToolButton(self)
-        self.loop_btn.setObjectName("IconBarBtn")
-        self.loop_btn.setFixedSize(24, 24)
+        self.loop_btn = _mk_btn(tip="Toggle loop region", checkable=True)
         self.loop_btn.setIconSize(QSize(14, 14))
-        self.loop_btn.setToolTip("Toggle loop region")
-        self.loop_btn.setCheckable(True)
         self.loop_btn.clicked.connect(self.loop_toggled.emit)
         top.addWidget(self.loop_btn)
 
-        self.in_btn = QToolButton(self)
-        self.in_btn.setFixedHeight(24)
-        self.in_btn.setText("IN")
-        self.in_btn.setToolTip("Set loop IN point (I)")
+        self.in_btn = _mk_btn("IN", tip="Set loop IN point (I)", checkable=True)
         self.in_btn.clicked.connect(self.mark_in_clicked.emit)
         top.addWidget(self.in_btn)
 
-        self.out_btn = QToolButton(self)
-        self.out_btn.setFixedHeight(24)
-        self.out_btn.setText("OUT")
-        self.out_btn.setToolTip("Set loop OUT point (O)")
+        self.out_btn = _mk_btn("OUT", tip="Set loop OUT point (O)", checkable=True)
         self.out_btn.clicked.connect(self.mark_out_clicked.emit)
         top.addWidget(self.out_btn)
 
-        self.region_label = QLabel("")
-        self.region_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px; padding: 0 4px;")
-        self.region_label.hide()
-        top.addWidget(self.region_label)
-
         top.addWidget(self._make_div())
 
-        self.events_btn = QToolButton(self)
-        self.events_btn.setObjectName("IconBarBtn")
-        self.events_btn.setFixedSize(24, 24)
+        self.events_btn = _mk_btn(tip="Recorded events")
         self.events_btn.setIconSize(QSize(14, 14))
-        self.events_btn.setToolTip("Recorded events")
         self.events_btn.clicked.connect(self.events_clicked.emit)
         top.addWidget(self.events_btn)
 
-        self.export_btn = QToolButton(self)
-        self.export_btn.setObjectName("IconBarBtn")
-        self.export_btn.setFixedSize(24, 24)
+        self.export_btn = _mk_btn(tip="Export loop interval")
         self.export_btn.setIconSize(QSize(14, 14))
-        self.export_btn.setToolTip("Export loop interval")
         self.export_btn.clicked.connect(self.export_clicked.emit)
         top.addWidget(self.export_btn)
 
+        top.addWidget(self._make_div())
+
+        self.open_btn = _mk_btn("Open...", tip="Open recording file")
+        self.open_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.open_btn.setIconSize(QSize(14, 14))
+        self.open_btn.clicked.connect(self.open_file_clicked.emit)
+        top.addWidget(self.open_btn)
+
         top.addStretch(1)
 
-        self.file_label = QLabel("")
+        self.file_label = QLabel("", self._transport_row)
         self.file_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
         top.addWidget(self.file_label)
 
-        self.note_label = QLabel("")
+        self.note_label = QLabel("", self._transport_row)
         self.note_label.setProperty("role", "muted")
         self.note_label.hide()
         top.addWidget(self.note_label)
 
-        self.open_btn = QToolButton(self)
-        self.open_btn.setObjectName("IconBarBtn")
-        self.open_btn.setFixedSize(24, 24)
-        self.open_btn.setIconSize(QSize(14, 14))
-        self.open_btn.setToolTip("Open recording file")
-        self.open_btn.clicked.connect(self.open_file_clicked.emit)
-        top.addWidget(self.open_btn)
+        self.region_label = QLabel("", self._transport_row)
+        self.region_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px; padding: 0 4px;")
+        self.region_label.hide()
+        top.addWidget(self.region_label)
 
-        self.time_label = QLabel("00:00.0 / 00:00.0")
+        self.time_label = QLabel("00:00.0 / 00:00.0", self._transport_row)
         self.time_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px; font-weight: 700;")
         top.addWidget(self.time_label)
 
         outer.addWidget(self._transport_row)
 
-        self._loading_row = QWidget(self)
+        self._loading_row = QWidget(container)
         load_lay = QHBoxLayout(self._loading_row)
         load_lay.setContentsMargins(0, 0, 0, 0)
         load_lay.setSpacing(8)
@@ -481,7 +484,8 @@ class ReplayTransportBar(QFrame):
         load_lay.addWidget(self.load_eta_label)
 
         self.cancel_load_btn = QToolButton(self._loading_row)
-        self.cancel_load_btn.setFixedHeight(22)
+        self.cancel_load_btn.setAutoRaise(False)
+        self.cancel_load_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.cancel_load_btn.setText("Cancel")
         self.cancel_load_btn.setToolTip("Cancel loading replay file")
         self.cancel_load_btn.clicked.connect(self.cancel_load_clicked.emit)
@@ -489,20 +493,35 @@ class ReplayTransportBar(QFrame):
         self._loading_row.hide()
         outer.addWidget(self._loading_row)
 
-        self.scrubber = ReplayScrubber(self)
+        self.scrubber = ReplayScrubber(container)
         self.scrubber.seek_requested.connect(self.seek_requested.emit)
         outer.addWidget(self.scrubber)
 
-        self.load_progress_rail = _ReplayLoadProgressRail(self)
+        self.load_progress_rail = _ReplayLoadProgressRail(container)
         self.load_progress_rail.hide()
         outer.addWidget(self.load_progress_rail)
 
+        self.addWidget(container)
         self.set_theme(DARK_THEME)
+
+    def _reposition_window_toasts(self) -> None:
+        win = self.window()
+        toasts = getattr(win, "toasts", None)
+        if toasts is not None and hasattr(toasts, "reposition"):
+            toasts.reposition()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        QTimer.singleShot(0, self._reposition_window_toasts)
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        QTimer.singleShot(0, self._reposition_window_toasts)
 
     def _make_div(self) -> QFrame:
         div = QFrame(self)
-        div.setFrameShape(QFrame.Shape.VLine)
-        div.setFixedSize(1, 14)
+        div.setFrameShape(QFrame.Shape.NoFrame)
+        div.setFixedSize(1, 16)
         self._dividers.append(div)
         return div
 
@@ -516,21 +535,15 @@ class ReplayTransportBar(QFrame):
         self._last_sync_sig = None
         self._last_load_sig = None
         self._last_btn_state_sig = None
+        self._empty_mode_theme = None
         self.scrubber.set_theme(theme)
         self.load_progress_rail.set_theme(theme)
         fs10 = scaled_px(10)
         fs11 = scaled_px(11)
         for div in self._dividers:
+            div.setFixedSize(1, scaled_px(16))
             div.setStyleSheet(f"background-color: {theme.line}; border: none;")
-        in_out_css = (
-            f"font-family: {MONO_CSS}; font-size: {fs10}px; font-weight: 700; "
-            f"padding: 0 7px; min-height: 0px;"
-        )
-        self.in_btn.setStyleSheet(in_out_css)
-        self.out_btn.setStyleSheet(in_out_css)
-        self.speed_combo.setStyleSheet(
-            f"font-family: {MONO_CSS}; font-size: {fs11}px; padding: 0 4px 0 7px; min-height: 0px;"
-        )
+        self.speed_combo.setFixedHeight(scaled_px(26))
         self.file_label.setStyleSheet(f"color: {theme.soft}; font-family: {MONO_CSS}; font-size: {fs11}px;")
         self.time_label.setStyleSheet(
             f"color: {theme.text}; font-family: {MONO_CSS}; font-size: {fs11}px; font-weight: 700;"
@@ -546,10 +559,6 @@ class ReplayTransportBar(QFrame):
         )
         self.load_eta_label.setStyleSheet(
             f"color: {theme.cyan}; font-family: {MONO_CSS}; font-size: {fs11}px; font-weight: 700;"
-        )
-        self.cancel_load_btn.setStyleSheet(
-            f"font-family: {MONO_CSS}; font-size: {fs10}px; font-weight: 700; "
-            f"padding: 0 8px; min-height: 0px;"
         )
         self._refresh_icons()
 
@@ -593,6 +602,45 @@ class ReplayTransportBar(QFrame):
         self.export_btn.setIcon(render_icon("exportUp", fg, ico_s))
         self.open_btn.setIcon(render_icon("folderOpen", fg, ico_s))
 
+    def _set_transport_enabled(self, enabled: bool) -> None:
+        for w in (
+            self.play_btn,
+            self.speed_combo,
+            self.loop_btn,
+            self.in_btn,
+            self.out_btn,
+            self.events_btn,
+            self.export_btn,
+            self.scrubber,
+        ):
+            w.setEnabled(enabled)
+
+    def sync_empty(self) -> None:
+        """Display the idle replay bar before a file is chosen, allowing direct file open."""
+        self._set_loading_mode(False)
+        if self._empty_mode and self._empty_mode_theme == self._theme.name:
+            return
+        self._empty_mode = True
+        self._empty_mode_theme = self._theme.name
+        self._last_sync_sig = None
+        self._last_btn_state_sig = None
+        self._playing = False
+        self._set_transport_enabled(False)
+        self.open_btn.setText("Open Recording...")
+        self.file_label.setText("No recording loaded")
+        self.file_label.setToolTip("Open a .mlg, .trc, or .csv recording to begin replay")
+        self.region_label.hide()
+        self.time_label.setText("00:00.0 / 00:00.0")
+        self.scrubber.set_state(
+            duration=0.0,
+            position=0.0,
+            loop_in=None,
+            loop_out=None,
+            events=(),
+            loop_enabled=False,
+        )
+        self._refresh_icons()
+
     def sync(
         self,
         *,
@@ -608,6 +656,10 @@ class ReplayTransportBar(QFrame):
         note: str = "",
     ) -> None:
         self._set_loading_mode(False)
+        if self._empty_mode:
+            self._empty_mode = False
+            self._set_transport_enabled(True)
+            self.open_btn.setText("Open...")
         sig = (
             filename,
             round(position, 2),
@@ -639,12 +691,12 @@ class ReplayTransportBar(QFrame):
             self.loop_btn.style().polish(self.loop_btn)
             self.loop_btn.blockSignals(False)
 
-            self.in_btn.setProperty("active", "true" if loop_in is not None else "false")
-            self.in_btn.style().unpolish(self.in_btn)
-            self.in_btn.style().polish(self.in_btn)
-            self.out_btn.setProperty("active", "true" if loop_out is not None else "false")
-            self.out_btn.style().unpolish(self.out_btn)
-            self.out_btn.style().polish(self.out_btn)
+            self.in_btn.blockSignals(True)
+            self.in_btn.setChecked(loop_in is not None)
+            self.in_btn.blockSignals(False)
+            self.out_btn.blockSignals(True)
+            self.out_btn.setChecked(loop_out is not None)
+            self.out_btn.blockSignals(False)
             self._refresh_icons()
 
         idx = self.speed_combo.findData(speed)

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QColorDialog,
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
@@ -114,19 +115,14 @@ class ColorPickerDialog(QDialog):
         self.error_label.setProperty("role", "error")
         root.addWidget(self.error_label)
 
-        footer = QHBoxLayout()
-        reset_btn = QPushButton("Reset to Auto")
+        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel, self)
+        reset_btn = box.addButton("Reset to Auto", QDialogButtonBox.ButtonRole.ResetRole)
         reset_btn.clicked.connect(self._reset_auto)
-        footer.addWidget(reset_btn)
         if on_open_all_colors is not None:
-            all_btn = QPushButton("All channel colors...")
+            all_btn = box.addButton("All channel colors...", QDialogButtonBox.ButtonRole.ActionRole)
             all_btn.clicked.connect(self._open_all)
-            footer.addWidget(all_btn)
-        footer.addStretch(1)
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.clicked.connect(self.reject)
-        footer.addWidget(cancel_btn)
-        root.addLayout(footer)
+        box.rejected.connect(self.reject)
+        root.addWidget(box)
 
     def _open_all(self) -> None:
         self.reject()
@@ -226,28 +222,32 @@ class ColorsDialog(QDialog):
         self.table.itemDoubleClicked.connect(lambda _item: self._edit_selected())
         root.addWidget(self.table, 1)
 
-        footer = QHBoxLayout()
+        actions_row = QHBoxLayout()
         edit_btn = QPushButton("Edit Color...")
         edit_btn.clicked.connect(self._edit_selected)
-        footer.addWidget(edit_btn)
+        actions_row.addWidget(edit_btn)
 
         reset_one_btn = QPushButton("Reset Selected")
         reset_one_btn.clicked.connect(self._reset_selected)
-        footer.addWidget(reset_one_btn)
+        actions_row.addWidget(reset_one_btn)
 
         reset_all_btn = QPushButton("Reset All Overrides")
         reset_all_btn.clicked.connect(self._reset_all)
-        footer.addWidget(reset_all_btn)
+        actions_row.addWidget(reset_all_btn)
+        actions_row.addStretch(1)
+        root.addLayout(actions_row)
 
-        footer.addStretch(1)
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.clicked.connect(self.reject)
-        apply_btn = QPushButton("Apply")
-        apply_btn.setProperty("accent", "true")
-        apply_btn.clicked.connect(self.accept)
-        footer.addWidget(cancel_btn)
-        footer.addWidget(apply_btn)
-        root.addLayout(footer)
+        box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Ok,
+            self,
+        )
+        apply_btn = box.button(QDialogButtonBox.StandardButton.Ok)
+        if apply_btn is not None:
+            apply_btn.setText("Apply")
+            apply_btn.setDefault(True)
+            apply_btn.clicked.connect(self.accept)
+        box.rejected.connect(self.reject)
+        root.addWidget(box)
 
         self._rebuild_table()
 

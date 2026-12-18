@@ -1007,17 +1007,21 @@ class AgentChatDock(QFrame):
 
         title_lbl = QLabel("AI", head_bar)
         title_lbl.setStyleSheet("font-weight: 700; font-size: 11px;")
+        title_lbl.hide()
         head.addWidget(title_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.session_combo = QComboBox(head_bar)
         self.session_combo.setObjectName("AgentSessionCombo")
         self.session_combo.setMinimumWidth(80)
+        self.session_combo.setFixedHeight(24)
         self.session_combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.session_combo.currentIndexChanged.connect(self._on_session_selected)
         head.addWidget(self.session_combo, 1, Qt.AlignmentFlag.AlignVCenter)
 
         self.new_session_btn = QToolButton(head_bar)
         self.new_session_btn.setObjectName("AgentHeadBtn")
+        self.new_session_btn.setAutoRaise(False)
+        self.new_session_btn.setFixedSize(24, 24)
         self.new_session_btn.setIconSize(QSize(12, 12))
         self.new_session_btn.setToolTip("New Chat Session")
         self.new_session_btn.clicked.connect(self._create_new_session)
@@ -1025,6 +1029,8 @@ class AgentChatDock(QFrame):
 
         self.session_menu_btn = QToolButton(head_bar)
         self.session_menu_btn.setObjectName("AgentHeadBtn")
+        self.session_menu_btn.setAutoRaise(False)
+        self.session_menu_btn.setFixedSize(24, 24)
         self.session_menu_btn.setIconSize(QSize(12, 12))
         self.session_menu_btn.setToolTip("Session Export / Import / Delete")
         self.session_menu_btn.clicked.connect(self._open_session_menu)
@@ -1036,6 +1042,7 @@ class AgentChatDock(QFrame):
         self.close_btn.setIconSize(QSize(11, 11))
         self.close_btn.setToolTip("Hide AI Chat (Alt+I)")
         self.close_btn.clicked.connect(self.close_requested.emit)
+        self.close_btn.hide()
         head.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addWidget(head_bar)
 
@@ -1087,7 +1094,10 @@ class AgentChatDock(QFrame):
         feed_frame_lay.setSpacing(0)
 
         self.scroll = _FitWidthScrollArea(self._feed_frame)
+        self.scroll.setObjectName("AgentFeedScroll")
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._feed_host = QWidget(self.scroll)
+        self._feed_host.setObjectName("AgentFeedHost")
         self._feed_layout = QVBoxLayout(self._feed_host)
         self._feed_layout.setContentsMargins(8, 8, 8, 8)
         self._feed_layout.setSpacing(6)
@@ -1179,8 +1189,8 @@ class AgentChatDock(QFrame):
         # --- Quick-attach toolbar (compact 20px buttons with SVG icons) ---
         quick_bar = QWidget(self)
         quick_row = QHBoxLayout(quick_bar)
-        quick_row.setContentsMargins(8, 3, 8, 3)
-        quick_row.setSpacing(4)
+        quick_row.setContentsMargins(6, 3, 6, 3)
+        quick_row.setSpacing(3)
 
         self.pick_btn = QPushButton("Pick", quick_bar)
         self.pick_btn.setObjectName("AgentMiniBtn")
@@ -1226,6 +1236,7 @@ class AgentChatDock(QFrame):
         comp_row.setSpacing(6)
 
         self.prompt_edit = _PromptInput(comp)
+        self.prompt_edit.setObjectName("AgentPromptEdit")
         self.prompt_edit.setPlaceholderText("Ask about telemetry, CAN frames, or ROM... (/compact, /debug, /selfcheck)")
         self.prompt_edit.setFixedHeight(64)
         self.prompt_edit.submit_requested.connect(self.submit_prompt)
@@ -1269,13 +1280,19 @@ class AgentChatDock(QFrame):
         if scale_sig == getattr(self, "_last_theme_sig", None):
             return
         self._last_theme_sig = scale_sig
+        dock_bg = "#161616" if theme.is_dark else "#f2f2f2"
+        sub_bg = "#1a1a1a" if theme.is_dark else "#eaeaea"
+        border = "#282828" if theme.is_dark else "#d0d0d0"
+        card_bg = "#1f1f1f" if theme.is_dark else "#ffffff"
+        card_border = "#333333" if theme.is_dark else "#cccccc"
         self.setStyleSheet(
-            f"#AgentChatDock {{ background: {theme.surface}; border-right: 1px solid {theme.line}; }}"
-            f"#AgentSubBar {{ background: {theme.panel_head}; border-bottom: 1px solid {theme.line}; }}"
+            f"#AgentChatDock, QScrollArea#AgentFeedScroll, #AgentFeedHost {{ background: {dock_bg}; border: none; }}"
+            f"#AgentChatDock {{ border-right: 1px solid {border}; }}"
+            f"#AgentSubBar {{ background: {sub_bg}; border-bottom: 1px solid {border}; }}"
         )
         self.onboarding_card.setStyleSheet(
-            f"#AgentOnboardingCard {{ background: {theme.raised}; border: 1px solid {theme.amber}; "
-            f"border-radius: 6px; margin: 6px; }}"
+            f"#AgentOnboardingCard {{ background: {card_bg}; border: 1px solid {card_border}; "
+            f"border-radius: 4px; margin: 6px; }}"
         )
         self.activity_banner.setStyleSheet(
             f"font-family: {MONO_CSS}; font-size: {scaled_px(10)}px; color: {theme.cyan}; "

@@ -120,6 +120,7 @@ SVG_SHAPES: dict[str, str] = {
     "check": '<path d="M4 12l5 5L20 6"/>',
     "warn": '<path d="M12 3L2 20h20z M12 9v4m0 3v.2"/>',
     "down": '<path d="M6 9l6 6 6-6"/>',
+    "up": '<path d="M6 15l6-6 6 6"/>',
     "right": '<path d="M9 6l6 6-6 6"/>',
     "close": '<path d="M5 5l14 14M19 5L5 19"/>',
     "plus": '<path d="M12 5v14M5 12h14"/>',
@@ -172,13 +173,15 @@ def svg_document(name: str, color: str) -> bytes:
 
 
 @lru_cache(maxsize=512)
-def _render_pixmap_cached(name: str, color: str, size: int, scale: int) -> QPixmap:
+def _render_pixmap_cached(name: str, color: str, size: int, scale: int, opacity: float = 1.0) -> QPixmap:
     pixel_size = max(1, int(size) * max(1, int(scale)))
     pixmap = QPixmap(pixel_size, pixel_size)
     pixmap.fill(Qt.GlobalColor.transparent)
     renderer = QSvgRenderer(QByteArray(svg_document(name, color)))
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    if opacity < 1.0:
+        painter.setOpacity(opacity)
     renderer.render(painter, QRectF(0.0, 0.0, float(pixel_size), float(pixel_size)))
     painter.end()
     pixmap.setDevicePixelRatio(float(max(1, int(scale))))
@@ -188,14 +191,16 @@ def _render_pixmap_cached(name: str, color: str, size: int, scale: int) -> QPixm
 def render_pixmap(name: str, color: str, size: int = 16, dpr: float = 2.0) -> QPixmap:
     """Render an SVG icon into a cached HiDPI QPixmap."""
     scale = max(1, int(round(dpr)))
-    return _render_pixmap_cached(name, color, int(size), scale)
+    return _render_pixmap_cached(name, color, int(size), scale, 1.0)
 
 
 def render_icon(name: str, color: str, size: int = 16) -> QIcon:
-    """Build a HiDPI QIcon carrying 1x and 2x pixmaps."""
+    """Build a HiDPI QIcon carrying 1x and 2x pixmaps for Normal and Disabled modes."""
     icon = QIcon()
-    icon.addPixmap(render_pixmap(name, color, size=size, dpr=1.0))
-    icon.addPixmap(render_pixmap(name, color, size=size, dpr=2.0))
+    icon.addPixmap(render_pixmap(name, color, size=size, dpr=1.0), QIcon.Mode.Normal)
+    icon.addPixmap(render_pixmap(name, color, size=size, dpr=2.0), QIcon.Mode.Normal)
+    icon.addPixmap(_render_pixmap_cached(name, color, int(size), 1, 0.28), QIcon.Mode.Disabled)
+    icon.addPixmap(_render_pixmap_cached(name, color, int(size), 2, 0.28), QIcon.Mode.Disabled)
     return icon
 
 

@@ -272,8 +272,8 @@ class VqHrPlugin:
             "event_rule",
             "preset",
             "mcp_extension",
-            "status_pill",
             "menu",
+            "settings_section",
         ),
         builtin=True,
         source="builtin",
@@ -293,99 +293,93 @@ class VqHrPlugin:
         ctx.register_mcp_extension(VqMcpExtensionProvider())
 
     def register_ui(self, ctx: UiPluginContext) -> None:
-        """Mount TopBar MAP/WATCH pills and ECU Dynamic Watch menu via public UI contracts."""
-        from PySide6.QtCore import Qt
-        from PySide6.QtWidgets import QLabel, QToolButton
+        """Mount VQ HR ECU toolbar, Settings section, status bar segments, and Protocol Info rows."""
+        from PySide6.QtGui import QAction
+        from PySide6.QtWidgets import (
+            QCheckBox,
+            QFormLayout,
+            QLabel,
+            QLineEdit,
+            QToolButton,
+            QVBoxLayout,
+            QWidget,
+        )
 
-        from tools.can_dashboard.qt_ui.theme import MONO_CSS, scaled_px
+        from tools.can_dashboard.cli import parse_standard_can_id
+        from tools.can_dashboard.controller import schema_status
+        from tools.can_dashboard.extensions import SettingsSectionSpec
+        from tools.can_dashboard.qt_ui.theme import configure_form_layout
 
         window = ctx.window
+        vq_toolbar = (
+            window.ensure_plugin_toolbar("vq_hr", "VQ HR ECU")
+            if hasattr(window, "ensure_plugin_toolbar")
+            else None
+        )
+        if vq_toolbar is not None and hasattr(window, "act_stream"):
+            window.act_stream.setVisible(True)
+            if hasattr(window, "add_toolbar_action_button"):
+                window.stream_btn = window.add_toolbar_action_button(
+                    vq_toolbar, window.act_stream
+                )
+            else:
+                if window.act_stream not in vq_toolbar.actions():
+                    vq_toolbar.addAction(window.act_stream)
+                window.stream_btn = vq_toolbar.widgetForAction(window.act_stream)
+
+        # Mount Watch as a native QAction button so QToolBar overflow extension ('>>') works cleanly.
+        watch_action = QAction("Watch: OFF", window)
+        watch_action.setToolTip("Configure ECU Dynamic Watch (0x6F9)")
+        watch_action.triggered.connect(window.open_dynamic_watch_quick_menu)
+        watch_btn: QToolButton | None = None
+        if vq_toolbar is not None:
+            if hasattr(window, "add_toolbar_action_button"):
+                watch_btn = window.add_toolbar_action_button(vq_toolbar, watch_action)
+            else:
+                vq_toolbar.addAction(watch_action)
+                w = vq_toolbar.widgetForAction(watch_action)
+                watch_btn = w if isinstance(w, QToolButton) else None
+            if watch_btn is not None:
+                watch_btn.setObjectName("PageSwitchBtn")
+                watch_btn.setProperty("dropdown_indicator", True)
+                watch_btn.setToolButtonStyle(
+                    watch_btn.toolButtonStyle().ToolButtonTextOnly
+                )
+        window.map_badge = None
+        window.page_switch_btn = watch_btn
+
         state: dict[str, Any] = {
-            "map_badge": None,
-            "page_switch_btn": None,
-            "last_map_html": "",
+            "watch_action": watch_action,
+            "page_switch_btn": watch_btn,
             "last_page_sig": None,
         }
-
-        def _make_map_badge(parent: Any) -> QLabel:
-            badge = QLabel("MAP --", parent)
-            badge.setTextFormat(Qt.TextFormat.RichText)
-            state["map_badge"] = badge
-            window.map_badge = badge
-            return badge
-
-        def _make_watch_btn(parent: Any) -> QToolButton:
-            btn = QToolButton(parent)
-            btn.setObjectName("PageSwitchBtn")
-            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setFixedHeight(scaled_px(22))
-            btn.setToolTip("Configure ECU Dynamic Watch (0x6F9)")
-            btn.setText("WATCH: OFF \u25be")
-            btn.clicked.connect(window.open_dynamic_watch_quick_menu)
-            state["page_switch_btn"] = btn
-            window.page_switch_btn = btn
-            return btn
 
         def _sync_chrome(view: Any, theme: Any) -> None:
             del view
             if window.plugin_host.get_plugin(VQ_HR_PLUGIN_ID) is None:
-                state["map_badge"] = None
                 state["page_switch_btn"] = None
                 return
-            badge = state["map_badge"]
-            if badge is not None and getattr(window, "map_badge", None) is not badge:
-                state["map_badge"] = None
-                badge = None
             btn = state["page_switch_btn"]
             if btn is not None and getattr(window, "page_switch_btn", None) is not btn:
                 state["page_switch_btn"] = None
                 btn = None
-            if badge is None and btn is None:
+            if btn is None:
                 return
-            badge_fs = scaled_px(11)
-            if badge is not None:
-                sel_map = getattr(window.controller.model, "selected_map", None)
-                map_val = str(sel_map) if sel_map is not None else "--"
-                map_html = (
-                    f'<span style="color:{theme.muted};font-family:{MONO_CSS};'
-                    f'font-size:{badge_fs}px;">MAP</span> '
-                    f'<b style="color:{theme.text};font-family:{MONO_CSS};'
-                    f'font-size:{badge_fs}px;">{map_val}</b>'
-                )
-                if map_html != state["last_map_html"]:
-                    state["last_map_html"] = map_html
-                    badge.setText(map_html)
-            if btn is not None:
-                in_replay = window.controller.player is not None
-                watch_gen = getattr(window.controller.model, "watch_active_generation", None)
-                watch_label = window.controller.watch_metric("watch_status") or "OFF"
-                watch_active = bool(watch_gen)
-                page_sig = (theme.name, badge_fs, watch_gen, watch_label, in_replay)
-                if page_sig != state["last_page_sig"]:
-                    state["last_page_sig"] = page_sig
-                    btn.setVisible(not in_replay)
-                    accent_col = theme.cyan if watch_active else theme.soft
-                    border_col = theme.cyan if watch_active else theme.line
-                    btn.setText(f"WATCH: {watch_label} \u25be")
-                    btn.setStyleSheet(
-                        f"QToolButton#PageSwitchBtn {{ color: {accent_col}; background: {theme.cell}; "
-                        f"border: 1px solid {border_col}; border-radius: 4px; "
-                        f"padding: 0px {scaled_px(7)}px; font-family: {MONO_CSS}; "
-                        f"font-size: {scaled_px(10)}px; font-weight: 600; }}"
-                        f"QToolButton#PageSwitchBtn:hover {{ border-color: {theme.cyan}; color: {theme.text}; }}"
-                    )
+            in_replay = window.controller.player is not None
+            watch_gen = getattr(window.controller.model, "watch_active_generation", None)
+            watch_label = window.controller.watch_metric("watch_status") or "OFF"
+            page_sig = (theme.name, watch_gen, watch_label, in_replay)
+            if page_sig != state["last_page_sig"]:
+                state["last_page_sig"] = page_sig
+                watch_action.setVisible(not in_replay)
+                watch_action.setText(f"Watch: {watch_label}")
+                btn.setText(f"Watch: {watch_label}")
 
         def _on_theme(_theme: Any) -> None:
-            state["last_map_html"] = ""
             state["last_page_sig"] = None
             if window.plugin_host.get_plugin(VQ_HR_PLUGIN_ID) is None:
-                state["map_badge"] = None
                 state["page_switch_btn"] = None
                 return
-            btn = state["page_switch_btn"]
-            if btn is not None and getattr(window, "page_switch_btn", None) is btn:
-                btn.setFixedHeight(scaled_px(22))
 
         def _on_menu_state(actions: Mapping[str, Any]) -> None:
             if window.plugin_host.get_plugin(VQ_HR_PLUGIN_ID) is None:
@@ -397,22 +391,123 @@ class VqHrPlugin:
                 if act.text() != label:
                     act.setText(label)
 
-        ctx.register_status_pill(
-            StatusPillSpec(
-                pill_id="vq_hr.map_badge",
-                label="MAP",
-                tooltip="Active VQ HR map slot",
-                order=10,
-                factory=_make_map_badge,
+        def _status_bar_segments(view: Any, theme: Any) -> list[tuple[str, str]]:
+            if window.plugin_host.get_plugin(VQ_HR_PLUGIN_ID) is None:
+                return []
+            if not view.source_active and window.controller.player is None:
+                return []
+            segs: list[tuple[str, str]] = []
+            model = window.controller.model
+            if view.status.label == "SCHEMA MISMATCH":
+                segs.append(
+                    (
+                        f'<span style="color:{theme.red};font-weight:700;">SCHEMA MISMATCH</span>',
+                        f"Protocol:   {view.schema_text}",
+                    )
+                )
+            elif model.protocol_version is not None and model.schema_crc16 is not None:
+                segs.append(
+                    (
+                        f'<span style="color:{theme.muted};">v{model.protocol_version} '
+                        f'<b style="color:{theme.soft};">0x{model.schema_crc16:04X}</b></span>',
+                        f"Protocol:   v{model.protocol_version} / 0x{model.schema_crc16:04X} (ID 0x{window._can_id:03X})",
+                    )
+                )
+            watch_label = window.controller.watch_metric("watch_status") or "OFF"
+            if watch_label != "OFF":
+                segs.append(
+                    (
+                        f'<span style="color:{theme.muted};">Watch '
+                        f'<b style="color:{theme.soft};">{watch_label}</b></span>',
+                        f"Dynamic Watch: {watch_label}",
+                    )
+                )
+            return segs
+
+        def _protocol_info_rows() -> tuple[list[tuple[str, str]], str]:
+            if window.plugin_host.get_plugin(VQ_HR_PLUGIN_ID) is None:
+                return ([], "")
+            ctrl = window.controller
+            model = ctrl.model
+            stats = model.stats(ctrl.clock.monotonic())
+            decoder = getattr(model, "decoder", None)
+            if decoder is None:
+                return ([], "")
+            expected = decoder.expected_identity
+            received = decoder.reported_identity
+            exp_text = f"VQ HR Telemetry v{expected[0]} / 0x{expected[1]:04X}"
+            rec_text = (
+                f"v{received[0]} / 0x{received[1]:04X}"
+                if received is not None
+                else "waiting"
             )
-        )
-        ctx.register_status_pill(
-            StatusPillSpec(
-                pill_id="vq_hr.watch_pill",
-                label="WATCH",
-                tooltip="Configure ECU Dynamic Watch (0x6F9)",
-                order=20,
-                factory=_make_watch_btn,
+            watch_status = ctrl.watch_metric("watch_status") or "OFF"
+            watch_echo = ctrl.watch_metric("watch_echo") or "--"
+            cmd_status = model.value("cmd_status") or "--"
+            rows = [
+                ("Protocol / Decoder", exp_text),
+                ("Reported ECU identity", rec_text),
+                ("Schema verification", f"{schema_status(model)} (mismatch {stats.schema_mismatches})"),
+                ("Telemetry CAN IDs", f"0x{model.can_id:03X}..0x{model.can_id + 9:03X} (ctrl 0x{model.can_id + 0x0F:03X})"),
+                ("ECU Dynamic Watch", f"{watch_status} (echo: {watch_echo}, cmd: {cmd_status})"),
+                ("Group rate", f"{stats.snapshot_hz:.1f} Hz (loss {stats.missed_snapshots}, incomplete {stats.incomplete_groups})"),
+            ]
+            note = (
+                "VQ HR Telemetry v3 schema CRC is verified continuously against the ECU stream."
+            )
+            return (rows, note)
+
+        def _build_vq_settings_page(parent: QWidget) -> QWidget:
+            page = QWidget(parent)
+            outer = QVBoxLayout(page)
+            outer.setContentsMargins(6, 4, 6, 4)
+            outer.setSpacing(10)
+            hdr = QLabel("VQ HR Telemetry Protocol", page)
+            hdr.setStyleSheet("font-size: 13px; font-weight: 600; padding-bottom: 2px;")
+            outer.addWidget(hdr)
+            hint = QLabel(
+                "Hitachi SH7058/SH7059 custom CAN telemetry (base ID + 10 stream frames, control frame +0x0F).",
+                page,
+            )
+            hint.setProperty("role", "muted")
+            hint.setWordWrap(True)
+            outer.addWidget(hint)
+            form = configure_form_layout(QFormLayout(), spacing=9)
+            can_id_edit = QLineEdit(f"0x{window._can_id:03X}", page)
+            can_id_edit.setPlaceholderText("0x6F0")
+            form.addRow("Base CAN Frame ID:", can_id_edit)
+            auto_check = QCheckBox("AUTO \u00b7 ECU EEPROM telemetry autostart", page)
+            auto_check.setChecked(bool(window.controller.model.telemetry_autostart_enabled))
+            form.addRow("", auto_check)
+            outer.addLayout(form)
+            outer.addStretch(1)
+            page.can_id_edit = can_id_edit  # type: ignore[attr-defined]
+            page.auto_check = auto_check  # type: ignore[attr-defined]
+            return page
+
+        def _validate_vq_settings(page: QWidget) -> None:
+            can_id_edit = getattr(page, "can_id_edit", None)
+            if can_id_edit is not None:
+                parse_standard_can_id(can_id_edit.text().strip())
+
+        def _apply_vq_settings(page: QWidget) -> None:
+            can_id_edit = getattr(page, "can_id_edit", None)
+            if can_id_edit is not None:
+                window._can_id = parse_standard_can_id(can_id_edit.text().strip())
+            auto_check = getattr(page, "auto_check", None)
+            if auto_check is not None:
+                want_auto = bool(auto_check.isChecked())
+                if want_auto != bool(window.controller.model.telemetry_autostart_enabled):
+                    window.controller.toggle_autostart()
+
+        ctx.register_settings_section(
+            SettingsSectionSpec(
+                section_id="vq_hr.telemetry",
+                title="VQ HR",
+                order=50,
+                factory=_build_vq_settings_page,
+                validate=_validate_vq_settings,
+                on_apply=_apply_vq_settings,
             )
         )
         ctx.register_menu(
@@ -431,6 +526,7 @@ class VqHrPlugin:
                 ),
             )
         )
+
         def _cleanup_ui() -> None:
             if hasattr(window, "unregister_chrome_sync_listener"):
                 window.unregister_chrome_sync_listener(_sync_chrome)
@@ -438,9 +534,22 @@ class VqHrPlugin:
                 window.unregister_theme_listener(_on_theme)
             if hasattr(window, "unregister_menu_state_listener"):
                 window.unregister_menu_state_listener(_on_menu_state)
+            if hasattr(window, "unregister_status_bar_contributor"):
+                window.unregister_status_bar_contributor(_status_bar_segments)
+            if hasattr(window, "unregister_protocol_info_contributor"):
+                window.unregister_protocol_info_contributor(_protocol_info_rows)
             if hasattr(window, "set_dynamic_watch_ui_available"):
                 window.set_dynamic_watch_ui_available(False)
-            state["map_badge"] = None
+            if hasattr(window, "act_stream"):
+                window.act_stream.setVisible(False)
+            if hasattr(window, "stream_btn"):
+                window.stream_btn = None
+            if hasattr(window, "page_switch_btn"):
+                window.page_switch_btn = None
+            if hasattr(window, "map_badge"):
+                window.map_badge = None
+            if hasattr(window, "remove_plugin_toolbar"):
+                window.remove_plugin_toolbar("vq_hr")
             state["page_switch_btn"] = None
 
         ctx.add_cleanup(_cleanup_ui)
@@ -450,6 +559,10 @@ class VqHrPlugin:
             window.register_theme_listener(_on_theme)
         if hasattr(window, "register_menu_state_listener"):
             window.register_menu_state_listener(_on_menu_state)
+        if hasattr(window, "register_status_bar_contributor"):
+            window.register_status_bar_contributor(_status_bar_segments)
+        if hasattr(window, "register_protocol_info_contributor"):
+            window.register_protocol_info_contributor(_protocol_info_rows)
         if hasattr(window, "set_dynamic_watch_ui_available"):
             window.set_dynamic_watch_ui_available(True)
 

@@ -508,8 +508,17 @@ for line in sys.stdin:
         url = agent_plugin.start_server()
         assert url is not None
 
-        # Open left AI Chat dock while right ROM dock remains visible!
+        # Both ROM and AI Agent share the default left Auto-Hide rail; opening
+        # AI Agent collapses Auto-Hide ROM, while pinning ROM keeps both visible.
         agent_plugin.toggle_chat_dock()
+        qt_app.processEvents()
+        assert window.dock_host.is_dock_visible(AGENT_DOCK_ID)
+        assert not window.dock_host.is_dock_visible(ROM_DOCK_ID)
+        rom_cdock = window.dock_host.cdock_widget(ROM_DOCK_ID)
+        assert rom_cdock is not None
+        rom_cdock.setAutoHide(False)
+        window.dock_host.set_dock_visible(ROM_DOCK_ID, True)
+        window.dock_host.set_dock_visible(AGENT_DOCK_ID, True)
         qt_app.processEvents()
         assert window.dock_host.is_dock_visible(AGENT_DOCK_ID)
         assert window.dock_host.is_dock_visible(ROM_DOCK_ID)
@@ -714,8 +723,10 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
         assert dock.send_btn.width() == 40 and dock.send_btn.height() == 64
         assert dock.activity_banner.isHidden()
         assert dock._active_work_group.header_btn.styleSheet() == ""
-        # Topbar IconBarBtn controls stay exact 24x24 squares
-        assert window.connect_btn.width() == 24 and window.connect_btn.height() == 24
+        # Native QToolBar controls share QActions with the menubar and adapt width to button style
+        assert window.connect_btn is not None
+        assert window.connect_btn.defaultAction() is window.act_connect
+        assert window.connect_btn.height() >= 22
         # ROM dock Search & Mod filter share exact 26px height
         assert rom_plugin.tree_dock.search_input.height() == rom_plugin.tree_dock.modified_only_btn.height() == 26
 
@@ -891,22 +902,13 @@ def test_settings_persistence_provider_model_isolation_rom_autoload_and_smart_sc
         ][-1]
         assert last_asst.browser.verticalScrollBar().maximum() == 0
 
-        # 2b. Resizing chat dock via splitter across widths must not oscillate scroll range or leak internal scroll.
+        # 2b. Resizing chat dock across widths must not oscillate scroll range or leak internal scroll.
         range_events: list[tuple[int, int]] = []
         dock_p.scroll.verticalScrollBar().rangeChanged.connect(
             lambda lo, hi: range_events.append((lo, hi))
         )
-        splitter_idx = next(
-            i for i in range(window.dock_host.count()) if window.dock_host.widget(i).isAncestorOf(dock_p) or window.dock_host.widget(i) is dock_p
-        )
         for test_w in (300, 331, 365, 416, 480):
-            sizes = list(window.dock_host.sizes())
-            total = sum(sizes)
-            sizes[splitter_idx] = test_w
-            others = [i for i in range(len(sizes)) if i != splitter_idx and sizes[i] > 0]
-            if others:
-                sizes[others[0]] = max(200, total - test_w - sum(sizes[i] for i in others[1:]))
-            window.dock_host.setSizes(sizes)
+            window.dock_host.set_dock_width("agent_chat", test_w)
             for _ in range(5):
                 qt_app.processEvents()
             range_events.clear()

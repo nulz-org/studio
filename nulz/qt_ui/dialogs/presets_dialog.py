@@ -8,6 +8,7 @@ from typing import Callable
 
 from PySide6.QtWidgets import (
     QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QHBoxLayout,
     QInputDialog,
@@ -90,7 +91,7 @@ class PresetsDialog(QDialog):
         actions = QHBoxLayout()
         actions.setSpacing(6)
         self.load_btn = QPushButton("Load")
-        self.load_btn.setProperty("accent", "true")
+        self.load_btn.setDefault(True)
         self.load_btn.clicked.connect(self._load_selected)
         actions.addWidget(self.load_btn)
 
@@ -116,11 +117,11 @@ class PresetsDialog(QDialog):
         self.export_btn = QPushButton("Export...")
         self.export_btn.clicked.connect(self._export_json)
         actions.addWidget(self.export_btn)
-
-        close_btn = QPushButton("Close")
-        close_btn.clicked.connect(self.accept)
-        actions.addWidget(close_btn)
         root.addLayout(actions)
+
+        close_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
+        close_box.rejected.connect(self.accept)
+        root.addWidget(close_box)
 
         self._rebuild()
 

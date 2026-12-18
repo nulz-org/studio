@@ -15,8 +15,10 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -26,11 +28,14 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
+
+from tools.can_dashboard.qt_ui.theme import MONO_CSS, configure_form_layout
 
 from tools.can_dashboard.flashing import (
     FlashCompareReport,
@@ -169,10 +174,12 @@ class FlashDialog(QDialog):
         )
 
         self.setWindowTitle("ECU Flasher (Fail-Closed)")
-        self.resize(900, 740)
+        self.resize(960, 820)
+        self.setMinimumSize(860, 740)
 
         root = QVBoxLayout(self)
-        root.setSpacing(10)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(8)
 
         # 0. Live bus conflict banner (hidden unless a conflict exists)
         self._bus_banner = QWidget(self)
@@ -190,81 +197,138 @@ class FlashDialog(QDialog):
         root.addWidget(self._bus_banner)
 
         # 1. Provider, transport & ROM image selection
-        top_box = QGroupBox("Target & Flasher Backend", self)
-        top_form = QFormLayout(top_box)
+        top_box = QGroupBox("Target && Flasher Backend", self)
+        top_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        top_grid = QGridLayout(top_box)
+        top_grid.setContentsMargins(12, 10, 12, 10)
+        top_grid.setHorizontalSpacing(10)
+        top_grid.setVerticalSpacing(8)
+        top_grid.setColumnStretch(1, 1)
+        _btn_w = 128
+
+        def _row_lbl(text: str) -> QLabel:
+            lbl = QLabel(text, top_box)
+            lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            return lbl
 
         self.provider_combo = QComboBox(top_box)
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
-        top_form.addRow("Flasher Provider:", self.provider_combo)
+        top_grid.addWidget(_row_lbl("Flasher Provider:"), 0, 0)
+        top_grid.addWidget(self.provider_combo, 0, 1, 1, 2)
 
         self.provider_info_label = QLabel("", top_box)
+        self.provider_info_label.setProperty("role", "muted")
         self.provider_info_label.setWordWrap(True)
-        top_form.addRow("Capabilities:", self.provider_info_label)
+        self.provider_info_label.setMinimumHeight(34)
+        self.provider_info_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
+        )
+        top_grid.addWidget(
+            _row_lbl("Capabilities:"),
+            1,
+            0,
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop,
+        )
+        top_grid.addWidget(self.provider_info_label, 1, 1, 1, 2)
 
-        tr_row = QHBoxLayout()
         self.transport_combo = QComboBox(top_box)
         self.transport_combo.currentIndexChanged.connect(self._on_config_changed)
+        top_grid.addWidget(_row_lbl("Transport:"), 2, 0)
+        top_grid.addWidget(self.transport_combo, 2, 1, 1, 2)
+
         self.channel_edit = QLineEdit(top_box)
         self.channel_edit.setText(self._default_channel)
         self.channel_edit.setPlaceholderText("Adapter channel / serial port (e.g. PCAN_USBBUS1)")
         self.channel_edit.textChanged.connect(self._on_config_changed)
-        tr_row.addWidget(self.transport_combo, 1)
-        tr_row.addWidget(self.channel_edit, 1)
-        top_form.addRow("Transport / Channel:", tr_row)
+        top_grid.addWidget(_row_lbl("Channel:"), 3, 0)
+        top_grid.addWidget(self.channel_edit, 3, 1, 1, 2)
 
-        img_row = QHBoxLayout()
         self.image_path_edit = QLineEdit(top_box)
         self.image_path_edit.setReadOnly(True)
         self.image_path_edit.setPlaceholderText("Select a .bin ROM image or open one in ROM Editor")
         self.browse_image_btn = QPushButton("Browse ROM...", top_box)
+        self.browse_image_btn.setMinimumWidth(_btn_w)
         self.browse_image_btn.clicked.connect(self._on_browse_image)
-        img_row.addWidget(self.image_path_edit, 1)
-        img_row.addWidget(self.browse_image_btn)
-        top_form.addRow("Target Image:", img_row)
+        top_grid.addWidget(_row_lbl("Target Image:"), 4, 0)
+        top_grid.addWidget(self.image_path_edit, 4, 1)
+        top_grid.addWidget(self.browse_image_btn, 4, 2)
 
         self.rom_status_label = QLabel("", top_box)
+        self.rom_status_label.setProperty("role", "muted")
         self.rom_status_label.setWordWrap(True)
-        top_form.addRow("Image Metadata:", self.rom_status_label)
+        self.rom_status_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
+        )
+        top_grid.addWidget(
+            _row_lbl("Image Metadata:"),
+            5,
+            0,
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop,
+        )
+        top_grid.addWidget(self.rom_status_label, 5, 1, 1, 2)
 
-        bkp_row = QHBoxLayout()
         self.backup_dir_edit = QLineEdit(top_box)
         self.backup_dir_edit.setText(str(Path(backup_dir)) if backup_dir is not None else "")
         self.backup_dir_edit.setPlaceholderText("Directory for mandatory automatic readback backups")
         self.backup_dir_edit.textChanged.connect(self._on_config_changed)
         self.browse_backup_btn = QPushButton("Browse...", top_box)
+        self.browse_backup_btn.setMinimumWidth(_btn_w)
         self.browse_backup_btn.clicked.connect(self._on_browse_backup_dir)
-        bkp_row.addWidget(self.backup_dir_edit, 1)
-        bkp_row.addWidget(self.browse_backup_btn)
-        top_form.addRow("Backup Folder:", bkp_row)
+        top_grid.addWidget(_row_lbl("Backup Folder:"), 6, 0)
+        top_grid.addWidget(self.backup_dir_edit, 6, 1)
+        top_grid.addWidget(self.browse_backup_btn, 6, 2)
 
-        rec_row = QHBoxLayout()
         self.recovery_backup_label = QLabel("No recovery backup selected", top_box)
-        self.recovery_backup_label.setWordWrap(True)
+        self.recovery_backup_label.setProperty("role", "muted")
+        self.recovery_backup_label.setWordWrap(False)
+        self.recovery_backup_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
         self.browse_recovery_btn = QPushButton("Select Backup...", top_box)
+        self.browse_recovery_btn.setMinimumWidth(_btn_w)
         self.browse_recovery_btn.clicked.connect(self._on_browse_recovery_backup)
-        rec_row.addWidget(self.recovery_backup_label, 1)
-        rec_row.addWidget(self.browse_recovery_btn)
-        top_form.addRow("Recovery Backup:", rec_row)
+        top_grid.addWidget(_row_lbl("Recovery Backup:"), 7, 0)
+        top_grid.addWidget(self.recovery_backup_label, 7, 1)
+        top_grid.addWidget(self.browse_recovery_btn, 7, 2)
 
         root.addWidget(top_box)
 
         # 2. Fail-closed safety controls
         safety_box = QGroupBox("Safety Gates (Fail-Closed Defaults)", self)
+        safety_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         safety_layout = QVBoxLayout(safety_box)
+        safety_layout.setContentsMargins(12, 10, 12, 10)
+        safety_layout.setSpacing(8)
 
         toggles_row = QHBoxLayout()
+        toggles_row.setSpacing(16)
         self.read_only_checkbox = QCheckBox("Read-Only Mode (Blocks Writes)", safety_box)
         self.read_only_checkbox.setChecked(True)
         self.dry_run_checkbox = QCheckBox("Dry-Run / Simulate", safety_box)
         self.dry_run_checkbox.setChecked(True)
         self.auto_backup_checkbox = QCheckBox("Automatic Readback Backup", safety_box)
         self.auto_backup_checkbox.setChecked(True)
+        toggles_row.addWidget(self.read_only_checkbox)
+        toggles_row.addWidget(self.dry_run_checkbox)
+        toggles_row.addWidget(self.auto_backup_checkbox)
+        toggles_row.addStretch(1)
+        safety_layout.addLayout(toggles_row)
+
+        modes_row = QHBoxLayout()
+        modes_row.setSpacing(10)
+        modes_row.addWidget(QLabel("Write Mode:", safety_box))
         self.write_mode_combo = QComboBox(safety_box)
         self.write_mode_combo.addItem("Block Write (Changed Blocks)", "block")
         self.write_mode_combo.addItem("Full Write (All Blocks)", "full")
+        modes_row.addWidget(self.write_mode_combo)
+        modes_row.addSpacing(12)
+        modes_row.addWidget(QLabel("Preflight Target:", safety_box))
         self.preflight_op_combo = QComboBox(safety_box)
         self.preflight_op_combo.addItem("Preflight: Write", "write")
         self.preflight_op_combo.addItem("Preflight: Recovery", "recovery")
+        modes_row.addWidget(self.preflight_op_combo)
+        modes_row.addStretch(1)
+        safety_layout.addLayout(modes_row)
 
         self.read_only_checkbox.toggled.connect(self._on_config_changed)
         self.dry_run_checkbox.toggled.connect(self._on_config_changed)
@@ -272,20 +336,15 @@ class FlashDialog(QDialog):
         self.write_mode_combo.currentIndexChanged.connect(self._on_config_changed)
         self.preflight_op_combo.currentIndexChanged.connect(self._on_config_changed)
 
-        toggles_row.addWidget(self.read_only_checkbox)
-        toggles_row.addWidget(self.dry_run_checkbox)
-        toggles_row.addWidget(self.auto_backup_checkbox)
-        toggles_row.addWidget(self.write_mode_combo)
-        toggles_row.addWidget(self.preflight_op_combo)
-        safety_layout.addLayout(toggles_row)
-
         confirm_row = QHBoxLayout()
+        confirm_row.setSpacing(10)
         self.confirm_checkbox = QCheckBox(
             "Operator confirms stable battery (>= 12 V), ignition ON, engine OFF",
             safety_box,
         )
         self.confirm_checkbox.setChecked(False)
         self.confirm_token_edit = QLineEdit(safety_box)
+        self.confirm_token_edit.setMinimumWidth(260)
         self.confirm_token_edit.setPlaceholderText("Confirmation token (shown by Preflight)")
         confirm_row.addWidget(self.confirm_checkbox, 1)
         confirm_row.addWidget(self.confirm_token_edit, 1)
@@ -298,27 +357,36 @@ class FlashDialog(QDialog):
         self.preflight_table.setHorizontalHeaderLabels(["Gate", "Status", "Detail"])
         self.preflight_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.preflight_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.preflight_table.setAlternatingRowColors(True)
         self.preflight_table.verticalHeader().setVisible(False)
         hdr = self.preflight_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.preflight_table.setMaximumHeight(180)
-        root.addWidget(self.preflight_table)
+        self.preflight_table.setMinimumHeight(80)
+        self.preflight_table.setMaximumHeight(160)
+        root.addWidget(self.preflight_table, 1)
 
-        # 4. Operation action buttons
-        btn_row = QHBoxLayout()
+        # 4. Operation action buttons (separated into Inspect/Read vs Write/Recovery)
+        read_row = QHBoxLayout()
+        read_row.setSpacing(8)
+        write_row = QHBoxLayout()
+        write_row.setSpacing(8)
         self.preflight_btn = QPushButton("Run Preflight", self)
         self.read_btn = QPushButton("Read ROM", self)
         self.verify_btn = QPushButton("Verify ECU", self)
         self.compare_btn = QPushButton("Compare ECU", self)
         self.write_btn = QPushButton("Write ROM", self)
+        self.write_btn.setProperty("danger", "true")
         self.recover_btn = QPushButton("Recover ECU", self)
+        self.recover_btn.setProperty("danger", "true")
         self.open_readback_btn = QPushButton("Open Readback...", self)
         self.open_readback_btn.setEnabled(False)
         self.abort_btn = QPushButton("Abort", self)
         self.abort_btn.setEnabled(False)
-        self.close_btn = QPushButton("Close", self)
+        self._close_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
+        self.close_btn = self._close_box.button(QDialogButtonBox.StandardButton.Close)
+        assert self.close_btn is not None
 
         # Disable autoDefault on every button so Return inside QLineEdit never triggers an action.
         for btn in (
@@ -354,19 +422,24 @@ class FlashDialog(QDialog):
             self.read_btn,
             self.verify_btn,
             self.compare_btn,
-            self.write_btn,
-            self.recover_btn,
             self.open_readback_btn,
-            self.abort_btn,
         ):
-            btn_row.addWidget(btn)
-        btn_row.addStretch(1)
-        btn_row.addWidget(self.close_btn)
-        root.addLayout(btn_row)
+            read_row.addWidget(btn)
+        read_row.addStretch(1)
+
+        write_row.addWidget(self.write_btn)
+        write_row.addWidget(self.recover_btn)
+        write_row.addStretch(1)
+        write_row.addWidget(self.abort_btn)
+
+        root.addLayout(read_row)
+        root.addLayout(write_row)
 
         # 5. State, progress, and log
         prog_row = QHBoxLayout()
+        prog_row.setSpacing(10)
         self.state_label = QLabel("State: IDLE", self)
+        self.state_label.setStyleSheet(f"font-family: {MONO_CSS}; font-weight: 600;")
         self.progress_bar = QProgressBar(self)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
@@ -376,9 +449,13 @@ class FlashDialog(QDialog):
 
         self.log_box = QPlainTextEdit(self)
         self.log_box.setReadOnly(True)
+        self.log_box.setPlaceholderText("Flash session log will appear here...")
+        self.log_box.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
         self.log_box.setMaximumBlockCount(2000)
-        self.log_box.setMaximumHeight(140)
+        self.log_box.setMinimumHeight(76)
+        self.log_box.setMaximumHeight(130)
         root.addWidget(self.log_box)
+        root.addWidget(self._close_box)
 
         self._refresh_target_display()
         self.refresh_providers()
@@ -500,10 +577,12 @@ class FlashDialog(QDialog):
                 for tp in self._transport_registry.providers():
                     if allowed and tp.provider_id not in allowed:
                         continue
-                    self.transport_combo.addItem(
-                        f"{tp.display_name} ({tp.provider_id})",
-                        tp.provider_id,
+                    label = (
+                        tp.display_name
+                        if tp.provider_id.lower() in tp.display_name.lower()
+                        else f"{tp.display_name} ({tp.provider_id})"
                     )
+                    self.transport_combo.addItem(label, tp.provider_id)
                 if self.transport_combo.count() == 0:
                     self.transport_combo.addItem("(No compatible transport plugin)", "")
             else:

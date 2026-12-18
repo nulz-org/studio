@@ -191,10 +191,15 @@ def build_menubar(window: DashboardMainWindow) -> None:
             file_menu.addSeparator()
             _act(file_menu, "file.quit", "Quit", window.close, shortcut="Ctrl+Q")
 
+    def _shared(menu: QMenu, key: str, action: QAction) -> QAction:
+        menu.addAction(action)
+        window._menu_actions[key] = action
+        return action
+
     # ECU (Connection, Recording, Replay)
     ecu_menu = mb.addMenu("&ECU")
-    _act(ecu_menu, "conn.connect", "Connect", window.toggle_connect, shortcut="F5")
-    _act(ecu_menu, "conn.stream", "Start Stream", window.toggle_stream, shortcut="F6")
+    _shared(ecu_menu, "conn.connect", window.act_connect)
+    _shared(ecu_menu, "conn.stream", window.act_stream)
     adapter_menu = ecu_menu.addMenu("Adapter && Mode")
     _act(
         adapter_menu,
@@ -215,13 +220,13 @@ def build_menubar(window: DashboardMainWindow) -> None:
     _act(adapter_menu, "conn.demo", "DEMO \u00b7 Deterministic Source", window.toggle_demo, checkable=True)
     _act(adapter_menu, "conn.auto", "AUTO \u00b7 ECU EEPROM Autostart", window.controller.toggle_autostart, checkable=True)
     ecu_menu.addSeparator()
-    _act(ecu_menu, "rec.toggle", "Start Recording", window.toggle_record, shortcut="F9")
+    _shared(ecu_menu, "rec.toggle", window.act_record)
     _act(ecu_menu, "rec.csv", "Record CSV Log...", window.start_csv_recording_dialog)
-    _act(ecu_menu, "rec.mark", "Set Manual Marker (M)", window.mark_now)
+    _shared(ecu_menu, "rec.mark", window.act_mark)
     _act(ecu_menu, "rec.trc", "Pair Raw CAN Trace (TRC)", window.toggle_record_trc, checkable=True)
     ecu_menu.addSeparator()
     replay_menu = ecu_menu.addMenu("Replay")
-    _act(replay_menu, "rec.replay", "Switch to Replay Mode", window.toggle_replay_mode, shortcut="Alt+R")
+    _shared(replay_menu, "rec.replay", window.act_replay)
     _act(replay_menu, "rec.play", "Play Playback (Space)", window.controller.toggle_play)
     _act(replay_menu, "rec.loop", "Loop Region", window.controller.toggle_loop, checkable=True)
     _act(replay_menu, "rec.in", "Set IN Point (I)", window.controller.toggle_loop_in)
@@ -238,9 +243,30 @@ def build_menubar(window: DashboardMainWindow) -> None:
     _act(view_menu, "view.new_tab", "New Tab...", window.new_tab, shortcut="Alt+T")
     view_menu.addSeparator()
     _act(view_menu, "ch.catalog", "Channel Catalog", window.toggle_channel_catalog, shortcut="Ctrl+K", checkable=True)
+    panels_menu = view_menu.addMenu("Panels")
+    for dock_id in window.dock_host.all_dock_ids():
+        act = window.dock_host.toggle_view_action(dock_id)
+        if act is not None:
+            panels_menu.addAction(act)
+    panels_menu.addSeparator()
+    _act(
+        panels_menu,
+        "view.dock_hover_open",
+        "Auto-Hide Open on Hover",
+        window.toggle_dock_hover_open,
+        checkable=True,
+    )
+    _act(panels_menu, "view.reset_docks", "Reset Panel Layout", window.reset_dock_layout)
     _act(view_menu, "ch.colors", "Channel Colors...", window.open_colors_dialog)
     view_menu.addSeparator()
     _act(view_menu, "view.theme", "Toggle Dark / Daylight Theme", window.toggle_theme)
+    tb_style_menu = view_menu.addMenu("Toolbar Style")
+    _act(tb_style_menu, "view.toolbar.icon_text", "Icons && Text", lambda: window.set_toolbar_button_style("icon_text"), checkable=True)
+    _act(tb_style_menu, "view.toolbar.icon_only", "Icons Only", lambda: window.set_toolbar_button_style("icon_only"), checkable=True)
+    tb_style_menu.addSeparator()
+    tb_style_menu.addAction(window.top_bar.toggleViewAction())
+    for plugin_tb in getattr(window, "_plugin_toolbars", {}).values():
+        tb_style_menu.addAction(plugin_tb.toggleViewAction())
     units_menu = view_menu.addMenu("Display Units")
     _act(units_menu, "view.units.metric", "Metric (degC, km/h, kPa, g/s)", lambda: window.set_unit_system("metric"), checkable=True)
     _act(units_menu, "view.units.imperial", "Imperial (degF, mph, psi, lb/min)", lambda: window.set_unit_system("imperial"), checkable=True)
@@ -383,6 +409,8 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         window.footer.expanded,
         bool(window.controller.settings.show_fps_overlay),
         window.controller.settings.unit_system,
+        window.controller.settings.toolbar_button_style,
+        bool(window.controller.settings.dock_hover_open),
         rom_sig,
         avail_ver,
         flashing,
@@ -431,7 +459,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
     _set_en("conn.auto", not flashing)
 
     _set_txt("rec.toggle", "Stop Recording" if recording else "Start Recording")
-    _set_en("rec.toggle", not in_replay and not flashing)
+    _set_en("rec.toggle", not in_replay and not flashing and (recording or connected))
     _set_en("rec.csv", not in_replay and not flashing and not recording)
     _set_en("rec.mark", recording and not in_replay and not flashing)
     _set_en("rec.replay", not flashing)
@@ -446,7 +474,8 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
     _set_en("tools.protocol", not flashing)
     _set_en("rec.trc", not flashing)
     _set_chk("rec.trc", window.controller.settings.record_trc)
-    _set_txt("rec.replay", "Switch to Live Mode" if in_replay else "Switch to Replay Mode")
+    _set_txt("rec.replay", "Switch to Live Mode" if in_replay else "Toggle Replay Bar")
+    _set_chk("rec.replay", bool(in_replay or getattr(window, "_replay_bar_open", False)))
     _set_txt("rec.play", "Pause Playback (Space)" if playing else "Play Playback (Space)")
     _set_en("rec.play", in_replay)
     _set_en("rec.loop", in_replay)
@@ -461,6 +490,10 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
     cur_units = window.controller.settings.unit_system
     _set_chk("view.units.metric", cur_units == "metric")
     _set_chk("view.units.imperial", cur_units == "imperial")
+    cur_tb = window.controller.settings.toolbar_button_style
+    _set_chk("view.toolbar.icon_text", cur_tb == "icon_text")
+    _set_chk("view.toolbar.icon_only", cur_tb == "icon_only")
+    _set_chk("view.dock_hover_open", bool(window.controller.settings.dock_hover_open))
     _set_txt(
         "app.check_updates",
         f"Update Available (v{avail_ver})..." if avail_ver else "Check for Updates...",

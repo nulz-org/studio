@@ -505,7 +505,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
 
                 # TopBar quick ECU Dynamic Watch button exists and is visible.
                 self.assertTrue(win.page_switch_btn.isVisible())
-                self.assertIn("WATCH:", win.page_switch_btn.text())
+                self.assertIn("watch:", win.page_switch_btn.text().lower())
 
                 # Collapse w1 -> h becomes 1, expanded_h stored, body hidden, workspace round-trips.
                 win.toggle_widget_collapsed("w-plot")
@@ -784,7 +784,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
             )
             self.assertGreater(lit, 20)
 
-    def test_fps_overlay_docks_in_tab_bar_without_overlapping_scroll_area(self) -> None:
+    def test_fps_overlay_docks_in_status_bar_without_overlapping_scroll_area(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings_path = Path(tmp) / "settings.json"
             win = DashboardMainWindow(_make_plan(settings_path))
@@ -793,13 +793,15 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win.show()
                 win.fps_overlay.show()
                 self.app.processEvents()
-                self.assertIs(win.fps_overlay.parentWidget(), win.tab_bar)
+                self.assertTrue(win.footer.isAncestorOf(win.fps_overlay))
                 fps_global = win.fps_overlay.mapToGlobal(win.fps_overlay.rect().topLeft())
-                scroll_global = win.workspace_area.scroll.mapToGlobal(
-                    win.workspace_area.scroll.rect().topLeft()
+                scroll_bottom = (
+                    win.workspace_area.scroll.mapToGlobal(
+                        win.workspace_area.scroll.rect().bottomLeft()
+                    ).y()
                 )
-                # Docked HUD sits strictly above the scroll viewport, preserving Qt scroll-blit.
-                self.assertLessEqual(fps_global.y() + win.fps_overlay.height(), scroll_global.y() + 2)
+                # Docked HUD sits inside the bottom QStatusBar below the scroll viewport.
+                self.assertGreaterEqual(fps_global.y(), scroll_bottom - 2)
             finally:
                 win.shutdown()
                 win.deleteLater()
@@ -2027,7 +2029,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     # macOS QCocoaMenuBar duplicates ApplicationSpecificRole items if recreated.
                     self.assertIs(win._menu_actions["app.check_updates"], upd_action_before)
 
-                # 2. SettingsDialog splits into 4 tabs, wraps validation errors, and switches to Connection.
+                # 2. SettingsDialog splits into 4 sidebar sections, wraps validation errors, and switches to Connection.
                 sdlg = SettingsDialog(
                     theme="dark",
                     channel="PCAN_USBBUS1",
@@ -2039,13 +2041,14 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     parent=win,
                 )
                 try:
-                    tab_labels = [sdlg.tabs.tabText(i) for i in range(sdlg.tabs.count())]
-                    self.assertEqual(tab_labels, ["Appearance", "Connection", "Recording", "Updates"])
+                    sec_labels = [sdlg.nav_list.item(i).text() for i in range(sdlg.nav_list.count())]
+                    self.assertEqual(sec_labels, ["Appearance", "Connection", "Recording", "Updates"])
                     self.assertTrue(sdlg.error_label.wordWrap())
-                    sdlg.tabs.setCurrentIndex(0)
-                    sdlg.can_id_edit.setText("not-a-can-id")
+                    sdlg.select_section(0)
+                    sdlg.bitrate_combo.setCurrentText("not-a-bitrate")
                     sdlg._on_apply()
-                    self.assertEqual(sdlg.tabs.currentIndex(), 1)
+                    self.assertEqual(sdlg.pages_stack.currentIndex(), 1)
+                    self.assertEqual(sdlg.nav_list.currentRow(), 1)
                     self.assertFalse(sdlg.error_label.isHidden())
                 finally:
                     sdlg.deleteLater()
@@ -2156,8 +2159,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win._on_background_update_found(res)
                 self.assertFalse(win.toasts.has_toast(UPDATE_TOAST_KEY))
 
-                # 4. New Tab '+' button stays 24x24, immediately adjacent to last tab,
-                #    overflow exits cleanly without 48px hysteresis, and drag indicator stays inside scroll area.
+                # 4. Native QTabBar keeps '+' immediately adjacent to last tab, enables overflow scroll
+                #    buttons and native drag-reorder, and stays clear of right-hand tool buttons.
                 win.tab_bar.set_tabs(
                     (
                         TabSpec(id="t1", name="Primary"),
@@ -2166,50 +2169,32 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     "t1",
                 )
                 self.app.processEvents()
+                self.assertTrue(win.tab_bar.qtabbar.isMovable())
+                self.assertTrue(win.tab_bar.qtabbar.usesScrollButtons())
                 self.assertEqual(win.tab_bar.new_tab_btn.width(), 24)
                 self.assertEqual(win.tab_bar.new_tab_btn.height(), 24)
-                last_tab_btn = win.tab_bar._buttons["t2"]
-                last_tab_right = win.tab_bar.mapFromGlobal(
-                    last_tab_btn.mapToGlobal(last_tab_btn.rect().topRight())
-                ).x()
+                tab_span = win.tab_bar.tab_rect_in_bar("t2")
+                self.assertIsNotNone(tab_span)
+                assert tab_span is not None
+                last_tab_right = tab_span[1]
                 new_tab_left = win.tab_bar.new_tab_btn.geometry().left()
-                channels_left = win.channels_btn.geometry().left()
-                self.assertLessEqual(abs(new_tab_left - last_tab_right), 20)
-                self.assertLess(new_tab_left + 100, channels_left)
+                bar_right = win.tab_bar.width()
+                self.assertLessEqual(abs(new_tab_left - last_tab_right), 24)
+                self.assertLess(new_tab_left + 100, bar_right)
 
-                # Overflow case: many tabs enable horizontal scroll buttons, keep '+' beside '>',
-                # and clamp drag-reorder insertion indicator inside _tab_scroll.
+                # Overflow case: many tabs keep '+' visible inside the tab bar.
                 many_tabs = tuple(TabSpec(id=f"mt-{i}", name=f"Analysis Tab {i}") for i in range(18))
                 win.tab_bar.set_tabs(many_tabs, "mt-0")
                 self.app.processEvents()
-                self.assertTrue(win.tab_bar.scroll_right_btn.isVisible())
-                self.assertLessEqual(
-                    abs(win.tab_bar.new_tab_btn.geometry().left() - win.tab_bar.scroll_right_btn.geometry().right()),
-                    12,
-                )
-                self.assertLess(win.tab_bar.new_tab_btn.geometry().right(), win.channels_btn.geometry().left())
-                far_right_global = win.tab_bar.mapToGlobal(win.channels_btn.geometry().center())
-                _ins_idx, ins_x = win.tab_bar._compute_insert_slot(far_right_global)
-                scroll_geom = win.tab_bar._tab_scroll.geometry()
-                self.assertGreaterEqual(ins_x, scroll_geom.left())
-                self.assertLessEqual(ins_x, scroll_geom.right())
+                self.assertEqual(win.tab_bar.qtabbar.count(), 18)
+                self.assertLessEqual(win.tab_bar.new_tab_btn.geometry().right(), win.tab_bar.width())
 
-                # Overflow exit hysteresis check: tabs that fit without FPS overflow when FPS turns on,
-                # and must cleanly hide scroll buttons when FPS turns back off.
-                ten_tabs = tuple(TabSpec(id=f"ht-{i}", name=f"Tab {i:02d}") for i in range(10))
-                win.tab_bar.set_tabs(ten_tabs, "ht-0")
+                # Native tabMoved emits tab_reordered with the moved tab id and destination index.
+                reordered: list[tuple[str, int]] = []
+                win.tab_bar.tab_reordered.connect(lambda tid, idx: reordered.append((tid, idx)))
+                win.tab_bar.qtabbar.moveTab(0, 2)
                 self.app.processEvents()
-                content_w = win.tab_bar._tabs_container.minimumWidth()
-                tools_w = win.width() - win.channels_btn.geometry().left()
-                win.resize(content_w + tools_w + 60, 700)
-                self.app.processEvents()
-                self.assertFalse(win.tab_bar.scroll_right_btn.isVisible())
-                win.fps_overlay.show()
-                self.app.processEvents()
-                self.assertTrue(win.tab_bar.scroll_right_btn.isVisible())
-                win.fps_overlay.hide()
-                self.app.processEvents()
-                self.assertFalse(win.tab_bar.scroll_right_btn.isVisible())
+                self.assertEqual(reordered, [("mt-0", 2)])
 
                 # 5. PluginHost UI registries mount status pills, toolbar buttons, menus, and settings sections.
                 from PySide6.QtWidgets import QLabel as _QLabel
@@ -2363,12 +2348,17 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertIsNone(win.dock_host.dock_widget("test.plugin_dock"))
                 self.assertNotIn("test.menu_item", win._menu_actions)
 
-                # 6. VQ HR reference plugin parity: MAP/WATCH pills and Dynamic Watch menu live in vq_hr;
+                # 6. VQ HR reference plugin parity: Stream/Watch toolbar, VQ HR settings section,
+                #    status bar & Protocol Info contributors, and Dynamic Watch menu live in vq_hr;
                 #    unloading vq_hr cleanly unmounts them and removes listeners without leaks.
-                self.assertIsNotNone(win.map_badge)
+                self.assertIsNone(win.map_badge)
                 self.assertIsNotNone(win.page_switch_btn)
+                self.assertIsNotNone(win.stream_btn)
                 self.assertIn("ch.dynpage", win._menu_actions)
                 self.assertFalse(win.channel_dock.dyn_page_btn.isHidden())
+                self.assertTrue(
+                    any(s.section_id == "vq_hr.telemetry" for s in win.settings_section_registry.all())
+                )
                 top_titles = [
                     act.text().replace("&", "") for act in win.menuBar().actions() if act.menu() is not None
                 ]
@@ -2376,16 +2366,24 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 chrome_before = len(win._chrome_sync_listeners)
                 theme_before = len(win._theme_listeners)
                 menu_state_before = len(win._menu_state_listeners)
+                status_before = len(win._status_bar_contributors)
+                proto_before = len(win._protocol_info_contributors)
                 win.plugin_host.unload_plugin("vq_hr")
                 win.mount_plugin_ui_contributions()
                 self.app.processEvents()
                 self.assertIsNone(win.map_badge)
                 self.assertIsNone(win.page_switch_btn)
+                self.assertIsNone(win.stream_btn)
                 self.assertNotIn("ch.dynpage", win._menu_actions)
                 self.assertTrue(win.channel_dock.dyn_page_btn.isHidden())
+                self.assertFalse(
+                    any(s.section_id == "vq_hr.telemetry" for s in win.settings_section_registry.all())
+                )
                 self.assertEqual(len(win._chrome_sync_listeners), chrome_before - 1)
                 self.assertEqual(len(win._theme_listeners), theme_before - 1)
                 self.assertEqual(len(win._menu_state_listeners), menu_state_before - 1)
+                self.assertEqual(len(win._status_bar_contributors), status_before - 1)
+                self.assertEqual(len(win._protocol_info_contributors), proto_before - 1)
                 win.apply_theme_name("day")
                 win._paint_tick()
                 self.app.processEvents()

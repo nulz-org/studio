@@ -83,7 +83,7 @@ class _DraggableRomTree(QTreeWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setHeaderHidden(True)
         self.setIndentation(14)
         self.setIconSize(QSize(13, 13))
@@ -195,6 +195,8 @@ class RomCalibrationTreeDock(QFrame):
         self.close_btn.setToolTip("Hide ROM Calibration Tree (Alt+M)")
         self.close_btn.clicked.connect(self.close_requested.emit)
         header.addWidget(self.close_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        # Hidden when hosted inside a PySide6-QtAds CDockWidget (which provides native title, Pin, Float, Close).
+        head_bar.hide()
         layout.addWidget(head_bar)
 
         # Action bar: [Open .bin] [Compare] [Export]
@@ -205,30 +207,26 @@ class RomCalibrationTreeDock(QFrame):
 
         quick = QHBoxLayout()
         quick.setSpacing(4)
-        compact_btn_css = "padding: 0px 6px; font-size: 11px; min-height: 24px; max-height: 24px;"
         self.open_btn = _ElidedPushButton("Open", top_controls)
         self.open_btn.setIconSize(QSize(13, 13))
-        self.open_btn.setStyleSheet(compact_btn_css)
         self.open_btn.setFixedHeight(26)
         self.open_btn.setToolTip("Open SH7058/SH7059 ROM image (.bin)")
         self.open_btn.clicked.connect(self.open_rom_requested.emit)
-        quick.addWidget(self.open_btn, 1)
+        quick.addWidget(self.open_btn, 3)
 
         self.compare_btn = _ElidedPushButton("Compare", top_controls)
         self.compare_btn.setIconSize(QSize(13, 13))
-        self.compare_btn.setStyleSheet(compact_btn_css)
         self.compare_btn.setFixedHeight(26)
         self.compare_btn.setToolTip("Load a second ROM image for comparison")
         self.compare_btn.clicked.connect(self.compare_rom_requested.emit)
-        quick.addWidget(self.compare_btn, 1)
+        quick.addWidget(self.compare_btn, 4)
 
         self.export_btn = _ElidedPushButton("Export", top_controls)
         self.export_btn.setIconSize(QSize(13, 13))
-        self.export_btn.setStyleSheet(compact_btn_css)
         self.export_btn.setFixedHeight(26)
         self.export_btn.setToolTip("Export modified ROM image (.bin)")
         self.export_btn.clicked.connect(self.export_rom_requested.emit)
-        quick.addWidget(self.export_btn, 1)
+        quick.addWidget(self.export_btn, 3)
         top_v.addLayout(quick)
 
         # Multi-ROM active session selector (visible whenever 1+ ROMs are open).
@@ -257,18 +255,15 @@ class RomCalibrationTreeDock(QFrame):
         search_row = QHBoxLayout()
         search_row.setSpacing(4)
         self.search_input = QLineEdit(top_controls)
-        self.search_input.setStyleSheet(
-            "padding: 0px 6px; min-height: 24px; max-height: 24px; font-size: 12px;"
-        )
         self.search_input.setFixedHeight(26)
-        self.search_input.setPlaceholderText("Find map or parameter")
+        self.search_input.setPlaceholderText("Filter maps...")
         self.search_input.setClearButtonEnabled(True)
         self.search_input.textChanged.connect(self.rebuild_tree)
         search_row.addWidget(self.search_input, 1)
 
         self.user_level_combo = QComboBox(top_controls)
         self.user_level_combo.setFixedHeight(26)
-        self.user_level_combo.setFixedWidth(scaled_px(56))
+        self.user_level_combo.setFixedWidth(scaled_px(60))
         self.user_level_combo.setToolTip("Max User Level filter (1 = Beginner .. 5 = Debug/All)")
         for lvl in range(1, 6):
             self.user_level_combo.addItem(f"L{lvl}", lvl)
@@ -279,6 +274,7 @@ class RomCalibrationTreeDock(QFrame):
         self.modified_only_btn = QPushButton("Mod", top_controls)
         self.modified_only_btn.setCheckable(True)
         self.modified_only_btn.setFixedHeight(26)
+        self.modified_only_btn.setFixedWidth(scaled_px(48))
         self.modified_only_btn.setToolTip("Show modified tables only")
         self.modified_only_btn.toggled.connect(self._on_mod_toggled)
         search_row.addWidget(self.modified_only_btn)
@@ -303,10 +299,8 @@ class RomCalibrationTreeDock(QFrame):
         footer_row.setContentsMargins(6, 5, 6, 5)
         footer_row.setSpacing(4)
 
-        foot_btn_css = "padding: 0px 6px; font-size: 11px; min-height: 24px; max-height: 24px;"
         self.diff_btn = _ElidedPushButton("Diff (0)", foot)
         self.diff_btn.setIconSize(QSize(13, 13))
-        self.diff_btn.setStyleSheet(foot_btn_css)
         self.diff_btn.setFixedHeight(26)
         self.diff_btn.setToolTip("Open ROM Diff Summary")
         self.diff_btn.clicked.connect(self.diff_requested.emit)
@@ -314,7 +308,6 @@ class RomCalibrationTreeDock(QFrame):
 
         self.defs_btn = _ElidedPushButton("Defs", foot)
         self.defs_btn.setIconSize(QSize(13, 13))
-        self.defs_btn.setStyleSheet(foot_btn_css)
         self.defs_btn.setFixedHeight(26)
         self.defs_btn.setToolTip("Open ROM Definition Manager (.xml / .json / .zip)")
         self.defs_btn.clicked.connect(self.load_defs_requested.emit)
@@ -322,7 +315,6 @@ class RomCalibrationTreeDock(QFrame):
 
         self.info_btn = _ElidedPushButton("Info", foot)
         self.info_btn.setIconSize(QSize(13, 13))
-        self.info_btn.setStyleSheet(foot_btn_css)
         self.info_btn.setFixedHeight(26)
         self.info_btn.setToolTip("Show ROM identity and checksum details")
         self.info_btn.clicked.connect(self.info_requested.emit)
@@ -334,21 +326,11 @@ class RomCalibrationTreeDock(QFrame):
 
     def _on_mod_toggled(self, checked: bool) -> None:
         t = self._theme
-        h = scaled_px(24)
-        fs = scaled_px(11)
         self.modified_only_btn.setFixedHeight(scaled_px(26))
-        if checked:
-            self.modified_only_btn.setStyleSheet(
-                f"color: {t.amber}; border: 1px solid {t.amber}; padding: 0px 8px; "
-                f"min-height: {h}px; max-height: {h}px; "
-                f"font-family: {MONO_CSS}; font-size: {fs}px; font-weight: 600;"
-            )
-        else:
-            self.modified_only_btn.setStyleSheet(
-                f"color: {t.muted}; padding: 0px 8px; "
-                f"min-height: {h}px; max-height: {h}px; "
-                f"font-family: {MONO_CSS}; font-size: {fs}px; font-weight: 600;"
-            )
+        self.modified_only_btn.setFixedWidth(scaled_px(48))
+        self.modified_only_btn.setStyleSheet(
+            f"color: {t.amber}; font-weight: 600;" if checked else ""
+        )
         self.rebuild_tree()
 
     def set_theme(self, theme: ThemeTokens) -> None:
@@ -374,11 +356,8 @@ class RomCalibrationTreeDock(QFrame):
         self.rom_selector.setFixedHeight(row_h)
         self.close_rom_btn.setFixedSize(scaled_px(22), row_h)
         self.search_input.setFixedHeight(btn_h)
-        self.search_input.setStyleSheet(
-            f"padding: 0px 6px; min-height: {row_h}px; max-height: {row_h}px; font-size: {scaled_px(12)}px;"
-        )
         self.user_level_combo.setFixedHeight(btn_h)
-        self.user_level_combo.setFixedWidth(scaled_px(56))
+        self.user_level_combo.setFixedWidth(scaled_px(60))
         self._on_mod_toggled(self.modified_only_btn.isChecked())
         self.tree.viewport().update()
 

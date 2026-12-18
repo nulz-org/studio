@@ -7,6 +7,7 @@ from typing import Callable
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -74,21 +75,13 @@ class EventsDialog(QDialog):
         self.table.itemSelectionChanged.connect(self._sync_buttons)
         root.addWidget(self.table, 1)
 
-        footer = QHBoxLayout()
-        self.seek_btn = QPushButton("Jump to Event")
+        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
+        self.seek_btn = box.addButton("Jump to Event", QDialogButtonBox.ButtonRole.ActionRole)
         self.seek_btn.clicked.connect(self._seek_selected)
-        footer.addWidget(self.seek_btn)
-
-        self.rename_btn = QPushButton("Rename Marker...")
+        self.rename_btn = box.addButton("Rename Marker...", QDialogButtonBox.ButtonRole.ActionRole)
         self.rename_btn.clicked.connect(self._rename_selected)
-        footer.addWidget(self.rename_btn)
-
-        footer.addStretch(1)
-        close_btn = QPushButton("Close")
-        close_btn.setProperty("accent", "true")
-        close_btn.clicked.connect(self.accept)
-        footer.addWidget(close_btn)
-        root.addLayout(footer)
+        box.rejected.connect(self.accept)
+        root.addWidget(box)
 
         self.refresh()
 

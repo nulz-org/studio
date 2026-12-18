@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -32,6 +33,7 @@ from tools.can_dashboard.agent.cli_discovery import (
     source_label,
 )
 from tools.can_dashboard.agent.types import ModelCatalog
+from tools.can_dashboard.qt_ui.theme import configure_form_layout
 from tools.can_dashboard.settings import (
     AGENT_ENGINES,
     CLI_TOOL_POLICIES,
@@ -105,9 +107,7 @@ class AgentSettingsDialog(QDialog):
 
         # --- Engine & Model ---
         eng_box = QGroupBox("Local CLI Engine && Model", self)
-        eng_form = QFormLayout(eng_box)
-        eng_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-        eng_form.setSpacing(8)
+        eng_form = configure_form_layout(QFormLayout(eng_box), spacing=8)
 
         self.engine_combo = QComboBox(eng_box)
         self.engine_combo.addItem(ENGINE_LABELS[""], "")
@@ -210,9 +210,7 @@ class AgentSettingsDialog(QDialog):
 
         # --- Access & Safety Policies ---
         pol_box = QGroupBox("MCP Inheritance && Tool Policies", self)
-        pol_form = QFormLayout(pol_box)
-        pol_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        pol_form.setSpacing(8)
+        pol_form = configure_form_layout(QFormLayout(pol_box), spacing=8)
 
         self.mcp_scope_combo = QComboBox(pol_box)
         scope_labels = {
@@ -255,9 +253,7 @@ class AgentSettingsDialog(QDialog):
 
         # --- Local MCP Server & Repo Proxies ---
         mcp_box = QGroupBox("Local MCP Server && Read-Only Repo Proxies", self)
-        mcp_form = QFormLayout(mcp_box)
-        mcp_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        mcp_form.setSpacing(8)
+        mcp_form = configure_form_layout(QFormLayout(mcp_box), spacing=8)
 
         port_row = QHBoxLayout()
         port_row.setSpacing(10)
@@ -295,17 +291,15 @@ class AgentSettingsDialog(QDialog):
         mcp_form.addRow("Repo Proxies:", proxy_row)
         root.addWidget(mcp_box)
 
-        # --- Footer buttons ---
-        btns = QHBoxLayout()
-        btns.addStretch(1)
-        self.cancel_btn = QPushButton("Cancel", self)
-        self.cancel_btn.clicked.connect(self.reject)
-        btns.addWidget(self.cancel_btn)
-        self.save_btn = QPushButton("Save Settings", self)
+        # --- Native QDialogButtonBox ---
+        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel, self)
+        self.cancel_btn = box.button(QDialogButtonBox.StandardButton.Cancel)
+        assert self.cancel_btn is not None
+        self.save_btn = box.addButton("Save Settings", QDialogButtonBox.ButtonRole.AcceptRole)
         self.save_btn.setDefault(True)
         self.save_btn.clicked.connect(self._on_save)
-        btns.addWidget(self.save_btn)
-        root.addLayout(btns)
+        box.rejected.connect(self.reject)
+        root.addWidget(box)
 
         has_engine = bool(current.engine)
         self.binary_edit.setEnabled(has_engine)
