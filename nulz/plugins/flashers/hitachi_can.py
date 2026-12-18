@@ -291,6 +291,11 @@ class HitachiCanFlashProvider:
         *,
         on_progress: Callable[[int, int], None] | None = None,
     ) -> FlashResult:
+        if not image:
+            return FlashResult(
+                ok=False,
+                detail="Hitachi CAN ROM verify rejected: image is empty.",
+            )
         ecu_bytes = self.read_rom(connection, on_progress=on_progress)
         ecu_sha = hashlib.sha256(ecu_bytes).hexdigest()
         img_sha = hashlib.sha256(image).hexdigest()
@@ -361,6 +366,11 @@ class HitachiCanFlashProvider:
                 ok=False,
                 detail="Hitachi CAN block write rejected: confirmed=True required.",
             )
+        if not image:
+            return FlashResult(
+                ok=False,
+                detail="Hitachi CAN block write rejected: image is empty.",
+            )
         block_set = {int(b) for b in blocks}
         if not block_set:
             return FlashResult(
@@ -368,6 +378,25 @@ class HitachiCanFlashProvider:
                 bytes_transferred=0,
                 sha256=hashlib.sha256(image).hexdigest(),
                 detail="No differing erase blocks to write.",
+            )
+        caps = self.capabilities()
+        total_blocks = len(caps.erase_blocks) if caps.erase_blocks else (len(image) // _AUTO_BLOCK_SIZE)
+        if total_blocks <= 0:
+            return FlashResult(
+                ok=False,
+                detail=(
+                    f"Hitachi CAN block write rejected: image size 0x{len(image):X} "
+                    "is too small for block addressing."
+                ),
+            )
+        invalid_blocks = sorted(b for b in block_set if b < 0 or b >= total_blocks)
+        if invalid_blocks:
+            return FlashResult(
+                ok=False,
+                detail=(
+                    f"Hitachi CAN block write rejected: out-of-range block indices "
+                    f"{invalid_blocks} (valid range 0..{total_blocks - 1})."
+                ),
             )
         if block_set & _LOW_ROM_BLOCK_INDICES:
             return FlashResult(

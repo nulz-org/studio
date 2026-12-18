@@ -331,3 +331,40 @@ def test_real_jk08a_rom_with_definition_and_checksums_e2e(tmp_path: Path) -> Non
     assert bytes(sim.flash) == tuned_bytes
     # Ensure erase polls never emit a synthetic "writing (0/1 bytes)" progress event.
     assert not any(state == "writing" and total <= 1 for state, _done, total in progress_events)
+
+
+def test_write_blocks_rejects_out_of_range_and_empty_images_before_can_io() -> None:
+    stock = build_synthetic_rom(rom_size=0x100000)
+
+    class _NoTouchTransport:
+        def request(self, pdu: bytes, *, timeout_s: float = 2.0) -> bytes:
+            del timeout_s
+            raise AssertionError(f"CAN bus must not be touched, got {pdu.hex()}")
+
+        def flush(self) -> None:
+            pass
+
+    auto_provider = _fast_provider(mcu="auto", qualified=True)
+    # Negative and past-end block indices must be rejected (never fall through to full write_rom).
+    res_neg = auto_provider.write_blocks(_NoTouchTransport(), stock, [-1], confirmed=True)
+    assert res_neg.ok is False
+    assert "out-of-range" in res_neg.detail
+
+    res_high = auto_provider.write_blocks(_NoTouchTransport(), stock, [256], confirmed=True)
+    assert res_high.ok is False
+    assert "out-of-range" in res_high.detail
+
+    # Explicit SH7058 mode has 16 hardware erase blocks (0..15).
+    sh7058_provider = _fast_provider(mcu="SH7058", qualified=True)
+    res_explicit = sh7058_provider.write_blocks(_NoTouchTransport(), stock, [16], confirmed=True)
+    assert res_explicit.ok is False
+    assert "out-of-range" in res_explicit.detail
+
+    # Empty image is rejected immediately in write_blocks() and verify_rom().
+    res_empty_w = auto_provider.write_blocks(_NoTouchTransport(), b"", [8], confirmed=True)
+    assert res_empty_w.ok is False
+    assert "empty" in res_empty_w.detail
+
+    res_empty_v = auto_provider.verify_rom(_NoTouchTransport(), b"")
+    assert res_empty_v.ok is False
+    assert "empty" in res_empty_v.detail
