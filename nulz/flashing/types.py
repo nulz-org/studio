@@ -56,6 +56,7 @@ class FlashCapabilities:
     expected_rom_sizes: tuple[int, ...] = ()
     block_size: int = 0x10000
     erase_blocks: tuple[tuple[int, int], ...] = ()
+    protected_prefix_bytes: int = 0
     notes: str = ""
 
 

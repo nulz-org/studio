@@ -8,7 +8,8 @@ import threading
 import time
 from typing import Any, Callable
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QLocale, QObject, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -16,8 +17,10 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -39,6 +42,7 @@ from tools.can_dashboard.qt_ui.theme import MONO_CSS, configure_form_layout
 
 from tools.can_dashboard.flashing import (
     FlashCompareReport,
+    FlashEcuIdentity,
     FlashOperation,
     FlashPolicy,
     FlashPreflightReport,
@@ -66,6 +70,8 @@ class _FlashWorkerSignals(QObject):
     progress = Signal(object)
     preflight_finished = Signal(int, object)
     op_finished = Signal(int, object)
+    identify_finished = Signal(int, object, str)
+    eeprom_finished = Signal(int, object, str, str)
     worker_exited = Signal()
 
 
@@ -132,9 +138,12 @@ class FlashDialog(QDialog):
         self._last_backup_definition: RomDefinition | None = None
         self._last_read_bytes: bytes | None = None
         self._last_read_path: Path | None = None
+        self._last_identity: FlashEcuIdentity | None = None
+        self._last_voltage: float | None = None
         self._last_preflight: FlashPreflightReport | None = None
         self._last_outcome: FlashSessionOutcome | None = None
         self._checksum_verifier: Callable[[bytes], Any] | None = None
+        self._op_started_at: float = 0.0
 
         self._closed = False
         self._signals_cleaned = False
@@ -167,6 +176,12 @@ class FlashDialog(QDialog):
         self._signals.op_finished.connect(
             self._handle_op_finished, Qt.ConnectionType.QueuedConnection
         )
+        self._signals.identify_finished.connect(
+            self._handle_identify_finished, Qt.ConnectionType.QueuedConnection
+        )
+        self._signals.eeprom_finished.connect(
+            self._handle_eeprom_finished, Qt.ConnectionType.QueuedConnection
+        )
 
         self._machine = FlashStateMachine(
             checksum_registry=checksum_registry,
@@ -174,8 +189,8 @@ class FlashDialog(QDialog):
         )
 
         self.setWindowTitle("ECU Flasher (Fail-Closed)")
-        self.resize(960, 820)
-        self.setMinimumSize(860, 740)
+        self.resize(1020, 910)
+        self.setMinimumSize(900, 820)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
@@ -198,12 +213,13 @@ class FlashDialog(QDialog):
 
         # 1. Provider, transport & ROM image selection
         top_box = QGroupBox("Target && Flasher Backend", self)
-        top_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        top_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         top_grid = QGridLayout(top_box)
-        top_grid.setContentsMargins(12, 10, 12, 10)
+        top_grid.setContentsMargins(12, 8, 12, 8)
         top_grid.setHorizontalSpacing(10)
-        top_grid.setVerticalSpacing(8)
+        top_grid.setVerticalSpacing(6)
         top_grid.setColumnStretch(1, 1)
+        top_grid.setRowMinimumHeight(1, 38)
         _btn_w = 128
 
         def _row_lbl(text: str) -> QLabel:
@@ -219,7 +235,7 @@ class FlashDialog(QDialog):
         self.provider_info_label = QLabel("", top_box)
         self.provider_info_label.setProperty("role", "muted")
         self.provider_info_label.setWordWrap(True)
-        self.provider_info_label.setMinimumHeight(34)
+        self.provider_info_label.setMinimumHeight(38)
         self.provider_info_label.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
         )
@@ -293,6 +309,36 @@ class FlashDialog(QDialog):
 
         root.addWidget(top_box)
 
+        # 1b. Live ECU status strip (1-click Identify + Mode + VBAT badge)
+        self.ecu_status_frame = QFrame(self)
+        self.ecu_status_frame.setFrameShape(QFrame.Shape.StyledPanel)
+        self.ecu_status_frame.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        ecu_row = QHBoxLayout(self.ecu_status_frame)
+        ecu_row.setContentsMargins(10, 6, 10, 6)
+        ecu_row.setSpacing(14)
+
+        self.ecu_id_badge = QLabel("ECU: Not probed", self.ecu_status_frame)
+        self.ecu_id_badge.setStyleSheet(f"font-family: {MONO_CSS}; font-weight: 600;")
+        self.ecu_mode_badge = QLabel("Mode: --", self.ecu_status_frame)
+        self.ecu_mode_badge.setStyleSheet(f"font-family: {MONO_CSS};")
+        self.ecu_vbat_badge = QLabel("VBAT: --", self.ecu_status_frame)
+        self.ecu_vbat_badge.setStyleSheet(f"font-family: {MONO_CSS}; font-weight: 600;")
+        self.identify_btn = QPushButton("Identify ECU", self.ecu_status_frame)
+        self.identify_btn.setToolTip(
+            "Probe ECU ROM ID, MCU size, bootloader state, and battery voltage (no ROM file required)."
+        )
+        self.identify_btn.setMinimumWidth(112)
+        self.identify_btn.clicked.connect(self._on_identify_clicked)
+
+        ecu_row.addWidget(self.ecu_id_badge)
+        ecu_row.addWidget(self.ecu_mode_badge)
+        ecu_row.addWidget(self.ecu_vbat_badge)
+        ecu_row.addStretch(1)
+        ecu_row.addWidget(self.identify_btn)
+        root.addWidget(self.ecu_status_frame)
+
         # 2. Fail-closed safety controls
         safety_box = QGroupBox("Safety Gates (Fail-Closed Defaults)", self)
         safety_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -327,6 +373,20 @@ class FlashDialog(QDialog):
         self.preflight_op_combo.addItem("Preflight: Write", "write")
         self.preflight_op_combo.addItem("Preflight: Recovery", "recovery")
         modes_row.addWidget(self.preflight_op_combo)
+        modes_row.addSpacing(12)
+        modes_row.addWidget(QLabel("Min VBAT:", safety_box))
+        self.min_voltage_spin = QDoubleSpinBox(safety_box)
+        self.min_voltage_spin.setLocale(QLocale.c())
+        self.min_voltage_spin.setRange(10.5, 14.0)
+        self.min_voltage_spin.setSingleStep(0.1)
+        self.min_voltage_spin.setDecimals(1)
+        self.min_voltage_spin.setSuffix(" V")
+        self.min_voltage_spin.setValue(11.8)
+        self.min_voltage_spin.setToolTip(
+            "Minimum battery voltage gate before flashing (11.8 V recommended in-vehicle; "
+            "Hitachi ECU silicon floor is ~10.5 V for stabilized bench power supplies)."
+        )
+        modes_row.addWidget(self.min_voltage_spin)
         modes_row.addStretch(1)
         safety_layout.addLayout(modes_row)
 
@@ -335,17 +395,19 @@ class FlashDialog(QDialog):
         self.auto_backup_checkbox.toggled.connect(self._on_config_changed)
         self.write_mode_combo.currentIndexChanged.connect(self._on_config_changed)
         self.preflight_op_combo.currentIndexChanged.connect(self._on_config_changed)
+        self.min_voltage_spin.valueChanged.connect(self._on_min_voltage_changed)
 
         confirm_row = QHBoxLayout()
         confirm_row.setSpacing(10)
         self.confirm_checkbox = QCheckBox(
-            "Operator confirms stable battery (>= 12 V), ignition ON, engine OFF",
+            "Operator confirms stable power supply, ignition ON, engine OFF",
             safety_box,
         )
         self.confirm_checkbox.setChecked(False)
         self.confirm_token_edit = QLineEdit(safety_box)
         self.confirm_token_edit.setMinimumWidth(260)
         self.confirm_token_edit.setPlaceholderText("Confirmation token (shown by Preflight)")
+        self.confirm_token_edit.textChanged.connect(self._refresh_token_indicator)
         confirm_row.addWidget(self.confirm_checkbox, 1)
         confirm_row.addWidget(self.confirm_token_edit, 1)
         safety_layout.addLayout(confirm_row)
@@ -359,13 +421,13 @@ class FlashDialog(QDialog):
         self.preflight_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.preflight_table.setAlternatingRowColors(True)
         self.preflight_table.verticalHeader().setVisible(False)
+        self.preflight_table.verticalHeader().setDefaultSectionSize(22)
         hdr = self.preflight_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.preflight_table.setMinimumHeight(80)
-        self.preflight_table.setMaximumHeight(160)
-        root.addWidget(self.preflight_table, 1)
+        self.preflight_table.setMinimumHeight(252)
+        root.addWidget(self.preflight_table, 2)
 
         # 4. Operation action buttons (separated into Inspect/Read vs Write/Recovery)
         read_row = QHBoxLayout()
@@ -374,6 +436,10 @@ class FlashDialog(QDialog):
         write_row.setSpacing(8)
         self.preflight_btn = QPushButton("Run Preflight", self)
         self.read_btn = QPushButton("Read ROM", self)
+        self.read_eeprom_btn = QPushButton("Read EEPROM", self)
+        self.read_eeprom_btn.setToolTip(
+            "Read the 4 KiB Serial EEPROM mirror via CAN (0xFFFE0000 on SH7058, 0xFFF50000 on SH7059)."
+        )
         self.verify_btn = QPushButton("Verify ECU", self)
         self.compare_btn = QPushButton("Compare ECU", self)
         self.write_btn = QPushButton("Write ROM", self)
@@ -384,6 +450,8 @@ class FlashDialog(QDialog):
         self.open_readback_btn.setEnabled(False)
         self.abort_btn = QPushButton("Abort", self)
         self.abort_btn.setEnabled(False)
+        self.clear_log_btn = QPushButton("Clear Log", self)
+        self.clear_log_btn.clicked.connect(lambda: self.log_box.clear())
         self._close_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
         self.close_btn = self._close_box.button(QDialogButtonBox.StandardButton.Close)
         assert self.close_btn is not None
@@ -391,17 +459,20 @@ class FlashDialog(QDialog):
         # Disable autoDefault on every button so Return inside QLineEdit never triggers an action.
         for btn in (
             self.disconnect_bus_btn,
+            self.identify_btn,
             self.browse_image_btn,
             self.browse_backup_btn,
             self.browse_recovery_btn,
             self.preflight_btn,
             self.read_btn,
+            self.read_eeprom_btn,
             self.verify_btn,
             self.compare_btn,
             self.write_btn,
             self.recover_btn,
             self.open_readback_btn,
             self.abort_btn,
+            self.clear_log_btn,
             self.close_btn,
         ):
             btn.setAutoDefault(False)
@@ -409,6 +480,7 @@ class FlashDialog(QDialog):
 
         self.preflight_btn.clicked.connect(self._on_preflight_clicked)
         self.read_btn.clicked.connect(self._on_read_clicked)
+        self.read_eeprom_btn.clicked.connect(self._on_read_eeprom_clicked)
         self.verify_btn.clicked.connect(self._on_verify_clicked)
         self.compare_btn.clicked.connect(self._on_compare_clicked)
         self.write_btn.clicked.connect(self._on_write_clicked)
@@ -420,6 +492,7 @@ class FlashDialog(QDialog):
         for btn in (
             self.preflight_btn,
             self.read_btn,
+            self.read_eeprom_btn,
             self.verify_btn,
             self.compare_btn,
             self.open_readback_btn,
@@ -443,8 +516,10 @@ class FlashDialog(QDialog):
         self.progress_bar = QProgressBar(self)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
+        self.progress_bar.setFormat("%p%")
         prog_row.addWidget(self.state_label)
         prog_row.addWidget(self.progress_bar, 1)
+        prog_row.addWidget(self.clear_log_btn)
         root.addLayout(prog_row)
 
         self.log_box = QPlainTextEdit(self)
@@ -452,8 +527,8 @@ class FlashDialog(QDialog):
         self.log_box.setPlaceholderText("Flash session log will appear here...")
         self.log_box.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
         self.log_box.setMaximumBlockCount(2000)
-        self.log_box.setMinimumHeight(76)
-        self.log_box.setMaximumHeight(130)
+        self.log_box.setMinimumHeight(68)
+        self.log_box.setMaximumHeight(120)
         root.addWidget(self.log_box)
         root.addWidget(self._close_box)
 
@@ -501,7 +576,87 @@ class FlashDialog(QDialog):
 
     def _on_config_changed(self, *_args: Any) -> None:
         self._invalidate_confirmation_and_preflight(clear_token=True)
+        self._refresh_token_indicator()
         self._sync_controls()
+
+    def _on_min_voltage_changed(self, *_args: Any) -> None:
+        self._refresh_ecu_status_badges(self._last_identity, self._last_voltage)
+        self._on_config_changed()
+
+    def _refresh_token_indicator(self) -> None:
+        expected = (
+            self._last_preflight.expected_token.strip()
+            if self._last_preflight is not None and self._last_preflight.expected_token
+            else ""
+        )
+        entered = self.confirm_token_edit.text().strip()
+        if expected and entered == expected:
+            self.confirm_token_edit.setStyleSheet("border: 1px solid #34D399;")
+        elif expected and entered:
+            self.confirm_token_edit.setStyleSheet("border: 1px solid #FBBF24;")
+        else:
+            self.confirm_token_edit.setStyleSheet("")
+
+    def _refresh_ecu_status_badges(
+        self,
+        ident: FlashEcuIdentity | None,
+        voltage: float | None = None,
+    ) -> None:
+        self._last_identity = ident
+        eff_v = (
+            voltage
+            if voltage is not None
+            else (ident.battery_voltage if ident is not None else None)
+        )
+        if eff_v is not None:
+            self._last_voltage = eff_v
+        if ident is None:
+            self.ecu_id_badge.setText("ECU: Not probed")
+            self.ecu_id_badge.setToolTip("")
+            self.ecu_mode_badge.setText("Mode: --")
+            self.ecu_mode_badge.setStyleSheet(f"font-family: {MONO_CSS};")
+        else:
+            size_part = (
+                f" · {ident.rom_size / (1024 * 1024):.2f} MiB"
+                if ident.rom_size > 0
+                else ""
+            )
+            mcu_part = f" · {ident.mcu}" if ident.mcu else ""
+            self.ecu_id_badge.setText(f"ECU: {ident.display_id}{mcu_part}{size_part}")
+            tip_parts = [f"ECU ID: {ident.ecu_id or ident.display_id}"]
+            if ident.rom_id:
+                tip_parts.append(f"ROM ID: {ident.rom_id}")
+            for k, v in (ident.extra or {}).items():
+                tip_parts.append(f"{k}: {v}")
+            self.ecu_id_badge.setToolTip("\n".join(tip_parts))
+            if ident.in_bootloader:
+                self.ecu_mode_badge.setText("Mode: LOW-ROM BOOTLOADER")
+                self.ecu_mode_badge.setStyleSheet(
+                    f"font-family: {MONO_CSS}; font-weight: 600; color: #F87171;"
+                )
+            else:
+                self.ecu_mode_badge.setText("Mode: Application")
+                self.ecu_mode_badge.setStyleSheet(
+                    f"font-family: {MONO_CSS}; font-weight: 600; color: #34D399;"
+                )
+        if eff_v is None:
+            self.ecu_vbat_badge.setText("VBAT: --")
+            self.ecu_vbat_badge.setStyleSheet(f"font-family: {MONO_CSS}; font-weight: 600;")
+        else:
+            min_v = float(self.min_voltage_spin.value())
+            if eff_v >= min_v:
+                color = "#34D399"
+                suffix = ""
+            elif eff_v >= 11.0:
+                color = "#FBBF24"
+                suffix = f" (< {min_v:.1f}V)"
+            else:
+                color = "#F87171"
+                suffix = " (LOW)"
+            self.ecu_vbat_badge.setText(f"VBAT: {eff_v:.2f} V{suffix}")
+            self.ecu_vbat_badge.setStyleSheet(
+                f"font-family: {MONO_CSS}; font-weight: 600; color: {color};"
+            )
 
     def _refresh_target_display(self) -> None:
         if not self._target_image:
@@ -690,6 +845,7 @@ class FlashDialog(QDialog):
             require_size_match=True,
             require_readback_backup=self.auto_backup_checkbox.isChecked(),
             verify_after_write=True,
+            min_battery_voltage=float(self.min_voltage_spin.value()),
             backup_dir=bdir,
         )
 
@@ -743,14 +899,19 @@ class FlashDialog(QDialog):
             self.auto_backup_checkbox,
             self.write_mode_combo,
             self.preflight_op_combo,
+            self.min_voltage_spin,
             self.confirm_checkbox,
             self.confirm_token_edit,
         ):
             widget.setEnabled(not active)
 
         self.disconnect_bus_btn.setEnabled(not active)
+        self.identify_btn.setEnabled(can_run)
         self.preflight_btn.setEnabled(can_run)
         self.read_btn.setEnabled(can_run and bool(caps and caps.supports_read))
+        has_eeprom = prov is not None and callable(getattr(prov, "read_eeprom", None))
+        self.read_eeprom_btn.setVisible(has_eeprom)
+        self.read_eeprom_btn.setEnabled(can_run and has_eeprom)
         self.verify_btn.setEnabled(can_run and has_img and bool(caps and caps.supports_verify))
         self.compare_btn.setEnabled(can_run and has_img and bool(caps and caps.supports_read))
         self.write_btn.setEnabled(can_run and has_img and bool(caps and caps.supports_write))
@@ -842,7 +1003,24 @@ class FlashDialog(QDialog):
         if state_changed:
             self.state_label.setText(f"State: {prog.state.upper()}")
         if prog.bytes_total > 0:
-            self.progress_bar.setValue(int(round(prog.fraction * 100.0)))
+            pct = int(round(prog.fraction * 100.0))
+            self.progress_bar.setValue(pct)
+            elapsed = max(1e-6, time.monotonic() - self._op_started_at) if self._op_started_at > 0 else 0.0
+            if prog.bytes_done > 0 and elapsed > 0.2:
+                rate_kib = (prog.bytes_done / 1024.0) / elapsed
+                done_kib = prog.bytes_done / 1024.0
+                tot_kib = prog.bytes_total / 1024.0
+                if prog.bytes_done < prog.bytes_total and rate_kib > 0.01:
+                    eta_s = (tot_kib - done_kib) / rate_kib
+                    self.progress_bar.setFormat(
+                        f"%p%  ({done_kib:.1f} / {tot_kib:.1f} KiB, {rate_kib:.2f} KiB/s, ETA {eta_s:.0f}s)"
+                    )
+                else:
+                    self.progress_bar.setFormat(
+                        f"%p%  ({done_kib:.1f} / {tot_kib:.1f} KiB, {rate_kib:.2f} KiB/s)"
+                    )
+            else:
+                self.progress_bar.setFormat("%p%")
         if prog.message and (
             progress_state_changed
             or block_changed
@@ -942,14 +1120,42 @@ class FlashDialog(QDialog):
 
     def _render_preflight(self, report: FlashPreflightReport) -> None:
         self._last_preflight = report
+        if report.ecu_identity is not None or report.battery_voltage is not None:
+            self._refresh_ecu_status_badges(report.ecu_identity, report.battery_voltage)
         self.preflight_table.setRowCount(len(report.checks))
+        bold_font = QFont()
+        bold_font.setBold(True)
+        first_block_row: int | None = None
         for row, chk in enumerate(report.checks):
             status = "PASS" if chk.passed else ("BLOCK" if chk.blocking else "WARN")
-            self.preflight_table.setItem(row, 0, QTableWidgetItem(chk.code))
-            self.preflight_table.setItem(row, 1, QTableWidgetItem(status))
-            self.preflight_table.setItem(row, 2, QTableWidgetItem(chk.detail))
+            gate_item = QTableWidgetItem(chk.code)
+            status_item = QTableWidgetItem(status)
+            detail_item = QTableWidgetItem(chk.detail)
+            detail_item.setToolTip(chk.detail)
+            status_item.setFont(bold_font)
+            status_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if status == "PASS":
+                status_item.setForeground(QBrush(QColor("#34D399")))
+            elif status == "WARN":
+                status_item.setForeground(QBrush(QColor("#FBBF24")))
+            else:
+                if first_block_row is None:
+                    first_block_row = row
+                status_item.setForeground(QBrush(QColor("#F87171")))
+                row_bg = QBrush(QColor(248, 113, 113, 28))
+                gate_item.setBackground(row_bg)
+                status_item.setBackground(row_bg)
+                detail_item.setBackground(row_bg)
+            self.preflight_table.setItem(row, 0, gate_item)
+            self.preflight_table.setItem(row, 1, status_item)
+            self.preflight_table.setItem(row, 2, detail_item)
+        if first_block_row is not None:
+            blk_item = self.preflight_table.item(first_block_row, 0)
+            if blk_item is not None:
+                self.preflight_table.scrollToItem(blk_item)
         if report.expected_token:
             self.confirm_token_edit.setPlaceholderText(f"Type {report.expected_token}")
+        self._refresh_token_indicator()
 
     def _log_compare_report(self, report: FlashCompareReport) -> None:
         self._append_log(
@@ -987,6 +1193,8 @@ class FlashDialog(QDialog):
         self._pending_op_seq = seq
         self._pending_result = None
         self._pending_done = False
+        self._op_started_at = time.monotonic()
+        self.progress_bar.setFormat("%p%")
         self.progress_bar.setValue(0)
         if is_preflight:
             self._current_state = "preflight"
@@ -1500,6 +1708,200 @@ class FlashDialog(QDialog):
         self._machine.abort()
         self._append_log("Abort requested by operator...")
 
+    def _handle_identify_finished(
+        self, seq: int, ident: FlashEcuIdentity | None, err: str
+    ) -> None:
+        if self._closed:
+            return
+        try:
+            if err:
+                self._current_state = "error"
+                self.state_label.setText("State: ERROR")
+                self._append_log(f"Identify ECU failed: {err}")
+            elif ident is not None:
+                self._refresh_ecu_status_badges(ident, ident.battery_voltage)
+                self._current_state = "complete"
+                self.state_label.setText("State: COMPLETE")
+                v_str = (
+                    f", VBAT={ident.battery_voltage:.2f} V"
+                    if ident.battery_voltage is not None
+                    else ""
+                )
+                size_str = f", size=0x{ident.rom_size:X}" if ident.rom_size > 0 else ""
+                boot_str = " [LOW-ROM BOOTLOADER]" if ident.in_bootloader else ""
+                extras = ", ".join(f"{k}={v}" for k, v in (ident.extra or {}).items())
+                ext_str = f" ({extras})" if extras else ""
+                self._append_log(
+                    f"ECU identified: {ident.display_id} ({ident.mcu or '?'}{size_str}{v_str}){boot_str}{ext_str}"
+                )
+            else:
+                self._current_state = "idle"
+                self.state_label.setText("State: IDLE")
+        finally:
+            self._finish_worker_common(seq, ident)
+
+    def _handle_eeprom_finished(
+        self, seq: int, data: bytes | None, out_path_str: str, err: str
+    ) -> None:
+        if self._closed:
+            return
+        try:
+            if err or data is None:
+                self._current_state = "error"
+                self.state_label.setText("State: ERROR")
+                self._append_log(f"Read EEPROM failed: {err or 'no data returned'}")
+            else:
+                self.progress_bar.setValue(100)
+                self._current_state = "complete"
+                self.state_label.setText("State: COMPLETE")
+                sha = hashlib.sha256(data).hexdigest()
+                self._append_log(
+                    f"EEPROM read complete: {len(data)} bytes saved to {out_path_str} (sha256={sha[:16]})"
+                )
+        finally:
+            self._finish_worker_common(seq, data)
+
+    def start_identify(self) -> bool:
+        prov, err = self._preflight_guard_check("read")
+        if prov is None or err:
+            return False
+        tid, channel = self._snapshot_transport_selection()
+        self._op_seq += 1
+        seq = self._op_seq
+        self._operation_active = True
+        self._pending_op_seq = seq
+        self._pending_result = None
+        self._pending_done = False
+        self._op_started_at = time.monotonic()
+        self._current_state = "preflight"
+        self.state_label.setText("State: IDENTIFY")
+        self.progress_bar.setFormat("%p%")
+        self.progress_bar.setValue(0)
+        if self._on_flashing_active_changed is not None:
+            self._on_flashing_active_changed(True)
+        self._sync_controls()
+        with self._signal_lock:
+            self._worker_running = True
+
+        def _runner() -> None:
+            conn = None
+            owns = False
+            ident: FlashEcuIdentity | None = None
+            err_msg = ""
+            try:
+                conn, owns = self._open_connection(prov, transport_id=tid, channel=channel)
+                ident = prov.identify_ecu(conn)
+            except Exception as exc:
+                err_msg = str(exc)
+            finally:
+                self._close_connection(conn, owns)
+                self._emit_safe(self._signals.identify_finished, seq, ident, err_msg)
+                with self._signal_lock:
+                    self._worker_running = False
+                    if self._defer_signal_delete:
+                        try:
+                            self._signals.worker_exited.emit()
+                        except RuntimeError:
+                            pass
+
+        th = threading.Thread(target=_runner, name=f"vq-flash-id-{seq}", daemon=True)
+        self._worker_thread = th
+        th.start()
+        return True
+
+    def start_read_eeprom(self, output_path: Path | str) -> bool:
+        prov, err = self._preflight_guard_check("read")
+        if prov is None or err:
+            return False
+        read_eeprom_fn = getattr(prov, "read_eeprom", None)
+        if not callable(read_eeprom_fn):
+            self._append_log(f"Provider {prov.provider_id!r} does not support Serial EEPROM read.")
+            return False
+        out_path = Path(output_path)
+        tid, channel = self._snapshot_transport_selection()
+        self._op_seq += 1
+        seq = self._op_seq
+        self._operation_active = True
+        self._pending_op_seq = seq
+        self._pending_result = None
+        self._pending_done = False
+        self._op_started_at = time.monotonic()
+        self._current_state = "backup"
+        self.state_label.setText("State: EEPROM")
+        self.progress_bar.setFormat("%p%")
+        self.progress_bar.setValue(0)
+        if self._on_flashing_active_changed is not None:
+            self._on_flashing_active_changed(True)
+        self._sync_controls()
+        with self._signal_lock:
+            self._worker_running = True
+
+        def _runner() -> None:
+            conn = None
+            owns = False
+            data: bytes | None = None
+            err_msg = ""
+            try:
+                conn, owns = self._open_connection(prov, transport_id=tid, channel=channel)
+                data = bytes(
+                    read_eeprom_fn(
+                        conn,
+                        on_progress=lambda d, t: self._on_progress_threadsafe(
+                            FlashProgress(state="backup", bytes_done=d, bytes_total=t)
+                        ),
+                    )
+                )
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = out_path.with_name(f".{out_path.name}.tmp")
+                tmp.write_bytes(data)
+                tmp.replace(out_path)
+            except Exception as exc:
+                err_msg = str(exc)
+                data = None
+            finally:
+                self._close_connection(conn, owns)
+                self._emit_safe(self._signals.eeprom_finished, seq, data, str(out_path), err_msg)
+                with self._signal_lock:
+                    self._worker_running = False
+                    if self._defer_signal_delete:
+                        try:
+                            self._signals.worker_exited.emit()
+                        except RuntimeError:
+                            pass
+
+        th = threading.Thread(target=_runner, name=f"vq-flash-eep-{seq}", daemon=True)
+        self._worker_thread = th
+        th.start()
+        return True
+
+    def _on_identify_clicked(self) -> None:
+        self.start_identify()
+
+    def _on_read_eeprom_clicked(self) -> None:
+        if self.selected_provider() is None:
+            self._append_log("EEPROM read aborted: no flasher provider selected.")
+            return
+        start_dir = self._get_dir("rom") if self._get_dir is not None else ""
+        default_name = (
+            f"{self._last_identity.display_id}_eeprom.bin"
+            if self._last_identity is not None and self._last_identity.display_id
+            else "ecu_eeprom.bin"
+        )
+        initial = str(Path(start_dir) / default_name) if start_dir else default_name
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save 4 KiB Serial EEPROM Dump",
+            initial,
+            "EEPROM Images (*.bin);;All files (*)",
+        )
+        if not chosen:
+            self._append_log("EEPROM read cancelled (no output file selected).")
+            return
+        out_path = Path(chosen)
+        if self._remember_dir is not None:
+            self._remember_dir("rom", out_path)
+        self.start_read_eeprom(out_path)
+
     def _on_preflight_clicked(self) -> None:
         op: FlashOperation = (
             "recovery" if str(self.preflight_op_combo.currentData()) == "recovery" else "write"
@@ -1631,6 +2033,8 @@ class FlashDialog(QDialog):
                 self._signals.progress,
                 self._signals.preflight_finished,
                 self._signals.op_finished,
+                self._signals.identify_finished,
+                self._signals.eeprom_finished,
             ):
                 try:
                     sig.disconnect()

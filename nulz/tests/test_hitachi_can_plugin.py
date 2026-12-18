@@ -393,3 +393,106 @@ def test_dashboard_plugin_propagates_ecu_battery_voltage_into_preflight() -> Non
     assert out.ok is False
     assert out.preflight is not None
     assert any(c.code == "battery_voltage" and not c.passed for c in out.preflight.checks)
+
+
+def test_preflight_ignores_immutable_low_rom_checksum_mismatch_but_blocks_writable() -> None:
+    """Post-reflash 0x8080..0x80FF flag change alters vector_sum16 (<0x8200) but must not block valid writable checksums."""
+    from tools.can_dashboard.rom.checksums import ChecksumDomainStatus, ChecksumReport
+
+    stock = build_synthetic_rom(rom_size=0x180000, key32=0x04C9BD9F, part_tag=b"11ME3B00000")
+    sim = HitachiEcuSimulator(stock, part_number=b"11ME3B00000", battery_voltage_v=12.4)
+    conn = _SimulatorDashboardConnection(sim)
+    conn.open()
+    provider = _fast_provider(mcu="auto", qualified=True)
+    assert provider.capabilities().protected_prefix_bytes == 0x8200
+
+    fsm = FlashStateMachine()
+    policy = FlashPolicy(
+        read_only=False,
+        dry_run=True,
+        require_checksum=True,
+        require_rom_id_match=False,
+        min_battery_voltage=11.8,
+    )
+
+    # 1) Mismatch only in immutable low-ROM (<0x8200, e.g. vector_sum16 at 0x6EFE) -> PASS.
+    def _low_rom_only_mismatch(_img: bytes) -> ChecksumReport:
+        return ChecksumReport(
+            layout_key="sh7059_1me3b",
+            domains=(
+                ChecksumDomainStatus("vector_sum16", "sum16", 0x6EFE, 0x27F4, 0x6C74),
+                ChecksumDomainStatus("sum16_a", "sum16", 0x8200, 0x1234, 0x1234),
+                ChecksumDomainStatus("runtime_a", "runtime32", 0x96F4, 0xAAAAAAAA, 0xAAAAAAAA),
+            ),
+        )
+
+    rep_ok = fsm.preflight_write(
+        provider,
+        conn,
+        stock,
+        policy=policy,
+        checksum_verifier=_low_rom_only_mismatch,
+    )
+    cs_ok = next(c for c in rep_ok.checks if c.code == "checksum_valid")
+    assert cs_ok.passed is True
+    assert "ignored immutable low-ROM < 0x8200" in cs_ok.detail
+    assert "vector_sum16" in cs_ok.detail
+
+    # 2) Mismatch in writable domain (>=0x8200, e.g. sum16_a at 0x8200) -> strictly BLOCK.
+    def _writable_mismatch(_img: bytes) -> ChecksumReport:
+        return ChecksumReport(
+            layout_key="sh7059_1me3b",
+            domains=(
+                ChecksumDomainStatus("vector_sum16", "sum16", 0x6EFE, 0x27F4, 0x6C74),
+                ChecksumDomainStatus("sum16_a", "sum16", 0x8200, 0x1234, 0x9999),
+            ),
+        )
+
+    rep_bad = fsm.preflight_write(
+        provider,
+        conn,
+        stock,
+        policy=policy,
+        checksum_verifier=_writable_mismatch,
+    )
+    cs_bad = next(c for c in rep_bad.checks if c.code == "checksum_valid")
+    assert cs_bad.passed is False
+    assert "sum16_a" in cs_bad.detail
+    assert "vector_sum16" not in cs_bad.detail
+
+    # 3) Real 1ME3B stock ROM + vq-rom-defs.json with 0x8080..0x80FF zeroed (post-reflash state).
+    repo_root = Path(__file__).resolve().parents[3]
+    rom_1me3b = repo_root / "rom-images" / "23710-1ME3B" / "11ME3B-20260825-stock.bin"
+    defs_path = repo_root / "defs" / "vq-rom-defs.json"
+    if rom_1me3b.is_file() and defs_path.is_file():
+        from tools.can_dashboard.rom.defs import load_definition_pack
+
+        raw = bytearray(rom_1me3b.read_bytes())
+        raw[0x8080:0x8100] = b"\x00" * 0x80
+        post_reflash = bytes(raw)
+        pack = load_definition_pack(defs_path)
+        rom_def = pack.match_image(post_reflash)
+        assert rom_def is not None
+        rep_real = fsm.preflight_write(
+            provider,
+            conn,
+            post_reflash,
+            rom_definition=rom_def,
+            policy=policy,
+        )
+        cs_real = next(c for c in rep_real.checks if c.code == "checksum_valid")
+        assert cs_real.passed is True, cs_real.detail
+        assert "vector_sum16" in cs_real.detail
+
+        # Corrupting a writable byte breaks runtime/sum16 >= 0x8200 and blocks preflight.
+        bad_raw = bytearray(post_reflash)
+        bad_raw[0x9000] ^= 0xFF
+        rep_real_bad = fsm.preflight_write(
+            provider,
+            conn,
+            bytes(bad_raw),
+            rom_definition=rom_def,
+            policy=policy,
+        )
+        cs_real_bad = next(c for c in rep_real_bad.checks if c.code == "checksum_valid")
+        assert cs_real_bad.passed is False

@@ -883,12 +883,15 @@ class FlashStateMachine:
                 )
             )
         elif ident is not None:
+            size_str = f", {ident.rom_size / (1024 * 1024):.2f} MiB" if ident.rom_size > 0 else ""
+            v_str = f", VBAT {ident.battery_voltage:.2f} V" if ident.battery_voltage is not None else ""
+            mode_str = " [LOW-ROM BOOTLOADER]" if ident.in_bootloader else ""
             checks.append(
                 FlashPreflightCheck(
                     code="ecu_identify",
                     passed=True,
                     blocking=True,
-                    detail=f"ECU identified: {ident.display_id} ({ident.mcu or 'unknown MCU'}).",
+                    detail=f"ECU identified: {ident.display_id} ({ident.mcu or 'unknown MCU'}{size_str}{v_str}){mode_str}.",
                 )
             )
         else:
@@ -1039,17 +1042,33 @@ class FlashStateMachine:
                     vres = checksum_verifier(img)
                     if isinstance(vres, ChecksumReport):
                         checksum_report = vres
-                        ok_cs = bool(vres.domains) and vres.valid
-                        if not vres.domains:
-                            detail_cs = f"Checksum report ({vres.layout_key}) verified 0 domains (fail-closed)."
-                        elif ok_cs:
+                        prot_end = max(0, int(caps.protected_prefix_bytes))
+                        writable_mismatches = [
+                            d for d in vres.mismatches if d.field >= prot_end
+                        ]
+                        ignored_low = [
+                            d for d in vres.mismatches if d.field < prot_end
+                        ]
+                        writable_total = sum(1 for d in vres.domains if d.field >= prot_end)
+                        ok_cs = (writable_total > 0) and (not writable_mismatches)
+                        if not vres.domains or writable_total <= 0:
+                            detail_cs = f"Checksum report ({vres.layout_key}) verified 0 writable domains (fail-closed)."
+                        elif ok_cs and not ignored_low:
                             detail_cs = (
                                 f"Checksums valid ({vres.layout_key}, {len(vres.domains)} domain(s))."
+                            )
+                        elif ok_cs and ignored_low:
+                            ign_str = ", ".join(
+                                f"{d.key}={d.stored:#x}/{d.calculated:#x}" for d in ignored_low
+                            )
+                            detail_cs = (
+                                f"Checksums valid ({vres.layout_key}, {writable_total} writable domain(s); "
+                                f"ignored immutable low-ROM < 0x{prot_end:X}: {ign_str})."
                             )
                         else:
                             detail_cs = "Checksum mismatch: " + ", ".join(
                                 f"{d.key}={d.stored:#x}/{d.calculated:#x}"
-                                for d in vres.mismatches
+                                for d in writable_mismatches
                             )
                     elif isinstance(vres, bool):
                         ok_cs = vres
@@ -1115,22 +1134,52 @@ class FlashStateMachine:
                         )
                     else:
                         checksum_report = report
-                        if report.valid:
+                        prot_end = max(0, int(caps.protected_prefix_bytes))
+                        writable_mismatches = [
+                            d for d in report.mismatches if d.field >= prot_end
+                        ]
+                        ignored_low = [
+                            d for d in report.mismatches if d.field < prot_end
+                        ]
+                        writable_total = sum(1 for d in report.domains if d.field >= prot_end)
+                        if writable_total <= 0:
+                            checks.append(
+                                FlashPreflightCheck(
+                                    code="checksum_valid",
+                                    passed=False,
+                                    blocking=True,
+                                    detail=(
+                                        f"Checksum report ({report.layout_key}) verified 0 writable domains (fail-closed)."
+                                    ),
+                                )
+                            )
+                        elif not writable_mismatches:
+                            if ignored_low:
+                                ign_str = ", ".join(
+                                    f"{d.key}={d.stored:#x}/{d.calculated:#x}"
+                                    for d in ignored_low
+                                )
+                                detail_cs = (
+                                    f"Checksums valid ({report.layout_key}, {writable_total} writable domain(s); "
+                                    f"ignored immutable low-ROM < 0x{prot_end:X}: {ign_str})."
+                                )
+                            else:
+                                detail_cs = (
+                                    f"Checksums valid ({report.layout_key}, "
+                                    f"{len(report.domains)} domain(s))."
+                                )
                             checks.append(
                                 FlashPreflightCheck(
                                     code="checksum_valid",
                                     passed=True,
                                     blocking=True,
-                                    detail=(
-                                        f"Checksums valid ({report.layout_key}, "
-                                        f"{len(report.domains)} domain(s))."
-                                    ),
+                                    detail=detail_cs,
                                 )
                             )
                         else:
                             bad = ", ".join(
                                 f"{d.key}={d.stored:#x}/{d.calculated:#x}"
-                                for d in report.mismatches
+                                for d in writable_mismatches
                             )
                             checks.append(
                                 FlashPreflightCheck(

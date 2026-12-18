@@ -168,6 +168,7 @@ class HitachiCanFlashProvider:
             expected_rom_sizes=expected_sizes,
             block_size=block_size,
             erase_blocks=erase_blocks,
+            protected_prefix_bytes=0x8200,
             notes=(
                 "Native Hitachi CAN protocol (10 FB / 0x23 read, 10 85 / 34 81-82 write & low-ROM recovery)."
                 if self.config.hardware_qualified

@@ -11,7 +11,7 @@ from tools.can_dashboard.brand import (
     PRODUCT_SLUG,
 )
 
-__version__ = "14.16.1"
+__version__ = "14.16.2"
 
 __all__ = [
     "BUNDLE_IDENTIFIER",

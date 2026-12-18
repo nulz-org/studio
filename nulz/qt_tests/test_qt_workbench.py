@@ -2885,6 +2885,25 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertFalse(dlg.confirm_checkbox.isChecked())
                     self.assertFalse(dlg.write_btn.autoDefault())
                     self.assertFalse(dlg.close_btn.autoDefault())
+                    # New UX controls: Identify ECU, Min VBAT spinbox, Read EEPROM visibility, Clear Log.
+                    self.assertAlmostEqual(dlg.min_voltage_spin.value(), 11.8, places=2)
+                    self.assertAlmostEqual(dlg.current_policy().min_battery_voltage, 11.8, places=2)
+                    self.assertTrue(dlg.read_eeprom_btn.isHidden())
+                    self.assertTrue(dlg.select_provider("hitachi.can_native"))
+                    self.assertFalse(dlg.read_eeprom_btn.isHidden())
+                    self.assertTrue(dlg.select_provider("sim.qt"))
+                    self.assertTrue(dlg.start_identify())
+                    ident_deadline = time.monotonic() + 3.0
+                    while dlg.is_operation_active and time.monotonic() < ident_deadline:
+                        self.app.processEvents()
+                        time.sleep(0.01)
+                    self.assertIn("JK08A", dlg.ecu_id_badge.text())
+                    self.assertIn("12.60 V", dlg.ecu_vbat_badge.text())
+                    dlg.min_voltage_spin.setValue(11.2)
+                    self.assertAlmostEqual(dlg.current_policy().min_battery_voltage, 11.2, places=2)
+                    dlg.min_voltage_spin.setValue(11.8)
+                    dlg.clear_log_btn.click()
+                    self.assertEqual(dlg.log_box.toPlainText(), "")
 
                     # 3) Cancel in Read ROM QFileDialog must NOT start a dump.
                     with mock.patch(
