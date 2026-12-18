@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QProxyStyle,
     QPushButton,
     QStyle,
-    QStyleFactory,
     QStyleOptionComboBox,
     QStyleOptionFrame,
     QStyleOptionSpinBox,
@@ -850,7 +849,7 @@ class WorkbenchFusionStyle(QProxyStyle):
     _LEFT_ALIGN_TOOLBUTTONS = frozenset({"AgentWorkToggleBtn", "AgentStepToggleBtn"})
 
     def __init__(self) -> None:
-        super().__init__(QStyleFactory.create("Fusion"))
+        super().__init__("Fusion")
         self.setObjectName("WorkbenchFusion")
 
     @staticmethod
@@ -1103,10 +1102,19 @@ def ensure_fusion_style(app: QApplication | None = None) -> None:
     target = app if app is not None else QApplication.instance()
     if target is None:
         return
+    if bool(target.property("_vq_fusion_style_installed")):
+        return
     try:
         cur_style = target.style()
-        if cur_style is None or cur_style.objectName() != "WorkbenchFusion":
-            target.setStyle(WorkbenchFusionStyle())
+        if cur_style is not None and cur_style.objectName() == "WorkbenchFusion":
+            target.setProperty("_vq_fusion_style_installed", True)
+            return
+        style = WorkbenchFusionStyle()
+        target.setStyle(style)
+        target.setProperty("_vq_fusion_style_installed", True)
+        # Keep the Python wrapper alive for the lifetime of QApplication so
+        # Shiboken6 never drops or double-decrefs the active QProxyStyle.
+        setattr(target, "_vq_fusion_style", style)
     except Exception:
         pass
 
