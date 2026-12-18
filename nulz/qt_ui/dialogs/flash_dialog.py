@@ -242,13 +242,11 @@ class FlashDialog(QDialog):
         self.ecu_vbat_badge.setStyleSheet(f"font-family: {MONO_CSS}; font-weight: 600;")
 
         self.settings_toggle_btn = QPushButton("Settings...", self.ecu_status_frame)
-        self.settings_toggle_btn.setCheckable(True)
-        self.settings_toggle_btn.setChecked(False)
         self.settings_toggle_btn.setMinimumWidth(104)
         self.settings_toggle_btn.setToolTip(
-            "Show or hide adapter, flasher backend, backup directory, and recovery settings."
+            "Open adapter, flasher backend, backup directory, and recovery settings."
         )
-        self.settings_toggle_btn.toggled.connect(self._on_settings_toggled)
+        self.settings_toggle_btn.clicked.connect(self.open_settings_dialog)
 
         ecu_row.addWidget(self.ecu_id_badge)
         ecu_row.addWidget(self.ecu_mode_badge)
@@ -263,11 +261,17 @@ class FlashDialog(QDialog):
         ecu_outer.addWidget(self.connection_summary_label)
         root.addWidget(self.ecu_status_frame)
 
-        # 1b. Collapsible adapter & paths settings panel (hidden by default)
-        self.settings_panel = QGroupBox("Connection && Paths", self)
-        self.settings_panel.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
+        # 1b. Dedicated modal settings dialog (Connection & Paths)
+        self.settings_dialog = QDialog(self)
+        self.settings_dialog.setWindowTitle("ECU Flasher Settings")
+        self.settings_dialog.setModal(True)
+        self.settings_dialog.resize(740, 300)
+        self.settings_dialog.setMinimumWidth(660)
+        sd_layout = QVBoxLayout(self.settings_dialog)
+        sd_layout.setContentsMargins(14, 12, 14, 12)
+        sd_layout.setSpacing(10)
+
+        self.settings_panel = QGroupBox("Connection && Paths", self.settings_dialog)
         settings_form = QFormLayout(self.settings_panel)
         configure_form_layout(settings_form)
         settings_form.setContentsMargins(12, 10, 12, 10)
@@ -282,7 +286,7 @@ class FlashDialog(QDialog):
         self.provider_info_label = QLabel("", self.settings_panel)
         self.provider_info_label.setProperty("role", "muted")
         self.provider_info_label.setWordWrap(True)
-        self.provider_info_label.setMinimumHeight(32)
+        self.provider_info_label.setMinimumHeight(34)
         self.provider_info_label.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
         )
@@ -349,8 +353,14 @@ class FlashDialog(QDialog):
         preflight_row.addStretch(1)
         settings_form.addRow("Manual Preflight:", preflight_row)
 
-        self.settings_panel.setVisible(False)
-        root.addWidget(self.settings_panel)
+        sd_layout.addWidget(self.settings_panel)
+        sd_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self.settings_dialog)
+        self.settings_close_btn = sd_buttons.button(QDialogButtonBox.StandardButton.Close)
+        assert self.settings_close_btn is not None
+        self.settings_close_btn.setAutoDefault(False)
+        self.settings_close_btn.setDefault(False)
+        self.settings_close_btn.clicked.connect(self.settings_dialog.accept)
+        sd_layout.addWidget(sd_buttons)
 
         # 2. Target ROM image card with automatic instant validation badges
         rom_box = QGroupBox("ROM Image", self)
@@ -648,13 +658,10 @@ class FlashDialog(QDialog):
         self._invalidate_confirmation_and_preflight(clear_token=False)
         self._run_local_image_audit()
 
-    def _on_settings_toggled(self, checked: bool) -> None:
-        self.settings_panel.setVisible(bool(checked))
-        self.settings_toggle_btn.setText("Hide Settings" if checked else "Settings...")
-        if checked:
-            hint_h = self.sizeHint().height()
-            if self.height() < hint_h:
-                self.resize(self.width(), min(920, hint_h))
+    def open_settings_dialog(self) -> None:
+        self.settings_dialog.open()
+        self.settings_dialog.raise_()
+        self.settings_dialog.activateWindow()
 
     def _on_preflight_details_toggled(self, checked: bool) -> None:
         self.preflight_table.setVisible(bool(checked))
@@ -1302,6 +1309,7 @@ class FlashDialog(QDialog):
             widget.setEnabled(not active)
 
         self.disconnect_bus_btn.setEnabled(not active)
+        self.settings_toggle_btn.setEnabled(not active)
         self.identify_btn.setEnabled(can_run)
         self.preflight_btn.setEnabled(can_run)
         self.read_btn.setEnabled(can_run and bool(caps and caps.supports_read))
@@ -2317,6 +2325,8 @@ class FlashDialog(QDialog):
         if op == "recovery" and self._last_backup_bytes is None:
             if not self._prompt_select_recovery_backup():
                 return
+        if self.settings_dialog.isVisible():
+            self.settings_dialog.accept()
         self.start_preflight(op)
 
     def _on_verify_clicked(self) -> None:
@@ -2430,6 +2440,11 @@ class FlashDialog(QDialog):
 
     def cleanup_signals(self) -> None:
         """Idempotently disconnect and safely schedule deletion of the unparented worker signal bridge."""
+        try:
+            if self.settings_dialog.isVisible():
+                self.settings_dialog.close()
+        except RuntimeError:
+            pass
         with self._signal_lock:
             self._closed = True
             if self._signals_cleaned:

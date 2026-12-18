@@ -2885,13 +2885,13 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertFalse(dlg.confirm_checkbox.isChecked())
                     self.assertFalse(dlg.write_btn.autoDefault())
                     self.assertFalse(dlg.close_btn.autoDefault())
-                    # New UX controls: collapsible Settings & Preflight Details, Identify ECU, auto-check badges, Min VBAT, Read EEPROM, Clear Log.
-                    self.assertTrue(dlg.settings_panel.isHidden())
+                    # New UX controls: separate Settings dialog, collapsible Preflight Details, Identify ECU, auto-check badges, Min VBAT, Read EEPROM, Clear Log.
+                    self.assertTrue(dlg.settings_dialog.isHidden())
                     self.assertTrue(dlg.preflight_table.isHidden())
                     dlg.settings_toggle_btn.click()
-                    self.assertFalse(dlg.settings_panel.isHidden())
-                    dlg.settings_toggle_btn.click()
-                    self.assertTrue(dlg.settings_panel.isHidden())
+                    self.assertFalse(dlg.settings_dialog.isHidden())
+                    dlg.settings_dialog.close()
+                    self.assertTrue(dlg.settings_dialog.isHidden())
                     self.assertIn("OK", dlg.check_size_badge.text())
                     self.assertIn("JK08A", dlg.check_id_badge.text())
                     self.assertIn("OK", dlg.check_checksum_badge.text())
