@@ -51,11 +51,17 @@ from tools.can_dashboard.flashing import (
     FlashState,
     FlashStateMachine,
     FlashWriteMode,
+    expected_confirmation_token,
     is_point_of_no_return_state,
     provider_capabilities,
 )
+from tools.can_dashboard.flashing.engine import _ids_compatible
 from tools.can_dashboard.plugins.api import FlashProvider, FlashRegistry, TransportRegistry
-from tools.can_dashboard.rom.checksums import ChecksumRegistry
+from tools.can_dashboard.rom.checksums import (
+    ChecksumRegistry,
+    ChecksumReport,
+    verify_rom_definition_checksums,
+)
 from tools.can_dashboard.rom.defs import RomDefinition
 from tools.can_dashboard.rom.engine import MAX_ROM_IMAGE_BYTES, safe_read_file_bytes
 from tools.can_dashboard.transport.base import TransportConfig
@@ -143,6 +149,8 @@ class FlashDialog(QDialog):
         self._last_preflight: FlashPreflightReport | None = None
         self._last_outcome: FlashSessionOutcome | None = None
         self._checksum_verifier: Callable[[bytes], Any] | None = None
+        self._expected_live_token: str = ""
+        self._local_audit_blockers: list[str] = []
         self._op_started_at: float = 0.0
 
         self._closed = False
@@ -188,13 +196,13 @@ class FlashDialog(QDialog):
             on_state_change=self._on_machine_state_change_threadsafe,
         )
 
-        self.setWindowTitle("ECU Flasher (Fail-Closed)")
-        self.resize(1020, 910)
-        self.setMinimumSize(900, 820)
+        self.setWindowTitle("ECU Flasher")
+        self.resize(900, 720)
+        self.setMinimumSize(860, 620)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
-        root.setSpacing(8)
+        root.setSpacing(10)
 
         # 0. Live bus conflict banner (hidden unless a conflict exists)
         self._bus_banner = QWidget(self)
@@ -211,170 +219,261 @@ class FlashDialog(QDialog):
         self._bus_banner.setVisible(False)
         root.addWidget(self._bus_banner)
 
-        # 1. Provider, transport & ROM image selection
-        top_box = QGroupBox("Target && Flasher Backend", self)
-        top_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        top_grid = QGridLayout(top_box)
-        top_grid.setContentsMargins(12, 8, 12, 8)
-        top_grid.setHorizontalSpacing(10)
-        top_grid.setVerticalSpacing(6)
-        top_grid.setColumnStretch(1, 1)
-        top_grid.setRowMinimumHeight(1, 38)
-        _btn_w = 128
-
-        def _row_lbl(text: str) -> QLabel:
-            lbl = QLabel(text, top_box)
-            lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            return lbl
-
-        self.provider_combo = QComboBox(top_box)
-        self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
-        top_grid.addWidget(_row_lbl("Flasher Provider:"), 0, 0)
-        top_grid.addWidget(self.provider_combo, 0, 1, 1, 2)
-
-        self.provider_info_label = QLabel("", top_box)
-        self.provider_info_label.setProperty("role", "muted")
-        self.provider_info_label.setWordWrap(True)
-        self.provider_info_label.setMinimumHeight(38)
-        self.provider_info_label.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
-        )
-        top_grid.addWidget(
-            _row_lbl("Capabilities:"),
-            1,
-            0,
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop,
-        )
-        top_grid.addWidget(self.provider_info_label, 1, 1, 1, 2)
-
-        self.transport_combo = QComboBox(top_box)
-        self.transport_combo.currentIndexChanged.connect(self._on_config_changed)
-        top_grid.addWidget(_row_lbl("Transport:"), 2, 0)
-        top_grid.addWidget(self.transport_combo, 2, 1, 1, 2)
-
-        self.channel_edit = QLineEdit(top_box)
-        self.channel_edit.setText(self._default_channel)
-        self.channel_edit.setPlaceholderText("Adapter channel / serial port (e.g. PCAN_USBBUS1)")
-        self.channel_edit.textChanged.connect(self._on_config_changed)
-        top_grid.addWidget(_row_lbl("Channel:"), 3, 0)
-        top_grid.addWidget(self.channel_edit, 3, 1, 1, 2)
-
-        self.image_path_edit = QLineEdit(top_box)
-        self.image_path_edit.setReadOnly(True)
-        self.image_path_edit.setPlaceholderText("Select a .bin ROM image or open one in ROM Editor")
-        self.browse_image_btn = QPushButton("Browse ROM...", top_box)
-        self.browse_image_btn.setMinimumWidth(_btn_w)
-        self.browse_image_btn.clicked.connect(self._on_browse_image)
-        top_grid.addWidget(_row_lbl("Target Image:"), 4, 0)
-        top_grid.addWidget(self.image_path_edit, 4, 1)
-        top_grid.addWidget(self.browse_image_btn, 4, 2)
-
-        self.rom_status_label = QLabel("", top_box)
-        self.rom_status_label.setProperty("role", "muted")
-        self.rom_status_label.setWordWrap(True)
-        self.rom_status_label.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
-        )
-        top_grid.addWidget(
-            _row_lbl("Image Metadata:"),
-            5,
-            0,
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop,
-        )
-        top_grid.addWidget(self.rom_status_label, 5, 1, 1, 2)
-
-        self.backup_dir_edit = QLineEdit(top_box)
-        self.backup_dir_edit.setText(str(Path(backup_dir)) if backup_dir is not None else "")
-        self.backup_dir_edit.setPlaceholderText("Directory for mandatory automatic readback backups")
-        self.backup_dir_edit.textChanged.connect(self._on_config_changed)
-        self.browse_backup_btn = QPushButton("Browse...", top_box)
-        self.browse_backup_btn.setMinimumWidth(_btn_w)
-        self.browse_backup_btn.clicked.connect(self._on_browse_backup_dir)
-        top_grid.addWidget(_row_lbl("Backup Folder:"), 6, 0)
-        top_grid.addWidget(self.backup_dir_edit, 6, 1)
-        top_grid.addWidget(self.browse_backup_btn, 6, 2)
-
-        self.recovery_backup_label = QLabel("No recovery backup selected", top_box)
-        self.recovery_backup_label.setProperty("role", "muted")
-        self.recovery_backup_label.setWordWrap(False)
-        self.recovery_backup_label.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
-        )
-        self.browse_recovery_btn = QPushButton("Select Backup...", top_box)
-        self.browse_recovery_btn.setMinimumWidth(_btn_w)
-        self.browse_recovery_btn.clicked.connect(self._on_browse_recovery_backup)
-        top_grid.addWidget(_row_lbl("Recovery Backup:"), 7, 0)
-        top_grid.addWidget(self.recovery_backup_label, 7, 1)
-        top_grid.addWidget(self.browse_recovery_btn, 7, 2)
-
-        root.addWidget(top_box)
-
-        # 1b. Live ECU status strip (1-click Identify + Mode + VBAT badge)
+        # 1. Compact ECU & connection header bar (PCMflash style)
         self.ecu_status_frame = QFrame(self)
         self.ecu_status_frame.setFrameShape(QFrame.Shape.StyledPanel)
         self.ecu_status_frame.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
         )
-        ecu_row = QHBoxLayout(self.ecu_status_frame)
-        ecu_row.setContentsMargins(10, 6, 10, 6)
+        ecu_outer = QVBoxLayout(self.ecu_status_frame)
+        ecu_outer.setContentsMargins(12, 8, 12, 8)
+        ecu_outer.setSpacing(4)
+
+        ecu_row = QHBoxLayout()
         ecu_row.setSpacing(14)
 
         self.ecu_id_badge = QLabel("ECU: Not probed", self.ecu_status_frame)
-        self.ecu_id_badge.setStyleSheet(f"font-family: {MONO_CSS}; font-weight: 600;")
+        self.ecu_id_badge.setStyleSheet(
+            f"font-family: {MONO_CSS}; font-size: 13px; font-weight: 700;"
+        )
         self.ecu_mode_badge = QLabel("Mode: --", self.ecu_status_frame)
-        self.ecu_mode_badge.setStyleSheet(f"font-family: {MONO_CSS};")
+        self.ecu_mode_badge.setStyleSheet(f"font-family: {MONO_CSS}; font-weight: 600;")
         self.ecu_vbat_badge = QLabel("VBAT: --", self.ecu_status_frame)
         self.ecu_vbat_badge.setStyleSheet(f"font-family: {MONO_CSS}; font-weight: 600;")
-        self.identify_btn = QPushButton("Identify ECU", self.ecu_status_frame)
-        self.identify_btn.setToolTip(
-            "Probe ECU ROM ID, MCU size, bootloader state, and battery voltage (no ROM file required)."
+
+        self.settings_toggle_btn = QPushButton("Settings...", self.ecu_status_frame)
+        self.settings_toggle_btn.setCheckable(True)
+        self.settings_toggle_btn.setChecked(False)
+        self.settings_toggle_btn.setMinimumWidth(104)
+        self.settings_toggle_btn.setToolTip(
+            "Show or hide adapter, flasher backend, backup directory, and recovery settings."
         )
-        self.identify_btn.setMinimumWidth(112)
-        self.identify_btn.clicked.connect(self._on_identify_clicked)
+        self.settings_toggle_btn.toggled.connect(self._on_settings_toggled)
 
         ecu_row.addWidget(self.ecu_id_badge)
         ecu_row.addWidget(self.ecu_mode_badge)
         ecu_row.addWidget(self.ecu_vbat_badge)
         ecu_row.addStretch(1)
-        ecu_row.addWidget(self.identify_btn)
+        ecu_row.addWidget(self.settings_toggle_btn)
+        ecu_outer.addLayout(ecu_row)
+
+        self.connection_summary_label = QLabel("", self.ecu_status_frame)
+        self.connection_summary_label.setProperty("role", "muted")
+        self.connection_summary_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
+        ecu_outer.addWidget(self.connection_summary_label)
         root.addWidget(self.ecu_status_frame)
 
-        # 2. Fail-closed safety controls
-        safety_box = QGroupBox("Safety Gates (Fail-Closed Defaults)", self)
+        # 1b. Collapsible adapter & paths settings panel (hidden by default)
+        self.settings_panel = QGroupBox("Connection && Paths", self)
+        self.settings_panel.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        settings_form = QFormLayout(self.settings_panel)
+        configure_form_layout(settings_form)
+        settings_form.setContentsMargins(12, 10, 12, 10)
+        settings_form.setVerticalSpacing(8)
+        _btn_w = 128
+
+        self.provider_combo = QComboBox(self.settings_panel)
+        self.provider_combo.setMinimumHeight(24)
+        self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
+        settings_form.addRow("Flasher Provider:", self.provider_combo)
+
+        self.provider_info_label = QLabel("", self.settings_panel)
+        self.provider_info_label.setProperty("role", "muted")
+        self.provider_info_label.setWordWrap(True)
+        self.provider_info_label.setMinimumHeight(32)
+        self.provider_info_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
+        )
+        settings_form.addRow("Capabilities:", self.provider_info_label)
+
+        self.transport_combo = QComboBox(self.settings_panel)
+        self.transport_combo.setMinimumHeight(24)
+        self.transport_combo.currentIndexChanged.connect(self._on_config_changed)
+        self.channel_edit = QLineEdit(self.settings_panel)
+        self.channel_edit.setMinimumHeight(24)
+        self.channel_edit.setText(self._default_channel)
+        self.channel_edit.setPlaceholderText("e.g. PCAN_USBBUS1")
+        self.channel_edit.setMinimumWidth(180)
+        self.channel_edit.textChanged.connect(self._on_config_changed)
+        transport_row = QHBoxLayout()
+        transport_row.setSpacing(8)
+        transport_row.addWidget(self.transport_combo, 2)
+        transport_row.addWidget(QLabel("Channel:", self.settings_panel))
+        transport_row.addWidget(self.channel_edit, 1)
+        settings_form.addRow("Transport:", transport_row)
+
+        self.backup_dir_edit = QLineEdit(self.settings_panel)
+        self.backup_dir_edit.setMinimumHeight(24)
+        self.backup_dir_edit.setText(str(Path(backup_dir)) if backup_dir is not None else "")
+        self.backup_dir_edit.setPlaceholderText("Directory for mandatory automatic readback backups")
+        self.backup_dir_edit.textChanged.connect(self._on_config_changed)
+        self.browse_backup_btn = QPushButton("Browse...", self.settings_panel)
+        self.browse_backup_btn.setMinimumWidth(_btn_w)
+        self.browse_backup_btn.setMinimumHeight(24)
+        self.browse_backup_btn.clicked.connect(self._on_browse_backup_dir)
+        backup_row = QHBoxLayout()
+        backup_row.setSpacing(8)
+        backup_row.addWidget(self.backup_dir_edit, 1)
+        backup_row.addWidget(self.browse_backup_btn)
+        settings_form.addRow("Backup Folder:", backup_row)
+
+        self.recovery_backup_label = QLabel("No recovery backup selected", self.settings_panel)
+        self.recovery_backup_label.setProperty("role", "muted")
+        self.recovery_backup_label.setWordWrap(False)
+        self.recovery_backup_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        self.browse_recovery_btn = QPushButton("Select Backup...", self.settings_panel)
+        self.browse_recovery_btn.setMinimumWidth(_btn_w)
+        self.browse_recovery_btn.setMinimumHeight(24)
+        self.browse_recovery_btn.clicked.connect(self._on_browse_recovery_backup)
+        recovery_row = QHBoxLayout()
+        recovery_row.setSpacing(8)
+        recovery_row.addWidget(self.recovery_backup_label, 1)
+        recovery_row.addWidget(self.browse_recovery_btn)
+        settings_form.addRow("Recovery Backup:", recovery_row)
+
+        self.preflight_op_combo = QComboBox(self.settings_panel)
+        self.preflight_op_combo.setMinimumHeight(24)
+        self.preflight_op_combo.addItem("Preflight: Write", "write")
+        self.preflight_op_combo.addItem("Preflight: Recovery", "recovery")
+        self.preflight_btn = QPushButton("Run Live Preflight", self.settings_panel)
+        self.preflight_btn.setMinimumWidth(_btn_w)
+        self.preflight_btn.setMinimumHeight(24)
+        preflight_row = QHBoxLayout()
+        preflight_row.setSpacing(8)
+        preflight_row.addWidget(self.preflight_op_combo)
+        preflight_row.addWidget(self.preflight_btn)
+        preflight_row.addStretch(1)
+        settings_form.addRow("Manual Preflight:", preflight_row)
+
+        self.settings_panel.setVisible(False)
+        root.addWidget(self.settings_panel)
+
+        # 2. Target ROM image card with automatic instant validation badges
+        rom_box = QGroupBox("ROM Image", self)
+        rom_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        rom_layout = QVBoxLayout(rom_box)
+        rom_layout.setContentsMargins(12, 8, 12, 8)
+        rom_layout.setSpacing(6)
+
+        file_row = QHBoxLayout()
+        file_row.setSpacing(8)
+        self.image_path_edit = QLineEdit(rom_box)
+        self.image_path_edit.setReadOnly(True)
+        self.image_path_edit.setPlaceholderText(
+            "Select a .bin ROM image (or open one in ROM Editor) to verify, compare, or write"
+        )
+        self.browse_image_btn = QPushButton("Browse ROM...", rom_box)
+        self.browse_image_btn.setMinimumWidth(_btn_w)
+        self.browse_image_btn.clicked.connect(self._on_browse_image)
+        file_row.addWidget(self.image_path_edit, 1)
+        file_row.addWidget(self.browse_image_btn)
+        rom_layout.addLayout(file_row)
+
+        self.rom_status_label = QLabel("", rom_box)
+        self.rom_status_label.setProperty("role", "muted")
+        self.rom_status_label.setWordWrap(True)
+        rom_layout.addWidget(self.rom_status_label)
+
+        checks_row = QHBoxLayout()
+        checks_row.setSpacing(12)
+        self.check_size_badge = QLabel("Size: --", rom_box)
+        self.check_id_badge = QLabel("ROM ID: --", rom_box)
+        self.check_checksum_badge = QLabel("Checksums: --", rom_box)
+        self.check_vbat_badge = QLabel("VBAT: --", rom_box)
+        for badge in (
+            self.check_size_badge,
+            self.check_id_badge,
+            self.check_checksum_badge,
+            self.check_vbat_badge,
+        ):
+            badge.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px; font-weight: 600;")
+            checks_row.addWidget(badge)
+        checks_row.addStretch(1)
+        rom_layout.addLayout(checks_row)
+        root.addWidget(rom_box)
+
+        # 3. Primary PCMflash-style 4-button action bar + secondary utilities row
+        primary_row = QHBoxLayout()
+        primary_row.setSpacing(10)
+        self.identify_btn = QPushButton("Identify ECU", self)
+        self.identify_btn.setToolTip(
+            "Probe ECU ROM ID, MCU size, bootloader state, and battery voltage."
+        )
+        self.read_btn = QPushButton("Read ROM", self)
+        self.read_btn.setToolTip("Read full ECU flash image and save it to disk.")
+        self.write_btn = QPushButton("Write ROM", self)
+        self.write_btn.setProperty("danger", "true")
+        self.write_btn.setToolTip(
+            "Run live preflight and flash the selected ROM image to the ECU."
+        )
+        self.recover_btn = QPushButton("Recover ECU", self)
+        self.recover_btn.setProperty("danger", "true")
+        self.recover_btn.setToolTip(
+            "Recover an ECU stuck in low-ROM bootloader using a verified stock backup."
+        )
+        for btn in (self.identify_btn, self.read_btn, self.write_btn, self.recover_btn):
+            btn.setMinimumHeight(40)
+            f = btn.font()
+            f.setBold(True)
+            btn.setFont(f)
+            primary_row.addWidget(btn, 1)
+        root.addLayout(primary_row)
+
+        tools_row = QHBoxLayout()
+        tools_row.setSpacing(8)
+        self.read_eeprom_btn = QPushButton("Read EEPROM", self)
+        self.read_eeprom_btn.setToolTip(
+            "Read the 4 KiB Serial EEPROM mirror via CAN (0xFFFE0000 on SH7058, 0xFFF50000 on SH7059)."
+        )
+        self.verify_btn = QPushButton("Verify ECU", self)
+        self.compare_btn = QPushButton("Compare ECU", self)
+        self.open_readback_btn = QPushButton("Open Readback...", self)
+        self.open_readback_btn.setEnabled(False)
+        self.preflight_details_btn = QPushButton("Preflight Details", self)
+        self.preflight_details_btn.setCheckable(True)
+        self.preflight_details_btn.setChecked(False)
+        self.preflight_details_btn.toggled.connect(self._on_preflight_details_toggled)
+
+        for btn in (
+            self.read_eeprom_btn,
+            self.verify_btn,
+            self.compare_btn,
+            self.open_readback_btn,
+        ):
+            tools_row.addWidget(btn)
+        tools_row.addStretch(1)
+        tools_row.addWidget(self.preflight_details_btn)
+        root.addLayout(tools_row)
+
+        # 4. Write Safety section (all fail-closed controls neatly grouped)
+        safety_box = QGroupBox("Write Safety", self)
         safety_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         safety_layout = QVBoxLayout(safety_box)
-        safety_layout.setContentsMargins(12, 10, 12, 10)
+        safety_layout.setContentsMargins(12, 8, 12, 8)
         safety_layout.setSpacing(8)
 
         toggles_row = QHBoxLayout()
-        toggles_row.setSpacing(16)
-        self.read_only_checkbox = QCheckBox("Read-Only Mode (Blocks Writes)", safety_box)
+        toggles_row.setSpacing(14)
+        self.read_only_checkbox = QCheckBox("Read-Only Mode", safety_box)
         self.read_only_checkbox.setChecked(True)
+        self.read_only_checkbox.setToolTip("Fail-closed lock that blocks all live flash writes.")
         self.dry_run_checkbox = QCheckBox("Dry-Run / Simulate", safety_box)
         self.dry_run_checkbox.setChecked(True)
-        self.auto_backup_checkbox = QCheckBox("Automatic Readback Backup", safety_box)
+        self.dry_run_checkbox.setToolTip("Simulate write without erasing or modifying ECU flash.")
+        self.auto_backup_checkbox = QCheckBox("Auto-Backup", safety_box)
         self.auto_backup_checkbox.setChecked(True)
+        self.auto_backup_checkbox.setToolTip(
+            "Automatically read and save a verified stock backup before flashing."
+        )
         toggles_row.addWidget(self.read_only_checkbox)
         toggles_row.addWidget(self.dry_run_checkbox)
         toggles_row.addWidget(self.auto_backup_checkbox)
         toggles_row.addStretch(1)
-        safety_layout.addLayout(toggles_row)
-
-        modes_row = QHBoxLayout()
-        modes_row.setSpacing(10)
-        modes_row.addWidget(QLabel("Write Mode:", safety_box))
-        self.write_mode_combo = QComboBox(safety_box)
-        self.write_mode_combo.addItem("Block Write (Changed Blocks)", "block")
-        self.write_mode_combo.addItem("Full Write (All Blocks)", "full")
-        modes_row.addWidget(self.write_mode_combo)
-        modes_row.addSpacing(12)
-        modes_row.addWidget(QLabel("Preflight Target:", safety_box))
-        self.preflight_op_combo = QComboBox(safety_box)
-        self.preflight_op_combo.addItem("Preflight: Write", "write")
-        self.preflight_op_combo.addItem("Preflight: Recovery", "recovery")
-        modes_row.addWidget(self.preflight_op_combo)
-        modes_row.addSpacing(12)
-        modes_row.addWidget(QLabel("Min VBAT:", safety_box))
+        toggles_row.addWidget(QLabel("Min VBAT:", safety_box))
         self.min_voltage_spin = QDoubleSpinBox(safety_box)
         self.min_voltage_spin.setLocale(QLocale.c())
         self.min_voltage_spin.setRange(10.5, 14.0)
@@ -386,9 +485,38 @@ class FlashDialog(QDialog):
             "Minimum battery voltage gate before flashing (11.8 V recommended in-vehicle; "
             "Hitachi ECU silicon floor is ~10.5 V for stabilized bench power supplies)."
         )
-        modes_row.addWidget(self.min_voltage_spin)
-        modes_row.addStretch(1)
+        toggles_row.addWidget(self.min_voltage_spin)
+        safety_layout.addLayout(toggles_row)
+
+        modes_row = QHBoxLayout()
+        modes_row.setSpacing(10)
+        modes_row.addWidget(QLabel("Write Mode:", safety_box))
+        self.write_mode_combo = QComboBox(safety_box)
+        self.write_mode_combo.addItem("Block Write (Changed Blocks)", "block")
+        self.write_mode_combo.addItem("Full Write (All Blocks)", "full")
+        modes_row.addWidget(self.write_mode_combo)
+        modes_row.addSpacing(8)
+        self.write_readiness_label = QLabel("", safety_box)
+        self.write_readiness_label.setWordWrap(True)
+        self.write_readiness_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
+        modes_row.addWidget(self.write_readiness_label, 1)
         safety_layout.addLayout(modes_row)
+
+        confirm_row = QHBoxLayout()
+        confirm_row.setSpacing(10)
+        self.confirm_checkbox = QCheckBox(
+            "Stable power supply, ignition ON, engine OFF",
+            safety_box,
+        )
+        self.confirm_checkbox.setChecked(False)
+        self.confirm_token_edit = QLineEdit(safety_box)
+        self.confirm_token_edit.setMinimumWidth(240)
+        self.confirm_token_edit.setPlaceholderText("Confirmation token (auto-shown after Identify + ROM)")
+        self.confirm_token_edit.textChanged.connect(self._on_confirmation_changed)
+        self.confirm_checkbox.toggled.connect(self._on_confirmation_changed)
+        confirm_row.addWidget(self.confirm_checkbox)
+        confirm_row.addWidget(self.confirm_token_edit, 1)
+        safety_layout.addLayout(confirm_row)
 
         self.read_only_checkbox.toggled.connect(self._on_config_changed)
         self.dry_run_checkbox.toggled.connect(self._on_config_changed)
@@ -397,24 +525,9 @@ class FlashDialog(QDialog):
         self.preflight_op_combo.currentIndexChanged.connect(self._on_config_changed)
         self.min_voltage_spin.valueChanged.connect(self._on_min_voltage_changed)
 
-        confirm_row = QHBoxLayout()
-        confirm_row.setSpacing(10)
-        self.confirm_checkbox = QCheckBox(
-            "Operator confirms stable power supply, ignition ON, engine OFF",
-            safety_box,
-        )
-        self.confirm_checkbox.setChecked(False)
-        self.confirm_token_edit = QLineEdit(safety_box)
-        self.confirm_token_edit.setMinimumWidth(260)
-        self.confirm_token_edit.setPlaceholderText("Confirmation token (shown by Preflight)")
-        self.confirm_token_edit.textChanged.connect(self._refresh_token_indicator)
-        confirm_row.addWidget(self.confirm_checkbox, 1)
-        confirm_row.addWidget(self.confirm_token_edit, 1)
-        safety_layout.addLayout(confirm_row)
-
         root.addWidget(safety_box)
 
-        # 3. Preflight checklist table
+        # 5. Collapsible detailed Preflight checklist table (hidden until populated/expanded)
         self.preflight_table = QTableWidget(0, 3, self)
         self.preflight_table.setHorizontalHeaderLabels(["Gate", "Status", "Detail"])
         self.preflight_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -426,28 +539,12 @@ class FlashDialog(QDialog):
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.preflight_table.setMinimumHeight(252)
-        root.addWidget(self.preflight_table, 2)
+        self.preflight_table.setMinimumHeight(180)
+        self.preflight_table.setMaximumHeight(252)
+        self.preflight_table.setVisible(False)
+        root.addWidget(self.preflight_table)
 
-        # 4. Operation action buttons (separated into Inspect/Read vs Write/Recovery)
-        read_row = QHBoxLayout()
-        read_row.setSpacing(8)
-        write_row = QHBoxLayout()
-        write_row.setSpacing(8)
-        self.preflight_btn = QPushButton("Run Preflight", self)
-        self.read_btn = QPushButton("Read ROM", self)
-        self.read_eeprom_btn = QPushButton("Read EEPROM", self)
-        self.read_eeprom_btn.setToolTip(
-            "Read the 4 KiB Serial EEPROM mirror via CAN (0xFFFE0000 on SH7058, 0xFFF50000 on SH7059)."
-        )
-        self.verify_btn = QPushButton("Verify ECU", self)
-        self.compare_btn = QPushButton("Compare ECU", self)
-        self.write_btn = QPushButton("Write ROM", self)
-        self.write_btn.setProperty("danger", "true")
-        self.recover_btn = QPushButton("Recover ECU", self)
-        self.recover_btn.setProperty("danger", "true")
-        self.open_readback_btn = QPushButton("Open Readback...", self)
-        self.open_readback_btn.setEnabled(False)
+        # 6. Progress, Abort, and always-visible session log
         self.abort_btn = QPushButton("Abort", self)
         self.abort_btn.setEnabled(False)
         self.clear_log_btn = QPushButton("Clear Log", self)
@@ -459,11 +556,13 @@ class FlashDialog(QDialog):
         # Disable autoDefault on every button so Return inside QLineEdit never triggers an action.
         for btn in (
             self.disconnect_bus_btn,
+            self.settings_toggle_btn,
             self.identify_btn,
             self.browse_image_btn,
             self.browse_backup_btn,
             self.browse_recovery_btn,
             self.preflight_btn,
+            self.preflight_details_btn,
             self.read_btn,
             self.read_eeprom_btn,
             self.verify_btn,
@@ -478,6 +577,7 @@ class FlashDialog(QDialog):
             btn.setAutoDefault(False)
             btn.setDefault(False)
 
+        self.identify_btn.clicked.connect(self._on_identify_clicked)
         self.preflight_btn.clicked.connect(self._on_preflight_clicked)
         self.read_btn.clicked.connect(self._on_read_clicked)
         self.read_eeprom_btn.clicked.connect(self._on_read_eeprom_clicked)
@@ -489,28 +589,8 @@ class FlashDialog(QDialog):
         self.abort_btn.clicked.connect(self.request_abort)
         self.close_btn.clicked.connect(self.accept)
 
-        for btn in (
-            self.preflight_btn,
-            self.read_btn,
-            self.read_eeprom_btn,
-            self.verify_btn,
-            self.compare_btn,
-            self.open_readback_btn,
-        ):
-            read_row.addWidget(btn)
-        read_row.addStretch(1)
-
-        write_row.addWidget(self.write_btn)
-        write_row.addWidget(self.recover_btn)
-        write_row.addStretch(1)
-        write_row.addWidget(self.abort_btn)
-
-        root.addLayout(read_row)
-        root.addLayout(write_row)
-
-        # 5. State, progress, and log
         prog_row = QHBoxLayout()
-        prog_row.setSpacing(10)
+        prog_row.setSpacing(8)
         self.state_label = QLabel("State: IDLE", self)
         self.state_label.setStyleSheet(f"font-family: {MONO_CSS}; font-weight: 600;")
         self.progress_bar = QProgressBar(self)
@@ -519,6 +599,7 @@ class FlashDialog(QDialog):
         self.progress_bar.setFormat("%p%")
         prog_row.addWidget(self.state_label)
         prog_row.addWidget(self.progress_bar, 1)
+        prog_row.addWidget(self.abort_btn)
         prog_row.addWidget(self.clear_log_btn)
         root.addLayout(prog_row)
 
@@ -527,14 +608,14 @@ class FlashDialog(QDialog):
         self.log_box.setPlaceholderText("Flash session log will appear here...")
         self.log_box.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
         self.log_box.setMaximumBlockCount(2000)
-        self.log_box.setMinimumHeight(68)
-        self.log_box.setMaximumHeight(120)
-        root.addWidget(self.log_box)
+        self.log_box.setMinimumHeight(96)
+        root.addWidget(self.log_box, 1)
         root.addWidget(self._close_box)
 
         self._refresh_target_display()
         self.refresh_providers()
         self._refresh_bus_conflict_banner()
+        self._run_local_image_audit()
         self._sync_controls()
 
     @property
@@ -565,17 +646,58 @@ class FlashDialog(QDialog):
     def set_checksum_verifier(self, verifier: Callable[[bytes], Any] | None) -> None:
         self._checksum_verifier = verifier
         self._invalidate_confirmation_and_preflight(clear_token=False)
+        self._run_local_image_audit()
+
+    def _on_settings_toggled(self, checked: bool) -> None:
+        self.settings_panel.setVisible(bool(checked))
+        self.settings_toggle_btn.setText("Hide Settings" if checked else "Settings...")
+        if checked:
+            hint_h = self.sizeHint().height()
+            if self.height() < hint_h:
+                self.resize(self.width(), min(920, hint_h))
+
+    def _on_preflight_details_toggled(self, checked: bool) -> None:
+        self.preflight_table.setVisible(bool(checked))
+        if checked:
+            hint_h = self.sizeHint().height()
+            if self.height() < hint_h:
+                self.resize(self.width(), min(920, hint_h))
+
+    def _on_confirmation_changed(self, *_args: Any) -> None:
+        self._refresh_token_indicator()
+        self._refresh_write_readiness()
 
     def _invalidate_confirmation_and_preflight(self, *, clear_token: bool = True) -> None:
         self._last_preflight = None
         self.preflight_table.setRowCount(0)
+        self.preflight_details_btn.setText("Preflight Details")
+        self.confirm_checkbox.blockSignals(True)
         self.confirm_checkbox.setChecked(False)
+        self.confirm_checkbox.blockSignals(False)
         if clear_token:
+            self.confirm_token_edit.blockSignals(True)
             self.confirm_token_edit.clear()
-        self.confirm_token_edit.setPlaceholderText("Confirmation token (shown by Preflight)")
+            self.confirm_token_edit.blockSignals(False)
+        self._update_token_placeholder()
+
+    def _update_token_placeholder(self) -> None:
+        token = self._active_expected_token()
+        if token:
+            self.confirm_token_edit.setPlaceholderText(f"Type {token}")
+        else:
+            self.confirm_token_edit.setPlaceholderText(
+                "Confirmation token (auto-shown after Identify + ROM)"
+            )
+
+    def _active_expected_token(self) -> str:
+        if self._last_preflight is not None and self._last_preflight.expected_token:
+            return self._last_preflight.expected_token.strip()
+        return self._expected_live_token
 
     def _on_config_changed(self, *_args: Any) -> None:
         self._invalidate_confirmation_and_preflight(clear_token=True)
+        self._refresh_connection_summary()
+        self._run_local_image_audit()
         self._refresh_token_indicator()
         self._sync_controls()
 
@@ -583,12 +705,281 @@ class FlashDialog(QDialog):
         self._refresh_ecu_status_badges(self._last_identity, self._last_voltage)
         self._on_config_changed()
 
-    def _refresh_token_indicator(self) -> None:
-        expected = (
-            self._last_preflight.expected_token.strip()
-            if self._last_preflight is not None and self._last_preflight.expected_token
-            else ""
+    def _refresh_connection_summary(self) -> None:
+        prov = self.selected_provider()
+        if prov is None:
+            self.connection_summary_label.setText("No backend")
+            return
+        pid = prov.provider_id
+        short_name = {
+            "hitachi.can_native": "Hitachi CAN",
+            "nisprog.sh705x": "nisprog K-Line",
+            "j2534.uds": "UDS CAN",
+        }.get(pid, prov.display_name)
+        ch = self.channel_edit.text().strip()
+        bdir = self.backup_dir_edit.text().strip()
+        parts = [f"Adapter: {short_name}"]
+        if ch:
+            parts.append(ch)
+        if bdir:
+            parts.append(f"Backups: {bdir}")
+        self.connection_summary_label.setText(" · ".join(parts))
+
+    def _set_audit_badge(
+        self, label: QLabel, text: str, state: str, tooltip: str = ""
+    ) -> None:
+        colors = {
+            "ok": "#34D399",
+            "warn": "#FBBF24",
+            "bad": "#F87171",
+            "muted": "",
+        }
+        color = colors.get(state, "")
+        color_css = f" color: {color};" if color else ""
+        label.setText(text)
+        label.setToolTip(tooltip)
+        label.setStyleSheet(
+            f"font-family: {MONO_CSS}; font-size: 11px; font-weight: 600;{color_css}"
         )
+
+    def _run_local_image_audit(self) -> None:
+        """Instant offline check of target ROM (size, ID, checksums, VBAT) without bus I/O."""
+        blockers: list[str] = []
+        prov = self.selected_provider()
+        caps = provider_capabilities(prov) if prov is not None else None
+        ident = self._last_identity
+        img = self._target_image
+        min_v = float(self.min_voltage_spin.value())
+
+        # Compute expected token proactively once ECU and ROM are known.
+        if ident is not None and img:
+            sha_hex = hashlib.sha256(img).hexdigest()
+            self._expected_live_token = expected_confirmation_token(
+                ident.display_id, sha_hex, operation="write"
+            )
+        else:
+            self._expected_live_token = ""
+        self._update_token_placeholder()
+
+        # 1. VBAT check (independent of whether a ROM image is loaded)
+        eff_v = self._last_voltage
+        if eff_v is None:
+            self._set_audit_badge(
+                self.check_vbat_badge,
+                f"VBAT: -- (min {min_v:.1f}V)",
+                "muted",
+                "Click Identify ECU to read battery voltage.",
+            )
+        elif eff_v < min_v or eff_v > 15.5:
+            self._set_audit_badge(
+                self.check_vbat_badge,
+                f"VBAT: {eff_v:.2f}V < {min_v:.1f}V" if eff_v < min_v else f"VBAT: {eff_v:.2f}V HIGH",
+                "bad",
+                f"Battery voltage {eff_v:.2f} V is outside safe range [{min_v:.1f}, 15.5] V.",
+            )
+            blockers.append(f"VBAT {eff_v:.2f} V < {min_v:.1f} V")
+        else:
+            self._set_audit_badge(
+                self.check_vbat_badge,
+                f"VBAT: {eff_v:.2f}V OK",
+                "ok",
+                f"Battery voltage {eff_v:.2f} V within [{min_v:.1f}, 15.5] V.",
+            )
+
+        if not img:
+            self._set_audit_badge(self.check_size_badge, "Size: --", "muted")
+            self._set_audit_badge(self.check_id_badge, "ROM ID: --", "muted")
+            self._set_audit_badge(self.check_checksum_badge, "Checksums: --", "muted")
+            self._local_audit_blockers = blockers
+            self._refresh_write_readiness()
+            return
+
+        # 2. Size check
+        size_mib = f"{len(img) / (1024 * 1024):.2f} MiB" if len(img) >= 0x10000 else f"{len(img)} B"
+        size_ok = True
+        size_reason = ""
+        if ident is not None and ident.rom_size > 0 and len(img) != ident.rom_size:
+            size_ok = False
+            size_reason = f"Image {len(img)} B != ECU {ident.rom_size} B"
+        elif caps is not None and caps.expected_rom_sizes and len(img) not in caps.expected_rom_sizes:
+            size_ok = False
+            size_reason = f"Image {len(img)} B not supported by provider"
+        elif self._rom_definition is not None and self._rom_definition.rom_id.file_size > 0:
+            if len(img) != self._rom_definition.rom_id.file_size:
+                size_ok = False
+                size_reason = f"Image {len(img)} B != definition {self._rom_definition.rom_id.file_size} B"
+        if size_ok:
+            self._set_audit_badge(self.check_size_badge, f"Size: {size_mib} OK", "ok")
+        else:
+            self._set_audit_badge(self.check_size_badge, f"Size: MISMATCH", "bad", size_reason)
+            blockers.append(size_reason)
+
+        # 3. ROM ID check
+        if self._rom_definition is None:
+            self._set_audit_badge(
+                self.check_id_badge,
+                "ROM ID: Unmatched",
+                "bad",
+                "No ROM definition matched this image.",
+            )
+            blockers.append("ROM definition unmatched")
+        else:
+            xmlid = self._rom_definition.rom_id.xmlid
+            id_matches_bytes = self._rom_definition.match_image(img)
+            if not id_matches_bytes:
+                self._set_audit_badge(
+                    self.check_id_badge,
+                    f"ROM ID: {xmlid} CORRUPT",
+                    "bad",
+                    "Embedded internal ROM ID bytes do not match definition.",
+                )
+                blockers.append("embedded ROM ID mismatch")
+            elif ident is None:
+                self._set_audit_badge(
+                    self.check_id_badge,
+                    f"ROM ID: {xmlid}",
+                    "warn",
+                    "Definition matched; click Identify ECU to verify against target ECU.",
+                )
+            elif ident.in_bootloader and not (ident.rom_id or ident.ecu_id):
+                self._set_audit_badge(
+                    self.check_id_badge,
+                    f"ROM ID: {xmlid} (low-ROM)",
+                    "warn",
+                    "ECU is in low-ROM bootloader; use Recover ECU.",
+                )
+            else:
+                ecu_tag = ident.rom_id or ident.ecu_id
+                if _ids_compatible(ecu_tag, xmlid):
+                    self._set_audit_badge(
+                        self.check_id_badge,
+                        f"ROM ID: {xmlid} OK",
+                        "ok",
+                        f"Matches ECU ({ident.display_id}).",
+                    )
+                else:
+                    self._set_audit_badge(
+                        self.check_id_badge,
+                        f"ROM ID: {xmlid} != {ecu_tag}",
+                        "bad",
+                        f"Target image ({xmlid}) does not match ECU ({ecu_tag}).",
+                    )
+                    blockers.append(f"ROM ID {xmlid} != ECU {ecu_tag}")
+
+        # 4. Checksums check (same immutable low-ROM rule as FlashStateMachine)
+        prot_end = max(0, int(caps.protected_prefix_bytes)) if caps is not None else 0
+        cs_report: ChecksumReport | None = None
+        cs_bool: bool | None = None
+        cs_err = ""
+        try:
+            if self._checksum_verifier is not None:
+                vres = self._checksum_verifier(img)
+                if isinstance(vres, ChecksumReport):
+                    cs_report = vres
+                elif isinstance(vres, bool):
+                    cs_bool = vres
+            elif self._rom_definition is not None and self._rom_definition.checksum_layout is not None:
+                cs_report = verify_rom_definition_checksums(img, self._rom_definition)
+        except Exception as exc:
+            cs_err = str(exc)
+
+        if cs_err:
+            self._set_audit_badge(self.check_checksum_badge, "Checksums: ERROR", "bad", cs_err)
+            blockers.append(f"checksum error: {cs_err}")
+        elif cs_report is not None:
+            writable_bad = [d for d in cs_report.mismatches if d.field >= prot_end]
+            ignored_low = [d for d in cs_report.mismatches if d.field < prot_end]
+            writable_total = sum(1 for d in cs_report.domains if d.field >= prot_end)
+            if writable_total <= 0:
+                self._set_audit_badge(
+                    self.check_checksum_badge,
+                    "Checksums: 0 domains",
+                    "bad",
+                    "No writable checksum domains verified.",
+                )
+                blockers.append("0 writable checksum domains")
+            elif not writable_bad:
+                tip = (
+                    f"{cs_report.layout_key}: {writable_total} writable domain(s) valid"
+                    + (
+                        f"; ignored immutable low-ROM < 0x{prot_end:X}: "
+                        + ", ".join(f"{d.key}={d.stored:#x}/{d.calculated:#x}" for d in ignored_low)
+                        if ignored_low
+                        else ""
+                    )
+                )
+                suffix = f" ({writable_total}/{writable_total})"
+                self._set_audit_badge(
+                    self.check_checksum_badge, f"Checksums: OK{suffix}", "ok", tip
+                )
+            else:
+                bad_str = ", ".join(f"{d.key}" for d in writable_bad)
+                self._set_audit_badge(
+                    self.check_checksum_badge,
+                    f"Checksums: BAD ({bad_str})",
+                    "bad",
+                    "Writable checksum mismatch: "
+                    + ", ".join(f"{d.key}={d.stored:#x}/{d.calculated:#x}" for d in writable_bad),
+                )
+                blockers.append(f"checksum mismatch ({bad_str})")
+        elif cs_bool is True:
+            self._set_audit_badge(self.check_checksum_badge, "Checksums: OK", "ok")
+        elif cs_bool is False:
+            self._set_audit_badge(self.check_checksum_badge, "Checksums: INVALID", "bad")
+            blockers.append("checksums invalid")
+        else:
+            self._set_audit_badge(
+                self.check_checksum_badge,
+                "Checksums: No layout",
+                "warn",
+                "ROM definition has no checksum layout.",
+            )
+
+        self._local_audit_blockers = blockers
+        self._refresh_write_readiness()
+
+    def _refresh_write_readiness(self) -> None:
+        if not self._target_image:
+            self.write_readiness_label.setText("Select a ROM file to enable Write / Verify / Compare.")
+            self.write_readiness_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
+            return
+        if self._local_audit_blockers:
+            msg = "Blocked: " + "; ".join(self._local_audit_blockers)
+            self.write_readiness_label.setText(msg)
+            self.write_readiness_label.setStyleSheet(
+                f"font-family: {MONO_CSS}; font-size: 11px; font-weight: 600; color: #F87171;"
+            )
+            return
+        if self.dry_run_checkbox.isChecked():
+            self.write_readiness_label.setText("Dry-Run ready (simulates write without modifying ECU).")
+            self.write_readiness_label.setStyleSheet(
+                f"font-family: {MONO_CSS}; font-size: 11px; font-weight: 600; color: #34D399;"
+            )
+            return
+        todo: list[str] = []
+        if self.read_only_checkbox.isChecked():
+            todo.append("uncheck Read-Only Mode")
+        if not self.confirm_checkbox.isChecked():
+            todo.append("confirm power/ignition")
+        expected = self._active_expected_token()
+        entered = self.confirm_token_edit.text().strip()
+        if expected and entered != expected:
+            todo.append(f"type {expected}")
+        elif not expected and not entered:
+            todo.append("identify ECU for token")
+        if todo:
+            self.write_readiness_label.setText("Live write needs: " + ", ".join(todo))
+            self.write_readiness_label.setStyleSheet(
+                f"font-family: {MONO_CSS}; font-size: 11px; font-weight: 600; color: #FBBF24;"
+            )
+        else:
+            self.write_readiness_label.setText("Live write READY (click Write ROM to flash).")
+            self.write_readiness_label.setStyleSheet(
+                f"font-family: {MONO_CSS}; font-size: 11px; font-weight: 600; color: #34D399;"
+            )
+
+    def _refresh_token_indicator(self) -> None:
+        expected = self._active_expected_token()
         entered = self.confirm_token_edit.text().strip()
         if expected and entered == expected:
             self.confirm_token_edit.setStyleSheet("border: 1px solid #34D399;")
@@ -794,6 +1185,8 @@ class FlashDialog(QDialog):
         self._refresh_bus_conflict_banner()
         if prov is None:
             self.provider_info_label.setText("No FlashProvider plugins registered.")
+            self._refresh_connection_summary()
+            self._run_local_image_audit()
             self._sync_controls()
             return
         caps = provider_capabilities(prov)
@@ -804,6 +1197,8 @@ class FlashDialog(QDialog):
             f"{qual} | ECUs: {ecus} | Transports: {trans} | Block: 0x{caps.block_size:X}"
             + (f" - {caps.notes}" if caps.notes else "")
         )
+        self._refresh_connection_summary()
+        self._run_local_image_audit()
         self._sync_controls()
 
     def set_target_image(
@@ -831,6 +1226,7 @@ class FlashDialog(QDialog):
         self._target_mirror_mismatches = int(mirror_mismatches)
         self._refresh_target_display()
         self._invalidate_confirmation_and_preflight(clear_token=True)
+        self._run_local_image_audit()
         self._sync_controls()
 
     def current_policy(self) -> FlashPolicy:
@@ -1153,8 +1549,18 @@ class FlashDialog(QDialog):
             blk_item = self.preflight_table.item(first_block_row, 0)
             if blk_item is not None:
                 self.preflight_table.scrollToItem(blk_item)
+        total = len(report.checks)
+        n_block = len(report.blocking_failures)
+        if n_block > 0:
+            self.preflight_details_btn.setText(f"Preflight: {n_block} BLOCK")
+            self.preflight_details_btn.setChecked(True)
+        elif total > 0:
+            self.preflight_details_btn.setText(f"Preflight: {total}/{total} PASS")
+        else:
+            self.preflight_details_btn.setText("Preflight Details")
         if report.expected_token:
             self.confirm_token_edit.setPlaceholderText(f"Type {report.expected_token}")
+        self._run_local_image_audit()
         self._refresh_token_indicator()
 
     def _log_compare_report(self, report: FlashCompareReport) -> None:
@@ -1262,6 +1668,7 @@ class FlashDialog(QDialog):
         try:
             if report is not None:
                 self._render_preflight(report)
+                self.preflight_details_btn.setChecked(True)
                 verdict = (
                     "PASS"
                     if report.passed
@@ -1720,6 +2127,7 @@ class FlashDialog(QDialog):
                 self._append_log(f"Identify ECU failed: {err}")
             elif ident is not None:
                 self._refresh_ecu_status_badges(ident, ident.battery_voltage)
+                self._run_local_image_audit()
                 self._current_state = "complete"
                 self.state_label.setText("State: COMPLETE")
                 v_str = (
