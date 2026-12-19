@@ -43,7 +43,7 @@ _TRANSIENT_PCAN_MARKERS: tuple[str, ...] = (
 _INTERFACE_DEFAULT_CHANNELS: dict[str, str] = {
     "pcan": "PCAN_USBBUS1",
     "socketcan": "can0",
-    "slcan": "/dev/ttyACM0" if sys.platform != "win32" else "COM3",
+    "slcan": "COM3" if sys.platform == "win32" else ("/dev/cu.usbmodem0" if sys.platform == "darwin" else "/dev/ttyACM0"),
     "gs_usb": "0",
     "kvaser": "0",
     "vector": "0",
@@ -79,6 +79,13 @@ def ensure_pyusb_libusb_backend() -> bool:
 def patch_gs_usb_macos_start() -> bool:
     """Avoid ``libusb_reset_device()`` in ``gs_usb.GsUsb.start()`` on macOS."""
     from tools.hitachi_flasher.candlelight_isotp import patch_gs_usb_macos_start as _patch
+
+    return _patch()
+
+
+def patch_gs_usb_recv_timeout() -> bool:
+    """Prevent sub-millisecond timeouts from rounding to 0 (infinite block) in ``GsUsbBus``."""
+    from tools.hitachi_flasher.candlelight_isotp import patch_gs_usb_recv_timeout as _patch
 
     return _patch()
 
@@ -201,6 +208,7 @@ class PythonCanConnection(TransportConnection):
             elif iface == "gs_usb":
                 ensure_pyusb_libusb_backend()
                 patch_gs_usb_macos_start()
+                patch_gs_usb_recv_timeout()
             kwargs = _build_python_can_kwargs(self.config, can_mod)
             self._bus = can_mod.Bus(**kwargs)
             self._open = True
@@ -423,7 +431,7 @@ class PythonCanTransport(TransportProvider):
                 if not (iface == "socketcan" and sys.platform != "linux")
             ]
             for iface in probe_ifaces:
-                if iface == "gs_usb":
+                if iface == "gs_usb" and self._can_module is None:
                     ensure_pyusb_libusb_backend()
                 try:
                     cfgs = can_mod.detect_available_configs(interfaces=[iface])
@@ -450,36 +458,53 @@ class PythonCanTransport(TransportProvider):
 
         # Direct pyusb/libusb_package discovery for gs_usb / candleLight adapters
         # (python-can 4.6's detect_available_configs does not always enumerate gs_usb).
-        if not any(d.interface == "gs_usb" for d in found):
+        # Skip when a mock can_module is injected so unit tests never touch host USB.
+        if self._can_module is None and not any(d.interface == "gs_usb" for d in found):
             try:
                 from tools.hitachi_flasher.candlelight_isotp import _find_gs_usb_devices
+                import usb.util
 
                 for idx, dev in enumerate(_find_gs_usb_devices()):
-                    bus_val = getattr(dev, "bus", None)
-                    addr_val = getattr(dev, "address", None)
-                    prod = ""
                     try:
-                        prod = str(getattr(dev, "product", "") or "").strip()
-                    except Exception:
+                        bus_val = getattr(dev, "bus", None)
+                        addr_val = getattr(dev, "address", None)
                         prod = ""
-                    ch = (
-                        f"{int(bus_val)}:{int(addr_val)}"
-                        if bus_val is not None and addr_val is not None
-                        else str(idx)
-                    )
-                    label = f"gs_usb: {prod} ({ch})" if prod else f"gs_usb: {ch}"
-                    _add(
-                        "gs_usb",
-                        ch,
-                        label,
-                        details={
-                            "interface": "gs_usb",
-                            "bus": bus_val,
-                            "address": addr_val,
-                            "index": idx,
-                            "product": prod,
-                        },
-                    )
+                        prev_timeout = getattr(dev, "default_timeout", None)
+                        try:
+                            if prev_timeout is not None:
+                                dev.default_timeout = min(int(prev_timeout), 200)
+                            prod = str(getattr(dev, "product", "") or "").strip()
+                        except Exception:
+                            prod = ""
+                        finally:
+                            if prev_timeout is not None:
+                                try:
+                                    dev.default_timeout = prev_timeout
+                                except Exception:
+                                    pass
+                        ch = (
+                            f"{int(bus_val)}:{int(addr_val)}"
+                            if bus_val is not None and addr_val is not None
+                            else str(idx)
+                        )
+                        label = f"gs_usb: {prod} ({ch})" if prod else f"gs_usb: {ch}"
+                        _add(
+                            "gs_usb",
+                            ch,
+                            label,
+                            details={
+                                "interface": "gs_usb",
+                                "bus": bus_val,
+                                "address": addr_val,
+                                "index": idx,
+                                "product": prod,
+                            },
+                        )
+                    finally:
+                        try:
+                            usb.util.dispose_resources(dev)
+                        except Exception:
+                            pass
             except Exception:
                 pass
 

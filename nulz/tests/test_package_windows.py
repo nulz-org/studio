@@ -26,8 +26,11 @@ class WindowsPackageTest(unittest.TestCase):
         self.assertIn("can.interfaces.gs_usb", spec)
         self.assertIn("gs_usb", spec)
         self.assertIn("libusb_package", spec)
+        self.assertIn("__pyinstaller", spec)
         self.assertIn("serial", spec)
         self.assertIn("tools.hitachi_flasher", spec)
+        self.assertIn(".tests", spec)
+        self.assertNotIn('collect_data_files("libusb_package")', spec)
         self.assertIn("tools.can_dashboard.mcp", spec)
         self.assertIn("tools.can_dashboard.agent", spec)
         self.assertIn("tools.can_dashboard.qt_ui.agent", spec)
@@ -92,9 +95,17 @@ class WindowsPackageTest(unittest.TestCase):
                 plugin = plugins / rel
                 plugin.parent.mkdir(parents=True, exist_ok=True)
                 plugin.write_bytes(b"dll")
+            libusb = internal / "libusb_package/libusb-1.0.dll"
+            libusb.parent.mkdir(parents=True, exist_ok=True)
+            libusb.write_bytes(b"dll")
 
             exe = package_windows.validate_bundle(app_dir)
             self.assertEqual(exe, (app_dir / package_windows.APP_EXE_NAME).resolve())
+
+            libusb.unlink()
+            with self.assertRaisesRegex(RuntimeError, "missing bundled libusb library"):
+                package_windows.validate_bundle(app_dir)
+            libusb.write_bytes(b"dll")
 
             extra = plugins / "imageformats/qjpeg.dll"
             extra.parent.mkdir(parents=True, exist_ok=True)

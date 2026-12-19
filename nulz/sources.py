@@ -1023,8 +1023,11 @@ def _run_transport(
                 gate_holder=gate_holder,
                 tx_observer=tx_observer,
             )
+            wait_s = pacing.wait(0.1)
+            if wait_s <= 0.0 and not getattr(conn, "supports_nonblocking_burst_drain", True):
+                continue
             try:
-                frame = conn.recv_frame(timeout_s=pacing.wait(0.1))
+                frame = conn.recv_frame(timeout_s=wait_s)
                 consecutive_transient = 0
             except Exception as error:
                 if conn.is_transient_error(error):

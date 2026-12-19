@@ -741,6 +741,17 @@ class SettingsDialog(QDialog):
         if not default_ch:
             return
         cur = self.channel_combo.currentText().strip()
+        cur_idx = self.channel_combo.currentIndex()
+        cur_data = (
+            self.channel_combo.itemData(cur_idx)
+            if cur_idx >= 0 and self.channel_combo.itemText(cur_idx) == self.channel_combo.currentText()
+            else None
+        )
+        stale_discovered = (
+            isinstance(cur_data, DiscoveredDevice)
+            and bool(cur_data.interface)
+            and cur_data.interface.strip().lower() != iface
+        )
         known_defaults = {
             "PCAN_USBBUS1",
             "PCAN_USBBUS2",
@@ -748,7 +759,7 @@ class SettingsDialog(QDialog):
             "PCAN_USBBUS4",
             *set(_INTERFACE_DEFAULT_CHANNELS.values()),
         }
-        if not cur or cur in known_defaults:
+        if not cur or cur in known_defaults or stale_discovered:
             self.channel_combo.blockSignals(True)
             if self.channel_combo.findText(default_ch) < 0:
                 self.channel_combo.addItem(default_ch)
@@ -831,7 +842,11 @@ class SettingsDialog(QDialog):
             except KeyError:
                 live_ifaces = ()
             if not live_ifaces or dev.interface in live_ifaces or pid == "python-can":
-                self.interface_combo.setCurrentText(dev.interface)
+                self.interface_combo.blockSignals(True)
+                try:
+                    self.interface_combo.setCurrentText(dev.interface)
+                finally:
+                    self.interface_combo.blockSignals(False)
 
     def _parse_bitrate(self) -> int:
         idx = self.bitrate_combo.currentIndex()

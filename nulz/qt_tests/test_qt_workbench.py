@@ -974,6 +974,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
         import json
         from tools.can_dashboard import settings as dashboard_settings
         from tools.can_dashboard.transport import (
+            DiscoveredDevice,
             J2534Transport,
             PythonCanTransport,
             SerialKlineTransport,
@@ -1044,6 +1045,44 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 dlg.provider_combo.setCurrentIndex(py_idx)
                 self.assertTrue(dlg.interface_combo.isEditable())
                 self.assertEqual(dlg.interface_combo.currentText(), "pcan")
+                self.assertEqual(dlg.channel_combo.currentText(), "PCAN_USBBUS1")
+
+                # Regression: selecting a discovered PCAN_USBBUS2 while on gs_usb must NOT clobber
+                # the channel back to PCAN_USBBUS1 via _on_interface_changed(), and switching
+                # interface away from a discovered gs_usb bus:addr channel resets to the new default.
+                dlg.interface_combo.setCurrentText("gs_usb")
+                self.assertEqual(dlg.channel_combo.currentText(), "0")
+                dlg.channel_combo.blockSignals(True)
+                dlg.channel_combo.clear()
+                dlg.channel_combo.addItem(
+                    "128:5",
+                    DiscoveredDevice(
+                        provider_id="python-can",
+                        interface="gs_usb",
+                        channel="128:5",
+                        label="gs_usb: canable (128:5)",
+                        protocol_hint="can",
+                    ),
+                )
+                dlg.channel_combo.addItem(
+                    "PCAN_USBBUS2",
+                    DiscoveredDevice(
+                        provider_id="python-can",
+                        interface="pcan",
+                        channel="PCAN_USBBUS2",
+                        label="pcan: PCAN_USBBUS2",
+                        protocol_hint="can",
+                    ),
+                )
+                dlg.channel_combo.setCurrentIndex(0)
+                dlg.channel_combo.blockSignals(False)
+                dlg.channel_combo.setCurrentIndex(1)
+                self.assertEqual(dlg.interface_combo.currentText(), "pcan")
+                self.assertEqual(dlg.channel_combo.currentText(), "PCAN_USBBUS2")
+                dlg.channel_combo.setCurrentIndex(0)
+                self.assertEqual(dlg.interface_combo.currentText(), "gs_usb")
+                self.assertEqual(dlg.channel_combo.currentText(), "128:5")
+                dlg.interface_combo.setCurrentText("pcan")
                 self.assertEqual(dlg.channel_combo.currentText(), "PCAN_USBBUS1")
 
                 # Switch back to J2534, scan, and apply cleanly.

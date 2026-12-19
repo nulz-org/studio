@@ -350,7 +350,7 @@ class IsoTpRequestClient:
             try:
                 if self.use_hardware_isotp:
                     self.connection.flush()
-                else:
+                elif getattr(self.connection, "supports_nonblocking_burst_drain", True):
                     self._channel.drain_rx()
                 self.send_only(payload, tx_id=tx_id)
                 pending_count = 0

@@ -177,15 +177,15 @@ hiddenimports = [
     *collect_submodules("can.interfaces.gs_usb"),
     *collect_submodules("gs_usb"),
     *collect_submodules("usb"),
-    *collect_submodules("libusb_package"),
+    *collect_submodules("libusb_package", filter=lambda name: "__pyinstaller" not in name),
     *collect_submodules("serial"),
-    *collect_submodules("tools.hitachi_flasher"),
+    *collect_submodules("tools.hitachi_flasher", filter=lambda name: ".tests" not in name and not name.endswith(".tests")),
     *collect_submodules("tools.can_dashboard.mcp"),
     *collect_submodules("tools.can_dashboard.agent"),
     *collect_submodules("tools.can_dashboard.qt_ui.agent"),
 ]
 binaries = collect_dynamic_libs("libusb_package")
-datas = {datas!r} + collect_data_files("tzdata") + collect_data_files("libusb_package")
+datas = {datas!r} + collect_data_files("tzdata")
 
 a = Analysis(
     [{str(ENTRY_POINT)!r}],
@@ -457,6 +457,9 @@ def validate_bundle(app_dir: Path) -> Path:
         expected = internal / destination / source.name
         if not expected.is_file():
             raise RuntimeError(f"missing bundled data file: {expected}")
+    bundled_libusb = internal / "libusb_package/libusb-1.0.dll"
+    if not bundled_libusb.is_file():
+        raise RuntimeError(f"missing bundled libusb library: {bundled_libusb}")
     validate_qt_plugins(app_dir)
     return executable
 

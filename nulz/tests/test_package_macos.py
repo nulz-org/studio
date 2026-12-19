@@ -31,6 +31,9 @@ class MacosPackageTest(unittest.TestCase):
             plugin = plugins / rel
             plugin.parent.mkdir(parents=True, exist_ok=True)
             plugin.write_bytes(b"stub")
+        libusb = frameworks / "libusb_package/libusb-1.0.dylib"
+        libusb.parent.mkdir(parents=True, exist_ok=True)
+        libusb.write_bytes(b"stub")
         (resources / "schema.json").write_text("{}\n", encoding="ascii")
         (frameworks / "schema.json").symlink_to("../Resources/schema.json")
         with (app / "Contents/Info.plist").open("wb") as destination:
@@ -63,8 +66,11 @@ class MacosPackageTest(unittest.TestCase):
         self.assertIn("can.interfaces.gs_usb", spec)
         self.assertIn("gs_usb", spec)
         self.assertIn("libusb_package", spec)
+        self.assertIn("__pyinstaller", spec)
         self.assertIn("serial", spec)
         self.assertIn("tools.hitachi_flasher", spec)
+        self.assertIn(".tests", spec)
+        self.assertNotIn('collect_data_files("libusb_package")', spec)
         self.assertIn("tools.can_dashboard.mcp", spec)
         self.assertIn("tools.can_dashboard.agent", spec)
         self.assertIn("tools.can_dashboard.qt_ui.agent", spec)

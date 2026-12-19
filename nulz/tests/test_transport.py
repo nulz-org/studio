@@ -1326,6 +1326,80 @@ class ExternalSensorsAndTimelineMergeTests(unittest.TestCase):
         ) as pcan_conn:
             self.assertTrue(pcan_conn.supports_nonblocking_burst_drain)
 
+    def test_gs_usb_discover_isolation_disposal_and_isotp_no_zero_drain(self) -> None:
+        import types
+        from unittest import mock
+
+        from tools.can_dashboard.protocols.base import IsoTpRequestClient
+
+        # 1. Injected can_module must NOT touch host pyusb discovery or patch global libusb1.
+        with (
+            mock.patch("tools.can_dashboard.transport.python_can.ensure_pyusb_libusb_backend") as mock_ensure,
+            mock.patch("tools.hitachi_flasher.candlelight_isotp._find_gs_usb_devices") as mock_find,
+        ):
+            prov = PythonCanTransport(can_module=_FakeCanModule)
+            prov.discover()
+        mock_ensure.assert_not_called()
+        mock_find.assert_not_called()
+
+        # 2. Live fallback discovery (can_module=None) bounds dev.default_timeout and disposes handles.
+        class _FakeUsbDev:
+            def __init__(self) -> None:
+                self.bus = 128
+                self.address = 5
+                self.default_timeout = 1000
+                self.seen_timeout: int | None = None
+
+            @property
+            def product(self) -> str:
+                self.seen_timeout = self.default_timeout
+                return "canable F072 gs_usb"
+
+        fake_dev = _FakeUsbDev()
+        disposed: list[object] = []
+
+        class _FakeEmptyCan:
+            @staticmethod
+            def detect_available_configs(interfaces=None):
+                return []
+
+        fake_usb_util = types.SimpleNamespace(dispose_resources=lambda d: disposed.append(d))
+        fake_usb_mod = types.SimpleNamespace(util=fake_usb_util)
+        with (
+            mock.patch.dict("sys.modules", {"can": _FakeEmptyCan, "usb": fake_usb_mod, "usb.util": fake_usb_util}),
+            mock.patch("tools.can_dashboard.transport.python_can.ensure_pyusb_libusb_backend", return_value=True),
+            mock.patch("tools.hitachi_flasher.candlelight_isotp._find_gs_usb_devices", return_value=[fake_dev]),
+        ):
+            found = PythonCanTransport().discover()
+        gs_devs = [d for d in found if d.interface == "gs_usb"]
+        self.assertEqual(len(gs_devs), 1)
+        self.assertEqual(gs_devs[0].channel, "128:5")
+        self.assertIn("canable F072 gs_usb", gs_devs[0].label)
+        self.assertEqual(fake_dev.seen_timeout, 200)
+        self.assertEqual(fake_dev.default_timeout, 1000)
+        self.assertEqual(disposed, [fake_dev])
+
+        # 3. IsoTpRequestClient skips 0.0s drain_rx() on gs_usb (supports_nonblocking_burst_drain=False).
+        prov_inj = PythonCanTransport(can_module=_FakeCanModule)
+        with prov_inj.open(
+            TransportConfig(provider_id="python-can", interface="gs_usb", channel="0", listen_only=False)
+        ) as gs_conn:
+            recv_timeouts: list[float] = []
+            orig_recv = gs_conn.recv_frame
+
+            def _tracked_recv(timeout_s: float = 0.1):
+                recv_timeouts.append(timeout_s)
+                return orig_recv(timeout_s=timeout_s)
+
+            gs_conn.recv_frame = _tracked_recv  # type: ignore[method-assign]
+            reply = _FakeCanModule.Message(arbitration_id=0x7E8, data=b"\x02\x7E\x00\x00\x00\x00\x00\x00")
+            reply.is_rx = True
+            gs_conn.bus._rx.append(reply)
+            client = IsoTpRequestClient(gs_conn, tx_id=0x7E0, rx_id=0x7E8)
+            resp = client.request(b"\x3E\x00", timeout_s=0.5)
+            self.assertEqual(resp, b"\x7E\x00")
+            self.assertTrue(all(t > 0.0 for t in recv_timeouts), f"unexpected 0.0s recv: {recv_timeouts}")
+
     def test_isotp_invalid_sf_ff_preserves_active_rx_and_ncr_timeout_type(self) -> None:
         rx = IsoTpReceiver(require_exact_dlc=False, n_cr_timeout=0.5)
         r_ff = rx.feed(bytes([0x10, 0x0A, 1, 2, 3, 4, 5, 6]), arbitration_id=0x7E8, now=1.0)
