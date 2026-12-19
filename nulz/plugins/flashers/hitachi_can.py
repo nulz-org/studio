@@ -234,22 +234,36 @@ class HitachiCanFlashProvider:
         self,
         connection: Any,
     ) -> tuple[CandleLightIsoTpTransport, Callable[[], float | None] | None] | None:
+        """Borrow an exclusive open ``gs_usb`` USB handle for hardware ISO-TP.
+
+        Caller must guarantee no concurrent CAN RX thread is polling ``connection``
+        (enforced by ``FlashDialog`` via live-bus disconnect before flashing).
+        """
         base_conn = getattr(connection, "connection", connection)
+        # Never bypass software listen-only protection on gs_usb.
+        if getattr(getattr(base_conn, "config", None), "listen_only", False):
+            return None
         bus = getattr(base_conn, "bus", None)
         if bus is None:
             return None
         usb_dev = extract_gs_usb_device_from_python_can(bus)
         if usb_dev is None:
             return None
-        info = probe_candlelight_isotp(usb_dev, channel=0)
+        raw_ch = getattr(bus, "channel", 0)
+        bus_ch = raw_ch if isinstance(raw_ch, int) and raw_ch >= 0 else 0
+        info = probe_candlelight_isotp(usb_dev, channel=bus_ch)
         if info is None:
             return None
+        tx_id = int(getattr(connection, "tx_id", self.config.tx_id))
+        rx_id = int(getattr(connection, "rx_id", self.config.rx_id))
+        is_ext = bool(getattr(connection, "is_extended_id", False))
         hw_transport = CandleLightIsoTpTransport(
             usb_dev,
             info=info,
-            channel=0,
-            tx_id=int(self.config.tx_id),
-            rx_id=int(self.config.rx_id),
+            channel=bus_ch,
+            tx_id=tx_id,
+            rx_id=rx_id,
+            is_extended_id=is_ext,
             manage_bus=False,
             clock=self._clock,
         )
