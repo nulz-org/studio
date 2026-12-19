@@ -3288,6 +3288,97 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win.deleteLater()
                 self.app.processEvents()
 
+    def test_auto_connect_disabled_by_default_and_configurable_in_settings(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            default_settings = root / "default_settings.json"
+            enabled_settings = root / "enabled_settings.json"
+            settings.save(enabled_settings, settings.Settings(auto_connect=True))
+
+            # 1) Default launch (without --no-auto-connect) does not auto-connect.
+            plan_default = cli.parse_cli(
+                ["--no-log-file", "--settings", str(default_settings)]
+            )
+            assert isinstance(plan_default, cli.LaunchDashboard)
+            with mock.patch.object(
+                DashboardMainWindow, "_start_live_transport"
+            ) as mock_start:
+                win = DashboardMainWindow(plan_default)
+                try:
+                    self.assertFalse(win.controller.settings.auto_connect)
+                    mock_start.assert_not_called()
+
+                    # SettingsDialog exposes the auto-connect checkbox and round-trips it.
+                    sdlg = SettingsDialog(
+                        theme="dark",
+                        channel="PCAN_USBBUS1",
+                        can_id=0x6F0,
+                        ack=True,
+                        demo=False,
+                        autostart=False,
+                        record_trc=False,
+                        auto_connect=win.controller.settings.auto_connect,
+                        parent=win,
+                    )
+                    try:
+                        self.assertFalse(sdlg.auto_connect_check.isChecked())
+                        sdlg.auto_connect_check.setChecked(True)
+                        sdlg._on_apply()
+                        assert sdlg.result_value is not None
+                        self.assertTrue(sdlg.result_value.auto_connect)
+                        win.controller.store_settings(
+                            auto_connect=sdlg.result_value.auto_connect
+                        )
+                        win.controller.wait_background(2.0)
+                    finally:
+                        sdlg.deleteLater()
+                    self.assertTrue(settings.load(default_settings).auto_connect)
+                finally:
+                    win.shutdown()
+                    win.deleteLater()
+                    self.app.processEvents()
+
+            # 2) Persisted auto_connect=True triggers _start_live_transport on startup.
+            plan_enabled = cli.parse_cli(
+                ["--no-log-file", "--settings", str(enabled_settings)]
+            )
+            assert isinstance(plan_enabled, cli.LaunchDashboard)
+            with mock.patch.object(
+                DashboardMainWindow, "_start_live_transport"
+            ) as mock_start:
+                win2 = DashboardMainWindow(plan_enabled)
+                try:
+                    self.assertTrue(win2.controller.settings.auto_connect)
+                    mock_start.assert_called_once()
+                finally:
+                    win2.shutdown()
+                    win2.deleteLater()
+                    self.app.processEvents()
+
+            # 3) --no-auto-connect overrides persisted auto_connect=True.
+            plan_override = cli.parse_cli(
+                [
+                    "--no-auto-connect",
+                    "--no-log-file",
+                    "--settings",
+                    str(enabled_settings),
+                ]
+            )
+            assert isinstance(plan_override, cli.LaunchDashboard)
+            with mock.patch.object(
+                DashboardMainWindow, "_start_live_transport"
+            ) as mock_start:
+                win3 = DashboardMainWindow(plan_override)
+                try:
+                    self.assertTrue(win3.controller.settings.auto_connect)
+                    mock_start.assert_not_called()
+                finally:
+                    win3.shutdown()
+                    win3.deleteLater()
+                    self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

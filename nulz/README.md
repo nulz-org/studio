@@ -24,10 +24,11 @@ and `WATCH_COMMIT`.
 The firmware keeps startup streaming disabled by default in EEPROM, so `Start`
 begins a session on demand and `Autostart` persists stream-on-start in ECU
 EEPROM (`telemetry_status` bits 4 and 5 confirm enabled and saved state).
-Listen-only mode suppresses CAN transmission and ACK participation. The
-application connects at start, so `--listen-only` selects that mode from the
-first connection; in the window, open `Settings`, change the bus mode, and
-reconnect.
+Listen-only mode suppresses CAN transmission and ACK participation. Automatic
+connection on startup is disabled by default and can be enabled in `Settings ->
+Connection` (`auto_connect` in `settings.json`, overridden by `--no-auto-connect`).
+`--listen-only` selects listen-only mode from the first connection; in the
+window, open `Settings`, change the bus mode, and reconnect.
 
 The version has one source in `tools/can_dashboard/__init__.py` and is
 published, with the pinned dependency versions, in the deployment table of
@@ -124,11 +125,13 @@ On the Windows laptop:
    installer defaults to per-user installation without requiring administrator
    rights, upgrades cleanly in place over earlier versions, and registers Start
    Menu and optional Desktop shortcuts.
-3. Launch `VQ CAN Telemetry` from the Start Menu or Desktop shortcut. It opens
-   the adapter in active/ACK mode, which START/STOP control requires and which
-   gives an isolated ECU its CAN ACK. Any command-line flags (`--demo`,
-   `--replay`, `--listen-only`, `--recover-recording`) can be passed directly
-   to `VQ CAN Telemetry.exe`.
+3. Launch `VQ CAN Telemetry` from the Start Menu or Desktop shortcut and click
+   `Connect` (or enable `Auto-connect to adapter on startup` in `Settings ->
+   Connection`). Connecting opens the adapter in active/ACK mode, which
+   START/STOP control requires and which gives an isolated ECU its CAN ACK. Any
+   command-line flags (`--demo`, `--replay`, `--listen-only`,
+   `--no-auto-connect`, `--recover-recording`) can be passed directly to
+   `VQ CAN Telemetry.exe`.
 
 Live frame selection runs in the dashboard source after `recv`. The pinned
 PCAN backend implements ID filters in software; the source leaves them unset
@@ -713,7 +716,8 @@ palette. Switching themes re-applies the QSS stylesheet and widget palettes
 without interrupting the running CAN source or MLG recording.
 
 The theme, workspace tabs and widgets, `fx` virtual channels, channel color
-overrides, dock visibility, TRC toggle, and restart resend choice persist in a
+overrides, dock visibility, TRC toggle, startup auto-connect preference
+(`auto_connect`, disabled by default), and restart resend choice persist in a
 per-user `settings.json` v2 file:
 
 | Platform | File |

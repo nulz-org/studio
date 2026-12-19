@@ -244,6 +244,8 @@ class Settings:
     channel_units: dict[str, str] = field(default_factory=dict)
     # Local MCP server and embedded chat-agent configuration (never holds auth tokens).
     agent: AgentSettings = field(default_factory=AgentSettings)
+    # Automatically connect to the CAN adapter on startup (disabled by default).
+    auto_connect: bool = False
     # GitHub Releases auto-update preferences.
     auto_check_updates: bool = True
     update_channel: str = DEFAULT_UPDATE_CHANNEL
@@ -808,6 +810,7 @@ def normalize(
         unit_system=dashboard_units.normalize_unit_system(document.get("unit_system")),
         channel_units=dashboard_units.sanitize_channel_units(document.get("channel_units")),
         agent=normalize_agent(document.get("agent")),
+        auto_connect=document.get("auto_connect") is True,
         auto_check_updates=document.get("auto_check_updates") is not False,
         update_channel=normalize_update_channel(document.get("update_channel")),
         skipped_version=normalize_skipped_version(document.get("skipped_version")),
@@ -915,6 +918,7 @@ def to_document(settings: Settings) -> dict[str, Any]:
                 if k in AGENT_ENGINES and isinstance(v, Mapping)
             },
         },
+        "auto_connect": bool(settings.auto_connect),
         "auto_check_updates": bool(settings.auto_check_updates),
         "update_channel": normalize_update_channel(settings.update_channel),
         "skipped_version": normalize_skipped_version(settings.skipped_version),

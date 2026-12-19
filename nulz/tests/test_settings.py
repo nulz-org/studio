@@ -418,6 +418,24 @@ class FileTest(unittest.TestCase):
         self.assertEqual(bad.update_channel, "stable")
         self.assertEqual(bad.skipped_version, "")
 
+    def test_auto_connect_defaults_false_and_round_trips(self):
+        path = self.directory / "settings.json"
+        self.assertFalse(settings.Settings().auto_connect)
+        self.assertFalse(settings.normalize(None).auto_connect)
+        self.assertFalse(settings.normalize({}).auto_connect)
+
+        settings.save(path, settings.Settings(auto_connect=True))
+        loaded = settings.load(path)
+        self.assertTrue(loaded.auto_connect)
+        document = json.loads(path.read_text(encoding="utf-8"))
+        self.assertIs(document["auto_connect"], True)
+        for forbidden in settings.FORBIDDEN_PERSISTED_KEYS:
+            self.assertNotIn(forbidden, document)
+
+        for raw in ("yes", "true", 1, 0, None, []):
+            with self.subTest(raw=raw):
+                self.assertFalse(settings.normalize({"auto_connect": raw}).auto_connect)
+
     def test_neutral_hero_and_unregistered_plugin_widgets_survive_settings_round_trip(self):
         path = self.directory / "settings.json"
         self.assertEqual(

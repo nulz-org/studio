@@ -1469,7 +1469,7 @@ class DashboardMainWindow(QMainWindow):
             self.controller.start_replay(self.plan.replay, self._can_id)
         elif self._demo:
             self._start_demo_checked()
-        elif not self.plan.no_auto_connect:
+        elif not self.plan.no_auto_connect and self.controller.settings.auto_connect:
             self._start_live_transport()
         if self.plan.record is not None:
             self.controller.start_recording(self.plan.record)
@@ -3250,6 +3250,7 @@ class DashboardMainWindow(QMainWindow):
             provider_id=self._transport_provider,
             interface=self._transport_interface,
             bitrate=self._bitrate,
+            auto_connect=bool(self.controller.settings.auto_connect),
             transport_registry=self.controller.transport_registry,
             ui_rate=self.controller.settings.ui_rate,
             ui_scale=prev_ui_scale,
@@ -3300,6 +3301,7 @@ class DashboardMainWindow(QMainWindow):
             sound_effects=res.sound_effects,
             sound_scheme=res.sound_scheme,
             sound_overrides=dict(res.sound_overrides),
+            auto_connect=res.auto_connect,
             auto_check_updates=res.auto_check_updates,
             update_channel=res.update_channel,
             skipped_version=res.skipped_version,

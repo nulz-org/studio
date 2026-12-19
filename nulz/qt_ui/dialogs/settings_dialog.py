@@ -113,6 +113,7 @@ class SettingsDialogResult:
     provider_id: str = "python-can"
     interface: str = "pcan"
     bitrate: int = DEFAULT_BITRATE
+    auto_connect: bool = False
     unit_system: str = "metric"
     auto_check_updates: bool = True
     update_channel: str = DEFAULT_UPDATE_CHANNEL
@@ -245,6 +246,7 @@ class SettingsDialog(QDialog):
         provider_id: str = "python-can",
         interface: str = "pcan",
         bitrate: int = DEFAULT_BITRATE,
+        auto_connect: bool = False,
         transport_registry: TransportRegistry | None = None,
         ui_rate: int = DEFAULT_UI_RATE,
         ui_scale: float = 1.0,
@@ -417,7 +419,11 @@ class SettingsDialog(QDialog):
         conn_outer.setContentsMargins(6, 4, 6, 4)
         conn_outer.setSpacing(10)
         conn_outer.addWidget(_make_section_header("Connection & Protocol", conn_tab))
-        conn_hint = QLabel("Transport parameters are session-only and are not persisted to disk.", conn_tab)
+        conn_hint = QLabel(
+            "Transport parameters are session-only and are not persisted to disk; "
+            "auto-connect on startup is saved.",
+            conn_tab,
+        )
         conn_hint.setProperty("role", "muted")
         conn_hint.setWordWrap(True)
         conn_outer.addWidget(conn_hint)
@@ -494,6 +500,13 @@ class SettingsDialog(QDialog):
         self.demo_check = QCheckBox("DEMO \u00b7 deterministic software source", conn_tab)
         self.demo_check.setChecked(bool(demo))
         form.addRow("", self.demo_check)
+
+        self.auto_connect_check = QCheckBox(
+            "Auto-connect to adapter on startup",
+            conn_tab,
+        )
+        self.auto_connect_check.setChecked(bool(auto_connect))
+        form.addRow("", self.auto_connect_check)
         conn_outer.addLayout(form)
         conn_outer.addStretch(1)
         self._conn_tab_index = _add_page(conn_tab, "Connection")
@@ -899,6 +912,7 @@ class SettingsDialog(QDialog):
             provider_id=provider_id,
             interface=interface,
             bitrate=bitrate,
+            auto_connect=self.auto_connect_check.isChecked(),
             unit_system=str(self.unit_system_combo.currentData() or "metric"),
             auto_check_updates=self.auto_update_check.isChecked(),
             update_channel=normalize_update_channel(self.update_channel_combo.currentData()),

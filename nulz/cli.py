@@ -229,7 +229,11 @@ def build_parser(
         action="store_true",
         help="repeat the replay from its start when it ends",
     )
-    parser.add_argument("--no-auto-connect", action="store_true")
+    parser.add_argument(
+        "--no-auto-connect",
+        action="store_true",
+        help="disable automatic adapter connection on startup (overrides Settings)",
+    )
     parser.add_argument(
         "--record",
         type=Path,
