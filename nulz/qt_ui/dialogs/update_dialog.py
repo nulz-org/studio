@@ -120,6 +120,7 @@ class UpdateDialog(QDialog):
         self._checking = False
         self._downloading = False
         self._installing = False
+        self._auto_install_on_finish = False
         self._op_seq = 0
         self._cancel_event = threading.Event()
         self._closed = False
@@ -259,7 +260,7 @@ class UpdateDialog(QDialog):
         self.cancel_dl_btn.hide()
         btn_row.addWidget(self.cancel_dl_btn)
 
-        self.action_btn = QPushButton("Download", self)
+        self.action_btn = QPushButton("Download && Update", self)
         self.action_btn.setProperty("accent", "true")
         self.action_btn.clicked.connect(self._on_primary_action)
         self.action_btn.hide()
@@ -295,6 +296,7 @@ class UpdateDialog(QDialog):
         self._channel = new_ch
         self._result = None
         self._verified_download = None
+        self._auto_install_on_finish = False
         self.notes_browser.clear()
         self.notes_browser.hide()
         self.asset_label.hide()
@@ -329,6 +331,7 @@ class UpdateDialog(QDialog):
 
     def cancel_active_operation(self) -> None:
         self._cancel_event.set()
+        self._auto_install_on_finish = False
         if self._downloading:
             self.progress_detail.setText("Cancelling download...")
             self.cancel_dl_btn.setEnabled(False)
@@ -344,6 +347,7 @@ class UpdateDialog(QDialog):
         self._checking = True
         self._result = None
         self._verified_download = None
+        self._auto_install_on_finish = False
         self.notes_browser.clear()
         self.notes_browser.hide()
         self.asset_label.hide()
@@ -484,9 +488,9 @@ class UpdateDialog(QDialog):
         if self._verified_download is not None:
             self._launch_verified_download()
         else:
-            self.start_download()
+            self.start_download(auto_install=True)
 
-    def start_download(self) -> None:
+    def start_download(self, *, auto_install: bool = True) -> None:
         if self._checking or self._downloading or self._installing:
             return
         if self._result is None or self._result.latest is None or not self._result.update_available:
@@ -501,11 +505,12 @@ class UpdateDialog(QDialog):
         self._cancel_event = cancel_ev
         self._downloading = True
         self._verified_download = None
+        self._auto_install_on_finish = bool(auto_install)
         self.cancel_dl_btn.setEnabled(True)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.show()
-        self.progress_detail.setText("Downloading update...")
+        self.progress_detail.setText(f"Downloading v{release.version}...")
         self.progress_detail.show()
         self._sync_ui_state()
         self._sync_dialog_size()
@@ -559,11 +564,24 @@ class UpdateDialog(QDialog):
         if self._closed or seq != self._op_seq:
             return
         self._downloading = False
+        auto_install = self._auto_install_on_finish
+        self._auto_install_on_finish = False
         if isinstance(verified, VerifiedDownload):
             self._verified_download = verified
+            blockers = check_install_safety(self._safety_provider())
+            if auto_install and not blockers:
+                self._launch_verified_download()
+                return
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(100)
-            self.progress_detail.setText(f"Ready to install v{verified.release.version}.")
+            if blockers:
+                btn_name = self._install_button_label().replace("&&", "&")
+                self.progress_detail.setText(
+                    f"Ready to install v{verified.release.version}. "
+                    f"Finish active sessions, then click {btn_name}."
+                )
+            else:
+                self.progress_detail.setText(f"Ready to install v{verified.release.version}.")
             self.progress_detail.show()
         self._sync_ui_state()
         self._sync_dialog_size()
@@ -573,6 +591,7 @@ class UpdateDialog(QDialog):
             return
         self._downloading = False
         self._verified_download = None
+        self._auto_install_on_finish = False
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.hide()
@@ -586,6 +605,7 @@ class UpdateDialog(QDialog):
             return
         self._downloading = False
         self._verified_download = None
+        self._auto_install_on_finish = False
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.hide()
@@ -606,16 +626,30 @@ class UpdateDialog(QDialog):
 
         self._installing = True
         self._sync_ui_state()
-        self.progress_detail.setText("Preparing update...")
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.show()
+        if download.path.suffix.lower() == ".dmg":
+            self.progress_detail.setText(f"Opening v{download.release.version} disk image...")
+        elif not self._client.is_packaged:
+            self.progress_detail.setText(f"Opening downloaded v{download.release.version} package...")
+        else:
+            self.progress_detail.setText(
+                f"Installing v{download.release.version}... {PRODUCT_NAME} will close to finish updating."
+            )
         self.progress_detail.show()
+        self._sync_dialog_size()
         self.repaint()
 
+        btn_name = self._install_button_label().replace("&&", "&")
+        outcome: LaunchInstallResult | None = None
         try:
             if self._on_install_verified is not None:
                 requires_quit = self._client.is_packaged and download.path.suffix.lower() != ".dmg"
                 if requires_quit and self._on_confirm_quit is not None:
                     if not self._on_confirm_quit():
-                        self.progress_detail.setText("Update installation cancelled.")
+                        self.progress_detail.setText(
+                            f"Update installation cancelled. Click {btn_name} when ready."
+                        )
                         return
                 outcome = self._on_install_verified(download, self._safety_provider())
             else:
@@ -628,7 +662,9 @@ class UpdateDialog(QDialog):
                 try:
                     if prepared.should_quit and self._on_confirm_quit is not None:
                         if not self._on_confirm_quit():
-                            self.progress_detail.setText("Update installation cancelled.")
+                            self.progress_detail.setText(
+                                f"Update installation cancelled. Click {btn_name} when ready."
+                            )
                             return
                     # Re-check safety immediately before spawning after any confirmation dialog.
                     outcome = execute_prepared_update(prepared, safety=self._safety_provider())
@@ -637,7 +673,8 @@ class UpdateDialog(QDialog):
                     if not executed:
                         prepared.cleanup()
         except (ChecksumError, UnsafeInstallError, UpdateError, OSError) as exc:
-            self.progress_detail.setText(f"Install blocked: {exc}")
+            prefix = "Install blocked" if isinstance(exc, UnsafeInstallError) else "Update failed"
+            self.progress_detail.setText(f"{prefix}: {exc}")
             self.progress_detail.show()
             if isinstance(exc, ChecksumError):
                 self._verified_download = None
@@ -645,6 +682,9 @@ class UpdateDialog(QDialog):
         finally:
             self._installing = False
             if not self._closed:
+                if outcome is None or not outcome.should_quit:
+                    self.progress_bar.setRange(0, 100)
+                    self.progress_bar.hide()
                 self._sync_ui_state()
                 self._sync_dialog_size()
 
@@ -659,12 +699,33 @@ class UpdateDialog(QDialog):
 
     def _install_button_label(self) -> str:
         if self._verified_download is None:
-            return "Download"
+            return "Download && Update"
         if self._verified_download.path.suffix.lower() == ".dmg":
             return "Open Disk Image"
         if not self._client.is_packaged:
             return "Show Downloaded Package"
         return "Install && Restart"
+
+    def _action_button_tooltip(self, release: ReleaseInfo | None, blockers: tuple[str, ...]) -> str:
+        if self._installing:
+            return "Preparing the verified update..."
+        if self._verified_download is not None:
+            if blockers:
+                return "Stop active sessions to finish installing the update."
+            if self._verified_download.path.suffix.lower() == ".dmg":
+                return "Open the verified disk image."
+            if not self._client.is_packaged:
+                return "Reveal the verified update package."
+            return "Install the downloaded update and restart the application."
+        if release is None or release.platform_asset is None:
+            return ""
+        if blockers:
+            return f"Download v{release.version} now; installation will wait until active sessions stop."
+        if release.platform_asset.name.lower().endswith(".dmg"):
+            return f"Download, verify, and open the v{release.version} disk image."
+        if not self._client.is_packaged:
+            return f"Download, verify, and reveal the v{release.version} package."
+        return f"Download, verify, and install v{release.version}."
 
     def _sync_ui_state(self) -> None:
         rel = self._result.latest if self._result is not None else None
@@ -676,7 +737,7 @@ class UpdateDialog(QDialog):
         blockers = check_install_safety(safety)
         prev_safety_hidden = self.safety_banner.isHidden()
         if blockers and (has_update or self._verified_download is not None):
-            self.safety_banner.setText("Update install blocked: " + " ".join(blockers))
+            self.safety_banner.setText("Cannot install update right now: " + " ".join(blockers))
             self.safety_banner.show()
         else:
             self.safety_banner.hide()
@@ -696,11 +757,13 @@ class UpdateDialog(QDialog):
         if self._downloading:
             self.action_btn.hide()
         elif self._verified_download is not None:
-            self.action_btn.setText(self._install_button_label())
+            self.action_btn.setText("Updating..." if self._installing else self._install_button_label())
+            self.action_btn.setToolTip(self._action_button_tooltip(rel, blockers))
             self.action_btn.setEnabled((not blockers) and (not self._installing))
             self.action_btn.show()
         elif can_download:
-            self.action_btn.setText("Download")
+            self.action_btn.setText("Download && Update")
+            self.action_btn.setToolTip(self._action_button_tooltip(rel, blockers))
             self.action_btn.setEnabled(not busy)
             self.action_btn.show()
         else:
