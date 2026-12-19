@@ -2799,8 +2799,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
         from unittest import mock
 
         from tools.can_dashboard.flashing import (
+            FlashPolicy,
             SimulatedFlashProvider,
-            expected_confirmation_token,
         )
         from tools.can_dashboard.qt_ui.dialogs.flash_dialog import FlashDialog
         from tools.can_dashboard.rom.checksums import ChecksumDomainStatus, ChecksumReport
@@ -2831,14 +2831,14 @@ class QtWorkbenchShellTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             settings_path = root / "flash_env" / "settings.json"
-            backup_dir = root / "flash_backups"
             win = DashboardMainWindow(_make_plan(settings_path))
             try:
                 self.app.processEvents()
-                # Built-in flasher plugins + Tools -> ECU Flasher... menu action exist.
+                # Built-in Hitachi CAN flasher + Tools -> ECU Flasher... menu action exist; nisprog/UDS decoupled.
                 self.assertIn("tools.flasher", win._menu_actions)
-                self.assertIsNotNone(win.plugin_host.flash_providers.get("nisprog.sh705x"))
-                self.assertIsNotNone(win.plugin_host.flash_providers.get("j2534.uds"))
+                self.assertIsNotNone(win.plugin_host.flash_providers.get("hitachi.can_native"))
+                self.assertIsNone(win.plugin_host.flash_providers.get("nisprog.sh705x"))
+                self.assertIsNone(win.plugin_host.flash_providers.get("j2534.uds"))
 
                 # 1) Verify open_flash_dialog() works with an active dirty RomSession (uses .working, no crash!)
                 dirty_sess = RomSession(rom_def, stock)
@@ -2905,13 +2905,13 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     rom_definition_resolver=resolver,
                     live_bus_conflict_provider=lambda: bus_conflict["reason"],
                     on_disconnect_live_bus=lambda: bus_conflict.__setitem__("reason", ""),
-                    backup_dir=backup_dir,
                     on_flashing_active_changed=win._set_flashing_active,
                     parent=win,
                 )
                 try:
                     dlg.set_checksum_verifier(valid_cs)
                     self.assertTrue(dlg.select_provider("sim.qt"))
+                    self.assertTrue(dlg.current_policy().verify_after_write)
                     # Compact PCMflash UX: autoDefault=False on buttons, minimal modal Settings dialog.
                     self.assertFalse(dlg.write_btn.autoDefault())
                     self.assertFalse(dlg.close_btn.autoDefault())
@@ -2925,6 +2925,25 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertTrue(dlg.read_eeprom_btn.isHidden())
                     self.assertTrue(dlg.select_provider("hitachi.can_native"))
                     self.assertFalse(dlg.read_eeprom_btn.isHidden())
+                    # Self-verifying Hitachi CAN skips redundant 21-min readback after write.
+                    self.assertFalse(dlg.current_policy().verify_after_write)
+                    self.assertFalse(dlg.current_policy().require_confirmation_token)
+                    # Without RomDefinition, Hitachi provider verifies & recalculates dual-SUM16 in memory.
+                    from tools.hitachi_flasher import build_synthetic_rom
+
+                    dlg.set_checksum_verifier(None)
+                    bad_hitachi = bytearray(build_synthetic_rom(rom_size=0x100000))
+                    bad_hitachi[0x8500] ^= 0x55
+                    dlg.set_target_image(bytes(bad_hitachi), rom_definition=None, label="unknown_7058.bin")
+                    self.assertIn("invalid", dlg.check_checksum_badge.text().lower())
+                    self.assertFalse(dlg.fix_checksums_btn.isHidden())
+                    ok_recalc, _cs_txt, _sha8 = dlg.recalculate_target_checksums()
+                    self.assertTrue(ok_recalc)
+                    self.assertIn("dual-SUM16 OK", dlg.check_checksum_badge.text())
+                    self.assertTrue(dlg.fix_checksums_btn.isHidden())
+                    # Restore test ROM + simulator provider.
+                    dlg.set_checksum_verifier(valid_cs)
+                    dlg.set_target_image(tuned_bytes, rom_definition=rom_def, label="JK08A tuned.bin")
                     self.assertTrue(dlg.select_provider("sim.qt"))
                     self.assertTrue(dlg.start_identify())
                     ident_deadline = time.monotonic() + 3.0
@@ -2946,9 +2965,9 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         self.app.processEvents()
                     self.assertIsNone(dlg.last_read_bytes)
 
-                    # 4) Live bus conflict blocks real-bus provider (nisprog.sh705x) and Disconnect clears it.
+                    # 4) Live bus conflict blocks real-bus provider (hitachi.can_native) and Disconnect clears it.
                     bus_conflict["reason"] = "active live CAN connection"
-                    self.assertTrue(dlg.select_provider("nisprog.sh705x"))
+                    self.assertTrue(dlg.select_provider("hitachi.can_native"))
                     self.assertFalse(dlg.read_btn.isEnabled())
                     self.assertFalse(dlg.run_read().ok)
                     dlg.disconnect_bus_btn.click()
@@ -2956,15 +2975,17 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertTrue(dlg.read_btn.isEnabled())
                     self.assertTrue(dlg.select_provider("sim.qt"))
 
-                    # 5) Read, Compare (detailed regions in log), Verify
+                    # 5) Read, Compare (populates baseline reference + detailed regions in log), Verify
                     read_out = dlg.run_read(output_path=root / "qt_dump.bin")
                     self.assertTrue(read_out.ok, read_out.error)
                     self.assertEqual((root / "qt_dump.bin").read_bytes(), stock)
 
+                    dlg._reference_image = None
                     cmp_out = dlg.run_compare()
                     self.assertTrue(cmp_out.ok)
                     assert cmp_out.compare_report is not None
                     self.assertEqual(cmp_out.compare_report.differing_blocks, (1,))
+                    self.assertEqual(dlg._reference_image, stock)
                     self.assertIn("0x000400..0x000420", dlg.log_box.toPlainText())
 
                     ver_mismatch = dlg.run_verify()
@@ -2984,13 +3005,12 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     bad_cdlg.deleteLater()
                     dlg.set_checksum_verifier(valid_cs)
 
-                    # Dry-run write succeeds without modifying ECU or writing backup files on disk.
+                    # Dry-run write succeeds without modifying ECU.
                     dry_out = dlg.run_write(policy=dlg.current_policy(dry_run=True))
                     self.assertTrue(dry_out.ok, dry_out.error)
                     self.assertTrue(dry_out.dry_run)
                     self.assertIn("[DRY-RUN] Simulating write block 1", dlg.log_box.toPlainText())
                     self.assertEqual(sim.rom_bytes, stock)
-                    self.assertFalse(backup_dir.exists())
 
                     # 7) Unconfirmed write is rejected fail-closed.
                     blocked = dlg.run_write(confirmed=False)
@@ -3032,16 +3052,11 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertTrue(win._menu_actions["tools.flasher"].isEnabled())
                     self.assertEqual(sim.rom_bytes, stock)
 
-                    # 9) Real block write + Verify PASS + explicit backup policy captured.
-                    ok_write = dlg.run_write(
-                        confirmed=True,
-                        mode="block",
-                        policy=dlg.current_policy(require_readback_backup=True),
-                    )
+                    # 9) Real block write + Verify PASS.
+                    ok_write = dlg.run_write(confirmed=True, mode="block")
                     self.assertTrue(ok_write.ok, ok_write.error)
                     self.assertEqual(sim.rom_bytes, tuned_bytes)
                     self.assertTrue(dlg.run_verify().ok)
-                    self.assertIsNotNone(dlg.last_backup_path)
 
                     # 10) Stale RomDefinition is cleared & size mismatch blocks confirm dialog.
                     dlg.set_target_image(b"\x00" * 64, rom_definition=None, label="unknown.bin")
@@ -3072,11 +3087,10 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     # 11) Round-2 UI safety checks:
                     # (a) Recovery without any image fails closed.
                     dlg._target_image = b""
-                    dlg._last_backup_bytes = None
                     self.assertFalse(dlg.run_recovery(confirmed=True).ok)
                     # (b) Blocked run_read returns ok=False (never stale _pending_result from previous op).
                     bus_conflict["reason"] = "active recording"
-                    self.assertTrue(dlg.select_provider("nisprog.sh705x"))
+                    self.assertTrue(dlg.select_provider("hitachi.can_native"))
                     blocked_read = dlg.run_read()
                     self.assertFalse(blocked_read.ok)
                     self.assertEqual(blocked_read.operation, "read")
@@ -3104,7 +3118,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
 
         from tools.can_dashboard.flashing import SimulatedFlashProvider
         from tools.can_dashboard.mcp.bridge import CanTxConfirmationRequest
-        from tools.can_dashboard.plugins import FlashRegistry, NisprogConfig, NisprogFlashProvider
+        from tools.can_dashboard.plugins import FlashRegistry, HitachiCanFlashProvider
         from tools.can_dashboard.qt_ui.agent.qt_bridge import QtWorkbenchBridge
         from tools.can_dashboard.qt_ui.dialogs.flash_dialog import FlashDialog
         from tools.can_dashboard.transport.base import TransportCapabilities, TransportConfig, TransportProvider, TransportRegistry
@@ -3207,9 +3221,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 treg = TransportRegistry()
                 treg.register(_CaptureTransport("python-can"))
                 treg.register(_CaptureTransport("j2534"))
-                treg.register(_CaptureTransport("serial-kline"))
                 freg = FlashRegistry()
-                freg.register(NisprogFlashProvider(NisprogConfig(rom_size=0x400, block_size=0x200)))
+                freg.register(HitachiCanFlashProvider())
 
                 dlg = FlashDialog(
                     freg,
@@ -3247,7 +3260,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         dlg._open_connection(prov, transport_id="nonexistent", channel="can0")
 
                     # request_abort checks live machine PONR even when _current_state lags!
-                    dlg._current_state = "backup"
+                    dlg._current_state = "reading"
                     dlg._machine._state = "erasing"
                     dlg.request_abort()
                     self.assertFalse(dlg._machine._cancel_event.is_set())

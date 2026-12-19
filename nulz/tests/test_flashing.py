@@ -719,12 +719,12 @@ class FlashingSubsystemTests(unittest.TestCase):
         self.assertEqual(npkern_cks_add8(b"\xFF\x01"), 0x01)  # 0x100 -> carry wrap -> 0x01
         self.assertNotEqual(npkern_crc16_baad(b"123456789"), 0)
 
-        # 2) Plugin contract + built-in host registration + real hyphenated transport IDs
+        # 2) Plugin contract + explicit host registration + real hyphenated transport IDs
         report = verify_plugin_contract(NisprogFlashPlugin())
         self.assertTrue(report.passed, [i.message for i in report.issues])
         host = create_plugin_host(include_vq_defaults=False)
-        nis_default = host.flash_providers.get("nisprog.sh705x")
-        self.assertIsNotNone(nis_default)
+        self.assertIsNone(host.flash_providers.get("nisprog.sh705x"))
+        nis_default = NisprogFlashProvider()
         self.assertEqual(
             provider_capabilities(nis_default).supported_transports,
             ("j2534", "python-can", "serial-kline"),

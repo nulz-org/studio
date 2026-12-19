@@ -41,11 +41,10 @@ from tools.can_dashboard.flashing import (
     FlashStateMachine,
     FlashWriteMode,
     compare_rom_images,
-    expected_confirmation_token,
     is_point_of_no_return_state,
     provider_capabilities,
 )
-from tools.can_dashboard.flashing.engine import _ids_compatible
+from tools.can_dashboard.flashing.engine import _format_size, _ids_compatible
 from tools.can_dashboard.plugins.api import FlashProvider, FlashRegistry, TransportRegistry
 from tools.can_dashboard.qt_ui.theme import MONO_CSS, configure_form_layout
 from tools.can_dashboard.rom.checksums import (
@@ -62,18 +61,6 @@ _UNSET: Any = object()
 _VBAT_WARN_THRESHOLD_V = 11.8
 _VBAT_HARD_FLOOR_V = 10.5
 _HITACHI_CAL_END = 0x20000
-
-
-def _format_size(num_bytes: int) -> str:
-    """Format byte sizes cleanly for humans (e.g. '1.5 MB', '1.0 MB', '4 KB')."""
-    if num_bytes <= 0:
-        return "0 B"
-    if num_bytes >= 1024 * 1024 and (num_bytes % (1024 * 64) == 0):
-        mb = num_bytes / (1024 * 1024)
-        return f"{mb:.1f} MB" if abs(mb * 10 - round(mb * 10)) < 1e-6 else f"{mb:.2f} MB"
-    if num_bytes >= 1024 and (num_bytes % 1024 == 0):
-        return f"{num_bytes // 1024} KB"
-    return f"{num_bytes} B"
 
 
 class _FlashWorkerSignals(QObject):
@@ -280,7 +267,6 @@ class FlashDialog(QDialog):
         rom_definition_resolver: Callable[[bytes], RomDefinition | None] | None = None,
         live_bus_conflict_provider: Callable[[], str] | None = None,
         on_disconnect_live_bus: Callable[[], None] | None = None,
-        backup_dir: Path | str | None = None,
         on_flashing_active_changed: Callable[[bool], None] | None = None,
         on_rom_read: Callable[[bytes, Path | None], None] | None = None,
         get_dir: Callable[[str], str] | None = None,
@@ -299,7 +285,6 @@ class FlashDialog(QDialog):
         self._rom_definition_resolver = rom_definition_resolver
         self._live_bus_conflict_provider = live_bus_conflict_provider
         self._on_disconnect_live_bus = on_disconnect_live_bus
-        self._backup_dir = Path(backup_dir) if backup_dir is not None else None
         self._on_flashing_active_changed = on_flashing_active_changed
         self._on_rom_read = on_rom_read
         self._get_dir = get_dir
@@ -319,9 +304,6 @@ class FlashDialog(QDialog):
             except Exception:
                 self._rom_definition = None
 
-        self._last_backup_path: Path | None = None
-        self._last_backup_bytes: bytes | None = None
-        self._last_backup_definition: RomDefinition | None = None
         self._last_read_bytes: bytes | None = None
         self._last_read_path: Path | None = None
         self._last_identity: FlashEcuIdentity | None = None
@@ -655,10 +637,6 @@ class FlashDialog(QDialog):
         return self._operation_active or self._machine.is_active
 
     @property
-    def last_backup_path(self) -> Path | None:
-        return self._last_backup_path
-
-    @property
     def last_read_bytes(self) -> bytes | None:
         return self._last_read_bytes
 
@@ -687,8 +665,6 @@ class FlashDialog(QDialog):
             return
         short_name = {
             "hitachi.can_native": "Hitachi CAN",
-            "nisprog.sh705x": "nisprog K-Line",
-            "j2534.uds": "UDS CAN",
         }.get(prov.provider_id, prov.display_name)
         ch = self.channel_edit.text().strip()
         self.connection_summary_label.setText(f"{short_name} · {ch}" if ch else short_name)
@@ -765,30 +741,34 @@ class FlashDialog(QDialog):
         label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;{colors.get(level, '')}")
 
     def _can_recalculate_checksums(self) -> bool:
-        return (
-            bool(self._target_image)
-            and self._rom_definition is not None
-            and self._rom_definition.checksum_layout is not None
-        )
+        if not self._target_image:
+            return False
+        if self._rom_definition is not None and self._rom_definition.checksum_layout is not None:
+            return True
+        prov = self.selected_provider()
+        return prov is not None and callable(getattr(prov, "recalculate_image_checksums", None))
 
     def recalculate_target_checksums(self) -> tuple[bool, str, str]:
         """Recalculate checksums on the in-memory target image and refresh audit state."""
         if not self._can_recalculate_checksums():
             return False, self._last_checksum_text, ""
-        assert self._rom_definition is not None
         prov = self.selected_provider()
-        caps = provider_capabilities(prov) if prov is not None else None
+        prov_recalc = getattr(prov, "recalculate_image_checksums", None) if prov is not None else None
         try:
-            updated = recalculate_rom_definition_checksums(self._target_image, self._rom_definition)
-            if caps is not None and caps.protected_prefix_bytes == 0x8200:
-                try:
-                    from tools.hitachi_flasher import recalc_dual_sum16
-
-                    ba = bytearray(updated)
-                    recalc_dual_sum16(ba)
-                    updated = recalculate_rom_definition_checksums(bytes(ba), self._rom_definition)
-                except Exception:
-                    pass
+            if self._rom_definition is not None and self._rom_definition.checksum_layout is not None:
+                updated = recalculate_rom_definition_checksums(
+                    self._target_image, self._rom_definition
+                )
+                if callable(prov_recalc):
+                    try:
+                        updated = bytes(prov_recalc(updated))
+                        updated = recalculate_rom_definition_checksums(updated, self._rom_definition)
+                    except Exception:
+                        pass
+            elif callable(prov_recalc):
+                updated = bytes(prov_recalc(self._target_image))
+            else:
+                return False, self._last_checksum_text, ""
         except Exception as exc:
             self._append_log(f"Checksum recalculation failed: {exc}")
             return False, f"Error: {exc}", ""
@@ -796,7 +776,9 @@ class FlashDialog(QDialog):
         sha8 = hashlib.sha256(self._target_image).hexdigest()[:8].upper()
         self._refresh_target_display()
         self._run_local_image_audit()
-        self._append_log(f"Checksums recalculated in memory (SHA-256: {sha8}).")
+        self._append_log(
+            f"Checksums recalculated in memory (SHA-256: {sha8}; file on disk unchanged)."
+        )
         return self._last_checksum_valid, self._last_checksum_text, sha8
 
     def _on_recalculate_checksums_clicked(self) -> None:
@@ -869,6 +851,7 @@ class FlashDialog(QDialog):
         # 3. Checksums (hard constraint; ignores immutable low-ROM < protected_prefix_bytes)
         prot_end = max(0, int(caps.protected_prefix_bytes)) if caps is not None else 0
         cs_report: ChecksumReport | None = None
+        cs_from_provider_fallback = False
         cs_bool: bool | None = None
         cs_err = ""
         try:
@@ -880,6 +863,11 @@ class FlashDialog(QDialog):
                     cs_bool = vres
             elif self._rom_definition is not None and self._rom_definition.checksum_layout is not None:
                 cs_report = verify_rom_definition_checksums(img, self._rom_definition)
+            elif prov is not None and callable(getattr(prov, "verify_image_checksums", None)):
+                maybe_rep = prov.verify_image_checksums(img)  # type: ignore[attr-defined]
+                if isinstance(maybe_rep, ChecksumReport):
+                    cs_report = maybe_rep
+                    cs_from_provider_fallback = True
         except Exception as exc:
             cs_err = str(exc)
 
@@ -897,17 +885,25 @@ class FlashDialog(QDialog):
                 self._set_badge(self.check_checksum_badge, self._last_checksum_text, "bad")
             elif not writable_bad:
                 self._last_checksum_valid = True
-                self._last_checksum_text = f"Checksums: OK ({writable_total}/{writable_total})"
-                tip = (
-                    f"{cs_report.layout_key}: {writable_total} writable domain(s) valid"
-                    + (
-                        f"; ignored immutable low-ROM < 0x{prot_end:X}: "
-                        + ", ".join(f"{d.key}={d.stored:#x}/{d.calculated:#x}" for d in ignored_low)
-                        if ignored_low
-                        else ""
+                if cs_from_provider_fallback:
+                    self._last_checksum_text = "Checksums: dual-SUM16 OK (no def)"
+                    tip = (
+                        f"{cs_report.layout_key}: {writable_total} bootloader domain(s) valid; "
+                        "runtime32 checksums are unchecked without a matching ROM definition."
                     )
-                )
-                self._set_badge(self.check_checksum_badge, self._last_checksum_text, "normal", tip)
+                    self._set_badge(self.check_checksum_badge, self._last_checksum_text, "warn", tip)
+                else:
+                    self._last_checksum_text = f"Checksums: OK ({writable_total}/{writable_total})"
+                    tip = (
+                        f"{cs_report.layout_key}: {writable_total} writable domain(s) valid"
+                        + (
+                            f"; ignored immutable low-ROM < 0x{prot_end:X}: "
+                            + ", ".join(f"{d.key}={d.stored:#x}/{d.calculated:#x}" for d in ignored_low)
+                            if ignored_low
+                            else ""
+                        )
+                    )
+                    self._set_badge(self.check_checksum_badge, self._last_checksum_text, "normal", tip)
             else:
                 self._last_checksum_valid = False
                 bad_keys = ", ".join(d.key for d in writable_bad)
@@ -925,12 +921,12 @@ class FlashDialog(QDialog):
             self._last_checksum_text = "Checksums: invalid"
             self._set_badge(self.check_checksum_badge, self._last_checksum_text, "bad")
         else:
-            self._last_checksum_valid = True
+            self._last_checksum_valid = False
             self._last_checksum_text = "Checksums: no definition"
             self._set_badge(
                 self.check_checksum_badge,
                 self._last_checksum_text,
-                "warn",
+                "bad",
                 "No checksum definition matched this ROM image.",
             )
 
@@ -1083,24 +1079,21 @@ class FlashDialog(QDialog):
         self._run_local_image_audit()
         self._sync_controls()
 
-    def current_policy(
-        self,
-        *,
-        dry_run: bool = False,
-        require_readback_backup: bool = False,
-        require_rom_id_match: bool = False,
-    ) -> FlashPolicy:
+    def current_policy(self, *, dry_run: bool = False) -> FlashPolicy:
+        prov = self.selected_provider()
+        caps = provider_capabilities(prov) if prov is not None else None
         return FlashPolicy(
             read_only=False,
             dry_run=bool(dry_run),
             allow_unqualified_write=False,
             require_checksum=True,
-            require_rom_id_match=bool(require_rom_id_match),
+            require_rom_id_match=False,
             require_size_match=True,
-            require_readback_backup=bool(require_readback_backup),
-            verify_after_write=True,
+            require_readback_backup=False,
+            verify_after_write=not bool(caps and caps.self_verifying_write),
+            require_confirmation_token=False,
             min_battery_voltage=_VBAT_HARD_FLOOR_V,
-            backup_dir=self._backup_dir,
+            backup_dir=None,
         )
 
     def _safe_resolve_definition(self, data: bytes) -> RomDefinition | None:
@@ -1279,16 +1272,7 @@ class FlashDialog(QDialog):
             raise RuntimeError(f"Transport plugin {tid!r} is not registered.")
         ch = self.channel_edit.text().strip() if channel is None else channel.strip()
         can_bitrate = self._default_bitrate if self._default_bitrate >= 50_000 else 500_000
-        if tid == "serial-kline":
-            cfg = TransportConfig(
-                provider_id=tid,
-                channel=ch,
-                interface="kline",
-                protocol="kline",
-                bitrate=10_400,
-                listen_only=False,
-            )
-        elif tid == "j2534":
+        if tid == "j2534":
             cfg = TransportConfig(
                 provider_id=tid,
                 channel=ch,
@@ -1335,6 +1319,19 @@ class FlashDialog(QDialog):
         )
         if report.identical:
             return
+        prov = self.selected_provider()
+        prot_end = provider_capabilities(prov).protected_prefix_bytes if prov is not None else 0
+        if (
+            prot_end > 0
+            and report.ecu_size == report.image_size
+            and report.diff_regions
+            and all((r.offset + r.length) <= prot_end for r in report.diff_regions)
+            and not report.diff_regions_truncated
+        ):
+            self._append_log(
+                f"Writable flash [0x{prot_end:X}..end] is identical "
+                f"(only immutable low-ROM < 0x{prot_end:X} differs)."
+            )
         self._append_log(
             f"Differing bytes: {report.differing_bytes} across blocks: "
             + ", ".join(str(b) for b in report.differing_blocks)
@@ -1439,25 +1436,9 @@ class FlashDialog(QDialog):
                 self._last_read_path = outcome.backup_path
                 self._reference_image = outcome.rom_bytes
             if outcome.operation == "compare" and outcome.compare_report is not None:
+                if outcome.ok and outcome.rom_bytes is not None:
+                    self._reference_image = outcome.rom_bytes
                 self._log_compare_report(outcome.compare_report)
-            if outcome.operation == "write" and outcome.backup_path is not None:
-                try:
-                    b_bytes = outcome.backup_path.read_bytes()
-                except OSError as exc:
-                    self._last_backup_path = outcome.backup_path
-                    self._last_backup_bytes = None
-                    self._last_backup_definition = None
-                    self._append_log(
-                        f"Warning: backup saved at {outcome.backup_path} but unreadable: {exc}"
-                    )
-                else:
-                    self._last_backup_path = outcome.backup_path
-                    self._last_backup_bytes = b_bytes
-                    self._last_backup_definition = (
-                        self._safe_resolve_definition(b_bytes)
-                        if self._rom_definition_resolver is not None
-                        else self._rom_definition
-                    )
             if not outcome.ok and outcome.error:
                 self._append_log(f"{outcome.operation.upper()} failed: {outcome.error}")
                 if outcome.ecu_corrupted_possible:
@@ -1564,42 +1545,63 @@ class FlashDialog(QDialog):
         write_mode_options: list[tuple[str, str]] | None = None
         write_mode_note = ""
         if operation == "write":
+            prov = self.selected_provider()
+            caps = provider_capabilities(prov) if prov is not None else None
+            is_hitachi_protected = bool(
+                caps is not None and caps.protected_prefix_bytes == 0x8200
+            )
+            full_label = "Full flash (0x8200..end)" if is_hitachi_protected else "Full flash"
             ref = self._best_reference_for_target()
-            if ref is not None:
-                cmp = compare_rom_images(ref, payload, block_size=0x1000)
+            if ref is not None and caps is not None and caps.supports_block_write:
+                cmp = compare_rom_images(ref, payload, block_size=caps.block_size or 0x1000)
                 if cmp.identical:
                     write_mode_options = [
-                        ("Full flash (0x8200..end)", "full"),
-                        ("Calibrations only (0x8200..0x1FFFF)", "block_ref"),
+                        (full_label, "full"),
+                        (
+                            "Calibrations only (0x8200..0x1FFFF)"
+                            if is_hitachi_protected
+                            else "Changed blocks only",
+                            "block_ref",
+                        ),
                     ]
                     write_mode_note = "Image is byte-identical to baseline ROM."
-                else:
+                elif is_hitachi_protected:
                     code_changed = any(
                         (r.offset + r.length) > _HITACHI_CAL_END for r in cmp.diff_regions
                     )
                     if not code_changed and not self._last_rom_id_warning:
                         write_mode_options = [
                             ("Calibrations only (0x8200..0x1FFFF, fast)", "block_ref"),
-                            ("Full flash (0x8200..end)", "full"),
+                            (full_label, "full"),
                         ]
                         write_mode_note = (
                             f"{cmp.differing_bytes} B changed in calibration area (0x8200..0x1FFFF)."
                         )
                     else:
                         write_mode_options = [
-                            ("Full flash (0x8200..end)", "full"),
+                            (full_label, "full"),
                         ]
                         write_mode_note = (
                             f"{cmp.differing_bytes} B changed, including code >= 0x20000 "
                             "(full flash required)."
                         )
+                else:
+                    write_mode_options = [
+                        (f"Changed blocks only ({len(cmp.differing_blocks)} block(s))", "block_ref"),
+                        (full_label, "full"),
+                    ]
+                    write_mode_note = (
+                        f"{cmp.differing_bytes} B changed across {len(cmp.differing_blocks)} block(s)."
+                    )
             else:
                 write_mode_options = [
-                    ("Full flash (0x8200..end)", "full"),
+                    (full_label, "full"),
                 ]
                 write_mode_note = (
                     "Writes full flash (0x8200..end). Open via ROM Editor or Read ROM first "
                     "to enable fast calibration-only diff write."
+                    if is_hitachi_protected
+                    else "Writes full flash image."
                 )
 
         return FlashConfirmDialog(
@@ -1767,15 +1769,12 @@ class FlashDialog(QDialog):
         eff_policy = policy if policy is not None else self.current_policy()
         cs_verifier = self._checksum_verifier
         tid, channel = self._snapshot_transport_selection()
-        img_sha = hashlib.sha256(payload).hexdigest() if payload else ""
 
         def _work() -> FlashSessionOutcome:
             conn = None
             owns = False
             try:
                 conn, owns = self._open_connection(prov, transport_id=tid, channel=channel)
-                ident = prov.identify_ecu(conn)
-                token = expected_confirmation_token(ident.display_id, img_sha, operation="write")
                 return self._machine.write_rom(
                     prov,
                     conn,
@@ -1783,10 +1782,10 @@ class FlashDialog(QDialog):
                     rom_definition=defn,
                     policy=eff_policy,
                     confirmed=True,
-                    confirm_token=token,
+                    confirm_token="",
                     mode=mode,
                     checksum_verifier=cs_verifier,
-                    ecu_identity=ident,
+                    ecu_identity=None,
                     reference_image=reference_image,
                     on_progress=self._on_progress_threadsafe,
                 )
@@ -1848,13 +1847,10 @@ class FlashDialog(QDialog):
             elif self._rom_definition_resolver is not None:
                 defn = self._safe_resolve_definition(payload)
             else:
-                defn = self._last_backup_definition or self._rom_definition
+                defn = self._rom_definition
         elif self._target_image:
             payload = self._target_image
             defn = self._rom_definition if rom_definition is _UNSET else rom_definition
-        elif self._last_backup_bytes is not None:
-            payload = self._last_backup_bytes
-            defn = self._last_backup_definition if rom_definition is _UNSET else rom_definition
         else:
             msg = "RECOVERY blocked: no ROM image selected."
             self._last_start_error = msg
@@ -1864,17 +1860,12 @@ class FlashDialog(QDialog):
         eff_policy = policy if policy is not None else self.current_policy()
         cs_verifier = self._checksum_verifier
         tid, channel = self._snapshot_transport_selection()
-        img_sha = hashlib.sha256(payload).hexdigest()
 
         def _work() -> FlashSessionOutcome:
             conn = None
             owns = False
             try:
                 conn, owns = self._open_connection(prov, transport_id=tid, channel=channel)
-                ident = prov.identify_ecu(conn)
-                token = expected_confirmation_token(
-                    ident.display_id, img_sha, operation="recovery"
-                )
                 return self._machine.recover_ecu(
                     prov,
                     conn,
@@ -1882,9 +1873,9 @@ class FlashDialog(QDialog):
                     rom_definition=defn,
                     policy=eff_policy,
                     confirmed=True,
-                    confirm_token=token,
+                    confirm_token="",
                     checksum_verifier=cs_verifier,
-                    ecu_identity=ident,
+                    ecu_identity=None,
                     on_progress=self._on_progress_threadsafe,
                 )
             except Exception as exc:
@@ -1949,14 +1940,18 @@ class FlashDialog(QDialog):
                 self._current_state = "complete"
                 self.state_label.setText("State: COMPLETE")
                 v_str = (
-                    f", VBAT={ident.battery_voltage:.2f} V"
+                    f", VBAT {ident.battery_voltage:.2f} V"
                     if ident.battery_voltage is not None
                     else ""
                 )
                 size_str = f", {_format_size(ident.rom_size)}" if ident.rom_size > 0 else ""
                 boot_str = " [LOW-ROM BOOTLOADER]" if ident.in_bootloader else ""
-                extras = ", ".join(f"{k}={v}" for k, v in (ident.extra or {}).items())
-                ext_str = f" ({extras})" if extras else ""
+                visible_extras = [
+                    f"{k}={v}"
+                    for k, v in (ident.extra or {}).items()
+                    if k in ("cal_id", "hw_id") and v
+                ]
+                ext_str = f" · {', '.join(visible_extras)}" if visible_extras else ""
                 self._append_log(
                     f"ECU identified: {ident.display_id} ({ident.mcu or '?'}{size_str}{v_str}){boot_str}{ext_str}"
                 )
@@ -2052,8 +2047,8 @@ class FlashDialog(QDialog):
         self._pending_result = None
         self._pending_done = False
         self._op_started_at = time.monotonic()
-        self._current_state = "backup"
-        self.state_label.setText("State: EEPROM")
+        self._current_state = "reading"
+        self.state_label.setText("State: READING EEPROM")
         self.progress_bar.setFormat("%p%")
         self.progress_bar.setValue(0)
         if self._on_flashing_active_changed is not None:
@@ -2073,7 +2068,7 @@ class FlashDialog(QDialog):
                     read_eeprom_fn(
                         conn,
                         on_progress=lambda d, t: self._on_progress_threadsafe(
-                            FlashProgress(state="backup", bytes_done=d, bytes_total=t)
+                            FlashProgress(state="reading", bytes_done=d, bytes_total=t)
                         ),
                     )
                 )
@@ -2180,18 +2175,14 @@ class FlashDialog(QDialog):
             self.start_write(confirmed=True, mode="full", reference_image=None)
 
     def _on_recover_clicked(self) -> None:
-        if not self._target_image and self._last_backup_bytes is None:
+        if not self._target_image:
             self._on_browse_image()
             if not self._target_image:
                 return
-        payload = self._target_image or (self._last_backup_bytes or b"")
-        label = self._target_label or (
-            str(self._last_backup_path) if self._last_backup_path else ""
-        )
-        confirm_dlg = self.build_confirm_dialog("recovery", image=payload, label=label)
+        confirm_dlg = self.build_confirm_dialog("recovery")
         if confirm_dlg.exec() != QDialog.DialogCode.Accepted:
             return
-        self.start_recovery(backup_image=payload, confirmed=True)
+        self.start_recovery(backup_image=self._target_image, confirmed=True)
 
     def _on_open_readback_clicked(self) -> None:
         if self._on_rom_read is not None and self._last_read_bytes is not None:

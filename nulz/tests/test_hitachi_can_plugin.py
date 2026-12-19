@@ -103,9 +103,12 @@ def test_builtin_plugin_host_registers_hitachi_can_flasher() -> None:
     assert caps.supports_write is True
     assert caps.supports_block_write is True
     assert caps.supports_recovery is True
-    # Bench-qualified on 23710-1ME3B (SH7059); FlashStateMachine still defaults to read-only policy.
+    # Bench-qualified on 23710-1ME3B (SH7059); self-verifying write via low-ROM 31 82.
     assert caps.write_hardware_qualified is True
-    assert caps.read_only_default is True
+    assert caps.read_only_default is False
+    assert caps.self_verifying_write is True
+    assert host.flash_providers.get("nisprog.sh705x") is None
+    assert host.flash_providers.get("j2534.uds") is None
 
 
 def test_flash_state_machine_read_verify_compare_and_cal_block_write(tmp_path: Path) -> None:
@@ -548,3 +551,87 @@ def test_supplied_reference_image_enables_fast_cal_only_write_without_readback()
     assert "cal_only" in out.detail
     assert read_calls["n"] == 0, "should not run full ECU readback when reference_image is supplied"
     assert bytes(sim.flash) == cal_bytes
+
+
+def test_verify_rom_ignores_immutable_low_rom_and_detects_writable_mismatch() -> None:
+    """verify_rom() must pass when only immutable low-ROM (<0x8200) differs and fail on >=0x8200 mismatch."""
+    stock = build_synthetic_rom(rom_size=0x180000, key32=0x04C9BD9F, part_tag=b"11ME3B00000")
+    sim = HitachiEcuSimulator(stock, part_number=b"11ME3B00000")
+    conn = _SimulatorDashboardConnection(sim)
+    conn.open()
+    provider = _fast_provider(mcu="auto", qualified=True)
+
+    # 1) Difference solely in low-ROM (<0x8200, e.g. post-reflash 0x8080 flag) -> PASS.
+    low_diff = bytearray(stock)
+    low_diff[0x8080:0x8100] = b"\x00" * 0x80
+    res_ok = provider.verify_rom(conn, bytes(low_diff))
+    assert res_ok.ok is True, res_ok.detail
+    assert "0x8200" in res_ok.detail
+
+    # 2) Difference in writable area (>=0x8200) -> FAIL.
+    writable_diff = bytearray(stock)
+    writable_diff[0x8500] ^= 0xFF
+    res_bad = provider.verify_rom(conn, bytes(writable_diff))
+    assert res_bad.ok is False
+    assert "mismatch" in res_bad.detail.lower()
+
+
+def test_provider_dual_sum16_fallback_and_single_identify_write_without_token() -> None:
+    """Hitachi provider validates/recalculates dual-SUM16 without RomDefinition and supports tokenless confirmed write."""
+    stock = build_synthetic_rom(rom_size=0x180000, key32=0x04C9BD9F, part_tag=b"11ME3B00000")
+    cal_bad = bytearray(stock)
+    cal_bad[0x8500] ^= 0x55
+    sim = HitachiEcuSimulator(stock, part_number=b"11ME3B00000", battery_voltage_v=12.4)
+    conn = _SimulatorDashboardConnection(sim)
+    conn.open()
+    provider = _fast_provider(mcu="auto", qualified=True)
+
+    id_calls = {"n": 0}
+    orig_id = provider.identify_ecu
+
+    def _counting_id(c):
+        id_calls["n"] += 1
+        return orig_id(c)
+
+    provider.identify_ecu = _counting_id  # type: ignore[method-assign]
+
+    policy = FlashPolicy(
+        read_only=False,
+        dry_run=False,
+        require_checksum=True,
+        require_rom_id_match=False,
+        require_size_match=True,
+        require_readback_backup=False,
+        verify_after_write=False,
+        require_confirmation_token=False,
+    )
+    fsm = FlashStateMachine()
+
+    # 1) Unconfirmed write is still blocked even when require_confirmation_token=False.
+    unconf = fsm.write_rom(provider, conn, stock, policy=policy, confirmed=False)
+    assert unconf.ok is False
+
+    # 2) Broken dual-SUM16 without RomDefinition is blocked by provider fallback verifier.
+    bad_out = fsm.write_rom(
+        provider, conn, bytes(cal_bad), policy=policy, confirmed=True, mode="block", reference_image=stock
+    )
+    assert bad_out.ok is False
+    assert bad_out.preflight is not None
+    assert any(c.code == "checksum_valid" and not c.passed for c in bad_out.preflight.checks)
+
+    # 3) Recalculate via provider helper -> passes preflight & writes with exactly ONE identify_ecu call!
+    cal_fixed = provider.recalculate_image_checksums(bytes(cal_bad))
+    id_calls["n"] = 0
+    read_states: list[str] = []
+    ok_read = fsm.read_rom(provider, conn, on_progress=lambda p: read_states.append(p.state))
+    assert ok_read.ok is True
+    assert "reading" in read_states
+    assert "backup" not in read_states
+
+    id_calls["n"] = 0
+    ok_out = fsm.write_rom(
+        provider, conn, cal_fixed, policy=policy, confirmed=True, mode="block", reference_image=stock
+    )
+    assert ok_out.ok is True, ok_out.error or ok_out.detail
+    assert id_calls["n"] == 1
+    assert bytes(sim.flash) == cal_fixed

@@ -19,13 +19,14 @@ from tools.can_dashboard.plugins.api import (
     FlashResult,
     PluginManifest,
 )
-from tools.can_dashboard.plugins.flashers.nisprog import (
+from tools.can_dashboard.plugins.flashers.sh705x_geometry import (
     SH7058_ERASE_BLOCKS,
     SH7058_ROM_SIZE,
     SH7059_ERASE_BLOCKS,
     SH7059_ROM_SIZE,
     SH705X_BLOCK_SIZE,
 )
+from tools.can_dashboard.rom.checksums import ChecksumDomainStatus, ChecksumReport
 from tools.can_dashboard.plugins.host import PluginContext
 from tools.can_dashboard.protocols.base import (
     IsoTpRequestClient,
@@ -38,6 +39,8 @@ from tools.can_dashboard.transport.base import (
 )
 from tools.can_dashboard.transport.isotp import IsoTpError, IsoTpTimeoutError
 from tools.hitachi_flasher import (
+    CAL_START,
+    CODE_START,
     DEFAULT_RX_ID,
     DEFAULT_TX_ID,
     FlashCancelledError,
@@ -52,6 +55,8 @@ from tools.hitachi_flasher import (
     TransportDisconnectedError,
     TransportError as HitachiTransportError,
     TransportTimeoutError as HitachiTimeoutError,
+    recalc_dual_sum16,
+    verify_dual_sum16,
 )
 
 HITACHI_CAN_PLUGIN_ID = "hitachi_can_flash"
@@ -163,12 +168,13 @@ class HitachiCanFlashProvider:
             supports_block_write=True,
             supports_recovery=True,
             write_hardware_qualified=bool(self.config.hardware_qualified),
-            read_only_default=True,
+            read_only_default=False,
             supported_transports=("python-can", "j2534"),
             expected_rom_sizes=expected_sizes,
             block_size=block_size,
             erase_blocks=erase_blocks,
-            protected_prefix_bytes=0x8200,
+            protected_prefix_bytes=CAL_START,
+            self_verifying_write=True,
             notes=(
                 "Native Hitachi CAN protocol (10 FB / 0x23 read, 10 85 / 34 81-82 write & low-ROM recovery)."
                 if self.config.hardware_qualified
@@ -301,6 +307,38 @@ class HitachiCanFlashProvider:
         flasher = self._build_flasher(connection)
         return flasher.read_eeprom(on_progress=self._wrap_progress(on_progress))
 
+    def verify_image_checksums(self, image: bytes | bytearray) -> ChecksumReport | None:
+        """Verify Hitachi bootloader dual-SUM16 checksums (0x8200 / 0x20000) without a RomDefinition."""
+        raw = bytes(image)
+        if len(raw) <= CODE_START + 2 or len(raw) % 2 != 0:
+            return None
+        rep = verify_dual_sum16(raw)
+        return ChecksumReport(
+            layout_key="hitachi_dual_sum16",
+            domains=(
+                ChecksumDomainStatus(
+                    key="sum16_a",
+                    kind="sum16",
+                    field=CAL_START,
+                    stored=rep.cal_stored,
+                    calculated=rep.cal_calculated,
+                ),
+                ChecksumDomainStatus(
+                    key="sum16_b",
+                    kind="sum16",
+                    field=CODE_START,
+                    stored=rep.code_stored,
+                    calculated=rep.code_calculated,
+                ),
+            ),
+        )
+
+    def recalculate_image_checksums(self, image: bytes | bytearray) -> bytes:
+        """Recalculate Hitachi bootloader dual-SUM16 checksums (0x8200 / 0x20000) in memory."""
+        ba = bytearray(image)
+        recalc_dual_sum16(ba)
+        return bytes(ba)
+
     def verify_rom(
         self,
         connection: Any,
@@ -313,15 +351,31 @@ class HitachiCanFlashProvider:
                 ok=False,
                 detail="Hitachi CAN ROM verify rejected: image is empty.",
             )
+        img = bytes(image)
         ecu_bytes = self.read_rom(connection, on_progress=on_progress)
         ecu_sha = hashlib.sha256(ecu_bytes).hexdigest()
-        img_sha = hashlib.sha256(image).hexdigest()
-        if ecu_bytes == bytes(image):
+        img_sha = hashlib.sha256(img).hexdigest()
+        if ecu_bytes == img:
             return FlashResult(
                 ok=True,
                 bytes_transferred=len(ecu_bytes),
                 sha256=ecu_sha,
-                detail=f"Hitachi CAN ROM verified (sha256={ecu_sha[:12]}).",
+                detail=f"Hitachi CAN ROM verified (SHA-256: {ecu_sha[:12]}).",
+            )
+        if (
+            len(ecu_bytes) == len(img)
+            and len(img) > CAL_START
+            and ecu_bytes[CAL_START:] == img[CAL_START:]
+        ):
+            writable_sha = hashlib.sha256(ecu_bytes[CAL_START:]).hexdigest()
+            return FlashResult(
+                ok=True,
+                bytes_transferred=len(ecu_bytes),
+                sha256=ecu_sha,
+                detail=(
+                    f"Hitachi CAN writable flash [0x{CAL_START:X}..end] verified "
+                    f"(SHA-256: {writable_sha[:12]}; immutable low-ROM < 0x{CAL_START:X} differs)."
+                ),
             )
         return FlashResult(
             ok=False,

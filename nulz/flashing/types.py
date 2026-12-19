@@ -13,6 +13,7 @@ FlashOperation = Literal["read", "verify", "compare", "write", "recovery"]
 FlashState = Literal[
     "idle",
     "preflight",
+    "reading",
     "backup",
     "erasing",
     "writing",
@@ -25,7 +26,7 @@ FlashState = Literal[
 FlashWriteMode = Literal["block", "full"]
 
 _ACTIVE_STATES: frozenset[str] = frozenset(
-    {"preflight", "backup", "erasing", "writing", "verifying", "recovering"}
+    {"preflight", "reading", "backup", "erasing", "writing", "verifying", "recovering"}
 )
 _POINT_OF_NO_RETURN_STATES: frozenset[str] = frozenset(
     {"erasing", "writing", "recovering"}
@@ -57,6 +58,7 @@ class FlashCapabilities:
     block_size: int = 0x10000
     erase_blocks: tuple[tuple[int, int], ...] = ()
     protected_prefix_bytes: int = 0
+    self_verifying_write: bool = False
     notes: str = ""
 
 
@@ -172,6 +174,7 @@ class FlashPolicy:
     require_size_match: bool = True
     require_readback_backup: bool = True
     verify_after_write: bool = True
+    require_confirmation_token: bool = True
     min_battery_voltage: float = 11.8
     max_battery_voltage: float = 15.5
     backup_dir: Path | None = None

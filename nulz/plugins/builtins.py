@@ -110,8 +110,6 @@ def create_plugin_host(
         host.register_builtin(DbcCanPlugin())
     if include_flashers:
         host.register_builtin(HitachiCanFlashPlugin())
-        host.register_builtin(NisprogFlashPlugin())
-        host.register_builtin(UdsFlashPlugin())
     host.load_core(
         include_entry_points=include_entry_points,
         plugin_dirs=plugin_dirs,

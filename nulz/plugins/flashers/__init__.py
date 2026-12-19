@@ -7,17 +7,19 @@ from tools.can_dashboard.plugins.flashers.hitachi_can import (
     HitachiCanFlashProvider,
     HitachiCanPluginConfig,
 )
+from tools.can_dashboard.plugins.flashers.sh705x_geometry import (
+    SH7058_ERASE_BLOCKS,
+    SH7058_ROM_SIZE,
+    SH7059_ERASE_BLOCKS,
+    SH7059_ROM_SIZE,
+    SH705X_BLOCK_SIZE,
+)
 from tools.can_dashboard.plugins.flashers.nisprog import (
     NISPROG_PLUGIN_ID,
     NISPROG_PROVIDER_ID,
     NisprogConfig,
     NisprogFlashPlugin,
     NisprogFlashProvider,
-    SH7058_ERASE_BLOCKS,
-    SH7058_ROM_SIZE,
-    SH7059_ERASE_BLOCKS,
-    SH7059_ROM_SIZE,
-    SH705X_BLOCK_SIZE,
     boot_crc16_reflected,
     npkern_cks_add8,
     npkern_crc16_baad,

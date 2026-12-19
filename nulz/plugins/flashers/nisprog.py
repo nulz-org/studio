@@ -31,58 +31,19 @@ from tools.can_dashboard.plugins.api import (
     FlashResult,
     PluginManifest,
 )
+from tools.can_dashboard.plugins.flashers.sh705x_geometry import (
+    SH7058_ERASE_BLOCKS,
+    SH7058_ROM_SIZE,
+    SH7059_ERASE_BLOCKS,
+    SH7059_ROM_SIZE,
+    SH705X_BLOCK_SIZE,
+)
 from tools.can_dashboard.plugins.host import PluginContext
 from tools.can_dashboard.protocols.base import IsoTpRequestClient, ProtocolError
 from tools.can_dashboard.transport.base import TransportConnection
 
 NISPROG_PLUGIN_ID = "nisprog_flash"
 NISPROG_PROVIDER_ID = "nisprog.sh705x"
-
-SH7058_ROM_SIZE = 0x100000  # 1 MiB (16 non-uniform hardware erase blocks EB0..EB15)
-SH7059_ROM_SIZE = 0x180000  # 1.5 MiB (16 non-uniform hardware erase blocks EB0..EB15)
-SH705X_BLOCK_SIZE = 0x10000
-
-# Exact Renesas SH7058 / SH7059 hardware erase-block boundaries from npkern pl_flash_705x_180nm.c:
-# EB0..EB7: 8 x 4 KiB (0x00000..0x07FFF, primary bootloader)
-# EB8:      96 KiB    (0x08000..0x1FFFF)
-# SH7058 EB9..EB15: 7 x 128 KiB (0x20000..0xFFFFF)
-# SH7059 EB9..EB11: 3 x 128 KiB (0x20000..0x7FFFF), EB12..EB15: 4 x 256 KiB (0x80000..0x17FFFF)
-SH7058_ERASE_BLOCKS: tuple[tuple[int, int], ...] = (
-    (0x000000, 0x001000),
-    (0x001000, 0x002000),
-    (0x002000, 0x003000),
-    (0x003000, 0x004000),
-    (0x004000, 0x005000),
-    (0x005000, 0x006000),
-    (0x006000, 0x007000),
-    (0x007000, 0x008000),
-    (0x008000, 0x020000),
-    (0x020000, 0x040000),
-    (0x040000, 0x060000),
-    (0x060000, 0x080000),
-    (0x080000, 0x0A0000),
-    (0x0A0000, 0x0C0000),
-    (0x0C0000, 0x0E0000),
-    (0x0E0000, 0x100000),
-)
-SH7059_ERASE_BLOCKS: tuple[tuple[int, int], ...] = (
-    (0x000000, 0x001000),
-    (0x001000, 0x002000),
-    (0x002000, 0x003000),
-    (0x003000, 0x004000),
-    (0x004000, 0x005000),
-    (0x005000, 0x006000),
-    (0x006000, 0x007000),
-    (0x007000, 0x008000),
-    (0x008000, 0x020000),
-    (0x020000, 0x040000),
-    (0x040000, 0x060000),
-    (0x060000, 0x080000),
-    (0x080000, 0x0C0000),
-    (0x0C0000, 0x100000),
-    (0x100000, 0x140000),
-    (0x140000, 0x180000),
-)
 
 _CAN_ISOTP_MAX_READ_PAYLOAD = 4094  # 4095 - 1 byte (0x63)
 _KLINE_MAX_READ_PAYLOAD = 254  # 255 - 1 byte (0x63)

@@ -3600,11 +3600,6 @@ class DashboardMainWindow(QMainWindow):
                 reuse_existing=False,
             )
 
-        default_backup_dir = (
-            (Path(self.controller.settings_path).parent / "flash_backups")
-            if self.controller.settings_path is not None
-            else (self._plugins_dir.parent / "flash_backups")
-        )
         dlg = FlashDialog(
             self.plugin_host.flash_providers,
             checksum_registry=self.plugin_host.checksums,
@@ -3623,7 +3618,6 @@ class DashboardMainWindow(QMainWindow):
             rom_definition_resolver=_resolve_rom_def,
             live_bus_conflict_provider=self._flash_bus_conflict_reason,
             on_disconnect_live_bus=self._disconnect_live_bus_for_flashing,
-            backup_dir=default_backup_dir,
             on_flashing_active_changed=self._set_flashing_active,
             on_rom_read=_on_rom_read,
             get_dir=self.dialog_dir,

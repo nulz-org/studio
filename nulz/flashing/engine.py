@@ -50,6 +50,18 @@ def _sha256_hex(data: bytes | bytearray) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _format_size(num_bytes: int) -> str:
+    """Format byte sizes cleanly for humans (e.g. '1.5 MB', '1.0 MB', '4 KB')."""
+    if num_bytes <= 0:
+        return "0 B"
+    if num_bytes >= 1024 * 1024 and (num_bytes % (1024 * 64) == 0):
+        mb = num_bytes / (1024 * 1024)
+        return f"{mb:.1f} MB" if abs(mb * 10 - round(mb * 10)) < 1e-6 else f"{mb:.2f} MB"
+    if num_bytes >= 1024 and (num_bytes % 1024 == 0):
+        return f"{num_bytes // 1024} KB"
+    return f"{num_bytes} B"
+
+
 def provider_capabilities(provider: Any) -> FlashCapabilities:
     """Query optional ``provider.capabilities()`` or ``provider.capabilities`` with fail-closed defaults."""
     cap_attr = getattr(provider, "capabilities", None)
@@ -734,7 +746,7 @@ class FlashStateMachine:
                     code="image_non_empty",
                     passed=True,
                     blocking=True,
-                    detail=f"Image loaded ({len(img)} bytes, sha256={img_sha[:12]}).",
+                    detail=f"Image loaded ({_format_size(len(img))}, SHA-256: {img_sha[:12]}).",
                 )
             )
         else:
@@ -883,7 +895,7 @@ class FlashStateMachine:
                 )
             )
         elif ident is not None:
-            size_str = f", {ident.rom_size / (1024 * 1024):.2f} MiB" if ident.rom_size > 0 else ""
+            size_str = f", {_format_size(ident.rom_size)}" if ident.rom_size > 0 else ""
             v_str = f", VBAT {ident.battery_voltage:.2f} V" if ident.battery_voltage is not None else ""
             mode_str = " [LOW-ROM BOOTLOADER]" if ident.in_bootloader else ""
             checks.append(
@@ -939,7 +951,7 @@ class FlashStateMachine:
                     code="image_size_match",
                     passed=True,
                     blocking=True,
-                    detail=f"Image size ({len(img)} bytes) matches target constraints.",
+                    detail=f"Image size ({_format_size(len(img))}) matches target constraints.",
                 )
             )
 
@@ -1190,17 +1202,80 @@ class FlashStateMachine:
                                 )
                             )
             else:
-                checks.append(
-                    FlashPreflightCheck(
-                        code="checksum_valid",
-                        passed=False,
-                        blocking=True,
-                        detail=(
-                            "Checksum verification required, but neither RomDefinition nor "
-                            "checksum_verifier was supplied (fail-closed)."
-                        ),
+                prov_cs_fn = getattr(provider, "verify_image_checksums", None)
+                prov_cs_report: ChecksumReport | None = None
+                prov_cs_err = ""
+                if callable(prov_cs_fn):
+                    try:
+                        maybe_rep = prov_cs_fn(img)
+                        if isinstance(maybe_rep, ChecksumReport):
+                            prov_cs_report = maybe_rep
+                    except Exception as exc:
+                        prov_cs_err = str(exc)
+                if prov_cs_err:
+                    checks.append(
+                        FlashPreflightCheck(
+                            code="checksum_valid",
+                            passed=False,
+                            blocking=True,
+                            detail=f"Provider checksum verification failed: {prov_cs_err}",
+                        )
                     )
-                )
+                elif prov_cs_report is not None and prov_cs_report.domains:
+                    checksum_report = prov_cs_report
+                    prot_end = max(0, int(caps.protected_prefix_bytes))
+                    writable_mismatches = [
+                        d for d in prov_cs_report.mismatches if d.field >= prot_end
+                    ]
+                    writable_total = sum(1 for d in prov_cs_report.domains if d.field >= prot_end)
+                    if writable_total <= 0:
+                        checks.append(
+                            FlashPreflightCheck(
+                                code="checksum_valid",
+                                passed=False,
+                                blocking=True,
+                                detail=(
+                                    f"Checksum report ({prov_cs_report.layout_key}) verified 0 writable domains (fail-closed)."
+                                ),
+                            )
+                        )
+                    elif not writable_mismatches:
+                        checks.append(
+                            FlashPreflightCheck(
+                                code="checksum_valid",
+                                passed=True,
+                                blocking=True,
+                                detail=(
+                                    f"Checksums valid ({prov_cs_report.layout_key}, "
+                                    f"{writable_total} writable domain(s))."
+                                ),
+                            )
+                        )
+                    else:
+                        bad = ", ".join(
+                            f"{d.key}={d.stored:#x}/{d.calculated:#x}"
+                            for d in writable_mismatches
+                        )
+                        checks.append(
+                            FlashPreflightCheck(
+                                code="checksum_valid",
+                                passed=False,
+                                blocking=True,
+                                detail=f"Invalid ROM checksums: {bad}",
+                            )
+                        )
+                else:
+                    checks.append(
+                        FlashPreflightCheck(
+                            code="checksum_valid",
+                            passed=False,
+                            blocking=True,
+                            detail=(
+                                "Checksum verification required, but neither RomDefinition nor "
+                                "checksum_verifier was supplied (fail-closed)."
+                            ),
+                        )
+                    )
 
         # 9. Battery voltage check (blocking when readable & out of range or probe error on live write)
         vbatt, vbatt_err = _probe_battery_voltage(provider, connection, ident)
@@ -1265,21 +1340,30 @@ class FlashStateMachine:
                     )
                 )
 
-        # 11. Explicit operator confirmation & confirmation token
+        # 11. Explicit operator confirmation & optional confirmation token
         token_ecu = ident.display_id if ident is not None else (image_rom_id or "ECU")
         exp_token = expected_confirmation_token(token_ecu, img_sha, operation=operation)
         if real_write:
-            token_ok = bool(confirmed) and ((confirm_token or "").strip().upper() == exp_token)
+            if eff_policy.require_confirmation_token:
+                token_ok = bool(confirmed) and ((confirm_token or "").strip().upper() == exp_token)
+                confirm_detail = (
+                    f"Explicit operator confirmation verified ({exp_token})."
+                    if token_ok
+                    else f"Explicit operator confirmation required: set confirmed=True and token {exp_token!r}."
+                )
+            else:
+                token_ok = bool(confirmed)
+                confirm_detail = (
+                    "Explicit operator confirmation verified."
+                    if token_ok
+                    else "Explicit operator confirmation required: set confirmed=True."
+                )
             checks.append(
                 FlashPreflightCheck(
                     code="operator_confirmation",
                     passed=token_ok,
                     blocking=True,
-                    detail=(
-                        f"Explicit operator confirmation verified ({exp_token})."
-                        if token_ok
-                        else f"Explicit operator confirmation required: set confirmed=True and token {exp_token!r}."
-                    ),
+                    detail=confirm_detail,
                 )
             )
         else:
@@ -1339,11 +1423,11 @@ class FlashStateMachine:
             def _prog(done: int, total: int) -> None:
                 self._check_cancelled()
                 self._set_state(
-                    "backup",
+                    "reading",
                     on_progress=on_progress,
                     bytes_done=done,
                     bytes_total=total,
-                    message=f"Reading ECU ROM ({done}/{total} bytes)...",
+                    message=f"Reading ECU ROM ({_format_size(done)} / {_format_size(total)})...",
                 )
 
             data = bytes(provider.read_rom(connection, on_progress=_prog))
@@ -1364,7 +1448,7 @@ class FlashStateMachine:
                 on_progress=on_progress,
                 bytes_done=len(data),
                 bytes_total=len(data),
-                message=f"ROM read complete ({len(data)} bytes, sha256={digest[:12]}{saved_note}).",
+                message=f"ROM read complete ({_format_size(len(data))}, SHA-256: {digest[:12]}{saved_note}).",
             )
             return FlashSessionOutcome(
                 ok=True,
@@ -1374,7 +1458,7 @@ class FlashStateMachine:
                 sha256=digest,
                 rom_bytes=data,
                 backup_path=saved_path,
-                detail=f"Read {len(data)} bytes (sha256={digest[:12]}{saved_note}).",
+                detail=f"Read {_format_size(len(data))} (SHA-256: {digest[:12]}{saved_note}).",
             )
         except FlashAbortedError as exc:
             self._set_state("aborted", on_progress=on_progress, message=str(exc))
@@ -1442,7 +1526,7 @@ class FlashStateMachine:
                     on_progress=on_progress,
                     bytes_done=done,
                     bytes_total=total,
-                    message=f"Verifying ECU flash ({done}/{total} bytes)...",
+                    message=f"Verifying ECU flash ({_format_size(done)} / {_format_size(total)})...",
                 )
 
             res: FlashResult = _call_verify_rom(provider, connection, img, _ver_prog)
@@ -1544,7 +1628,7 @@ class FlashStateMachine:
                     on_progress=on_progress,
                     bytes_done=done,
                     bytes_total=total,
-                    message=f"Reading ECU for compare ({done}/{total} bytes)...",
+                    message=f"Reading ECU for compare ({_format_size(done)} / {_format_size(total)})...",
                 )
 
             ecu_bytes = bytes(provider.read_rom(connection, on_progress=_prog))
@@ -1881,7 +1965,7 @@ class FlashStateMachine:
                     on_progress=on_progress,
                     bytes_done=done,
                     bytes_total=total,
-                    message=f"Programming ECU flash ({done}/{total} bytes)...",
+                    message=f"Programming ECU flash ({_format_size(done)} / {_format_size(total)})...",
                 )
 
             if use_block_write:
@@ -1971,7 +2055,11 @@ class FlashStateMachine:
             complete_msg = (
                 f"ECU write complete and verified ({len(actual_blocks)} block(s))."
                 if verified
-                else f"ECU write complete ({len(actual_blocks)} block(s); post-write verify disabled)."
+                else (
+                    res.detail
+                    if caps.self_verifying_write and res.detail
+                    else f"ECU write complete ({len(actual_blocks)} block(s))."
+                )
             )
             self._set_state(
                 "complete",
@@ -2153,7 +2241,7 @@ class FlashStateMachine:
                     on_progress=on_progress,
                     bytes_done=done,
                     bytes_total=total,
-                    message=f"Recovering ECU flash ({done}/{total} bytes)...",
+                    message=f"Recovering ECU flash ({_format_size(done)} / {_format_size(total)})...",
                 )
 
             recover_fn = getattr(provider, "recover_ecu", None)
@@ -2238,7 +2326,11 @@ class FlashStateMachine:
             rec_msg = (
                 "ECU recovery complete and verified."
                 if verified
-                else "ECU recovery complete (post-write verify disabled)."
+                else (
+                    res.detail
+                    if caps.self_verifying_write and res.detail
+                    else "ECU recovery complete."
+                )
             )
             self._set_state(
                 "complete",
