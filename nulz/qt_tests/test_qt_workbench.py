@@ -327,6 +327,22 @@ class QtWorkbenchShellTest(unittest.TestCase):
             self.assertFalse(host.is_dock_visible("rom_tree"))
             self.assertIs(left_panel.stack.currentWidget(), ch_w)
 
+            # Dragging a left dock shows only the opposite (right) drop zone.
+            host._begin_dock_drag("rom_tree")
+            self.assertFalse(host._panes["left"].drop_zone.isVisible())
+            self.assertTrue(host._panes["right"].drop_zone.isVisible())
+            host._end_dock_drag()
+            self.assertFalse(host._panes["right"].drop_zone.isVisible())
+
+            # Reordering downward within the same rail accounts for the removed source slot.
+            left_rail.dock_dropped.emit("rom_tree", "left", 2)
+            self.app.processEvents()
+            self.assertEqual(left_rail.tab_ids(), ("channels", "rom_tree", "agent_chat"))
+            # Move rom_tree back to top.
+            left_rail.dock_dropped.emit("rom_tree", "left", 0)
+            self.app.processEvents()
+            self.assertEqual(left_rail.tab_ids(), ("rom_tree", "channels", "agent_chat"))
+
             # Drag/drop AI Chat onto the right edge drop zone moves it to the right sidebar.
             host._panes["right"].drop_zone.dock_dropped.emit("agent_chat", "right")
             self.app.processEvents()
@@ -342,10 +358,13 @@ class QtWorkbenchShellTest(unittest.TestCase):
             self.assertTrue(host.is_dock_visible("agent_chat"))
             self.assertIs(right_panel.stack.currentWidget(), ag_w)
 
-            # Switching tabs in the left sidebar NEVER affects content or visibility in the right panel.
+            # Switching tabs in the left sidebar NEVER affects content or visibility in the right panel,
+            # and preserves the side's user-resized width instead of jumping between defaults.
+            host._record_side_width("left", 330)
             left_rail.tab_widget("rom_tree").click()
             self.app.processEvents()
             self.assertTrue(host.is_dock_visible("rom_tree"))
+            self.assertEqual(host._panes["left"].width_px, 330)
             self.assertIs(left_panel.stack.currentWidget(), rom_w)
             self.assertTrue(host.is_dock_visible("agent_chat"))
             self.assertIs(right_panel.stack.currentWidget(), ag_w)
@@ -384,12 +403,30 @@ class QtWorkbenchShellTest(unittest.TestCase):
             self.assertTrue(host.is_dock_visible("rom_tree"))
             self.assertTrue(host.is_dock_visible("agent_chat"))
 
-            # Unpinning the left sidebar affects only the left side; right remains pinned.
+            # Unpinning the left sidebar affects only the left side; clicking center collapses only
+            # the unpinned left overlay while keeping the pinned right panel open.
             host.set_side_pinned("left", False, active_dock_id="rom_tree")
             self.app.processEvents()
             self.assertFalse(host.is_side_pinned("left"))
             self.assertTrue(host.is_side_pinned("right"))
             self.assertTrue(host.is_dock_visible("rom_tree"))
+            self.assertTrue(host.is_dock_visible("agent_chat"))
+
+            from PySide6.QtCore import QEvent, QPointF
+            from PySide6.QtGui import QMouseEvent
+
+            center = host._center
+            ev = QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                QPointF(10, 10),
+                QPointF(center.mapToGlobal(center.rect().center())),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            self.app.sendEvent(center, ev)
+            self.app.processEvents()
+            self.assertFalse(host.is_dock_visible("rom_tree"))
             self.assertTrue(host.is_dock_visible("agent_chat"))
         finally:
             host.shutdown()

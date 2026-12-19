@@ -599,12 +599,15 @@ class _DockRailTab(QtAds.ads.CPushButton):
             self._press_pos = None
             self._dragged = True
             self.setDown(False)
-            _start_dock_drag(
-                self,
-                self.dock_id,
-                self._on_drag_start,
-                self._on_drag_end,
-            )
+            try:
+                _start_dock_drag(
+                    self,
+                    self.dock_id,
+                    self._on_drag_start,
+                    self._on_drag_end,
+                )
+            finally:
+                self._dragged = False
             return
         super().mouseMoveEvent(event)
 
@@ -663,6 +666,9 @@ class _DockSideRail(QFrame):
         self._theme = theme
         pal = _dock_palette(theme)
         border_side = "border-right" if self.side == "left" else "border-left"
+        icon_px = scaled_px(12)
+        font_px = scaled_px(11)
+        min_h = scaled_px(20)
         self.setStyleSheet(
             f"""
 QFrame#{self.objectName()} {{
@@ -671,16 +677,16 @@ QFrame#{self.objectName()} {{
     {border_side}: 1px solid {pal["border"]};
 }}
 ads--CPushButton[dockRailTab="true"] {{
-    qproperty-iconSize: 12px 12px;
+    qproperty-iconSize: {icon_px}px {icon_px}px;
     background-color: {pal["tab_idle_bg"]};
     border: none;
     border-top: 2px solid transparent;
     border-bottom: 2px solid transparent;
     padding: 4px 10px;
-    min-height: 20px;
+    min-height: {min_h}px;
     text-align: center;
     color: {pal["text_idle"]};
-    font-size: 11px;
+    font-size: {font_px}px;
     font-weight: 500;
 }}
 ads--CPushButton[dockRailTab="true"][side="left"] {{
@@ -1273,9 +1279,14 @@ class DockHost(QWidget):
     def _begin_dock_drag(self, dock_id: str) -> None:
         self._dragging_dock_id = dock_id
         self._position_drop_zones()
-        for pane in self._panes.values():
-            pane.drop_zone.show()
-            pane.drop_zone.raise_()
+        entry = self._docks.get(dock_id)
+        source_side = entry.side if entry is not None else None
+        for side, pane in self._panes.items():
+            if side != source_side:
+                pane.drop_zone.show()
+                pane.drop_zone.raise_()
+            else:
+                pane.drop_zone.hide()
 
     def _end_dock_drag(self) -> None:
         self._dragging_dock_id = None
@@ -1325,6 +1336,14 @@ class DockHost(QWidget):
         cw = max(240, total - lw - rw)
         self._splitter.setSizes([lw, cw, rw])
 
+    def _record_side_width(self, side: str, width: int) -> None:
+        """Apply a user-chosen side width across every dock on ``side`` to prevent tab-switch jumps."""
+        pane = self._panes[side]
+        pane.width_px = int(width)
+        for entry in self._docks.values():
+            if entry.side == side:
+                self._widths[entry.dock_id] = self.registry.clamp_width(entry.dock_id, width)
+
     def _on_splitter_moved(self, _pos: int, _index: int) -> None:
         sizes = self._splitter.sizes()
         if len(sizes) != 3:
@@ -1334,8 +1353,7 @@ class DockHost(QWidget):
             if pane.pinned and pane.active_dock_id is not None and sizes[idx] > 0:
                 did = pane.active_dock_id
                 clamped = self.registry.clamp_width(did, sizes[idx])
-                pane.width_px = clamped
-                self._widths[did] = clamped
+                self._record_side_width(side, clamped)
                 self.dock_width_changed.emit(did, clamped)
 
     def _on_overlay_resize_delta(self, side: str, delta: int) -> None:
@@ -1345,8 +1363,7 @@ class DockHost(QWidget):
             return
         new_w = self._clamp_side_width(did, pane.width_px + int(delta))
         if new_w != pane.width_px:
-            pane.width_px = new_w
-            self._widths[did] = new_w
+            self._record_side_width(side, new_w)
             self._position_overlay(side)
             self.dock_width_changed.emit(did, new_w)
 
@@ -1489,6 +1506,8 @@ class DockHost(QWidget):
             return False
 
         if event.type() == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
+            if not self.isVisible() or not isinstance(watched, QWidget):
+                return False
             open_overlays = [
                 side
                 for side, pane in self._panes.items()
@@ -1496,11 +1515,7 @@ class DockHost(QWidget):
             ]
             if not open_overlays:
                 return False
-            target = QApplication.widgetAt(event.globalPosition().toPoint())
-            if target is None and isinstance(watched, QWidget):
-                target = watched
-            if target is None:
-                return False
+            target = watched
             # Ignore clicks inside popups/menus/dialogs so dropdowns inside an overlay keep it open.
             if target.window() is not self.window() or isinstance(target, QMenu):
                 return False
@@ -1567,7 +1582,8 @@ class DockHost(QWidget):
             return False
         pane = self._panes[entry.side]
         pane.panel.stack.removeWidget(entry.widget)
-        if pane.active_dock_id == dock_id:
+        was_visible = pane.active_dock_id == dock_id
+        if was_visible:
             pane.active_dock_id = None
         entry.action.deleteLater()
         entry.widget.hide()
@@ -1575,6 +1591,8 @@ class DockHost(QWidget):
         entry.widget.deleteLater()
         self._sync_pane(entry.side)
         self._refresh_rails()
+        if was_visible:
+            self.dock_visibility_changed.emit(dock_id, False)
         return True
 
     def dock_widget(self, dock_id: str) -> QWidget | None:
@@ -1666,10 +1684,16 @@ class DockHost(QWidget):
         old_side = entry.side
         if old_side == side:
             if insert_index is not None:
-                siblings = [
-                    e for e in self._ordered_entries_for_side(side) if e.dock_id != dock_id
-                ]
-                idx = max(0, min(len(siblings), int(insert_index)))
+                ordered = self._ordered_entries_for_side(side)
+                old_idx = next(
+                    (i for i, e in enumerate(ordered) if e.dock_id == dock_id),
+                    None,
+                )
+                target_idx = int(insert_index)
+                if old_idx is not None and target_idx > old_idx:
+                    target_idx -= 1
+                siblings = [e for e in ordered if e.dock_id != dock_id]
+                idx = max(0, min(len(siblings), target_idx))
                 siblings.insert(idx, entry)
                 for pos, item in enumerate(siblings):
                     item.order = pos * 10
@@ -1717,8 +1741,13 @@ class DockHost(QWidget):
             return False
         pane = self._panes[entry.side]
         if visible:
+            was_open = pane.active_dock_id is not None
             pane.active_dock_id = dock_id
-            pane.width_px = self._widths.get(dock_id, pane.width_px)
+            if not was_open:
+                pane.width_px = self._widths.get(dock_id, pane.width_px)
+            else:
+                pane.width_px = self.registry.clamp_width(dock_id, pane.width_px)
+                self._widths[dock_id] = pane.width_px
         elif pane.active_dock_id == dock_id:
             pane.active_dock_id = None
         self._sync_pane(entry.side)
@@ -1783,12 +1812,13 @@ class DockHost(QWidget):
 
     def save_layout_state(self) -> str:
         """Return base64-encoded workbench layout state (sides, tab order, pin, active, widths)."""
+        widths = self.dock_widths()
         payload = {
             "v": 3,
             "pinned_sides": sorted(s for s, p in self._panes.items() if p.pinned),
             "sides": {did: e.side for did, e in sorted(self._docks.items())},
             "order": {did: e.order for did, e in sorted(self._docks.items())},
-            "widths": {did: int(w) for did, w in sorted(self._widths.items())},
+            "widths": {did: int(w) for did, w in sorted(widths.items())},
             "active": {
                 s: p.active_dock_id
                 for s, p in self._panes.items()
@@ -1811,7 +1841,9 @@ class DockHost(QWidget):
             doc = json.loads(raw.decode("utf-8"))
         except Exception:
             return False
-        if not isinstance(doc, dict):
+        if not isinstance(doc, dict) or not any(
+            k in doc for k in ("pinned_sides", "pinned", "sides", "order", "widths", "active")
+        ):
             return False
 
         sides_map = doc.get("sides") if isinstance(doc.get("sides"), dict) else {}
