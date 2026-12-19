@@ -633,3 +633,78 @@ def test_provider_dual_sum16_fallback_and_single_identify_write_without_token() 
     assert ok_out.ok is True, ok_out.error or ok_out.detail
     assert id_calls["n"] == 1
     assert bytes(sim.flash) == cal_fixed
+
+
+def test_dashboard_hitachi_provider_borrows_gs_usb_hw_isotp_and_disarms() -> None:
+    import struct
+    from dataclasses import dataclass
+
+    from tools.hitachi_flasher.candlelight_isotp import (
+        GS_ISOTP_CFG_ENABLE,
+        GS_ISOTP_OK,
+        GS_USB_BREQ_ISOTP_CONFIG,
+    )
+    from tools.hitachi_flasher.isotp import IsoTpTransport
+    from tools.hitachi_flasher.tests.test_candlelight_isotp import FakeCandleLightUsb
+
+    stock_rom = build_synthetic_rom(rom_size=0x100000)
+    sim = HitachiEcuSimulator(stock_rom)
+    tick = [0.0]
+
+    def _sim_clock() -> float:
+        tick[0] += 0.001
+        return tick[0]
+
+    ecu_isotp = IsoTpTransport(sim, clock=_sim_clock, sleep=lambda _s: None)
+    usb_dev = FakeCandleLightUsb(
+        pdu_handler=lambda cmd, pdu, t, _s: (GS_ISOTP_OK, ecu_isotp.request(pdu, timeout_s=t / 1000.0), 10)
+    )
+
+    class _FakeGsWrapper:
+        gs_usb = usb_dev
+
+    class _FakeGsUsbBus:
+        gs_usb = _FakeGsWrapper()
+        channel = 0
+
+    class _FakePythonCanConn:
+        bus = _FakeGsUsbBus()
+
+    provider = HitachiCanFlashProvider(clock=_sim_clock, sleep=lambda _s: None)
+    ident = provider.identify_ecu(_FakePythonCanConn())
+    assert ident.rom_size == 0x100000
+    assert ident.in_bootloader is False
+    cfg_calls = [p for _, b, _, p in usb_dev.ctrl_log if b == GS_USB_BREQ_ISOTP_CONFIG]
+    assert len(cfg_calls) == 2
+    assert bool(struct.unpack("<IIIBBBBHHHH", cfg_calls[0])[2] & GS_ISOTP_CFG_ENABLE) is True
+    assert bool(struct.unpack("<IIIBBBBHHHH", cfg_calls[1])[2] & GS_ISOTP_CFG_ENABLE) is False
+    assert usb_dev.isotp_enabled is False
+
+    # listen_only=True must refuse borrowing raw USB handle; IsoTpRequestClient custom IDs propagate.
+    @dataclass
+    class _Cfg:
+        listen_only: bool
+
+    class _ListenOnlyConn:
+        bus = _FakeGsUsbBus()
+        config = _Cfg(listen_only=True)
+
+    assert provider._try_borrow_candlelight_isotp(_ListenOnlyConn()) is None
+
+    class _ActiveConn:
+        bus = _FakeGsUsbBus()
+        config = _Cfg(listen_only=False)
+
+    class _FakeIsoTpClient:
+        connection = _ActiveConn()
+        tx_id = 0x18DA10F1
+        rx_id = 0x18DAF110
+        is_extended_id = True
+
+    borrowed = provider._try_borrow_candlelight_isotp(_FakeIsoTpClient())
+    assert borrowed is not None
+    hw, _ = borrowed
+    assert hw.tx_id == 0x18DA10F1
+    assert hw.rx_id == 0x18DAF110
+    assert hw.is_extended_id is True
+    hw.close()
