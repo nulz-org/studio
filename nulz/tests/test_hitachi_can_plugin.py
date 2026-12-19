@@ -107,8 +107,6 @@ def test_builtin_plugin_host_registers_hitachi_can_flasher() -> None:
     assert caps.write_hardware_qualified is True
     assert caps.read_only_default is False
     assert caps.self_verifying_write is True
-    assert host.flash_providers.get("nisprog.sh705x") is None
-    assert host.flash_providers.get("j2534.uds") is None
 
 
 def test_flash_state_machine_read_verify_compare_and_cal_block_write(tmp_path: Path) -> None:

@@ -665,6 +665,8 @@ class FlashDialog(QDialog):
             return
         short_name = {
             "hitachi.can_native": "Hitachi CAN",
+            "nisprog.sh705x": "nisprog",
+            "j2534.uds": "UDS CAN",
         }.get(prov.provider_id, prov.display_name)
         ch = self.channel_edit.text().strip()
         self.connection_summary_label.setText(f"{short_name} · {ch}" if ch else short_name)
@@ -1272,7 +1274,16 @@ class FlashDialog(QDialog):
             raise RuntimeError(f"Transport plugin {tid!r} is not registered.")
         ch = self.channel_edit.text().strip() if channel is None else channel.strip()
         can_bitrate = self._default_bitrate if self._default_bitrate >= 50_000 else 500_000
-        if tid == "j2534":
+        if tid == "serial-kline":
+            cfg = TransportConfig(
+                provider_id=tid,
+                channel=ch,
+                interface="kline",
+                protocol="kline",
+                bitrate=10_400,
+                listen_only=False,
+            )
+        elif tid == "j2534":
             cfg = TransportConfig(
                 provider_id=tid,
                 channel=ch,

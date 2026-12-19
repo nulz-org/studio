@@ -2834,11 +2834,11 @@ class QtWorkbenchShellTest(unittest.TestCase):
             win = DashboardMainWindow(_make_plan(settings_path))
             try:
                 self.app.processEvents()
-                # Built-in Hitachi CAN flasher + Tools -> ECU Flasher... menu action exist; nisprog/UDS decoupled.
+                # Built-in flasher plugins + Tools -> ECU Flasher... menu action exist.
                 self.assertIn("tools.flasher", win._menu_actions)
                 self.assertIsNotNone(win.plugin_host.flash_providers.get("hitachi.can_native"))
-                self.assertIsNone(win.plugin_host.flash_providers.get("nisprog.sh705x"))
-                self.assertIsNone(win.plugin_host.flash_providers.get("j2534.uds"))
+                self.assertIsNotNone(win.plugin_host.flash_providers.get("nisprog.sh705x"))
+                self.assertIsNotNone(win.plugin_host.flash_providers.get("j2534.uds"))
 
                 # 1) Verify open_flash_dialog() works with an active dirty RomSession (uses .working, no crash!)
                 dirty_sess = RomSession(rom_def, stock)
