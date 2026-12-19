@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
+from pathlib import Path
 import time
 from typing import Any, Callable, Iterable, Iterator
 import weakref
@@ -45,6 +46,8 @@ from tools.hitachi_flasher import (
     CandleLightIsoTpTransport,
     DEFAULT_RX_ID,
     DEFAULT_TX_ID,
+    EEP_TOTAL_SIZE,
+    EepKernelError,
     FlashCancelledError,
     FlashProtocolError,
     FlashSafetyViolationError,
@@ -60,6 +63,8 @@ from tools.hitachi_flasher import (
     extract_gs_usb_device_from_python_can,
     probe_candlelight_isotp,
     recalc_dual_sum16,
+    run_eeprom_kernel_read,
+    run_eeprom_kernel_write,
     verify_dual_sum16,
 )
 
@@ -368,9 +373,105 @@ class HitachiCanFlashProvider:
         connection: Any,
         *,
         on_progress: Callable[[int, int], None] | None = None,
+        on_status: Callable[[int, int, str], None] | None = None,
+        use_ram_kernel: bool = True,
     ) -> bytes:
+        def _progress_cb(done: int, total: int, msg: str) -> None:
+            if on_status is not None:
+                on_status(done, total, msg)
+            if on_progress is not None:
+                on_progress(done, total)
+
+        cb = _progress_cb if (on_progress is not None or on_status is not None) else None
         with self._open_flasher(connection) as flasher:
-            return flasher.read_eeprom(on_progress=self._wrap_progress(on_progress))
+            if use_ram_kernel:
+                rep = run_eeprom_kernel_read(
+                    flasher,
+                    on_progress=cb,
+                    clock=self._clock,
+                    sleep=self._sleep,
+                )
+                return rep.data
+            return flasher.read_eeprom(on_progress=cb)
+
+    def write_eeprom(
+        self,
+        connection: Any,
+        image: bytes | bytearray,
+        *,
+        confirmed: bool = False,
+        backup_path: Path | str | None = None,
+        only_changed_pages: bool = True,
+        on_progress: Callable[[int, int], None] | None = None,
+        on_status: Callable[[int, int, str], None] | None = None,
+        on_stage: Callable[[str], None] | None = None,
+    ) -> FlashResult:
+        if not confirmed:
+            return FlashResult(
+                ok=False,
+                detail="Hitachi CAN EEPROM write rejected: confirmed=True required.",
+            )
+        target = bytes(image)
+        if len(target) != EEP_TOTAL_SIZE:
+            return FlashResult(
+                ok=False,
+                detail=f"Hitachi CAN EEPROM write rejected: image must be {EEP_TOTAL_SIZE} bytes, got {len(target)}.",
+            )
+        if backup_path is not None:
+            bkp = Path(backup_path)
+            if bkp.exists() or bkp.is_symlink():
+                return FlashResult(
+                    ok=False,
+                    detail=f"Hitachi CAN EEPROM write rejected: backup path already exists ({bkp}).",
+                )
+
+        def _progress_cb(done: int, total: int, msg: str) -> None:
+            if on_status is not None:
+                on_status(done, total, msg)
+            if on_progress is not None:
+                on_progress(done, total)
+
+        cb = _progress_cb if (on_progress is not None or on_status is not None) else None
+        try:
+            with self._open_flasher(connection) as flasher:
+                wrep, cur_rep, saved_bkp = run_eeprom_kernel_write(
+                    flasher,
+                    target,
+                    backup_path=backup_path,
+                    only_changed_pages=only_changed_pages,
+                    on_progress=cb,
+                    on_stage=on_stage,
+                    clock=self._clock,
+                    sleep=self._sleep,
+                )
+            bkp_note = (
+                f"; pre-write backup saved to {saved_bkp} (SHA-256: {cur_rep.sha256[:12]})"
+                if saved_bkp is not None
+                else f"; pre-write EEPROM SHA-256: {cur_rep.sha256[:12]}"
+            )
+            return FlashResult(
+                ok=True,
+                bytes_transferred=wrep.bytes_written,
+                sha256=wrep.sha256,
+                detail=(
+                    f"Hitachi CAN EEPROM write complete ({wrep.pages_written} page(s) written, "
+                    f"{wrep.pages_skipped} skipped, CRC-16: 0x{wrep.crc16_ecu:04X}, "
+                    f"SHA-256: {wrep.sha256[:12]}, {wrep.elapsed_s:.2f}s{bkp_note})."
+                ),
+            )
+        except (
+            EepKernelError,
+            FlashSafetyViolationError,
+            FlashWriteInterruptedError,
+            FlashCancelledError,
+            FlashProtocolError,
+            HitachiTransportError,
+            ProtocolError,
+            FileExistsError,
+            ValueError,
+            OSError,
+        ) as exc:
+            return FlashResult(ok=False, detail=str(exc))
 
     def verify_image_checksums(self, image: bytes | bytearray) -> ChecksumReport | None:
         """Verify Hitachi bootloader dual-SUM16 checksums (0x8200 / 0x20000) without a RomDefinition."""
@@ -628,8 +729,9 @@ class HitachiCanFlashPlugin:
         version="1.0.0",
         api_version=PLUGIN_API_VERSION,
         description=(
-            "Native Hitachi SH7058/SH7059 CAN flasher (10 FB / 0x23 ROM & EEPROM read, "
-            "10 85 / 34 81-82 full & calibration-only write, low-ROM recovery)."
+            "Native Hitachi SH7058/SH7059 CAN flasher (10 FB / 0x23 ROM read, "
+            "10 FA RAM-kernel Serial EEPROM read & write, 10 85 / 34 81-82 full & "
+            "calibration-only write, low-ROM recovery)."
         ),
         author="Workbench",
         capabilities=("flasher",),

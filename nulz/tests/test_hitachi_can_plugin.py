@@ -763,3 +763,88 @@ def test_dashboard_hitachi_provider_borrows_gs_usb_hw_isotp_and_disarms() -> Non
     assert hw.rx_id == 0x18DAF110
     assert hw.is_extended_id is True
     hw.close()
+
+
+def test_dashboard_hitachi_provider_eeprom_ram_kernel_read_and_write(tmp_path: Path) -> None:
+    """HitachiCanFlashProvider.read_eeprom() and write_eeprom() run full 10 FA RAM-kernel lifecycle."""
+    from tools.hitachi_flasher.tests.test_eep_kernel_client import _HandoffCanBus
+
+    stock = build_synthetic_rom(rom_size=0x180000, key32=0x04C9BD9F, part_tag=b"11ME3B00000")
+    orig_eep = bytes((i * 23 + 11) & 0xFF for i in range(4096))
+    clone_eep = bytearray(orig_eep)
+    clone_eep[0x0300:0x0320] = b"JN1BV36A08M654321" + bytes(15)
+
+    sim = HitachiEcuSimulator(stock, eeprom_bytes=orig_eep, part_number=b"11ME3B00000")
+    bridge = _HandoffCanBus(sim)
+
+    class _BridgeDashboardConnection(TransportConnection):
+        def __init__(self) -> None:
+            super().__init__(TransportConfig(provider_id="sim", channel="sim0", listen_only=False))
+
+        def open(self) -> None:
+            self._is_open = True
+
+        def close(self) -> None:
+            self._is_open = False
+
+        def send_frame(
+            self,
+            can_id: int,
+            data: bytes,
+            *,
+            is_extended_id: bool = False,
+            is_remote_frame: bool = False,
+            timeout_s: float = 0.1,
+        ) -> None:
+            del is_remote_frame, timeout_s
+            bridge.send(
+                FlasherCanFrame(
+                    arbitration_id=int(can_id),
+                    data=bytes(data),
+                    is_extended_id=bool(is_extended_id),
+                )
+            )
+
+        def recv_frame(self, timeout_s: float = 0.05) -> FrameRecord | None:
+            frame = bridge.recv(timeout_s)
+            if frame is None:
+                return None
+            return FrameRecord(
+                timestamp=frame.timestamp_s,
+                arbitration_id=frame.arbitration_id,
+                data=frame.data,
+                is_extended_id=frame.is_extended_id,
+            )
+
+    conn = _BridgeDashboardConnection()
+    conn.open()
+    provider = _fast_provider(mcu="auto", qualified=True)
+
+    # 1. Fail-closed checks before touching CAN
+    assert provider.write_eeprom(conn, bytes(clone_eep), confirmed=False).ok is False
+    assert provider.write_eeprom(conn, b"\x00" * 100, confirmed=True).ok is False
+    existing_bkp = tmp_path / "exists.bin"
+    existing_bkp.write_bytes(b"keep")
+    assert provider.write_eeprom(conn, bytes(clone_eep), confirmed=True, backup_path=existing_bkp).ok is False
+
+    # 2. RAM-kernel read_eeprom (default) & native 0x23 fallback (use_ram_kernel=False)
+    assert provider.read_eeprom(conn) == orig_eep
+    assert provider.read_eeprom(conn, use_ram_kernel=False) == orig_eep
+
+    # 3. Write-gated EEPROM write with mandatory pre-write backup & stage progress
+    stages: list[str] = []
+    bkp_path = tmp_path / "ecu_bkp.bin"
+    res = provider.write_eeprom(
+        conn,
+        bytes(clone_eep),
+        confirmed=True,
+        backup_path=bkp_path,
+        only_changed_pages=True,
+        on_stage=stages.append,
+    )
+    assert res.ok is True, res.detail
+    assert res.bytes_transferred == 32
+    assert "1 page(s) written" in res.detail
+    assert bkp_path.read_bytes() == orig_eep
+    assert bytes(sim.eeprom) == bytes(clone_eep)
+    assert "backup" in stages and "writing" in stages

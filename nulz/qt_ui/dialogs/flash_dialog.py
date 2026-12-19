@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import datetime as _dt
 import hashlib
+import inspect
 from pathlib import Path
 import threading
 import time
@@ -45,7 +47,7 @@ from tools.can_dashboard.flashing import (
     provider_capabilities,
 )
 from tools.can_dashboard.flashing.engine import _format_size, _ids_compatible
-from tools.can_dashboard.plugins.api import FlashProvider, FlashRegistry, TransportRegistry
+from tools.can_dashboard.plugins.api import FlashProvider, FlashRegistry, FlashResult, TransportRegistry
 from tools.can_dashboard.qt_ui.theme import MONO_CSS, configure_form_layout
 from tools.can_dashboard.rom.checksums import (
     ChecksumRegistry,
@@ -56,6 +58,11 @@ from tools.can_dashboard.rom.checksums import (
 from tools.can_dashboard.rom.defs import RomDefinition
 from tools.can_dashboard.rom.engine import MAX_ROM_IMAGE_BYTES, safe_read_file_bytes
 from tools.can_dashboard.transport.base import TransportConfig
+from tools.hitachi_flasher import (
+    EEP_TOTAL_SIZE,
+    crc16_ccitt_reflected,
+    save_atomic_backup,
+)
 
 _UNSET: Any = object()
 _VBAT_WARN_THRESHOLD_V = 11.8
@@ -71,6 +78,7 @@ class _FlashWorkerSignals(QObject):
     op_finished = Signal(int, object)
     identify_finished = Signal(int, object, str)
     eeprom_finished = Signal(int, object, str, str)
+    eeprom_write_finished = Signal(int, object, str)
     worker_exited = Signal()
 
 
@@ -243,6 +251,151 @@ class FlashConfirmDialog(QDialog):
             self._refresh_blocker_state(self._non_checksum_blockers)
 
 
+class EepromWriteConfirmDialog(QDialog):
+    """Explicit confirmation dialog shown before every Write EEPROM operation."""
+
+    def __init__(
+        self,
+        *,
+        ecu_summary: str,
+        image_label: str,
+        image_size: int,
+        image_sha8: str,
+        image_crc16: int,
+        default_backup_path: Path,
+        vbat: float | None,
+        warnings: list[str],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._image_size = int(image_size)
+        self.setWindowTitle("Confirm Write EEPROM")
+        self.setModal(True)
+        self.setMinimumWidth(620)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        form = QFormLayout()
+        configure_form_layout(form)
+        form.setVerticalSpacing(8)
+
+        self.ecu_label = QLabel(ecu_summary, self)
+        self.ecu_label.setStyleSheet(f"font-family: {MONO_CSS}; font-weight: 600;")
+        form.addRow("Target ECU:", self.ecu_label)
+
+        self.image_label = QLabel(
+            f"{image_label} ({_format_size(self._image_size)}, SHA-256: {image_sha8}, CRC-16: 0x{image_crc16:04X})",
+            self,
+        )
+        self.image_label.setWordWrap(True)
+        form.addRow("EEPROM File:", self.image_label)
+
+        bkp_row = QHBoxLayout()
+        bkp_row.setSpacing(8)
+        self.backup_path_edit = QLineEdit(str(default_backup_path), self)
+        self.backup_path_edit.setPlaceholderText("Path for mandatory pre-write EEPROM backup")
+        self.backup_browse_btn = QPushButton("Browse...", self)
+        self.backup_browse_btn.setAutoDefault(False)
+        self.backup_browse_btn.setDefault(False)
+        self.backup_browse_btn.clicked.connect(self._on_browse_backup)
+        self.backup_path_edit.textChanged.connect(self._refresh_blockers)
+        bkp_row.addWidget(self.backup_path_edit, 1)
+        bkp_row.addWidget(self.backup_browse_btn)
+        form.addRow("Pre-write Backup:", bkp_row)
+
+        self.mode_combo = QComboBox(self)
+        self.mode_combo.addItem("Changed pages only (fast, recommended)", True)
+        self.mode_combo.addItem("Write all 128 pages (force)", False)
+        form.addRow("Write Mode:", self.mode_combo)
+
+        if vbat is not None:
+            self.vbat_label = QLabel(f"{vbat:.2f} V", self)
+            self.vbat_label.setStyleSheet(f"font-family: {MONO_CSS};")
+            form.addRow("Battery:", self.vbat_label)
+
+        root.addLayout(form)
+
+        self.warnings_label = QLabel("", self)
+        self.warnings_label.setWordWrap(True)
+        self.warnings_label.setStyleSheet("color: #FBBF24;")
+        if warnings:
+            self.warnings_label.setText("\n".join(f"Warning: {w}" for w in warnings))
+            root.addWidget(self.warnings_label)
+        else:
+            self.warnings_label.setVisible(False)
+
+        self.blockers_label = QLabel("", self)
+        self.blockers_label.setWordWrap(True)
+        self.blockers_label.setStyleSheet("color: #F87171; font-weight: 600;")
+        root.addWidget(self.blockers_label)
+
+        note = QLabel(
+            "Writes Serial EEPROM (ST M95320) only; internal flash is untouched. "
+            "Current EEPROM will be backed up automatically before writing, and the ECU will reboot cleanly afterwards.",
+            self,
+        )
+        note.setProperty("role", "muted")
+        note.setWordWrap(True)
+        root.addWidget(note)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.cancel_btn = QPushButton("Cancel", self)
+        self.confirm_btn = QPushButton("Write EEPROM", self)
+        for btn in (self.cancel_btn, self.confirm_btn):
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
+            btn.setMinimumWidth(116)
+        self.cancel_btn.clicked.connect(self.reject)
+        self.confirm_btn.clicked.connect(self.accept)
+        btn_row.addWidget(self.cancel_btn)
+        btn_row.addWidget(self.confirm_btn)
+        root.addLayout(btn_row)
+
+        self._refresh_blockers()
+        self.adjustSize()
+
+    def selected_backup_path(self) -> Path | None:
+        raw = self.backup_path_edit.text().strip()
+        return Path(raw) if raw else None
+
+    def selected_only_changed_pages(self) -> bool:
+        return bool(self.mode_combo.currentData())
+
+    def _on_browse_backup(self) -> None:
+        initial = self.backup_path_edit.text().strip() or "ecu_eeprom_backup.bin"
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Pre-Write EEPROM Backup",
+            initial,
+            "EEPROM Images (*.bin);;All files (*)",
+        )
+        if chosen:
+            self.backup_path_edit.setText(chosen)
+
+    def _refresh_blockers(self) -> None:
+        blockers: list[str] = []
+        if self._image_size != EEP_TOTAL_SIZE:
+            blockers.append(
+                f"EEPROM image must be exactly {EEP_TOTAL_SIZE} bytes (4.0 KB), got {self._image_size} bytes."
+            )
+        bkp = self.selected_backup_path()
+        if bkp is None:
+            blockers.append("Pre-write backup file path is required.")
+        elif bkp.exists() or bkp.is_symlink():
+            blockers.append(f"Backup path already exists (choose a new file): {bkp}")
+        if blockers:
+            self.blockers_label.setText("\n".join(f"Blocked: {b}" for b in blockers))
+            self.blockers_label.setVisible(True)
+            self.confirm_btn.setEnabled(False)
+        else:
+            self.blockers_label.clear()
+            self.blockers_label.setVisible(False)
+            self.confirm_btn.setEnabled(True)
+
+
 class FlashDialog(QDialog):
     """Compact PCMflash-style Read / Verify / Compare / Write / Recovery dialog."""
 
@@ -350,6 +503,9 @@ class FlashDialog(QDialog):
         )
         self._signals.eeprom_finished.connect(
             self._handle_eeprom_finished, Qt.ConnectionType.QueuedConnection
+        )
+        self._signals.eeprom_write_finished.connect(
+            self._handle_eeprom_write_finished, Qt.ConnectionType.QueuedConnection
         )
 
         self._machine = FlashStateMachine(
@@ -534,7 +690,11 @@ class FlashDialog(QDialog):
         tools_row.setSpacing(8)
         self.read_eeprom_btn = QPushButton("Read EEPROM", self)
         self.read_eeprom_btn.setToolTip(
-            "Read the 4 KB Serial EEPROM mirror via CAN (0xFFFE0000 on SH7058, 0xFFF50000 on SH7059)."
+            "Read the 4 KB Serial EEPROM via CAN (ST M95320 10 FA RAM-kernel; works in normal and bootloader modes)."
+        )
+        self.write_eeprom_btn = QPushButton("Write EEPROM", self)
+        self.write_eeprom_btn.setToolTip(
+            "Write a 4 KB Serial EEPROM image (VIN / NATS / adaptations) via 10 FA RAM-kernel with automatic pre-write backup."
         )
         self.verify_btn = QPushButton("Verify ECU", self)
         self.compare_btn = QPushButton("Compare ECU", self)
@@ -542,6 +702,7 @@ class FlashDialog(QDialog):
         self.open_readback_btn.setEnabled(False)
         for btn in (
             self.read_eeprom_btn,
+            self.write_eeprom_btn,
             self.verify_btn,
             self.compare_btn,
             self.open_readback_btn,
@@ -567,6 +728,7 @@ class FlashDialog(QDialog):
             self.fix_checksums_btn,
             self.read_btn,
             self.read_eeprom_btn,
+            self.write_eeprom_btn,
             self.verify_btn,
             self.compare_btn,
             self.write_btn,
@@ -582,6 +744,7 @@ class FlashDialog(QDialog):
         self.identify_btn.clicked.connect(self._on_identify_clicked)
         self.read_btn.clicked.connect(self._on_read_clicked)
         self.read_eeprom_btn.clicked.connect(self._on_read_eeprom_clicked)
+        self.write_eeprom_btn.clicked.connect(self._on_write_eeprom_clicked)
         self.verify_btn.clicked.connect(self._on_verify_clicked)
         self.compare_btn.clicked.connect(self._on_compare_clicked)
         self.write_btn.clicked.connect(self._on_write_clicked)
@@ -1136,6 +1299,9 @@ class FlashDialog(QDialog):
         has_eeprom = prov is not None and callable(getattr(prov, "read_eeprom", None))
         self.read_eeprom_btn.setVisible(has_eeprom)
         self.read_eeprom_btn.setEnabled(can_run and has_eeprom)
+        has_write_eeprom = prov is not None and callable(getattr(prov, "write_eeprom", None))
+        self.write_eeprom_btn.setVisible(has_write_eeprom)
+        self.write_eeprom_btn.setEnabled(can_run and has_write_eeprom)
         self.verify_btn.setEnabled(can_run and has_img and bool(caps and caps.supports_verify))
         self.compare_btn.setEnabled(can_run and has_img and bool(caps and caps.supports_read))
         self.write_btn.setEnabled(can_run and has_img and bool(caps and caps.supports_write))
@@ -1987,11 +2153,84 @@ class FlashDialog(QDialog):
                 self._current_state = "complete"
                 self.state_label.setText("State: COMPLETE")
                 sha = hashlib.sha256(data).hexdigest()
+                crc = crc16_ccitt_reflected(data)
                 self._append_log(
-                    f"EEPROM read complete: {_format_size(len(data))} saved to {out_path_str} (SHA-256: {sha[:12]})"
+                    f"EEPROM read complete: {_format_size(len(data))} saved to {out_path_str} "
+                    f"(SHA-256: {sha[:12]}, CRC-16: 0x{crc:04X})"
                 )
         finally:
             self._finish_worker_common(seq, data)
+
+    def _handle_eeprom_write_finished(
+        self, seq: int, result: FlashResult | None, err: str
+    ) -> None:
+        if self._closed:
+            return
+        try:
+            if err or result is None or not result.ok:
+                self._current_state = "error"
+                self.state_label.setText("State: ERROR")
+                detail = err or (result.detail if result is not None else "unknown EEPROM write error")
+                self._append_log(f"Write EEPROM failed: {detail}")
+            else:
+                self.progress_bar.setValue(100)
+                self._current_state = "complete"
+                self.state_label.setText("State: COMPLETE")
+                self._append_log(result.detail or "Write EEPROM complete.")
+        finally:
+            self._finish_worker_common(seq, result)
+
+    def build_eeprom_write_confirm_dialog(
+        self,
+        image: bytes | bytearray,
+        *,
+        label: str = "",
+        default_backup_path: Path | None = None,
+    ) -> EepromWriteConfirmDialog:
+        """Build the explicit Write EEPROM confirmation dialog (also testable headlessly)."""
+        payload = bytes(image)
+        sha8 = hashlib.sha256(payload).hexdigest()[:8].upper() if payload else "--------"
+        crc = crc16_ccitt_reflected(payload) if payload else 0
+        eff_label = label or f"EEPROM ({_format_size(len(payload))})"
+
+        ident = self._last_identity
+        if ident is None:
+            ecu_summary = "Not probed yet (will identify before writing)"
+        elif ident.in_bootloader:
+            mcu_p = f" · {ident.mcu}" if ident.mcu else ""
+            ecu_summary = f"LOW-ROM Bootloader{mcu_p}"
+        else:
+            mcu_p = f" · {ident.mcu}" if ident.mcu else ""
+            ecu_summary = f"{ident.display_id}{mcu_p}"
+
+        warnings: list[str] = []
+        if self._last_voltage is not None and self._last_voltage < _VBAT_WARN_THRESHOLD_V:
+            warnings.append(
+                f"Battery voltage is {self._last_voltage:.2f} V (below {_VBAT_WARN_THRESHOLD_V:.1f} V). "
+                "Ensure a stable power supply."
+            )
+
+        if default_backup_path is None:
+            base_dir = Path(self._get_dir("rom")) if self._get_dir is not None and self._get_dir("rom") else Path.cwd()
+            prefix = (
+                ident.display_id
+                if ident is not None and ident.display_id
+                else "ecu"
+            )
+            stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+            default_backup_path = base_dir / f"{prefix}_eeprom_backup_{stamp}.bin"
+
+        return EepromWriteConfirmDialog(
+            ecu_summary=ecu_summary,
+            image_label=eff_label,
+            image_size=len(payload),
+            image_sha8=sha8,
+            image_crc16=crc,
+            default_backup_path=default_backup_path,
+            vbat=self._last_voltage,
+            warnings=warnings,
+            parent=self,
+        )
 
     def start_identify(self) -> bool:
         prov, err = self._preflight_guard_check("read")
@@ -2075,18 +2314,30 @@ class FlashDialog(QDialog):
             err_msg = ""
             try:
                 conn, owns = self._open_connection(prov, transport_id=tid, channel=channel)
-                data = bytes(
-                    read_eeprom_fn(
-                        conn,
-                        on_progress=lambda d, t: self._on_progress_threadsafe(
-                            FlashProgress(state="reading", bytes_done=d, bytes_total=t)
-                        ),
+                supports_status = False
+                try:
+                    supports_status = "on_status" in inspect.signature(read_eeprom_fn).parameters
+                except (TypeError, ValueError):
+                    supports_status = False
+                if supports_status:
+                    data = bytes(
+                        read_eeprom_fn(
+                            conn,
+                            on_status=lambda d, t, m: self._on_progress_threadsafe(
+                                FlashProgress(state="reading", bytes_done=d, bytes_total=t, message=m)
+                            ),
+                        )
                     )
-                )
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = out_path.with_name(f".{out_path.name}.tmp")
-                tmp.write_bytes(data)
-                tmp.replace(out_path)
+                else:
+                    data = bytes(
+                        read_eeprom_fn(
+                            conn,
+                            on_progress=lambda d, t: self._on_progress_threadsafe(
+                                FlashProgress(state="reading", bytes_done=d, bytes_total=t)
+                            ),
+                        )
+                    )
+                save_atomic_backup(data, out_path, overwrite=True)
             except Exception as exc:
                 err_msg = str(exc)
                 data = None
@@ -2105,6 +2356,142 @@ class FlashDialog(QDialog):
         self._worker_thread = th
         th.start()
         return True
+
+    def run_read_eeprom(self, output_path: Path | str) -> bytes | None:
+        if not self.start_read_eeprom(output_path):
+            return None
+        res = self.wait_for_operation()
+        return res if isinstance(res, bytes) else None
+
+    def start_write_eeprom(
+        self,
+        image: bytes | bytearray,
+        *,
+        backup_path: Path | str,
+        only_changed_pages: bool = True,
+        confirmed: bool = True,
+    ) -> bool:
+        prov, err = self._preflight_guard_check("write")
+        if prov is None or err:
+            return False
+        if not confirmed:
+            msg = "WRITE EEPROM blocked: explicit operator confirmation required."
+            self._last_start_error = msg
+            self._append_log(msg)
+            return False
+        write_eeprom_fn = getattr(prov, "write_eeprom", None)
+        if not callable(write_eeprom_fn):
+            msg = f"Provider {prov.provider_id!r} does not support Serial EEPROM write."
+            self._last_start_error = msg
+            self._append_log(msg)
+            return False
+        payload = bytes(image)
+        if len(payload) != EEP_TOTAL_SIZE:
+            msg = f"WRITE EEPROM blocked: image must be {EEP_TOTAL_SIZE} bytes, got {len(payload)}."
+            self._last_start_error = msg
+            self._append_log(msg)
+            return False
+        bkp_path = Path(backup_path)
+        if bkp_path.exists() or bkp_path.is_symlink():
+            msg = f"WRITE EEPROM blocked: backup path already exists ({bkp_path})."
+            self._last_start_error = msg
+            self._append_log(msg)
+            return False
+
+        tid, channel = self._snapshot_transport_selection()
+        self._op_seq += 1
+        seq = self._op_seq
+        self._operation_active = True
+        self._pending_op_seq = seq
+        self._pending_result = None
+        self._pending_done = False
+        self._op_started_at = time.monotonic()
+        self._current_state = "preflight"
+        self.state_label.setText("State: PREFLIGHT")
+        self.progress_bar.setFormat("%p%")
+        self.progress_bar.setValue(0)
+        if self._on_flashing_active_changed is not None:
+            self._on_flashing_active_changed(True)
+        self._sync_controls()
+        with self._signal_lock:
+            self._last_emitted_state = None
+            self._last_progress_emit = None
+            self._worker_running = True
+        self._last_progress_state = None
+        self._last_progress_block = None
+
+        def _runner() -> None:
+            conn = None
+            owns = False
+            result: FlashResult | None = None
+            err_msg = ""
+            stage_holder: list[FlashState] = ["preflight"]
+
+            def _on_stage(stage: str) -> None:
+                valid: FlashState = stage if stage in ("preflight", "backup", "writing", "verifying") else "writing"  # type: ignore[assignment]
+                stage_holder[0] = valid
+                self._on_machine_state_change_threadsafe(valid, True)
+
+            def _on_status(done: int, total: int, msg: str) -> None:
+                self._on_progress_threadsafe(
+                    FlashProgress(state=stage_holder[0], bytes_done=done, bytes_total=total, message=msg)
+                )
+
+            try:
+                conn, owns = self._open_connection(prov, transport_id=tid, channel=channel)
+                kwargs: dict[str, Any] = {
+                    "confirmed": True,
+                    "backup_path": bkp_path,
+                    "only_changed_pages": bool(only_changed_pages),
+                }
+                try:
+                    params = inspect.signature(write_eeprom_fn).parameters
+                except (TypeError, ValueError):
+                    params = {}
+                if "on_status" in params:
+                    kwargs["on_status"] = _on_status
+                elif "on_progress" in params:
+                    kwargs["on_progress"] = lambda d, t: _on_status(d, t, "")
+                if "on_stage" in params:
+                    kwargs["on_stage"] = _on_stage
+                res = write_eeprom_fn(conn, payload, **kwargs)
+                result = res if isinstance(res, FlashResult) else FlashResult(ok=bool(res), detail=str(res))
+            except Exception as exc:
+                err_msg = str(exc)
+                result = FlashResult(ok=False, detail=err_msg)
+            finally:
+                self._close_connection(conn, owns)
+                self._emit_safe(self._signals.eeprom_write_finished, seq, result, err_msg)
+                with self._signal_lock:
+                    self._worker_running = False
+                    if self._defer_signal_delete:
+                        try:
+                            self._signals.worker_exited.emit()
+                        except RuntimeError:
+                            pass
+
+        th = threading.Thread(target=_runner, name=f"vq-flash-eep-wr-{seq}", daemon=True)
+        self._worker_thread = th
+        th.start()
+        return True
+
+    def run_write_eeprom(
+        self,
+        image: bytes | bytearray,
+        *,
+        backup_path: Path | str,
+        only_changed_pages: bool = True,
+        confirmed: bool = True,
+    ) -> FlashResult:
+        if not self.start_write_eeprom(
+            image,
+            backup_path=backup_path,
+            only_changed_pages=only_changed_pages,
+            confirmed=confirmed,
+        ):
+            return FlashResult(ok=False, detail=self._last_start_error or "EEPROM write could not be started")
+        res = self.wait_for_operation()
+        return res if isinstance(res, FlashResult) else FlashResult(ok=False, detail="EEPROM write timed out")
 
     # ------------------------------------------------------------------
     # UI button handlers
@@ -2162,6 +2549,57 @@ class FlashDialog(QDialog):
         if self._remember_dir is not None:
             self._remember_dir("rom", out_path)
         self.start_read_eeprom(out_path)
+
+    def _on_write_eeprom_clicked(self) -> None:
+        if self.selected_provider() is None:
+            self._append_log("EEPROM write aborted: no flasher provider selected.")
+            return
+        start_dir = self._get_dir("rom") if self._get_dir is not None else ""
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select 4 KB Serial EEPROM Image to Write",
+            start_dir,
+            "EEPROM Images (*.bin);;All files (*)",
+        )
+        if not chosen:
+            self._append_log("EEPROM write cancelled (no input file selected).")
+            return
+        in_path = Path(chosen)
+        if self._remember_dir is not None:
+            self._remember_dir("rom", in_path)
+        try:
+            data = safe_read_file_bytes(in_path, max_bytes=MAX_ROM_IMAGE_BYTES)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "EEPROM Read Error", f"Failed to read {in_path}:\n{exc}")
+            return
+        if len(data) != EEP_TOTAL_SIZE:
+            QMessageBox.warning(
+                self,
+                "Invalid EEPROM Image",
+                f"Serial EEPROM image must be exactly {EEP_TOTAL_SIZE} bytes (4.0 KB), "
+                f"got {len(data)} bytes:\n{in_path}",
+            )
+            return
+        ident = self._last_identity
+        prefix = ident.display_id if ident is not None and ident.display_id else in_path.stem
+        stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        default_bkp = in_path.parent / f"{prefix}_eeprom_backup_{stamp}.bin"
+        confirm_dlg = self.build_eeprom_write_confirm_dialog(
+            data,
+            label=str(in_path),
+            default_backup_path=default_bkp,
+        )
+        if confirm_dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        bkp = confirm_dlg.selected_backup_path()
+        if bkp is None:
+            return
+        self.start_write_eeprom(
+            data,
+            backup_path=bkp,
+            only_changed_pages=confirm_dlg.selected_only_changed_pages(),
+            confirmed=True,
+        )
 
     def _on_verify_clicked(self) -> None:
         self.start_verify()
@@ -2252,6 +2690,7 @@ class FlashDialog(QDialog):
                 self._signals.op_finished,
                 self._signals.identify_finished,
                 self._signals.eeprom_finished,
+                self._signals.eeprom_write_finished,
             ):
                 try:
                     sig.disconnect()
@@ -2320,4 +2759,4 @@ class FlashDialog(QDialog):
         super().closeEvent(event)
 
 
-__all__ = ["FlashConfirmDialog", "FlashDialog"]
+__all__ = ["EepromWriteConfirmDialog", "FlashConfirmDialog", "FlashDialog"]
