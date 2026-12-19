@@ -368,31 +368,43 @@ class HitachiCanFlashProvider:
         except TypeError:
             self._last_read = None
 
+    @staticmethod
+    def _compose_progress_cb(
+        on_progress: Callable[[int, int], None] | None,
+        on_status: Callable[[int, int, str], None] | None,
+    ) -> Callable[[int, int, str], None] | None:
+        if on_progress is None and on_status is None:
+            return None
+
+        def _cb(done: int, total: int, msg: str) -> None:
+            if on_status is not None:
+                on_status(done, total, msg)
+            if on_progress is not None:
+                on_progress(done, total)
+
+        return _cb
+
     def read_eeprom(
         self,
         connection: Any,
         *,
         on_progress: Callable[[int, int], None] | None = None,
         on_status: Callable[[int, int, str], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
         use_ram_kernel: bool = True,
     ) -> bytes:
-        def _progress_cb(done: int, total: int, msg: str) -> None:
-            if on_status is not None:
-                on_status(done, total, msg)
-            if on_progress is not None:
-                on_progress(done, total)
-
-        cb = _progress_cb if (on_progress is not None or on_status is not None) else None
+        cb = self._compose_progress_cb(on_progress, on_status)
         with self._open_flasher(connection) as flasher:
             if use_ram_kernel:
                 rep = run_eeprom_kernel_read(
                     flasher,
                     on_progress=cb,
+                    cancel_check=cancel_check,
                     clock=self._clock,
                     sleep=self._sleep,
                 )
                 return rep.data
-            return flasher.read_eeprom(on_progress=cb)
+            return flasher.read_eeprom(on_progress=cb, cancel_check=cancel_check)
 
     def write_eeprom(
         self,
@@ -402,9 +414,9 @@ class HitachiCanFlashProvider:
         confirmed: bool = False,
         backup_path: Path | str | None = None,
         only_changed_pages: bool = True,
-        on_progress: Callable[[int, int], None] | None = None,
         on_status: Callable[[int, int, str], None] | None = None,
         on_stage: Callable[[str], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> FlashResult:
         if not confirmed:
             return FlashResult(
@@ -425,13 +437,6 @@ class HitachiCanFlashProvider:
                     detail=f"Hitachi CAN EEPROM write rejected: backup path already exists ({bkp}).",
                 )
 
-        def _progress_cb(done: int, total: int, msg: str) -> None:
-            if on_status is not None:
-                on_status(done, total, msg)
-            if on_progress is not None:
-                on_progress(done, total)
-
-        cb = _progress_cb if (on_progress is not None or on_status is not None) else None
         try:
             with self._open_flasher(connection) as flasher:
                 wrep, cur_rep, saved_bkp = run_eeprom_kernel_write(
@@ -439,8 +444,9 @@ class HitachiCanFlashProvider:
                     target,
                     backup_path=backup_path,
                     only_changed_pages=only_changed_pages,
-                    on_progress=cb,
+                    on_progress=on_status,
                     on_stage=on_stage,
+                    cancel_check=cancel_check,
                     clock=self._clock,
                     sleep=self._sleep,
                 )

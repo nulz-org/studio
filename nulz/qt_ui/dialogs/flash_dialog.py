@@ -60,6 +60,7 @@ from tools.can_dashboard.rom.engine import MAX_ROM_IMAGE_BYTES, safe_read_file_b
 from tools.can_dashboard.transport.base import TransportConfig
 from tools.hitachi_flasher import (
     EEP_TOTAL_SIZE,
+    FlashCancelledError,
     crc16_ccitt_reflected,
     save_atomic_backup,
 )
@@ -483,6 +484,7 @@ class FlashDialog(QDialog):
         self._current_state: FlashState = "idle"
         self._op_seq = 0
         self._worker_thread: threading.Thread | None = None
+        self._cancel_event: threading.Event | None = None
         self._pending_op_seq: int | None = None
         self._pending_result: Any = None
         self._pending_done = False
@@ -1584,6 +1586,7 @@ class FlashDialog(QDialog):
     def _finish_worker_common(self, seq: int, result: Any) -> None:
         self._operation_active = False
         self._worker_thread = None
+        self._cancel_event = None
         if self._pending_op_seq == seq:
             self._pending_result = result
             self._pending_done = True
@@ -2099,6 +2102,8 @@ class FlashDialog(QDialog):
             )
             return
         self._machine.abort()
+        if self._cancel_event is not None:
+            self._cancel_event.set()
         self._append_log("Abort requested by operator...")
 
     def _handle_identify_finished(
@@ -2144,7 +2149,11 @@ class FlashDialog(QDialog):
         if self._closed:
             return
         try:
-            if err or data is None:
+            if err and err.startswith("ABORTED:"):
+                self._current_state = "aborted"
+                self.state_label.setText("State: ABORTED")
+                self._append_log(f"Read EEPROM aborted: {err.removeprefix('ABORTED:').strip()}")
+            elif err or data is None:
                 self._current_state = "error"
                 self.state_label.setText("State: ERROR")
                 self._append_log(f"Read EEPROM failed: {err or 'no data returned'}")
@@ -2167,7 +2176,11 @@ class FlashDialog(QDialog):
         if self._closed:
             return
         try:
-            if err or result is None or not result.ok:
+            if err and err.startswith("ABORTED:"):
+                self._current_state = "aborted"
+                self.state_label.setText("State: ABORTED")
+                self._append_log(f"Write EEPROM aborted: {err.removeprefix('ABORTED:').strip()}")
+            elif err or result is None or not result.ok:
                 self._current_state = "error"
                 self.state_label.setText("State: ERROR")
                 detail = err or (result.detail if result is not None else "unknown EEPROM write error")
@@ -2292,6 +2305,8 @@ class FlashDialog(QDialog):
         tid, channel = self._snapshot_transport_selection()
         self._op_seq += 1
         seq = self._op_seq
+        cancel_evt = threading.Event()
+        self._cancel_event = cancel_evt
         self._operation_active = True
         self._pending_op_seq = seq
         self._pending_result = None
@@ -2305,7 +2320,11 @@ class FlashDialog(QDialog):
             self._on_flashing_active_changed(True)
         self._sync_controls()
         with self._signal_lock:
+            self._last_emitted_state = None
+            self._last_progress_emit = None
             self._worker_running = True
+        self._last_progress_state = None
+        self._last_progress_block = None
 
         def _runner() -> None:
             conn = None
@@ -2314,30 +2333,26 @@ class FlashDialog(QDialog):
             err_msg = ""
             try:
                 conn, owns = self._open_connection(prov, transport_id=tid, channel=channel)
-                supports_status = False
                 try:
-                    supports_status = "on_status" in inspect.signature(read_eeprom_fn).parameters
+                    params = inspect.signature(read_eeprom_fn).parameters
                 except (TypeError, ValueError):
-                    supports_status = False
-                if supports_status:
-                    data = bytes(
-                        read_eeprom_fn(
-                            conn,
-                            on_status=lambda d, t, m: self._on_progress_threadsafe(
-                                FlashProgress(state="reading", bytes_done=d, bytes_total=t, message=m)
-                            ),
-                        )
+                    params = {}
+                kwargs: dict[str, Any] = {}
+                if "on_status" in params:
+                    kwargs["on_status"] = lambda d, t, m: self._on_progress_threadsafe(
+                        FlashProgress(state="reading", bytes_done=d, bytes_total=t, message=m)
                     )
                 else:
-                    data = bytes(
-                        read_eeprom_fn(
-                            conn,
-                            on_progress=lambda d, t: self._on_progress_threadsafe(
-                                FlashProgress(state="reading", bytes_done=d, bytes_total=t)
-                            ),
-                        )
+                    kwargs["on_progress"] = lambda d, t: self._on_progress_threadsafe(
+                        FlashProgress(state="reading", bytes_done=d, bytes_total=t)
                     )
+                if "cancel_check" in params:
+                    kwargs["cancel_check"] = cancel_evt.is_set
+                data = bytes(read_eeprom_fn(conn, **kwargs))
                 save_atomic_backup(data, out_path, overwrite=True)
+            except FlashCancelledError as exc:
+                err_msg = f"ABORTED: {exc}"
+                data = None
             except Exception as exc:
                 err_msg = str(exc)
                 data = None
@@ -2401,6 +2416,8 @@ class FlashDialog(QDialog):
         tid, channel = self._snapshot_transport_selection()
         self._op_seq += 1
         seq = self._op_seq
+        cancel_evt = threading.Event()
+        self._cancel_event = cancel_evt
         self._operation_active = True
         self._pending_op_seq = seq
         self._pending_result = None
@@ -2439,23 +2456,22 @@ class FlashDialog(QDialog):
 
             try:
                 conn, owns = self._open_connection(prov, transport_id=tid, channel=channel)
-                kwargs: dict[str, Any] = {
-                    "confirmed": True,
-                    "backup_path": bkp_path,
-                    "only_changed_pages": bool(only_changed_pages),
-                }
-                try:
-                    params = inspect.signature(write_eeprom_fn).parameters
-                except (TypeError, ValueError):
-                    params = {}
-                if "on_status" in params:
-                    kwargs["on_status"] = _on_status
-                elif "on_progress" in params:
-                    kwargs["on_progress"] = lambda d, t: _on_status(d, t, "")
-                if "on_stage" in params:
-                    kwargs["on_stage"] = _on_stage
-                res = write_eeprom_fn(conn, payload, **kwargs)
+                res = write_eeprom_fn(
+                    conn,
+                    payload,
+                    confirmed=True,
+                    backup_path=bkp_path,
+                    only_changed_pages=bool(only_changed_pages),
+                    on_status=_on_status,
+                    on_stage=_on_stage,
+                    cancel_check=cancel_evt.is_set,
+                )
                 result = res if isinstance(res, FlashResult) else FlashResult(ok=bool(res), detail=str(res))
+                if not result.ok and cancel_evt.is_set():
+                    err_msg = f"ABORTED: {result.detail}"
+            except FlashCancelledError as exc:
+                err_msg = f"ABORTED: {exc}"
+                result = FlashResult(ok=False, detail=str(exc))
             except Exception as exc:
                 err_msg = str(exc)
                 result = FlashResult(ok=False, detail=err_msg)

@@ -182,6 +182,38 @@ def test_flash_dialog_eeprom_buttons_confirm_dialog_and_e2e_read_write(tmp_path:
         assert fresh_bkp.read_bytes() == orig_eep
         assert bytes(sim.eeprom) == bytes(clone_eep)
         assert "1 page(s) written" in dlg.log_box.toPlainText()
+
+        # Operator abort during pre-write backup stops before writing and transitions to ABORTED.
+        orig_read_all = hitachi_prov.write_eeprom
+        abort_bkp = tmp_path / "aborted_bkp.bin"
+
+        def _abort_on_backup(conn_arg, img_arg, **kw):
+            orig_stage = kw.get("on_stage")
+
+            def _wrapped_stage(stage: str) -> None:
+                if orig_stage is not None:
+                    orig_stage(stage)
+                if stage == "backup":
+                    dlg.request_abort()
+
+            kw["on_stage"] = _wrapped_stage
+            return orig_read_all(conn_arg, img_arg, **kw)
+
+        hitachi_prov.write_eeprom = _abort_on_backup  # type: ignore[method-assign]
+        try:
+            other_eep = bytearray(clone_eep)
+            other_eep[0x0000] ^= 0xFF
+            abort_res = dlg.run_write_eeprom(
+                bytes(other_eep),
+                backup_path=abort_bkp,
+                only_changed_pages=True,
+                confirmed=True,
+            )
+            assert abort_res.ok is False
+            assert bytes(sim.eeprom) == bytes(clone_eep)
+            assert "ABORTED" in dlg.state_label.text()
+        finally:
+            hitachi_prov.write_eeprom = orig_read_all  # type: ignore[method-assign]
     finally:
         dlg.cleanup_signals()
         dlg.close()
