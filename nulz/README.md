@@ -104,7 +104,8 @@ The target prepares a locked build environment from
 `tools/can_dashboard/requirements-windows.lock`, packages `VQ CAN Telemetry.exe`
 as a PyInstaller `onedir` application with an explicit Qt plugin allowlist
 (`platforms/qwindows.dll`, `platforms/qoffscreen.dll`,
-`styles/qmodernwindowsstyle.dll`), bundles the wire schemas, configuration
+`styles/qmodernwindowsstyle.dll`, `iconengines/qsvgicon.dll`,
+`imageformats/qsvg.dll`), bundles the wire schemas, configuration
 catalog, and `tzdata`, runs both `offscreen` and native `windows` QPA smoke
 tests, and compiles `tmp/vq-can-telemetry-v<version>-windows-x64-setup.exe`
 via Inno Setup 6. `CAN_DASHBOARD_OUTPUT=<path>` selects another installer path.
@@ -214,7 +215,8 @@ other distribution is a wheel. The packager refuses an environment whose
 distributions differ from the lock. The build generates a PyInstaller `.spec`
 file in `onedir`, `windowed` mode with an explicit Qt plugin filter on
 `pyside6_library_info.collect_plugins` allowing only
-`platforms/libqcocoa.dylib` and `platforms/libqoffscreen.dylib` and excluding
+`platforms/libqcocoa.dylib`, `platforms/libqoffscreen.dylib`,
+`iconengines/libqsvgicon.dylib`, and `imageformats/libqsvg.dylib` and excluding
 `tkinter`, `QtQml`, `QtQuick`, `QtWebEngine*`, `QtMultimedia*`, `QtTest`, and
 other unused modules. It embeds Python, `PySide6-Essentials`, and `python-can`,
 preserves bundle symlinks in the ZIP, records the dashboard version and

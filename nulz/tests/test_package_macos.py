@@ -21,15 +21,16 @@ class MacosPackageTest(unittest.TestCase):
         executable = app / "Contents/MacOS" / package_macos.APP_NAME
         resources = app / "Contents/Resources"
         frameworks = app / "Contents/Frameworks"
-        plugins = frameworks / "PySide6/Qt/plugins/platforms"
+        plugins = frameworks / "PySide6/Qt/plugins"
         executable.parent.mkdir(parents=True)
         resources.mkdir(parents=True)
         frameworks.mkdir(parents=True)
-        plugins.mkdir(parents=True)
         executable.write_bytes(b"#!/bin/sh\nexit 0\n")
         executable.chmod(0o755)
-        (plugins / "libqcocoa.dylib").write_bytes(b"stub")
-        (plugins / "libqoffscreen.dylib").write_bytes(b"stub")
+        for rel in package_macos.ALLOWED_QT_PLUGINS:
+            plugin = plugins / rel
+            plugin.parent.mkdir(parents=True, exist_ok=True)
+            plugin.write_bytes(b"stub")
         (resources / "schema.json").write_text("{}\n", encoding="ascii")
         (frameworks / "schema.json").symlink_to("../Resources/schema.json")
         with (app / "Contents/Info.plist").open("wb") as destination:
@@ -50,6 +51,8 @@ class MacosPackageTest(unittest.TestCase):
         self.assertIn("pyside6_library_info.collect_plugins", spec)
         self.assertIn("platforms/libqcocoa.dylib", spec)
         self.assertIn("platforms/libqoffscreen.dylib", spec)
+        self.assertIn("iconengines/libqsvgicon.dylib", spec)
+        self.assertIn("imageformats/libqsvg.dylib", spec)
         self.assertIn("tkinter", spec)
         self.assertIn("PySide6.QtQml", spec)
         self.assertIn("PySide6.QtWebEngine", spec)

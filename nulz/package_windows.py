@@ -49,10 +49,14 @@ ALLOWED_QT_PLUGINS = frozenset({
     "platforms/qwindows.dll",
     "platforms/qoffscreen.dll",
     "styles/qmodernwindowsstyle.dll",
+    "iconengines/qsvgicon.dll",
+    "imageformats/qsvg.dll",
 })
 REQUIRED_QT_PLUGINS = frozenset({
     "platforms/qwindows.dll",
     "platforms/qoffscreen.dll",
+    "iconengines/qsvgicon.dll",
+    "imageformats/qsvg.dll",
 })
 EXCLUDED_MODULES = (
     "tkinter",

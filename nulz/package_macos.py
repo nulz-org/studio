@@ -47,6 +47,8 @@ DATA_FILES = (
 ALLOWED_QT_PLUGINS = frozenset({
     "platforms/libqcocoa.dylib",
     "platforms/libqoffscreen.dylib",
+    "iconengines/libqsvgicon.dylib",
+    "imageformats/libqsvg.dylib",
 })
 EXCLUDED_MODULES = (
     "tkinter",

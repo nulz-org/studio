@@ -270,6 +270,113 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win.deleteLater()
                 self.app.processEvents()
 
+    def test_dock_persistent_rail_pin_switching_and_titlebar_buttons(self) -> None:
+        from PySide6.QtWidgets import QAbstractButton, QWidget
+        from tools.can_dashboard.extensions import DockRegistry
+        from tools.can_dashboard.qt_ui.docks import DockHost
+
+        reg = DockRegistry(
+            (
+                DockSpec(dock_id="rom_tree", title="ROM", side="left", default_width=260, min_width=180, max_width=420, order=10),
+                DockSpec(dock_id="channels", title="Channels", side="left", default_width=244, min_width=180, max_width=400, order=20),
+                DockSpec(dock_id="agent_chat", title="AI Chat", side="left", default_width=320, min_width=220, max_width=520, order=30),
+            )
+        )
+        host = DockHost(QWidget(), registry=reg)
+        try:
+            host.resize(1000, 560)
+            host.register_dock_widget("rom_tree", QLabel("ROM"), visible=True)
+            host.register_dock_widget("channels", QLabel("Channels"), visible=False)
+            host.register_dock_widget("agent_chat", QLabel("AI Chat"), visible=False)
+            host.show()
+            self.app.processEvents()
+
+            left_rail = host.rail_for_side("left")
+            right_rail = host.rail_for_side("right")
+            self.assertEqual(left_rail.tab_ids(), ("rom_tree", "channels", "agent_chat"))
+            self.assertEqual(right_rail.tab_ids(), ())
+            self.assertFalse(right_rail.isVisible())
+
+            # Titlebar pin/close buttons use crisp QSvgRenderer icons and are never checkable slabs.
+            cont = host.cdock_widget("rom_tree").autoHideDockContainer()
+            pin_btn = cont.findChild(QAbstractButton, "dockAreaAutoHideButton")
+            close_btn = cont.findChild(QAbstractButton, "dockAreaCloseButton")
+            self.assertIsNotNone(pin_btn)
+            self.assertIsNotNone(close_btn)
+            self.assertFalse(pin_btn.isCheckable())
+            self.assertFalse(pin_btn.icon().isNull())
+            self.assertFalse(close_btn.icon().isNull())
+
+            # Clicking the titlebar Pin button pins ROM without removing its sidebar tab.
+            pin_btn.click()
+            self.app.processEvents()
+            self.assertTrue(host.is_dock_pinned("rom_tree"))
+            self.assertTrue(host.is_dock_visible("rom_tree"))
+            self.assertEqual(left_rail.tab_ids(), ("rom_tree", "channels", "agent_chat"))
+            self.assertTrue(left_rail.tab_widget("rom_tree").is_pinned())
+
+            # Pinning all remaining left docks keeps all tabs in the rail and shares one docked area.
+            host.set_dock_pinned("channels", True)
+            host.set_dock_pinned("agent_chat", True)
+            self.app.processEvents()
+            self.assertEqual(left_rail.tab_ids(), ("rom_tree", "channels", "agent_chat"))
+            for did in ("rom_tree", "channels", "agent_chat"):
+                self.assertTrue(host.is_dock_pinned(did))
+                self.assertTrue(left_rail.tab_widget(did).is_pinned())
+            rom_area = host.cdock_widget("rom_tree").dockAreaWidget()
+            self.assertIs(host.cdock_widget("channels").dockAreaWidget(), rom_area)
+            self.assertIs(host.cdock_widget("agent_chat").dockAreaWidget(), rom_area)
+            self.assertTrue(host.is_dock_visible("agent_chat"))
+            self.assertFalse(host.is_dock_visible("rom_tree"))
+            self.assertFalse(host.is_dock_visible("channels"))
+
+            # Switching between all pinned docks from the sidebar rail works seamlessly.
+            left_rail.tab_widget("rom_tree").clicked.emit("rom_tree")
+            self.app.processEvents()
+            self.assertTrue(host.is_dock_visible("rom_tree"))
+            self.assertFalse(host.is_dock_visible("agent_chat"))
+
+            left_rail.tab_widget("channels").clicked.emit("channels")
+            self.app.processEvents()
+            self.assertTrue(host.is_dock_visible("channels"))
+            self.assertFalse(host.is_dock_visible("rom_tree"))
+
+            # Clicking the active pinned rail tab collapses the panel while keeping pinned flags.
+            left_rail.tab_widget("channels").clicked.emit("channels")
+            self.app.processEvents()
+            self.assertFalse(host.is_dock_visible("channels"))
+            self.assertTrue(host.is_dock_pinned("channels"))
+
+            # Reopening from the rail restores pinned mode directly.
+            left_rail.tab_widget("rom_tree").clicked.emit("rom_tree")
+            self.app.processEvents()
+            self.assertTrue(host.is_dock_visible("rom_tree"))
+            self.assertTrue(host.is_dock_pinned("rom_tree"))
+
+            # Moving AI Chat to the right sidebar mounts it in the right rail.
+            host.set_dock_side("agent_chat", "right")
+            self.app.processEvents()
+            self.assertEqual(left_rail.tab_ids(), ("rom_tree", "channels"))
+            self.assertEqual(right_rail.tab_ids(), ("agent_chat",))
+            self.assertTrue(right_rail.isVisible())
+
+            # Layout save/restore preserves pinned docks and sides across reset.
+            saved = host.save_layout_state()
+            host.reset_layout()
+            self.app.processEvents()
+            self.assertEqual(left_rail.tab_ids(), ("rom_tree", "channels", "agent_chat"))
+            self.assertFalse(any(host.is_dock_pinned(d) for d in ("rom_tree", "channels", "agent_chat")))
+            self.assertTrue(host.restore_layout_state(saved))
+            self.app.processEvents()
+            self.assertEqual(left_rail.tab_ids(), ("rom_tree", "channels"))
+            self.assertEqual(right_rail.tab_ids(), ("agent_chat",))
+            for did in ("rom_tree", "channels", "agent_chat"):
+                self.assertTrue(host.is_dock_pinned(did))
+        finally:
+            host.shutdown()
+            host.deleteLater()
+            self.app.processEvents()
+
     def test_core_dialogs_replay_bar_and_settings_memory_only_invariant(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
