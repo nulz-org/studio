@@ -3561,12 +3561,16 @@ class DashboardMainWindow(QMainWindow):
         rom_plugin = getattr(self, "rom_plugin", None)
         rom_session = getattr(rom_plugin, "session", None)
         active_bytes: bytes | None = None
+        active_original_bytes: bytes | None = None
         active_def = None
         active_label = ""
         active_dirty = False
         active_mirror_mismatches = 0
         if rom_session is not None:
             active_bytes = bytes(rom_session.working)
+            orig = getattr(rom_session, "original", None)
+            if orig is not None:
+                active_original_bytes = bytes(orig)
             active_def = rom_session.definition
             active_dirty = bool(rom_session.is_dirty)
             active_mirror_mismatches = len(rom_session.check_mirror_parity(source="current"))
@@ -3609,6 +3613,7 @@ class DashboardMainWindow(QMainWindow):
             default_bitrate=self._bitrate,
             default_reset_channel=bool(getattr(self.controller, "reset_channel", False)),
             active_rom_bytes=active_bytes,
+            active_rom_original_bytes=active_original_bytes,
             active_rom_definition=active_def,
             active_rom_label=active_label,
             active_rom_dirty=active_dirty,

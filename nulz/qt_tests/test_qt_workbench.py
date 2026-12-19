@@ -1553,6 +1553,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         _wait_until(lambda: dlg_bad.current_result is not None and not dlg_bad._checking)
                         self.assertTrue(dlg_bad.current_result.update_available)
                         self.assertIn("15.0.0", dlg_bad.status_label.text())
+                        self.assertEqual(dlg_bad.action_btn.text(), "Download && Update")
                         self.assertNotIn("installed:", dlg_bad.status_label.text().lower())
                         self.assertNotIn("30 min", dlg_bad.auto_check_box.text().lower())
                         self.assertTrue(dlg_bad.asset_label.isHidden())
@@ -1678,12 +1679,15 @@ class QtWorkbenchShellTest(unittest.TestCase):
                             QDesktopServices.openUrl = orig_open_url
 
                         # Download succeeds and verifies SHA-256, but install is blocked while recording.
+                        self.assertEqual(dlg_ok.action_btn.text(), "Download && Update")
                         dlg_ok.start_download()
                         _wait_until(lambda: dlg_ok.verified_download is not None and not dlg_ok._downloading)
                         self.assertNotIn("SHA-256", dlg_ok.progress_detail.text())
                         self.assertIn("Ready to install v15.0.0", dlg_ok.progress_detail.text())
+                        self.assertEqual(dlg_ok.action_btn.text(), "Install && Restart")
                         self.assertFalse(dlg_ok.safety_banner.isHidden())
                         self.assertFalse(dlg_ok.action_btn.isEnabled())
+                        self.assertEqual(installed_calls, [])
                         dlg_ok._launch_verified_download()
                         self.assertEqual(installed_calls, [])
 
@@ -1696,6 +1700,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         self.assertEqual(installed_calls, [])
                         self.assertEqual(quit_calls, [])
                         self.assertIn("cancelled", dlg_ok.progress_detail.text().lower())
+                        self.assertTrue(dlg_ok.progress_bar.isHidden())
 
                         # Approving close-guard proceeds to install and requests quit.
                         confirm_box[0] = True
@@ -1704,6 +1709,35 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         self.assertEqual(quit_calls, [True])
                     finally:
                         dlg_ok.deleteLater()
+
+                    # 2a. One-click "Download & Update" with no safety blockers auto-launches install immediately.
+                    auto_installed: list[updater.VerifiedDownload] = []
+                    auto_quits: list[bool] = []
+                    dlg_auto = UpdateDialog(
+                        auto_check_updates=True,
+                        update_channel="stable",
+                        skipped_version="",
+                        auto_start_check=True,
+                        client=good_client,
+                        safety_provider=lambda: updater.InstallSafetyState(),
+                        on_confirm_quit=lambda: True,
+                        on_install_verified=lambda dl, _st: (
+                            auto_installed.append(dl),
+                            updater.LaunchInstallResult(should_quit=True, message="Launched"),
+                        )[1],
+                        on_request_quit=lambda: auto_quits.append(True),
+                        parent=win,
+                    )
+                    try:
+                        _wait_until(lambda: dlg_auto.current_result is not None and not dlg_auto._checking)
+                        self.assertEqual(dlg_auto.action_btn.text(), "Download && Update")
+                        self.assertTrue(dlg_auto.action_btn.isEnabled())
+                        dlg_auto.action_btn.click()
+                        _wait_until(lambda: bool(auto_installed) and dlg_auto.quit_requested)
+                        self.assertEqual(len(auto_installed), 1)
+                        self.assertEqual(auto_quits, [True])
+                    finally:
+                        dlg_auto.deleteLater()
 
                     # 2b. Up-to-date state hides changelog, asset summary, and release-page clutter.
                     up_to_date_client = updater.UpdateClient(
@@ -2878,25 +2912,16 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 try:
                     dlg.set_checksum_verifier(valid_cs)
                     self.assertTrue(dlg.select_provider("sim.qt"))
-                    # Fail-closed defaults and autoDefault=False on all buttons.
-                    self.assertTrue(dlg.read_only_checkbox.isChecked())
-                    self.assertTrue(dlg.dry_run_checkbox.isChecked())
-                    self.assertTrue(dlg.auto_backup_checkbox.isChecked())
-                    self.assertFalse(dlg.confirm_checkbox.isChecked())
+                    # Compact PCMflash UX: autoDefault=False on buttons, minimal modal Settings dialog.
                     self.assertFalse(dlg.write_btn.autoDefault())
                     self.assertFalse(dlg.close_btn.autoDefault())
-                    # New UX controls: separate Settings dialog, collapsible Preflight Details, Identify ECU, auto-check badges, Min VBAT, Read EEPROM, Clear Log.
                     self.assertTrue(dlg.settings_dialog.isHidden())
-                    self.assertTrue(dlg.preflight_table.isHidden())
-                    dlg.settings_toggle_btn.click()
+                    dlg.settings_btn.click()
                     self.assertFalse(dlg.settings_dialog.isHidden())
                     dlg.settings_dialog.close()
                     self.assertTrue(dlg.settings_dialog.isHidden())
-                    self.assertIn("OK", dlg.check_size_badge.text())
-                    self.assertIn("JK08A", dlg.check_id_badge.text())
+                    self.assertIn("4 KB", dlg.check_size_badge.text())
                     self.assertIn("OK", dlg.check_checksum_badge.text())
-                    self.assertAlmostEqual(dlg.min_voltage_spin.value(), 11.8, places=2)
-                    self.assertAlmostEqual(dlg.current_policy().min_battery_voltage, 11.8, places=2)
                     self.assertTrue(dlg.read_eeprom_btn.isHidden())
                     self.assertTrue(dlg.select_provider("hitachi.can_native"))
                     self.assertFalse(dlg.read_eeprom_btn.isHidden())
@@ -2908,11 +2933,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         time.sleep(0.01)
                     self.assertIn("JK08A", dlg.ecu_id_badge.text())
                     self.assertIn("12.60 V", dlg.ecu_vbat_badge.text())
-                    self.assertIn("OK", dlg.check_vbat_badge.text())
-                    self.assertIn("FLASH-JK08A-", dlg.confirm_token_edit.placeholderText())
-                    dlg.min_voltage_spin.setValue(11.2)
-                    self.assertAlmostEqual(dlg.current_policy().min_battery_voltage, 11.2, places=2)
-                    dlg.min_voltage_spin.setValue(11.8)
+                    self.assertTrue(dlg.ecu_boot_badge.isHidden())
                     dlg.clear_log_btn.click()
                     self.assertEqual(dlg.log_box.toPlainText(), "")
 
@@ -2949,35 +2970,37 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     ver_mismatch = dlg.run_verify()
                     self.assertFalse(ver_mismatch.ok)
 
-                    # 6) Dry-run write succeeds without modifying ECU or writing backup files on disk.
-                    dry_out = dlg.run_write()
+                    # 6) Explicit confirmation dialog: ready for valid image, blocked on size/checksum errors.
+                    ok_cdlg = dlg.build_confirm_dialog("write")
+                    self.assertTrue(ok_cdlg.confirm_btn.isEnabled())
+                    ok_cdlg.deleteLater()
+                    bad_cs = lambda _img: ChecksumReport(
+                        layout_key="sim",
+                        domains=(ChecksumDomainStatus("main", "sum16", 0, 1, 2),),
+                    )
+                    dlg.set_checksum_verifier(bad_cs)
+                    bad_cdlg = dlg.build_confirm_dialog("write")
+                    self.assertFalse(bad_cdlg.confirm_btn.isEnabled())
+                    bad_cdlg.deleteLater()
+                    dlg.set_checksum_verifier(valid_cs)
+
+                    # Dry-run write succeeds without modifying ECU or writing backup files on disk.
+                    dry_out = dlg.run_write(policy=dlg.current_policy(dry_run=True))
                     self.assertTrue(dry_out.ok, dry_out.error)
                     self.assertTrue(dry_out.dry_run)
                     self.assertIn("[DRY-RUN] Simulating write block 1", dlg.log_box.toPlainText())
                     self.assertEqual(sim.rom_bytes, stock)
                     self.assertFalse(backup_dir.exists())
 
-                    # 7) Toggling policy invalidates confirmation & preflight; live write without token blocked.
-                    dlg.confirm_checkbox.setChecked(True)
-                    dlg.confirm_token_edit.setText("STALE-TOKEN")
-                    dlg.read_only_checkbox.setChecked(False)
-                    self.assertFalse(dlg.confirm_checkbox.isChecked())
-                    self.assertEqual(dlg.confirm_token_edit.text(), "")
-                    dlg.dry_run_checkbox.setChecked(False)
-                    blocked = dlg.run_write()
+                    # 7) Unconfirmed write is rejected fail-closed.
+                    blocked = dlg.run_write(confirmed=False)
                     self.assertFalse(blocked.ok)
-                    self.assertGreater(dlg.preflight_table.rowCount(), 0)
 
                     # 8) Real threaded Abort via abort_btn.click() + active close guards + install_safety_state!
-                    write_tok = expected_confirmation_token(
-                        "JK08A", hashlib.sha256(tuned_bytes).hexdigest(), operation="write"
-                    )
-                    dlg.confirm_checkbox.setChecked(True)
-                    dlg.confirm_token_edit.setText(write_tok)
                     sim.pause_on_first_chunk = True
                     read_started.clear()
                     allow_next_chunk.clear()
-                    self.assertTrue(dlg.start_write())
+                    self.assertTrue(dlg.start_write(confirmed=True, mode="block"))
                     self.assertTrue(read_started.wait(timeout=3.0))
                     # Pump queued state_changed signal onto GUI thread.
                     for _ in range(10):
@@ -2991,6 +3014,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertFalse(win._menu_actions["conn.auto"].isEnabled())
                     self.assertFalse(win._menu_actions["app.check_updates"].isEnabled())
                     self.assertFalse(win._menu_actions["tools.protocol"].isEnabled())
+                    self.assertFalse(dlg.settings_btn.isEnabled())
                     # reject / accept / done / close must all refuse while flashing is active.
                     dlg.reject()
                     dlg.accept()
@@ -3007,47 +3031,38 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertFalse(win._flashing_active)
                     self.assertTrue(win._menu_actions["tools.flasher"].isEnabled())
                     self.assertEqual(sim.rom_bytes, stock)
-                    # Confirmation was cleared after write attempt.
-                    self.assertFalse(dlg.confirm_checkbox.isChecked())
-                    self.assertEqual(dlg.confirm_token_edit.text(), "")
 
-                    # 9) Real block write + Verify PASS + backup captured.
-                    dlg.confirm_checkbox.setChecked(True)
-                    dlg.confirm_token_edit.setText(write_tok)
-                    ok_write = dlg.run_write()
+                    # 9) Real block write + Verify PASS + explicit backup policy captured.
+                    ok_write = dlg.run_write(
+                        confirmed=True,
+                        mode="block",
+                        policy=dlg.current_policy(require_readback_backup=True),
+                    )
                     self.assertTrue(ok_write.ok, ok_write.error)
                     self.assertEqual(sim.rom_bytes, tuned_bytes)
                     self.assertTrue(dlg.run_verify().ok)
                     self.assertIsNotNone(dlg.last_backup_path)
 
-                    # 10) Stale RomDefinition is cleared when switching to an unmatched ROM image.
+                    # 10) Stale RomDefinition is cleared & size mismatch blocks confirm dialog.
                     dlg.set_target_image(b"\x00" * 64, rom_definition=None, label="unknown.bin")
                     self.assertIsNone(dlg._rom_definition)
+                    size_cdlg = dlg.build_confirm_dialog("write")
+                    self.assertFalse(size_cdlg.confirm_btn.isEnabled())
+                    size_cdlg.deleteLater()
                     # Restore matched tuned2 image for fault + recovery test.
                     sim.fail_write_after_blocks = 0
                     tuned2 = bytearray(tuned_bytes)
                     tuned2[0x800] ^= 0xFF
                     dlg.set_target_image(bytes(tuned2), rom_definition=None, label="tuned2.bin")
                     self.assertIs(dlg._rom_definition, rom_def)
-                    dlg.confirm_checkbox.setChecked(True)
-                    dlg.confirm_token_edit.setText(
-                        expected_confirmation_token(
-                            "JK08A", hashlib.sha256(bytes(tuned2)).hexdigest(), operation="write"
-                        )
-                    )
-                    fault_out = dlg.run_write()
+                    fault_out = dlg.run_write(confirmed=True, mode="block")
                     self.assertFalse(fault_out.ok)
                     self.assertTrue(fault_out.ecu_corrupted_possible)
                     self.assertTrue(sim.corrupted)
 
-                    # Recovery restores exact stock image from verified backup (and refuses if backup missing).
+                    # Recovery restores exact stock image.
                     sim.fail_write_after_blocks = None
-                    rec_tok = expected_confirmation_token(
-                        "JK08A", hashlib.sha256(stock).hexdigest(), operation="recovery"
-                    )
-                    dlg.confirm_checkbox.setChecked(True)
-                    dlg.confirm_token_edit.setText(rec_tok)
-                    rec_out = dlg.run_recovery(backup_image=stock)
+                    rec_out = dlg.run_recovery(backup_image=stock, confirmed=True)
                     self.assertTrue(rec_out.ok, rec_out.error)
                     self.assertFalse(sim.corrupted)
                     self.assertEqual(sim.rom_bytes, stock)
@@ -3055,9 +3070,10 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertFalse(win.install_safety_state().flashing)
 
                     # 11) Round-2 UI safety checks:
-                    # (a) Recovery preflight without backup fails closed (no fallback to _target_image).
+                    # (a) Recovery without any image fails closed.
+                    dlg._target_image = b""
                     dlg._last_backup_bytes = None
-                    self.assertIsNone(dlg.run_preflight("recovery"))
+                    self.assertFalse(dlg.run_recovery(confirmed=True).ok)
                     # (b) Blocked run_read returns ok=False (never stale _pending_result from previous op).
                     bus_conflict["reason"] = "active recording"
                     self.assertTrue(dlg.select_provider("nisprog.sh705x"))
@@ -3069,9 +3085,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertTrue(dlg.select_provider("sim.qt"))
                     dlg.set_target_image(tuned_bytes, rom_definition=rom_def, label="tuned.bin")
                     dlg._rom_definition_resolver = lambda _b: (_ for _ in ()).throw(RuntimeError("boom"))
-                    dlg.confirm_checkbox.setChecked(True)
-                    dlg.confirm_token_edit.setText(write_tok)
-                    ok_after_err = dlg.run_write()
+                    ok_after_err = dlg.run_write(confirmed=True, mode="block")
                     self.assertTrue(ok_after_err.ok, ok_after_err.error)
                     self.assertFalse(dlg.is_operation_active)
                     self.assertFalse(win._flashing_active)
@@ -3254,7 +3268,6 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 try:
                     dlg2._begin_worker(
                         operation="read",
-                        is_preflight=False,
                         target_fn=lambda: (unblock.wait(5.0), None)[1],
                     )
                     self.assertTrue(win._flashing_active)

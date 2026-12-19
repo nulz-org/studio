@@ -120,8 +120,8 @@ class HitachiCanFlashProvider:
     provider_id = HITACHI_CAN_PROVIDER_ID
     display_name = "Hitachi SH7058/SH7059 Native CAN Flasher"
     supported_ecus = (
-        "Hitachi SH7058 CAN (JK08A / JK00C / JK00D / JK78C)",
-        "Hitachi SH7059 CAN (1ME3B / 1ND0A / 1EK7A)",
+        "Hitachi SH7058 CAN (1 MB)",
+        "Hitachi SH7059 CAN (1.5 MB)",
     )
 
     def __init__(
@@ -284,6 +284,13 @@ class HitachiCanFlashProvider:
         if conn_ref() is connection and len(data) == image_len:
             return data
         return None
+
+    def prime_reference(self, connection: Any, reference_image: bytes | bytearray) -> None:
+        """Bind a caller-supplied baseline ROM image for fast cal-only diff writes."""
+        try:
+            self._last_read = (weakref.ref(connection), bytes(reference_image))
+        except TypeError:
+            self._last_read = None
 
     def read_eeprom(
         self,

@@ -496,3 +496,55 @@ def test_preflight_ignores_immutable_low_rom_checksum_mismatch_but_blocks_writab
         )
         cs_real_bad = next(c for c in rep_real_bad.checks if c.code == "checksum_valid")
         assert cs_real_bad.passed is False
+
+
+def test_supplied_reference_image_enables_fast_cal_only_write_without_readback() -> None:
+    """When reference_image is provided and require_readback_backup=False, block mode diffs in memory and writes 34 81 directly."""
+    stock = build_synthetic_rom(rom_size=0x180000, key32=0x04C9BD9F, part_tag=b"11ME3B00000")
+    cal_tune = bytearray(stock)
+    cal_tune[0x8500:0x8540] = b"\x77\x88" * 32
+    recalc_dual_sum16(cal_tune)
+    cal_bytes = bytes(cal_tune)
+
+    sim = HitachiEcuSimulator(stock, part_number=b"11ME3B00000", battery_voltage_v=12.4)
+    conn = _SimulatorDashboardConnection(sim)
+    conn.open()
+    provider = _fast_provider(mcu="auto", qualified=True)
+
+    read_calls = {"n": 0}
+    orig_read = provider.read_rom
+
+    def _counting_read(*args, **kwargs):
+        read_calls["n"] += 1
+        return orig_read(*args, **kwargs)
+
+    provider.read_rom = _counting_read  # type: ignore[method-assign]
+
+    ident = provider.identify_ecu(conn)
+    token = expected_confirmation_token(
+        ident.display_id, hashlib.sha256(cal_bytes).hexdigest(), operation="write"
+    )
+    policy = FlashPolicy(
+        read_only=False,
+        dry_run=False,
+        require_checksum=False,
+        require_rom_id_match=False,
+        require_size_match=True,
+        require_readback_backup=False,
+        verify_after_write=False,
+    )
+    fsm = FlashStateMachine()
+    out = fsm.write_rom(
+        provider,
+        conn,
+        cal_bytes,
+        policy=policy,
+        confirmed=True,
+        confirm_token=token,
+        mode="block",
+        reference_image=stock,
+    )
+    assert out.ok is True, out.error or out.detail
+    assert "cal_only" in out.detail
+    assert read_calls["n"] == 0, "should not run full ECU readback when reference_image is supplied"
+    assert bytes(sim.flash) == cal_bytes

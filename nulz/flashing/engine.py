@@ -1616,6 +1616,7 @@ class FlashStateMachine:
         mode: FlashWriteMode = "block",
         checksum_verifier: Callable[[bytes], ChecksumReport | bool] | None = None,
         ecu_identity: FlashEcuIdentity | None = None,
+        reference_image: bytes | bytearray | None = None,
         on_progress: Callable[[FlashProgress], None] | None = None,
     ) -> FlashSessionOutcome:
         """Execute a fail-closed ECU write (block or full) with mandatory preflight and backup."""
@@ -1678,13 +1679,30 @@ class FlashStateMachine:
             elif caps.block_size <= 0:
                 raise ValueError(f"invalid provider block_size={caps.block_size}")
 
-            # Automatic stock/readback backup before ANY erase/write.
+            # Automatic stock/readback backup before ANY erase/write, unless caller supplied a reference
+            # image for diffing and automatic readback backup is disabled.
             ecu_readback: bytes | None = None
+            has_supplied_ref = (
+                reference_image is not None
+                and len(reference_image) == len(img)
+                and not eff_policy.require_readback_backup
+            )
             need_readback = (
                 (not eff_policy.dry_run and eff_policy.require_readback_backup)
-                or (mode == "block")
+                or (mode == "block" and not has_supplied_ref)
             )
-            if need_readback and caps.supports_read:
+            if has_supplied_ref and mode == "block" and not need_readback:
+                ecu_readback = bytes(reference_image)
+                prime_fn = getattr(provider, "prime_reference", None)
+                if callable(prime_fn):
+                    prime_fn(connection, ecu_readback)
+                compare_report = compare_rom_images(
+                    ecu_readback,
+                    img,
+                    block_size=caps.block_size,
+                    erase_blocks=caps.erase_blocks,
+                )
+            elif need_readback and caps.supports_read:
                 self._set_state(
                     "backup",
                     on_progress=on_progress,
@@ -2023,6 +2041,7 @@ class FlashStateMachine:
         confirm_token: str = "",
         checksum_verifier: Callable[[bytes], ChecksumReport | bool] | None = None,
         ecu_identity: FlashEcuIdentity | None = None,
+        reference_image: bytes | bytearray | None = None,
         on_progress: Callable[[FlashProgress], None] | None = None,
     ) -> FlashSessionOutcome:
         """Recover an ECU from a verified backup image (skips readback of corrupted flash)."""
