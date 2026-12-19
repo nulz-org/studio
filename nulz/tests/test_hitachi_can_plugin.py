@@ -767,7 +767,7 @@ def test_dashboard_hitachi_provider_borrows_gs_usb_hw_isotp_and_disarms() -> Non
 
 def test_dashboard_hitachi_provider_eeprom_ram_kernel_read_and_write(tmp_path: Path) -> None:
     """HitachiCanFlashProvider.read_eeprom() and write_eeprom() run full 10 FA RAM-kernel lifecycle."""
-    from tools.hitachi_flasher.tests.test_eep_kernel_client import _HandoffCanBus
+    from tools.hitachi_flasher.simulator import HitachiEepHandoffBus
 
     stock = build_synthetic_rom(rom_size=0x180000, key32=0x04C9BD9F, part_tag=b"11ME3B00000")
     orig_eep = bytes((i * 23 + 11) & 0xFF for i in range(4096))
@@ -775,7 +775,7 @@ def test_dashboard_hitachi_provider_eeprom_ram_kernel_read_and_write(tmp_path: P
     clone_eep[0x0300:0x0320] = b"JN1BV36A08M654321" + bytes(15)
 
     sim = HitachiEcuSimulator(stock, eeprom_bytes=orig_eep, part_number=b"11ME3B00000")
-    bridge = _HandoffCanBus(sim)
+    bridge = HitachiEepHandoffBus(sim)
 
     class _BridgeDashboardConnection(TransportConnection):
         def __init__(self) -> None:
