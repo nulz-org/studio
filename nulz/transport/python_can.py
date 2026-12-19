@@ -69,6 +69,13 @@ def reset_pcan_channel(channel: str) -> None:
     PCANBasic().Uninitialize(handle)
 
 
+def patch_gs_usb_macos_start() -> bool:
+    """Avoid ``libusb_reset_device()`` in ``gs_usb.GsUsb.start()`` on macOS."""
+    from tools.hitachi_flasher.candlelight_isotp import patch_gs_usb_macos_start as _patch
+
+    return _patch()
+
+
 _HARDWARE_LISTEN_ONLY_INTERFACES: frozenset[str] = frozenset(
     {"pcan", "kvaser", "slcan", "vector", "virtual"}
 )
@@ -184,6 +191,8 @@ class PythonCanConnection(TransportConnection):
             if iface == "pcan" and self.config.reset_channel:
                 self._reset_pcan_fn(self.config.channel)
                 did_pcan_reset = True
+            elif iface == "gs_usb":
+                patch_gs_usb_macos_start()
             kwargs = _build_python_can_kwargs(self.config, can_mod)
             self._bus = can_mod.Bus(**kwargs)
             self._open = True
@@ -206,6 +215,15 @@ class PythonCanConnection(TransportConnection):
                 bus.shutdown()
             except Exception as exc:
                 errors.append(f"shutdown failed: {exc}")
+            if (self.config.interface or "").strip().lower() == "gs_usb":
+                gs_dev = getattr(getattr(bus, "gs_usb", None), "gs_usb", None)
+                if gs_dev is not None:
+                    try:
+                        import usb.util
+
+                        usb.util.dispose_resources(gs_dev)
+                    except Exception:
+                        pass
         iface = (self.config.interface or "pcan").strip().lower()
         if was_open and iface == "pcan" and self.config.reset_channel:
             try:

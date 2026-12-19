@@ -7,10 +7,11 @@ the workbench ``FlashProvider`` and ``PluginHost`` contracts.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import time
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 import weakref
 
 from tools.can_dashboard.flashing.types import FlashCapabilities, FlashEcuIdentity
@@ -41,6 +42,7 @@ from tools.can_dashboard.transport.isotp import IsoTpError, IsoTpTimeoutError
 from tools.hitachi_flasher import (
     CAL_START,
     CODE_START,
+    CandleLightIsoTpTransport,
     DEFAULT_RX_ID,
     DEFAULT_TX_ID,
     FlashCancelledError,
@@ -55,6 +57,8 @@ from tools.hitachi_flasher import (
     TransportDisconnectedError,
     TransportError as HitachiTransportError,
     TransportTimeoutError as HitachiTimeoutError,
+    extract_gs_usb_device_from_python_can,
+    probe_candlelight_isotp,
     recalc_dual_sum16,
     verify_dual_sum16,
 )
@@ -226,6 +230,53 @@ class HitachiCanFlashProvider:
             voltage_reader=voltage_reader,
         )
 
+    def _try_borrow_candlelight_isotp(
+        self,
+        connection: Any,
+    ) -> tuple[CandleLightIsoTpTransport, Callable[[], float | None] | None] | None:
+        base_conn = getattr(connection, "connection", connection)
+        bus = getattr(base_conn, "bus", None)
+        if bus is None:
+            return None
+        usb_dev = extract_gs_usb_device_from_python_can(bus)
+        if usb_dev is None:
+            return None
+        info = probe_candlelight_isotp(usb_dev, channel=0)
+        if info is None:
+            return None
+        hw_transport = CandleLightIsoTpTransport(
+            usb_dev,
+            info=info,
+            channel=0,
+            tx_id=int(self.config.tx_id),
+            rx_id=int(self.config.rx_id),
+            manage_bus=False,
+            clock=self._clock,
+        )
+        voltage_reader: Callable[[], float | None] | None = None
+        read_vbatt = getattr(base_conn, "read_battery_voltage", None)
+        if callable(read_vbatt):
+            voltage_reader = read_vbatt
+        return hw_transport, voltage_reader
+
+    @contextmanager
+    def _open_flasher(self, connection: Any) -> Iterator[HitachiCanFlasher]:
+        borrowed = self._try_borrow_candlelight_isotp(connection)
+        if borrowed is not None:
+            hw_transport, voltage_reader = borrowed
+            try:
+                yield HitachiCanFlasher(
+                    hw_transport,
+                    config=self.config.flasher,
+                    clock=self._clock,
+                    sleep=self._sleep,
+                    voltage_reader=voltage_reader,
+                )
+            finally:
+                hw_transport.close()
+            return
+        yield self._build_flasher(connection)
+
     def _wrap_progress(
         self,
         on_progress: Callable[[int, int], None] | None,
@@ -245,8 +296,8 @@ class HitachiCanFlashProvider:
         return _cb
 
     def identify_ecu(self, connection: Any) -> FlashEcuIdentity:
-        flasher = self._build_flasher(connection)
-        ident = flasher.identify()
+        with self._open_flasher(connection) as flasher:
+            ident = flasher.identify()
         extra: dict[str, str] = {}
         if ident.cal_id:
             extra["cal_id"] = ident.cal_id
@@ -275,8 +326,8 @@ class HitachiCanFlashProvider:
         *,
         on_progress: Callable[[int, int], None] | None = None,
     ) -> bytes:
-        flasher = self._build_flasher(connection)
-        data = flasher.read_rom(on_progress=self._wrap_progress(on_progress))
+        with self._open_flasher(connection) as flasher:
+            data = flasher.read_rom(on_progress=self._wrap_progress(on_progress))
         try:
             self._last_read = (weakref.ref(connection), data)
         except TypeError:
@@ -304,8 +355,8 @@ class HitachiCanFlashProvider:
         *,
         on_progress: Callable[[int, int], None] | None = None,
     ) -> bytes:
-        flasher = self._build_flasher(connection)
-        return flasher.read_eeprom(on_progress=self._wrap_progress(on_progress))
+        with self._open_flasher(connection) as flasher:
+            return flasher.read_eeprom(on_progress=self._wrap_progress(on_progress))
 
     def verify_image_checksums(self, image: bytes | bytearray) -> ChecksumReport | None:
         """Verify Hitachi bootloader dual-SUM16 checksums (0x8200 / 0x20000) without a RomDefinition."""
@@ -397,14 +448,14 @@ class HitachiCanFlashProvider:
                 ok=False,
                 detail="Hitachi CAN write rejected: confirmed=True required.",
             )
-        flasher = self._build_flasher(connection)
         ref = self._matching_reference(connection, len(image))
         try:
-            rep = flasher.write_rom(
-                image,
-                reference_image=ref,
-                on_progress=self._wrap_progress(on_progress, skip_erase_polls=True),
-            )
+            with self._open_flasher(connection) as flasher:
+                rep = flasher.write_rom(
+                    image,
+                    reference_image=ref,
+                    on_progress=self._wrap_progress(on_progress, skip_erase_polls=True),
+                )
             return FlashResult(
                 ok=rep.ok,
                 bytes_transferred=rep.bytes_written,
@@ -478,7 +529,6 @@ class HitachiCanFlashProvider:
                 ),
             )
 
-        flasher = self._build_flasher(connection)
         ref = self._matching_reference(connection, len(image))
         cal_blocks = (
             _AUTO_CAL_BLOCK_INDICES
@@ -486,18 +536,19 @@ class HitachiCanFlashProvider:
             else _EXPLICIT_CAL_BLOCK_INDICES
         )
         try:
-            if block_set <= cal_blocks and ref is not None:
-                rep = flasher.write_calibrations(
-                    image,
-                    reference_image=ref,
-                    on_progress=self._wrap_progress(on_progress, skip_erase_polls=True),
-                )
-            else:
-                rep = flasher.write_rom(
-                    image,
-                    reference_image=ref,
-                    on_progress=self._wrap_progress(on_progress, skip_erase_polls=True),
-                )
+            with self._open_flasher(connection) as flasher:
+                if block_set <= cal_blocks and ref is not None:
+                    rep = flasher.write_calibrations(
+                        image,
+                        reference_image=ref,
+                        on_progress=self._wrap_progress(on_progress, skip_erase_polls=True),
+                    )
+                else:
+                    rep = flasher.write_rom(
+                        image,
+                        reference_image=ref,
+                        on_progress=self._wrap_progress(on_progress, skip_erase_polls=True),
+                    )
             return FlashResult(
                 ok=rep.ok,
                 bytes_transferred=rep.bytes_written,
@@ -529,12 +580,12 @@ class HitachiCanFlashProvider:
                 ok=False,
                 detail="Hitachi CAN recovery rejected: confirmed=True required.",
             )
-        flasher = self._build_flasher(connection)
         try:
-            rep = flasher.recover_ecu(
-                backup_image,
-                on_progress=self._wrap_progress(on_progress, skip_erase_polls=True),
-            )
+            with self._open_flasher(connection) as flasher:
+                rep = flasher.recover_ecu(
+                    backup_image,
+                    on_progress=self._wrap_progress(on_progress, skip_erase_polls=True),
+                )
             return FlashResult(
                 ok=rep.ok,
                 bytes_transferred=rep.bytes_written,
