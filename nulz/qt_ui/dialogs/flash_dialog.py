@@ -1583,25 +1583,23 @@ class FlashDialog(QDialog):
                             ("Full flash (0x8200..end)", "full"),
                         ]
                         write_mode_note = (
-                            f"Diff vs baseline: {cmp.differing_bytes} B changed, all inside "
-                            "calibration area (fast write, no full read required)."
+                            f"{cmp.differing_bytes} B changed in calibration area (0x8200..0x1FFFF)."
                         )
                     else:
                         write_mode_options = [
                             ("Full flash (0x8200..end)", "full"),
                         ]
                         write_mode_note = (
-                            f"Diff vs baseline: {cmp.differing_bytes} B changed including code "
-                            ">= 0x20000 (full flash required)."
+                            f"{cmp.differing_bytes} B changed, including code >= 0x20000 "
+                            "(full flash required)."
                         )
             else:
                 write_mode_options = [
                     ("Full flash (0x8200..end)", "full"),
-                    ("Read ECU & write diff (auto cal-only / full)", "block_read"),
                 ]
                 write_mode_note = (
-                    "No baseline read in this session. Full flash writes directly without "
-                    "reading the ECU first."
+                    "Writes full flash (0x8200..end). Open via ROM Editor or Read ROM first "
+                    "to enable fast calibration-only diff write."
                 )
 
         return FlashConfirmDialog(
@@ -2178,8 +2176,6 @@ class FlashDialog(QDialog):
                 mode="block",
                 reference_image=self._best_reference_for_target(),
             )
-        elif choice == "block_read":
-            self.start_write(confirmed=True, mode="block", reference_image=None)
         else:
             self.start_write(confirmed=True, mode="full", reference_image=None)
 
