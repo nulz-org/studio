@@ -492,6 +492,7 @@ class SettingsDialog(QDialog):
         form.addRow("Bitrate / baud:", self.bitrate_combo)
 
         self._populate_interfaces_for_provider(preferred_interface=interface)
+        self.interface_combo.currentTextChanged.connect(self._on_interface_changed)
 
         self.ack_check = QCheckBox("ACK \u00b7 active acknowledgement (required for control frames)", conn_tab)
         self.ack_check.setChecked(bool(ack))
@@ -730,6 +731,30 @@ class SettingsDialog(QDialog):
             self.interface_combo.setCurrentIndex(0)
         self.interface_combo.blockSignals(False)
 
+    def _on_interface_changed(self, text: str) -> None:
+        if self._selected_provider_id() != "python-can":
+            return
+        from tools.can_dashboard.transport.python_can import _INTERFACE_DEFAULT_CHANNELS
+
+        iface = text.strip().lower()
+        default_ch = _INTERFACE_DEFAULT_CHANNELS.get(iface)
+        if not default_ch:
+            return
+        cur = self.channel_combo.currentText().strip()
+        known_defaults = {
+            "PCAN_USBBUS1",
+            "PCAN_USBBUS2",
+            "PCAN_USBBUS3",
+            "PCAN_USBBUS4",
+            *set(_INTERFACE_DEFAULT_CHANNELS.values()),
+        }
+        if not cur or cur in known_defaults:
+            self.channel_combo.blockSignals(True)
+            if self.channel_combo.findText(default_ch) < 0:
+                self.channel_combo.addItem(default_ch)
+            self.channel_combo.setCurrentText(default_ch)
+            self.channel_combo.blockSignals(False)
+
     def _on_provider_changed(self) -> None:
         pid = self._selected_provider_id()
         self._discovered_devices = []
@@ -857,9 +882,11 @@ class SettingsDialog(QDialog):
                 return
         channel = self.channel_combo.currentText().strip()
         if not channel:
-            if provider_id == "python-can" and interface == "pcan":
-                channel = "PCAN_USBBUS1"
-            elif not self.demo_check.isChecked():
+            if provider_id == "python-can":
+                from tools.can_dashboard.transport.python_can import _INTERFACE_DEFAULT_CHANNELS
+
+                channel = _INTERFACE_DEFAULT_CHANNELS.get(interface, "")
+            if not channel and not self.demo_check.isChecked():
                 self.select_section(self._conn_tab_index)
                 self.error_label.setText(
                     f"Channel / DLL path is required for {provider_id}/{interface}"

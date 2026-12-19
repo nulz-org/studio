@@ -1091,6 +1091,8 @@ def _run_transport(
                         break
                 elif control_requests is not None and not control_requests.empty():
                     break
+                if not getattr(conn, "supports_nonblocking_burst_drain", True):
+                    break
                 try:
                     frame = conn.recv_frame(timeout_s=0.0)
                     consecutive_transient = 0

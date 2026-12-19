@@ -641,11 +641,66 @@ def test_dashboard_hitachi_provider_borrows_gs_usb_hw_isotp_and_disarms() -> Non
 
     from tools.hitachi_flasher.candlelight_isotp import (
         GS_ISOTP_CFG_ENABLE,
+        GS_ISOTP_FEAT_EXTENDED,
+        GS_ISOTP_FEAT_HW_FILTER,
+        GS_ISOTP_FEAT_NRC78,
+        GS_ISOTP_FEAT_STMIN_US,
+        GS_ISOTP_MAGIC,
         GS_ISOTP_OK,
+        GS_ISOTP_PKT_MAGIC,
+        GS_ISOTP_PROTOCOL_VER,
         GS_USB_BREQ_ISOTP_CONFIG,
+        GS_USB_BREQ_ISOTP_INFO,
+        GS_USB_BREQ_ISOTP_RESET,
+        GS_USB_BREQ_MODE,
     )
     from tools.hitachi_flasher.isotp import IsoTpTransport
-    from tools.hitachi_flasher.tests.test_candlelight_isotp import FakeCandleLightUsb
+
+    class _LocalFakeCandleLightUsb:
+        def __init__(self, pdu_handler) -> None:
+            self._pdu_handler = pdu_handler
+            self.ctrl_log: list[tuple[int, int, int, bytes]] = []
+            self.isotp_enabled = False
+            self._reads: list[bytes] = []
+
+        def ctrl_transfer(self, bm, breq, wv=0, wi=0, data=None, timeout=None) -> bytes:
+            if bm & 0x80:
+                self.ctrl_log.append((bm, breq, wv, b""))
+                if breq == GS_USB_BREQ_ISOTP_INFO:
+                    feats = (
+                        GS_ISOTP_FEAT_HW_FILTER
+                        | GS_ISOTP_FEAT_NRC78
+                        | GS_ISOTP_FEAT_EXTENDED
+                        | GS_ISOTP_FEAT_STMIN_US
+                    )
+                    return struct.pack(
+                        "<4sHHIBBH",
+                        GS_ISOTP_MAGIC,
+                        GS_ISOTP_PROTOCOL_VER,
+                        512,
+                        feats,
+                        1 if self.isotp_enabled else 0,
+                        32,
+                        0,
+                    )
+                raise OSError(f"unexpected IN ctrl 0x{breq:02X}")
+            payload = bytes(data or b"")
+            self.ctrl_log.append((bm, breq, wv, payload))
+            if breq == GS_USB_BREQ_ISOTP_CONFIG:
+                self.isotp_enabled = bool(struct.unpack("<IIIBBBBHHHH", payload)[2] & GS_ISOTP_CFG_ENABLE)
+            elif breq in (GS_USB_BREQ_MODE, GS_USB_BREQ_ISOTP_RESET):
+                if breq == GS_USB_BREQ_MODE:
+                    self.isotp_enabled = False
+            return b""
+
+        def write(self, _ep, data: bytes, timeout=None) -> int:
+            _magic, seq, cmd, tx_len, timeout_ms = struct.unpack_from("<2sBBHH", data, 0)
+            status, resp, elapsed = self._pdu_handler(cmd, data[8 : 8 + tx_len], timeout_ms, seq)
+            self._reads.append(struct.pack("<2sBBHH", GS_ISOTP_PKT_MAGIC, seq, status, len(resp), elapsed) + resp)
+            return len(data)
+
+        def read(self, _ep, _size: int, timeout=None) -> bytes:
+            return self._reads.pop(0)
 
     stock_rom = build_synthetic_rom(rom_size=0x100000)
     sim = HitachiEcuSimulator(stock_rom)
@@ -656,7 +711,7 @@ def test_dashboard_hitachi_provider_borrows_gs_usb_hw_isotp_and_disarms() -> Non
         return tick[0]
 
     ecu_isotp = IsoTpTransport(sim, clock=_sim_clock, sleep=lambda _s: None)
-    usb_dev = FakeCandleLightUsb(
+    usb_dev = _LocalFakeCandleLightUsb(
         pdu_handler=lambda cmd, pdu, t, _s: (GS_ISOTP_OK, ecu_isotp.request(pdu, timeout_s=t / 1000.0), 10)
     )
 

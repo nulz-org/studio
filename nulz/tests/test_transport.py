@@ -1320,6 +1320,11 @@ class ExternalSensorsAndTimelineMergeTests(unittest.TestCase):
             self.assertIsNotNone(frame)
             assert frame is not None
             self.assertEqual(frame.arbitration_id, 0x7E8)
+            self.assertFalse(conn.supports_nonblocking_burst_drain)
+        with prov.open(
+            TransportConfig(provider_id="python-can", interface="pcan", channel="PCAN_USBBUS1", listen_only=True)
+        ) as pcan_conn:
+            self.assertTrue(pcan_conn.supports_nonblocking_burst_drain)
 
     def test_isotp_invalid_sf_ff_preserves_active_rx_and_ncr_timeout_type(self) -> None:
         rx = IsoTpReceiver(require_exact_dlc=False, n_cr_timeout=0.5)

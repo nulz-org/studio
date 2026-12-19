@@ -69,6 +69,13 @@ def reset_pcan_channel(channel: str) -> None:
     PCANBasic().Uninitialize(handle)
 
 
+def ensure_pyusb_libusb_backend() -> bool:
+    """Wire bundled ``libusb_package`` into ``pyusb``'s ``libusb1`` backend when installed."""
+    from tools.hitachi_flasher.candlelight_isotp import ensure_pyusb_libusb_backend as _ensure
+
+    return _ensure()
+
+
 def patch_gs_usb_macos_start() -> bool:
     """Avoid ``libusb_reset_device()`` in ``gs_usb.GsUsb.start()`` on macOS."""
     from tools.hitachi_flasher.candlelight_isotp import patch_gs_usb_macos_start as _patch
@@ -192,6 +199,7 @@ class PythonCanConnection(TransportConnection):
                 self._reset_pcan_fn(self.config.channel)
                 did_pcan_reset = True
             elif iface == "gs_usb":
+                ensure_pyusb_libusb_backend()
                 patch_gs_usb_macos_start()
             kwargs = _build_python_can_kwargs(self.config, can_mod)
             self._bus = can_mod.Bus(**kwargs)
@@ -233,6 +241,13 @@ class PythonCanConnection(TransportConnection):
         if errors:
             raise TransportError("; ".join(errors))
 
+    @property
+    def supports_nonblocking_burst_drain(self) -> bool:
+        # gs_usb is a synchronous libusb Bulk IN transport with no OS ring buffer;
+        # calling recv(0.0) triggers a 1 ms USB transfer that cancels mid-flight on
+        # VirtualHere/USB boundaries and eats live CAN frames.
+        return (self.config.interface or "").strip().lower() != "gs_usb"
+
     def is_transient_error(self, error: Exception) -> bool:
         iface = (self.config.interface or "pcan").strip().lower()
         return iface == "pcan" and is_transient_pcan_error(error)
@@ -241,11 +256,17 @@ class PythonCanConnection(TransportConnection):
         bus = self._bus
         if bus is None:
             raise TransportError("CAN bus is not open")
+        iface = (self.config.interface or "pcan").strip().lower()
         timeout_val = max(0.0, float(timeout_s))
         deadline = time.monotonic() + timeout_val
         skipped = 0
         while True:
-            rem = 0.0 if timeout_val == 0.0 else max(0.0, deadline - time.monotonic())
+            if timeout_val == 0.0:
+                rem = 0.0
+            else:
+                rem = max(0.0, deadline - time.monotonic())
+                if iface == "gs_usb":
+                    rem = max(0.02, rem)
             msg = bus.recv(timeout=rem)
             if msg is None:
                 return None
@@ -402,6 +423,8 @@ class PythonCanTransport(TransportProvider):
                 if not (iface == "socketcan" and sys.platform != "linux")
             ]
             for iface in probe_ifaces:
+                if iface == "gs_usb":
+                    ensure_pyusb_libusb_backend()
                 try:
                     cfgs = can_mod.detect_available_configs(interfaces=[iface])
                 except Exception:
@@ -424,6 +447,41 @@ class PythonCanTransport(TransportProvider):
                                 ch = str(int(idx_val))
                     if ch:
                         _add(iface, ch, f"{iface}: {label_suffix}", details=dict(cfg))
+
+        # Direct pyusb/libusb_package discovery for gs_usb / candleLight adapters
+        # (python-can 4.6's detect_available_configs does not always enumerate gs_usb).
+        if not any(d.interface == "gs_usb" for d in found):
+            try:
+                from tools.hitachi_flasher.candlelight_isotp import _find_gs_usb_devices
+
+                for idx, dev in enumerate(_find_gs_usb_devices()):
+                    bus_val = getattr(dev, "bus", None)
+                    addr_val = getattr(dev, "address", None)
+                    prod = ""
+                    try:
+                        prod = str(getattr(dev, "product", "") or "").strip()
+                    except Exception:
+                        prod = ""
+                    ch = (
+                        f"{int(bus_val)}:{int(addr_val)}"
+                        if bus_val is not None and addr_val is not None
+                        else str(idx)
+                    )
+                    label = f"gs_usb: {prod} ({ch})" if prod else f"gs_usb: {ch}"
+                    _add(
+                        "gs_usb",
+                        ch,
+                        label,
+                        details={
+                            "interface": "gs_usb",
+                            "bus": bus_val,
+                            "address": addr_val,
+                            "index": idx,
+                            "product": prod,
+                        },
+                    )
+            except Exception:
+                pass
 
         # Linux sysfs SocketCAN discovery fallback (can*, vcan*, slcan*).
         if sys.platform == "linux":
