@@ -7,20 +7,16 @@ import json
 import math
 
 import PySide6QtAds as QtAds
-from PySide6.QtCore import QByteArray, QMimeData, QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QByteArray, QMimeData, QPoint, Qt, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
     QContextMenuEvent,
     QDrag,
     QEnterEvent,
-    QFont,
-    QFontMetrics,
     QIcon,
     QKeyEvent,
     QMouseEvent,
-    QPainter,
-    QPaintEvent,
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -396,12 +392,11 @@ def _rail_palette(theme: ThemeTokens) -> dict[str, str]:
             "border": "#282828",
             "hover_accent": "#555555",
             "active_accent": "#7a7a7a",
-            "pin_dot": "#8e8e8e",
             "text_idle": theme.muted,
             "text_active": theme.text,
             "splitter_bg": "#242424",
-            "title_btn_hover": "rgba(255, 255, 255, 26)",
-            "title_btn_press": "rgba(255, 255, 255, 52)",
+            "title_btn_hover": "rgba(255, 255, 255, 32)",
+            "title_btn_press": "rgba(255, 255, 255, 64)",
         }
     return {
         "bg": "#f2f2f2",
@@ -413,12 +408,11 @@ def _rail_palette(theme: ThemeTokens) -> dict[str, str]:
         "border": "#d0d0d0",
         "hover_accent": "#999999",
         "active_accent": "#666666",
-        "pin_dot": "#555555",
         "text_idle": theme.muted,
         "text_active": theme.text,
         "splitter_bg": "#d0d0d0",
-        "title_btn_hover": "rgba(0, 0, 0, 18)",
-        "title_btn_press": "rgba(0, 0, 0, 36)",
+        "title_btn_hover": "rgba(0, 0, 0, 20)",
+        "title_btn_press": "rgba(0, 0, 0, 40)",
     }
 
 
@@ -443,7 +437,7 @@ def _configure_ads_once() -> None:
         QtAds.CDockManager.eConfigFlag.DockAreaHasUndockButton, False
     )
     QtAds.CDockManager.setConfigFlag(
-        QtAds.CDockManager.eConfigFlag.DockAreaHasTabsMenuButton, False
+        QtAds.CDockManager.eConfigFlag.DockAreaHasTabsMenuButton, True
     )
     QtAds.CDockManager.setConfigFlag(
         QtAds.CDockManager.eConfigFlag.DockAreaDynamicTabsMenuButtonVisibility, True
@@ -470,10 +464,10 @@ def _configure_ads_once() -> None:
     _ADS_CONFIGURED = True
 
 
-class _DockRailTab(QWidget):
-    """Persistent vertical sidebar tab button with active highlight and pinned dot."""
+class _DockRailTab(QtAds.ads.CPushButton):
+    """Native QtAds CPushButton tab for the persistent left/right sidebar rail."""
 
-    clicked = Signal(str)
+    tab_clicked = Signal(str)
     hovered = Signal(str)
     context_menu_requested = Signal(str, QPoint)
 
@@ -488,29 +482,38 @@ class _DockRailTab(QWidget):
         super().__init__(parent)
         self.dock_id = dock_id
         self.side = side
-        self._title = title
-        self._icon = QIcon(icon) if icon is not None else QIcon()
         self._active = False
         self._pinned = False
-        self._hovered = False
-        self._pressed = False
-        self._theme: ThemeTokens = DARK_THEME
         self.setObjectName(f"DockRailTab_{dock_id}")
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
-        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.setProperty("dockRailTab", True)
+        self.setProperty("side", side)
+        self.setProperty("activeTab", False)
+        self.setProperty("pinnedTab", False)
+        self._apply_orientation(side)
+        self.setText(title)
+        if icon is not None and not icon.isNull():
+            self.setIcon(icon)
+        self.clicked.connect(lambda _chk=False: self.tab_clicked.emit(self.dock_id))
         self._update_tooltip()
-        self.updateGeometry()
 
-    def _font(self) -> QFont:
-        f = QFont(self.font())
-        f.setPixelSize(scaled_px(11))
-        f.setWeight(QFont.Weight.DemiBold if self._active else QFont.Weight.Medium)
-        return f
+    def _apply_orientation(self, side: str) -> None:
+        orient = (
+            QtAds.ads.CPushButton.Orientation.VerticalTopToBottom
+            if side == "left"
+            else QtAds.ads.CPushButton.Orientation.VerticalBottomToTop
+        )
+        self.setButtonOrientation(orient)
+
+    def _repolish(self) -> None:
+        st = self.style()
+        if st is not None:
+            st.unpolish(self)
+            st.polish(self)
+        self.update()
 
     def _update_tooltip(self) -> None:
         state = "Pinned" if self._pinned else "Auto-Hide"
-        self.setToolTip(f"{self._title} ({state})\nClick to show/hide · Right-click for options")
+        self.setToolTip(f"{self.text()} ({state})")
 
     def set_state(
         self,
@@ -521,38 +524,27 @@ class _DockRailTab(QWidget):
         pinned: bool | None = None,
         side: str | None = None,
     ) -> None:
-        geo_dirty = False
-        paint_dirty = False
-        if title is not None and title != self._title:
-            self._title = title
-            geo_dirty = True
-            paint_dirty = True
+        repolish = False
+        if title is not None and title != self.text():
+            self.setText(title)
         if icon is not None:
-            had_icon = not self._icon.isNull()
-            has_icon = not icon.isNull()
-            self._icon = QIcon(icon)
-            if had_icon != has_icon:
-                geo_dirty = True
-            paint_dirty = True
+            self.setIcon(icon)
         if active is not None and bool(active) != self._active:
             self._active = bool(active)
-            paint_dirty = True
+            self.setProperty("activeTab", self._active)
+            repolish = True
         if pinned is not None and bool(pinned) != self._pinned:
             self._pinned = bool(pinned)
-            paint_dirty = True
+            self.setProperty("pinnedTab", self._pinned)
+            repolish = True
         if side is not None and side != self.side:
             self.side = side
-            paint_dirty = True
-        if paint_dirty:
-            self._update_tooltip()
-            if geo_dirty:
-                self.updateGeometry()
-            self.update()
-
-    def set_theme(self, theme: ThemeTokens) -> None:
-        self._theme = theme
-        self.updateGeometry()
-        self.update()
+            self.setProperty("side", side)
+            self._apply_orientation(side)
+            repolish = True
+        self._update_tooltip()
+        if repolish:
+            self._repolish()
 
     def is_active(self) -> bool:
         return self._active
@@ -560,138 +552,17 @@ class _DockRailTab(QWidget):
     def is_pinned(self) -> bool:
         return self._pinned
 
-    def sizeHint(self) -> QSize:
-        fm = QFontMetrics(self._font())
-        text_len = fm.horizontalAdvance(self._title)
-        icon_sz = scaled_px(13) if not self._icon.isNull() else 0
-        icon_gap = scaled_px(5) if icon_sz > 0 and text_len > 0 else 0
-        top_pad = scaled_px(10)
-        bottom_pad = scaled_px(12)
-        h = max(scaled_px(58), top_pad + icon_sz + icon_gap + text_len + bottom_pad)
-        w = scaled_px(28)
-        return QSize(w, h)
-
-    def minimumSizeHint(self) -> QSize:
-        return self.sizeHint()
-
     def enterEvent(self, event: QEnterEvent) -> None:
-        self._hovered = True
-        self.update()
         self.hovered.emit(self.dock_id)
         super().enterEvent(event)
-
-    def leaveEvent(self, event) -> None:
-        self._hovered = False
-        self._pressed = False
-        self.update()
-        super().leaveEvent(event)
-
-    def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._pressed = True
-            self.update()
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self._pressed:
-            self._pressed = False
-            inside = self.rect().contains(event.position().toPoint())
-            self.update()
-            if inside:
-                self.clicked.emit(self.dock_id)
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:
         self.context_menu_requested.emit(self.dock_id, event.globalPos())
         event.accept()
 
-    def paintEvent(self, _event: QPaintEvent) -> None:
-        pal = _rail_palette(self._theme)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-
-        rect = self.rect()
-        w, h = rect.width(), rect.height()
-
-        # Background fill
-        if self._active:
-            painter.fillRect(rect, QColor(pal["tab_active_bg"]))
-        elif self._hovered:
-            if pal["tab_hover_bg"].startswith("rgba("):
-                painter.fillRect(rect, QColor(0, 0, 0, 15))
-            else:
-                painter.fillRect(rect, QColor(pal["tab_hover_bg"]))
-
-        # Outer edge accent strip (2px)
-        bar_w = scaled_px(2)
-        bar_x = 0 if self.side == "left" else w - bar_w
-        if self._active:
-            painter.fillRect(QRect(bar_x, 0, bar_w, h), QColor(pal["active_accent"]))
-        elif self._hovered:
-            painter.fillRect(QRect(bar_x, 0, bar_w, h), QColor(pal["hover_accent"]))
-
-        # Bottom divider line
-        painter.setPen(QColor(pal["border"]))
-        painter.drawLine(0, h - 1, w - 1, h - 1)
-
-        # Icon + rotated vertical text centered vertically inside tab
-        font = self._font()
-        painter.setFont(font)
-        fm = QFontMetrics(font)
-        text_len = fm.horizontalAdvance(self._title)
-        has_icon = not self._icon.isNull()
-        icon_sz = scaled_px(13) if has_icon else 0
-        icon_gap = scaled_px(5) if has_icon and text_len > 0 else 0
-        dot_reserve = scaled_px(6) if self._pinned else 0
-        content_h = icon_sz + icon_gap + text_len
-        y = max(scaled_px(6), (h - dot_reserve - content_h) // 2)
-
-        if has_icon:
-            ix = (w - icon_sz) // 2
-            mode = QIcon.Mode.Active if (self._active or self._hovered) else QIcon.Mode.Normal
-            pm = self._icon.pixmap(QSize(icon_sz, icon_sz), mode, QIcon.State.Off)
-            if not pm.isNull():
-                painter.drawPixmap(ix, y, icon_sz, icon_sz, pm)
-            y += icon_sz + icon_gap
-
-        if self._title:
-            painter.save()
-            painter.setPen(
-                QColor(pal["text_active"] if (self._active or self._hovered) else pal["text_idle"])
-            )
-            center_x = w / 2.0
-            baseline_offset = (fm.ascent() - fm.descent()) / 2.0
-            if self.side == "left":
-                painter.translate(center_x, float(y))
-                painter.rotate(90.0)
-                painter.drawText(0, int(round(baseline_offset)), self._title)
-            else:
-                painter.translate(center_x, float(y + text_len))
-                painter.rotate(-90.0)
-                painter.drawText(0, int(round(baseline_offset)), self._title)
-            painter.restore()
-
-        # Subtle pinned indicator dot near bottom of tab so pinned tabs stay recognizable
-        if self._pinned:
-            dot_d = max(4, scaled_px(4))
-            dot_x = (w - dot_d) // 2
-            dot_y = h - dot_d - scaled_px(4)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(
-                QColor(pal["text_active"] if self._active else pal["pin_dot"])
-            )
-            painter.drawEllipse(dot_x, dot_y, dot_d, dot_d)
-
-        painter.end()
-
 
 class _DockSideRail(QFrame):
-    """Persistent vertical rail hosting all registered dock tabs on one side."""
+    """Persistent sidebar rail matching stock QtAds CAutoHideSideBar styling."""
 
     tab_clicked = Signal(str)
     tab_hovered = Signal(str)
@@ -725,14 +596,48 @@ class _DockSideRail(QFrame):
         pal = _rail_palette(theme)
         border_side = "border-right" if self.side == "left" else "border-left"
         self.setStyleSheet(
-            f"QFrame#{self.objectName()} {{"
-            f" background-color: {pal['rail_bg']};"
-            f" border: none;"
-            f" {border_side}: 1px solid {pal['border']};"
-            f" }}"
+            f"""
+QFrame#{self.objectName()} {{
+    background-color: {pal["rail_bg"]};
+    border: none;
+    {border_side}: 1px solid {pal["border"]};
+}}
+ads--CPushButton[dockRailTab="true"] {{
+    qproperty-iconSize: 12px 12px;
+    background-color: {pal["tab_idle_bg"]};
+    border: none;
+    border-top: 2px solid transparent;
+    border-bottom: 2px solid transparent;
+    border-right: 1px solid {pal["border"]};
+    padding: 4px 10px;
+    min-height: 20px;
+    text-align: center;
+    color: {pal["text_idle"]};
+    font-size: 11px;
+    font-weight: 500;
+}}
+ads--CPushButton[dockRailTab="true"]:hover {{
+    background-color: {pal["tab_hover_bg"]};
+    color: {pal["text_active"]};
+}}
+ads--CPushButton[dockRailTab="true"][side="left"]:hover {{
+    border-bottom: 2px solid {pal["hover_accent"]};
+}}
+ads--CPushButton[dockRailTab="true"][side="right"]:hover {{
+    border-top: 2px solid {pal["hover_accent"]};
+}}
+ads--CPushButton[dockRailTab="true"][activeTab="true"] {{
+    background-color: {pal["tab_active_bg"]};
+    color: {pal["text_active"]};
+}}
+ads--CPushButton[dockRailTab="true"][side="left"][activeTab="true"] {{
+    border-bottom: 2px solid {pal["active_accent"]};
+}}
+ads--CPushButton[dockRailTab="true"][side="right"][activeTab="true"] {{
+    border-top: 2px solid {pal["active_accent"]};
+}}
+"""
         )
-        for tab in self._tabs.values():
-            tab.set_theme(theme)
 
     def sync_tabs(
         self,
@@ -757,8 +662,7 @@ class _DockSideRail(QFrame):
             tab = self._tabs.get(dock_id)
             if tab is None:
                 tab = _DockRailTab(dock_id, self.side, title, icon, self)
-                tab.set_theme(self._theme)
-                tab.clicked.connect(self.tab_clicked.emit)
+                tab.tab_clicked.connect(self.tab_clicked.emit)
                 tab.hovered.connect(self.tab_hovered.emit)
                 tab.context_menu_requested.connect(self.tab_context_menu.emit)
                 self._tabs[dock_id] = tab
@@ -802,7 +706,7 @@ class DockHost(QWidget):
         self._cdocks: dict[str, QtAds.CDockWidget] = {}
         self._dock_sides: dict[str, str] = {}
         self._dock_icons: dict[str, QIcon] = {}
-        self._pinned_docks: set[str] = set()
+        self._pinned_sides: set[str] = set()
         self._toggle_actions: dict[str, QAction] = {}
         self._last_visible: dict[str, bool] = {}
         self._syncing: bool = False
@@ -888,14 +792,6 @@ class DockHost(QWidget):
             if _is_qt_valid(sb):
                 sb.setFixedWidth(0)
 
-    def _is_bar_in_auto_hide(self, title_bar: QWidget) -> bool:
-        parent = title_bar.parentWidget()
-        while parent is not None:
-            if parent.metaObject().className() == "ads::CAutoHideDockContainer":
-                return True
-            parent = parent.parentWidget()
-        return False
-
     def _dock_id_for_title_bar(self, title_bar: QWidget) -> str | None:
         parent = title_bar.parentWidget()
         target_cdock = None
@@ -922,63 +818,30 @@ class DockHost(QWidget):
         return None
 
     def _style_title_bar(self, bar: QWidget) -> None:
-        """Apply crisp QSvgRenderer-backed icons and custom Pin/Hide wiring to a title bar."""
+        """Wire stock QtAds Pin and Close titlebar buttons to DockHost slot management."""
         if not _is_qt_valid(bar):
             return
-        t = self._theme
-        is_auto_hide = self._is_bar_in_auto_hide(bar)
-        btn_sz = scaled_px(22)
-        icon_sz = scaled_px(13)
-
         pin_btn = bar.findChild(QAbstractButton, "dockAreaAutoHideButton")
-        if _is_qt_valid(pin_btn):
-            pin_btn.setCheckable(False)
-            pin_btn.setChecked(False)
-            pin_btn.setFixedSize(btn_sz, btn_sz)
-            pin_btn.setIconSize(QSize(icon_sz, icon_sz))
-            if is_auto_hide:
-                pin_btn.setIcon(render_icon("pinTilted", t.muted, icon_sz))
-                pin_btn.setToolTip("Pin panel")
-            else:
-                pin_btn.setIcon(render_icon("pin", t.text, icon_sz))
-                pin_btn.setToolTip("Unpin panel (Auto-Hide)")
-            if not pin_btn.property("_vq_pin_wired"):
-                try:
-                    pin_btn.clicked.disconnect()
-                except Exception:
-                    pass
-                pin_btn.clicked.connect(
-                    lambda _checked=False, b=bar: self._on_titlebar_pin_clicked(b)
-                )
-                pin_btn.setProperty("_vq_pin_wired", True)
+        if _is_qt_valid(pin_btn) and not pin_btn.property("_vq_pin_wired"):
+            try:
+                pin_btn.clicked.disconnect()
+            except Exception:
+                pass
+            pin_btn.clicked.connect(
+                lambda _checked=False, b=bar: self._on_titlebar_pin_clicked(b)
+            )
+            pin_btn.setProperty("_vq_pin_wired", True)
 
         close_btn = bar.findChild(QAbstractButton, "dockAreaCloseButton")
-        if _is_qt_valid(close_btn):
-            close_btn.setFixedSize(btn_sz, btn_sz)
-            close_btn.setIconSize(QSize(icon_sz, icon_sz))
-            close_btn.setIcon(render_icon("close", t.muted, icon_sz))
-            close_btn.setToolTip("Hide panel")
-            if not close_btn.property("_vq_close_wired"):
-                try:
-                    close_btn.clicked.disconnect()
-                except Exception:
-                    pass
-                close_btn.clicked.connect(
-                    lambda _checked=False, b=bar: self._on_titlebar_close_clicked(b)
-                )
-                close_btn.setProperty("_vq_close_wired", True)
-
-        tabs_btn = bar.findChild(QAbstractButton, "tabsMenuButton")
-        if _is_qt_valid(tabs_btn):
-            tabs_btn.setFixedSize(btn_sz, btn_sz)
-            tabs_btn.setIconSize(QSize(icon_sz, icon_sz))
-            tabs_btn.setIcon(render_icon("chevronDown", t.muted, icon_sz))
-
-        min_btn = bar.findChild(QAbstractButton, "dockAreaMinimizeButton")
-        if _is_qt_valid(min_btn):
-            min_btn.setFixedSize(btn_sz, btn_sz)
-            min_btn.setIconSize(QSize(icon_sz, icon_sz))
-            min_btn.setIcon(render_icon("chevronDown", t.muted, icon_sz))
+        if _is_qt_valid(close_btn) and not close_btn.property("_vq_close_wired"):
+            try:
+                close_btn.clicked.disconnect()
+            except Exception:
+                pass
+            close_btn.clicked.connect(
+                lambda _checked=False, b=bar: self._on_titlebar_close_clicked(b)
+            )
+            close_btn.setProperty("_vq_close_wired", True)
 
     def _style_all_title_bars(self) -> None:
         mgr = getattr(self, "manager", None)
@@ -999,7 +862,7 @@ class DockHost(QWidget):
             self.set_dock_visible(did, False)
 
     def set_theme(self, theme: ThemeTokens) -> None:
-        """Apply monochrome dock chrome, rail theme, and QSvgRenderer titlebar icons."""
+        """Apply stock QtAds dock chrome and matching persistent rail styling."""
         self._theme = theme
         self._left_rail.set_theme(theme)
         self._right_rail.set_theme(theme)
@@ -1007,8 +870,20 @@ class DockHost(QWidget):
         if not _is_qt_valid(mgr):
             return
         pal = _rail_palette(theme)
+        if theme.is_dark:
+            pin_autohide_icon = "url(:/ads/images/vs-pin-button-pinned_dark.svg)"
+            pin_docked_icon = "url(:/ads/images/vs-pin-button_dark.svg)"
+            close_icon = "url(:/ads/images/close-button-focused.svg)"
+            min_icon = "url(:/ads/images/minimize-button-focused.svg)"
+            tabs_icon = "url(:/ads/images/tabs-menu-button_dark.svg)"
+        else:
+            pin_autohide_icon = "url(:/ads/images/vs-pin-button-pinned.svg)"
+            pin_docked_icon = "url(:/ads/images/vs-pin-button.svg)"
+            close_icon = "url(:/ads/images/close-button.svg)"
+            min_icon = "url(:/ads/images/minimize-button.svg)"
+            tabs_icon = "url(:/ads/images/tabs-menu-button.svg)"
+
         title_h = scaled_px(29)
-        btn_sz = scaled_px(22)
         override = f"""
 ads--CDockContainerWidget,
 ads--CDockAreaWidget,
@@ -1034,28 +909,28 @@ ads--CDockAreaTitleBar {{
 ads--CDockWidgetTab {{
     background: {pal["title_bg"]};
     border: none;
-    padding: 4px 8px;
+    border-right: 1px solid {pal["border"]};
+    border-bottom: 2px solid transparent;
+    padding: 4px 10px;
     color: {pal["text_idle"]};
 }}
 ads--CDockWidgetTab QLabel {{
     color: {pal["text_idle"]};
-    font-weight: 500;
 }}
 ads--CDockWidgetTab:hover {{
-    background: {pal["title_bg"]};
+    background: {pal["tab_hover_bg"]};
     color: {pal["text_active"]};
 }}
 ads--CDockWidgetTab:hover QLabel {{
     color: {pal["text_active"]};
 }}
 ads--CDockWidgetTab[activeTab="true"] {{
-    background: {pal["title_bg"]};
-    border: none;
+    background: {pal["tab_active_bg"]};
+    border-bottom: 2px solid {pal["active_accent"]};
     color: {pal["text_active"]};
 }}
 ads--CDockWidgetTab[activeTab="true"] QLabel {{
     color: {pal["text_active"]};
-    font-weight: 600;
 }}
 ads--CAutoHideSideBar {{
     background-color: {pal["rail_bg"]};
@@ -1085,18 +960,33 @@ ads--CAutoHideDockContainer ads--CDockAreaTitleBar QLabel {{
     color: {pal["text_active"]};
     font-weight: 600;
 }}
+ads--CDockAreaTitleBar #dockAreaAutoHideButton {{
+    qproperty-icon: {pin_docked_icon};
+    qproperty-iconSize: 14px;
+}}
+ads--CAutoHideDockContainer ads--CDockAreaTitleBar #dockAreaAutoHideButton {{
+    qproperty-icon: {pin_autohide_icon};
+    qproperty-iconSize: 14px;
+}}
+ads--CAutoHideDockContainer #dockAreaCloseButton,
+ads--CDockAreaTitleBar #dockAreaCloseButton {{
+    qproperty-icon: {close_icon};
+    qproperty-iconSize: 14px;
+}}
+ads--CAutoHideDockContainer #dockAreaMinimizeButton {{
+    qproperty-icon: {min_icon};
+    qproperty-iconSize: 14px;
+}}
+#tabsMenuButton {{
+    qproperty-icon: {tabs_icon};
+    qproperty-iconSize: 14px;
+}}
 #tabsMenuButton::menu-indicator {{
     image: none;
 }}
 ads--CTitleBarButton {{
-    min-width: {btn_sz}px;
-    max-width: {btn_sz}px;
-    min-height: {btn_sz}px;
-    max-height: {btn_sz}px;
-    padding: 0px;
-    margin: 2px 1px;
+    padding: 0px 0px;
     border: none;
-    border-radius: 4px;
     background: transparent;
 }}
 ads--CAutoHideDockContainer ads--CTitleBarButton:hover,
@@ -1196,15 +1086,29 @@ ads--CDockContainerWidget ads--CDockSplitter::handle {{
         return fallback
 
     def _reconcile_external_state(self) -> None:
-        """Sync ``_pinned_docks`` and ``_dock_sides`` after external QtAds changes."""
+        """Sync ``_pinned_sides`` and ``_dock_sides`` after external QtAds changes."""
+        sides_to_pin: dict[str, str] = {}
         for did, cdock in list(self._cdocks.items()):
             if not _is_qt_valid(cdock):
                 continue
-            if cdock.isAutoHide():
-                self._pinned_docks.discard(did)
-            else:
-                self._pinned_docks.add(did)
-            self._dock_sides[did] = self._infer_docked_side(cdock, self._side_for_dock(did))
+            side = self._infer_docked_side(cdock, self._side_for_dock(did))
+            self._dock_sides[did] = side
+            if not cdock.isAutoHide():
+                sides_to_pin[side] = did
+        for side in ("left", "right"):
+            if side in sides_to_pin:
+                if side not in self._pinned_sides or any(
+                    _is_qt_valid(self._cdocks[d]) and self._cdocks[d].isAutoHide()
+                    for d in self._ordered_ids_for_side(side)
+                ):
+                    self.set_side_pinned(side, True, active_dock_id=sides_to_pin[side])
+            elif side in self._pinned_sides:
+                side_docks = self._ordered_ids_for_side(side)
+                if side_docks and all(
+                    _is_qt_valid(self._cdocks[d]) and self._cdocks[d].isAutoHide()
+                    for d in side_docks
+                ):
+                    self._pinned_sides.discard(side)
         self._refresh_rails()
         self._emit_visibility_deltas()
 
@@ -1314,20 +1218,7 @@ ads--CDockContainerWidget ads--CDockSplitter::handle {{
     def _on_rail_tab_clicked(self, dock_id: str) -> None:
         if dock_id not in self._cdocks:
             return
-        side = self._side_for_dock(dock_id)
-        if self.is_dock_pinned(dock_id):
-            if self.is_dock_visible(dock_id):
-                # If an unpinned overlay sits on top of this pinned panel, dismiss the overlay first.
-                if self._collapse_unpinned_overlays(side):
-                    self._refresh_rails()
-                    self._emit_visibility_deltas()
-                    return
-                self.set_dock_visible(dock_id, False)
-            else:
-                self._collapse_unpinned_overlays(side)
-                self.set_dock_visible(dock_id, True)
-        else:
-            self.toggle_dock(dock_id)
+        self.toggle_dock(dock_id)
 
     def _on_rail_tab_hovered(self, dock_id: str) -> None:
         if not self._hover_open:
@@ -1341,12 +1232,18 @@ ads--CDockContainerWidget ads--CDockSplitter::handle {{
         if dock_id not in self._cdocks:
             return
         menu = QMenu(self)
-        pinned = self.is_dock_pinned(dock_id)
-        if pinned:
-            menu.addAction("Unpin (Auto-Hide)", lambda did=dock_id: self.set_dock_pinned(did, False))
-        else:
-            menu.addAction("Pin Panel", lambda did=dock_id: self.set_dock_pinned(did, True))
         cur_side = self._side_for_dock(dock_id)
+        side_label = "Right" if cur_side == "right" else "Left"
+        if self.is_side_pinned(cur_side):
+            menu.addAction(
+                f"Unpin {side_label} Sidebar (Auto-Hide)",
+                lambda s=cur_side, did=dock_id: self.set_side_pinned(s, False, active_dock_id=did),
+            )
+        else:
+            menu.addAction(
+                f"Pin {side_label} Sidebar",
+                lambda s=cur_side, did=dock_id: self.set_side_pinned(s, True, active_dock_id=did),
+            )
         other_side = "right" if cur_side == "left" else "left"
         other_label = "Right" if other_side == "right" else "Left"
         menu.addAction(
@@ -1378,7 +1275,8 @@ ads--CDockContainerWidget ads--CDockSplitter::handle {{
         )
         self._widths[dock_id] = width
         self._dock_widgets[dock_id] = widget
-        self._dock_sides[dock_id] = spec.side if spec.side in ("left", "right") else "left"
+        side = spec.side if spec.side in ("left", "right") else "left"
+        self._dock_sides[dock_id] = side
         self._dock_icons[dock_id] = QIcon(icon) if icon is not None else QIcon()
 
         cdock = self.manager.createDockWidget(spec.title)
@@ -1400,13 +1298,31 @@ ads--CDockContainerWidget ads--CDockSplitter::handle {{
         action.triggered.connect(lambda _chk=False, did=dock_id: self.toggle_dock(did))
         self._toggle_actions[dock_id] = action
 
-        side_loc = self._sidebar_for_side(self._dock_sides[dock_id])
         self._syncing = True
         try:
-            container = self.manager.addAutoHideDockWidget(side_loc, cdock)
-            if container is not None:
-                container.setSize(width)
-                container.collapseView(not bool(visible))
+            if side in self._pinned_sides:
+                existing_area = self._pinned_area_for_side(side, exclude_dock_id=dock_id)
+                if existing_area is not None:
+                    self.manager.addDockWidgetTabToArea(cdock, existing_area)
+                else:
+                    self.manager.addDockWidget(self._dock_area_for_side(side), cdock)
+                if visible:
+                    cdock.toggleView(True)
+                    area = cdock.dockAreaWidget()
+                    if _is_qt_valid(area):
+                        area.setCurrentDockWidget(cdock)
+                        for other_id, other_cdock in self._cdocks.items():
+                            if other_id != dock_id and _is_qt_valid(other_cdock) and other_cdock.dockAreaWidget() is area:
+                                other_cdock.toggleView(False)
+                    self.set_dock_width(dock_id, width)
+                else:
+                    cdock.toggleView(False)
+            else:
+                side_loc = self._sidebar_for_side(side)
+                container = self.manager.addAutoHideDockWidget(side_loc, cdock)
+                if container is not None:
+                    container.setSize(width)
+                    container.collapseView(not bool(visible))
             self._collapse_native_sidebars()
             self._style_all_title_bars()
         finally:
@@ -1449,66 +1365,92 @@ ads--CDockContainerWidget ads--CDockSplitter::handle {{
     def dock_side(self, dock_id: str) -> str:
         return self._side_for_dock(dock_id)
 
-    def is_dock_pinned(self, dock_id: str) -> bool:
-        cdock = self._cdocks.get(dock_id)
-        if not _is_qt_valid(cdock):
-            return False
-        if dock_id in self._pinned_docks:
-            return True
-        return not cdock.isAutoHide()
+    def is_side_pinned(self, side: str) -> bool:
+        return side in self._pinned_sides
 
-    def set_dock_pinned(self, dock_id: str, pinned: bool) -> bool:
-        """Pin ``dock_id`` into its side's shared docked slot, or unpin back to Auto-Hide."""
-        cdock = self._cdocks.get(dock_id)
-        if not _is_qt_valid(cdock):
+    def is_dock_pinned(self, dock_id: str) -> bool:
+        if dock_id not in self._cdocks:
             return False
+        return self._side_for_dock(dock_id) in self._pinned_sides
+
+    def set_side_pinned(
+        self,
+        side: str,
+        pinned: bool,
+        *,
+        active_dock_id: str | None = None,
+    ) -> bool:
+        """Pin or unpin the entire ``left`` or ``right`` sidebar as a single unit."""
+        if side not in ("left", "right"):
+            return False
+        side_docks = self._ordered_ids_for_side(side)
+        if not side_docks:
+            if pinned:
+                self._pinned_sides.add(side)
+            else:
+                self._pinned_sides.discard(side)
+            return True
+
         want = bool(pinned)
-        side = self._side_for_dock(dock_id)
-        width = self._capture_width(dock_id)
+        chosen_active: str | None = active_dock_id if active_dock_id in side_docks else None
+        if chosen_active is None:
+            for did in side_docks:
+                if self.is_dock_visible(did):
+                    chosen_active = did
+                    break
+
+        width_source = chosen_active or side_docks[0]
+        width = self._capture_width(width_source)
+        existing_area = self._pinned_area_for_side(side)
+        if _is_qt_valid(existing_area) and existing_area.isVisible() and existing_area.width() > 0:
+            width = self.registry.clamp_width(width_source, existing_area.width())
 
         self._syncing = True
         try:
             if want:
-                self._pinned_docks.add(dock_id)
-                self._collapse_unpinned_overlays(side, exclude_dock_id=dock_id)
-                existing_area = self._pinned_area_for_side(side, exclude_dock_id=dock_id)
-                if existing_area is not None:
-                    was_area_empty = existing_area.openDockWidgetsCount() == 0
-                    if cdock.isAutoHide() or cdock.dockAreaWidget() is not existing_area:
-                        self.manager.addDockWidgetTabToArea(cdock, existing_area)
-                    if cdock.isClosed():
-                        cdock.toggleView(True)
-                    existing_area.setCurrentDockWidget(cdock)
-                    # Keep only the active pinned panel open in the shared area so the
-                    # header stays clean and rail switching never duplicates tabs.
-                    for other_id, other_cdock in self._cdocks.items():
-                        if other_id == dock_id or not _is_qt_valid(other_cdock):
-                            continue
-                        if (
-                            not other_cdock.isAutoHide()
-                            and other_cdock.dockAreaWidget() is existing_area
-                            and not other_cdock.isClosed()
-                        ):
-                            other_cdock.toggleView(False)
-                    if was_area_empty:
-                        self.set_dock_width(dock_id, width)
-                else:
-                    if cdock.isAutoHide():
-                        cdock.setAutoHide(False)
-                    if cdock.isClosed():
-                        cdock.toggleView(True)
-                    self.set_dock_width(dock_id, width)
+                self._pinned_sides.add(side)
+                area = self._pinned_area_for_side(side)
+                if area is None:
+                    seed_id = chosen_active or side_docks[0]
+                    seed_cdock = self._cdocks[seed_id]
+                    if seed_cdock.isAutoHide():
+                        seed_cdock.setAutoHide(False)
+                    area = seed_cdock.dockAreaWidget()
+                    if not _is_qt_valid(area) or area is self._central_area:
+                        self.manager.addDockWidget(self._dock_area_for_side(side), seed_cdock)
+                        area = seed_cdock.dockAreaWidget()
+                for did in side_docks:
+                    cdock = self._cdocks[did]
+                    if cdock.isAutoHide() or cdock.dockAreaWidget() is not area:
+                        self.manager.addDockWidgetTabToArea(cdock, area)
+                if chosen_active is not None:
+                    active_cdock = self._cdocks[chosen_active]
+                    if active_cdock.isClosed():
+                        active_cdock.toggleView(True)
+                    if _is_qt_valid(area):
+                        area.setCurrentDockWidget(active_cdock)
+                for did in side_docks:
+                    if did == chosen_active:
+                        continue
+                    cdock = self._cdocks[did]
+                    if not cdock.isClosed():
+                        cdock.toggleView(False)
+                if chosen_active is not None:
+                    self.set_dock_width(chosen_active, width)
             else:
-                self._pinned_docks.discard(dock_id)
+                self._pinned_sides.discard(side)
                 side_loc = self._sidebar_for_side(side)
-                if not cdock.isAutoHide():
-                    cdock.setAutoHide(True, side_loc)
-                if cdock.isClosed():
-                    cdock.toggleView(True)
-                cont = cdock.autoHideDockContainer()
-                if _is_qt_valid(cont):
-                    cont.setSize(width)
-                    cont.collapseView(False)
+                for did in side_docks:
+                    cdock = self._cdocks[did]
+                    dock_w = self._widths.get(did, width)
+                    if not cdock.isAutoHide():
+                        cdock.setAutoHide(True, side_loc)
+                    if cdock.isClosed():
+                        cdock.toggleView(True)
+                    cont = cdock.autoHideDockContainer()
+                    if _is_qt_valid(cont):
+                        cont.setSize(dock_w)
+                        cont.collapseView(did != chosen_active)
             self._collapse_native_sidebars()
             self._style_all_title_bars()
         finally:
@@ -1517,6 +1459,16 @@ ads--CDockContainerWidget ads--CDockSplitter::handle {{
         self._refresh_rails()
         self._emit_visibility_deltas()
         return True
+
+    def set_dock_pinned(self, dock_id: str, pinned: bool) -> bool:
+        """Pin or unpin the entire sidebar containing ``dock_id``."""
+        if dock_id not in self._cdocks:
+            return False
+        return self.set_side_pinned(
+            self._side_for_dock(dock_id),
+            pinned,
+            active_dock_id=dock_id,
+        )
 
     def set_dock_side(self, dock_id: str, side: str) -> bool:
         """Move ``dock_id`` between the ``left`` and ``right`` persistent sidebars."""
@@ -1529,13 +1481,13 @@ ads--CDockContainerWidget ads--CDockSplitter::handle {{
             return True
 
         was_visible = self.is_dock_visible(dock_id)
-        was_pinned = self.is_dock_pinned(dock_id)
         width = self._capture_width(dock_id)
         self._dock_sides[dock_id] = side
+        target_pinned = side in self._pinned_sides
 
         self._syncing = True
         try:
-            if was_pinned:
+            if target_pinned:
                 existing_area = self._pinned_area_for_side(side, exclude_dock_id=dock_id)
                 if existing_area is not None:
                     self.manager.addDockWidgetTabToArea(cdock, existing_area)
@@ -1580,7 +1532,6 @@ ads--CDockContainerWidget ads--CDockSplitter::handle {{
         cdock = self._cdocks.pop(dock_id, None)
         self._dock_sides.pop(dock_id, None)
         self._dock_icons.pop(dock_id, None)
-        self._pinned_docks.discard(dock_id)
         self._last_visible.pop(dock_id, None)
         act = self._toggle_actions.pop(dock_id, None)
         if act is not None:
@@ -1759,7 +1710,7 @@ ads--CDockContainerWidget ads--CDockSplitter::handle {{
                 return
 
     def save_layout_state(self) -> str:
-        """Return base64-encoded dock layout state (QtAds geometry + pinned/side metadata)."""
+        """Return base64-encoded dock layout state (QtAds geometry + pinned sides)."""
         if not _is_qt_valid(self.manager):
             return ""
         ads_raw = bytes(self.manager.saveState())
@@ -1768,7 +1719,7 @@ ads--CDockContainerWidget ads--CDockSplitter::handle {{
         payload = {
             "v": 2,
             "ads": base64.b64encode(ads_raw).decode("ascii"),
-            "pinned": sorted(did for did in self._pinned_docks if did in self._cdocks),
+            "pinned_sides": sorted(s for s in self._pinned_sides if s in ("left", "right")),
             "sides": {
                 did: self._side_for_dock(did)
                 for did in sorted(self._cdocks)
@@ -1790,7 +1741,7 @@ ads--CDockContainerWidget ads--CDockSplitter::handle {{
         if not raw:
             return False
 
-        saved_pinned: list[str] | None = None
+        saved_pinned_sides: set[str] | None = None
         saved_sides: dict[str, str] | None = None
         ads_bytes = raw
         if raw.startswith(b"{"):
@@ -1798,13 +1749,21 @@ ads--CDockContainerWidget ads--CDockSplitter::handle {{
                 doc = json.loads(raw.decode("utf-8"))
                 if isinstance(doc, dict) and isinstance(doc.get("ads"), str):
                     ads_bytes = base64.b64decode(doc["ads"].encode("ascii"), validate=True)
-                    if isinstance(doc.get("pinned"), list):
-                        saved_pinned = [str(x) for x in doc["pinned"]]
                     if isinstance(doc.get("sides"), dict):
                         saved_sides = {
                             str(k): str(v)
                             for k, v in doc["sides"].items()
                             if v in ("left", "right")
+                        }
+                    if isinstance(doc.get("pinned_sides"), list):
+                        saved_pinned_sides = {
+                            str(s) for s in doc["pinned_sides"] if s in ("left", "right")
+                        }
+                    elif isinstance(doc.get("pinned"), list):
+                        saved_pinned_sides = {
+                            (saved_sides or {}).get(str(did), self._side_for_dock(str(did)))
+                            for did in doc["pinned"]
+                            if str(did) in self._cdocks
                         }
             except Exception:
                 return False
@@ -1817,21 +1776,29 @@ ads--CDockContainerWidget ads--CDockSplitter::handle {{
                     for did, side in saved_sides.items():
                         if did in self._cdocks:
                             self._dock_sides[did] = side
-                if saved_pinned is not None:
-                    self._pinned_docks = {did for did in saved_pinned if did in self._cdocks}
+                if saved_pinned_sides is not None:
+                    self._pinned_sides = set(saved_pinned_sides)
                 else:
-                    self._pinned_docks = {
-                        did
+                    self._pinned_sides = {
+                        self._side_for_dock(did)
                         for did, cd in self._cdocks.items()
                         if _is_qt_valid(cd) and not cd.isAutoHide()
                     }
                 for did, cd in self._cdocks.items():
                     if _is_qt_valid(cd) and not cd.isAutoHide():
-                        self._pinned_docks.add(did)
+                        self._pinned_sides.add(self._side_for_dock(did))
                 self._collapse_native_sidebars()
                 self._style_all_title_bars()
         finally:
             self._syncing = False
+
+        # Ensure every dock on a pinned side lives in that side's shared docked area.
+        for side in list(self._pinned_sides):
+            if any(
+                _is_qt_valid(self._cdocks[d]) and self._cdocks[d].isAutoHide()
+                for d in self._ordered_ids_for_side(side)
+            ):
+                self.set_side_pinned(side, True)
 
         self._refresh_rails()
         self._emit_visibility_deltas()
@@ -1841,7 +1808,7 @@ ads--CDockContainerWidget ads--CDockSplitter::handle {{
         """Return every registered dock to its default collapsed Auto-Hide sidebar."""
         self._syncing = True
         try:
-            self._pinned_docks.clear()
+            self._pinned_sides.clear()
             for dock_id, cdock in list(self._cdocks.items()):
                 spec = self.registry.get(dock_id)
                 side = spec.side if spec is not None and spec.side in ("left", "right") else "left"
@@ -1870,7 +1837,7 @@ ads--CDockContainerWidget ads--CDockSplitter::handle {{
         """Destroy the underlying CDockManager and its hidden overlay windows."""
         self._cdocks.clear()
         self._dock_widgets.clear()
-        self._pinned_docks.clear()
+        self._pinned_sides.clear()
         self._dock_sides.clear()
         self._dock_icons.clear()
         self._toggle_actions.clear()

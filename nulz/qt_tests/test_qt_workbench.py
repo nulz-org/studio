@@ -307,71 +307,84 @@ class QtWorkbenchShellTest(unittest.TestCase):
             self.assertFalse(pin_btn.icon().isNull())
             self.assertFalse(close_btn.icon().isNull())
 
-            # Clicking the titlebar Pin button pins ROM without removing its sidebar tab.
+            # Clicking the titlebar Pin button pins the entire left sidebar as one unit.
             pin_btn.click()
             self.app.processEvents()
-            self.assertTrue(host.is_dock_pinned("rom_tree"))
-            self.assertTrue(host.is_dock_visible("rom_tree"))
-            self.assertEqual(left_rail.tab_ids(), ("rom_tree", "channels", "agent_chat"))
-            self.assertTrue(left_rail.tab_widget("rom_tree").is_pinned())
-
-            # Pinning all remaining left docks keeps all tabs in the rail and shares one docked area.
-            host.set_dock_pinned("channels", True)
-            host.set_dock_pinned("agent_chat", True)
-            self.app.processEvents()
+            self.assertTrue(host.is_side_pinned("left"))
+            self.assertFalse(host.is_side_pinned("right"))
             self.assertEqual(left_rail.tab_ids(), ("rom_tree", "channels", "agent_chat"))
             for did in ("rom_tree", "channels", "agent_chat"):
                 self.assertTrue(host.is_dock_pinned(did))
-                self.assertTrue(left_rail.tab_widget(did).is_pinned())
+                self.assertFalse(host.cdock_widget(did).isAutoHide())
             rom_area = host.cdock_widget("rom_tree").dockAreaWidget()
             self.assertIs(host.cdock_widget("channels").dockAreaWidget(), rom_area)
             self.assertIs(host.cdock_widget("agent_chat").dockAreaWidget(), rom_area)
-            self.assertTrue(host.is_dock_visible("agent_chat"))
-            self.assertFalse(host.is_dock_visible("rom_tree"))
-            self.assertFalse(host.is_dock_visible("channels"))
-
-            # Switching between all pinned docks from the sidebar rail works seamlessly.
-            left_rail.tab_widget("rom_tree").clicked.emit("rom_tree")
-            self.app.processEvents()
             self.assertTrue(host.is_dock_visible("rom_tree"))
+            self.assertFalse(host.is_dock_visible("channels"))
             self.assertFalse(host.is_dock_visible("agent_chat"))
 
-            left_rail.tab_widget("channels").clicked.emit("channels")
+            # Switching to another tab on the pinned side replaces the active panel instead of overlaying.
+            left_rail.tab_widget("channels").click()
             self.app.processEvents()
             self.assertTrue(host.is_dock_visible("channels"))
             self.assertFalse(host.is_dock_visible("rom_tree"))
+            self.assertFalse(host.cdock_widget("channels").isAutoHide())
 
-            # Clicking the active pinned rail tab collapses the panel while keeping pinned flags.
-            left_rail.tab_widget("channels").clicked.emit("channels")
+            left_rail.tab_widget("agent_chat").click()
             self.app.processEvents()
+            self.assertTrue(host.is_dock_visible("agent_chat"))
             self.assertFalse(host.is_dock_visible("channels"))
-            self.assertTrue(host.is_dock_pinned("channels"))
+
+            # Clicking the active pinned rail tab collapses the panel while keeping the side pinned.
+            left_rail.tab_widget("agent_chat").click()
+            self.app.processEvents()
+            self.assertFalse(host.is_dock_visible("agent_chat"))
+            self.assertTrue(host.is_side_pinned("left"))
 
             # Reopening from the rail restores pinned mode directly.
-            left_rail.tab_widget("rom_tree").clicked.emit("rom_tree")
+            left_rail.tab_widget("rom_tree").click()
             self.app.processEvents()
             self.assertTrue(host.is_dock_visible("rom_tree"))
-            self.assertTrue(host.is_dock_pinned("rom_tree"))
+            self.assertTrue(host.is_side_pinned("left"))
 
-            # Moving AI Chat to the right sidebar mounts it in the right rail.
+            # Moving AI Chat to the right sidebar inherits that side's independent pin state.
             host.set_dock_side("agent_chat", "right")
             self.app.processEvents()
             self.assertEqual(left_rail.tab_ids(), ("rom_tree", "channels"))
             self.assertEqual(right_rail.tab_ids(), ("agent_chat",))
             self.assertTrue(right_rail.isVisible())
+            self.assertFalse(host.is_side_pinned("right"))
+            self.assertTrue(host.cdock_widget("agent_chat").isAutoHide())
 
-            # Layout save/restore preserves pinned docks and sides across reset.
+            # Pinning the right sidebar pins it independently of the left sidebar.
+            host.set_side_pinned("right", True, active_dock_id="agent_chat")
+            self.app.processEvents()
+            self.assertTrue(host.is_side_pinned("right"))
+            self.assertTrue(host.is_dock_visible("rom_tree"))
+            self.assertTrue(host.is_dock_visible("agent_chat"))
+
+            # Layout save/restore preserves pinned sides and dock side assignments across reset.
             saved = host.save_layout_state()
             host.reset_layout()
             self.app.processEvents()
             self.assertEqual(left_rail.tab_ids(), ("rom_tree", "channels", "agent_chat"))
-            self.assertFalse(any(host.is_dock_pinned(d) for d in ("rom_tree", "channels", "agent_chat")))
+            self.assertFalse(host.is_side_pinned("left"))
+            self.assertFalse(host.is_side_pinned("right"))
             self.assertTrue(host.restore_layout_state(saved))
             self.app.processEvents()
             self.assertEqual(left_rail.tab_ids(), ("rom_tree", "channels"))
             self.assertEqual(right_rail.tab_ids(), ("agent_chat",))
-            for did in ("rom_tree", "channels", "agent_chat"):
-                self.assertTrue(host.is_dock_pinned(did))
+            self.assertTrue(host.is_side_pinned("left"))
+            self.assertTrue(host.is_side_pinned("right"))
+
+            # Unpinning the left sidebar returns all left docks to Auto-Hide without affecting right.
+            host.set_side_pinned("left", False, active_dock_id="rom_tree")
+            self.app.processEvents()
+            self.assertFalse(host.is_side_pinned("left"))
+            self.assertTrue(host.is_side_pinned("right"))
+            self.assertTrue(host.cdock_widget("rom_tree").isAutoHide())
+            self.assertTrue(host.cdock_widget("channels").isAutoHide())
+            self.assertFalse(host.cdock_widget("agent_chat").isAutoHide())
         finally:
             host.shutdown()
             host.deleteLater()

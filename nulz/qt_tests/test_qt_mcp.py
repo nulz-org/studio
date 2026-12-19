@@ -508,16 +508,19 @@ for line in sys.stdin:
         url = agent_plugin.start_server()
         assert url is not None
 
-        # Both ROM and AI Agent share the default left Auto-Hide rail; opening
-        # AI Agent collapses Auto-Hide ROM, while pinning ROM keeps both visible.
+        # Both ROM and AI Agent share the default left sidebar: pinning pins the
+        # entire left sidebar so tabs switch cleanly without overlapping, while
+        # moving AI Agent to the right sidebar lets both stay visible together.
         agent_plugin.toggle_chat_dock()
         qt_app.processEvents()
         assert window.dock_host.is_dock_visible(AGENT_DOCK_ID)
         assert not window.dock_host.is_dock_visible(ROM_DOCK_ID)
-        rom_cdock = window.dock_host.cdock_widget(ROM_DOCK_ID)
-        assert rom_cdock is not None
-        rom_cdock.setAutoHide(False)
-        window.dock_host.set_dock_visible(ROM_DOCK_ID, True)
+        window.dock_host.set_dock_pinned(ROM_DOCK_ID, True)
+        qt_app.processEvents()
+        assert window.dock_host.is_side_pinned("left")
+        assert window.dock_host.is_dock_visible(ROM_DOCK_ID)
+        assert not window.dock_host.is_dock_visible(AGENT_DOCK_ID)
+        window.dock_host.set_dock_side(AGENT_DOCK_ID, "right")
         window.dock_host.set_dock_visible(AGENT_DOCK_ID, True)
         qt_app.processEvents()
         assert window.dock_host.is_dock_visible(AGENT_DOCK_ID)
