@@ -1621,9 +1621,9 @@ class QtWorkbenchShellTest(unittest.TestCase):
         good_sha = hashlib.sha256(asset_bytes).hexdigest()
         bad_sha = "f" * 64
         asset_name = f"{PRODUCT_SLUG}-v15.0.0-windows-x64-setup.exe"
-        asset_url = f"https://github.com/irudoy/v/releases/download/v15.0.0/{asset_name}"
-        sums_url = "https://github.com/irudoy/v/releases/download/v15.0.0/SHA256SUMS.txt"
-        api_url = f"https://api.github.com/repos/irudoy/v/releases?per_page={updater.DEFAULT_RELEASES_PER_PAGE}"
+        asset_url = f"https://github.com/nulz-org/vq/releases/download/v15.0.0/{asset_name}"
+        sums_url = "https://github.com/nulz-org/vq/releases/download/v15.0.0/SHA256SUMS.txt"
+        api_url = f"https://api.github.com/repos/nulz-org/vq/releases?per_page={updater.DEFAULT_RELEASES_PER_PAGE}"
         releases_payload = json.dumps(
             [
                 {
@@ -1632,17 +1632,17 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     "draft": False,
                     "prerelease": True,
                     "published_at": "2026-12-14T12:00:00Z",
-                    "html_url": "https://github.com/irudoy/v/releases/tag/v15.1.0-rc.1",
+                    "html_url": "https://github.com/nulz-org/vq/releases/tag/v15.1.0-rc.1",
                     "body": "## Pre-release RC1",
                     "assets": [
                         {
                             "name": f"{PRODUCT_SLUG}-v15.1.0-rc.1-windows-x64-setup.exe",
-                            "browser_download_url": f"https://github.com/irudoy/v/releases/download/v15.1.0-rc.1/{PRODUCT_SLUG}-v15.1.0-rc.1-windows-x64-setup.exe",
+                            "browser_download_url": f"https://github.com/nulz-org/vq/releases/download/v15.1.0-rc.1/{PRODUCT_SLUG}-v15.1.0-rc.1-windows-x64-setup.exe",
                             "size": len(asset_bytes),
                         },
                         {
                             "name": "SHA256SUMS.txt",
-                            "browser_download_url": "https://github.com/irudoy/v/releases/download/v15.1.0-rc.1/SHA256SUMS.txt",
+                            "browser_download_url": "https://github.com/nulz-org/vq/releases/download/v15.1.0-rc.1/SHA256SUMS.txt",
                             "size": 120,
                         },
                     ],
@@ -1653,7 +1653,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     "draft": False,
                     "prerelease": False,
                     "published_at": "2026-12-14T10:00:00Z",
-                    "html_url": "https://github.com/irudoy/v/releases/tag/v15.0.0",
+                    "html_url": "https://github.com/nulz-org/vq/releases/tag/v15.0.0",
                     "body": (
                         "Build from commit `7b62e358f626b4718413aa4f1cae6e0fed908852`.\n\n"
                         "Changes since `build-20261214-170343-2307e1f7`.\n\n"
@@ -1731,7 +1731,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 try:
                     # 1. SHA-256 mismatch fails closed in UpdateDialog without ever producing a VerifiedDownload.
                     bad_client = updater.UpdateClient(
-                        repo="irudoy/v",
+                        repo="nulz-org/vq",
                         current_version="14.9.0",
                         platform_target=win_target,
                         is_packaged=True,
@@ -1790,7 +1790,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     quit_calls: list[bool] = []
                     saved_prefs: list[tuple[bool, str, str]] = []
                     good_client = updater.UpdateClient(
-                        repo="irudoy/v",
+                        repo="nulz-org/vq",
                         current_version="14.9.0",
                         platform_target=win_target,
                         is_packaged=True,
@@ -1870,13 +1870,13 @@ class QtWorkbenchShellTest(unittest.TestCase):
                             for bad_link in (
                                 "file:///etc/hosts",
                                 "javascript:alert(1)",
-                                "http://github.com/irudoy/v",
+                                "http://github.com/nulz-org/vq",
                                 "https://evil.example/payload",
                             ):
                                 dlg_ok._on_anchor_clicked(QUrl(bad_link))
                             self.assertEqual(opened_urls, [])
-                            dlg_ok._on_anchor_clicked(QUrl("https://github.com/irudoy/v/releases/tag/v15.0.0"))
-                            self.assertEqual(opened_urls, ["https://github.com/irudoy/v/releases/tag/v15.0.0"])
+                            dlg_ok._on_anchor_clicked(QUrl("https://github.com/nulz-org/vq/releases/tag/v15.0.0"))
+                            self.assertEqual(opened_urls, ["https://github.com/nulz-org/vq/releases/tag/v15.0.0"])
                         finally:
                             QDesktopServices.openUrl = orig_open_url
 
@@ -1943,7 +1943,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
 
                     # 2b. Up-to-date state hides changelog, asset summary, and release-page clutter.
                     up_to_date_client = updater.UpdateClient(
-                        repo="irudoy/v",
+                        repo="nulz-org/vq",
                         current_version="15.0.0",
                         platform_target=win_target,
                         is_packaged=True,
@@ -2019,7 +2019,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                                     )
 
                             race_client = _RaceClient(
-                                repo="irudoy/v",
+                                repo="nulz-org/vq",
                                 current_version="14.9.0",
                                 platform_target=win_target,
                                 is_packaged=True,
@@ -2298,13 +2298,13 @@ class QtWorkbenchShellTest(unittest.TestCase):
 
                 pkg_asset = updater.ReleaseAsset(
                     name="vq-can-telemetry-v15.2.0-macos-arm64.zip",
-                    download_url="https://github.com/irudoy/v/releases/download/v15.2.0/vq-can-telemetry-v15.2.0-macos-arm64.zip",
+                    download_url="https://github.com/nulz-org/vq/releases/download/v15.2.0/vq-can-telemetry-v15.2.0-macos-arm64.zip",
                     size=1024,
                     content_type="application/zip",
                 )
                 sums_asset = updater.ReleaseAsset(
                     name="SHA256SUMS.txt",
-                    download_url="https://github.com/irudoy/v/releases/download/v15.2.0/SHA256SUMS.txt",
+                    download_url="https://github.com/nulz-org/vq/releases/download/v15.2.0/SHA256SUMS.txt",
                     size=128,
                     content_type="text/plain",
                 )
@@ -2315,7 +2315,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     semver=updater.parse_semver("15.2.0"),
                     prerelease=False,
                     published_at="2026-12-15T00:00:00Z",
-                    html_url="https://github.com/irudoy/v/releases/tag/v15.2.0",
+                    html_url="https://github.com/nulz-org/vq/releases/tag/v15.2.0",
                     body="",
                     platform_asset=pkg_asset,
                     checksums_asset=sums_asset,
@@ -2323,7 +2323,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 res = updater.UpdateCheckResult(
                     current_version="14.10.1",
                     channel="stable",
-                    repo="irudoy/v",
+                    repo="nulz-org/vq",
                     platform_target=updater.PlatformTarget("macos", "arm64", True, "macOS arm64"),
                     is_packaged=True,
                     latest=rel,

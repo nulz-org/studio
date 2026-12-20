@@ -148,10 +148,10 @@ class SemVerAndUrlTest(unittest.TestCase):
     def test_https_url_and_redirect_validation_rejects_downgrades_and_untrusted_hosts(self) -> None:
         self.assertEqual(
             updater.validate_https_url(
-                "https://api.github.com/repos/irudoy/v/releases",
+                "https://api.github.com/repos/nulz-org/vq/releases",
                 host_allowed=updater.is_allowed_api_host,
             ),
-            "https://api.github.com/repos/irudoy/v/releases",
+            "https://api.github.com/repos/nulz-org/vq/releases",
         )
         self.assertTrue(updater.is_allowed_download_host("release-assets.githubusercontent.com"))
         self.assertTrue(updater.is_allowed_download_host("objects.githubusercontent.com"))
@@ -161,14 +161,14 @@ class SemVerAndUrlTest(unittest.TestCase):
         self.assertFalse(updater.is_allowed_download_host("evil-githubusercontent.com"))
 
         for bad_url in (
-            "http://api.github.com/repos/irudoy/v/releases",
+            "http://api.github.com/repos/nulz-org/vq/releases",
             "file:///etc/passwd",
-            "https://user:pass@api.github.com/repos/irudoy/v/releases",
-            "https://api.github.com:8443/repos/irudoy/v/releases",
-            "https://api.github.com:99999/repos/irudoy/v/releases",
-            "https://api.github.com:abc/repos/irudoy/v/releases",
-            "https://[api.github.com]/repos/irudoy/v/releases",
-            "https://api.github.com/repos/irudoy/v\r\nX-Injected: 1",
+            "https://user:pass@api.github.com/repos/nulz-org/vq/releases",
+            "https://api.github.com:8443/repos/nulz-org/vq/releases",
+            "https://api.github.com:99999/repos/nulz-org/vq/releases",
+            "https://api.github.com:abc/repos/nulz-org/vq/releases",
+            "https://[api.github.com]/repos/nulz-org/vq/releases",
+            "https://api.github.com/repos/nulz-org/vq\r\nX-Injected: 1",
             "https://evil.example.com/release.exe",
         ):
             with self.subTest(url=bad_url):
@@ -187,7 +187,7 @@ class SemVerAndUrlTest(unittest.TestCase):
 
         handler = updater._SafeHttpsRedirectHandler(updater.is_allowed_download_host)
         req = urllib.request.Request(
-            "https://github.com/irudoy/v/releases/download/tag/file.zip",
+            "https://github.com/nulz-org/vq/releases/download/tag/file.zip",
             headers={"Authorization": "Bearer secret"},
         )
         redirected = handler.redirect_request(
@@ -230,7 +230,7 @@ class ReleaseParsingAndDiscoveryTest(unittest.TestCase):
                 "draft": True,
                 "prerelease": False,
                 "published_at": "2026-12-14T10:00:00Z",
-                "html_url": "https://github.com/irudoy/v/releases/tag/v16.0.0",
+                "html_url": "https://github.com/nulz-org/vq/releases/tag/v16.0.0",
                 "body": "Draft",
                 "assets": [],
             },
@@ -240,17 +240,17 @@ class ReleaseParsingAndDiscoveryTest(unittest.TestCase):
                 "draft": False,
                 "prerelease": True,
                 "published_at": "2026-12-14T09:00:00Z",
-                "html_url": "https://github.com/irudoy/v/releases/tag/v15.1.0-rc.1",
+                "html_url": "https://github.com/nulz-org/vq/releases/tag/v15.1.0-rc.1",
                 "body": "## Pre-release notes",
                 "assets": [
                     {
                         "name": f"{PRODUCT_SLUG}-v15.1.0-rc.1-macos-arm64.zip",
-                        "browser_download_url": f"https://github.com/irudoy/v/releases/download/v15.1.0-rc.1/{PRODUCT_SLUG}-v15.1.0-rc.1-macos-arm64.zip",
+                        "browser_download_url": f"https://github.com/nulz-org/vq/releases/download/v15.1.0-rc.1/{PRODUCT_SLUG}-v15.1.0-rc.1-macos-arm64.zip",
                         "size": 1024,
                     },
                     {
                         "name": "SHA256SUMS.txt",
-                        "browser_download_url": "https://github.com/irudoy/v/releases/download/v15.1.0-rc.1/SHA256SUMS.txt",
+                        "browser_download_url": "https://github.com/nulz-org/vq/releases/download/v15.1.0-rc.1/SHA256SUMS.txt",
                         "size": 128,
                     },
                 ],
@@ -261,22 +261,22 @@ class ReleaseParsingAndDiscoveryTest(unittest.TestCase):
                 "draft": False,
                 "prerelease": False,
                 "published_at": "2026-12-13T17:26:27Z",
-                "html_url": "https://github.com/irudoy/v/releases/tag/build-20261213-170443-565a3f26",
+                "html_url": "https://github.com/nulz-org/vq/releases/tag/build-20261213-170443-565a3f26",
                 "body": "## Features\n- Auto-update support",
                 "assets": [
                     {
                         "name": f"{PRODUCT_SLUG}-v15.0.0-windows-x64-setup.exe",
-                        "browser_download_url": f"https://github.com/irudoy/v/releases/download/build-20261213-170443-565a3f26/{PRODUCT_SLUG}-v15.0.0-windows-x64-setup.exe",
+                        "browser_download_url": f"https://github.com/nulz-org/vq/releases/download/build-20261213-170443-565a3f26/{PRODUCT_SLUG}-v15.0.0-windows-x64-setup.exe",
                         "size": 29_000_000,
                     },
                     {
                         "name": f"{PRODUCT_SLUG}-v15.0.0-macos-arm64.zip",
-                        "browser_download_url": f"https://github.com/irudoy/v/releases/download/build-20261213-170443-565a3f26/{PRODUCT_SLUG}-v15.0.0-macos-arm64.zip",
+                        "browser_download_url": f"https://github.com/nulz-org/vq/releases/download/build-20261213-170443-565a3f26/{PRODUCT_SLUG}-v15.0.0-macos-arm64.zip",
                         "size": 28_000_000,
                     },
                     {
                         "name": "SHA256SUMS.txt",
-                        "browser_download_url": "https://github.com/irudoy/v/releases/download/build-20261213-170443-565a3f26/SHA256SUMS.txt",
+                        "browser_download_url": "https://github.com/nulz-org/vq/releases/download/build-20261213-170443-565a3f26/SHA256SUMS.txt",
                         "size": 307,
                     },
                 ],
@@ -285,11 +285,11 @@ class ReleaseParsingAndDiscoveryTest(unittest.TestCase):
 
     def test_channel_filtering_build_tag_extraction_and_skip_version(self) -> None:
         payload = json.dumps(self._sample_releases()).encode("utf-8")
-        api_url = f"https://api.github.com/repos/irudoy/v/releases?per_page={updater.DEFAULT_RELEASES_PER_PAGE}"
+        api_url = f"https://api.github.com/repos/nulz-org/vq/releases?per_page={updater.DEFAULT_RELEASES_PER_PAGE}"
 
         win_target = updater.PlatformTarget("windows", "x64", True, "Windows x64")
         win_client = updater.UpdateClient(
-            repo="irudoy/v",
+            repo="nulz-org/vq",
             current_version="14.9.0",
             platform_target=win_target,
             is_packaged=True,
@@ -315,7 +315,7 @@ class ReleaseParsingAndDiscoveryTest(unittest.TestCase):
         # Prerelease channel discovers v15.1.0-rc.1 on macOS arm64.
         mac_target = updater.PlatformTarget("macos", "arm64", True, "macOS arm64")
         mac_client = updater.UpdateClient(
-            repo="irudoy/v",
+            repo="nulz-org/vq",
             current_version="15.0.0",
             platform_target=mac_target,
             is_packaged=True,
@@ -329,7 +329,7 @@ class ReleaseParsingAndDiscoveryTest(unittest.TestCase):
 
         # Up-to-date version yields update_available=False.
         up_to_date = updater.UpdateClient(
-            repo="irudoy/v",
+            repo="nulz-org/vq",
             current_version="15.0.0",
             platform_target=win_target,
             is_packaged=True,
@@ -339,8 +339,8 @@ class ReleaseParsingAndDiscoveryTest(unittest.TestCase):
         self.assertFalse(up_to_date.should_notify)
 
     def test_incomplete_newer_release_does_not_shadow_installable_release_and_pagination_works(self) -> None:
-        page1_url = f"https://api.github.com/repos/irudoy/v/releases?per_page={updater.DEFAULT_RELEASES_PER_PAGE}"
-        page2_url = f"https://api.github.com/repos/irudoy/v/releases?per_page={updater.DEFAULT_RELEASES_PER_PAGE}&page=2"
+        page1_url = f"https://api.github.com/repos/nulz-org/vq/releases?per_page={updater.DEFAULT_RELEASES_PER_PAGE}"
+        page2_url = f"https://api.github.com/repos/nulz-org/vq/releases?per_page={updater.DEFAULT_RELEASES_PER_PAGE}&page=2"
         # Page 1 has an incomplete v15.2.0 (missing macOS asset) and another tool's unrelated zip.
         page1_payload = json.dumps(
             [
@@ -350,17 +350,17 @@ class ReleaseParsingAndDiscoveryTest(unittest.TestCase):
                     "draft": False,
                     "prerelease": False,
                     "published_at": "2026-12-14T15:00:00Z",
-                    "html_url": "https://github.com/irudoy/v/releases/tag/v15.2.0",
+                    "html_url": "https://github.com/nulz-org/vq/releases/tag/v15.2.0",
                     "body": "Windows only",
                     "assets": [
                         {
                             "name": "other-tool-v15.2.0-macos-arm64.zip",
-                            "browser_download_url": "https://github.com/irudoy/v/releases/download/v15.2.0/other-tool-v15.2.0-macos-arm64.zip",
+                            "browser_download_url": "https://github.com/nulz-org/vq/releases/download/v15.2.0/other-tool-v15.2.0-macos-arm64.zip",
                             "size": 100,
                         },
                         {
                             "name": "SHA256SUMS.txt",
-                            "browser_download_url": "https://github.com/irudoy/v/releases/download/v15.2.0/SHA256SUMS.txt",
+                            "browser_download_url": "https://github.com/nulz-org/vq/releases/download/v15.2.0/SHA256SUMS.txt",
                             "size": 100,
                         },
                     ],
@@ -380,7 +380,7 @@ class ReleaseParsingAndDiscoveryTest(unittest.TestCase):
             }
         )
         client = updater.UpdateClient(
-            repo="irudoy/v",
+            repo="nulz-org/vq",
             current_version="14.9.0",
             platform_target=mac_target,
             is_packaged=True,
@@ -395,7 +395,7 @@ class ReleaseParsingAndDiscoveryTest(unittest.TestCase):
 
         # If ONLY the incomplete release exists, should_notify must stay False.
         only_incomplete_client = updater.UpdateClient(
-            repo="irudoy/v",
+            repo="nulz-org/vq",
             current_version="14.9.0",
             platform_target=mac_target,
             is_packaged=True,
@@ -429,8 +429,8 @@ class ChecksumAndDownloadTest(unittest.TestCase):
         good_digest = hashlib.sha256(asset_bytes).hexdigest()
         bad_digest = "0" * 64
         asset_name = f"{PRODUCT_SLUG}-v15.0.0-windows-x64-setup.exe"
-        asset_url = f"https://github.com/irudoy/v/releases/download/v15.0.0/{asset_name}"
-        sums_url = "https://github.com/irudoy/v/releases/download/v15.0.0/SHA256SUMS.txt"
+        asset_url = f"https://github.com/nulz-org/vq/releases/download/v15.0.0/{asset_name}"
+        sums_url = "https://github.com/nulz-org/vq/releases/download/v15.0.0/SHA256SUMS.txt"
 
         asset = updater.ReleaseAsset(name=asset_name, download_url=asset_url, size=len(asset_bytes))
         sums_asset = updater.ReleaseAsset(name="SHA256SUMS.txt", download_url=sums_url, size=100)
@@ -438,7 +438,7 @@ class ChecksumAndDownloadTest(unittest.TestCase):
         # 1. Missing SHA256SUMS manifest fails before downloading binary.
         opener_no_sums = _FakeOpener({asset_url: asset_bytes})
         client_no_sums = updater.UpdateClient(
-            repo="irudoy/v",
+            repo="nulz-org/vq",
             current_version="14.9.0",
             platform_target=updater.PlatformTarget("windows", "x64", True, "Windows x64"),
             opener_factory=lambda _fn: opener_no_sums,
@@ -480,7 +480,7 @@ class ChecksumAndDownloadTest(unittest.TestCase):
             }
         )
         client_bad = updater.UpdateClient(
-            repo="irudoy/v",
+            repo="nulz-org/vq",
             current_version="14.9.0",
             platform_target=updater.PlatformTarget("windows", "x64", True, "Windows x64"),
             opener_factory=lambda _fn: opener_bad,
@@ -516,7 +516,7 @@ class ChecksumAndDownloadTest(unittest.TestCase):
             }
         )
         client_conflict = updater.UpdateClient(
-            repo="irudoy/v",
+            repo="nulz-org/vq",
             current_version="14.9.0",
             platform_target=updater.PlatformTarget("windows", "x64", True, "Windows x64"),
             opener_factory=lambda _fn: opener_conflict,
@@ -535,7 +535,7 @@ class ChecksumAndDownloadTest(unittest.TestCase):
             }
         )
         client_ok = updater.UpdateClient(
-            repo="irudoy/v",
+            repo="nulz-org/vq",
             current_version="14.9.0",
             platform_target=updater.PlatformTarget("windows", "x64", True, "Windows x64"),
             opener_factory=lambda _fn: opener_ok,
@@ -561,7 +561,7 @@ class ChecksumAndDownloadTest(unittest.TestCase):
             }
         )
         client_cancel = updater.UpdateClient(
-            repo="irudoy/v",
+            repo="nulz-org/vq",
             current_version="14.9.0",
             platform_target=updater.PlatformTarget("windows", "x64", True, "Windows x64"),
             opener_factory=lambda _fn: opener_cancel,
@@ -587,7 +587,7 @@ class ChecksumAndDownloadTest(unittest.TestCase):
             }
         )
         client_mid_err = updater.UpdateClient(
-            repo="irudoy/v",
+            repo="nulz-org/vq",
             current_version="14.9.0",
             platform_target=updater.PlatformTarget("windows", "x64", True, "Windows x64"),
             opener_factory=lambda _fn: opener_mid_err,
@@ -674,7 +674,7 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
                 body="",
                 platform_asset=updater.ReleaseAsset(
                     name=exe_path.name,
-                    download_url=f"https://github.com/irudoy/v/releases/download/v15.0.0/{exe_path.name}",
+                    download_url=f"https://github.com/nulz-org/vq/releases/download/v15.0.0/{exe_path.name}",
                     size=exe_path.stat().st_size,
                 ),
                 checksums_asset=None,
@@ -866,7 +866,7 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
                 body="",
                 platform_asset=updater.ReleaseAsset(
                     name=zip_path.name,
-                    download_url=f"https://github.com/irudoy/v/releases/download/v15.0.0/{zip_path.name}",
+                    download_url=f"https://github.com/nulz-org/vq/releases/download/v15.0.0/{zip_path.name}",
                     size=zip_path.stat().st_size,
                 ),
                 checksums_asset=None,
@@ -1182,8 +1182,8 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
         # 1. Truncated Content-Length must raise NetworkUpdateError (not ChecksumError).
         full_payload = b"0123456789abcdef"
         sha = hashlib.sha256(full_payload).hexdigest()
-        sums_url = "https://github.com/irudoy/v/releases/download/v15.0.0/SHA256SUMS.txt"
-        bin_url = "https://github.com/irudoy/v/releases/download/v15.0.0/vq-can-telemetry-v15.0.0-windows-x64-setup.exe"
+        sums_url = "https://github.com/nulz-org/vq/releases/download/v15.0.0/SHA256SUMS.txt"
+        bin_url = "https://github.com/nulz-org/vq/releases/download/v15.0.0/vq-can-telemetry-v15.0.0-windows-x64-setup.exe"
         sums_text = f"{sha}  vq-can-telemetry-v15.0.0-windows-x64-setup.exe\n".encode("utf-8")
 
         routes = {
@@ -1191,7 +1191,7 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
             bin_url: _FakeHttpResponse(full_payload[:5], headers={"Content-Length": str(len(full_payload))}),
         }
         client = updater.UpdateClient(
-            repo="irudoy/v",
+            repo="nulz-org/vq",
             current_version="14.9.1",
             platform_target=updater.PlatformTarget("windows", "x64", True, "Windows x64"),
             opener_factory=lambda _fn: _FakeOpener(routes),
@@ -1202,7 +1202,7 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
             semver=updater.parse_semver("15.0.0"),
             name="v15.0.0",
             body="",
-            html_url="https://github.com/irudoy/v/releases/tag/v15.0.0",
+            html_url="https://github.com/nulz-org/vq/releases/tag/v15.0.0",
             published_at="2026-04-01T00:00:00Z",
             prerelease=False,
             platform_asset=updater.ReleaseAsset(
@@ -1227,7 +1227,7 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
             bin_url: _FakeHttpResponse(full_payload, headers={"Content-Length": str(len(full_payload))}),
         }
         disk_client = updater.UpdateClient(
-            repo="irudoy/v",
+            repo="nulz-org/vq",
             current_version="14.9.1",
             platform_target=updater.PlatformTarget("windows", "x64", True, "Windows x64"),
             opener_factory=lambda _fn: _FakeOpener(full_routes),
@@ -1276,7 +1276,7 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
                 raise err
 
         rl_client = updater.UpdateClient(
-            repo="irudoy/v",
+            repo="nulz-org/vq",
             current_version="14.9.1",
             opener_factory=lambda _fn: _RateLimitOpener(),
         )
@@ -1287,15 +1287,15 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
 
         # 3. Relative Link header, case-insensitive rel=next, extra Link params.
         next_link = updater._extract_next_link(
-            {"Link": '</repos/irudoy/v/releases?per_page=50&page=2>; title="p2"; REL=next'},
-            base_url="https://api.github.com/repos/irudoy/v/releases?per_page=50",
+            {"Link": '</repos/nulz-org/vq/releases?per_page=50&page=2>; title="p2"; REL=next'},
+            base_url="https://api.github.com/repos/nulz-org/vq/releases?per_page=50",
         )
-        self.assertEqual(next_link, "https://api.github.com/repos/irudoy/v/releases?per_page=50&page=2")
+        self.assertEqual(next_link, "https://api.github.com/repos/nulz-org/vq/releases?per_page=50&page=2")
 
         # 4. Cross-host redirect strips Cookie and respects trailing dot.
         handler = updater._SafeHttpsRedirectHandler(updater.is_allowed_download_host)
         orig_req = urllib.request.Request(
-            "https://github.com/irudoy/v/releases/download/v15/app.exe",
+            "https://github.com/nulz-org/vq/releases/download/v15/app.exe",
             headers={"Authorization": "Bearer secret", "Cookie": "session=1"},
         )
         redir_req = handler.redirect_request(
@@ -1361,7 +1361,7 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
         # Inline triple-backtick code span does not trap parser in fence mode, and linked commit hashes strip cleanly.
         inline_and_linked = (
             "## Fixes\n"
-            "- Keep ```inline``` code safe ([7b62e35](https://github.com/irudoy/v/commit/7b62e35))\n\n"
+            "- Keep ```inline``` code safe ([7b62e35](https://github.com/nulz-org/vq/commit/7b62e35))\n\n"
             "## Artifacts\n"
             "| File | SHA-256 |\n"
         )
@@ -1386,23 +1386,23 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
                 "draft": False,
                 "prerelease": False,
                 "published_at": pub,
-                "html_url": f"https://github.com/irudoy/v/releases/tag/v{ver}",
+                "html_url": f"https://github.com/nulz-org/vq/releases/tag/v{ver}",
                 "body": f"Build from commit `1111111`.\n\n## Changes\n- {note}\n\n## Artifacts\n| File |\n",
                 "assets": [
                     {
                         "name": f"vq-can-telemetry-v{ver}-macos-arm64.zip",
-                        "browser_download_url": f"https://github.com/irudoy/v/releases/download/v{ver}/vq-can-telemetry-v{ver}-macos-arm64.zip",
+                        "browser_download_url": f"https://github.com/nulz-org/vq/releases/download/v{ver}/vq-can-telemetry-v{ver}-macos-arm64.zip",
                         "size": 1024,
                     },
                     {
                         "name": "SHA256SUMS.txt",
-                        "browser_download_url": f"https://github.com/irudoy/v/releases/download/v{ver}/SHA256SUMS.txt",
+                        "browser_download_url": f"https://github.com/nulz-org/vq/releases/download/v{ver}/SHA256SUMS.txt",
                         "size": 128,
                     },
                 ],
             }
 
-        page1_url = "https://api.github.com/repos/irudoy/v/releases?per_page=50"
+        page1_url = "https://api.github.com/repos/nulz-org/vq/releases?per_page=50"
         payload = json.dumps(
             [
                 _mk_rel("14.21.0", "Add multi-release changelog", "2026-12-20T00:00:00Z"),
@@ -1412,7 +1412,7 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
             ]
         ).encode("utf-8")
         client = updater.UpdateClient(
-            repo="irudoy/v",
+            repo="nulz-org/vq",
             current_version="14.19.0",
             platform_target=updater.PlatformTarget("macos", "arm64", True, "macOS arm64"),
             is_packaged=True,
@@ -1439,7 +1439,7 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
 
         # Single-release jump keeps compact format without redundant version heading.
         single_client = updater.UpdateClient(
-            repo="irudoy/v",
+            repo="nulz-org/vq",
             current_version="14.20.1",
             platform_target=updater.PlatformTarget("macos", "arm64", True, "macOS arm64"),
             is_packaged=True,
