@@ -29,6 +29,7 @@ class ProtocolInfoDialog(QDialog):
         *,
         channel: str,
         ack: bool,
+        bitrate: int | None = None,
         on_open_settings: Callable[[], None] | None = None,
         plugin_contributors: Sequence[ProtocolInfoContributor] = (),
         parent: QWidget | None = None,
@@ -37,6 +38,7 @@ class ProtocolInfoDialog(QDialog):
         self.controller = controller
         self._channel = channel
         self._ack = ack
+        self._bitrate = int(bitrate) if bitrate and int(bitrate) > 0 else None
         self._on_open_settings = on_open_settings
         self._plugin_contributors = tuple(plugin_contributors)
         self.setWindowTitle("Protocol & Schema Info")
@@ -60,7 +62,7 @@ class ProtocolInfoDialog(QDialog):
 
         box = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
         if on_open_settings is not None:
-            settings_btn = box.addButton("Settings...", QDialogButtonBox.ButtonRole.ActionRole)
+            settings_btn = box.addButton("Connection Settings...", QDialogButtonBox.ButtonRole.ActionRole)
             settings_btn.clicked.connect(self._open_settings)
         box.rejected.connect(self.accept)
         root.addWidget(box)
@@ -102,10 +104,11 @@ class ProtocolInfoDialog(QDialog):
         else:
             rows.append(("Protocol", "Neutral (no active protocol plugin)"))
 
+        eff_bitrate = self._bitrate if self._bitrate is not None else ctrl.bitrate
         bitrate_txt = (
-            f"{ctrl.bitrate // 1000} kbit/s"
-            if ctrl.bitrate >= 1000
-            else f"{ctrl.bitrate} baud"
+            f"{eff_bitrate // 1000} kbit/s"
+            if eff_bitrate >= 50_000 and eff_bitrate % 1000 == 0
+            else f"{eff_bitrate} baud"
         )
         rows.extend(
             [

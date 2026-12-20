@@ -1001,7 +1001,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         "ISO14230": 1,
                     },
                 ),
-            ]
+            ],
+            allow_bridged_32bit=True,
         )
         fake_serial = SerialKlineTransport(
             port_lister=lambda: [("/dev/ttyUSB0", "FTDI KKL")]
@@ -1104,10 +1105,16 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 dlg.interface_combo.setCurrentText("pcan")
                 self.assertEqual(dlg.channel_combo.currentText(), "PCAN_USBBUS1")
 
-                # Switch back to J2534, scan, select 32-bit driver, and apply cleanly.
+                # Switch back to J2534, select iso14230 (auto-adjusts baud to 10400), scan, and
+                # verify picking a 32-bit driver that supports iso14230 preserves the chosen protocol.
                 dlg.provider_combo.setCurrentIndex(j_idx)
+                dlg.interface_combo.setCurrentText("iso14230")
+                self.assertEqual(dlg._parse_bitrate(), 10_400)
                 dlg.scan_adapters()
                 dlg.channel_combo.setCurrentIndex(1)
+                self.assertEqual(dlg.interface_combo.currentText(), "iso14230")
+                dlg.interface_combo.setCurrentText("can")
+                self.assertEqual(dlg._parse_bitrate(), 500_000)
                 dlg.bitrate_combo.setCurrentText("250000")
                 dlg._on_apply()
                 self.assertIsNotNone(dlg.result_value)
@@ -1177,14 +1184,14 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 )
                 self.assertEqual(dlg_custom.interface_combo.currentText(), "ixxat")
 
-                # Switching via PCAN quick-menu resets provider/interface back to python-can/pcan.
+                # Unified architecture: legacy PCAN quick-menu setter is removed;
+                # manually browsed J2534 DLL keeps full editable path in Settings -> Connection.
+                self.assertFalse(hasattr(win, "set_interface_channel"))
                 win._transport_provider = "j2534"
-                win._transport_interface = "can"
-                win._channel = r"C:\Windows\System32\op20pt64.dll"
-                win.set_interface_channel("PCAN_USBBUS2")
-                self.assertEqual(win._transport_provider, "python-can")
-                self.assertEqual(win._transport_interface, "pcan")
-                self.assertEqual(win._channel, "PCAN_USBBUS2")
+                win._transport_interface = "iso14230"
+                win._channel = r"C:\Program Files (x86)\Vendor\custom32.dll"
+                self.assertEqual(win._cached_channel_display_label(), "")
+                self.assertEqual(win._format_channel_display(), "custom32.dll")
 
                 # Session-only safety: persisting settings.json never writes any transport key.
                 win.controller.store_settings(theme="day")

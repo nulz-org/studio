@@ -394,6 +394,22 @@ class DashboardMainWindow(QMainWindow):
         if iface and ch and lbl:
             self._channel_display_labels[(iface, ch)] = lbl
 
+    def _cached_channel_display_label(self) -> str:
+        ch = (self._channel or "").strip()
+        if not ch:
+            return ""
+        pid = (self._transport_provider or "").strip().lower()
+        iface = (self._transport_interface or "").strip().lower()
+        if pid == "j2534":
+            return (
+                self._channel_display_labels.get((pid, ch))
+                or self._channel_display_labels.get((iface, ch))
+                or ""
+            )
+        if iface == "gs_usb":
+            return self._channel_display_labels.get((iface, ch)) or ""
+        return ""
+
     def _format_channel_display(self) -> str:
         ch = (self._channel or "").strip()
         if not ch:
@@ -401,7 +417,7 @@ class DashboardMainWindow(QMainWindow):
         pid = (self._transport_provider or "").strip().lower()
         iface = (self._transport_interface or "").strip().lower()
         if pid == "j2534":
-            cached = self._channel_display_labels.get((pid, ch)) or self._channel_display_labels.get((iface, ch))
+            cached = self._cached_channel_display_label()
             if cached:
                 return cached
             if ch.lower().endswith(".dll"):
@@ -2121,23 +2137,6 @@ class DashboardMainWindow(QMainWindow):
         else:
             self._start_live_transport()
 
-    def set_interface_channel(self, channel: str) -> None:
-        if self._flashing_active:
-            return
-        switch_to_pcan = channel.strip().upper().startswith("PCAN_USBBUS") and (
-            self._transport_provider != "python-can" or self._transport_interface != "pcan"
-        )
-        if channel == self._channel and not switch_to_pcan:
-            return
-        if switch_to_pcan:
-            self._transport_provider = "python-can"
-            self._transport_interface = "pcan"
-        self._channel = channel
-        if self.controller.source_is_active() and not self._demo and self.controller.player is None:
-            self._start_live_transport()
-        self._sync_menu_states()
-        self.toasts.push(f"Interface selected \u00b7 {channel}")
-
     def toggle_ack(self) -> None:
         if self._flashing_active:
             return
@@ -3274,7 +3273,7 @@ class DashboardMainWindow(QMainWindow):
             logs_dir=self.controller.settings.logs_dir,
             show_fps_overlay=self.controller.settings.show_fps_overlay,
             channel=self._channel,
-            channel_label=self._format_channel_display(),
+            channel_label=self._cached_channel_display_label(),
             ack=self._ack,
             demo=self._demo,
             record_trc=self.controller.settings.record_trc,
@@ -3331,7 +3330,7 @@ class DashboardMainWindow(QMainWindow):
                     interface=self._transport_interface,
                     channel=self._channel,
                     bitrate=self._bitrate,
-                    channel_label=self._format_channel_display(),
+                    channel_label=self._cached_channel_display_label(),
                 )
             except RuntimeError:
                 self._active_flash_dialog = None
@@ -3389,7 +3388,14 @@ class DashboardMainWindow(QMainWindow):
             and not self._demo
             and self.controller.player is None
         ):
-            self._start_live_transport()
+            ok_live, _err_live, _np, _ni = self.controller.validate_live_can_transport(
+                self._transport_provider,
+                self._transport_interface,
+            )
+            if ok_live:
+                self._start_live_transport()
+            else:
+                self.controller.stop_source()
         self.toasts.push(
             f"Settings updated \u00b7 {res.theme.title()} {int(round(res.ui_scale * 100))}% \u00b7 {self._format_channel_display()}"
         )
@@ -3424,8 +3430,9 @@ class DashboardMainWindow(QMainWindow):
             return
         dlg = ProtocolInfoDialog(
             self.controller,
-            channel=self._channel,
+            channel=self._format_channel_display() or self._channel,
             ack=self._ack,
+            bitrate=self._bitrate,
             on_open_settings=lambda: self.open_settings_dialog(section="connection"),
             plugin_contributors=tuple(self._protocol_info_contributors),
             parent=self,
@@ -3654,7 +3661,7 @@ class DashboardMainWindow(QMainWindow):
             transport_registry=self.plugin_host.transports,
             default_transport_provider=self._transport_provider,
             default_channel=self._channel,
-            default_channel_label=self._format_channel_display(),
+            default_channel_label=self._cached_channel_display_label(),
             default_interface=self._transport_interface,
             default_bitrate=self._bitrate,
             default_reset_channel=bool(getattr(self.controller, "reset_channel", False)),

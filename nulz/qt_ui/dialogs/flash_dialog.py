@@ -485,9 +485,7 @@ class FlashDialog(QDialog):
         self._transport_interface: str = default_interface.strip()
         self._bitrate: int = int(default_bitrate) if default_bitrate else 500_000
         self._reset_channel: bool = bool(default_reset_channel)
-        self._channel_labels: dict[str, str] = {}
-        if self._channel and default_channel_label.strip():
-            self._channel_labels[self._channel] = default_channel_label.strip()
+        self._channel_label: str = default_channel_label.strip() if self._channel else ""
         self._rom_definition_resolver = rom_definition_resolver
         self._supersessions: dict[str, RomSupersession] = (
             dict(supersessions) if supersessions else {}
@@ -922,8 +920,7 @@ class FlashDialog(QDialog):
         self._channel = channel.strip()
         if bitrate is not None and int(bitrate) > 0:
             self._bitrate = int(bitrate)
-        if self._channel and channel_label.strip():
-            self._channel_labels[self._channel] = channel_label.strip()
+        self._channel_label = channel_label.strip() if self._channel else ""
         self._refresh_bus_conflict_banner()
         self._refresh_connection_summary()
         self._run_local_image_audit()
@@ -939,7 +936,7 @@ class FlashDialog(QDialog):
         dlg = SettingsDialog(
             theme="dark",
             channel=self._channel,
-            channel_label=self._channel_labels.get(self._channel, ""),
+            channel_label=self._channel_label,
             ack=True,
             demo=False,
             record_trc=False,
@@ -1035,14 +1032,14 @@ class FlashDialog(QDialog):
             return
         caps = provider_capabilities(prov)
         if self._connection_factory is not None:
-            adapter_desc = self._channel_labels.get(self._channel, "") or self._channel or "Custom connection"
+            adapter_desc = self._channel_label or self._channel or "Custom connection"
         elif caps.supported_transports == ("simulated",):
             adapter_desc = "In-memory simulator"
         else:
             tid = self._transport_provider or "unconfigured"
             ch = self._channel.strip()
             if ch:
-                friendly = self._channel_labels.get(ch, "").strip()
+                friendly = self._channel_label.strip()
                 if friendly and ch not in friendly and not ch.lower().endswith(".dll"):
                     ch_txt = f"{friendly} ({ch})"
                 elif friendly:
@@ -1963,11 +1960,14 @@ class FlashDialog(QDialog):
                 listen_only=False,
             )
         elif tid == "j2534":
+            j_iface = self._transport_interface.strip().lower()
+            if j_iface not in ("can", "iso15765"):
+                j_iface = "can"
             cfg = TransportConfig(
                 provider_id=tid,
                 channel=ch,
-                interface="can",
-                protocol="can",
+                interface=j_iface,
+                protocol=j_iface,
                 bitrate=can_bitrate,
                 listen_only=False,
             )

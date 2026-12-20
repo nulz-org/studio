@@ -502,7 +502,7 @@ class SettingsDialog(QDialog):
         if channel and friendly_ch and friendly_ch != channel:
             init_dev = DiscoveredDevice(
                 provider_id=init_prov,
-                interface=init_iface or ("gs_usb" if init_iface == "gs_usb" else "can"),
+                interface=init_iface or "can",
                 channel=channel,
                 label=(
                     f"J2534: {friendly_ch}"
@@ -855,11 +855,26 @@ class SettingsDialog(QDialog):
 
     def _on_interface_changed(self, text: str) -> None:
         self._sync_connection_mode_ui()
-        if self._selected_provider_id() != "python-can":
+        pid = self._selected_provider_id()
+        iface = text.strip().lower()
+        if pid == "j2534":
+            try:
+                cur_br = self._parse_bitrate()
+            except ValueError:
+                cur_br = DEFAULT_BITRATE
+            if iface in ("iso9141", "iso14230") and cur_br >= 50_000:
+                idx_10400 = self.bitrate_combo.findData(10_400)
+                if idx_10400 >= 0:
+                    self.bitrate_combo.setCurrentIndex(idx_10400)
+            elif iface in ("can", "iso15765") and cur_br < 50_000:
+                idx_500k = self.bitrate_combo.findData(DEFAULT_BITRATE)
+                if idx_500k >= 0:
+                    self.bitrate_combo.setCurrentIndex(idx_500k)
+            return
+        if pid != "python-can":
             return
         from nulz.transport.python_can import _INTERFACE_DEFAULT_CHANNELS
 
-        iface = text.strip().lower()
         default_ch = _INTERFACE_DEFAULT_CHANNELS.get(iface)
         if not default_ch:
             return
@@ -986,6 +1001,11 @@ class SettingsDialog(QDialog):
             pid = self._selected_provider_id()
             if dev.provider_id != pid:
                 return
+            if pid == "j2534":
+                cur_iface = self.interface_combo.currentText().strip().lower()
+                if cur_iface:
+                    self._sync_connection_mode_ui()
+                    return
             try:
                 prov = self._transport_registry.get(pid)
                 supported = prov.supported_interfaces()
