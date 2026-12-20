@@ -18,6 +18,9 @@ from nulz.rom.defs import (
     SCHEMA_VERSION,
     RomDefinition,
     RomDefinitionPack,
+    RomSupersession,
+    _normalize_rom_id_token,
+    merge_supersessions,
 )
 from nulz.rom.providers import (
     RomFormatRegistry,
@@ -256,6 +259,8 @@ class DefinitionManager:
         )
         merged_roms: list[RomDefinition] = []
         seen_rom_keys: set[str] = set()
+        merged_supersessions: dict[str, RomSupersession] = {}
+        poisoned_sup_tokens: set[str] = set()
         statuses: list[DefinitionSourceStatus] = []
         first_loaded_path: Path | None = None
 
@@ -295,6 +300,7 @@ class DefinitionManager:
                     raise ValueError(f"unsupported definition format: {src.name}")
 
                 source_roms: list[RomDefinition] = []
+                source_supersessions: dict[str, RomSupersession] = {}
                 fmt_ids: list[str] = []
                 if src.is_file() and src.suffix.lower() != ".zip":
                     matching_providers = matching_providers[:1]
@@ -316,8 +322,48 @@ class DefinitionManager:
                         )
                     else:
                         sub_pack = provider.load(src)
+                    if sub_pack.supersessions:
+                        source_supersessions = merge_supersessions(
+                            source_supersessions, sub_pack.supersessions
+                        )
                     source_roms.extend(sub_pack.roms)
                     fmt_ids.append(provider.format_id)
+
+                if source_supersessions:
+                    for sup_entry in source_supersessions.values():
+                        tok = _normalize_rom_id_token(sup_entry.source)
+                        if tok in poisoned_sup_tokens:
+                            raise ValueError(
+                                f"conflicting supersession for source {sup_entry.source!r} across enabled sources"
+                            )
+                    try:
+                        candidate_sup = merge_supersessions(
+                            merged_supersessions, source_supersessions
+                        )
+                    except ValueError:
+                        # Fail-closed: remove any disputed or chained source entries from the active pack.
+                        src_tokens = {
+                            _normalize_rom_id_token(e.source)
+                            for e in source_supersessions.values()
+                        }
+                        dst_tokens = {
+                            _normalize_rom_id_token(e.target)
+                            for e in source_supersessions.values()
+                        }
+                        for existing_key in list(merged_supersessions.keys()):
+                            existing_entry = merged_supersessions[existing_key]
+                            ex_src_tok = _normalize_rom_id_token(existing_entry.source)
+                            ex_dst_tok = _normalize_rom_id_token(existing_entry.target)
+                            if (
+                                ex_src_tok in src_tokens
+                                or ex_src_tok in dst_tokens
+                                or ex_dst_tok in src_tokens
+                            ):
+                                merged_supersessions.pop(existing_key, None)
+                                poisoned_sup_tokens.add(ex_src_tok)
+                        poisoned_sup_tokens.update(src_tokens)
+                        raise
+                    merged_supersessions = candidate_sup
 
                 if first_loaded_path is None:
                     first_loaded_path = src
@@ -352,6 +398,7 @@ class DefinitionManager:
             schema_version=SCHEMA_VERSION,
             source_path=first_loaded_path,
             roms=tuple(merged_roms),
+            supersessions=merged_supersessions,
         )
         self._statuses = tuple(statuses)
         return self._pack, self._statuses
@@ -359,6 +406,18 @@ class DefinitionManager:
     def match_image(self, data: bytes | bytearray) -> RomDefinition | None:
         """Auto-match ``data`` against all loaded definitions in priority order."""
         return self._pack.match_image(data)
+
+    def resolve_supersession(
+        self,
+        source_rom_id: str,
+        target_rom_id: str,
+        *,
+        part_prefixes: Sequence[str] = (),
+    ) -> RomSupersession | None:
+        """Resolve a declared ``RomSupersession`` from the merged definition pack."""
+        return self._pack.find_supersession(
+            source_rom_id, target_rom_id, part_prefixes=part_prefixes
+        )
 
     def to_settings_list(self) -> list[dict[str, Any]]:
         return [

@@ -17,7 +17,9 @@ from nulz.rom.defs import (
     SCHEMA_VERSION,
     RomDefinition,
     RomDefinitionPack,
+    RomSupersession,
     load_json_definition_pack,
+    merge_supersessions,
 )
 
 
@@ -146,11 +148,16 @@ class RomFormatRegistry:
             return self.load(source)
         merged: list[RomDefinition] = []
         seen_ids: set[str] = set()
+        merged_supersessions: dict[str, RomSupersession] = {}
         matched_any = False
         for provider in self._providers:
             if provider.can_load(source):
                 matched_any = True
                 sub = provider.load(source)
+                if sub.supersessions:
+                    merged_supersessions = merge_supersessions(
+                        merged_supersessions, sub.supersessions
+                    )
                 for rom in sub.roms:
                     key = rom.rom_id.xmlid.strip().upper()
                     if key not in seen_ids:
@@ -164,6 +171,7 @@ class RomFormatRegistry:
             schema_version=SCHEMA_VERSION,
             source_path=source,
             roms=tuple(merged),
+            supersessions=merged_supersessions,
         )
 
 

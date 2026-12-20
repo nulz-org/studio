@@ -8,6 +8,7 @@ import re
 from typing import Any, Literal
 
 from nulz.rom.checksums import ChecksumReport
+from nulz.rom.defs import RomSupersession
 
 FlashOperation = Literal["read", "verify", "compare", "write", "recovery"]
 FlashState = Literal[
@@ -136,6 +137,7 @@ class FlashPreflightReport:
     image_sha256: str = ""
     image_rom_id: str = ""
     expected_token: str = ""
+    supersession: RomSupersession | None = None
 
     @property
     def blocking_failures(self) -> tuple[FlashPreflightCheck, ...]:
@@ -176,6 +178,7 @@ class FlashPolicy:
     read_only: bool = True
     dry_run: bool = True
     allow_unqualified_write: bool = False
+    allow_declared_supersession: bool = False
     require_checksum: bool = True
     require_rom_id_match: bool = True
     require_size_match: bool = True
@@ -212,11 +215,24 @@ def expected_confirmation_token(
     image_sha256: str,
     *,
     operation: FlashOperation = "write",
+    supersession_pair: tuple[str, str] | str | RomSupersession | None = None,
 ) -> str:
     """Build the explicit operator confirmation token for a write or recovery."""
     prefix = "RECOVER" if operation == "recovery" else "FLASH"
-    cleaned = _TOKEN_ID_RE.sub("", (ecu_id or "").strip().upper())[:16] or "ECU"
     sha8 = (image_sha256 or "").strip().upper()[:8] or "00000000"
+    if supersession_pair is not None:
+        if isinstance(supersession_pair, RomSupersession):
+            raw_src, raw_dst = supersession_pair.source, supersession_pair.target
+        elif isinstance(supersession_pair, tuple) and len(supersession_pair) == 2:
+            raw_src, raw_dst = supersession_pair[0], supersession_pair[1]
+        elif isinstance(supersession_pair, str) and "->" in supersession_pair:
+            raw_src, raw_dst = supersession_pair.split("->", 1)
+        else:
+            raw_src, raw_dst = str(supersession_pair), ""
+        src_clean = _TOKEN_ID_RE.sub("", (raw_src or "").strip().upper())[:16] or "ECU"
+        dst_clean = _TOKEN_ID_RE.sub("", (raw_dst or "").strip().upper())[:16] or "TARGET"
+        return f"{prefix}-{src_clean}->{dst_clean}-{sha8}"
+    cleaned = _TOKEN_ID_RE.sub("", (ecu_id or "").strip().upper())[:16] or "ECU"
     return f"{prefix}-{cleaned}-{sha8}"
 
 

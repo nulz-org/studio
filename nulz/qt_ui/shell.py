@@ -3615,6 +3615,7 @@ class DashboardMainWindow(QMainWindow):
                 reuse_existing=False,
             )
 
+        rom_pack = getattr(rom_plugin, "pack", None)
         dlg = FlashDialog(
             self.plugin_host.flash_providers,
             checksum_registry=self.plugin_host.checksums,
@@ -3634,6 +3635,7 @@ class DashboardMainWindow(QMainWindow):
             active_rom_mirror_mismatches=active_mirror_mismatches,
             on_active_rom_changed=getattr(rom_plugin, "_on_rom_edited", None),
             rom_definition_resolver=_resolve_rom_def,
+            supersessions=rom_pack.supersessions if rom_pack is not None else None,
             live_bus_conflict_provider=self._flash_bus_conflict_reason,
             on_disconnect_live_bus=self._disconnect_live_bus_for_flashing,
             on_flashing_active_changed=self._set_flashing_active,

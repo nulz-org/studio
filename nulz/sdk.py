@@ -133,6 +133,8 @@ from nulz.rom.defs import (
     LiveTuningDirectScalarMeta,
     LiveTuningRomMeta,
     LiveTuningTableMeta,
+    RomSupersession,
+    find_supersession,
 )
 from nulz.rom.engine import TransactionListener
 from nulz.rom.live_tuning import (
@@ -251,6 +253,7 @@ __all__ = [
     "ProtocolSession",
     "RomFormatProvider",
     "RomFormatRegistry",
+    "RomSupersession",
     "SDK_CONTRACT_VERSION",
     "SessionPreset",
     "SettingsSectionRegistry",
@@ -283,6 +286,7 @@ __all__ = [
     "default_widget_registry",
     "evaluate_scale_expression",
     "expected_confirmation_token",
+    "find_supersession",
     "finite_or_none",
     "inspect_plugin_package",
     "install_plugin_package",

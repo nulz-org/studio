@@ -10,14 +10,15 @@ Multi-format loading (including RomRaider ECU XML) is dispatched through
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 import json
 import math
 import os
 from pathlib import Path
 import re
-from typing import Any, Callable, Sequence
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, Sequence
 import zipfile
 
 SCHEMA_VERSION = 1
@@ -1239,11 +1240,250 @@ class RomDefinition:
         return bytes(data[addr : addr + len(needle)]) == needle
 
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_ROM_ID_TOKEN_RE = re.compile(r"[^A-Za-z0-9]")
+
+
+def _normalize_rom_id_token(value: str) -> str:
+    return _ROM_ID_TOKEN_RE.sub("", (value or "").strip().upper())
+
+
+def rom_ids_compatible(
+    left: str,
+    right: str,
+    *,
+    part_prefixes: Sequence[str] = (),
+) -> bool:
+    """Return True when two ROM/ECU identifiers match directly or via an explicit part prefix."""
+    a = _normalize_rom_id_token(left)
+    b = _normalize_rom_id_token(right)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if part_prefixes:
+        norm_prefixes = tuple(_normalize_rom_id_token(p) for p in part_prefixes if p)
+        for full, short in ((a, b), (b, a)):
+            if len(short) >= 5:
+                for prefix in norm_prefixes:
+                    if prefix and full == f"{prefix}{short}":
+                        return True
+    return False
+
+
+@dataclass(frozen=True)
+class RomSupersession:
+    """Declared fail-closed ROM supersession rule (source -> target)."""
+
+    source: str
+    target: str
+    kind: str = "factory-update"
+    mcu: str = ""
+    flash_size: int = 0
+    splice_offset: int = 0
+    bootloader_hash_start: int = 0
+    bootloader_hash_end: int = 0
+    required_key32: tuple[int, ...] = ()
+    allowed_bootloader_sha256: tuple[str, ...] = ()
+    requires_full_write: bool = True
+    trim_scope: str = ""
+    tcm_pairing_note: str = ""
+    evidence: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source, str) or not self.source.strip():
+            raise ValueError("RomSupersession.source must be a non-empty string")
+        if not isinstance(self.target, str) or not self.target.strip():
+            raise ValueError("RomSupersession.target must be a non-empty string")
+        norm_source = self.source.strip().upper()
+        norm_target = self.target.strip().upper()
+        if norm_source == norm_target or _normalize_rom_id_token(norm_source) == _normalize_rom_id_token(norm_target):
+            raise ValueError(
+                f"RomSupersession source and target cannot be identical ({norm_source!r})"
+            )
+        object.__setattr__(self, "source", norm_source)
+        object.__setattr__(self, "target", norm_target)
+
+        norm_kind = str(self.kind or "factory-update").strip() or "factory-update"
+        object.__setattr__(self, "kind", norm_kind)
+        object.__setattr__(self, "mcu", str(self.mcu or "").strip())
+        object.__setattr__(self, "trim_scope", str(self.trim_scope or "").strip())
+        object.__setattr__(self, "tcm_pairing_note", str(self.tcm_pairing_note or "").strip())
+        object.__setattr__(self, "evidence", str(self.evidence or "").strip())
+
+        for attr_name in ("flash_size", "splice_offset", "bootloader_hash_start", "bootloader_hash_end"):
+            val = getattr(self, attr_name)
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise ValueError(
+                    f"RomSupersession.{attr_name} must be an integer, got {val!r}"
+                )
+            if val < 0:
+                raise ValueError(
+                    f"RomSupersession.{attr_name} must be non-negative, got {val!r}"
+                )
+
+        if self.flash_size > 0 and self.splice_offset > self.flash_size:
+            raise ValueError(
+                f"RomSupersession {norm_source}->{norm_target}: "
+                f"splice_offset ({self.splice_offset:#x}) exceeds flash_size ({self.flash_size:#x})"
+            )
+
+        if not isinstance(self.requires_full_write, bool):
+            raise ValueError(
+                f"RomSupersession.requires_full_write must be a bool, got {self.requires_full_write!r}"
+            )
+
+        norm_keys: list[int] = []
+        seen_keys: set[int] = set()
+        for key in self.required_key32:
+            if isinstance(key, bool) or not isinstance(key, int):
+                raise ValueError(
+                    f"RomSupersession.required_key32 entries must be integers, got {key!r}"
+                )
+            if not (0 <= key <= 0xFFFFFFFF):
+                raise ValueError(
+                    f"RomSupersession.required_key32 value {key!r} out of 32-bit unsigned range"
+                )
+            if key not in seen_keys:
+                seen_keys.add(key)
+                norm_keys.append(key)
+        object.__setattr__(self, "required_key32", tuple(norm_keys))
+
+        norm_hashes: list[str] = []
+        seen_hashes: set[str] = set()
+        for digest in self.allowed_bootloader_sha256:
+            if not isinstance(digest, str):
+                raise ValueError(
+                    f"RomSupersession.allowed_bootloader_sha256 entries must be hex strings, got {digest!r}"
+                )
+            cleaned = digest.strip().lower()
+            if _SHA256_HEX_RE.fullmatch(cleaned) is None:
+                raise ValueError(
+                    f"RomSupersession {norm_source}->{norm_target}: invalid SHA-256 digest {digest!r}"
+                )
+            if cleaned not in seen_hashes:
+                seen_hashes.add(cleaned)
+                norm_hashes.append(cleaned)
+        object.__setattr__(self, "allowed_bootloader_sha256", tuple(norm_hashes))
+
+        if norm_hashes:
+            if self.bootloader_hash_end <= self.bootloader_hash_start:
+                raise ValueError(
+                    f"RomSupersession {norm_source}->{norm_target}: "
+                    f"bootloader_hash_end ({self.bootloader_hash_end:#x}) must be > "
+                    f"bootloader_hash_start ({self.bootloader_hash_start:#x}) when allowed_bootloader_sha256 is set"
+                )
+            if self.flash_size > 0 and self.bootloader_hash_end > self.flash_size:
+                raise ValueError(
+                    f"RomSupersession {norm_source}->{norm_target}: "
+                    f"bootloader_hash_end ({self.bootloader_hash_end:#x}) exceeds flash_size ({self.flash_size:#x})"
+                )
+        elif self.bootloader_hash_start > 0 or self.bootloader_hash_end > 0:
+            if self.bootloader_hash_end <= self.bootloader_hash_start:
+                raise ValueError(
+                    f"RomSupersession {norm_source}->{norm_target}: "
+                    f"bootloader_hash_end ({self.bootloader_hash_end:#x}) must be > "
+                    f"bootloader_hash_start ({self.bootloader_hash_start:#x})"
+                )
+            if self.flash_size > 0 and self.bootloader_hash_end > self.flash_size:
+                raise ValueError(
+                    f"RomSupersession {norm_source}->{norm_target}: "
+                    f"bootloader_hash_end ({self.bootloader_hash_end:#x}) exceeds flash_size ({self.flash_size:#x})"
+                )
+
+
+def _validate_supersession_map(entries: Mapping[str, RomSupersession]) -> None:
+    """Reject multi-hop supersession chains (A->B and B->C) or cycles inside a pack."""
+    if not entries:
+        return
+    norm_sources = {_normalize_rom_id_token(k): k for k in entries}
+    for source_key, entry in entries.items():
+        if source_key != entry.source:
+            raise ValueError(
+                f"supersession map key {source_key!r} does not match entry.source {entry.source!r}"
+            )
+        target_tok = _normalize_rom_id_token(entry.target)
+        if entry.target in entries or target_tok in norm_sources:
+            next_key = entry.target if entry.target in entries else norm_sources[target_tok]
+            next_entry = entries[next_key]
+            raise ValueError(
+                f"multi-hop supersession chain is not allowed: "
+                f"{entry.source} -> {entry.target} -> {next_entry.target}"
+            )
+
+
+def merge_supersessions(
+    *maps: Mapping[str, RomSupersession],
+) -> dict[str, RomSupersession]:
+    """Merge supersession maps fail-closed (reject conflicting duplicates and multi-hop chains)."""
+    merged: dict[str, RomSupersession] = {}
+    by_norm_source: dict[str, str] = {}
+    for mapping in maps:
+        for _key, entry in mapping.items():
+            if not isinstance(entry, RomSupersession):
+                raise ValueError(
+                    f"supersession entry must be RomSupersession, got {type(entry).__name__}"
+                )
+            src = entry.source
+            norm_src = _normalize_rom_id_token(src)
+            existing_key = src if src in merged else by_norm_source.get(norm_src)
+            if existing_key is not None:
+                existing = merged[existing_key]
+                if existing != entry:
+                    raise ValueError(
+                        f"conflicting duplicate supersession for source {src!r}: "
+                        f"{existing.source}->{existing.target} vs {entry.source}->{entry.target}"
+                    )
+                continue
+            merged[src] = entry
+            by_norm_source[norm_src] = src
+    _validate_supersession_map(merged)
+    return merged
+
+
+def find_supersession(
+    supersessions: Mapping[str, RomSupersession] | None,
+    source_rom_id: str,
+    target_rom_id: str,
+    *,
+    part_prefixes: Sequence[str] = (),
+) -> RomSupersession | None:
+    """Resolve a declared ``RomSupersession`` matching ``source_rom_id -> target_rom_id``."""
+    if not supersessions or not source_rom_id or not target_rom_id:
+        return None
+    direct = supersessions.get(source_rom_id.strip().upper())
+    if direct is not None and rom_ids_compatible(
+        direct.target, target_rom_id, part_prefixes=part_prefixes
+    ):
+        return direct
+    matches: list[RomSupersession] = []
+    for entry in supersessions.values():
+        if rom_ids_compatible(
+            entry.source, source_rom_id, part_prefixes=part_prefixes
+        ) and rom_ids_compatible(
+            entry.target, target_rom_id, part_prefixes=part_prefixes
+        ):
+            matches.append(entry)
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
 @dataclass(frozen=True)
 class RomDefinitionPack:
     schema_version: int
     source_path: Path | None
     roms: tuple[RomDefinition, ...]
+    supersessions: Mapping[str, RomSupersession] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+
+    def __post_init__(self) -> None:
+        if self.supersessions:
+            normalized = merge_supersessions(self.supersessions)
+            object.__setattr__(self, "supersessions", MappingProxyType(normalized))
+        else:
+            object.__setattr__(self, "supersessions", MappingProxyType({}))
 
     def by_id(self, xmlid: str) -> RomDefinition | None:
         target = xmlid.strip().upper()
@@ -1251,6 +1491,20 @@ class RomDefinitionPack:
             if rom.rom_id.xmlid.strip().upper() == target:
                 return rom
         return None
+
+    def find_supersession(
+        self,
+        source_rom_id: str,
+        target_rom_id: str,
+        *,
+        part_prefixes: Sequence[str] = (),
+    ) -> RomSupersession | None:
+        return find_supersession(
+            self.supersessions,
+            source_rom_id,
+            target_rom_id,
+            part_prefixes=part_prefixes,
+        )
 
     def match_image(self, data: bytes | bytearray) -> RomDefinition | None:
         # Prefer exact file_size matches over wildcard (file_size == 0) definitions.
@@ -1702,9 +1956,127 @@ def _parse_table_dict(raw: dict[str, Any]) -> TableDef:
     )
 
 
-def parse_rom_definition_dict(
+def _parse_int_or_hex(raw: Any, field_name: str, *, default: int = 0) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"{field_name} must be an integer, got {raw!r}")
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise ValueError(f"{field_name} must be an integer, got {raw!r}")
+        try:
+            return int(text, 0)
+        except ValueError as exc:
+            raise ValueError(f"{field_name} must be an integer, got {raw!r}") from exc
+    raise ValueError(f"{field_name} must be an integer, got {raw!r}")
+
+
+def _parse_supersession_dict(raw: Any, *, key_source: str | None = None) -> RomSupersession:
+    if not isinstance(raw, dict):
+        raise ValueError(f"supersession entry must be a JSON object, got {type(raw).__name__}")
+    raw_source = raw.get("source")
+    if key_source is not None:
+        if raw_source is not None:
+            if not isinstance(raw_source, str) or raw_source.strip().upper() != key_source.strip().upper():
+                raise ValueError(
+                    f"supersession object source {raw_source!r} does not match key {key_source!r}"
+                )
+        source_val = key_source
+    else:
+        source_val = raw_source
+    if not isinstance(source_val, str) or not source_val.strip():
+        raise ValueError("supersession entry missing non-empty 'source'")
+    target_val = raw.get("target")
+    if not isinstance(target_val, str) or not target_val.strip():
+        raise ValueError(f"supersession entry {source_val!r} missing non-empty 'target'")
+
+    kind_raw = raw.get("kind", "factory-update")
+    if not isinstance(kind_raw, str):
+        raise ValueError(f"supersession {source_val!r} 'kind' must be a string, got {kind_raw!r}")
+
+    req_keys_raw = raw.get("required_key32", ())
+    if req_keys_raw is None:
+        req_keys_raw = ()
+    if not isinstance(req_keys_raw, (list, tuple)):
+        raise ValueError(
+            f"supersession {source_val!r} 'required_key32' must be a list of 32-bit integers"
+        )
+    required_key32 = tuple(
+        _parse_int_or_hex(k, f"supersession[{source_val}].required_key32")
+        for k in req_keys_raw
+    )
+
+    hashes_raw = raw.get("allowed_bootloader_sha256", ())
+    if hashes_raw is None:
+        hashes_raw = ()
+    if not isinstance(hashes_raw, (list, tuple)):
+        raise ValueError(
+            f"supersession {source_val!r} 'allowed_bootloader_sha256' must be a list of SHA-256 hex strings"
+        )
+    allowed_hashes = tuple(hashes_raw)
+
+    req_full = raw.get("requires_full_write", True)
+    if not isinstance(req_full, bool):
+        raise ValueError(
+            f"supersession {source_val!r} 'requires_full_write' must be a boolean, got {req_full!r}"
+        )
+
+    return RomSupersession(
+        source=source_val,
+        target=target_val,
+        kind=kind_raw,
+        mcu=str(raw.get("mcu", "")),
+        flash_size=_parse_int_or_hex(raw.get("flash_size"), f"supersession[{source_val}].flash_size", default=0),
+        splice_offset=_parse_int_or_hex(raw.get("splice_offset"), f"supersession[{source_val}].splice_offset", default=0),
+        bootloader_hash_start=_parse_int_or_hex(
+            raw.get("bootloader_hash_start"),
+            f"supersession[{source_val}].bootloader_hash_start",
+            default=0,
+        ),
+        bootloader_hash_end=_parse_int_or_hex(
+            raw.get("bootloader_hash_end"),
+            f"supersession[{source_val}].bootloader_hash_end",
+            default=0,
+        ),
+        required_key32=required_key32,
+        allowed_bootloader_sha256=allowed_hashes,
+        requires_full_write=req_full,
+        trim_scope=str(raw.get("trim_scope", "")),
+        tcm_pairing_note=str(raw.get("tcm_pairing_note", "")),
+        evidence=str(raw.get("evidence", "")),
+    )
+
+
+def _parse_supersessions_section(raw: Any) -> dict[str, RomSupersession]:
+    if raw is None:
+        return {}
+    entries: list[RomSupersession] = []
+    if isinstance(raw, list):
+        for item in raw:
+            entries.append(_parse_supersession_dict(item))
+    elif isinstance(raw, dict):
+        for key, item in raw.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError(f"supersessions object key must be a non-empty string, got {key!r}")
+            entries.append(_parse_supersession_dict(item, key_source=key))
+    else:
+        raise ValueError(
+            f"'supersessions' must be a list or object, got {type(raw).__name__}"
+        )
+    merged: dict[str, RomSupersession] = {}
+    for entry in entries:
+        merged = merge_supersessions(merged, {entry.source: entry})
+    return merged
+
+
+def _parse_rom_definition_raw(
     raw: dict[str, Any], *, source_path: Path | None = None
-) -> RomDefinition:
+) -> tuple[RomDefinition, str | None]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"ROM definition entry must be a JSON object, got {type(raw).__name__}")
     rid = raw["rom_id"]
     internal_id_address = int(rid["internal_id_address"])
     if internal_id_address < 0:
@@ -1734,21 +2106,93 @@ def parse_rom_definition_dict(
         offset=int(rid.get("offset", 0)),
         internal_id_hex=str(rid.get("internal_id_hex", "")),
     )
+    inherits_raw = raw.get("inherits_tables_from")
+    inherits_from: str | None = None
+    if inherits_raw is not None:
+        if not isinstance(inherits_raw, str) or not inherits_raw.strip():
+            raise ValueError(
+                f"ROM {rom_id.xmlid!r} 'inherits_tables_from' must be a non-empty string, got {inherits_raw!r}"
+            )
+        inherits_from = inherits_raw.strip()
+
+    raw_tables = raw.get("tables")
+    if raw_tables is not None and not isinstance(raw_tables, list):
+        raise ValueError(
+            f"ROM {rom_id.xmlid!r} 'tables' must be a list, got {type(raw_tables).__name__}"
+        )
+    if inherits_from is not None and raw_tables:
+        raise ValueError(
+            f"ROM {rom_id.xmlid!r} cannot specify both 'inherits_tables_from' "
+            f"({inherits_from!r}) and non-empty 'tables'"
+        )
+
     checksum_layout = _parse_checksum_layout_dict(raw.get("checksum_layout"))
-    tables = tuple(_parse_table_dict(item) for item in raw.get("tables", ()))
+    tables = tuple(_parse_table_dict(item) for item in (raw_tables or ()))
     live_tuning = _parse_live_tuning_rom_meta(raw.get("live_tuning"))
-    return RomDefinition(
-        rom_id=rom_id,
-        checksum_layout=checksum_layout,
-        tables=tables,
-        source_path=source_path,
-        live_tuning=live_tuning,
+    return (
+        RomDefinition(
+            rom_id=rom_id,
+            checksum_layout=checksum_layout,
+            tables=tables,
+            source_path=source_path,
+            live_tuning=live_tuning,
+        ),
+        inherits_from,
     )
 
 
-def parse_definition_pack_document(
+def _resolve_inherited_tables(
+    raw_entries: Sequence[tuple[RomDefinition, str | None]],
+) -> tuple[RomDefinition, ...]:
+    """Resolve ``inherits_tables_from`` references across a merged set of ROM definitions."""
+    by_xmlid: dict[str, tuple[RomDefinition, str | None]] = {}
+    for rom, inherits_from in raw_entries:
+        key = rom.rom_id.xmlid.strip().upper()
+        if key not in by_xmlid:
+            by_xmlid[key] = (rom, inherits_from)
+
+    resolved: list[RomDefinition] = []
+    for rom, inherits_from in raw_entries:
+        if inherits_from is None:
+            resolved.append(rom)
+            continue
+        self_key = rom.rom_id.xmlid.strip().upper()
+        base_key = inherits_from.strip().upper()
+        if base_key == self_key:
+            raise ValueError(
+                f"ROM {rom.rom_id.xmlid!r} cannot inherit tables from itself"
+            )
+        base_entry = by_xmlid.get(base_key)
+        if base_entry is None:
+            raise ValueError(
+                f"ROM {rom.rom_id.xmlid!r} inherits tables from unknown base {inherits_from!r}"
+            )
+        base_rom, base_inherits_from = base_entry
+        if base_inherits_from is not None:
+            raise ValueError(
+                f"ROM {rom.rom_id.xmlid!r} cannot inherit tables from {inherits_from!r}, "
+                f"which itself declares 'inherits_tables_from' ({base_inherits_from!r}); "
+                f"cycles and multi-hop table inheritance are not allowed"
+            )
+        resolved.append(replace(rom, tables=base_rom.tables))
+    return tuple(resolved)
+
+
+def parse_rom_definition_dict(
+    raw: dict[str, Any], *, source_path: Path | None = None
+) -> RomDefinition:
+    rom, inherits_from = _parse_rom_definition_raw(raw, source_path=source_path)
+    if inherits_from is not None:
+        raise ValueError(
+            f"ROM {rom.rom_id.xmlid!r} uses 'inherits_tables_from' ({inherits_from!r}) "
+            f"and must be parsed via parse_definition_pack_document or load_json_definition_pack"
+        )
+    return rom
+
+
+def _parse_pack_document_raw(
     document: dict[str, Any], *, source_path: Path | None = None
-) -> RomDefinitionPack:
+) -> tuple[list[tuple[RomDefinition, str | None]], dict[str, RomSupersession]]:
     if not isinstance(document, dict):
         raise ValueError("definition pack root must be a JSON object")
     version = document.get("schema_version")
@@ -1757,15 +2201,32 @@ def parse_definition_pack_document(
             f"unsupported definition pack schema_version {version!r}, expected {SCHEMA_VERSION}"
         )
     raw_roms = document.get("roms")
-    if not isinstance(raw_roms, list) or not raw_roms:
-        raise ValueError("definition pack must contain a non-empty 'roms' array")
-    roms = tuple(
-        parse_rom_definition_dict(entry, source_path=source_path) for entry in raw_roms
+    if raw_roms is not None and not isinstance(raw_roms, list):
+        raise ValueError("definition pack 'roms' must be an array")
+    supersessions = _parse_supersessions_section(document.get("supersessions"))
+    if (not raw_roms) and (not supersessions):
+        raise ValueError(
+            "definition pack must contain a non-empty 'roms' array or 'supersessions'"
+        )
+    entries = [
+        _parse_rom_definition_raw(entry, source_path=source_path)
+        for entry in (raw_roms or ())
+    ]
+    return entries, supersessions
+
+
+def parse_definition_pack_document(
+    document: dict[str, Any], *, source_path: Path | None = None
+) -> RomDefinitionPack:
+    raw_entries, supersessions = _parse_pack_document_raw(
+        document, source_path=source_path
     )
+    roms = _resolve_inherited_tables(raw_entries)
     return RomDefinitionPack(
         schema_version=SCHEMA_VERSION,
         source_path=source_path,
         roms=roms,
+        supersessions=supersessions,
     )
 
 
@@ -1785,14 +2246,20 @@ def load_json_definition_pack(path: Path | str) -> RomDefinitionPack:
             raise FileNotFoundError(
                 f"no {DEFAULT_PACK_NAME} or *.romdef.json found in {source}"
             )
-        merged: list[RomDefinition] = []
+        raw_entries: list[tuple[RomDefinition, str | None]] = []
+        merged_supersessions: dict[str, RomSupersession] = {}
         for file_path in json_files:
-            sub = load_json_definition_pack(file_path)
-            merged.extend(sub.roms)
+            doc = json.loads(safe_read_file_bytes(file_path).decode("utf-8"))
+            sub_entries, sub_sup = _parse_pack_document_raw(doc, source_path=file_path)
+            raw_entries.extend(sub_entries)
+            if sub_sup:
+                merged_supersessions = merge_supersessions(merged_supersessions, sub_sup)
+        roms = _resolve_inherited_tables(raw_entries)
         return RomDefinitionPack(
             schema_version=SCHEMA_VERSION,
             source_path=source,
-            roms=tuple(merged),
+            roms=roms,
+            supersessions=merged_supersessions,
         )
     if source.suffix.lower() == ".zip":
         with zipfile.ZipFile(source, "r") as archive:
@@ -1826,7 +2293,8 @@ def load_json_definition_pack(path: Path | str) -> RomDefinitionPack:
                 raise ValueError(
                     f"archive {source.name} does not contain {DEFAULT_PACK_NAME}"
                 )
-            merged_roms: list[RomDefinition] = []
+            raw_entries = []
+            merged_supersessions = {}
             remaining = MAX_DEF_ZIP_TOTAL_BYTES
             for member in candidates:
                 raw_bytes = safe_read_zip_member(
@@ -1834,12 +2302,16 @@ def load_json_definition_pack(path: Path | str) -> RomDefinitionPack:
                 )
                 remaining -= len(raw_bytes)
                 doc = json.loads(raw_bytes.decode("utf-8"))
-                pack = parse_definition_pack_document(doc, source_path=source)
-                merged_roms.extend(pack.roms)
+                sub_entries, sub_sup = _parse_pack_document_raw(doc, source_path=source)
+                raw_entries.extend(sub_entries)
+                if sub_sup:
+                    merged_supersessions = merge_supersessions(merged_supersessions, sub_sup)
+            roms = _resolve_inherited_tables(raw_entries)
             return RomDefinitionPack(
                 schema_version=SCHEMA_VERSION,
                 source_path=source,
-                roms=tuple(merged_roms),
+                roms=roms,
+                supersessions=merged_supersessions,
             )
     doc = json.loads(safe_read_file_bytes(source).decode("utf-8"))
     return parse_definition_pack_document(doc, source_path=source)
