@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-PRODUCT_NAME = "VQ CAN Telemetry"
-PRODUCT_SHORT_NAME = "VQCT"
-PRODUCT_SLUG = "vq-can-telemetry"
-GITHUB_REPO = "nulz-org/vq"
-BUNDLE_IDENTIFIER = f"com.github.irudoy.vhrev.{PRODUCT_SLUG}"
-PLUGIN_ENTRYPOINT_GROUP = "vq_workbench.plugins"
+PRODUCT_NAME = "nulz"
+PRODUCT_SHORT_NAME = "nulz"
+PRODUCT_SLUG = "nulz"
+GITHUB_REPO = "nulz-org/studio"
+BUNDLE_IDENTIFIER = "org.nulz.app"
+PLUGIN_ENTRYPOINT_GROUP = "nulz.plugins"
 PLUGIN_DIR_NAME = "plugins"
-MCP_DASHBOARD_SERVER_NAME = "vq_dashboard"
+MCP_DASHBOARD_SERVER_NAME = "nulz"

@@ -1,4 +1,4 @@
-"""Live end-to-end /selfcheck runner for MCP HTTP, stdio proxy, repo proxies, and CLI engine."""
+"""Live end-to-end /selfcheck runner for MCP HTTP, stdio proxy, plugin servers, and CLI engine."""
 
 from __future__ import annotations
 
@@ -8,14 +8,15 @@ import time
 from typing import Any, Callable
 from urllib.request import Request, urlopen
 
-from tools.can_dashboard.agent.engine import (
+from nulz.agent.engine import (
     AgentEngine,
     EngineConfig,
     EngineError,
     EngineTurnRequest,
     McpServerEndpoint,
 )
-from tools.can_dashboard.mcp.server import DashboardMcpServer
+from nulz.brand import MCP_DASHBOARD_SERVER_NAME
+from nulz.mcp.server import DashboardMcpServer
 
 
 @dataclass(frozen=True)
@@ -82,7 +83,7 @@ def run_selfcheck(
     full: bool = False,
     mcp_endpoints_factory: Callable[[str], tuple[McpServerEndpoint, ...]] | None = None,
 ) -> SelfCheckReport:
-    """Execute live verification of MCP server, optional repo proxies, and CLI engine."""
+    """Execute live verification of MCP server, optional plugin MCP servers, and CLI engine."""
     steps: list[SelfCheckStep] = []
 
     def _record(name: str, fn: Callable[[], tuple[bool, str]]) -> bool:
@@ -142,7 +143,7 @@ def run_selfcheck(
 
     _record("mcp_http", _check_http)
 
-    # 2. Optional read-only repo proxies check
+    # 2. Optional read-only plugin MCP servers check
     extra_names = server.available_extra_servers()
     if extra_names:
         def _check_extras() -> tuple[bool, str]:
@@ -163,7 +164,7 @@ def run_selfcheck(
                 deactivate()
                 grant.revoke()
 
-        _record("repo_proxies", _check_extras)
+        _record("plugin_mcp_servers", _check_extras)
 
     # 3. CLI engine model discovery & isolated read-only turn
     if engine is not None and engine_config is not None:
@@ -184,7 +185,7 @@ def run_selfcheck(
                     if mcp_endpoints_factory is not None
                     else (
                         McpServerEndpoint(
-                            name="vq_dashboard",
+                            name=MCP_DASHBOARD_SERVER_NAME,
                             url=f"{base_url}/agent-mcp/dashboard",
                             bearer_token=grant.token,
                             read_only=True,

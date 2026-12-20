@@ -9,7 +9,7 @@ import threading
 import time
 from typing import Any, Literal, Sequence
 
-from tools.can_dashboard.model import FrameRecord
+from nulz.model import FrameRecord
 
 DEFAULT_RAW_BUS_CAPACITY = 8192
 MAX_WAIT_SECONDS = 15.0
@@ -489,7 +489,7 @@ def load_raw_frames_from_replay(
     kind: str = getattr(timeline, "kind", "")
     # For PEAK TRC files on disk, read all bus IDs (including non-telemetry IDs).
     if kind == "trc" and path is not None and path.is_file():
-        from tools.can_dashboard.formats import trc as peak_trc_audit
+        from nulz.formats import trc as peak_trc_audit
 
         out: list[RawCanFrame] = []
         seq = 1

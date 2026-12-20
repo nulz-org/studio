@@ -15,13 +15,13 @@ import threading
 import time
 from typing import Any, Callable, Literal
 
-from tools.can_dashboard import PRODUCT_NAME, PRODUCT_SLUG
-from tools.can_dashboard import settings as dashboard_settings
+from nulz import PRODUCT_NAME, PRODUCT_SLUG
+from nulz import settings as dashboard_settings
 
 AUTH_FILE_NAME = "mcp-auth.json"
 RUNTIME_FILE_NAME = "mcp-runtime.json"
-MCP_URL_ENV = "VQ_DASHBOARD_MCP_URL"
-MCP_TOKEN_ENV = "VQ_DASHBOARD_MCP_TOKEN"
+MCP_URL_ENV = "NULZ_MCP_URL"
+MCP_TOKEN_ENV = "NULZ_MCP_TOKEN"
 
 
 def token_digest(token: str) -> bytes:

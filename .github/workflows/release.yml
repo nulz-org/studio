@@ -1,0 +1,240 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional SemVer tag to publish (defaults to v<nulz.__version__>)"
+        required: false
+        default: ""
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Release preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      version: ${{ steps.meta.outputs.version }}
+      slug: ${{ steps.meta.outputs.slug }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: false
+      - name: Run hygiene and lock checks
+        run: uv run --no-project python scripts/check_hygiene.py
+      - name: Resolve and validate release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          version=$(uv run --no-project python -c 'from nulz import __version__; print(__version__)')
+          slug=$(uv run --no-project python -c 'from nulz import PRODUCT_SLUG; print(PRODUCT_SLUG)')
+          expected_tag="v${version}"
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+            if [[ "${tag}" != "${expected_tag}" ]]; then
+              echo "::error::Tag ${tag} does not match nulz.__version__ (${expected_tag})"
+              exit 1
+            fi
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            tag="${INPUT_TAG}"
+            if [[ "${tag}" != "${expected_tag}" ]]; then
+              echo "::error::Input tag ${tag} does not match nulz.__version__ (${expected_tag})"
+              exit 1
+            fi
+          else
+            tag="${expected_tag}"
+          fi
+
+          prerelease="false"
+          if [[ "${version}" == *-* ]]; then
+            prerelease="true"
+          fi
+
+          echo "sha=${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "slug=${slug}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${prerelease}" >> "${GITHUB_OUTPUT}"
+
+  package-windows:
+    name: Package Windows x64 installer
+    needs: preflight
+    runs-on: windows-2025
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: false
+      - name: Build and verify Windows x64 installer
+        run: |
+          uv run --no-project python nulz/package_windows.py \
+            --prepare-environment tmp/windows-build
+          installer="${{ needs.preflight.outputs.slug }}-v${{ needs.preflight.outputs.version }}-windows-x64-setup.exe"
+          tmp/windows-build/Scripts/python.exe nulz/package_windows.py \
+            --force --output "tmp/${installer}"
+      - name: Install, smoke-test installed executable, and uninstall
+        run: |
+          installer="tmp/${{ needs.preflight.outputs.slug }}-v${{ needs.preflight.outputs.version }}-windows-x64-setup.exe"
+          app_exe="nulz.exe"
+          install_dir="${RUNNER_TEMP}/nulz-install"
+          install_win=$(cygpath -w "${install_dir}")
+          MSYS_NO_PATHCONV=1 "${installer}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER "/DIR=${install_win}"
+          test -f "${install_dir}/${app_exe}"
+          "${install_dir}/${app_exe}" --smoke-test --expect-qpa windows
+          QT_QPA_PLATFORM=offscreen "${install_dir}/${app_exe}" --smoke-test --expect-qpa offscreen
+          MSYS_NO_PATHCONV=1 "${install_dir}/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          for _ in $(seq 1 20); do
+            [ ! -f "${install_dir}/${app_exe}" ] && break
+            sleep 0.5
+          done
+          test ! -f "${install_dir}/${app_exe}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nulz-windows
+          path: tmp/${{ needs.preflight.outputs.slug }}-v${{ needs.preflight.outputs.version }}-windows-x64-setup.exe
+          if-no-files-found: error
+          overwrite: true
+
+  package-macos:
+    name: Package macOS arm64 app archive
+    needs: preflight
+    runs-on: macos-26
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: false
+      - name: Install MacCAN PCBUSB v0.13 for driver verification
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --output pcbusb.tar.gz \
+            https://github.com/mac-can/PCBUSB-Library/releases/download/v0.13/macOS_Library_for_PCANUSB_v0.13.tar.gz
+          echo 'e06e5d650868b11ecb4c27f03749e61ab43825580c644ec593dd3e7ac7be0dd5  pcbusb.tar.gz' | shasum -a 256 --check
+          tar -xzf pcbusb.tar.gz PCBUSB/libPCBUSB.0.13.dylib
+          sudo install -d /usr/local/lib
+          sudo install -m 755 PCBUSB/libPCBUSB.0.13.dylib /usr/local/lib/libPCBUSB.dylib
+      - name: Build and verify native macOS arm64 bundle
+        env:
+          UV_MANAGED_PYTHON: "1"
+        run: |
+          uv run --no-project python nulz/package_macos.py \
+            --prepare-environment tmp/macos-build
+          package="${{ needs.preflight.outputs.slug }}-v${{ needs.preflight.outputs.version }}-macos-arm64.zip"
+          tmp/macos-build/bin/python nulz/package_macos.py \
+            --force --output "tmp/${package}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nulz-macos-arm64
+          path: tmp/${{ needs.preflight.outputs.slug }}-v${{ needs.preflight.outputs.version }}-macos-arm64.zip
+          if-no-files-found: error
+          overwrite: true
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [preflight, package-windows, package-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+      TAG: ${{ needs.preflight.outputs.tag }}
+      PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: "0.12.19"
+          python-version: "3.11"
+          enable-cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: nulz-windows
+          path: tmp/release
+      - uses: actions/download-artifact@v8
+        with:
+          name: nulz-macos-arm64
+          path: tmp/release
+      - name: Generate release notes and SHA256SUMS.txt
+        run: |
+          uv run --no-project python scripts/release_notes.py \
+            --commit "${SOURCE_SHA}" \
+            --version "${VERSION}" \
+            --assets tmp/release \
+            --output tmp/release-notes.md
+      - name: Create or publish GitHub Release idempotently
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tagged_commit=$(git rev-parse --verify --quiet "refs/tags/${TAG}^{commit}" || true)
+          if [[ -n "${tagged_commit}" && "${tagged_commit}" != "${SOURCE_SHA}" ]]; then
+            echo "::error::Tag ${TAG} points to ${tagged_commit} instead of ${SOURCE_SHA}"
+            exit 1
+          fi
+
+          draft=$(gh release view "${TAG}" --json isDraft --jq .isDraft 2>/dev/null || true)
+          if [[ "${draft}" == "false" ]]; then
+            echo "Release ${TAG} is already published."
+            exit 0
+          fi
+
+          prerelease_flag=()
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            prerelease_flag=(--prerelease)
+          fi
+
+          assets=(tmp/release/*.exe tmp/release/*.zip tmp/release/SHA256SUMS.txt)
+          if [[ "${draft}" != "true" ]]; then
+            gh release create "${TAG}" --draft --target "${SOURCE_SHA}" \
+              --title "nulz ${TAG}" "${prerelease_flag[@]}" \
+              --notes-file tmp/release-notes.md
+          fi
+          gh release upload "${TAG}" "${assets[@]}" --clobber
+          gh release edit "${TAG}" --target "${SOURCE_SHA}" \
+            "${prerelease_flag[@]}" --notes-file tmp/release-notes.md --draft=false

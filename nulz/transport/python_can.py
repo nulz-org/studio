@@ -7,8 +7,8 @@ import sys
 import time
 from typing import Any, Callable
 
-from tools.can_dashboard.model import DEFAULT_BITRATE, FrameRecord
-from tools.can_dashboard.transport.base import (
+from nulz.model import DEFAULT_BITRATE, FrameRecord
+from nulz.transport.base import (
     DiscoveredDevice,
     TransportCapabilities,
     TransportConfig,
@@ -71,21 +71,21 @@ def reset_pcan_channel(channel: str) -> None:
 
 def ensure_pyusb_libusb_backend() -> bool:
     """Wire bundled ``libusb_package`` into ``pyusb``'s ``libusb1`` backend when installed."""
-    from tools.hitachi_flasher.candlelight_isotp import ensure_pyusb_libusb_backend as _ensure
+    from nulz.transport.gs_usb_helpers import ensure_pyusb_libusb_backend as _ensure
 
     return _ensure()
 
 
 def patch_gs_usb_macos_start() -> bool:
     """Avoid ``libusb_reset_device()`` in ``gs_usb.GsUsb.start()`` on macOS."""
-    from tools.hitachi_flasher.candlelight_isotp import patch_gs_usb_macos_start as _patch
+    from nulz.transport.gs_usb_helpers import patch_gs_usb_macos_start as _patch
 
     return _patch()
 
 
 def patch_gs_usb_recv_timeout() -> bool:
     """Prevent sub-millisecond timeouts from rounding to 0 (infinite block) in ``GsUsbBus``."""
-    from tools.hitachi_flasher.candlelight_isotp import patch_gs_usb_recv_timeout as _patch
+    from nulz.transport.gs_usb_helpers import patch_gs_usb_recv_timeout as _patch
 
     return _patch()
 
@@ -123,10 +123,10 @@ def resolve_channel_display_name(interface: str, channel: str) -> str:
         return ch
     try:
         ensure_pyusb_libusb_backend()
-        from tools.hitachi_flasher.candlelight_isotp import _find_gs_usb_devices
+        from nulz.transport.gs_usb_helpers import find_gs_usb_devices
         import usb.util
 
-        for idx, dev in enumerate(_find_gs_usb_devices()):
+        for idx, dev in enumerate(find_gs_usb_devices()):
             try:
                 bus_val = getattr(dev, "bus", None)
                 addr_val = getattr(dev, "address", None)
@@ -519,10 +519,10 @@ class PythonCanTransport(TransportProvider):
         # Skip when a mock can_module is injected so unit tests never touch host USB.
         if self._can_module is None and not any(d.interface == "gs_usb" for d in found):
             try:
-                from tools.hitachi_flasher.candlelight_isotp import _find_gs_usb_devices
+                from nulz.transport.gs_usb_helpers import find_gs_usb_devices
                 import usb.util
 
-                for idx, dev in enumerate(_find_gs_usb_devices()):
+                for idx, dev in enumerate(find_gs_usb_devices()):
                     try:
                         bus_val = getattr(dev, "bus", None)
                         addr_val = getattr(dev, "address", None)

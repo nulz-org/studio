@@ -29,27 +29,27 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.channels import ChannelCatalog
-from tools.can_dashboard.qt_ui.theme import MONO_CSS, format_axis_value
-from tools.can_dashboard.rom.def_manager import (
+from nulz.channels import ChannelCatalog
+from nulz.qt_ui.theme import MONO_CSS, format_axis_value
+from nulz.rom.def_manager import (
     DefinitionManager,
     DefinitionSourceEntry,
     DefinitionSourceStatus,
 )
-from tools.can_dashboard.rom.defs import (
+from nulz.rom.defs import (
     RomDefinitionPack,
     ScalingDef,
     default_definition_pack_path,
 )
-from tools.can_dashboard.rom.engine import RomSession
-from tools.can_dashboard.rom.ops import (
+from nulz.rom.engine import RomSession
+from nulz.rom.ops import (
     TableDiffSummary,
     apply_pclink_math,
     compute_diff_summary,
     interpolate_axis,
     preview_pclink_math,
 )
-from tools.can_dashboard.rom.tracker import (
+from nulz.rom.tracker import (
     TRAIL_LENGTH_CHOICES,
     RomLiveTracker,
 )
@@ -452,7 +452,7 @@ class AxisSetupDialog(QDialog):
         return table
 
     def _interp_axis(self, axis: str, table: QTableWidget) -> None:
-        from tools.can_dashboard.rom.ops import _parse_numeric_token
+        from nulz.rom.ops import _parse_numeric_token
 
         rows = sorted({idx.row() for idx in table.selectedIndexes()})
         if len(rows) < 3:
@@ -470,7 +470,7 @@ class AxisSetupDialog(QDialog):
             table.item(r, 1).setText(ax_scaling.format_value(v0 + t * (v1 - v0)))
 
     def _save_and_accept(self) -> None:
-        from tools.can_dashboard.rom.ops import _parse_numeric_token
+        from nulz.rom.ops import _parse_numeric_token
 
         # 1. Validate ALL modified editable ROM axis rows before committing anything.
         pending_axis_writes: list[tuple[str, dict[int, float]]] = []
@@ -964,7 +964,7 @@ class RomInfoDialog(QDialog):
         self.cs_table.setHorizontalHeaderLabels(
             ["Domain", "Field", "Stored", "Calculated", "Status"]
         )
-        from tools.can_dashboard.rom.checksums import ChecksumError
+        from nulz.rom.checksums import ChecksumError
 
         try:
             if recalculated:
@@ -1004,7 +1004,7 @@ class RomInfoDialog(QDialog):
 
 
 _FORMAT_LABELS: dict[str, str] = {
-    "vq-json": "Native JSON",
+    "nulz-json": "nulz JSON",
     "romraider-xml": "RomRaider XML",
     "mixed": "Mixed",
 }

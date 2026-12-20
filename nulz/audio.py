@@ -20,7 +20,7 @@ import tempfile
 import threading
 import wave
 
-from tools.can_dashboard import PRODUCT_SLUG
+from nulz import PRODUCT_SLUG
 
 
 SAMPLE_RATE = 22050

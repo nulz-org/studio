@@ -20,9 +20,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.controller import ViewSnapshot
-from tools.can_dashboard.qt_ui.icons import render_icon, render_pixmap
-from tools.can_dashboard.qt_ui.theme import (
+from nulz.controller import ViewSnapshot
+from nulz.qt_ui.icons import render_icon, render_pixmap
+from nulz.qt_ui.theme import (
     DARK_THEME,
     MONO_CSS,
     MONO_FONT_FAMILIES,
@@ -237,7 +237,7 @@ class ProtocolFooter(QStatusBar):
         control_status: str,
         source_short: str = "CAN",
         bitrate: int = 500_000,
-        can_id: int = 0x6F0,
+        can_id: int | None = None,
         ui_rate: int = 20,
         watch_label: str = "",
         protocol_version: int | None = None,

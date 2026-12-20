@@ -10,8 +10,8 @@ import threading
 import time
 from typing import Any, Callable
 
-from tools.can_dashboard.agent.cli_discovery import terminate_process_tree
-from tools.can_dashboard.agent.engine import EngineError
+from nulz.agent.cli_discovery import terminate_process_tree
+from nulz.agent.engine import EngineError
 
 NotificationHandler = Callable[[str, dict[str, Any]], None]
 ServerRequestHandler = Callable[[str, dict[str, Any]], Any]

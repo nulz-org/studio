@@ -10,25 +10,25 @@ from typing import TYPE_CHECKING, Any, Callable, Sequence, TypeVar
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, Qt, QThread, Signal
 from PySide6.QtWidgets import QMessageBox, QWidget
 
-from tools.can_dashboard import settings as dashboard_settings
-from tools.can_dashboard.controller import DashboardController
-from tools.can_dashboard.mcp.bridge import (
+from nulz import settings as dashboard_settings
+from nulz.controller import DashboardController
+from nulz.mcp.bridge import (
     CanTxApprovalDecision,
     CanTxConfirmationRequest,
     CanTxGate,
     RomEditConfirmationRequest,
     UiFocusSnapshot,
 )
-from tools.can_dashboard.mcp.errors import BridgeClosedError, McpToolError
-from tools.can_dashboard.qt_ui.agent.can_confirm_dialog import CanTxConfirmDialog
-from tools.can_dashboard.raw_bus import RawBusMonitor
-from tools.can_dashboard.rom.defs import RomDefinitionPack, default_definition_pack_path
-from tools.can_dashboard.rom.engine import RomSession
-from tools.can_dashboard.rom.tracker import RomLiveTracker
-from tools.can_dashboard.workspace import Workspace
+from nulz.mcp.errors import BridgeClosedError, McpToolError
+from nulz.qt_ui.agent.can_confirm_dialog import CanTxConfirmDialog
+from nulz.raw_bus import RawBusMonitor
+from nulz.rom.defs import RomDefinitionPack, default_definition_pack_path
+from nulz.rom.engine import RomSession
+from nulz.rom.tracker import RomLiveTracker
+from nulz.workspace import Workspace
 
 if TYPE_CHECKING:
-    from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
+    from nulz.qt_ui.shell import DashboardMainWindow
 
 T = TypeVar("T")
 
@@ -362,9 +362,9 @@ class QtWorkbenchBridge(QObject):
             if table_id is None:
                 plugin._refresh_open_cards()
             else:
-                from tools.can_dashboard.qt_ui.rom.card_2d import Rom2DWidgetCard
-                from tools.can_dashboard.qt_ui.rom.card_3d import Rom3DWidgetCard
-                from tools.can_dashboard.qt_ui.rom.card_params import RomParamsWidgetCard
+                from nulz.qt_ui.rom.card_2d import Rom2DWidgetCard
+                from nulz.qt_ui.rom.card_3d import Rom3DWidgetCard
+                from nulz.qt_ui.rom.card_params import RomParamsWidgetCard
 
                 for card in self.window.workspace_area.canvas.all_cards():
                     if isinstance(card, RomParamsWidgetCard):
@@ -533,7 +533,7 @@ class QtWorkbenchBridge(QObject):
     def artifacts_dir(self) -> Path:
         if self._artifacts_dir is None:
             self._temp_artifacts = tempfile.TemporaryDirectory(
-                prefix="vq-mcp-artifacts-"
+                prefix="nulz-mcp-artifacts-"
             )
             self._artifacts_dir = Path(self._temp_artifacts.name)
         self._artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -558,8 +558,7 @@ class QtWorkbenchBridge(QObject):
             self.window._bitrate = int(bitrate)
         if channel is not None:
             self.window._channel = channel
-        if can_id is not None:
-            self.window._can_id = int(can_id)
+        del can_id
         if ack is not None:
             self.window._ack = bool(ack)
         if demo is not None:

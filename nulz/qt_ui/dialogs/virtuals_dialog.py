@@ -24,10 +24,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.channels import ChannelCatalog, sanitize_alias
-from tools.can_dashboard.controller import DashboardController
-from tools.can_dashboard.qt_ui.theme import MONO_CSS, configure_form_layout
-from tools.can_dashboard.virtuals import (
+from nulz.channels import ChannelCatalog, sanitize_alias
+from nulz.controller import DashboardController
+from nulz.qt_ui.theme import MONO_CSS, configure_form_layout
+from nulz.virtuals import (
     VirtualEngine,
     VirtualParam,
     evaluate_compiled,

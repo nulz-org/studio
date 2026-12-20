@@ -11,7 +11,7 @@ import threading
 import time
 from typing import Any
 
-from tools.can_dashboard.agent.cli_discovery import (
+from nulz.agent.cli_discovery import (
     build_cli_command,
     build_subprocess_env,
     resolve_engine_binary,
@@ -19,7 +19,7 @@ from tools.can_dashboard.agent.cli_discovery import (
     spawn_cli_process,
     terminate_process_tree,
 )
-from tools.can_dashboard.agent.engine import (
+from nulz.agent.engine import (
     CompactionResult,
     EngineConfig,
     EngineError,
@@ -31,7 +31,7 @@ from tools.can_dashboard.agent.engine import (
     looks_like_missing_thread,
     parse_tool_permission_request,
 )
-from tools.can_dashboard.agent.types import ContextUsage, ModelCatalog, ModelOption
+from nulz.agent.types import ContextUsage, ModelCatalog, ModelOption
 
 READ_ONLY_DISALLOWED = "Bash,Edit,Write,NotebookEdit"
 MCP_ONLY_DISALLOWED = "Bash,Edit,Write,NotebookEdit,Read,Glob,Grep,WebFetch,WebSearch"
@@ -40,7 +40,7 @@ MCP_ONLY_DISALLOWED = "Bash,Edit,Write,NotebookEdit,Read,Glob,Grep,WebFetch,WebS
 def _write_mcp_config_file(
     mcp_servers: tuple[McpServerEndpoint, ...],
 ) -> tuple[Path, CallableCleanup]:
-    fd, tmp_name = tempfile.mkstemp(prefix="vq-claude-mcp-", suffix=".json")
+    fd, tmp_name = tempfile.mkstemp(prefix="nulz-claude-mcp-", suffix=".json")
     path = Path(tmp_name)
     doc: dict[str, Any] = {"mcpServers": {}}
     for ep in mcp_servers:

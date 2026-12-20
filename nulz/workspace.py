@@ -10,7 +10,7 @@ import re
 from typing import Any, Iterable, Mapping
 import uuid
 
-from tools.can_dashboard.channels import (
+from nulz.channels import (
     COLOR_MODES,
     AlertRule,
     ChannelCatalog,
@@ -19,11 +19,11 @@ from tools.can_dashboard.channels import (
     parse_numeric,
     sanitize_alerts,
 )
-from tools.can_dashboard.extensions import (
+from nulz.extensions import (
     WidgetRegistry,
     default_widget_registry,
 )
-from tools.can_dashboard.virtuals import (
+from nulz.virtuals import (
     MAX_VIRTUAL_PARAMS,
     VirtualParam,
 )
@@ -186,7 +186,7 @@ def sanitize_widget_options(
             item.to_dict() for item in sanitize_timer_ranges(opts.get("ranges"))
         ]
     elif widget_type == "road_dyno":
-        from tools.can_dashboard.road_dyno import VehicleDynoProfile
+        from nulz.road_dyno import VehicleDynoProfile
 
         preset = str(opts.get("preset", "") or "").strip().lower()
         clean = VehicleDynoProfile.from_dict(opts).to_dict()

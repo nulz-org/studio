@@ -16,16 +16,16 @@ import sys
 import tempfile
 from typing import Any, Mapping
 
-from tools.can_dashboard import PLUGIN_DIR_NAME, PRODUCT_NAME, PRODUCT_SLUG
-from tools.can_dashboard import presets as dashboard_presets
-from tools.can_dashboard import units as dashboard_units
-from tools.can_dashboard.extensions import (
+from nulz import PLUGIN_DIR_NAME, PRODUCT_NAME, PRODUCT_SLUG
+from nulz import presets as dashboard_presets
+from nulz import units as dashboard_units
+from nulz.extensions import (
     DockRegistry,
     WidgetRegistry,
     default_dock_registry,
     default_widget_registry,
 )
-from tools.can_dashboard.workspace import (
+from nulz.workspace import (
     MAX_PRESETS,
     SessionPreset,
     Workspace,
@@ -86,7 +86,6 @@ FORBIDDEN_PERSISTED_KEYS: frozenset[str] = frozenset({
     "profile",
     "tick_divisor",
     "schema",
-    "watch_catalog",
     "configurations",
     "transport",
     "provider",
@@ -180,8 +179,6 @@ class AgentSettings:
     rom_edit_policy: str = "direct_in_memory"
     auto_compact: bool = False
     repo_root: str = ""
-    expose_vq_kb: bool = True
-    expose_vq_consult: bool = True
     desktop_notifications: bool = True
     engine_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
 
@@ -252,8 +249,10 @@ class Settings:
     skipped_version: str = ""
     # Plugin Manager preferences (never holds CAN transport or transmit settings).
     disabled_plugins: tuple[str, ...] = ()
+    enabled_plugins: tuple[str, ...] = ()
     plugin_dirs: tuple[str, ...] = ()
-    # Native Qt chrome preferences (toolbar button style, PySide6-QtAds dock layout, window & toolbar state).
+    plugin_settings: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # UI chrome preferences (toolbar button style, dock layout, window & toolbar state).
     toolbar_button_style: str = DEFAULT_TOOLBAR_BUTTON_STYLE
     dock_layout_state: str = ""
     window_state: str = ""
@@ -346,7 +345,7 @@ def normalize_toolbar_button_style(raw: Any) -> str:
 
 
 def normalize_dock_layout_state(raw: Any) -> str:
-    """Normalize base64-encoded PySide6-QtAds dock layout blob."""
+    """Normalize base64-encoded dock layout state blob."""
     if isinstance(raw, str):
         cleaned = raw.strip()
         if len(cleaned) <= 131072 and cleaned.isascii():
@@ -361,7 +360,7 @@ def normalize_skipped_version(raw: Any) -> str:
     cleaned = raw.strip()
     if not cleaned or len(cleaned) > 64:
         return ""
-    from tools.can_dashboard.updater import parse_semver
+    from nulz.updater import parse_semver
 
     try:
         return parse_semver(cleaned).canonical
@@ -498,7 +497,7 @@ def normalize_disabled_plugins(raw: Any) -> tuple[str, ...]:
     """Normalize persisted disabled plugin IDs (never allowing core.workbench)."""
     if not isinstance(raw, (list, tuple, set)):
         return ()
-    from tools.can_dashboard.plugins.api import validate_plugin_id
+    from nulz.plugins.api import validate_plugin_id
 
     out: list[str] = []
     seen: set[str] = set()
@@ -514,6 +513,82 @@ def normalize_disabled_plugins(raw: Any) -> tuple[str, ...]:
         seen.add(pid)
         out.append(pid)
     return tuple(out)
+
+
+def normalize_enabled_plugins(raw: Any) -> tuple[str, ...]:
+    """Normalize persisted explicitly-enabled plugin IDs."""
+    if not isinstance(raw, (list, tuple, set)):
+        return ()
+    from nulz.plugins.api import validate_plugin_id
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if len(out) >= 128 or not isinstance(item, str):
+            continue
+        try:
+            pid = validate_plugin_id(item)
+        except ValueError:
+            continue
+        if pid == "core.workbench" or pid in seen:
+            continue
+        seen.add(pid)
+        out.append(pid)
+    return tuple(out)
+
+
+def _sanitize_plugin_setting_value(value: Any, *, depth: int = 0) -> Any:
+    if depth > 6:
+        return None
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if value == value and abs(value) != float("inf") else None
+    if isinstance(value, str):
+        cleaned = value.replace("\x00", "")
+        return cleaned[:4096]
+    if isinstance(value, (list, tuple)):
+        return [
+            _sanitize_plugin_setting_value(item, depth=depth + 1)
+            for item in list(value)[:256]
+        ]
+    if isinstance(value, Mapping):
+        nested: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                continue
+            key = k.strip()
+            if not key or len(key) > 120 or key.lower() in FORBIDDEN_PERSISTED_KEYS:
+                continue
+            nested[key] = _sanitize_plugin_setting_value(v, depth=depth + 1)
+        return nested
+    return None
+
+
+def normalize_plugin_settings(raw: Any) -> dict[str, dict[str, Any]]:
+    """Normalize persisted per-plugin settings, stripping forbidden transport keys."""
+    if not isinstance(raw, Mapping):
+        return {}
+    from nulz.plugins.api import validate_plugin_id
+
+    out: dict[str, dict[str, Any]] = {}
+    for raw_pid, raw_data in raw.items():
+        if len(out) >= 128 or not isinstance(raw_pid, str) or not isinstance(raw_data, Mapping):
+            continue
+        try:
+            pid = validate_plugin_id(raw_pid)
+        except ValueError:
+            continue
+        cleaned_map: dict[str, Any] = {}
+        for k, v in raw_data.items():
+            if not isinstance(k, str):
+                continue
+            key = k.strip()
+            if not key or len(key) > 120 or key.lower() in FORBIDDEN_PERSISTED_KEYS:
+                continue
+            cleaned_map[key] = _sanitize_plugin_setting_value(v, depth=1)
+        out[pid] = cleaned_map
+    return out
 
 
 def normalize_plugin_dirs(raw: Any) -> tuple[str, ...]:
@@ -534,16 +609,13 @@ def normalize_plugin_dirs(raw: Any) -> tuple[str, ...]:
 
 
 def effective_workspace(settings: Settings, *, preset_registry=None) -> Workspace:
-    """Return the saved workspace, or the active preset registry default / neutral workspace."""
+    """Return the saved workspace, plugin default preset, or built-in Starter Telemetry workspace."""
     if settings.workspace is not None:
         return settings.workspace
     if preset_registry is not None:
         default = preset_registry.default_preset()
         if default is not None:
             return default.workspace
-        from tools.can_dashboard.workspace import neutral_default_workspace
-
-        return neutral_default_workspace()
     return dashboard_presets.default_workspace()
 
 
@@ -704,8 +776,6 @@ def normalize_agent(document: Any) -> AgentSettings:
         rom_edit_policy=rom_edit_policy,
         auto_compact=document.get("auto_compact") is True,
         repo_root=normalize_path_str(document.get("repo_root")),
-        expose_vq_kb=document.get("expose_vq_kb") is not False,
-        expose_vq_consult=document.get("expose_vq_consult") is not False,
         desktop_notifications=document.get("desktop_notifications") is not False,
         engine_profiles=engine_profiles,
     )
@@ -815,7 +885,9 @@ def normalize(
         update_channel=normalize_update_channel(document.get("update_channel")),
         skipped_version=normalize_skipped_version(document.get("skipped_version")),
         disabled_plugins=normalize_disabled_plugins(document.get("disabled_plugins")),
+        enabled_plugins=normalize_enabled_plugins(document.get("enabled_plugins")),
         plugin_dirs=normalize_plugin_dirs(document.get("plugin_dirs")),
+        plugin_settings=normalize_plugin_settings(document.get("plugin_settings")),
         toolbar_button_style=normalize_toolbar_button_style(
             document.get("toolbar_button_style")
         ),
@@ -904,8 +976,6 @@ def to_document(settings: Settings) -> dict[str, Any]:
             "rom_edit_policy": settings.agent.rom_edit_policy,
             "auto_compact": bool(settings.agent.auto_compact),
             "repo_root": normalize_path_str(settings.agent.repo_root),
-            "expose_vq_kb": bool(settings.agent.expose_vq_kb),
-            "expose_vq_consult": bool(settings.agent.expose_vq_consult),
             "desktop_notifications": bool(settings.agent.desktop_notifications),
             "engine_profiles": {
                 k: {
@@ -923,7 +993,9 @@ def to_document(settings: Settings) -> dict[str, Any]:
         "update_channel": normalize_update_channel(settings.update_channel),
         "skipped_version": normalize_skipped_version(settings.skipped_version),
         "disabled_plugins": list(normalize_disabled_plugins(settings.disabled_plugins)),
+        "enabled_plugins": list(normalize_enabled_plugins(settings.enabled_plugins)),
         "plugin_dirs": list(normalize_plugin_dirs(settings.plugin_dirs)),
+        "plugin_settings": normalize_plugin_settings(settings.plugin_settings),
         "toolbar_button_style": normalize_toolbar_button_style(
             settings.toolbar_button_style
         ),

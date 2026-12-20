@@ -19,8 +19,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.controller import DashboardController, format_replay_time
-from tools.can_dashboard.events import EVENT_KINDS, EventRecord
+from nulz.controller import DashboardController, format_replay_time
+from nulz.events import EVENT_KINDS, EventRecord
 
 
 class EventsDialog(QDialog):

@@ -23,15 +23,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.channels import (
+from nulz.channels import (
     AUTO_TRACE_PALETTE,
     COLOR_MODES,
     ChannelCatalog,
     assign_workspace_colors,
     normalize_color_spec,
 )
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens
-from tools.can_dashboard.workspace import Workspace
+from nulz.qt_ui.theme import DARK_THEME, ThemeTokens
+from nulz.workspace import Workspace
 
 PALETTE_PRESETS = ("neutral", *AUTO_TRACE_PALETTE)
 

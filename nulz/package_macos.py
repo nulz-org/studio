@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and archive the native macOS PCAN dashboard application."""
+"""Build and archive the native macOS arm64 nulz desktop application."""
 
 from __future__ import annotations
 
@@ -17,20 +17,20 @@ import tempfile
 import zipfile
 
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.can_dashboard import BUNDLE_IDENTIFIER, PRODUCT_NAME, PRODUCT_SLUG, __version__
-from tools.can_dashboard.package_locks import (
+from nulz import BUNDLE_IDENTIFIER, PRODUCT_NAME, PRODUCT_SLUG, __version__
+from nulz.package_locks import (
     MACOSX_DEPLOYMENT_TARGET,
     TARGET_BY_NAME,
     bootstrap_text,
     normalize,
     parse_lock,
+    python_version,
+    requirement_pin,
 )
-from tools.logs import can_telemetry
-from tools.version_index import python_version, requirement_pin
 
 
 APP_NAME = PRODUCT_NAME
@@ -39,10 +39,10 @@ TARGET_ARCHITECTURE = "arm64"
 LOCK_TARGET = TARGET_BY_NAME["macos-build"]
 BUILD_REQUIREMENTS = LOCK_TARGET.requirements
 PYINSTALLER_VERSION = requirement_pin(BUILD_REQUIREMENTS, "pyinstaller")
-ENTRY_POINT = ROOT / "tools/can_dashboard/app.py"
+ENTRY_POINT = ROOT / "nulz/app.py"
 DATA_FILES = (
-    (ROOT / "patches/can-telemetry-schema.json", "patches"),
-    (ROOT / "patches/can-telemetry-watch-catalog.json", "patches"),
+    (ROOT / "nulz/plugins/plugin-catalog.json", "nulz/plugins"),
+    (ROOT / "nulz/plugins/SDK.md", "nulz/plugins"),
 )
 ALLOWED_QT_PLUGINS = frozenset({
     "platforms/libqcocoa.dylib",
@@ -180,10 +180,13 @@ hiddenimports = [
     *collect_submodules("usb"),
     *collect_submodules("libusb_package", filter=lambda name: "__pyinstaller" not in name),
     *collect_submodules("serial"),
-    *collect_submodules("tools.hitachi_flasher", filter=lambda name: ".tests" not in name and not name.endswith(".tests")),
-    *collect_submodules("tools.can_dashboard.mcp"),
-    *collect_submodules("tools.can_dashboard.agent"),
-    *collect_submodules("tools.can_dashboard.qt_ui.agent"),
+    *collect_submodules("nulz.mcp"),
+    *collect_submodules("nulz.agent"),
+    *collect_submodules("nulz.qt_ui.agent"),
+    *collect_submodules("nulz.plugins", filter=lambda name: ".tests" not in name and not name.endswith(".tests")),
+    *collect_submodules("nulz.plugins.subaru"),
+    *collect_submodules("nulz.plugins.dbc_can"),
+    *collect_submodules("nulz.plugins.flashers"),
 ]
 binaries = collect_dynamic_libs("libusb_package")
 datas = {datas!r}
@@ -346,7 +349,7 @@ def _require_build_environment():
         installed = metadata.version("pyinstaller")
     except metadata.PackageNotFoundError as error:
         raise RuntimeError(
-            "PyInstaller is missing; use the dashboard-package-macos target"
+            "PyInstaller is missing; use the package-macos target"
         ) from error
     if installed != PYINSTALLER_VERSION:
         raise RuntimeError(
@@ -654,7 +657,7 @@ def _build_app(build_root, *, run_smoke_test=True, run_native_smoke=False):
     icon_dir = build_root / "icons"
     icon_env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
     _run(
-        (sys.executable, "-m", "tools.can_dashboard.qt_ui.icons", str(icon_dir)),
+        (sys.executable, "-m", "nulz.qt_ui.icons", str(icon_dir)),
         env=icon_env,
     )
     icns_path = icon_dir / f"{PRODUCT_SLUG}.icns"

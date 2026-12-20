@@ -18,8 +18,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard import excerpt as replay_excerpt
-from tools.can_dashboard.controller import DashboardController, format_replay_time
+from nulz import excerpt as replay_excerpt
+from nulz.controller import DashboardController, format_replay_time
 
 
 class ExportLoopDialog(QDialog):

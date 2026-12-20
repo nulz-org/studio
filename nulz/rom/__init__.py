@@ -1,6 +1,6 @@
 """Toolkit-free offline ROM calibration engine, multi-format defs, and live map tracker."""
 
-from tools.can_dashboard.rom.checksums import (
+from nulz.rom.checksums import (
     SUBARU_16BIT_MAGIC,
     SUBARU_32BIT_MAGIC,
     ChecksumDomainStatus,
@@ -8,8 +8,6 @@ from tools.can_dashboard.rom.checksums import (
     ChecksumProvider,
     ChecksumRegistry,
     ChecksumReport,
-    HitachiSh705xChecksumProvider,
-    NissanXmlChecksumProvider,
     Subaru16BitChecksumProvider,
     Subaru32BitDensoChecksumProvider,
     default_checksum_registry,
@@ -19,12 +17,12 @@ from tools.can_dashboard.rom.checksums import (
     verify_checksums,
     verify_rom_definition_checksums,
 )
-from tools.can_dashboard.rom.def_manager import (
+from nulz.rom.def_manager import (
     DefinitionManager,
     DefinitionSourceEntry,
     DefinitionSourceStatus,
 )
-from tools.can_dashboard.rom.defs import (
+from nulz.rom.defs import (
     AxisDef,
     BitDef,
     ChecksumLayoutDef,
@@ -44,21 +42,21 @@ from tools.can_dashboard.rom.defs import (
     load_json_definition_pack,
     normalize_storage_type,
 )
-from tools.can_dashboard.rom.engine import (
+from nulz.rom.engine import (
     ByteChange,
     MirrorMismatch,
     MirrorParityError,
     RomSession,
     Transaction,
 )
-from tools.can_dashboard.rom.manager import (
+from nulz.rom.manager import (
     CrossRomCopyResult,
     ManagedRomSession,
     RomSessionManager,
     copy_table_between_sessions,
     find_matching_table,
 )
-from tools.can_dashboard.rom.ops import (
+from nulz.rom.ops import (
     PclinkExpr,
     TableDiffSummary,
     TableViewMode,
@@ -80,18 +78,20 @@ from tools.can_dashboard.rom.ops import (
     preview_pclink_math,
     smooth_selection,
 )
-from tools.can_dashboard.rom.providers import (
+from nulz.rom.providers import (
     NativeJsonProvider,
     RomFormatProvider,
     RomFormatRegistry,
     default_format_registry,
 )
-from tools.can_dashboard.rom.romraider_xml import (
+from nulz.rom.romraider_xml import (
     RomRaiderXmlProvider,
+    clear_logparam_aliases,
     load_romraider_xml_files,
     parse_romraider_xml,
+    register_logparam_aliases,
 )
-from tools.can_dashboard.rom.tracker import (
+from nulz.rom.tracker import (
     DEFAULT_TRAIL_LENGTH,
     TRAIL_LENGTH_CHOICES,
     MapAxisBinding,
@@ -117,14 +117,12 @@ __all__ = [
     "DefinitionManager",
     "DefinitionSourceEntry",
     "DefinitionSourceStatus",
-    "HitachiSh705xChecksumProvider",
     "ManagedRomSession",
     "MapAxisBinding",
     "MapTrackingState",
     "MirrorMismatch",
     "MirrorParityError",
     "NativeJsonProvider",
-    "NissanXmlChecksumProvider",
     "PclinkExpr",
     "RomDefinition",
     "RomDefinitionPack",
@@ -152,6 +150,7 @@ __all__ = [
     "Transaction",
     "XmlChecksumDef",
     "apply_pclink_math",
+    "clear_logparam_aliases",
     "compute_diff_summary",
     "compute_view_matrix",
     "copy_selection_tsv",
@@ -173,6 +172,7 @@ __all__ = [
     "load_json_definition_pack",
     "recalculate_checksums",
     "recalculate_rom_definition_checksums",
+    "register_logparam_aliases",
     "resolve_checksum_provider",
     "verify_checksums",
     "verify_rom_definition_checksums",

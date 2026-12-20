@@ -5,7 +5,7 @@ from __future__ import annotations
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import QPushButton
 
-from tools.can_dashboard.qt_ui.theme import MONO_FONT_FAMILIES, ThemeTokens
+from nulz.qt_ui.theme import MONO_FONT_FAMILIES, ThemeTokens
 
 
 def rom_mono_font(px: int, *, bold: bool = False) -> QFont:

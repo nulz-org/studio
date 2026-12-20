@@ -11,20 +11,20 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
-from tools.can_dashboard.events import SparklineData
-from tools.can_dashboard.qt_ui.card_base import display_threshold_value
-from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
-from tools.can_dashboard.qt_ui.theme import (
+from nulz.events import SparklineData
+from nulz.qt_ui.card_base import display_threshold_value
+from nulz.qt_ui.grid import WidgetCardBase, WidgetRenderContext
+from nulz.qt_ui.theme import (
     DARK_THEME,
     MONO_FONT_FAMILIES,
     ThemeTokens,
     current_ui_scale,
 )
-from tools.can_dashboard.qt_ui.widgets.time_plot import (
+from nulz.qt_ui.widgets.time_plot import (
     _draw_crisp_polyline,
     _min_span_for_units,
 )
-from tools.can_dashboard.workspace import WidgetSpec
+from nulz.workspace import WidgetSpec
 
 
 @lru_cache(maxsize=128)

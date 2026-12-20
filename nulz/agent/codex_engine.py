@@ -12,14 +12,15 @@ import time
 import tomllib
 from typing import Any
 
-from tools.can_dashboard import PRODUCT_SLUG, __version__
-from tools.can_dashboard.agent.cli_discovery import (
+from nulz import PRODUCT_SLUG, __version__
+from nulz.brand import MCP_DASHBOARD_SERVER_NAME
+from nulz.agent.cli_discovery import (
     build_cli_command,
     build_subprocess_env,
     resolve_engine_binary_info,
     spawn_cli_process,
 )
-from tools.can_dashboard.agent.engine import (
+from nulz.agent.engine import (
     CompactionResult,
     EngineConfig,
     EngineError,
@@ -31,8 +32,8 @@ from tools.can_dashboard.agent.engine import (
     looks_like_missing_thread,
     parse_tool_permission_request,
 )
-from tools.can_dashboard.agent.rpc import StdioJsonRpcClient
-from tools.can_dashboard.agent.types import ContextUsage, ModelCatalog, ModelOption
+from nulz.agent.rpc import StdioJsonRpcClient
+from nulz.agent.types import ContextUsage, ModelCatalog, ModelOption
 
 KEEPALIVE_TTL_S = 300.0
 
@@ -74,7 +75,7 @@ def _prepare_runtime_codex_home(
 ) -> tuple[tempfile.TemporaryDirectory[str], dict[str, str]]:
     """Create an isolated runtime CODEX_HOME merging user config and dashboard MCP servers."""
     src_home = user_codex_home or (Path.home() / ".codex")
-    temp_dir = tempfile.TemporaryDirectory(prefix="vq-codex-home-")
+    temp_dir = tempfile.TemporaryDirectory(prefix="nulz-codex-home-")
     rt_home = Path(temp_dir.name)
 
     # Link or copy auth.json and models_cache.json so auth and cached model metadata stay intact.
@@ -109,10 +110,10 @@ def _prepare_runtime_codex_home(
         blocks.append(existing_toml.rstrip())
 
     for ep in mcp_servers:
-        # Always inject vq_dashboard; optional repo servers only if absent in user config.
-        if ep.name != "vq_dashboard" and ep.name in existing_mcp_names:
+        # Always inject the primary workbench MCP server; optional plugin servers only if absent in user config.
+        if ep.name != MCP_DASHBOARD_SERVER_NAME and ep.name in existing_mcp_names:
             continue
-        env_var = f"VQ_MCP_TOKEN_{ep.name.upper()}"
+        env_var = f"NULZ_MCP_TOKEN_{ep.name.upper()}"
         env_overrides[env_var] = ep.bearer_token
         blocks.append(
             "\n".join(

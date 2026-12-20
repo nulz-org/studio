@@ -1,10 +1,11 @@
 """Protocol-agnostic DiagnosticsProvider (DTC Manager, Freeze Frame) and ECU Tools / LTV.
 
 Provides:
-- ``DtcDescriptionCatalog``: self-contained SAE J2012 / Nissan / Subaru DTC lookup
-  augmented with optional RomRaider ``logger.xml`` and loaded ROM DTC descriptions.
+- ``DtcDescriptionCatalog``: self-contained SAE J2012 / ISO 14229-1 DTC lookup
+  augmented with plugin-provided ``DiagnosticsExtensionProvider`` catalogs,
+  optional RomRaider ``logger.xml``, and loaded ROM DTC descriptions.
 - ``DiagnosticsProvider``: unified read DTC, read Freeze Frame, and operator-confirmed
-  Clear DTC facade across OBD-II, UDS / Nissan NCS, and Subaru SSM2 sessions.
+  Clear DTC facade across OBD-II, UDS, and plugin protocol sessions.
 - ``EcuToolsProvider``: ECU identification, operator-confirmed ECU Reset / Learned
   Value Reset, and Learning Table Values (LTV) grid & trim snapshot reader.
 """
@@ -15,7 +16,7 @@ from dataclasses import dataclass
 import math
 from typing import Any, Mapping, Sequence
 
-from tools.can_dashboard.protocols.base import (
+from nulz.protocols.base import (
     DtcEntry,
     EcuInfo,
     NegativeResponseError,
@@ -23,18 +24,18 @@ from tools.can_dashboard.protocols.base import (
     ProtocolSession,
     decode_j2012_dtc,
 )
-from tools.can_dashboard.transport.isotp import IsoTpTimeoutError
-from tools.can_dashboard.protocols.logger_xml import LoggerXmlDefinition
-from tools.can_dashboard.protocols.obd2 import Obd2Session
-from tools.can_dashboard.protocols.ssm import SsmSession
-from tools.can_dashboard.protocols.uds import UdsSession
+from nulz.transport.isotp import IsoTpTimeoutError
+from nulz.protocols.logger_xml import LoggerXmlDefinition
+from nulz.protocols.obd2 import Obd2Session
+from nulz.protocols.ssm import SsmSession
+from nulz.protocols.uds import UdsSession
 
 
 class ConfirmationRequiredError(ProtocolError):
     """Raised when a state-mutating ECU action is invoked without operator confirmation."""
 
 
-# Curated SAE J2012 + common Nissan VQ HR / Subaru DTC descriptions (self-contained).
+# Curated SAE J2012 standard OBD-II / ISO 14229-1 DTC descriptions (self-contained).
 BUILTIN_DTC_DESCRIPTIONS: dict[str, str] = {
     "P0011": "Intake Valve Timing Control Performance Bank 1",
     "P0014": "Exhaust Valve Timing Control Performance Bank 1",
@@ -98,17 +99,8 @@ BUILTIN_DTC_DESCRIPTIONS: dict[str, str] = {
     "P0603": "Internal Control Module Keep Alive Memory (KAM) Error",
     "P0605": "Internal Control Module Read Only Memory (ROM) Error",
     "P0700": "Transmission Control System (MIL Request)",
-    "P1078": "Exhaust Valve Timing Control Position Sensor Bank 1",
-    "P1084": "Exhaust Valve Timing Control Position Sensor Bank 2",
-    "P1148": "Closed Loop Control Function Bank 1",
-    "P1168": "Closed Loop Control Function Bank 2",
-    "P1212": "TCS/CAN Communication Line",
-    "P1610": "NATS Lock Mode",
-    "P1614": "NATS Chain of IMMU-Key",
     "U0100": "Lost Communication With ECM/PCM",
     "U0101": "Lost Communication With TCM",
-    "U1000": "CAN Communication Circuit",
-    "U1001": "CAN Communication Circuit",
 }
 
 _SYSTEM_PREFIX: dict[str, str] = {
@@ -133,7 +125,7 @@ _POWERTRAIN_SUBSYSTEM: dict[str, str] = {
 
 
 class DtcDescriptionCatalog:
-    """Human-readable DTC description lookup combining built-in, logger.xml, and ROM tables."""
+    """Human-readable DTC description lookup combining built-in, plugin, logger.xml, and ROM tables."""
 
     def __init__(
         self,
@@ -141,6 +133,7 @@ class DtcDescriptionCatalog:
         extra: Mapping[str, str] | None = None,
         logger_def: LoggerXmlDefinition | None = None,
         rom_session: Any = None,
+        providers: Sequence[Any] | None = None,
     ) -> None:
         self._table: dict[str, str] = dict(BUILTIN_DTC_DESCRIPTIONS)
         if logger_def is not None:
@@ -171,11 +164,46 @@ class DtcDescriptionCatalog:
                             self._table[first] = rest
             except Exception:
                 pass
+        if providers:
+            for provider in providers:
+                self.merge(provider)
         if extra:
-            for k, v in extra.items():
-                code = str(k).strip().upper()
-                if code and str(v).strip():
-                    self._table[code] = str(v).strip()
+            self.register_many(extra)
+
+    def register(self, code: str, description: str) -> None:
+        """Register or override a single DTC description."""
+        norm = str(code or "").strip().upper()
+        text = str(description or "").strip()
+        if norm and text:
+            self._table[norm] = text
+
+    def register_many(self, descriptions: Mapping[str, str]) -> None:
+        """Register multiple DTC code -> description mappings."""
+        for k, v in descriptions.items():
+            self.register(k, v)
+
+    def merge(self, source: Any) -> None:
+        """Merge another ``DtcDescriptionCatalog``, mapping, or ``DiagnosticsExtensionProvider``."""
+        if source is None:
+            return
+        if isinstance(source, DtcDescriptionCatalog):
+            self.register_many(source._table)
+            return
+        if isinstance(source, Mapping):
+            self.register_many(source)
+            return
+        merged_fn = getattr(source, "merged_dtc_descriptions", None)
+        if callable(merged_fn):
+            self.register_many(merged_fn())
+            return
+        dtc_fn = getattr(source, "dtc_descriptions", None)
+        if callable(dtc_fn):
+            self.register_many(dtc_fn())
+            return
+        providers_fn = getattr(source, "providers", None)
+        if callable(providers_fn):
+            for prov in providers_fn():
+                self.merge(prov)
 
     def describe(self, code: str, fallback: str = "") -> str:
         """Return a human-readable description for a J2012 or UDS ``P0300-12`` DTC."""
@@ -321,7 +349,7 @@ class DiagnosticsProvider:
         frame_number: int | None = None,
         timeout_s: float = 1.0,
     ) -> FreezeFrameSnapshot:
-        """Read Freeze Frame data for supported protocols (OBD-II Mode 02 / UDS 0x19 0x04 / KWP 0x12)."""
+        """Read Freeze Frame data for supported protocols (OBD-II Mode 02 / UDS 0x19 0x04)."""
         _require_open_tx_session(self.session, "read freeze frame")
         if isinstance(self.session, Obd2Session):
             eff_frame = 0 if frame_number is None else int(frame_number)
@@ -343,13 +371,12 @@ class DiagnosticsProvider:
             if dtc_entry is None:
                 return FreezeFrameSnapshot(
                     protocol_id=self.protocol_id,
-                    note="Select a DTC row to query UDS / KWP freeze frame data",
+                    note="Select a DTC row to query UDS freeze frame data",
                 )
             rec_num = 0xFF if frame_number is None else int(frame_number)
             raw_int = int(dtc_entry.raw_code)
             is_16bit = (
-                self.session.profile == "nissan_ncs"
-                and "-" not in (dtc_entry.code or "")
+                "-" not in (dtc_entry.code or "")
                 and 0 <= raw_int <= 0xFFFF
                 and decode_j2012_dtc(raw_int) == (dtc_entry.code or "").strip().upper()
             )
@@ -480,7 +507,7 @@ class EcuToolsProvider:
 
         Supported ``mode`` values:
         - ``"learned"``: Reset learned fuel trims / IAM / DTCs (SSM 0xB8 0x60=0x40,
-          OBD-II Mode 04, UDS/NCS 0x14).
+          OBD-II Mode 04, UDS 0x14).
         - ``"hard"``: UDS 0x11 0x01 Hard Reset (or SSM 0xB8 reset).
         - ``"soft"``: UDS 0x11 0x03 Soft Reset (or SSM 0xB8 reset).
         """
@@ -506,8 +533,6 @@ class EcuToolsProvider:
                 self.session.ecu_reset(0x03, timeout_s=timeout_s)
                 return "UDS Soft Reset (0x11 0x03) completed"
             self.session.clear_dtcs(timeout_s=timeout_s)
-            if self.session.profile == "nissan_ncs":
-                return "Nissan NCS Clear Diagnostics / Learned Reset (0x14) completed"
             return "UDS Clear Diagnostic / Learned Values (0x14) completed"
 
         if isinstance(self.session, Obd2Session):
@@ -553,7 +578,7 @@ class EcuToolsProvider:
             return self.from_model(model)
         return LearningTableSnapshot(
             protocol_id="none",
-            note="Connect a diagnostic protocol session (OBD-II, UDS/NCS, SSM2) or live telemetry to view LTV",
+            note="Connect a diagnostic protocol session (OBD-II, UDS, or plugin protocol) or live telemetry to view LTV",
         )
 
     def _read_ssm_ltv(
@@ -563,7 +588,7 @@ class EcuToolsProvider:
         ssm_profile: SsmLtvProfile | None = None,
         timeout_s: float = 1.0,
     ) -> LearningTableSnapshot:
-        from tools.can_dashboard.protocols.logger_xml import (
+        from nulz.protocols.logger_xml import (
             _STORAGE_WIDTHS,
             decode_logger_raw_bytes,
         )
@@ -745,7 +770,7 @@ class EcuToolsProvider:
             protocol_id=session.protocol_id,
             summary_fields=tuple(summary),
             af_bands=(),
-            note="" if summary else "No fuel-trim or knock DIDs available on this UDS/NCS session",
+            note="" if summary else "No fuel-trim or knock DIDs available on this UDS session",
         )
 
     def _read_obd2_ltv(self, session: Obd2Session, *, timeout_s: float = 1.0) -> LearningTableSnapshot:
@@ -811,15 +836,19 @@ class EcuToolsProvider:
         """Build an LTV summary snapshot from live or replayed ``DashboardModel`` state."""
         nums = model.numeric_values() if hasattr(model, "numeric_values") else {}
         candidates: tuple[tuple[str, str, str, int], ...] = (
+            ("stft_pct", "Short Term Fuel Trim", "%", 2),
+            ("ltft_pct", "Long Term Fuel Trim", "%", 2),
             ("stft_b1", "Short Term Fuel Trim B1", "%", 2),
             ("ltft_b1", "Long Term Fuel Trim B1", "%", 2),
             ("stft_b2", "Short Term Fuel Trim B2", "%", 2),
             ("ltft_b2", "Long Term Fuel Trim B2", "%", 2),
             ("total_fuel_trim_b1_pct", "Total Fuel Trim B1", "%", 2),
             ("total_fuel_trim_b2_pct", "Total Fuel Trim B2", "%", 2),
+            ("ignition_timing_deg", "Ignition Timing", "deg", 1),
             ("ignition_timing", "Ignition Timing", "deg", 1),
-            ("knock_timing_state", "Knock Timing State", "deg", 1),
+            ("coolant_temp_c", "Coolant Temperature", "degC", 1),
             ("coolant", "Coolant Temperature", "degC", 1),
+            ("intake_air_temp_c", "Intake Air Temperature", "degC", 1),
             ("iat", "Intake Air Temperature", "degC", 1),
         )
         summary: list[LtvField] = []

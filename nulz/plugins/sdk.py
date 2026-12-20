@@ -12,12 +12,12 @@ from typing import Any, Literal, Mapping
 import zipfile
 import zipimport
 
-from tools.can_dashboard.plugins.api import (
+from nulz.plugins.api import (
     PLUGIN_API_VERSION,
     PluginManifest,
     is_api_compatible,
 )
-from tools.can_dashboard.plugins.host import (
+from nulz.plugins.host import (
     _MAX_MANIFEST_BYTES,
     PluginHost,
     _assert_no_symlinks_in_dir,
@@ -36,7 +36,10 @@ _CAPABILITY_OWNED_KEYS: Mapping[str, tuple[str, ...]] = {
     "checksum": ("checksum",),
     "log_format": ("log_format",),
     "diagnostics": ("diagnostics",),
-    "preset": ("preset",),
+    "preset": ("preset", "dyno_preset"),
+    "dyno_preset": ("dyno_preset",),
+    "can_decoder": ("can_decoder",),
+    "logparam_alias": ("logparam_alias",),
     "event_rule": ("event_rule",),
     "axis_binding": ("axis_binding",),
     "mcp_extension": ("mcp_extension",),
@@ -46,13 +49,26 @@ _CAPABILITY_OWNED_KEYS: Mapping[str, tuple[str, ...]] = {
     "widget": ("widget",),
     "dock": ("dock",),
     "menu": ("menu",),
+    "toolbar": ("toolbar",),
     "toolbar_item": ("toolbar_item",),
     "status_pill": ("status_pill",),
+    "status_bar_contributor": ("status_bar_contributor",),
+    "protocol_info_contributor": ("protocol_info_contributor",),
     "settings_section": ("settings_section",),
 }
 
 _UI_CAPABILITIES: frozenset[str] = frozenset(
-    {"widget", "dock", "menu", "toolbar_item", "status_pill", "settings_section"}
+    {
+        "widget",
+        "dock",
+        "menu",
+        "toolbar",
+        "toolbar_item",
+        "status_pill",
+        "status_bar_contributor",
+        "protocol_info_contributor",
+        "settings_section",
+    }
 )
 
 
@@ -348,6 +364,9 @@ def _registry_counts(host: PluginHost) -> dict[str, int]:
         "mcp_extension": len(host.mcp_extensions.providers()),
         "flasher": len(host.flash_providers.providers()),
         "live_tuning": len(host.live_tuning_providers.providers()),
+        "can_decoder": len(host.can_decoders.providers()),
+        "logparam_alias": len(host.logparam_aliases),
+        "dyno_preset": len(host.dyno_presets),
         "widget": len(host.widgets.all()),
         "dock": len(host.docks.all()),
         "menu": sum(len(m.items) for m in host.menus.menus()),
@@ -364,7 +383,7 @@ def _cleanup_verify_import_caches(stage_root: Path, pre_modules: set[str]) -> No
     for key in list(sys.modules.keys()):
         if key in pre_modules:
             continue
-        if key.startswith("_vq_plugin_"):
+        if key.startswith("_nulz_plugin_"):
             sys.modules.pop(key, None)
             continue
         mod = sys.modules.get(key)
@@ -405,6 +424,7 @@ def verify_plugin_contract(
 
     try:
         is_path = isinstance(plugin_or_path, (Path, str))
+        verify_enabled_ids: tuple[str, ...] = ()
         if is_path:
             raw_src = Path(plugin_or_path)
             if not raw_src.exists() and not raw_src.is_symlink():
@@ -429,8 +449,10 @@ def verify_plugin_contract(
                         issues=(ContractIssue("error", "invalid_package", str(exc)),),
                         owned_capabilities={},
                     )
+            if inspected_manifest is not None and not inspected_manifest.default_enabled:
+                verify_enabled_ids = (inspected_manifest.plugin_id,)
             src = raw_src.resolve()
-            temp_dir = tempfile.TemporaryDirectory(prefix="vq_plugin_verify_")
+            temp_dir = tempfile.TemporaryDirectory(prefix="nulz_plugin_verify_")
             stage_root = Path(temp_dir.name)
             if src.is_file():
                 if inspected_manifest is not None:
@@ -448,10 +470,43 @@ def verify_plugin_contract(
                 )
                 staged = stage_root / stage_name
                 shutil.copytree(src, staged, symlinks=False)
-            records = host.load_core(include_entry_points=False, plugin_dirs=(stage_root,))
+            records = host.load_core(
+                include_entry_points=False,
+                plugin_dirs=(stage_root,),
+                enabled_ids=verify_enabled_ids,
+            )
+            if (
+                records
+                and records[0].state == "disabled"
+                and records[0].manifest is not None
+                and not records[0].manifest.default_enabled
+            ):
+                verify_enabled_ids = (records[0].plugin_id,)
+                records = host.load_core(
+                    include_entry_points=False,
+                    plugin_dirs=(stage_root,),
+                    enabled_ids=verify_enabled_ids,
+                )
         else:
+            direct_manifest = getattr(plugin_or_path, "manifest", None)
+            if isinstance(direct_manifest, PluginManifest) and not direct_manifest.default_enabled:
+                verify_enabled_ids = (direct_manifest.plugin_id,)
             host.register_builtin(plugin_or_path)
-            records = host.load_core(include_entry_points=False)
+            records = host.load_core(
+                include_entry_points=False,
+                enabled_ids=verify_enabled_ids,
+            )
+            if (
+                records
+                and records[0].state == "disabled"
+                and records[0].manifest is not None
+                and not records[0].manifest.default_enabled
+            ):
+                verify_enabled_ids = (records[0].plugin_id,)
+                records = host.load_core(
+                    include_entry_points=False,
+                    enabled_ids=verify_enabled_ids,
+                )
 
         if not records:
             return ContractReport(
@@ -489,10 +544,15 @@ def verify_plugin_contract(
         if rec.state == "loaded":
             if is_path and stage_root is not None:
                 records_again = host.load_core(
-                    include_entry_points=False, plugin_dirs=(stage_root,)
+                    include_entry_points=False,
+                    plugin_dirs=(stage_root,),
+                    enabled_ids=verify_enabled_ids,
                 )
             else:
-                records_again = host.load_core(include_entry_points=False)
+                records_again = host.load_core(
+                    include_entry_points=False,
+                    enabled_ids=verify_enabled_ids,
+                )
             if any(r.state == "failed" for r in records_again):
                 issues.append(
                     ContractIssue(

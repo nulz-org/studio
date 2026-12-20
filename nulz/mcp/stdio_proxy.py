@@ -12,13 +12,13 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
-from tools.can_dashboard import PRODUCT_NAME
-from tools.can_dashboard.mcp.grants import (
+from nulz import PRODUCT_NAME
+from nulz.mcp.grants import (
     MCP_TOKEN_ENV,
     MCP_URL_ENV,
     read_discovered_connection,
 )
-from tools.can_dashboard.mcp.protocol import SUPPORTED_PROTOCOL_VERSIONS
+from nulz.mcp.protocol import SUPPORTED_PROTOCOL_VERSIONS
 
 STDIO_CALL_TIMEOUT_SECONDS = 3600.0
 

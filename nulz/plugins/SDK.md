@@ -1,8 +1,10 @@
-# Workbench Plugin SDK (Plugin API v1.0)
+# nulz Plugin SDK (Plugin API v1.0)
 
 This document defines the frozen **Plugin API v1.0** (`PLUGIN_API_VERSION = "1.0"`)
-for extending the CAN Telemetry & ROM Calibration workbench without modifying
-core modules.
+for extending the `nulz` universal ECU workbench without modifying core modules.
+
+Plugin authors should import all public contracts, specs, and verification helpers
+from the top-level toolkit-free facade **`nulz.sdk`**.
 
 ## 1. Compatibility & Versioning
 
@@ -12,25 +14,35 @@ core modules.
   - `required.major == host.major`
   - `required.minor <= host.minor`
 - Plugins carry their own independent SemVer (`version`) unrelated to the
-  workbench core version.
+  `nulz` workbench version.
+- Opt-in plugins set `default_enabled = false` in `PluginManifest` / `plugin.toml`:
+  `PluginHost.load_core()` leaves them in `state = "disabled"` unless explicitly
+  listed in `enabled_ids` (and not in `disabled_ids`).
+- The core plugin (`core.workbench`) is always enabled and cannot be disabled.
 - Incompatible or broken plugins are isolated by `PluginHost` into
   `state = "incompatible"` or `state = "failed"` and never crash startup.
 
 ## 2. Package Layout & `plugin.toml` Schema
 
-External plugins may be distributed as either a **directory** or a **`.zip`
-archive** with a top-level `plugin.toml` manifest:
+External plugins may be distributed as either a **directory**, a **`.zip`
+archive**, or an installed Python package declaring an entry point in the
+`nulz.plugins` entry-point group. Directory and `.zip` packs use a top-level
+`plugin.toml` manifest:
 
 ```toml
 [plugin]
-id = "acme.my_ecu"             # required; lowercase [a-z0-9][a-z0-9._-]{0,63}
-name = "Acme ECU Support"      # required; human-readable display name
-version = "1.0.0"              # required; plugin SemVer
-api_version = "1.0"            # recommended; defaults to "1.0" if omitted (major.minor)
-entrypoint = "plugin:create_plugin"  # required; module[:callable_or_attr]
-description = "Short summary"  # optional
-author = "Your Name"           # optional
-capabilities = [               # optional; declared extension kinds
+id = "acme.my_ecu"                  # required; lowercase [a-z0-9][a-z0-9._-]{0,63}
+name = "Acme ECU Support"           # required; human-readable display name
+version = "1.0.0"                   # required; plugin SemVer
+api_version = "1.0"                 # recommended; defaults to "1.0" (major.minor)
+entrypoint = "plugin:create_plugin" # required; module[:callable_or_attr]
+description = "Short summary"       # optional
+author = "Your Name"                # optional
+homepage = "https://github.com/..." # optional
+default_enabled = true              # optional; set false for opt-in plugins
+requires_restart_on_toggle = false  # optional; hint for UI plugin manager
+tags = ["obd", "denso"]             # optional; search/filter tags
+capabilities = [                    # optional; declared extension kinds
     "protocol",
     "checksum",
     "event_rule",
@@ -40,7 +52,7 @@ capabilities = [               # optional; declared extension kinds
 
 Package safety rules enforced by `PluginHost`, `inspect_plugin_package()`, and `install_plugin_package()`:
 
-- `plugin.toml` must sit at package root and be <= 256 KiB, with a valid `entrypoint` syntax.
+- `plugin.toml` must sit at package root and be <= 256 KiB, with valid `entrypoint` syntax.
 - Symlink entries (in both `.zip` archives and directories), absolute paths, NUL bytes,
   and `..` path traversal segments are rejected before any code is imported.
 - `PluginHost` and `verify_plugin_contract()` verify on load that `[plugin].id` matches
@@ -51,12 +63,21 @@ Package safety rules enforced by `PluginHost`, `inspect_plugin_package()`, and `
 Every plugin implements `WorkbenchPlugin`:
 
 ```python
+from nulz.sdk import (
+    PLUGIN_API_VERSION,
+    PluginContext,
+    PluginManifest,
+    StatusPillSpec,
+    UiPluginContext,
+)
+
+
 class MyPlugin:
     manifest = PluginManifest(
         plugin_id="acme.my_ecu",
         name="Acme ECU Support",
         version="1.0.0",
-        api_version="1.0",
+        api_version=PLUGIN_API_VERSION,
         capabilities=("protocol", "status_pill"),
     )
 
@@ -73,7 +94,7 @@ class MyPlugin:
 ### Rollback & Unload Guarantees
 
 - Every registration made through `PluginContext` or `UiPluginContext` is
-  tracked by `PluginHost` and rolled back automatically if `register_core()`,
+  tracked by `PluginHost` and rolled back atomically if `register_core()`,
   `register_ui()`, or `unload_plugin(plugin_id)` runs.
 - Register custom window listeners or resources with `ctx.add_cleanup(fn)`
   *before* attaching them so partial failures clean up atomically.
@@ -86,19 +107,23 @@ class MyPlugin:
 | --- | --- | --- |
 | `register_transport(provider)` | `transport` | CAN / J2534 / K-Line / external sensor backend |
 | `register_protocol(provider)` | `protocol` | Live polling, DTC, ECU ID, or DBC decoding protocol |
+| `register_can_decoder(provider)` | `can_decoder` | Live/replay CAN frame decoder and stream control |
 | `register_rom_format(provider)` | `rom_format` | ROM definition loader (JSON, XML, custom) |
 | `register_checksum(provider)` | `checksum` | ECU checksum verification and recalculation |
 | `register_log_format(provider)` | `log_format` | Replay/export log reader/writer |
+| `register_logparam_aliases(mapping)` | `logparam_alias` | External logger parameter ID -> canonical channel key map |
 | `register_diagnostics(provider)` | `diagnostics` | DTC catalog and diagnostic routines |
 | `register_preset(provider)` | `preset` | Starter workspaces, virtuals, descriptions, aliases |
+| `register_dyno_preset(id, profile)` | `dyno_preset` / `preset` | Vehicle Road Dyno profile (`VehicleDynoProfile`) |
 | `register_event_rule(provider)` | `event_rule` | Automatic timeline event detectors |
 | `register_axis_binding(rule)` | `axis_binding` | Declarative ROM live-tracker axis scale rule |
 | `register_mcp_extension(provider)` | `mcp_extension` | Read-only MCP servers and agent prompt fragment |
 | `register_flash(provider)` | `flash` / `flasher` | ECU flashing backend (fail-closed) |
 | `register_live_tuning(provider)` | `live_tuning` | Live RAM calibration editing backend |
-| `register_widget(spec)` | `widget` | Declarative widget metadata (toolkit-free; bind Qt factory in `register_ui`) |
-| `register_dock(spec)` | `dock` | Declarative dock metadata (toolkit-free; bind Qt factory in `register_ui`) |
-| `register_menu(contribution)` | `menu` | Declarative menu structure (prefer `register_ui` for Qt action handlers) |
+| `register_widget(spec)` | `widget` | Declarative widget metadata (bind Qt factory in `register_ui`) |
+| `register_dock(spec)` | `dock` | Declarative dock metadata (bind Qt factory in `register_ui`) |
+| `register_menu(contribution)` | `menu` | Declarative menu structure |
+| `get_plugin_settings()` / `set_plugin_settings(data)` | *(store)* | Persistent per-plugin configuration dictionary |
 
 ### UI (`UiPluginContext`, optional)
 
@@ -107,24 +132,49 @@ class MyPlugin:
 | `register_widget(spec)` | `widget` | Custom telemetry dashboard card |
 | `register_dock(spec)` | `dock` | Custom side dock panel |
 | `register_menu(contribution)` | `menu` | Top-level menu, submenu, or inline core menu items |
+| `register_toolbar(id, title, factory)` | `toolbar` | Movable plugin-owned top toolbar (auto-removed on unload) |
 | `register_toolbar_item(spec)` | `toolbar_item` | Top-bar or tab-bar action widget |
 | `register_status_pill(spec)` | `status_pill` | Compact top-bar live status indicator |
+| `register_status_bar_contributor(id, fn)` | `status_bar_contributor` | Status-bar segment contributor |
+| `register_protocol_info_contributor(id, fn)` | `protocol_info_contributor` | Protocol Info dialog contributor |
+| `register_chrome_sync_listener(fn)` | *(listener)* | Window chrome refresh listener |
+| `register_theme_listener(fn)` | *(listener)* | Theme-change listener |
+| `register_menu_state_listener(fn)` | *(listener)* | Menu enable/check state listener |
 | `register_settings_section(spec)` | `settings_section` | Custom section in `Settings` dialog (`validate` + `on_apply`) |
 | `add_cleanup(callback)` | *(internal)* | Idempotent teardown callback run on unload/rollback |
 
-## 5. Starter Template & Contract Verification
+## 5. Plugin Catalog & Auto-Update Contract
+
+`nulz.plugins.catalog` provides a pure-stdlib, fail-closed installer and updater
+driven by `nulz/plugins/plugin-catalog.json` and GitHub Releases:
+
+- **HTTPS-only allowlisted hosts**: `api.github.com`, `github.com`,
+  `objects.githubusercontent.com`, and `release-assets.githubusercontent.com`.
+- **Mandatory SHA-256 verification**: every GitHub Release must publish a
+  `SHA256SUMS.txt` (or `SHA256SUMS`) asset containing the SHA-256 hex digest of
+  the plugin `.zip` asset (`<64-hex>  <filename>`). Installation aborts on a
+  missing checksum file, missing asset entry, or digest mismatch.
+- **Atomic install & rollback**: verified archives are unpacked into
+  `<plugins_root>/<plugin_id>/` alongside `.install-meta.json` (recording source
+  repo, release tag, version, and SHA-256). Upgrades back up the previous version
+  and roll back automatically on any failure.
+- **Safety gate**: `update_installed_plugin()` accepts a `safety_check` callback
+  to block upgrades while a live CAN/ECU connection, recording, or flash is active.
+
+## 6. Starter Template & Contract Verification
 
 A working minimal plugin template lives in
 [`starter_template/`](starter_template/README.md). Validate any plugin
-directory, `.zip`, or Python instance against Plugin API v1.0 with:
+directory, `.zip`, or Python instance (including opt-in `default_enabled=False`
+plugins) against Plugin API v1.0 with:
 
 ```python
-from tools.can_dashboard.plugins.sdk import verify_plugin_contract
+from nulz.sdk import verify_plugin_contract
 
-report = verify_plugin_contract("tools/can_dashboard/plugins/starter_template")
+report = verify_plugin_contract("nulz/plugins/starter_template")
 assert report.passed, report.issues
 ```
 
-In the desktop workbench, open **Tools -> Plugins...** to inspect loaded
-built-in and external plugins, enable/disable plugins persistently, verify
-contracts, and install `.zip` or directory plugin packages.
+In the desktop workbench, open **Tools -> Plugins...** to inspect built-in and
+external plugins, install from the catalog or local `.zip`/folder, check for
+updates, enable/disable plugins persistently, and verify plugin contracts.

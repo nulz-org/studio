@@ -3,22 +3,21 @@
 from __future__ import annotations
 
 from collections import deque
-import copy
 from pathlib import Path
 import threading
 import time
 from typing import Callable, Literal
 
-from tools.can_dashboard import settings as dashboard_settings
-from tools.can_dashboard.controller_types import (
+from nulz import settings as dashboard_settings
+from nulz.controller_types import (
     DEFAULT_REPLAY_BUDGET,
     SeekToken,
     _PendingSeek,
     format_replay_time,
 )
-from tools.can_dashboard.inbox import Origin
-from tools.can_dashboard.model import DashboardModel, FrameRecord, SnapshotRecord
-from tools.can_dashboard.replay import (
+from nulz.inbox import Origin
+from nulz.model import FrameRecord, SnapshotRecord, TelemetryModel
+from nulz.replay import (
     AdvancePlan,
     MAX_ITEMS_PER_STEP,
     ReplayPlayer,
@@ -26,19 +25,26 @@ from tools.can_dashboard.replay import (
     load_replay,
     next_speed,
 )
+from nulz.runtime import start_excerpt_worker
 
 
-def _run_replay_loader(path, can_id, schema_path, emit, stop_event, catalog=None):
+def _run_replay_loader(
+    path,
+    emit,
+    stop_event,
+    catalog=None,
+    can_decoders=None,
+    rule_registry=None,
+) -> None:
     load_replay(
         path,
-        can_id,
-        schema_path,
         emit,
         stop_event,
         catalog=catalog,
+        can_decoders=can_decoders,
+        rule_registry=rule_registry,
         emit_progress=True,
     )
-from tools.can_dashboard.runtime import start_excerpt_worker
 
 
 class _ControllerReplayMixin:
@@ -47,24 +53,20 @@ class _ControllerReplayMixin:
     def start_replay(
         self,
         path: Path,
-        can_id_value: str | int,
         *,
         on_stop_recording: Callable[[], None] | None = None,
         on_clear_player: Callable[[], None] | None = None,
-        on_new_model: Callable[[int], None] | None = None,
+        on_new_model: Callable[[], None] | None = None,
     ) -> bool:
         self.stop_source(
             on_stop_recording=on_stop_recording,
             on_clear_player=on_clear_player,
         )
         self.stop_all_protocol_sessions()
-        can_id = self._parse_can_id(can_id_value)
-        if can_id is None:
-            return False
         if on_new_model is not None:
-            on_new_model(can_id)
+            on_new_model()
         else:
-            self.new_model(can_id)
+            self.new_model()
         replay_path = Path(path)
         self.stop_event = threading.Event()
         port = self.allocate_source_port()
@@ -79,11 +81,11 @@ class _ControllerReplayMixin:
             target=_run_replay_loader,
             args=(
                 replay_path,
-                can_id,
-                self.schema,
                 port,
                 self.stop_event,
                 self.base_catalog(),
+                self.plugin_host.can_decoders,
+                self.plugin_host.event_rules,
             ),
             port=port,
             name="replay-loader",
@@ -107,11 +109,16 @@ class _ControllerReplayMixin:
             self._loop_start_cache = None
             return
         try:
-            snap_model = copy.deepcopy(self.model)
+            snap_model = self.model.clone()
         except Exception:
             self._loop_start_cache = None
             return
-        self._loop_start_cache = (id(player.timeline), round(float(target), 6), float(host_now), snap_model)
+        self._loop_start_cache = (
+            id(player.timeline),
+            round(float(target), 6),
+            float(host_now),
+            snap_model,
+        )
 
     def _try_instant_loop_wrap(self, target: float, host_now: float) -> bool:
         """Restore a cached warmed model for ``target`` in <1 ms to eliminate loop-start stutter."""
@@ -120,19 +127,20 @@ class _ControllerReplayMixin:
         if player is None or cache is None:
             return False
         tl_id, cached_target, cached_host, cached_model = cache
-        if tl_id != id(player.timeline) or abs(cached_target - round(float(target), 6)) > 1e-6:
+        if (
+            tl_id != id(player.timeline)
+            or abs(cached_target - round(float(target), 6)) > 1e-6
+        ):
             return False
         try:
-            cloned = copy.deepcopy(cached_model)
+            cloned = cached_model.clone()
         except Exception:
             return False
         dt = float(host_now) - float(cached_host)
-        if cloned.last_snapshot_monotonic is not None:
-            cloned.last_snapshot_monotonic = float(cloned.last_snapshot_monotonic) + dt
-        if hasattr(cloned, "_snapshot_times"):
-            cloned._snapshot_times = deque(t + dt for t in cloned._snapshot_times)
-        if hasattr(cloned, "_telemetry_frame_times"):
-            cloned._telemetry_frame_times = deque(t + dt for t in cloned._telemetry_frame_times)
+        if cloned._last_snapshot_monotonic is not None:
+            cloned._last_snapshot_monotonic = float(cloned._last_snapshot_monotonic) + dt
+        cloned._snapshot_times = deque(t + dt for t in cloned._snapshot_times)
+        cloned._frame_times = deque(t + dt for t in cloned._frame_times)
         self.model = cloned
         self.data_epoch += 1
         self.last_ui_group = 0
@@ -154,7 +162,9 @@ class _ControllerReplayMixin:
         self._loop_start_cache = None
         extra_defs = tuple(getattr(timeline, "channel_defs", ()) or ())
         self._replay_channel_defs = {ch.key: ch for ch in extra_defs}
-        self._replay_logparam_aliases = dict(getattr(timeline, "logparam_to_key", {}) or {})
+        self._replay_logparam_aliases = dict(
+            getattr(timeline, "logparam_to_key", {}) or {}
+        )
         self._rebuild_protocol_channel_defs()
         self._rebuild_external_runtime()
         timeline.ensure_timer_ranges(self._timer_ranges)
@@ -201,12 +211,14 @@ class _ControllerReplayMixin:
         return "playing" if self.player.playing else "paused"
 
     @staticmethod
-    def _process_model_item(target_model: DashboardModel, item, now: float):
+    def _process_model_item(target_model: TelemetryModel, item, now: float) -> bool:
         if isinstance(item, SnapshotRecord):
-            return target_model.process_record(item, now)
-        return target_model.process_frame(item, now)
+            return target_model.ingest_snapshot(item, now=now)
+        if isinstance(item, FrameRecord):
+            return target_model.ingest_frame(item, now=now)
+        return False
 
-    def process_item(self, item, now: float):
+    def process_item(self, item, now: float) -> bool:
         return self._process_model_item(self.model, item, now)
 
     def start_seek(
@@ -227,14 +239,10 @@ class _ControllerReplayMixin:
         clamped, warmup_first, warmup_last = player.seek_bounds(target)
         self._next_seek_serial += 1
         token = SeekToken(generation=self.generation, serial=self._next_seek_serial)
-        candidate = DashboardModel(
-            timeline.can_id,
-            self.tick_divisor,
-            self.schema,
-            timer_ranges=timeline._timer_ranges,
+        candidate = TelemetryModel(
+            can_decoders=self.plugin_host.can_decoders,
+            acceleration_ranges=timeline._timer_ranges,
         )
-        if getattr(timeline, "watch_session", None) is not None:
-            candidate.set_watch_session(timeline.watch_session)
         obs_index, candidate.drive = timeline.checkpoint_before(warmup_first)
         phase: Literal["observe", "warmup"] = (
             "observe" if obs_index < warmup_first else "warmup"
@@ -366,7 +374,7 @@ class _ControllerReplayMixin:
             return False, 0, self._pending_seek is not None
         timeline = player.timeline
         plan: AdvancePlan = player.plan_advance(now)
-        if not player.playing or plan.first == plan.due_end and not plan.at_stop:
+        if not player.playing or (plan.first == plan.due_end and not plan.at_stop):
             return False, 0, False
 
         limit = max(1, min(max_items, MAX_ITEMS_PER_STEP))
@@ -382,7 +390,7 @@ class _ControllerReplayMixin:
             item = timeline.item(index, item_now)
             if isinstance(item, FrameRecord):
                 item = self.bus_recording.capture(item)
-            if self.process_item(item, item_now) is not None:
+            if self.process_item(item, item_now):
                 new_snapshot = True
                 self.record_snapshot(item, item_now)
                 if self._snapshot_listeners:
@@ -397,21 +405,22 @@ class _ControllerReplayMixin:
                 break
 
         ended = player.commit_advance(plan, consumed_end, now)
-        more_work = (
-            self._deferred_mlg_row is not None
-            or (
-                consumed_end < plan.due_end
-                and (
-                    consumed_end == plan.first
-                    or timeline.times[consumed_end] <= timeline.times[consumed_end - 1]
-                )
+        more_work = self._deferred_mlg_row is not None or (
+            consumed_end < plan.due_end
+            and (
+                consumed_end == plan.first
+                or timeline.times[consumed_end] <= timeline.times[consumed_end - 1]
             )
         )
         if ended:
             if player.loop:
                 loop_start = player.region()[0]
                 remaining = limit - consumed
-                if remaining > 0 and not self._budget_exhausted(start_ns, max_ns) and self._try_instant_loop_wrap(loop_start, now):
+                if (
+                    remaining > 0
+                    and not self._budget_exhausted(start_ns, max_ns)
+                    and self._try_instant_loop_wrap(loop_start, now)
+                ):
                     more_work = False
                 else:
                     self.start_seek(loop_start, now=now)
@@ -555,7 +564,7 @@ class _ControllerReplayMixin:
             force=force,
             port=port,
             virtuals=active_virtuals,
-            schema_path=self.schema,
+            catalog=self.base_catalog(),
         )
         return True
 

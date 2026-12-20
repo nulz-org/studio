@@ -9,12 +9,12 @@ from typing import TYPE_CHECKING, Callable
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import QMenu
 
-from tools.can_dashboard import PRODUCT_NAME
-from tools.can_dashboard.extensions import MenuContribution
-from tools.can_dashboard.updater import versions_equal
+from nulz import PRODUCT_NAME
+from nulz.extensions import MenuContribution
+from nulz.updater import versions_equal
 
 if TYPE_CHECKING:
-    from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
+    from nulz.qt_ui.shell import DashboardMainWindow
 
 
 def _populate_contribution_menu(
@@ -199,7 +199,6 @@ def build_menubar(window: DashboardMainWindow) -> None:
     # ECU (Connection, Recording, Replay)
     ecu_menu = mb.addMenu("&ECU")
     _shared(ecu_menu, "conn.connect", window.act_connect)
-    _shared(ecu_menu, "conn.stream", window.act_stream)
     adapter_menu = ecu_menu.addMenu("Adapter && Mode")
     _act(
         adapter_menu,
@@ -218,7 +217,6 @@ def build_menubar(window: DashboardMainWindow) -> None:
     adapter_menu.addSeparator()
     _act(adapter_menu, "conn.ack", "ACK \u00b7 Active Acknowledgement", window.toggle_ack, checkable=True)
     _act(adapter_menu, "conn.demo", "DEMO \u00b7 Deterministic Source", window.toggle_demo, checkable=True)
-    _act(adapter_menu, "conn.auto", "AUTO \u00b7 ECU EEPROM Autostart", window.controller.toggle_autostart, checkable=True)
     ecu_menu.addSeparator()
     _shared(ecu_menu, "rec.toggle", window.act_record)
     _act(ecu_menu, "rec.csv", "Record CSV Log...", window.start_csv_recording_dialog)
@@ -350,10 +348,8 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
     in_replay = window.controller.player is not None
     recording = window.controller.recorder is not None
     connected = window.controller.source_is_active() and not in_replay
-    streaming = window.controller.stream_command == "stop" and connected
     playing = bool(in_replay and window.controller.player.playing)
     loop_on = bool(in_replay and window.controller.player.loop)
-    watch_label = window.controller.watch_metric("watch_status") or "OFF"
     last_rec = getattr(window, "_last_recording_path", None)
     now_mono = time.monotonic()
     cached_rec = getattr(window, "_last_rec_exists_cache", None)
@@ -367,7 +363,6 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         last_rec_exists = bool(last_rec is not None and last_rec.exists())
         window._last_rec_exists_cache = (last_rec, last_rec_exists, now_mono)  # type: ignore[attr-defined]
     last_rec_key = str(last_rec) if last_rec_exists else ""
-    autostart = bool(window.controller.model.telemetry_autostart_enabled)
     ch_vis = window.dock_host.is_dock_visible("channels")
     rom_plugin = getattr(window, "rom_plugin", None)
     rom_session = getattr(rom_plugin, "session", None)
@@ -395,15 +390,12 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         in_replay,
         recording,
         connected,
-        streaming,
         playing,
         loop_on,
-        watch_label,
         last_rec_key,
         window._channel,
         window._ack,
         window._demo,
-        autostart,
         bool(window.controller.settings.record_trc),
         ch_vis,
         window.footer.expanded,
@@ -445,8 +437,6 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
 
     _set_txt("conn.connect", "Disconnect" if connected else "Connect")
     _set_en("conn.connect", not in_replay and not flashing)
-    _set_txt("conn.stream", "Stop Stream" if streaming else "Start Stream")
-    _set_en("conn.stream", not in_replay and not flashing and connected and window._ack)
     _set_chk("conn.iface.usbbus1", window._channel == "PCAN_USBBUS1")
     _set_en("conn.iface.usbbus1", not in_replay and not flashing and not window._demo)
     _set_chk("conn.iface.usbbus2", window._channel == "PCAN_USBBUS2")
@@ -455,8 +445,6 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
     _set_en("conn.ack", not in_replay and not flashing and not window._demo)
     _set_chk("conn.demo", window._demo)
     _set_en("conn.demo", not flashing)
-    _set_chk("conn.auto", autostart)
-    _set_en("conn.auto", not flashing)
 
     _set_txt("rec.toggle", "Stop Recording" if recording else "Start Recording")
     _set_en("rec.toggle", not in_replay and not flashing and (recording or connected))
@@ -503,5 +491,5 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
         listener(a)
 
     # Lock plugin-contributed bus/agent actions while ECU flashing is active.
-    for key in ("ch.dynpage", "agent.mcp_running", "agent.external", "agent.settings"):
+    for key in ("agent.mcp_running", "agent.external", "agent.settings"):
         _set_en(key, not flashing)

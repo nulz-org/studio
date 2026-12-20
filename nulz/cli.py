@@ -1,4 +1,4 @@
-"""Toolkit-free CLI parsing, validation, and dispatch for the CAN dashboard."""
+"""Toolkit-free CLI parsing, validation, and dispatch for nulz."""
 
 from __future__ import annotations
 
@@ -9,27 +9,31 @@ from pathlib import Path
 import sys
 from typing import Callable, Protocol, Sequence
 
-from tools.can_dashboard import PRODUCT_NAME, PRODUCT_SLUG, __version__
-from tools.can_dashboard import logfile as dashboard_log
-from tools.can_dashboard import settings as dashboard_settings
-from tools.can_dashboard.model import DEFAULT_BITRATE, DEFAULT_CAN_ID
-from tools.can_dashboard.recording import RecoverySummary, recover_recording
-from tools.logs import can_telemetry, can_telemetry_schema
+from nulz import PRODUCT_NAME, PRODUCT_SLUG, __version__
+from nulz import logfile as dashboard_log
+from nulz import settings as dashboard_settings
+from nulz.model import DEFAULT_BITRATE
+from nulz.recording import RecoverySummary, recover_recording
 
-DESCRIPTION = "Cross-platform live dashboard for VQ custom CAN telemetry."
+DESCRIPTION = (
+    "nulz - universal multi-ECU telemetry, ROM calibration, flashing, and AI/MCP workbench."
+)
 LOG = dashboard_log.logger()
+
+MAX_STANDARD_CAN_ID = 0x7FF
 
 
 def parse_standard_can_id(value: str) -> int:
+    """Parse an 11-bit standard CAN arbitration ID in ``0x001..0x7FF``."""
     try:
         can_id = int(value, 0)
     except (TypeError, ValueError) as error:
         raise ValueError(
-            f"base CAN ID must be in 0x001..0x{can_telemetry_schema.MAX_BASE_CAN_ID:03X}"
+            f"standard CAN ID must be in 0x001..0x{MAX_STANDARD_CAN_ID:03X}"
         ) from error
-    if not 1 <= can_id <= can_telemetry_schema.MAX_BASE_CAN_ID:
+    if not 1 <= can_id <= MAX_STANDARD_CAN_ID:
         raise ValueError(
-            f"base CAN ID must be in 0x001..0x{can_telemetry_schema.MAX_BASE_CAN_ID:03X}"
+            f"standard CAN ID must be in 0x001..0x{MAX_STANDARD_CAN_ID:03X}"
         )
     return can_id
 
@@ -57,14 +61,12 @@ class RecoverRecording:
 
 @dataclass(frozen=True)
 class LaunchDashboard:
-    """Validated startup parameters for the interactive dashboard UI."""
+    """Validated startup parameters for the interactive nulz workbench UI."""
 
     channel: str
     bitrate: int
-    can_id: int
-    schema: Path
-    watch_catalog: Path
-    tick_divisor: int
+    transport: str
+    protocol: str
     listen_only: bool
     reset_channel: bool
     demo: bool
@@ -79,17 +81,15 @@ class LaunchDashboard:
     record: Path | None
     expect_qpa: str | None = None
     plugin_dirs: tuple[Path, ...] = ()
+    enabled_plugins: tuple[str, ...] = ()
     disabled_plugins: tuple[str, ...] = ()
-    vq_data_pack: Path | None = None
 
     def to_namespace(self) -> argparse.Namespace:
         return argparse.Namespace(
             channel=self.channel,
             bitrate=self.bitrate,
-            can_id=self.can_id,
-            schema=self.schema,
-            watch_catalog=self.watch_catalog,
-            tick_divisor=self.tick_divisor,
+            transport=self.transport,
+            protocol=self.protocol,
             listen_only=self.listen_only,
             reset_channel=self.reset_channel,
             demo=self.demo,
@@ -106,8 +106,8 @@ class LaunchDashboard:
             recovery_output=None,
             expect_qpa=self.expect_qpa,
             plugin_dirs=list(self.plugin_dirs),
+            enabled_plugins=list(self.enabled_plugins),
             disabled_plugins=list(self.disabled_plugins),
-            vq_data_pack=self.vq_data_pack,
         )
 
 
@@ -124,12 +124,12 @@ class CliServices(Protocol):
 
 class DefaultCliServices:
     def check_pcan_driver(self) -> None:
-        from tools.can_dashboard.sources import _check_pcan_driver
+        from nulz.sources import _check_pcan_driver
 
         _check_pcan_driver()
 
     def run_mcp_stdio(self, config_dir: Path | None) -> int:
-        from tools.can_dashboard.mcp.stdio_proxy import run_stdio_proxy
+        from nulz.mcp.stdio_proxy import run_stdio_proxy
 
         return run_stdio_proxy(config_dir=config_dir)
 
@@ -162,30 +162,22 @@ def build_parser(
         action="version",
         version=f"%(prog)s {__version__}",
     )
+    parser.add_argument(
+        "--transport",
+        default="python-can",
+        help="transport provider ID (e.g. python-can, j2534, serial-kline)",
+    )
+    parser.add_argument(
+        "--protocol",
+        default="",
+        help="optional diagnostic protocol ID (e.g. obd2, uds, dbc_can)",
+    )
     parser.add_argument("--channel", default="PCAN_USBBUS1")
     parser.add_argument("--bitrate", type=int, default=DEFAULT_BITRATE)
     parser.add_argument(
-        "--can-id",
-        type=lambda value: int(value, 0),
-        default=DEFAULT_CAN_ID,
-    )
-    parser.add_argument(
-        "--schema",
-        type=Path,
-        default=can_telemetry.DEFAULT_SCHEMA,
-        help="ROM-neutral telemetry wire-schema JSON",
-    )
-    parser.add_argument(
-        "--watch-catalog",
-        type=Path,
-        default=can_telemetry.DEFAULT_WATCH_CATALOG,
-        help="Dynamic Watch RAM parameter catalog JSON",
-    )
-    parser.add_argument("--tick-divisor", type=int, default=1)
-    parser.add_argument(
         "--listen-only",
         action="store_true",
-        help="open PCAN without transmission or ACK participation",
+        help="open CAN adapter without transmission or ACK participation",
     )
     parser.add_argument(
         "--reset-channel",
@@ -193,7 +185,11 @@ def build_parser(
         default=resolved_platform == "darwin",
         help="release the PCAN-Basic channel before and after use (default on macOS)",
     )
-    parser.add_argument("--demo", action="store_true")
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="run with the built-in universal synthetic telemetry generator",
+    )
     parser.add_argument(
         "--smoke-test",
         action="store_true",
@@ -250,21 +246,21 @@ def build_parser(
         help="additional local plugin directory to discover (repeatable)",
     )
     parser.add_argument(
+        "--enable-plugin",
+        action="append",
+        default=[],
+        help="enable an optional plugin by plugin_id (repeatable, e.g. --enable-plugin subaru)",
+    )
+    parser.add_argument(
         "--disable-plugin",
         action="append",
         default=[],
-        help="disable a plugin by plugin_id (repeatable, e.g. --disable-plugin vq_hr)",
-    )
-    parser.add_argument(
-        "--vq-data-pack",
-        type=Path,
-        default=None,
-        help="optional VQ HR data-pack directory or pack.toml manifest",
+        help="disable a plugin by plugin_id (repeatable, e.g. --disable-plugin dbc_can)",
     )
     parser.add_argument(
         "--recover-recording",
         type=Path,
-        help="recover the validated prefix of an unfinished MLVLG recording without opening the dashboard",
+        help="recover the validated prefix of an unfinished MLVLG recording without opening the UI",
     )
     parser.add_argument(
         "--recovery-output",
@@ -274,7 +270,7 @@ def build_parser(
     parser.add_argument(
         "--mcp-stdio",
         action="store_true",
-        help="proxy MCP JSON-RPC over stdin/stdout to the running dashboard HTTP MCP server",
+        help="proxy MCP JSON-RPC over stdin/stdout to the running local HTTP MCP server",
     )
     return parser
 
@@ -302,7 +298,9 @@ def parse_cli(
             or args.pcan_driver_check
             or args.smoke_test
         ):
-            parser.error("--mcp-stdio cannot be combined with live, replay, recovery, or diagnostic modes")
+            parser.error(
+                "--mcp-stdio cannot be combined with live, replay, recovery, or diagnostic modes"
+            )
         config_dir = args.settings.parent if args.settings is not None else None
         return McpStdioProxy(config_dir=config_dir)
     if (args.recover_recording is None) != (args.recovery_output is None):
@@ -314,15 +312,11 @@ def parse_cli(
         or args.pcan_driver_check
         or args.smoke_test
     ):
-        parser.error("recording recovery cannot be combined with live, replay or diagnostic modes")
+        parser.error(
+            "recording recovery cannot be combined with live, replay or diagnostic modes"
+        )
     if args.bitrate <= 0:
         raise SystemExit("bitrate must be positive")
-    if not 1 <= args.can_id <= can_telemetry_schema.MAX_BASE_CAN_ID:
-        raise SystemExit(
-            f"base CAN ID must be in 0x001..0x{can_telemetry_schema.MAX_BASE_CAN_ID:03X}"
-        )
-    if not 1 <= args.tick_divisor <= 0xFF:
-        raise SystemExit("tick divisor must be in 1..255")
     if not math.isfinite(args.replay_speed) or args.replay_speed <= 0:
         raise SystemExit("replay speed must be positive")
     if args.pcan_driver_check:
@@ -363,10 +357,8 @@ def parse_cli(
     return LaunchDashboard(
         channel=args.channel,
         bitrate=args.bitrate,
-        can_id=args.can_id,
-        schema=args.schema,
-        watch_catalog=args.watch_catalog,
-        tick_divisor=args.tick_divisor,
+        transport=str(args.transport or "python-can").strip().lower(),
+        protocol=str(args.protocol or "").strip().lower(),
         listen_only=args.listen_only,
         reset_channel=args.reset_channel,
         demo=demo,
@@ -381,29 +373,35 @@ def parse_cli(
         record=args.record,
         expect_qpa=args.expect_qpa,
         plugin_dirs=tuple(args.plugin_dir or ()),
-        disabled_plugins=tuple(
-            str(pid).strip().lower() for pid in (args.disable_plugin or ()) if str(pid).strip()
+        enabled_plugins=tuple(
+            str(pid).strip().lower()
+            for pid in (args.enable_plugin or ())
+            if str(pid).strip()
         ),
-        vq_data_pack=args.vq_data_pack,
+        disabled_plugins=tuple(
+            str(pid).strip().lower()
+            for pid in (args.disable_plugin or ())
+            if str(pid).strip()
+        ),
     )
 
 
 def evaluate_smoke_result(*, unhandled_failed: bool, completed_groups: int) -> int:
     if unhandled_failed:
-        raise SystemExit("dashboard smoke test reported an unhandled exception")
+        raise SystemExit("workbench smoke test reported an unhandled exception")
     if completed_groups == 0:
-        raise SystemExit("dashboard smoke test received no complete groups")
+        raise SystemExit("workbench smoke test received no complete snapshots")
     return 0
 
 
 def format_recovery_message(recovered: RecoverySummary) -> str:
     detail = (
-        f"{recovered.excluded_bytes} damaged trailing bytes excluded"
+        f"{recovered.discarded_bytes} damaged trailing bytes excluded"
         if recovered.tail_error is not None
         else "capture completeness is unknown"
     )
     return (
-        f"Recovered prefix: {recovered.validation.data_records} valid records to {recovered.output}; "
+        f"Recovered prefix: {recovered.data_records} valid records to {recovered.output}; "
         f"{detail}; source retained at {recovered.source}"
     )
 
@@ -445,7 +443,7 @@ def run_plan(
 
 
 def _default_launch(plan: LaunchDashboard) -> int:
-    from tools.can_dashboard.qt_ui.launch import launch_qt
+    from nulz.qt_ui.launch import launch_qt
 
     return launch_qt(plan)
 

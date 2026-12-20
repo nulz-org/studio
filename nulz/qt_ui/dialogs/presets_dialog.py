@@ -21,9 +21,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard import presets as dashboard_presets
-from tools.can_dashboard.extensions import WidgetRegistry
-from tools.can_dashboard.workspace import SessionPreset, Workspace
+from nulz import presets as dashboard_presets
+from nulz.extensions import WidgetRegistry
+from nulz.workspace import SessionPreset, Workspace
 
 
 class PresetsDialog(QDialog):
@@ -303,7 +303,7 @@ class PresetsDialog(QDialog):
 
     def _export_json(self) -> None:
         start_dir = self._get_dir("session") if self._get_dir is not None else ""
-        initial = str(Path(start_dir) / "VQ-session.json") if start_dir else "VQ-session.json"
+        initial = str(Path(start_dir) / "nulz-session.json") if start_dir else "nulz-session.json"
         chosen, _ = QFileDialog.getSaveFileName(
             self, "Export Session JSON", initial, "JSON files (*.json)"
         )

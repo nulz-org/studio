@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.mcp.bridge import (
+from nulz.mcp.bridge import (
     CanTxApprovalDecision,
     CanTxConfirmationRequest,
 )

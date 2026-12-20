@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from tools.can_dashboard.transport.base import (
+from nulz.transport.base import (
     DiscoveredDevice,
     ExternalChannelDef,
     ExternalSensorSample,
@@ -15,7 +15,7 @@ from tools.can_dashboard.transport.base import (
     TransportProvider,
     TransportRegistry,
 )
-from tools.can_dashboard.transport.external_sensors import (
+from nulz.transport.external_sensors import (
     AEM_XSERIES_DEFAULT_CAN_ID,
     DEFAULT_STOICH_AFR,
     DEFAULT_UDP_SENSOR_HOST,
@@ -31,7 +31,7 @@ from tools.can_dashboard.transport.external_sensors import (
     create_external_parser,
     sanitize_external_key,
 )
-from tools.can_dashboard.transport.isotp import (
+from nulz.transport.isotp import (
     DEFAULT_ISOTP_MAX_PAYLOAD,
     DEFAULT_ISOTP_N_BS_TIMEOUT,
     DEFAULT_ISOTP_N_CR_TIMEOUT,
@@ -58,7 +58,7 @@ from tools.can_dashboard.transport.isotp import (
     parse_st_min,
     segment_payload,
 )
-from tools.can_dashboard.transport.j2534 import (
+from nulz.transport.j2534 import (
     J2534_CAN_29BIT_ID,
     J2534_ERR_BUFFER_EMPTY,
     J2534_ERR_DEVICE_NOT_CONNECTED,
@@ -88,14 +88,14 @@ from tools.can_dashboard.transport.j2534 import (
     discover_j2534_devices,
     read_pe_bitness,
 )
-from tools.can_dashboard.transport.python_can import (
+from nulz.transport.python_can import (
     SUPPORTED_PYTHON_CAN_INTERFACES,
     PythonCanConnection,
     PythonCanTransport,
     is_transient_pcan_error,
     reset_pcan_channel,
 )
-from tools.can_dashboard.transport.serial_kline import (
+from nulz.transport.serial_kline import (
     DEFAULT_KLINE_BAUDRATE,
     SerialKlineConnection,
     SerialKlineTransport,

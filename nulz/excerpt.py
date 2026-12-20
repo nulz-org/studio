@@ -28,7 +28,7 @@ region and one origin cut both files of such a pair consistently.
 
 The command line cuts one or more files with the region start as the origin:
 
-    python -m tools.can_dashboard.excerpt drive.mlg drive.trc 1:20 2:05.5
+    python -m nulz.excerpt drive.mlg drive.trc 1:20 2:05.5
 """
 
 from __future__ import annotations
@@ -46,13 +46,12 @@ import struct
 import sys
 import tempfile
 
-from tools.can_dashboard import channels as dashboard_channels
-from tools.can_dashboard import csv_log
-from tools.can_dashboard import events as dashboard_events
-from tools.can_dashboard import virtuals as dashboard_virtuals
-from tools.can_dashboard.replay import ReplayError
-from tools.can_dashboard.formats import mlvlg, trc as peak_trc_audit
-from tools.logs import can_telemetry
+from nulz import channels as dashboard_channels
+from nulz import csv_log
+from nulz import events as dashboard_events
+from nulz import virtuals as dashboard_virtuals
+from nulz.replay import ReplayError, parse_candump_line
+from nulz.formats import mlvlg, trc as peak_trc_audit
 
 
 OLE_AUTOMATION_EPOCH = datetime(1899, 12, 30)
@@ -257,7 +256,7 @@ def _write_candump(timeline, start, stop, stream, origin=None):
     first_kept = last_kept = None
     with timeline.path.open("r", encoding="utf-8", newline="") as source:
         for line in source:
-            parsed = can_telemetry.parse_candump_line(line)
+            parsed = parse_candump_line(line)
             if parsed is None:
                 continue
             timestamp = parsed[2]
@@ -379,32 +378,28 @@ def _write_csv(
     origin=None,
     *,
     virtuals=(),
-    schema_path=None,
+    catalog=None,
     output_suffix: str = ".csv",
 ):
-    effective_schema = (
-        can_telemetry.DEFAULT_SCHEMA if schema_path is None else Path(schema_path)
-    )
+    del origin
     source_tl = timeline
     series = getattr(source_tl, "series", None)
     if series is None:
-        from tools.can_dashboard import replay as dashboard_replay
+        from nulz import replay as dashboard_replay
 
         loaded = dashboard_replay.load_timeline(
             source_tl.path,
-            getattr(source_tl, "can_id", 0x6F0),
-            schema_path=effective_schema,
+            catalog=catalog,
         )
         source_tl = loaded
         series = loaded.series
     if series is None or not len(series):
         return 0, 0.0, 0.0, source_tl
 
-    schema = can_telemetry.load_schema(effective_schema)
-    watch_session = getattr(source_tl, "watch_session", None)
-    base_catalog = dashboard_channels.ChannelCatalog.from_schema(
-        schema,
-        watch_session=watch_session,
+    base_catalog = (
+        catalog
+        if catalog is not None
+        else dashboard_channels.ChannelCatalog.default()
     )
     extra_defs = getattr(source_tl, "channel_defs", ())
     if extra_defs:
@@ -417,7 +412,7 @@ def _write_csv(
         if base_catalog is not None and virtuals
         else None
     )
-    catalog = engine.catalog if engine is not None else base_catalog
+    eff_catalog = engine.catalog if engine is not None else base_catalog
 
     base_keys = list(series.channel_keys)
     virtual_keys = [
@@ -438,7 +433,7 @@ def _write_csv(
     used_names = {"time_s"}
     digits_by_key: dict[str, int] = {}
     for key in all_keys:
-        spec = catalog.get(key) if catalog is not None else None
+        spec = eff_catalog.get(key) if eff_catalog is not None else None
         digits_by_key[key] = spec.digits if spec is not None else 3
         label = spec.label if spec is not None else key
         if spec is not None and spec.unit and source_is_csv:
@@ -547,7 +542,7 @@ def save_excerpt(
     origin=None,
     *,
     virtuals=(),
-    schema_path=None,
+    catalog=None,
 ):
     """Write the records of the replay time region start..stop to output.
 
@@ -599,7 +594,7 @@ def save_excerpt(
                     stream,
                     origin,
                     virtuals=virtuals,
-                    schema_path=schema_path,
+                    catalog=catalog,
                     output_suffix=output.suffix.lower(),
                 )
             elif timeline.kind == "MLG":
@@ -663,7 +658,7 @@ def parse_time(text):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        prog="python -m tools.can_dashboard.excerpt",
+        prog="python -m nulz.excerpt",
         description="Cut the replay time region START..STOP out of TRC, MLG, "
         "or candump files. TRC and MLG time drops by START, so the TRC and MLG "
         "of one dashboard recording stay paired.",

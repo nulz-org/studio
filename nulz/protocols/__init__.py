@@ -1,8 +1,8 @@
-"""Standard diagnostic and logging protocols (OBD-II, UDS / Nissan NCS, SSM + logger.xml)."""
+"""Standard diagnostic and logging protocols (OBD-II, UDS, SSM + logger.xml)."""
 
 from __future__ import annotations
 
-from tools.can_dashboard.protocols.base import (
+from nulz.protocols.base import (
     ConversionSpec,
     DtcEntry,
     EcuInfo,
@@ -20,7 +20,7 @@ from tools.can_dashboard.protocols.base import (
     decode_j2012_dtc,
     decode_uds_dtc,
 )
-from tools.can_dashboard.protocols.logger_xml import (
+from nulz.protocols.logger_xml import (
     LoggerConversionDef,
     LoggerDtcDef,
     LoggerEcuAddressDef,
@@ -33,7 +33,7 @@ from tools.can_dashboard.protocols.logger_xml import (
     load_logger_xml,
     parse_logger_xml_bytes,
 )
-from tools.can_dashboard.protocols.obd2 import (
+from nulz.protocols.obd2 import (
     OBD2_FUNCTIONAL_TX_ID,
     OBD2_MODE01_PIDS,
     OBD2_PHYSICAL_RX_ID,
@@ -45,7 +45,7 @@ from tools.can_dashboard.protocols.obd2 import (
     parse_obd2_dtc_response,
     parse_supported_pid_bitmap,
 )
-from tools.can_dashboard.protocols.ssm import (
+from nulz.protocols.ssm import (
     SSM_CAN_RX_ID,
     SSM_CAN_TX_ID,
     SSM_CMD_ECU_INIT,
@@ -62,22 +62,14 @@ from tools.can_dashboard.protocols.ssm import (
     encode_ssm_kline_packet,
     parse_ssm_init_payload,
 )
-from tools.can_dashboard.protocols.uds import (
-    NISSAN_DYNAMIC_LID,
-    NISSAN_DYNAMIC_LID_MAX_BYTES,
-    NISSAN_NCS_SESSION_DEFAULT,
-    NISSAN_NCS_SESSION_EXTENDED,
-    NISSAN_NCS_STANDARD_DIDS,
-    NISSAN_WORK_SUPPORT_APPLY,
-    NISSAN_WORK_SUPPORT_FINISH,
-    NISSAN_WORK_SUPPORT_STORE,
-    NissanNcsProtocol,
+from nulz.protocols.uds import (
     UDS_DDDI_DEFAULT_ID,
     UDS_DEFAULT_RX_ID,
     UDS_DEFAULT_TX_ID,
     UDS_SESSION_DEFAULT,
     UDS_SESSION_EXTENDED,
     UDS_SESSION_PROGRAMMING,
+    UDS_STANDARD_INFO_DIDS,
     UdsDidSpec,
     UdsProtocol,
     UdsSession,
@@ -85,12 +77,10 @@ from tools.can_dashboard.protocols.uds import (
 
 
 def default_protocol_registry() -> ProtocolRegistry:
-    """Return a ProtocolRegistry pre-populated with all built-in protocols."""
+    """Return a ProtocolRegistry pre-populated with built-in standard protocols."""
     reg = ProtocolRegistry()
     reg.register(Obd2Protocol())
     reg.register(UdsProtocol())
-    reg.register(NissanNcsProtocol())
-    reg.register(SsmProtocol())
     return reg
 
 
@@ -106,17 +96,8 @@ __all__ = [
     "LoggerParamDef",
     "LoggerSwitchDef",
     "LoggerXmlDefinition",
-    "NISSAN_DYNAMIC_LID",
-    "NISSAN_DYNAMIC_LID_MAX_BYTES",
-    "NISSAN_NCS_SESSION_DEFAULT",
-    "NISSAN_NCS_SESSION_EXTENDED",
-    "NISSAN_NCS_STANDARD_DIDS",
-    "NISSAN_WORK_SUPPORT_APPLY",
-    "NISSAN_WORK_SUPPORT_FINISH",
-    "NISSAN_WORK_SUPPORT_STORE",
     "NRC_RESPONSE_PENDING",
     "NegativeResponseError",
-    "NissanNcsProtocol",
     "OBD2_FUNCTIONAL_TX_ID",
     "OBD2_MODE01_PIDS",
     "OBD2_PHYSICAL_RX_ID",
@@ -151,6 +132,7 @@ __all__ = [
     "UDS_SESSION_DEFAULT",
     "UDS_SESSION_EXTENDED",
     "UDS_SESSION_PROGRAMMING",
+    "UDS_STANDARD_INFO_DIDS",
     "UdsDidSpec",
     "UdsProtocol",
     "UdsSession",

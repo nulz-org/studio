@@ -11,9 +11,9 @@ import threading
 import time
 from typing import Any, Callable, Sequence
 
-from tools.can_dashboard import MCP_DASHBOARD_SERVER_NAME
-from tools.can_dashboard.agent.acp_engine import create_engine
-from tools.can_dashboard.agent.engine import (
+from nulz import MCP_DASHBOARD_SERVER_NAME
+from nulz.agent.acp_engine import create_engine
+from nulz.agent.engine import (
     AgentEngine,
     CompactionResult,
     EngineConfig,
@@ -25,13 +25,13 @@ from tools.can_dashboard.agent.engine import (
     ToolPermissionDecision,
     ToolPermissionRequest,
 )
-from tools.can_dashboard.agent.selfcheck import SelfCheckReport, run_selfcheck
-from tools.can_dashboard.agent.session_store import SessionStore
-from tools.can_dashboard.agent.system_prompt import (
+from nulz.agent.selfcheck import SelfCheckReport, run_selfcheck
+from nulz.agent.session_store import SessionStore
+from nulz.agent.system_prompt import (
     build_dynamic_context_snapshot,
     build_system_prompt,
 )
-from tools.can_dashboard.agent.types import (
+from nulz.agent.types import (
     AgentEvent,
     AgentTurnStatus,
     ChatMessage,
@@ -46,9 +46,9 @@ from tools.can_dashboard.agent.types import (
     UiAttachment,
     new_agent_id,
 )
-from tools.can_dashboard.mcp.grants import ConnectionGrant, ToolActivity
-from tools.can_dashboard.mcp.server import DashboardMcpServer
-from tools.can_dashboard.mcp.tools_chat import ChatToolsBroker, register_chat_tools
+from nulz.mcp.grants import ConnectionGrant, ToolActivity
+from nulz.mcp.server import DashboardMcpServer
+from nulz.mcp.tools_chat import ChatToolsBroker, register_chat_tools
 
 EventListener = Callable[[AgentEvent], None]
 EngineFactory = Callable[[str], AgentEngine]
@@ -571,8 +571,8 @@ class ChatAgent:
                         "reflects an introductory check such as available MCP servers, ping, or "
                         "connection check, or an earlier subtopic and the user moved on to a "
                         "concrete main task), return ONLY a concise 2-5 word noun-phrase topic "
-                        "title in the user's language (like 'Настройка карты 1', 'Детонация на "
-                        "высоких оборотах', or 'Виртуальный канал STFT'). Do NOT copy imperative "
+                        "title in the user's language (like 'Fuel map review', 'High-RPM knock "
+                        "analysis', or 'STFT virtual channel'). Do NOT copy imperative "
                         "prompt phrasing, quotes, markdown, or a trailing period.\n\n"
                         + "\n".join(excerpt_lines)
                     )
@@ -580,12 +580,12 @@ class ChatAgent:
                     title_prompt = (
                         "Generate a concise 2-5 word noun-phrase topic title summarizing the MAIN "
                         "engineering goal of this conversation in the user's language. Ignore "
-                        "initial warm-up/capability checks (like 'ping' or 'Какие mcp доступны?') "
-                        "if later messages establish a concrete task. Use a crisp topic name like "
-                        "'Настройка карты 1', 'Виртуальный канал STFT', or 'Проверка UDS-запроса' "
-                        "(do NOT copy the user's imperative prompt phrasing like 'Настрой мне...' "
-                        "or 'Создай...'). Return ONLY the plain title text with no quotes, "
-                        "no markdown, and no trailing period.\n\n"
+                        "initial warm-up/capability checks (like 'ping' or 'which MCP servers are "
+                        "available?') if later messages establish a concrete task. Use a crisp "
+                        "topic name like 'Fuel map review', 'STFT virtual channel', or 'UDS "
+                        "request check' (do NOT copy the user's imperative prompt phrasing like "
+                        "'Tune my...' or 'Create...'). Return ONLY the plain title text with no "
+                        "quotes, no markdown, and no trailing period.\n\n"
                         + "\n".join(excerpt_lines)
                     )
                 temp_engine = self._engine_factory(cfg.engine)
@@ -872,22 +872,13 @@ class ChatAgent:
                 read_only=read_only,
             )
         ]
-        agent_cfg = self.bridge.controller().settings.agent
-        avail = set(self.server.available_extra_servers())
-        if agent_cfg.expose_vq_kb and "vq_kb" in avail:
+        for server_name in self.server.available_extra_servers():
+            if not server_name or server_name == MCP_DASHBOARD_SERVER_NAME:
+                continue
             endpoints.append(
                 McpServerEndpoint(
-                    name="vq_kb",
-                    url=f"{base}/agent-mcp/vq_kb",
-                    bearer_token=token,
-                    read_only=True,
-                )
-            )
-        if agent_cfg.expose_vq_consult and "vq_consult" in avail:
-            endpoints.append(
-                McpServerEndpoint(
-                    name="vq_consult",
-                    url=f"{base}/agent-mcp/vq_consult",
+                    name=server_name,
+                    url=f"{base}/agent-mcp/{server_name}",
                     bearer_token=token,
                     read_only=True,
                 )

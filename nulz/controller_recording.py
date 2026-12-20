@@ -6,14 +6,14 @@ import math
 from pathlib import Path
 from typing import Callable
 
-from tools.can_dashboard import csv_log as dashboard_csv
-from tools.can_dashboard import events as dashboard_events
-from tools.can_dashboard.controller_types import RecordingPreflight
-from tools.can_dashboard.events import ChannelStats, EventRecord, SeriesWindow
-from tools.can_dashboard.inbox import Origin, WriterFailed, WriterSaved
-from tools.can_dashboard.model import FrameClock, FrameRecord
-from tools.can_dashboard.recording import build_bindings, capture_row_values
-from tools.can_dashboard.runtime import AsyncMlgWriter, MlgMarker, MlgRow
+from nulz import csv_log as dashboard_csv
+from nulz import events as dashboard_events
+from nulz.controller_types import RecordingPreflight
+from nulz.events import ChannelStats, EventRecord, SeriesWindow
+from nulz.inbox import Origin, WriterFailed, WriterSaved
+from nulz.model import FrameClock, FrameRecord, SnapshotRecord
+from nulz.recording import build_bindings, capture_row_values
+from nulz.runtime import AsyncMlgWriter, MlgMarker, MlgRow
 
 
 class _ControllerRecordingMixin:
@@ -98,11 +98,6 @@ class _ControllerRecordingMixin:
         if target.suffix.lower() in (".csv", ".tsv"):
             delim = "\t" if target.suffix.lower() == ".tsv" else ","
             return self.start_csv_recording(target, delimiter=delim, force=force)
-        if self.schema is None:
-            self._set_record_status(
-                "Recording error: MLG recording requires an active telemetry schema (use Record CSV Log)"
-            )
-            return False
         record_trc = self.settings.record_trc
         raw_output = target.with_suffix(".trc")
         if record_trc and (raw_output == target or raw_output.exists()):
@@ -116,19 +111,12 @@ class _ControllerRecordingMixin:
         started_mono = self.clock.monotonic()
         ext_channels = tuple(getattr(self, "_external_channel_defs", {}).values())
         proto_channels = tuple(getattr(self, "_protocol_channel_defs", {}).values())
-        cached_has_ext = bool(
-            self._mlg_bindings
-            and any(b.source_kind in ("external", "protocol") for b in self._mlg_bindings)
-        )
-        bindings = (
-            build_bindings(
-                self.schema,
-                watch_session=self.model.watch_session,
-                external_channels=ext_channels,
-                protocol_channels=proto_channels,
-            )
-            if (ext_channels or proto_channels or cached_has_ext or not self._mlg_bindings)
-            else self._mlg_bindings
+        base_cat = self.base_catalog()
+        base_channels = tuple(base_cat) if base_cat is not None else ()
+        bindings = build_bindings(
+            base_channels,
+            external_channels=ext_channels,
+            protocol_channels=proto_channels,
         )
         self._mlg_bindings = bindings
 
@@ -140,10 +128,8 @@ class _ControllerRecordingMixin:
             output=target,
             start_epoch=start_epoch,
             force=force,
-            schema_path=self.schema,
             bindings=bindings,
             port=mlg_port,
-            watch_session=self.model.watch_session,
             external_channels=ext_channels,
             protocol_channels=proto_channels,
             recorder_factory=self.recorder_factory,
@@ -298,7 +284,7 @@ class _ControllerRecordingMixin:
     def record_snapshot(self, item, now: float) -> None:
         if self.recorder is None or self.recording_clock is None:
             return
-        if item is None:
+        if item is None or isinstance(item, SnapshotRecord):
             if isinstance(self.recording_clock, FrameClock):
                 if not math.isfinite(now) or now < self.recording_clock.started:
                     return
@@ -589,7 +575,7 @@ class _ControllerRecordingMixin:
             self._notify_snapshot_listeners(numeric, sample_time, is_seek=False)
 
     def _display_unit_conversion(self, key: str):
-        from tools.can_dashboard import units as dashboard_units
+        from nulz import units as dashboard_units
 
         cat = getattr(self, "catalog", None)
         if cat is None:
@@ -714,7 +700,7 @@ class _ControllerRecordingMixin:
         max_points: int = 64,
     ):
         """Return world-time-anchored ``SparklineData`` windows for ``channel_keys``."""
-        from tools.can_dashboard.events import SparklineData
+        from nulz.events import SparklineData
 
         keys = tuple(channel_keys)
         if self.player is not None:

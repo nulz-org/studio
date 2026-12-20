@@ -6,7 +6,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from tools.can_dashboard.agent.types import ContextUsage, ModelCatalog
+from nulz.agent.types import ContextUsage, ModelCatalog
+from nulz.brand import MCP_DASHBOARD_SERVER_NAME
 
 
 class EngineError(RuntimeError):
@@ -161,15 +162,17 @@ def is_dashboard_mcp_tool(
     known_mcp_tools: frozenset[str] | tuple[str, ...] = (),
     mcp_server_names: frozenset[str] | tuple[str, ...] = (),
 ) -> bool:
-    """Return True if ``tool_name`` belongs to the local dashboard MCP servers."""
+    """Return True if ``tool_name`` belongs to the local workbench MCP servers."""
     lower = tool_name.strip().lower()
     if not lower:
         return False
-    if "vq_dashboard" in lower or "vq_kb" in lower or "vq_consult" in lower:
-        return True
+    all_servers: set[str] = {MCP_DASHBOARD_SERVER_NAME.strip().lower()}
     for srv in mcp_server_names:
         s = srv.strip().lower()
-        if s and (
+        if s:
+            all_servers.add(s)
+    for s in all_servers:
+        if (
             lower == s
             or lower.startswith(f"{s}/")
             or lower.startswith(f"{s}:")
@@ -213,7 +216,7 @@ def is_mcp_tool_name(
         return True
     import re as _re
 
-    # Match ACP MCP labels such as "engine-calibration-kb/ecal_bootstrap" or "memgraph/run_cypher_query".
+    # Match ACP MCP labels such as "server-name/tool_name".
     if _re.fullmatch(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*", lower):
         prefix = lower.split("/", 1)[0]
         if prefix not in {"usr", "bin", "etc", "tmp", "var", "opt", "home", "users", "tools", "defs", "patches"}:

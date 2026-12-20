@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.controller import DashboardController
+from nulz.controller import DashboardController
 
 ProtocolInfoContributor = Callable[[], tuple[Sequence[tuple[str, str]], str]]
 

@@ -7,14 +7,14 @@ import threading
 import time
 from typing import Any, Iterable, Mapping, Sequence
 
-from tools.can_dashboard.plugins.dbc_can.parser import (
+from nulz.plugins.dbc_can.parser import (
     DbcDatabase,
     DbcMessage,
     DbcSignal,
     load_dbc_file,
     parse_dbc_text,
 )
-from tools.can_dashboard.protocols.base import (
+from nulz.protocols.base import (
     ProtocolCapabilities,
     ProtocolError,
     ProtocolParameter,
@@ -22,7 +22,7 @@ from tools.can_dashboard.protocols.base import (
     ProtocolSample,
     ProtocolSession,
 )
-from tools.can_dashboard.transport.base import TransportConnection
+from nulz.transport.base import TransportConnection
 
 DBC_CAN_PROTOCOL_ID = "dbc-can"
 

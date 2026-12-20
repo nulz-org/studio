@@ -47,14 +47,14 @@ import urllib.request
 import zipfile
 import zlib
 
-from tools.can_dashboard import (
+from nulz import (
     BUNDLE_IDENTIFIER,
     GITHUB_REPO,
     PRODUCT_NAME,
     PRODUCT_SLUG,
     __version__,
 )
-from tools.can_dashboard import logfile as dashboard_log
+from nulz import logfile as dashboard_log
 
 
 LOG = dashboard_log.logger()
@@ -441,19 +441,19 @@ def resolve_update_repo(
 ) -> str:
     """Resolve the target GitHub ``owner/repo`` for release checks.
 
-    Packaged builds ignore ``VQ_UPDATE_REPO`` to prevent environment-variable
+    Packaged builds ignore ``NULZ_UPDATE_REPO`` to prevent environment-variable
     hijacking of the update feed; source checkouts may override via env.
     """
     if override is not None and override.strip():
         return validate_github_repo(override)
     is_pkg = is_packaged_app() if packaged is None else bool(packaged)
     if not is_pkg:
-        env_repo = os.environ.get("VQ_UPDATE_REPO", "").strip()
+        env_repo = os.environ.get("NULZ_UPDATE_REPO", "").strip()
         if env_repo:
             try:
                 return validate_github_repo(env_repo)
             except ValueError:
-                LOG.warning("ignoring invalid VQ_UPDATE_REPO=%r", env_repo)
+                LOG.warning("ignoring invalid NULZ_UPDATE_REPO=%r", env_repo)
     return validate_github_repo(GITHUB_REPO)
 
 

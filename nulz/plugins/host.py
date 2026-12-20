@@ -14,13 +14,13 @@ import stat
 import sys
 import tomllib
 from types import ModuleType
-from typing import Any, Callable, Iterable, Literal, Sequence
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 import zipfile
 import zipimport
 
-from tools.can_dashboard.brand import PLUGIN_ENTRYPOINT_GROUP
-from tools.can_dashboard.csv_log import LogFormatProvider, LogFormatRegistry
-from tools.can_dashboard.extensions import (
+from nulz.brand import PLUGIN_ENTRYPOINT_GROUP
+from nulz.csv_log import LogFormatProvider, LogFormatRegistry
+from nulz.extensions import (
     DockRegistry,
     DockSpec,
     MenuContribution,
@@ -36,20 +36,24 @@ from tools.can_dashboard.extensions import (
     default_dock_registry,
     default_widget_registry,
 )
-from tools.can_dashboard.plugins.api import (
+from nulz.plugins.api import (
     PLUGIN_API_VERSION,
     AxisBindingRegistry,
     AxisBindingRule,
+    CanFrameDecoderProvider,
+    CanFrameDecoderRegistry,
     ChecksumProvider,
     ChecksumRegistry,
     DiagnosticsExtensionProvider,
     DiagnosticsRegistry,
+    DynoPresetRegistry,
     EventRuleProvider,
     EventRuleRegistry,
     FlashProvider,
     FlashRegistry,
     LiveTuningProvider,
     LiveTuningRegistry,
+    LogParamAliasRegistry,
     McpExtensionProvider,
     McpExtensionRegistry,
     PluginManifest,
@@ -61,6 +65,7 @@ from tools.can_dashboard.plugins.api import (
     RomFormatRegistry,
     TransportProvider,
     TransportRegistry,
+    VehicleDynoProfile,
     is_api_compatible,
     parse_api_version,
     validate_plugin_id,
@@ -68,9 +73,28 @@ from tools.can_dashboard.plugins.api import (
 
 PluginState = Literal["loaded", "failed", "incompatible", "disabled"]
 
+CORE_PLUGIN_ID = "core.workbench"
+
 _MAX_MANIFEST_BYTES = 256 * 1024
 _MAX_ZIP_MEMBERS = 512
 _MAX_ZIP_TOTAL_BYTES = 32 * 1024 * 1024
+
+
+def _is_plugin_disabled(
+    manifest: PluginManifest,
+    *,
+    disabled_ids: frozenset[str],
+    enabled_ids: frozenset[str],
+) -> bool:
+    """Resolve effective enable/disable state for ``manifest``."""
+    pid = manifest.plugin_id
+    if pid == CORE_PLUGIN_ID:
+        return False
+    if pid in disabled_ids:
+        return True
+    if not manifest.default_enabled:
+        return pid not in enabled_ids
+    return False
 
 
 def _record_key(plugin_id: str) -> str:
@@ -271,6 +295,41 @@ class PluginContext:
             "live_tuning", pid, lambda: self._host.live_tuning_providers.unregister(pid)
         )
 
+    def register_can_decoder(self, provider: CanFrameDecoderProvider) -> None:
+        did = str(getattr(provider, "decoder_id", "") or "").strip().lower()
+        if not did:
+            raise ValueError("CanFrameDecoderProvider.decoder_id cannot be empty")
+        self._host.can_decoders.register(provider, replace=False)
+        self._own.track(
+            "can_decoder", did, lambda d=did: self._host.can_decoders.unregister(d)
+        )
+
+    def register_logparam_aliases(self, aliases: Mapping[str, str]) -> None:
+        if not isinstance(aliases, Mapping):
+            raise TypeError("aliases must be a Mapping[str, str]")
+        registered = self._host.logparam_aliases.register_many(aliases, replace=False)
+        for alias in registered:
+            self._own.track(
+                "logparam_alias",
+                alias,
+                lambda a=alias: self._host.logparam_aliases.unregister(a),
+            )
+
+    def register_dyno_preset(
+        self, preset_id: str, profile: VehicleDynoProfile
+    ) -> None:
+        pid = str(preset_id or "").strip().lower()
+        self._host.dyno_presets.register(pid, profile, replace=False)
+        self._own.track(
+            "dyno_preset", pid, lambda p=pid: self._host.dyno_presets.unregister(p)
+        )
+
+    def get_plugin_settings(self) -> dict[str, Any]:
+        return self._host.get_plugin_settings(self.plugin_id)
+
+    def set_plugin_settings(self, data: Mapping[str, Any]) -> None:
+        self._host.set_plugin_settings(self.plugin_id, data)
+
     def register_widget(self, spec: WidgetTypeSpec) -> None:
         self._host.widgets.register(spec, replace=False)
         self._own.track("widget", spec.type_id, lambda: self._host.widgets.unregister(spec.type_id))
@@ -366,6 +425,124 @@ class UiPluginContext:
             lambda: self._host.settings_sections.unregister(spec.section_id),
         )
 
+    def register_toolbar(
+        self,
+        toolbar_id: str,
+        title: str,
+        factory: Callable[[Any], None] | None = None,
+    ) -> Any:
+        tid = str(toolbar_id or "").strip()
+        if not tid:
+            raise ValueError("toolbar_id must be a non-empty string")
+        if factory is not None and not callable(factory):
+            raise TypeError("toolbar factory must be callable or None")
+        window = self.window
+        ensure_fn = getattr(window, "ensure_plugin_toolbar", None)
+        remove_fn = getattr(window, "remove_plugin_toolbar", None)
+
+        def _cleanup(t: str = tid, rem: Any = remove_fn) -> None:
+            if callable(rem):
+                rem(t)
+
+        self._own.track("toolbar", tid, _cleanup)
+        if not callable(ensure_fn):
+            return None
+        tb = ensure_fn(tid, str(title or tid))
+        if factory is not None:
+            factory(tb)
+        return tb
+
+    def register_status_bar_contributor(
+        self, contributor_id: str, fn: Callable[..., Any]
+    ) -> None:
+        cid = str(contributor_id or "").strip()
+        if not cid:
+            raise ValueError("contributor_id must be a non-empty string")
+        if not callable(fn):
+            raise TypeError("status bar contributor must be callable")
+        window = self.window
+        reg_fn = getattr(window, "register_status_bar_contributor", None)
+        unreg_fn = getattr(window, "unregister_status_bar_contributor", None)
+
+        def _cleanup(cb: Callable[..., Any] = fn, unreg: Any = unreg_fn) -> None:
+            if callable(unreg):
+                unreg(cb)
+
+        self._own.track("status_bar_contributor", cid, _cleanup)
+        if callable(reg_fn):
+            reg_fn(fn)
+
+    def register_protocol_info_contributor(
+        self, contributor_id: str, fn: Callable[..., Any]
+    ) -> None:
+        cid = str(contributor_id or "").strip()
+        if not cid:
+            raise ValueError("contributor_id must be a non-empty string")
+        if not callable(fn):
+            raise TypeError("protocol info contributor must be callable")
+        window = self.window
+        reg_fn = getattr(window, "register_protocol_info_contributor", None)
+        unreg_fn = getattr(window, "unregister_protocol_info_contributor", None)
+
+        def _cleanup(cb: Callable[..., Any] = fn, unreg: Any = unreg_fn) -> None:
+            if callable(unreg):
+                unreg(cb)
+
+        self._own.track("protocol_info_contributor", cid, _cleanup)
+        if callable(reg_fn):
+            reg_fn(fn)
+
+    def register_chrome_sync_listener(self, fn: Callable[..., Any]) -> None:
+        if not callable(fn):
+            raise TypeError("chrome sync listener must be callable")
+        window = self.window
+        reg_fn = getattr(window, "register_chrome_sync_listener", None)
+        unreg_fn = getattr(window, "unregister_chrome_sync_listener", None)
+
+        def _cleanup(cb: Callable[..., Any] = fn, unreg: Any = unreg_fn) -> None:
+            if callable(unreg):
+                unreg(cb)
+
+        self._own.track("_chrome_sync_listener", id(fn), _cleanup)
+        if callable(reg_fn):
+            reg_fn(fn)
+
+    def register_theme_listener(self, fn: Callable[..., Any]) -> None:
+        if not callable(fn):
+            raise TypeError("theme listener must be callable")
+        window = self.window
+        reg_fn = getattr(window, "register_theme_listener", None)
+        unreg_fn = getattr(window, "unregister_theme_listener", None)
+
+        def _cleanup(cb: Callable[..., Any] = fn, unreg: Any = unreg_fn) -> None:
+            if callable(unreg):
+                unreg(cb)
+
+        self._own.track("_theme_listener", id(fn), _cleanup)
+        if callable(reg_fn):
+            reg_fn(fn)
+
+    def register_menu_state_listener(self, fn: Callable[..., Any]) -> None:
+        if not callable(fn):
+            raise TypeError("menu state listener must be callable")
+        window = self.window
+        reg_fn = getattr(window, "register_menu_state_listener", None)
+        unreg_fn = getattr(window, "unregister_menu_state_listener", None)
+
+        def _cleanup(cb: Callable[..., Any] = fn, unreg: Any = unreg_fn) -> None:
+            if callable(unreg):
+                unreg(cb)
+
+        self._own.track("_menu_state_listener", id(fn), _cleanup)
+        if callable(reg_fn):
+            reg_fn(fn)
+
+    def get_plugin_settings(self) -> dict[str, Any]:
+        return self._host.get_plugin_settings(self.plugin_id)
+
+    def set_plugin_settings(self, data: Mapping[str, Any]) -> None:
+        self._host.set_plugin_settings(self.plugin_id, data)
+
     def add_cleanup(self, callback: Callable[[], None]) -> None:
         """Register an idempotent cleanup callback invoked when the plugin's UI rolls back or unloads."""
         if not callable(callback):
@@ -406,6 +583,16 @@ def _validate_manifest_toml(raw: dict[str, Any], *, source: str) -> tuple[Plugin
     _parse_entrypoint(entrypoint)
     caps_raw = table.get("capabilities", ())
     caps = tuple(str(c).strip() for c in caps_raw) if isinstance(caps_raw, list) else ()
+    default_enabled_raw = table.get("default_enabled", True)
+    if not isinstance(default_enabled_raw, bool):
+        raise ValueError(f"plugin {plugin_id!r}: default_enabled must be a boolean")
+    restart_raw = table.get("requires_restart_on_toggle", False)
+    if not isinstance(restart_raw, bool):
+        raise ValueError(
+            f"plugin {plugin_id!r}: requires_restart_on_toggle must be a boolean"
+        )
+    tags_raw = table.get("tags", ())
+    tags = tuple(str(t).strip() for t in tags_raw if str(t).strip()) if isinstance(tags_raw, list) else ()
     manifest = PluginManifest(
         plugin_id=plugin_id,
         name=name,
@@ -416,6 +603,10 @@ def _validate_manifest_toml(raw: dict[str, Any], *, source: str) -> tuple[Plugin
         capabilities=caps,
         builtin=False,
         source=source,
+        default_enabled=default_enabled_raw,
+        requires_restart_on_toggle=restart_raw,
+        homepage=str(table.get("homepage") or "").strip(),
+        tags=tags,
     )
     return manifest, entrypoint
 
@@ -491,7 +682,7 @@ def _read_zip_manifest_bytes(archive: zipfile.ZipFile) -> bytes:
 def _unique_mod_name(prefix: str, key: str) -> str:
     safe_prefix = re.sub(r"[^A-Za-z0-9_]", "_", prefix).strip("_")[:32] or "mod"
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
-    return f"_vq_plugin_{safe_prefix}_{digest}"
+    return f"_nulz_plugin_{safe_prefix}_{digest}"
 
 
 def _load_py_file(path: Path) -> Any:
@@ -684,12 +875,17 @@ class PluginHost:
         mcp_extensions: McpExtensionRegistry | None = None,
         flash_providers: FlashRegistry | None = None,
         live_tuning_providers: LiveTuningRegistry | None = None,
+        can_decoders: CanFrameDecoderRegistry | None = None,
+        logparam_aliases: LogParamAliasRegistry | None = None,
+        dyno_presets: DynoPresetRegistry | None = None,
         widgets: WidgetRegistry | None = None,
         docks: DockRegistry | None = None,
         menus: MenuRegistry | None = None,
         toolbar_items: ToolBarRegistry | None = None,
         status_pills: StatusPillRegistry | None = None,
         settings_sections: SettingsSectionRegistry | None = None,
+        plugin_settings_getter: Callable[[str], Mapping[str, Any]] | None = None,
+        plugin_settings_setter: Callable[[str, Mapping[str, Any]], None] | None = None,
     ) -> None:
         parse_api_version(api_version)
         self.api_version = api_version
@@ -716,6 +912,17 @@ class PluginHost:
             if live_tuning_providers is not None
             else LiveTuningRegistry()
         )
+        self.can_decoders = (
+            can_decoders if can_decoders is not None else CanFrameDecoderRegistry()
+        )
+        self.logparam_aliases = (
+            logparam_aliases
+            if logparam_aliases is not None
+            else LogParamAliasRegistry()
+        )
+        self.dyno_presets = (
+            dyno_presets if dyno_presets is not None else DynoPresetRegistry()
+        )
         self.widgets = widgets if widgets is not None else default_widget_registry()
         self.docks = docks if docks is not None else default_dock_registry()
         self.menus = menus if menus is not None else MenuRegistry()
@@ -731,6 +938,10 @@ class PluginHost:
             else SettingsSectionRegistry()
         )
 
+        self._plugin_settings: dict[str, dict[str, Any]] = {}
+        self._plugin_settings_getter = plugin_settings_getter
+        self._plugin_settings_setter = plugin_settings_setter
+
         self._builtins: list[tuple[Any, str]] = []
         self._processed_builtins: set[int] = set()
         self._builtin_slot_by_id: dict[str, int] = {}
@@ -743,6 +954,38 @@ class PluginHost:
         self._loaded_zip_paths: dict[str, set[str]] = {}
         self._core_ownership: dict[str, _ScopedOwnership] = {}
         self._ui_ownership: dict[str, _ScopedOwnership] = {}
+
+    def set_plugin_settings_store(
+        self,
+        getter: Callable[[str], Mapping[str, Any]] | None,
+        setter: Callable[[str, Mapping[str, Any]], None] | None,
+    ) -> None:
+        """Wire an external persistent per-plugin settings store (e.g. workbench Settings)."""
+        self._plugin_settings_getter = getter
+        self._plugin_settings_setter = setter
+
+    def get_plugin_settings(self, plugin_id: str) -> dict[str, Any]:
+        """Return a shallow copy of persisted settings for ``plugin_id``."""
+        pid = _record_key(plugin_id)
+        if not pid:
+            raise ValueError("plugin_id cannot be empty")
+        if callable(self._plugin_settings_getter):
+            raw = self._plugin_settings_getter(pid)
+            return dict(raw) if isinstance(raw, Mapping) else {}
+        return dict(self._plugin_settings.get(pid, {}))
+
+    def set_plugin_settings(self, plugin_id: str, data: Mapping[str, Any]) -> None:
+        """Persist settings mapping for ``plugin_id``."""
+        pid = _record_key(plugin_id)
+        if not pid:
+            raise ValueError("plugin_id cannot be empty")
+        if not isinstance(data, Mapping):
+            raise TypeError(f"plugin settings must be a Mapping, got {type(data).__name__}")
+        copied = dict(data)
+        if callable(self._plugin_settings_setter):
+            self._plugin_settings_setter(pid, copied)
+        else:
+            self._plugin_settings[pid] = copied
 
     def register_builtin(self, plugin_or_factory: Any, *, source: str = "builtin") -> None:
         """Queue a built-in plugin instance or factory to be loaded on ``load_core()``."""
@@ -861,6 +1104,7 @@ class PluginHost:
         fallback_id: str,
         pre_manifest: PluginManifest | None = None,
         disabled_ids: frozenset[str] = frozenset(),
+        enabled_ids: frozenset[str] = frozenset(),
         allow_same_source_idempotent: bool = True,
         origin: str | None = None,
         source_path: str = "",
@@ -896,7 +1140,9 @@ class PluginHost:
                     source=source,
                     source_path=source_path,
                 )
-            if pid in disabled_ids:
+            if _is_plugin_disabled(
+                pre_manifest, disabled_ids=disabled_ids, enabled_ids=enabled_ids
+            ):
                 rec = PluginRecord(
                     plugin_id=pid,
                     manifest=pre_manifest,
@@ -976,7 +1222,9 @@ class PluginHost:
                 source_path=source_path,
             )
 
-        if pid in disabled_ids:
+        if _is_plugin_disabled(
+            manifest, disabled_ids=disabled_ids, enabled_ids=enabled_ids
+        ):
             self._purge_unowned_caches(mod_prefix, zip_path)
             rec = PluginRecord(
                 plugin_id=pid,
@@ -1046,11 +1294,15 @@ class PluginHost:
         include_entry_points: bool = True,
         plugin_dirs: Sequence[Path | str] = (),
         disabled_ids: Iterable[str] = (),
+        enabled_ids: Iterable[str] = (),
         entry_point_group: str = PLUGIN_ENTRYPOINT_GROUP,
     ) -> tuple[PluginRecord, ...]:
         """Discover and load built-in and external core plugins (strictly toolkit-free)."""
         disabled = frozenset(
             str(pid).strip().lower() for pid in disabled_ids if str(pid).strip()
+        )
+        enabled = frozenset(
+            str(pid).strip().lower() for pid in enabled_ids if str(pid).strip()
         )
         results: list[PluginRecord] = []
 
@@ -1059,12 +1311,17 @@ class PluginHost:
             if idx in self._processed_builtins:
                 continue
             cached_manifest = self._builtin_manifest_cache.get(idx)
+            if cached_manifest is None:
+                direct_manifest = getattr(entry, "manifest", None)
+                if isinstance(direct_manifest, PluginManifest):
+                    cached_manifest = direct_manifest
             rec = self._load_one_core(
                 lambda e=entry: e,
                 source=source,
                 fallback_id=f"builtin-{idx}",
                 pre_manifest=cached_manifest,
                 disabled_ids=disabled,
+                enabled_ids=enabled,
                 allow_same_source_idempotent=False,
                 is_builtin=True,
             )
@@ -1089,6 +1346,7 @@ class PluginHost:
                         source=source,
                         fallback_id=f"ep:{ep.name}",
                         disabled_ids=disabled,
+                        enabled_ids=enabled,
                         origin=f"entrypoint:{ep.name}:{ep.value}",
                     )
                 )
@@ -1122,20 +1380,29 @@ class PluginHost:
                             source=f"file:{item.name}",
                             fallback_id=f"file:{item.stem}",
                             disabled_ids=disabled,
+                            enabled_ids=enabled,
                             origin=f"file:{resolved_str}",
                             source_path=resolved_str,
                             mod_prefix=py_mod,
                         )
                     )
                 elif item.is_dir():
-                    results.append(self._load_dir_plugin(item, disabled=disabled))
+                    results.append(
+                        self._load_dir_plugin(item, disabled=disabled, enabled=enabled)
+                    )
                 elif item.is_file() and item.suffix.lower() == ".zip":
-                    results.append(self._load_zip_plugin(item, disabled=disabled))
+                    results.append(
+                        self._load_zip_plugin(item, disabled=disabled, enabled=enabled)
+                    )
 
         return tuple(results)
 
     def _load_dir_plugin(
-        self, plugin_dir: Path, *, disabled: frozenset[str]
+        self,
+        plugin_dir: Path,
+        *,
+        disabled: frozenset[str],
+        enabled: frozenset[str] = frozenset(),
     ) -> PluginRecord:
         source = f"dir:{plugin_dir.name}"
         resolved_dir = str(plugin_dir.resolve())
@@ -1201,6 +1468,7 @@ class PluginHost:
                 fallback_id=manifest.plugin_id,
                 pre_manifest=manifest,
                 disabled_ids=disabled,
+                enabled_ids=enabled,
                 origin=f"dir:{resolved_dir}",
                 source_path=resolved_dir,
                 mod_prefix=dir_mod_prefix,
@@ -1238,6 +1506,7 @@ class PluginHost:
                 source=source,
                 fallback_id=f"dir:{plugin_dir.name}",
                 disabled_ids=disabled,
+                enabled_ids=enabled,
                 origin=f"dir:{resolved_dir}",
                 source_path=resolved_dir,
                 mod_prefix=pkg_mod_name,
@@ -1254,7 +1523,11 @@ class PluginHost:
         return rec
 
     def _load_zip_plugin(
-        self, zip_path: Path, *, disabled: frozenset[str]
+        self,
+        zip_path: Path,
+        *,
+        disabled: frozenset[str],
+        enabled: frozenset[str] = frozenset(),
     ) -> PluginRecord:
         source = f"zip:{zip_path.name}"
         resolved_zip = str(zip_path.resolve())
@@ -1299,6 +1572,7 @@ class PluginHost:
             fallback_id=manifest.plugin_id,
             pre_manifest=manifest,
             disabled_ids=disabled,
+            enabled_ids=enabled,
             origin=f"zip:{resolved_zip}",
             source_path=resolved_zip,
             mod_prefix=zip_mod_prefix,
@@ -1432,6 +1706,7 @@ class PluginHost:
 
 
 __all__ = [
+    "CORE_PLUGIN_ID",
     "PluginContext",
     "PluginHost",
     "PluginRecord",

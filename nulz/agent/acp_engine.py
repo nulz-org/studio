@@ -8,18 +8,18 @@ import threading
 import time
 from typing import Any
 
-from tools.can_dashboard import PRODUCT_SLUG, __version__
-from tools.can_dashboard.agent.cli_discovery import (
+from nulz import PRODUCT_SLUG, __version__
+from nulz.agent.cli_discovery import (
     build_cli_command,
     build_subprocess_env,
     resolve_engine_binary_info,
     spawn_cli_process,
 )
-from tools.can_dashboard.agent.cursor_context import (
+from nulz.agent.cursor_context import (
     find_cursor_store_db,
     read_cursor_context_usage,
 )
-from tools.can_dashboard.agent.engine import (
+from nulz.agent.engine import (
     AgentEngine,
     CompactionResult,
     EngineConfig,
@@ -33,9 +33,9 @@ from tools.can_dashboard.agent.engine import (
     looks_like_missing_thread,
     parse_tool_permission_request,
 )
-from tools.can_dashboard.agent.opencode_context import OpenCodeHttpHelper
-from tools.can_dashboard.agent.rpc import StdioJsonRpcClient
-from tools.can_dashboard.agent.types import (
+from nulz.agent.opencode_context import OpenCodeHttpHelper
+from nulz.agent.rpc import StdioJsonRpcClient
+from nulz.agent.types import (
     ContextUsage,
     ModelCatalog,
     ModelOption,
@@ -780,8 +780,8 @@ class AcpEngine:
 
 def create_engine(engine_name: str, **kwargs: Any) -> AgentEngine:
     """Instantiate one of the 6 local CLI engine adapters."""
-    from tools.can_dashboard.agent.claude_engine import ClaudeEngine
-    from tools.can_dashboard.agent.codex_engine import CodexEngine
+    from nulz.agent.claude_engine import ClaudeEngine
+    from nulz.agent.codex_engine import CodexEngine
 
     name = engine_name.strip().lower()
     if name == "codex":

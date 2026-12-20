@@ -7,18 +7,18 @@ import math
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from tools.can_dashboard import __version__
-from tools.can_dashboard.events import decimate_minmax, sidecar_path
-from tools.can_dashboard.mcp.bridge import WorkbenchBridge
-from tools.can_dashboard.mcp.errors import NotFoundError, ValidationError
-from tools.can_dashboard.mcp.protocol import READ_ONLY_ANNOTATIONS, ToolRegistry, ToolSpec
-from tools.can_dashboard.mcp.read_result import (
+from nulz import __version__
+from nulz.events import decimate_minmax, sidecar_path
+from nulz.mcp.bridge import WorkbenchBridge
+from nulz.mcp.errors import NotFoundError, ValidationError
+from nulz.mcp.protocol import READ_ONLY_ANNOTATIONS, ToolRegistry, ToolSpec
+from nulz.mcp.read_result import (
     ReadResults,
     extract_read_page,
     read_page_schema_properties,
 )
-from tools.can_dashboard.raw_bus import parse_hex_bytes, query_replay_raw_bus
-from tools.can_dashboard.rom.ops import compute_diff_summary, compute_view_matrix
+from nulz.raw_bus import parse_hex_bytes, query_replay_raw_bus
+from nulz.rom.ops import compute_diff_summary, compute_view_matrix
 
 _VALID_STATE_SECTIONS = frozenset({
     "summary",
@@ -121,17 +121,30 @@ def _connection_section(ctrl) -> dict[str, Any]:
     elif ctrl.demo_source:
         mode = "demo"
     elif ctrl.source_is_active():
-        mode = "pcan"
+        mode = "live"
+    host = getattr(ctrl, "plugin_host", None)
+    loaded_plugins = (
+        list(host.loaded_plugin_ids())
+        if host is not None and hasattr(host, "loaded_plugin_ids")
+        else []
+    )
+    active_protocols = (
+        list(ctrl.active_protocol_sessions())
+        if hasattr(ctrl, "active_protocol_sessions")
+        else []
+    )
+    model_can_id = getattr(ctrl.model, "can_id", None)
     return {
         "mode": mode,
         "source_state": ctrl.source_state,
         "source_detail": ctrl.source_detail,
+        "transport_provider": getattr(ctrl, "transport_provider", None),
+        "transport_interface": getattr(ctrl, "transport_interface", None),
+        "channel": getattr(ctrl, "pcan_channel", "") or None,
         "control_active": bool(ctrl.control_active),
         "control_status": ctrl.control_status,
-        "stream_command": ctrl.stream_command,
-        "autostart_enabled": bool(getattr(ctrl.model, "telemetry_autostart_enabled", False)),
-        "can_id": ctrl.model.can_id,
-        "can_id_hex": f"0x{ctrl.model.can_id:03X}",
+        "can_id": int(model_can_id) if model_can_id is not None else None,
+        "can_id_hex": f"0x{int(model_can_id):03X}" if model_can_id is not None else None,
         "bitrate": ctrl.bitrate,
         "protocol_version": getattr(ctrl.model, "protocol_version", None),
         "schema_crc16": (
@@ -139,7 +152,8 @@ def _connection_section(ctrl) -> dict[str, Any]:
             if getattr(ctrl.model, "schema_crc16", None) is not None
             else None
         ),
-        "tick_divisor": ctrl.tick_divisor,
+        "active_protocols": active_protocols,
+        "loaded_plugins": loaded_plugins,
     }
 
 
@@ -160,8 +174,15 @@ def _decoder_identities(model) -> tuple[Any, Any]:
 
 def _health_section(ctrl) -> dict[str, Any]:
     model = ctrl.model
+    decoder = getattr(model, "decoder", None)
     expected_id, received_id = _decoder_identities(model)
+    active_protocols = (
+        list(ctrl.active_protocol_sessions())
+        if hasattr(ctrl, "active_protocol_sessions")
+        else []
+    )
     return {
+        "neutral_model": decoder is None,
         "schema_verified": bool(getattr(model, "schema_verified", False)),
         "expected_identity": expected_id,
         "received_identity": received_id,
@@ -169,10 +190,7 @@ def _health_section(ctrl) -> dict[str, Any]:
         "source_drops": ctrl.source_drops,
         "stale_discards": ctrl.stale_discards,
         "error_frames": int(getattr(model, "error_frames", 0)),
-        "watch_state": ctrl.watch_metric("watch_status"),
-        "watch_generation": getattr(model, "watch_active_generation", None),
-        "watch_groups": getattr(model, "watch_active_groups", 0),
-        "cmd_status": model.value("cmd_status"),
+        "active_protocols": active_protocols,
     }
 
 
@@ -462,7 +480,6 @@ def register_read_tools(
                     rows.append(row)
                 return {
                     "count": len(rows),
-                    "watch_state": ctrl.watch_metric("watch_status"),
                     "groups": groups,
                     "channels": rows,
                 }
@@ -475,7 +492,7 @@ def register_read_tools(
         ToolSpec(
             name="list_channels",
             description=(
-                "List telemetry, stock CAN, dynamic page, and virtual (fx) channels with metadata "
+                "List telemetry, CAN, protocol, and virtual (fx) channels with metadata "
                 "and current values. Supports filtering and pagination."
             ),
             input_schema={
@@ -485,7 +502,7 @@ def register_read_tools(
                     "search": {"type": "string", "description": "Case-insensitive substring match."},
                     "only_active": {"type": "boolean", "description": "Return only channels with a current value."},
                     "include_virtual": {"type": "boolean", "description": "Include virtual (fx) channels (default true)."},
-                    "include_dynamic": {"type": "boolean", "description": "Include dynamic page channels (default true)."},
+                    "include_dynamic": {"type": "boolean", "description": "Include dynamic/plugin channels (default true)."},
                     "include_descriptions": {
                         "type": "boolean",
                         "description": "Include verbose channel descriptions (default: true when filtering by group/search, false for unfiltered listing).",
@@ -506,54 +523,67 @@ def register_read_tools(
         def _collect() -> dict[str, Any]:
             ctrl = bridge.controller()
             model = ctrl.model
+            decoder = getattr(model, "decoder", None)
             expected_id, received_id = _decoder_identities(model)
-            presets = [
-                {
-                    "id": p.get("id"),
-                    "label": p.get("label"),
-                    "slots": list(p.get("slots", ())),
-                    "divider": p.get("divider", 1),
-                }
-                for p in ctrl.watch_catalog_presets()
-            ]
-            session = model.watch_session
-            active_slots = (
-                [
-                    {
-                        "name": slot.name,
-                        "address": f"0x{slot.address:08X}",
-                        "width": slot.width,
-                        "signed": slot.signed,
-                    }
-                    for group in session.groups
-                    for slot in group
-                ]
-                if session is not None
+            host = getattr(ctrl, "plugin_host", None)
+            loaded_plugins = (
+                list(host.loaded_plugin_ids())
+                if host is not None and hasattr(host, "loaded_plugin_ids")
                 else []
             )
+            registered_protocols: list[str] = []
+            if host is not None and hasattr(host, "protocols"):
+                proto_reg = host.protocols
+                if hasattr(proto_reg, "providers"):
+                    registered_protocols = [
+                        str(getattr(p, "provider_id", getattr(p, "id", p)))
+                        for p in proto_reg.providers()
+                    ]
+                elif hasattr(proto_reg, "describe_providers"):
+                    registered_protocols = [
+                        str(d.get("provider_id", ""))
+                        for d in proto_reg.describe_providers()
+                        if isinstance(d, dict) and d.get("provider_id")
+                    ]
+            active_protocol_sessions = (
+                list(ctrl.active_protocol_sessions())
+                if hasattr(ctrl, "active_protocol_sessions")
+                else []
+            )
+            active_external_sensors = (
+                list(ctrl.active_external_sensors())
+                if hasattr(ctrl, "active_external_sensors")
+                else []
+            )
+            schema_path = getattr(ctrl, "schema", None)
+            model_can_id = getattr(model, "can_id", None)
             return {
-                "schema_path": str(ctrl.schema) if ctrl.schema is not None else None,
-                "protocol_version": expected_id[0] if isinstance(expected_id, list) and len(expected_id) >= 1 else None,
+                "neutral_model": decoder is None,
+                "schema_path": str(schema_path) if schema_path is not None else None,
+                "protocol_version": (
+                    expected_id[0]
+                    if isinstance(expected_id, list) and len(expected_id) >= 1
+                    else getattr(model, "protocol_version", None)
+                ),
                 "schema_crc16": (
                     f"0x{expected_id[1]:04X}"
                     if isinstance(expected_id, list) and len(expected_id) >= 2
-                    else None
+                    else (
+                        f"0x{model.schema_crc16:04X}"
+                        if getattr(model, "schema_crc16", None) is not None
+                        else None
+                    )
                 ),
-                "can_id": model.can_id,
-                "can_id_hex": f"0x{model.can_id:03X}",
-                "control_can_id": model.can_id + 0x0F,
-                "control_can_id_hex": f"0x{model.can_id + 0x0F:03X}",
+                "can_id": int(model_can_id) if model_can_id is not None else None,
+                "can_id_hex": f"0x{int(model_can_id):03X}" if model_can_id is not None else None,
                 "bitrate": ctrl.bitrate,
-                "tick_divisor": ctrl.tick_divisor,
                 "schema_verified": bool(getattr(model, "schema_verified", False)),
                 "expected_identity": expected_id,
                 "received_identity": received_id,
-                "watch_state": ctrl.watch_metric("watch_status"),
-                "watch_generation": getattr(model, "watch_active_generation", None),
-                "watch_groups": getattr(model, "watch_active_groups", 0),
-                "watch_active_slots": active_slots,
-                "watch_presets": presets,
-                "cmd_status": model.value("cmd_status"),
+                "active_protocol_sessions": active_protocol_sessions,
+                "active_external_sensors": active_external_sensors,
+                "registered_protocols": registered_protocols,
+                "loaded_plugins": loaded_plugins,
             }
 
         return bridge.invoke(_collect)
@@ -561,7 +591,7 @@ def register_read_tools(
     registry.register(
         ToolSpec(
             name="get_protocol_info",
-            description="Return active v3 wire schema, health identity, Dynamic Watch session state, and watch presets.",
+            description="Return active telemetry protocol metadata, loaded plugins, active protocol sessions, and wire identity.",
             input_schema={"type": "object", "properties": {}, "additionalProperties": False},
             handler=_get_protocol_info,
             read_only=True,
@@ -893,14 +923,14 @@ def register_read_tools(
     registry.register(
         ToolSpec(
             name="list_events",
-            description="List detected telemetry events (Knock, MAP, Launch Control) and manual markers.",
+            description="List detected telemetry events from registered event rules and manual markers.",
             input_schema={
                 "type": "object",
                 "properties": {
                     "kinds": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Optional filter (Manual, Knock, MAP, Launch Control).",
+                        "description": "Optional list of event kind names to filter (e.g. 'Manual' or plugin-defined event kinds).",
                     },
                     "t_start": {"type": "number"},
                     "t_end": {"type": "number"},
@@ -1108,7 +1138,7 @@ def register_read_tools(
             if session is None:
                 return {"loaded": False}
             info = _rom_summary(session)
-            from tools.can_dashboard.rom.checksums import ChecksumError
+            from nulz.rom.checksums import ChecksumError
 
             try:
                 cs_report = session.verify_checksums()
@@ -1383,7 +1413,7 @@ def register_read_tools(
                     elif mode == "stock":
                         view_matrix = session.read_table_matrix_cached(table_id, source="stock")
                     elif mode in ("compare", "delta_compare") and session.compare_session is not None:
-                        from tools.can_dashboard.rom.engine import match_compatible_scaling
+                        from nulz.rom.engine import match_compatible_scaling
 
                         matched = session.find_compare_table(table_id)
                         if matched is None:

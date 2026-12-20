@@ -1,7 +1,7 @@
 """Pluggable diagnostic and logging protocol abstraction layer.
 
-All standard diagnostic protocols (OBD-II SAE J1979, UDS ISO 14229-1 / Nissan
-NCS, Subaru SSM2 over CAN & K-Line) implement ``ProtocolProvider`` and
+All standard diagnostic protocols (OBD-II SAE J1979, UDS ISO 14229-1, and
+plugin-provided OEM protocols) implement ``ProtocolProvider`` and
 ``ProtocolSession`` on top of ``TransportConnection`` and the shared
 ``IsoTpChannel`` engine. This module is strictly toolkit-free.
 """
@@ -15,8 +15,8 @@ import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-from tools.can_dashboard.transport.base import TransportConnection, TransportError
-from tools.can_dashboard.transport.isotp import (
+from nulz.transport.base import TransportConnection, TransportError
+from nulz.transport.isotp import (
     IsoTpChannel,
     IsoTpConfig,
     IsoTpError,

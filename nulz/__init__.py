@@ -1,6 +1,6 @@
-"""Live VQ CAN telemetry dashboard."""
+"""nulz - universal multi-ECU telemetry, ROM calibration, flashing, and AI/MCP workbench."""
 
-from tools.can_dashboard.brand import (
+from nulz.brand import (
     BUNDLE_IDENTIFIER,
     GITHUB_REPO,
     MCP_DASHBOARD_SERVER_NAME,
@@ -11,7 +11,7 @@ from tools.can_dashboard.brand import (
     PRODUCT_SLUG,
 )
 
-__version__ = "14.22.1"
+__version__ = "1.0.0"
 
 __all__ = [
     "BUNDLE_IDENTIFIER",

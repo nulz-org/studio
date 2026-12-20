@@ -1,7 +1,7 @@
 """Pluggable ROM definition format provider protocol and registry.
 
 Allows the ROM editor and Definition Manager to load both project-native JSON
-packs (``vq-rom-defs.json`` / ``*.romdef.json``) and standard RomRaider ECU XML
+packs (``rom-defs.json`` / ``*.romdef.json``) and standard RomRaider ECU XML
 definitions (``*.xml``), as well as directories and ``.zip`` archives containing
 either or both formats.
 """
@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 import zipfile
 
-from tools.can_dashboard.rom.defs import (
+from nulz.rom.defs import (
     DEFAULT_PACK_NAME,
     SCHEMA_VERSION,
     RomDefinition,
@@ -39,10 +39,10 @@ class RomFormatProvider(Protocol):
 
 
 class NativeJsonProvider:
-    """Loads project-native JSON definition packs (``.json``, ``.zip``, directory)."""
+    """Loads nulz JSON definition packs (``.json``, ``.zip``, directory)."""
 
-    format_id: str = "vq-json"
-    display_name: str = "Native JSON Definition Pack"
+    format_id: str = "nulz-json"
+    display_name: str = "nulz JSON Definition Pack"
     extensions: tuple[str, ...] = (".json", ".zip")
 
     def can_load(self, path: Path) -> bool:
@@ -174,7 +174,7 @@ def default_format_registry() -> RomFormatRegistry:
     """Return the singleton registry with native JSON and RomRaider XML providers."""
     global _DEFAULT_REGISTRY
     if _DEFAULT_REGISTRY is None:
-        from tools.can_dashboard.rom.romraider_xml import RomRaiderXmlProvider
+        from nulz.rom.romraider_xml import RomRaiderXmlProvider
 
         _DEFAULT_REGISTRY = RomFormatRegistry(
             (NativeJsonProvider(), RomRaiderXmlProvider())

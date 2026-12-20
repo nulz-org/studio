@@ -11,7 +11,7 @@ import shutil
 import sys
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable, Mapping
 import uuid
 
 from PySide6.QtCore import QByteArray, QEvent, QObject, QPoint, QSize, Qt, QTimer, Signal
@@ -35,20 +35,20 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard import PLUGIN_DIR_NAME, PRODUCT_NAME, __version__
-from tools.can_dashboard import presets as dashboard_presets
-from tools.can_dashboard import settings as dashboard_settings
-from tools.can_dashboard.audio import AudioCuePlayer
-from tools.can_dashboard.channels import ChannelCatalog, assign_workspace_colors
-from tools.can_dashboard.cli import LaunchDashboard
-from tools.can_dashboard.controller import (
+from nulz import PLUGIN_DIR_NAME, PRODUCT_NAME, __version__
+from nulz import presets as dashboard_presets
+from nulz import settings as dashboard_settings
+from nulz.audio import AudioCuePlayer
+from nulz.channels import ChannelCatalog, assign_workspace_colors
+from nulz.cli import LaunchDashboard
+from nulz.controller import (
     DashboardController,
     PumpBudget,
     ViewSnapshot,
     default_recording_name,
     format_replay_time,
 )
-from tools.can_dashboard.extensions import (
+from nulz.extensions import (
     DockRegistry,
     MenuContribution,
     MenuRegistry,
@@ -56,12 +56,11 @@ from tools.can_dashboard.extensions import (
     default_dock_registry,
     default_widget_registry,
 )
-from tools.can_dashboard.qt_ui.chrome import FpsOverlay, ProtocolFooter, ToastStack
-from tools.can_dashboard.qt_ui.dialogs import (
+from nulz.qt_ui.chrome import FpsOverlay, ProtocolFooter, ToastStack
+from nulz.qt_ui.dialogs import (
     ColorPickerDialog,
     ColorsDialog,
     DtcManagerDialog,
-    DynamicPageDialog,
     EcuToolsDialog,
     EventsDialog,
     ExportLoopDialog,
@@ -72,26 +71,26 @@ from tools.can_dashboard.qt_ui.dialogs import (
     VirtualsDialog,
     WidgetEditorDialog,
 )
-from tools.can_dashboard.qt_ui.docks import ChannelCatalogDock, DockHost
-from tools.can_dashboard.qt_ui.card_base import (
+from nulz.qt_ui.docks import ChannelCatalogDock, DockHost
+from nulz.qt_ui.card_base import (
     QUICK_CLOSE_WIDGET_TYPES,
     WidgetCardBase,
 )
-from tools.can_dashboard.qt_ui.grid import (
+from nulz.qt_ui.grid import (
     WidgetFactoryRegistry,
     WidgetRenderContext,
     WorkspaceArea,
     WorkspaceTabBar,
 )
-from tools.can_dashboard.qt_ui.icons import render_app_icon, render_icon, render_pixmap
-from tools.can_dashboard.qt_ui.menubar import (
+from nulz.qt_ui.icons import render_app_icon, render_icon, render_pixmap
+from nulz.qt_ui.menubar import (
     build_menubar as _build_window_menubar,
     mount_menu_contribution as _mount_window_menu_contribution,
     sync_menu_states as _sync_window_menu_states,
 )
-from tools.can_dashboard.qt_ui.notifications import DesktopNotifier
-from tools.can_dashboard.qt_ui.replay_bar import ReplayTransportBar
-from tools.can_dashboard.qt_ui.theme import (
+from nulz.qt_ui.notifications import DesktopNotifier
+from nulz.qt_ui.replay_bar import ReplayTransportBar
+from nulz.qt_ui.theme import (
     DARK_THEME,
     MONO_CSS,
     ThemeTokens,
@@ -101,8 +100,8 @@ from tools.can_dashboard.qt_ui.theme import (
     scaled_px,
     theme_tokens,
 )
-from tools.can_dashboard.qt_ui.widgets import register_telemetry_widgets
-from tools.can_dashboard.updater import (
+from nulz.qt_ui.widgets import register_telemetry_widgets
+from nulz.updater import (
     InstallSafetyState,
     UpdateCheckResult,
     UpdateClient,
@@ -110,7 +109,7 @@ from tools.can_dashboard.updater import (
     should_run_background_check,
     versions_equal,
 )
-from tools.can_dashboard.workspace import (
+from nulz.workspace import (
     SessionPreset,
     TabSpec,
     WidgetSpec,
@@ -158,11 +157,10 @@ class DashboardMainWindow(QMainWindow):
         ensure_fusion_style()
         self.plan = plan
         self.closed = False
-        self._transport_provider: str = "python-can"
+        self._transport_provider: str = getattr(plan, "transport", "python-can") or "python-can"
         self._transport_interface: str = "pcan"
         self._bitrate: int = int(plan.bitrate)
         self._channel = plan.channel
-        self._can_id = plan.can_id
         self._ack = not plan.listen_only
         self._demo = plan.demo
         self._session_started_mono: float | None = None
@@ -187,6 +185,22 @@ class DashboardMainWindow(QMainWindow):
                 if pid != "core.workbench"
             )
         )
+        merged_enabled = tuple(
+            dict.fromkeys(
+                pid
+                for pid in (
+                    *getattr(preloaded_settings, "enabled_plugins", ()),
+                    *(
+                        str(x).strip().lower()
+                        for x in getattr(plan, "enabled_plugins", ())
+                        if str(x).strip()
+                    ),
+                )
+                if pid and pid not in merged_disabled
+            )
+        )
+        self._enabled_plugins_cache: tuple[str, ...] = merged_enabled
+        self._plugin_settings_fallback: dict[str, dict[str, Any]] = {}
         merged_plugin_dirs = tuple(
             dict.fromkeys(
                 Path(p).resolve()
@@ -202,37 +216,15 @@ class DashboardMainWindow(QMainWindow):
         if controller is None:
             eff_host = plugin_host
             if eff_host is None:
-                from tools.can_dashboard.plugins import create_plugin_host, load_data_pack
+                from nulz.plugins import create_plugin_host
 
-                disabled_set = set(merged_disabled)
-                vq_pack = (
-                    load_data_pack(plan.vq_data_pack)
-                    if getattr(plan, "vq_data_pack", None) is not None
-                    and "vq_hr" not in disabled_set
-                    else None
-                )
                 eff_host = create_plugin_host(
-                    include_vq_defaults=True,
-                    include_entry_points=False,
+                    include_entry_points=True,
                     plugin_dirs=merged_plugin_dirs,
                     disabled_ids=merged_disabled,
-                    vq_data_pack=vq_pack,
+                    enabled_ids=merged_enabled,
                 )
-            schema_arg = plan.schema
-            watch_arg = plan.watch_catalog
-            if getattr(plan, "vq_data_pack", None) is not None:
-                vq_pl = eff_host.get_plugin("vq_hr")
-                pack = getattr(vq_pl, "data_pack", None)
-                if pack is not None:
-                    if pack.has_telemetry_schema:
-                        schema_arg = pack.schema_path
-                    if pack.has_watch_catalog:
-                        watch_arg = pack.watch_catalog_path
             self.controller = DashboardController(
-                can_id=plan.can_id,
-                tick_divisor=plan.tick_divisor,
-                schema=schema_arg,
-                watch_catalog=watch_arg,
                 bitrate=plan.bitrate,
                 reset_channel=plan.reset_channel,
                 replay_speed=plan.replay_speed,
@@ -243,6 +235,10 @@ class DashboardMainWindow(QMainWindow):
         else:
             self.controller = controller
         self.plugin_host = self.controller.plugin_host
+        self.plugin_host.set_plugin_settings_store(
+            self._get_plugin_settings,
+            self._set_plugin_settings,
+        )
         self.widget_registry = (
             widget_registry if widget_registry is not None else self.plugin_host.widgets
         )
@@ -273,8 +269,6 @@ class DashboardMainWindow(QMainWindow):
         self._mounted_plugin_widget_factory_refs: dict[str, Any] = {}
         self._last_plugin_menu_sig: tuple | None = None
         self._channel_display_labels: dict[tuple[str, str], str] = {}
-        self.map_badge: QLabel | None = None
-        self.page_switch_btn: QToolButton | None = None
         self._workspace: Workspace = dashboard_settings.effective_workspace(
             self.controller.settings,
             preset_registry=self.plugin_host.presets,
@@ -311,8 +305,6 @@ class DashboardMainWindow(QMainWindow):
         self._cached_colors_key: tuple | None = None
         self._last_icon_sig: tuple | None = None
         self._last_src_badge_html: str = ""
-        self._last_map_badge_html: str = ""
-        self._last_page_btn_sig: tuple | None = None
         self._last_clock_text: tuple[str, str] = ("", "")
         self._last_dock_refresh_mono: float = 0.0
         self.audio = AudioCuePlayer(
@@ -413,7 +405,7 @@ class DashboardMainWindow(QMainWindow):
             return cached
         if self._demo or self.plan.smoke_test:
             return ch
-        from tools.can_dashboard.transport.python_can import resolve_channel_display_name
+        from nulz.transport.python_can import resolve_channel_display_name
 
         resolved = resolve_channel_display_name(iface, ch)
         self._channel_display_labels[key] = resolved
@@ -453,13 +445,6 @@ class DashboardMainWindow(QMainWindow):
             self.toggle_connect,
             shortcut="F5",
         )
-        self.act_stream = _mk(
-            "Start Stream",
-            "Stream",
-            "Start / Stop Stream (F6)",
-            self.toggle_stream,
-            shortcut="F6",
-        )
         self.act_record = _mk(
             "Start Recording",
             "Record",
@@ -484,7 +469,7 @@ class DashboardMainWindow(QMainWindow):
         self.act_flasher = _mk(
             "ECU Flasher...",
             "Flasher",
-            "ECU Flasher (Read / Write ROM & EEPROM)",
+            "ECU Flasher (Read / Write)...",
             self.open_flash_dialog,
         )
         self.act_settings = _mk(
@@ -501,7 +486,6 @@ class DashboardMainWindow(QMainWindow):
         self._plugin_toolbars: dict[str, QToolBar] = {}
         self._replay_bar_open: bool = False
         self._init_shared_actions()
-        self.act_stream.setVisible(False)
 
         # Native core QToolBar backed by shared QActions rendered as raised Fusion QToolButtons.
         self.top_bar = QToolBar("Main Toolbar", self)
@@ -513,7 +497,6 @@ class DashboardMainWindow(QMainWindow):
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.top_bar)
 
         self.connect_btn = self.add_toolbar_action_button(self.top_bar, self.act_connect)
-        self.stream_btn = None
         self.rec_btn = self.add_toolbar_action_button(self.top_bar, self.act_record)
         self.mark_btn = self.add_toolbar_action_button(self.top_bar, self.act_mark)
         self.replay_btn = self.add_toolbar_action_button(self.top_bar, self.act_replay)
@@ -656,7 +639,6 @@ class DashboardMainWindow(QMainWindow):
         self.channel_dock = ChannelCatalogDock(self)
         self.channel_dock.channel_add_requested.connect(self.add_channel_widget)
         self.channel_dock.virtuals_requested.connect(self.open_virtuals_dialog)
-        self.channel_dock.dynamic_page_requested.connect(self.open_dynamic_page_dialog)
         self.channel_dock.close_requested.connect(self._hide_channel_catalog)
         self.dock_host.register_dock_widget("channels", self.channel_dock, visible=False)
         main_layout.addWidget(self.dock_host, 1)
@@ -1089,11 +1071,6 @@ class DashboardMainWindow(QMainWindow):
             ):
                 widget = self._mounted_plugin_pills.pop(stale_id)
                 self._mounted_plugin_pill_factories.pop(stale_id, None)
-                if widget is self.map_badge:
-                    self.map_badge = None
-                if widget is self.page_switch_btn:
-                    self.page_switch_btn = None
-                    self.set_dynamic_watch_ui_available(False)
                 self._unmount_topbar_widget(widget)
         for pill in self.status_pill_registry.all():
             if pill.pill_id in self._mounted_plugin_pills or not callable(pill.factory):
@@ -1249,12 +1226,27 @@ class DashboardMainWindow(QMainWindow):
         if callback in self._protocol_info_contributors:
             self._protocol_info_contributors.remove(callback)
 
-    def set_dynamic_watch_ui_available(self, available: bool) -> None:
-        if hasattr(self, "channel_dock"):
-            self.channel_dock.set_dynamic_watch_available(available)
+    def _get_plugin_settings(self, plugin_id: str) -> dict[str, Any]:
+        store = getattr(self.controller.settings, "plugin_settings", None)
+        if isinstance(store, Mapping):
+            raw = store.get(plugin_id)
+            if isinstance(raw, Mapping):
+                return dict(raw)
+        fallback = self._plugin_settings_fallback.get(plugin_id)
+        return dict(fallback) if isinstance(fallback, Mapping) else {}
 
-    def open_dynamic_watch_quick_menu(self) -> None:
-        self._open_page_quick_menu()
+    def _set_plugin_settings(self, plugin_id: str, data: Mapping[str, Any]) -> None:
+        copied = dict(data)
+        self._plugin_settings_fallback[str(plugin_id)] = copied
+        if hasattr(self.controller.settings, "plugin_settings"):
+            cur_store = getattr(self.controller.settings, "plugin_settings", None)
+            updated = (
+                {str(k): dict(v) for k, v in cur_store.items() if isinstance(v, Mapping)}
+                if isinstance(cur_store, Mapping)
+                else {}
+            )
+            updated[str(plugin_id)] = copied
+            self.controller.store_settings(plugin_settings=updated)
 
     def register_shutdown_listener(self, callback: Callable[[], None]) -> None:
         if callback not in self._shutdown_listeners:
@@ -1364,8 +1356,6 @@ class DashboardMainWindow(QMainWindow):
         self.footer.set_theme(self._theme)
         self.fps_overlay.set_theme(self._theme)
         self._last_src_badge_html = ""
-        self._last_map_badge_html = ""
-        self._last_page_btn_sig = None
         self._last_widget_paint_sig = None
         self._refresh_top_icons(force=True)
         for listener in tuple(self._theme_listeners):
@@ -1434,10 +1424,9 @@ class DashboardMainWindow(QMainWindow):
         recording = self.controller.recorder is not None
         in_replay = self.controller.player is not None
         replay_open = bool(in_replay or self._replay_bar_open or self.controller.replay_loading is not None)
-        streaming = self.controller.stream_command == "stop" and connected
         conn_active = connected
         ch_open = self.dock_host.is_dock_visible("channels")
-        sig = (t.name, connected, recording, in_replay, replay_open, streaming, conn_active, ch_open)
+        sig = (t.name, connected, recording, in_replay, replay_open, conn_active, ch_open)
         if not force and sig == self._last_icon_sig:
             return
         self._last_icon_sig = sig
@@ -1448,11 +1437,6 @@ class DashboardMainWindow(QMainWindow):
             render_icon("plug" if connected else "plugOff", t.green if conn_active else t.soft, ico_s)
         )
         self.act_connect.setIconText("Disconnect" if connected else "Connect")
-
-        self.act_stream.setIcon(
-            render_icon("streamStop" if streaming else "streamPlay", t.green if streaming else t.soft, ico_s)
-        )
-        self.act_stream.setIconText("Stop" if streaming else "Stream")
 
         self.act_record.setIcon(render_icon("rec", t.red if recording else t.soft, ico_s))
         self.act_record.setIconText("Stop Rec" if recording else "Record")
@@ -1491,7 +1475,7 @@ class DashboardMainWindow(QMainWindow):
             div.setStyleSheet(f"background-color: {t.line}; border: none;")
 
     def _start_demo_checked(self) -> bool:
-        if self.controller.start_demo(self._can_id):
+        if self.controller.start_demo():
             return True
         self._demo = False
         self.toasts.push(self.controller.source_detail or "Demo source unavailable")
@@ -1499,7 +1483,7 @@ class DashboardMainWindow(QMainWindow):
 
     def _start_initial_source(self) -> None:
         if self.plan.replay is not None:
-            self.controller.start_replay(self.plan.replay, self._can_id)
+            self.controller.start_replay(self.plan.replay)
         elif self._demo:
             self._start_demo_checked()
         elif not self.plan.no_auto_connect and self.controller.settings.auto_connect:
@@ -1572,7 +1556,7 @@ class DashboardMainWindow(QMainWindow):
             view.completed_groups,
             self.controller.data_epoch,
             getattr(self.controller.history, "version", 0),
-            self.controller.model.watch_active_generation,
+            getattr(self.controller.model, "watch_active_generation", 0),
             self.controller.player.position if in_replay else None,
             self.controller.player.region() if in_replay else None,
             self._workspace.active_tab_id,
@@ -1641,14 +1625,11 @@ class DashboardMainWindow(QMainWindow):
         )
         flashing = bool(self._flashing_active)
         self.act_connect.setEnabled(not eff_in_replay and not flashing)
-        self.act_stream.setEnabled(not eff_in_replay and not flashing and eff_connected and self._ack)
         self.act_record.setEnabled(not eff_in_replay and not flashing and (eff_recording or eff_connected))
         self.act_mark.setEnabled(eff_recording and not eff_in_replay and not flashing)
         self.act_replay.setEnabled(not flashing)
         self.act_flasher.setEnabled(not flashing)
         self.act_settings.setEnabled(not flashing)
-        if getattr(self, "page_switch_btn", None) is not None:
-            self.page_switch_btn.setEnabled(not flashing)
 
     def _sync_chrome(self, view: ViewSnapshot, now: float) -> None:
         t = self._theme
@@ -1665,7 +1646,7 @@ class DashboardMainWindow(QMainWindow):
         )
         self.update_ecu_identity_label()
 
-        streaming = connected and self.controller.stream_command == "stop"
+        streaming = connected and getattr(self.controller, "stream_command", "") == "stop"
         if self._last_audio_connected is not None and connected != self._last_audio_connected:
             self.audio.play("connect" if connected else "disconnect")
         elif (
@@ -1842,7 +1823,6 @@ class DashboardMainWindow(QMainWindow):
         cat = self.controller.catalog
         cat_sig = (
             id(cat) if cat is not None else 0,
-            self.controller.model.watch_session,
             self.controller.settings.unit_system,
             tuple(sorted(self.controller.settings.channel_units.items())),
         )
@@ -2106,7 +2086,6 @@ class DashboardMainWindow(QMainWindow):
     def _start_live_transport(self) -> None:
         self.controller.start_pcan(
             self._channel,
-            self._can_id,
             listen_only=not self._ack,
             provider_id=self._transport_provider,
             interface=self._transport_interface,
@@ -2126,11 +2105,6 @@ class DashboardMainWindow(QMainWindow):
             self.controller.stop_source()
         else:
             self._start_live_transport()
-
-    def toggle_stream(self) -> None:
-        if self._flashing_active:
-            return
-        self.controller.toggle_stream()
 
     def set_interface_channel(self, channel: str) -> None:
         if self._flashing_active:
@@ -2333,17 +2307,17 @@ class DashboardMainWindow(QMainWindow):
             path = Path(chosen)
             self.remember_dialog_dir("replay", path)
             self._last_recording_path = path
-            self.controller.start_replay(path, self._can_id)
+            self.controller.start_replay(path)
 
     def open_last_recording(self) -> None:
         if self._flashing_active:
             return
         if self._last_recording_path is not None and self._last_recording_path.exists():
-            self.controller.start_replay(self._last_recording_path, self._can_id)
+            self.controller.start_replay(self._last_recording_path)
 
     def export_session_json(self) -> None:
         start_dir = self.dialog_dir("session")
-        initial = str(Path(start_dir) / "vq-session.json") if start_dir else "vq-session.json"
+        initial = str(Path(start_dir) / "nulz-session.json") if start_dir else "nulz-session.json"
         chosen, _ = QFileDialog.getSaveFileName(
             self,
             "Export Session Layout",
@@ -2554,7 +2528,7 @@ class DashboardMainWindow(QMainWindow):
 
     def toggle_widget_collapsed(self, widget_id: str) -> None:
         """Toggle a widget between collapsed header-only (h=1) and its restored height."""
-        from tools.can_dashboard.workspace import compute_resize_layout
+        from nulz.workspace import compute_resize_layout
 
         active = self._workspace.active_tab
         if active is None:
@@ -2810,7 +2784,7 @@ class DashboardMainWindow(QMainWindow):
         if default_preset is not None:
             ws = default_preset.workspace
         else:
-            from tools.can_dashboard.workspace import neutral_default_workspace
+            from nulz.workspace import neutral_default_workspace
 
             ws = neutral_default_workspace()
         for hook in self._default_workspace_hooks:
@@ -2997,7 +2971,7 @@ class DashboardMainWindow(QMainWindow):
         try:
             threading.Thread(
                 target=_worker,
-                name="vq-bg-update-check",
+                name="nulz-bg-update-check",
                 daemon=True,
             ).start()
         except Exception:
@@ -3281,10 +3255,8 @@ class DashboardMainWindow(QMainWindow):
             show_fps_overlay=self.controller.settings.show_fps_overlay,
             channel=self._channel,
             channel_label=self._format_channel_display(),
-            can_id=self._can_id,
             ack=self._ack,
             demo=self._demo,
-            autostart=bool(self.controller.model.telemetry_autostart_enabled),
             record_trc=self.controller.settings.record_trc,
             provider_id=self._transport_provider,
             interface=self._transport_interface,
@@ -3314,7 +3286,6 @@ class DashboardMainWindow(QMainWindow):
             self._transport_interface,
             self._channel,
             self._bitrate,
-            self._can_id,
             self._ack,
         )
         dlg_ref.append(dlg)
@@ -3377,7 +3348,6 @@ class DashboardMainWindow(QMainWindow):
                 self._transport_interface,
                 self._channel,
                 self._bitrate,
-                self._can_id,
                 self._ack,
             ) != prev_conn
             and self.controller.source_is_active()
@@ -3388,69 +3358,6 @@ class DashboardMainWindow(QMainWindow):
         self.toasts.push(
             f"Settings updated \u00b7 {res.theme.title()} {int(round(res.ui_scale * 100))}% \u00b7 {res.channel}"
         )
-
-    def _open_page_quick_menu(self) -> None:
-        if self._flashing_active:
-            return
-        menu = QMenu(self)
-        ctrl = self.controller
-        can_send = ctrl.player is None
-
-        clear_act = menu.addAction("OFF (Clear Dynamic Watch)")
-        clear_act.setEnabled(can_send)
-        clear_act.triggered.connect(self._quick_clear_watch)
-
-        presets = ctrl.watch_catalog_presets()
-        if presets:
-            menu.addSeparator()
-            for preset in presets:
-                pid = str(preset.get("id", ""))
-                label = str(preset.get("label") or pid)
-                params = preset.get("slots", ())
-                act = menu.addAction(f"{label} ({len(params)} slots)")
-                act.setEnabled(can_send)
-                act.triggered.connect(
-                    lambda _checked=False, preset_id=pid, lbl=label: self._quick_select_watch_preset(preset_id, lbl)
-                )
-
-        menu.addSeparator()
-        details_act = menu.addAction("Configure Dynamic Watch...")
-        details_act.triggered.connect(self.open_dynamic_page_dialog)
-
-        if self.page_switch_btn is not None:
-            pos = self.page_switch_btn.mapToGlobal(QPoint(0, self.page_switch_btn.height()))
-        else:
-            pos = self.mapToGlobal(QPoint(max(0, self.width() - 220), 32))
-        menu.exec(pos)
-
-    def _quick_clear_watch(self) -> None:
-        if self._flashing_active:
-            return
-        ok = self.controller.clear_watch()
-        if ok:
-            self.toasts.push("ECU Dynamic Watch -> OFF")
-            self._sync_workspace_ui()
-        else:
-            self.toasts.push(self.controller.control_status)
-
-    def _quick_select_watch_preset(self, preset_id: str, label: str) -> None:
-        if self._flashing_active:
-            return
-        ok = self.controller.send_watch_preset(preset_id)
-        if ok:
-            self.toasts.push(f"ECU Dynamic Watch -> {label}")
-            self._sync_workspace_ui()
-        else:
-            self.toasts.push(self.controller.control_status)
-
-    def open_dynamic_page_dialog(self) -> None:
-        if self._flashing_active:
-            return
-        dlg = DynamicPageDialog(self.controller, parent=self)
-        dlg.exec()
-        self._sync_workspace_ui()
-        if self.dock_host.is_dock_visible("channels"):
-            self.channel_dock.refresh_values(self.controller)
 
     def open_dtc_manager_dialog(self) -> None:
         if self._flashing_active:
@@ -3489,17 +3396,66 @@ class DashboardMainWindow(QMainWindow):
         )
         dlg.exec()
 
-    def _reload_plugins_live(self, disabled_ids: tuple[str, ...]) -> None:
+    def _store_plugin_toggle_state(
+        self,
+        disabled_ids: tuple[str, ...],
+        enabled_ids: tuple[str, ...] | None = None,
+    ) -> None:
+        norm_disabled = tuple(dict.fromkeys(str(x).strip().lower() for x in disabled_ids if str(x).strip()))
+        changes: dict[str, Any] = {"disabled_plugins": norm_disabled}
+        if enabled_ids is not None:
+            norm_enabled = tuple(
+                dict.fromkeys(
+                    str(x).strip().lower()
+                    for x in enabled_ids
+                    if str(x).strip() and str(x).strip().lower() not in norm_disabled
+                )
+            )
+            self._enabled_plugins_cache = norm_enabled
+            if hasattr(self.controller.settings, "enabled_plugins"):
+                changes["enabled_plugins"] = norm_enabled
+        self.controller.store_settings(**changes)
+
+    def _plugin_update_safety_check(self) -> list[str]:
+        safety = self.install_safety_state()
+        reasons: list[str] = []
+        if safety.flashing:
+            reasons.append("ECU flashing is in progress")
+        if safety.recording:
+            reasons.append("telemetry recording is active")
+        if safety.live_connected:
+            reasons.append("live CAN/diagnostic connection is active")
+        return reasons
+
+    def _reload_plugins_live(
+        self,
+        disabled_ids: tuple[str, ...],
+        enabled_ids: tuple[str, ...] | None = None,
+    ) -> None:
         cli_disabled = tuple(
             str(x).strip().lower()
             for x in getattr(self.plan, "disabled_plugins", ())
             if str(x).strip()
         )
         effective_disabled = tuple(dict.fromkeys((*disabled_ids, *cli_disabled)))
+        base_enabled = (
+            enabled_ids
+            if enabled_ids is not None
+            else getattr(self.controller.settings, "enabled_plugins", self._enabled_plugins_cache)
+        )
+        effective_enabled = tuple(
+            dict.fromkeys(
+                str(x).strip().lower()
+                for x in base_enabled
+                if str(x).strip() and str(x).strip().lower() not in effective_disabled
+            )
+        )
+        self._enabled_plugins_cache = effective_enabled
         self.plugin_host.load_core(
-            include_entry_points=False,
+            include_entry_points=True,
             plugin_dirs=self._plugin_dirs,
             disabled_ids=effective_disabled,
+            enabled_ids=effective_enabled,
         )
         self.plugin_host.load_ui(self)
         self.mount_plugin_ui_contributions()
@@ -3599,7 +3555,7 @@ class DashboardMainWindow(QMainWindow):
         if self._flashing_active:
             return
 
-        from tools.can_dashboard.qt_ui.dialogs.flash_dialog import FlashDialog
+        from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
 
         rom_plugin = getattr(self, "rom_plugin", None)
         rom_session = getattr(rom_plugin, "session", None)
@@ -3679,18 +3635,21 @@ class DashboardMainWindow(QMainWindow):
     def open_plugins_dialog(self) -> None:
         if self._flashing_active:
             return
-        from tools.can_dashboard.qt_ui.dialogs.plugins_dialog import PluginManagerDialog
+        from nulz.qt_ui.dialogs.plugins_dialog import PluginManagerDialog
 
         dlg = PluginManagerDialog(
             self.plugin_host,
             plugins_dir=self._plugins_dir,
             plugin_dirs=self._plugin_dirs,
             disabled_plugins=self.controller.settings.disabled_plugins,
-            cli_disabled_plugins=getattr(self.plan, "disabled_plugins", ()),
-            on_disabled_changed=lambda ids: self.controller.store_settings(
-                disabled_plugins=ids
+            enabled_plugins=getattr(
+                self.controller.settings, "enabled_plugins", self._enabled_plugins_cache
             ),
+            cli_disabled_plugins=getattr(self.plan, "disabled_plugins", ()),
+            on_disabled_changed=lambda ids: self._store_plugin_toggle_state(ids),
+            on_toggle_state_changed=self._store_plugin_toggle_state,
             on_reload_plugins=self._reload_plugins_live,
+            safety_check=self._plugin_update_safety_check,
             get_dir=self.dialog_dir,
             remember_dir=self.remember_dialog_dir,
             parent=self,

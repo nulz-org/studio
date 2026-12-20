@@ -9,7 +9,7 @@ import sqlite3
 import tempfile
 from typing import Any, Iterator
 
-from tools.can_dashboard.agent.types import ContextUsage
+from nulz.agent.types import ContextUsage
 
 
 def _decode_varint(buf: bytes, pos: int) -> tuple[int, int]:
@@ -181,7 +181,7 @@ def _open_readonly_sqlite(db_path: Path) -> tuple[sqlite3.Connection, tempfile.T
         conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
         return conn, None
     except sqlite3.Error:
-        tmp = tempfile.TemporaryDirectory(prefix="vq-cursor-db-")
+        tmp = tempfile.TemporaryDirectory(prefix="nulz-cursor-db-")
         dst = Path(tmp.name) / "store.db"
         shutil.copy2(db_path, dst)
         for suffix in ("-wal", "-shm"):

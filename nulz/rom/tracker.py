@@ -7,8 +7,8 @@ from dataclasses import dataclass, field
 import math
 from typing import Literal, Mapping, Sequence
 
-from tools.can_dashboard.rom.engine import RomSession
-from tools.can_dashboard import units as dashboard_units
+from nulz.rom.engine import RomSession
+from nulz import units as dashboard_units
 
 TRAIL_LENGTH_CHOICES: tuple[int, ...] = (12, 24, 48)
 DEFAULT_TRAIL_LENGTH = 24
@@ -157,7 +157,7 @@ def _infer_axis_binding(axis, scaling=None, *, axis_bindings=None) -> tuple[str 
         return str(logparam).strip(), 1.0
     registry = axis_bindings
     if registry is None:
-        from tools.can_dashboard.plugins import default_plugin_host
+        from nulz.plugins import default_plugin_host
 
         registry = default_plugin_host().axis_bindings
     return registry.resolve(axis, scaling)
@@ -235,7 +235,7 @@ class RomLiveTracker:
         move_threshold: float = DEFAULT_MOVE_THRESHOLD,
         hit_mode: HitMode = "cadence",
         hit_interval_s: float = 0.05,
-        default_overlay_channel: str | None = "knock_timing_state",
+        default_overlay_channel: str | None = "",
         axis_bindings=None,
     ) -> None:
         self._session: RomSession | None = None

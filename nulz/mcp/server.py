@@ -11,22 +11,22 @@ import time
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-from tools.can_dashboard import PRODUCT_NAME, __version__
-from tools.can_dashboard.mcp.bridge import WorkbenchBridge
-from tools.can_dashboard.mcp.connect_snippets import default_stdio_command
-from tools.can_dashboard.mcp.grants import AgentGrants, AuthStore
-from tools.can_dashboard.mcp.protocol import (
+from nulz import PRODUCT_NAME, __version__
+from nulz.mcp.bridge import WorkbenchBridge
+from nulz.mcp.connect_snippets import default_stdio_command
+from nulz.mcp.grants import AgentGrants, AuthStore
+from nulz.mcp.protocol import (
     SUPPORTED_PROTOCOL_VERSIONS,
     McpProtocolHandler,
     ToolRegistry,
     is_tool_call_payload,
 )
-from tools.can_dashboard.mcp.read_result import ReadResults
-from tools.can_dashboard.mcp.tools_can import register_can_tools
-from tools.can_dashboard.mcp.tools_correlate import register_correlate_tools
-from tools.can_dashboard.mcp.tools_read import register_read_tools
-from tools.can_dashboard.mcp.tools_write import register_write_tools
-from tools.can_dashboard.settings import DEFAULT_MCP_PORT
+from nulz.mcp.read_result import ReadResults
+from nulz.mcp.tools_can import register_can_tools
+from nulz.mcp.tools_correlate import register_correlate_tools
+from nulz.mcp.tools_read import register_read_tools
+from nulz.mcp.tools_write import register_write_tools
+from nulz.settings import DEFAULT_MCP_PORT
 
 LOOPBACK_HOST = "127.0.0.1"
 MAX_BODY_BYTES = 10 * 1024 * 1024
@@ -242,6 +242,7 @@ class DashboardMcpServer:
         read_results: ReadResults | None = None,
         write_runtime_file: bool = True,
         extra_agent_servers: dict[str, McpProtocolHandler] | None = None,
+        auto_register_plugin_servers: bool | None = None,
         auto_register_repo_proxies: bool = True,
         mcp_extensions=None,
     ) -> None:
@@ -262,18 +263,22 @@ class DashboardMcpServer:
             if host is not None:
                 mcp_extensions = host.mcp_extensions
             else:
-                from tools.can_dashboard.plugins import default_plugin_host
+                from nulz.plugins import default_plugin_host
 
                 mcp_extensions = default_plugin_host().mcp_extensions
         self._mcp_extensions = mcp_extensions
         self._mcp_extensions.register_all_tools(self.registry, self.bridge)
         self.protocol = McpProtocolHandler(self.registry)
-        self._auto_register_repo_proxies = bool(auto_register_repo_proxies)
+        self._auto_register_plugin_servers = (
+            bool(auto_register_repo_proxies)
+            if auto_register_plugin_servers is None
+            else bool(auto_register_plugin_servers)
+        )
         self._extra_servers: dict[str, McpProtocolHandler] = {}
-        self._repo_proxy_names: set[str] = set()
-        if self._auto_register_repo_proxies:
+        self._plugin_server_names: set[str] = set()
+        if self._auto_register_plugin_servers:
             agent_cfg = bridge.controller().settings.agent
-            self._apply_repo_proxies_unlocked(agent_cfg)
+            self._apply_plugin_servers_unlocked(agent_cfg)
         if extra_agent_servers:
             self._extra_servers.update(extra_agent_servers)
 
@@ -283,20 +288,24 @@ class DashboardMcpServer:
         self._started_at: float | None = None
         self._bound_port: int | None = None
 
-    def _apply_repo_proxies_unlocked(self, agent_cfg: Any) -> None:
-        for old_name in self._repo_proxy_names:
+    def _apply_plugin_servers_unlocked(self, agent_cfg: Any) -> None:
+        for old_name in self._plugin_server_names:
             self._extra_servers.pop(old_name, None)
-        self._repo_proxy_names.clear()
+        self._plugin_server_names.clear()
         built = self._mcp_extensions.build_readonly_servers(agent_cfg)
         self._extra_servers.update(built)
-        self._repo_proxy_names.update(built.keys())
+        self._plugin_server_names.update(built.keys())
 
-    def reload_repo_proxies(self, agent_cfg: Any | None = None) -> tuple[str, ...]:
-        """Rebuild optional read-only repo proxy servers from updated AgentSettings."""
+    def reload_plugin_servers(self, agent_cfg: Any | None = None) -> tuple[str, ...]:
+        """Rebuild optional read-only plugin MCP servers from updated AgentSettings."""
         cfg = agent_cfg if agent_cfg is not None else self.bridge.controller().settings.agent
         with self._lock:
-            self._apply_repo_proxies_unlocked(cfg)
+            self._apply_plugin_servers_unlocked(cfg)
             return tuple(sorted(self._extra_servers.keys()))
+
+    def reload_repo_proxies(self, agent_cfg: Any | None = None) -> tuple[str, ...]:
+        """Backward-compatible alias for ``reload_plugin_servers``."""
+        return self.reload_plugin_servers(agent_cfg)
 
     def all_tool_names(self) -> frozenset[str]:
         """Return all registered tool names across the dashboard and extra MCP servers."""
@@ -414,20 +423,50 @@ class DashboardMcpServer:
         payload["canTxSessionGrants"] = [
             f"0x{cid:X}" for cid in self.bridge.can_tx_gate().granted_tx_ids()
         ]
-        try:
-            state = self.bridge.invoke(
-                lambda: {
-                    "protocol_version": self.bridge.controller().model.decoder.expected_identity[0],
-                    "schema_crc16": f"0x{self.bridge.controller().model.decoder.expected_identity[1]:04X}",
-                    "source_state": self.bridge.controller().source_state,
-                    "rom": (
-                        self.bridge.rom_session().definition.rom_id.xmlid
-                        if self.bridge.rom_session() is not None
-                        else None
-                    ),
-                },
-                timeout_s=2.0,
+        def _dashboard_health() -> dict[str, Any]:
+            ctrl = self.bridge.controller()
+            model = ctrl.model
+            decoder = getattr(model, "decoder", None)
+            expected_id = (
+                getattr(decoder, "expected_identity", None)
+                if decoder is not None
+                else None
             )
+            protocol_version = (
+                expected_id[0]
+                if isinstance(expected_id, (tuple, list)) and len(expected_id) >= 1
+                else getattr(model, "protocol_version", None)
+            )
+            schema_crc16 = (
+                f"0x{expected_id[1]:04X}"
+                if isinstance(expected_id, (tuple, list)) and len(expected_id) >= 2
+                else (
+                    f"0x{model.schema_crc16:04X}"
+                    if getattr(model, "schema_crc16", None) is not None
+                    else None
+                )
+            )
+            active_protocols = (
+                list(ctrl.active_protocol_sessions())
+                if hasattr(ctrl, "active_protocol_sessions")
+                else []
+            )
+            rom_sess = self.bridge.rom_session()
+            return {
+                "neutral_model": decoder is None,
+                "protocol_version": protocol_version,
+                "schema_crc16": schema_crc16,
+                "active_protocols": active_protocols,
+                "source_state": ctrl.source_state,
+                "rom": (
+                    rom_sess.definition.rom_id.xmlid
+                    if rom_sess is not None
+                    else None
+                ),
+            }
+
+        try:
+            state = self.bridge.invoke(_dashboard_health, timeout_s=2.0)
             payload["dashboard"] = state
         except Exception:
             payload["dashboard"] = None

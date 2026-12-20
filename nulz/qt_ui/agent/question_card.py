@@ -21,8 +21,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.agent.types import QuestionRequest
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens
+from nulz.agent.types import QuestionRequest
+from nulz.qt_ui.theme import DARK_THEME, ThemeTokens
 
 MAX_QUESTION_BODY_HEIGHT = 260
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 
 from PySide6.QtCore import QPointF, QRectF, Qt
@@ -15,16 +16,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard import units as dashboard_units
-from tools.can_dashboard.qt_ui.card_base import WidgetCardBase, WidgetRenderContext
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px as ui_px
-from tools.can_dashboard.road_dyno import (
+from nulz import units as dashboard_units
+from nulz.qt_ui.card_base import WidgetCardBase, WidgetRenderContext
+from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px as ui_px
+from nulz.road_dyno import (
     VEHICLE_DYNO_PRESETS,
     DynoPullResult,
     VehicleDynoProfile,
     compute_road_dyno_pull,
 )
-from tools.can_dashboard.workspace import WidgetSpec
+from nulz.workspace import WidgetSpec
 
 
 def _mono_font(px: int, *, bold: bool = False) -> QFont:
@@ -38,16 +39,33 @@ def _mono_font(px: int, *, bold: bool = False) -> QFont:
 _DYNO_PROFILE_KEYS: frozenset[str] = frozenset(VehicleDynoProfile().to_dict().keys())
 
 
-def classify_dyno_options(options: dict | None) -> tuple[str, bool]:
+def merged_dyno_presets(plugin_host=None) -> dict[str, VehicleDynoProfile]:
+    """Merge neutral core dyno presets with plugin-registered dyno presets."""
+    merged: dict[str, VehicleDynoProfile] = {
+        str(k).strip().lower(): v for k, v in VEHICLE_DYNO_PRESETS.items()
+    }
+    reg = getattr(plugin_host, "dyno_presets", None) if plugin_host is not None else None
+    if reg is not None and callable(getattr(reg, "all", None)):
+        for key, prof in reg.all().items():
+            merged[str(key).strip().lower()] = prof
+    return merged
+
+
+def classify_dyno_options(
+    options: dict | None,
+    *,
+    presets: Mapping[str, VehicleDynoProfile] | None = None,
+) -> tuple[str, bool]:
     """Return ``(preset_key, is_custom)`` ignoring non-profile UI keys (e.g. ``collapsed``)."""
     opts = options or {}
+    preset_map = presets if presets is not None else VEHICLE_DYNO_PRESETS
     preset_key = str(opts.get("preset", "") or "").strip().lower()
     has_profile_keys = any(k in _DYNO_PROFILE_KEYS for k in opts)
-    if preset_key in VEHICLE_DYNO_PRESETS:
+    if preset_key in preset_map:
         if not has_profile_keys:
             return preset_key, False
         eff = VehicleDynoProfile.from_dict(opts).validated()
-        stock = VEHICLE_DYNO_PRESETS[preset_key].validated()
+        stock = preset_map[preset_key].validated()
         return preset_key, (eff != stock)
     if has_profile_keys:
         return "", True
@@ -224,7 +242,10 @@ class RoadDynoWidgetCard(WidgetCardBase):
     ) -> None:
         super().__init__(spec, parent)
         self._theme: ThemeTokens = DARK_THEME
-        self._profile = VehicleDynoProfile.from_dict(spec.options)
+        self._presets: dict[str, VehicleDynoProfile] = merged_dyno_presets(
+            self._resolve_plugin_host()
+        )
+        self._profile = self._profile_from_options(spec.options)
         self._last_result: DynoPullResult | None = None
         self._baseline: DynoPullResult | None = None
         self._last_sig: tuple | None = None
@@ -243,8 +264,7 @@ class RoadDynoWidgetCard(WidgetCardBase):
 
         self.preset_combo = QComboBox(self.body)
         self.preset_combo.setMaximumWidth(ui_px(190))
-        for key, prof in VEHICLE_DYNO_PRESETS.items():
-            self.preset_combo.addItem(prof.name, key)
+        self._populate_preset_combo()
         self._sync_preset_combo(spec.options)
         self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
         bar.addWidget(self.preset_combo)
@@ -263,8 +283,43 @@ class RoadDynoWidgetCard(WidgetCardBase):
         self._canvas = _RoadDynoCanvas(theme=self._theme, parent=self.body)
         lay.addWidget(self._canvas, 1)
 
+    def _resolve_plugin_host(self, ctx: WidgetRenderContext | None = None):
+        if ctx is not None:
+            host = getattr(ctx.controller, "plugin_host", None)
+            if host is not None:
+                return host
+        return getattr(self.window(), "plugin_host", None)
+
+    def _profile_from_options(self, options: dict | None) -> VehicleDynoProfile:
+        opts = options or {}
+        preset_key = str(opts.get("preset", "") or "").strip().lower()
+        if preset_key in self._presets and not any(k in _DYNO_PROFILE_KEYS for k in opts):
+            return self._presets[preset_key].validated()
+        if preset_key in self._presets and preset_key not in VEHICLE_DYNO_PRESETS:
+            merged = dict(self._presets[preset_key].to_dict())
+            merged.update({k: v for k, v in opts.items() if k in _DYNO_PROFILE_KEYS})
+            return VehicleDynoProfile.from_dict(merged)
+        return VehicleDynoProfile.from_dict(opts)
+
+    def _populate_preset_combo(self) -> None:
+        self.preset_combo.blockSignals(True)
+        try:
+            self.preset_combo.clear()
+            for key, prof in self._presets.items():
+                self.preset_combo.addItem(prof.name, key)
+        finally:
+            self.preset_combo.blockSignals(False)
+
+    def _refresh_plugin_presets(self, ctx: WidgetRenderContext | None = None) -> None:
+        fresh = merged_dyno_presets(self._resolve_plugin_host(ctx))
+        if list(fresh.items()) != list(self._presets.items()):
+            self._presets = fresh
+            self._populate_preset_combo()
+            self._profile = self._profile_from_options(self.spec.options)
+            self._sync_preset_combo(self.spec.options)
+
     def _sync_preset_combo(self, options: dict) -> None:
-        preset_key, is_custom = classify_dyno_options(options)
+        preset_key, is_custom = classify_dyno_options(options, presets=self._presets)
         self.preset_combo.blockSignals(True)
         try:
             custom_idx = self.preset_combo.findData("__custom__")
@@ -279,7 +334,7 @@ class RoadDynoWidgetCard(WidgetCardBase):
             else:
                 if custom_idx >= 0:
                     self.preset_combo.removeItem(custom_idx)
-                if preset_key in VEHICLE_DYNO_PRESETS:
+                if preset_key in self._presets:
                     idx = self.preset_combo.findData(preset_key)
                     if idx >= 0:
                         self.preset_combo.setCurrentIndex(idx)
@@ -290,7 +345,9 @@ class RoadDynoWidgetCard(WidgetCardBase):
 
     def update_spec(self, spec: WidgetSpec) -> None:
         super().update_spec(spec)
-        self._profile = VehicleDynoProfile.from_dict(spec.options)
+        self._presets = merged_dyno_presets(self._resolve_plugin_host(self._last_ctx))
+        self._populate_preset_combo()
+        self._profile = self._profile_from_options(spec.options)
         self._sync_preset_combo(spec.options)
         self._last_sig = None
 
@@ -329,7 +386,7 @@ class RoadDynoWidgetCard(WidgetCardBase):
 
     def _on_preset_changed(self) -> None:
         key = str(self.preset_combo.currentData() or "")
-        if key in VEHICLE_DYNO_PRESETS:
+        if key in self._presets:
             custom_idx = self.preset_combo.findData("__custom__")
             if custom_idx >= 0:
                 self.preset_combo.blockSignals(True)
@@ -340,7 +397,7 @@ class RoadDynoWidgetCard(WidgetCardBase):
                         self.preset_combo.setCurrentIndex(idx)
                 finally:
                     self.preset_combo.blockSignals(False)
-            self._profile = VEHICLE_DYNO_PRESETS[key]
+            self._profile = self._presets[key]
             self._last_sig = None
             opts = {
                 k: v
@@ -395,6 +452,7 @@ class RoadDynoWidgetCard(WidgetCardBase):
 
     def refresh(self, ctx: WidgetRenderContext) -> None:
         self._last_ctx = ctx
+        self._refresh_plugin_presets(ctx)
         ctrl = ctx.controller
         player = getattr(ctrl, "player", None)
         imperial = getattr(ctrl.settings, "unit_system", "metric") == "imperial"
@@ -434,25 +492,24 @@ class RoadDynoWidgetCard(WidgetCardBase):
             return tuple(out)
 
         rpm_cands = _resolve_candidates(
-            ("rpm", "stock_rpm", "obd:rpm", "ncs:rpm", "uds:rpm", "ssm:P8"),
+            ("engine_rpm", "rpm", "obd:rpm", "uds:rpm", "ssm:P8"),
             ("P8",),
-        ) or ("rpm",)
+        ) or ("engine_rpm", "rpm")
         spd_cands = _resolve_candidates(
-            ("vehicle_speed_kmh", "obd:vss", "ncs:vss", "uds:vss", "ssm:P9"),
+            ("vehicle_speed_kmh", "obd:vss", "uds:vss", "ssm:P9"),
             ("P9",),
         ) or ("vehicle_speed_kmh",)
         tps_cands = _resolve_candidates(
             (
-                "absolute_throttle",
-                "tps",
                 "throttle_pct",
+                "tps",
+                "absolute_throttle",
                 "obd:tps",
-                "ncs:tps",
                 "uds:tps",
                 "ssm:P13",
             ),
             ("P13",),
-        ) or ("absolute_throttle",)
+        ) or ("throttle_pct", "tps")
         if cat is not None:
             tps_pct_cands = tuple(
                 cand

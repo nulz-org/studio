@@ -8,19 +8,19 @@ import tempfile
 import threading
 from typing import Any, Callable, Literal, Protocol, Sequence, TypeVar
 
-from tools.can_dashboard import settings as dashboard_settings
-from tools.can_dashboard.controller import DashboardController
-from tools.can_dashboard.mcp.errors import BridgeClosedError, McpToolError
-from tools.can_dashboard.raw_bus import RawBusMonitor
-from tools.can_dashboard.rom.defs import (
+from nulz import settings as dashboard_settings
+from nulz.controller import DashboardController
+from nulz.mcp.errors import BridgeClosedError, McpToolError
+from nulz.raw_bus import RawBusMonitor
+from nulz.rom.defs import (
     RomDefinitionPack,
     default_definition_pack_path,
     load_definition_pack,
 )
-from tools.can_dashboard.rom.engine import RomSession
-from tools.can_dashboard.rom.tracker import RomLiveTracker
-from tools.can_dashboard.settings import Settings
-from tools.can_dashboard.workspace import Workspace
+from nulz.rom.engine import RomSession
+from nulz.rom.tracker import RomLiveTracker
+from nulz.settings import Settings
+from nulz.workspace import Workspace
 
 T = TypeVar("T")
 
@@ -713,7 +713,7 @@ class HeadlessWorkbenchBridge:
     def artifacts_dir(self) -> Path:
         if self._artifacts_dir is None:
             self._temp_artifacts = tempfile.TemporaryDirectory(
-                prefix="vq-mcp-artifacts-"
+                prefix="nulz-mcp-artifacts-"
             )
             self._artifacts_dir = Path(self._temp_artifacts.name)
         self._artifacts_dir.mkdir(parents=True, exist_ok=True)

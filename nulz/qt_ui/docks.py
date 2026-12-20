@@ -58,13 +58,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.channels import ChannelCatalog, ChannelSpec
-from tools.can_dashboard.extensions import DockRegistry, default_dock_registry
-from tools.can_dashboard.qt_ui.icons import render_icon
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
+from nulz.channels import ChannelCatalog, ChannelSpec
+from nulz.extensions import DockRegistry, default_dock_registry
+from nulz.qt_ui.icons import render_icon
+from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
 
-CHANNEL_MIME_TYPE = "application/x-vq-channel-key"
-DOCK_MIME_TYPE = "application/x-vq-dock-id"
+CHANNEL_MIME_TYPE = "application/x-nulz-channel-key"
+DOCK_MIME_TYPE = "application/x-nulz-dock-id"
 PAGE_HEADER_ROLE = Qt.ItemDataRole.UserRole + 1
 
 
@@ -205,19 +205,10 @@ class ChannelCatalogDock(QFrame):
         self.virtuals_btn.setToolTip("Create and edit virtual (fx) parameters (Alt+V)")
         self.virtuals_btn.clicked.connect(self.virtuals_requested.emit)
         actions.addWidget(self.virtuals_btn)
-
-        self.dyn_page_btn = QPushButton("ECU Dynamic Watch...")
-        self.dyn_page_btn.setToolTip("Configure on-the-fly ECU Dynamic Watch RAM slots (Alt+P)")
-        self.dyn_page_btn.clicked.connect(self.dynamic_page_requested.emit)
-        self.dyn_page_btn.hide()
-        actions.addWidget(self.dyn_page_btn)
         inner.addLayout(actions)
         layout.addLayout(inner, 1)
 
         self.set_theme(DARK_THEME)
-
-    def set_dynamic_watch_available(self, available: bool) -> None:
-        self.dyn_page_btn.setVisible(bool(available))
 
     def _open_channel_context_menu(self, pos: QPoint) -> None:
         item = self.tree.itemAt(pos)
@@ -232,7 +223,7 @@ class ChannelCatalogDock(QFrame):
         agent_plugin = getattr(self.window(), "agent_plugin", None)
         if agent_plugin is not None:
             def _attach_ch(k=key) -> None:
-                from tools.can_dashboard.qt_ui.agent.element_picker import build_channel_attachment
+                from nulz.qt_ui.agent.element_picker import build_channel_attachment
 
                 agent_plugin.attach_to_chat(build_channel_attachment(self.window(), k))
 
@@ -247,7 +238,6 @@ class ChannelCatalogDock(QFrame):
         self.close_btn.setFixedSize(scaled_px(20), scaled_px(18))
         self.tree.setColumnWidth(1, scaled_px(70))
         self.close_btn.setIcon(render_icon("close", theme.soft, scaled_px(13)))
-        self.dyn_page_btn.setIcon(render_icon("dynPage", theme.soft, scaled_px(14)))
         self._rebuild_tree()
 
     def set_catalog(
@@ -317,7 +307,7 @@ class ChannelCatalogDock(QFrame):
             parent.setFlags(Qt.ItemFlag.ItemIsEnabled)
             if is_page_group:
                 parent.setData(0, PAGE_HEADER_ROLE, True)
-                parent.setToolTip(0, "Click to switch active ECU Dynamic Page (Alt+P)")
+                parent.setToolTip(0, "Dynamic parameter page group")
                 parent.setForeground(0, QColor(t.cyan if "[ON]" in title else t.amber))
             for spec in specs:
                 child = QTreeWidgetItem([spec.label, ""])

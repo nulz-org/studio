@@ -1,39 +1,32 @@
 #!/usr/bin/env python3
-"""Cross-platform live dashboard for VQ custom CAN telemetry."""
+"""nulz - universal multi-ECU telemetry, ROM calibration, flashing, and AI/MCP workbench."""
 
 from __future__ import annotations
 
 from pathlib import Path
 import sys
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.can_dashboard import (
+from nulz import (
     PRODUCT_NAME,
     PRODUCT_SHORT_NAME,
     PRODUCT_SLUG,
     __version__,
 )
-from tools.can_dashboard import cli as dashboard_cli
-from tools.can_dashboard import logfile as dashboard_log
-from tools.can_dashboard.controller import (
+from nulz import cli as dashboard_cli
+from nulz import logfile as dashboard_log
+from nulz.controller import (
     CONTROL_QUEUE_SIZE,
     RUN_METRICS,
-    TELEMETRY_MAP_SOURCE,
-    WATCH_ECHO_TIMEOUT,
-    WATCH_FINAL_COMMANDS,
-    WATCH_FRAME_SPACING,
-    WATCH_METRICS,
     DashboardController,
     ViewSnapshot,
-    WatchTx,
     default_recording_name,
     format_metric,
     format_replay_time,
     hero_catalog,
-    load_watch_catalog,
     schema_status,
 )
 
@@ -48,7 +41,7 @@ def build_parser():
 
 
 def _launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
-    from tools.can_dashboard.qt_ui.launch import launch_qt
+    from nulz.qt_ui.launch import launch_qt
 
     return launch_qt(plan)
 

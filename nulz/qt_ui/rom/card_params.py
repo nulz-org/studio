@@ -26,14 +26,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
-from tools.can_dashboard.qt_ui.icons import render_icon
-from tools.can_dashboard.qt_ui.rom.dialogs import RomDiffSummaryDialog
-from tools.can_dashboard.qt_ui.theme import MONO_CSS, ThemeTokens, format_axis_value, scaled_px
-from tools.can_dashboard.rom.defs import ScalingDef, TableDef
-from tools.can_dashboard.rom.engine import RomSession
-from tools.can_dashboard.rom.ops import apply_pclink_math
-from tools.can_dashboard.workspace import WidgetSpec
+from nulz.qt_ui.grid import WidgetCardBase, WidgetRenderContext
+from nulz.qt_ui.icons import render_icon
+from nulz.qt_ui.rom.dialogs import RomDiffSummaryDialog
+from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, format_axis_value, scaled_px
+from nulz.rom.defs import ScalingDef, TableDef
+from nulz.rom.engine import RomSession
+from nulz.rom.ops import apply_pclink_math
+from nulz.workspace import WidgetSpec
 
 
 class _ScalarParamEdit(QLineEdit):
@@ -255,7 +255,7 @@ class RomParamsWidgetCard(WidgetCardBase):
         self.rebuild_list()
 
     def _open_active_properties(self) -> None:
-        from tools.can_dashboard.qt_ui.rom.dialogs import TablePropertiesDialog
+        from nulz.qt_ui.rom.dialogs import TablePropertiesDialog
 
         session = self._get_session()
         if session is None or not self._active_tid:

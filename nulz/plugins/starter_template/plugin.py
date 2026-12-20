@@ -1,21 +1,23 @@
-"""Minimal starter plugin implementing Workbench Plugin API v1.0."""
+"""Minimal starter plugin implementing nulz Plugin API v1.0."""
 
 from __future__ import annotations
 
 import math
 from typing import Any
 
-from tools.can_dashboard.events import EventRecord
-from tools.can_dashboard.extensions import StatusPillSpec
-from tools.can_dashboard.plugins.api import (
+from nulz.sdk import (
     PLUGIN_API_VERSION,
+    EventRecord,
     EventRule,
     EventRuleProvider,
+    PluginContext,
     PluginManifest,
     PresetProvider,
+    SessionPreset,
+    StatusPillSpec,
+    UiPluginContext,
+    neutral_default_workspace,
 )
-from tools.can_dashboard.plugins.host import PluginContext, UiPluginContext
-from tools.can_dashboard.workspace import SessionPreset, neutral_default_workspace
 
 
 class _HighRpmEventRule(EventRule):
@@ -62,7 +64,7 @@ class StarterEventRuleProvider(EventRuleProvider):
 class StarterPresetProvider(PresetProvider):
     provider_id = "example.starter.presets"
     display_name = "Starter Workspace Preset"
-    default_preset_id = None
+    default_preset_id = ""
 
     def presets(self) -> tuple[SessionPreset, ...]:
         return (
@@ -76,7 +78,7 @@ class StarterPresetProvider(PresetProvider):
 
 
 class StarterPlugin:
-    """Reference starter plugin built strictly on the public Plugin API v1.0."""
+    """Reference starter plugin built strictly on the public ``nulz.sdk`` API v1.0."""
 
     manifest = PluginManifest(
         plugin_id="example.starter",
@@ -84,13 +86,14 @@ class StarterPlugin:
         version="1.0.0",
         api_version=PLUGIN_API_VERSION,
         description=(
-            "Minimal reference plugin demonstrating Plugin API v1.0 "
+            "Minimal reference plugin demonstrating nulz Plugin API v1.0 "
             "event rules, presets, and UI cleanup."
         ),
-        author="Workbench SDK",
+        author="nulz SDK",
         capabilities=("event_rule", "preset", "status_pill"),
         builtin=False,
         source="starter_template",
+        tags=("example", "template"),
     )
 
     def register_core(self, ctx: PluginContext) -> None:

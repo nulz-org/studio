@@ -10,27 +10,27 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QEventLoop, QSize, Qt
 from PySide6.QtWidgets import QPushButton, QToolButton
 
-from tools.can_dashboard.agent.chat_agent import ChatAgent, EngineFactory
-from tools.can_dashboard.agent.session_store import SessionStore
-from tools.can_dashboard.agent.types import ModelCatalog, UiAttachment
-from tools.can_dashboard.extensions import DockSpec, MenuContribution, MenuItemSpec
-from tools.can_dashboard.mcp.bridge import (
+from nulz.agent.chat_agent import ChatAgent, EngineFactory
+from nulz.agent.session_store import SessionStore
+from nulz.agent.types import ModelCatalog, UiAttachment
+from nulz.extensions import DockSpec, MenuContribution, MenuItemSpec
+from nulz.mcp.bridge import (
     CanTxApprovalDecision,
     CanTxConfirmationRequest,
 )
-from tools.can_dashboard.mcp.grants import AuthStore
-from tools.can_dashboard.mcp.server import DashboardMcpServer
-from tools.can_dashboard.qt_ui.agent.can_confirm_dialog import CanTxConfirmDialog
-from tools.can_dashboard.qt_ui.agent.chat_dock import AgentChatDock
-from tools.can_dashboard.qt_ui.agent.element_picker import ElementPickerController
-from tools.can_dashboard.qt_ui.agent.external_dialog import ExternalAgentDialog
-from tools.can_dashboard.qt_ui.agent.qt_bridge import QtWorkbenchBridge
-from tools.can_dashboard.qt_ui.agent.settings_dialog import AgentSettingsDialog
-from tools.can_dashboard.qt_ui.icons import render_icon
-from tools.can_dashboard.qt_ui.theme import ThemeTokens, scaled_px
+from nulz.mcp.grants import AuthStore
+from nulz.mcp.server import DashboardMcpServer
+from nulz.qt_ui.agent.can_confirm_dialog import CanTxConfirmDialog
+from nulz.qt_ui.agent.chat_dock import AgentChatDock
+from nulz.qt_ui.agent.element_picker import ElementPickerController
+from nulz.qt_ui.agent.external_dialog import ExternalAgentDialog
+from nulz.qt_ui.agent.qt_bridge import QtWorkbenchBridge
+from nulz.qt_ui.agent.settings_dialog import AgentSettingsDialog
+from nulz.qt_ui.icons import render_icon
+from nulz.qt_ui.theme import ThemeTokens, scaled_px
 
 if TYPE_CHECKING:
-    from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
+    from nulz.qt_ui.shell import DashboardMainWindow
 
 AGENT_MENU_ID = "agent"
 AGENT_DOCK_ID = "agent_chat"
@@ -65,7 +65,7 @@ class AgentWorkbenchPlugin:
         if config_dir is not None:
             resolved_dir = Path(config_dir)
         elif smoke:
-            self._temp_dir = tempfile.TemporaryDirectory(prefix="vq-mcp-smoke-")
+            self._temp_dir = tempfile.TemporaryDirectory(prefix="nulz-mcp-smoke-")
             resolved_dir = Path(self._temp_dir.name)
         elif window.plan.settings is not None:
             resolved_dir = Path(window.plan.settings).parent
@@ -339,12 +339,10 @@ class AgentWorkbenchPlugin:
                 ctrl.store_settings(agent=updated)
                 ctrl.flush_settings()
                 self.server.preferred_port = int(updated.mcp_port)
-                if (
-                    updated.repo_root != prev.repo_root
-                    or updated.expose_vq_kb != prev.expose_vq_kb
-                    or updated.expose_vq_consult != prev.expose_vq_consult
-                ):
-                    self.server.reload_repo_proxies(updated)
+                if updated.repo_root != prev.repo_root:
+                    reload_fn = getattr(self.server, "reload_repo_proxies", None)
+                    if callable(reload_fn):
+                        reload_fn(updated)
                 if self.server.running and updated.mcp_port != prev.mcp_port:
                     self.server.stop()
                     self.start_server()

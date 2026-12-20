@@ -1,0 +1,209 @@
+# nulz Plugin Ecosystem & Developer Guide
+
+`nulz` is built around a frozen, versioned **Plugin API v1.0** (`PLUGIN_API_VERSION = "1.0"`). Core workbench capabilities remain completely vendor-neutral while ECU protocols, CAN frame decoders, checksums, flashers, DTC catalogs, dyno presets, and custom UI views ship as isolated plugins.
+
+---
+
+## 1. Plugin Tiers in nulz
+
+| Tier | Description | Default State |
+| --- | --- | --- |
+| **Core Workbench (`core.workbench`)** | Generic transports (`python-can`, J2534, Serial K-Line, External Sensors), open protocols (OBD-II, UDS, DBC), log formats (MLVLG v2, PEAK TRC, Candump, CSV), ROM loaders (RomRaider XML, `nulz` JSON), and generic UDS flasher. | Always enabled |
+| **Built-in Opt-in Plugins** | Platform modules bundled inside `nulz` with `default_enabled = false` (for example, `subaru`, providing SSM2 CAN/K-Line protocol, 16-bit/32-bit Denso checksums, Subaru DTC descriptions, and WRX road dyno preset). | Disabled until enabled by operator |
+| **External Catalog & Community Plugins** | Independent plugins distributed as `.zip` packages, local directories, or Python entry points (`nulz.plugins`). Official and community ECU platform packs hosted on GitHub Releases can be discovered, installed, verified, and updated in one click from the built-in **Plugin Catalog**. | Installed on demand |
+
+Manage installed, built-in, and catalog plugins via **Tools -> Plugins...** or CLI flags (`--plugin-dir <path>`, `--enable-plugin <id>`, `--disable-plugin <id>`).
+
+---
+
+## 2. Plugin API v1.0 Compatibility & `nulz.sdk`
+
+### API Compatibility Rules
+
+- Every plugin declares `api_version` in `PluginManifest` and `plugin.toml` using strict `major.minor` format (current host: `"1.0"`).
+- Compatibility rule (`is_api_compatible(required, host)`):
+  - `required.major == host.major`
+  - `required.minor <= host.minor`
+- Plugins carry their own independent SemVer `version` unrelated to the `nulz` core version.
+- Incompatible or faulty plugins are isolated by `PluginHost` into `state = "incompatible"` or `state = "failed"` and never crash workbench startup.
+
+### Public SDK Facade (`nulz.sdk`)
+
+External plugins should import public contracts from `nulz.sdk` (re-exported from `nulz.plugins.api`, `nulz.plugins.host`, `nulz.plugins.sdk`, and `nulz.extensions`) rather than reaching into private internal modules.
+
+Key guarantees of `PluginHost`:
+- **Toolkit-free core registration**: `register_core(ctx)` runs in both headless CLI/test and desktop GUI sessions; plugins must never import `PySide6` at module top level or inside `register_core()`.
+- **Optional UI registration**: `register_ui(ctx)` runs only when a Qt desktop window is active; UI imports belong inside `register_ui()` or lazy UI helper modules.
+- **Atomic rollback**: Every core and UI registration is tracked in `_ScopedOwnership`. If `register_core()` or `register_ui()` fails partway through, or when a plugin is unloaded/upgraded, all partial registrations and `ctx.add_cleanup()` callbacks are undone automatically in reverse order.
+
+---
+
+## 3. Package Layout & `plugin.toml` Schema
+
+Distribute an external plugin as a **directory** or a **`.zip` archive** containing a top-level `plugin.toml`:
+
+```
+my-ecu-plugin/
+  plugin.toml
+  my_ecu_plugin/
+    __init__.py
+    protocol.py
+    flasher.py
+    ui.py
+```
+
+### `plugin.toml` Specification
+
+```toml
+[plugin]
+id = "acme.my_ecu"                     # required; lowercase [a-z0-9][a-z0-9._-]{0,63}
+name = "Acme ECU Support"              # required; human-readable display name
+version = "1.0.0"                      # required; independent plugin SemVer
+api_version = "1.0"                    # recommended; defaults to "1.0" (major.minor)
+entrypoint = "my_ecu_plugin:create_plugin"  # required; module[:callable_or_attr]
+description = "Protocol, checksums, and flasher for Acme ECUs."
+author = "Acme Motorsport"
+homepage = "https://github.com/acme/nulz-acme-ecu"
+default_enabled = true                 # optional; set false for opt-in plugins
+requires_restart_on_toggle = false     # optional; prompt restart if UI/deep state requires it
+tags = ["acme", "can", "flasher"]
+capabilities = [
+    "protocol",
+    "can_decoder",
+    "checksum",
+    "diagnostics",
+    "flash",
+    "preset",
+    "status_pill",
+]
+```
+
+### Package Security Rules
+
+Before any code is imported, `inspect_plugin_package()` and `PluginHost` enforce:
+- `plugin.toml` sits at package root and is <= 256 KiB with valid `[plugin]` syntax and entrypoint format.
+- Zero symlinks in `.zip` archives or plugin directories.
+- No absolute paths, NUL bytes, or `..` traversal segments.
+- Zip limits: <= 512 entries and <= 32 MiB total uncompressed size.
+- `[plugin].id` must match `PluginManifest.plugin_id` returned by `entrypoint`.
+
+### Python Entry Points
+
+Installed Python packages can also expose plugins automatically via `pyproject.toml`:
+
+```toml
+[project.entry-points."nulz.plugins"]
+"acme.my_ecu" = "my_ecu_plugin:create_plugin"
+```
+
+---
+
+## 4. Extension Registries Reference
+
+### 4.1 Core Registries (`PluginContext`, Toolkit-Free)
+
+| Method | Capability | Purpose |
+| --- | --- | --- |
+| `ctx.register_transport(provider)` | `transport` | Register a CAN, J2534, K-Line, or external sensor `TransportProvider`. |
+| `ctx.register_protocol(provider)` | `protocol` | Register a live polling, DTC, ECU ID, or diagnostic `ProtocolProvider`. |
+| `ctx.register_can_decoder(provider)` | `can_decoder` | Register a `CanFrameDecoderProvider` to decode custom broadcast CAN frames in live and `.trc`/`candump` replay sessions. |
+| `ctx.register_rom_format(provider)` | `rom_format` | Register a `RomFormatProvider` for custom ROM definition formats. |
+| `ctx.register_checksum(provider)` | `checksum` | Register a `ChecksumProvider` for ROM checksum verification and recalculation. |
+| `ctx.register_log_format(provider)` | `log_format` | Register a `LogFormatProvider` for custom log readers/writers. |
+| `ctx.register_diagnostics(provider)` | `diagnostics` | Register a `DiagnosticsExtensionProvider` contributing DTC tables and routines. |
+| `ctx.register_preset(provider)` | `preset` | Register a `PresetProvider` contributing starter workspaces, virtuals, channel descriptions, and aliases. |
+| `ctx.register_dyno_preset(preset_id, profile)` | `dyno_preset` | Register a `VehicleDynoProfile` for Road Dyno calculations. |
+| `ctx.register_logparam_aliases(mapping)` | `logparam_alias` | Map external logger parameter IDs (for example, RomRaider logparams) to canonical channel keys. |
+| `ctx.register_event_rule(provider)` | `event_rule` | Register an `EventRuleProvider` for automatic timeline event detection. |
+| `ctx.register_axis_binding(rule)` | `axis_binding` | Register a declarative `AxisBindingRule` (with safe arithmetic scale expression) for the ROM live telemetry cell tracker. |
+| `ctx.register_mcp_extension(provider)` | `mcp_extension` | Register a read-only companion MCP server descriptor and domain prompt fragment. |
+| `ctx.register_flash(provider)` | `flash` / `flasher` | Register a fail-closed `FlashProvider` plugged into `FlashStateMachine`. |
+| `ctx.register_live_tuning(provider)` | `live_tuning` | Register a `LiveTuningProvider` for live RAM calibration adjustments. |
+| `ctx.register_widget(spec)` | `widget` | Register declarative widget metadata (bind Qt widget factory in `register_ui`). |
+| `ctx.register_dock(spec)` | `dock` | Register declarative dock metadata (bind Qt dock factory in `register_ui`). |
+| `ctx.register_menu(contribution)` | `menu` | Register declarative menu structure. |
+| `ctx.get_plugin_settings()` / `ctx.set_plugin_settings(data)` | *(settings)* | Read and persist JSON-serializable per-plugin preferences scoped by `plugin_id` (forbidden bus/TX keys are never stored here). |
+
+### 4.2 UI Registries (`UiPluginContext`, Optional Desktop Qt)
+
+| Method | Capability | Purpose |
+| --- | --- | --- |
+| `ctx.register_widget(spec)` | `widget` | Custom telemetry or calibration canvas widget card. |
+| `ctx.register_dock(spec)` | `dock` | Custom dockable side panel (`left`, `right`, or `bottom`). |
+| `ctx.register_menu(contribution)` | `menu` | Top-level menu, submenu, or inline core menu items with Qt action handlers. |
+| `ctx.register_toolbar_item(spec)` | `toolbar_item` | Compact action widget on the top bar or tab bar. |
+| `ctx.register_toolbar(toolbar_id, title, factory)` | `toolbar` | Dedicated plugin toolbar managed by the workbench shell. |
+| `ctx.register_status_pill(spec)` | `status_pill` | Compact live status indicator pill in the top bar. |
+| `ctx.register_status_bar_contributor(id, fn)` | `status_bar_contributor` | Dynamic status bar segment contributor. |
+| `ctx.register_protocol_info_contributor(id, fn)` | `protocol_info_contributor` | Custom metadata rows in the Protocol Info dialog. |
+| `ctx.register_settings_section(spec)` | `settings_section` | Custom tab/section inside the Settings dialog (`validate` + `on_apply`). |
+| `ctx.add_cleanup(callback)` | *(internal)* | Idempotent teardown callback run on unload or partial-failure rollback. |
+
+---
+
+## 5. Extending ECU Flashing (`FlashCapabilities`) & CAN Decoding
+
+### Declarative `FlashCapabilities`
+
+Plugins implement `FlashProvider` and declare exact hardware capabilities on `FlashCapabilities`:
+
+- Standard controls: `supports_read`, `supports_verify`, `supports_write`, `supports_block_write`, `supports_recovery`, `write_hardware_qualified`, `read_only_default`, `supported_transports`, `expected_rom_sizes`, `block_size`, `erase_blocks`, `protected_prefix_bytes`, `self_verifying_write`.
+- Extended capabilities: declarative EEPROM read/write support, ECU reset/reboot actions, and explicit protected memory address ranges enforced by `FlashStateMachine` before any erase or write command reaches the bus.
+
+### Custom CAN Frame Decoders (`CanFrameDecoderProvider`)
+
+When an ECU or aftermarket controller broadcasts custom binary telemetry over CAN without a `.dbc` file, plugins implement `CanFrameDecoderProvider` and register it via `ctx.register_can_decoder(provider)`. Core live sources and `.trc` / `candump` replay sources automatically dispatch matching CAN IDs through registered decoders into canonical channels.
+
+---
+
+## 6. Validating a Plugin (`verify_plugin_contract`)
+
+Every plugin can be validated programmatically or in CI against Plugin API v1.0 using `verify_plugin_contract()` from `nulz.sdk` (or `nulz.plugins.sdk`):
+
+```python
+from pathlib import Path
+from nulz.plugins.sdk import verify_plugin_contract
+
+report = verify_plugin_contract(Path("dist/acme-my-ecu-1.0.0.zip"))
+assert report.passed, [issue.message for issue in report.errors]
+```
+
+`verify_plugin_contract()` verifies:
+1. Package security rules (`plugin.toml`, no symlinks, no path traversal, bounded size).
+2. Manifest validity and API compatibility against `PLUGIN_API_VERSION`.
+3. Clean isolated `register_core()` load in a sandboxed `PluginHost`.
+4. Declared capabilities match actual registered providers.
+5. Clean atomic unload and rollback leaving zero leaked registry entries or `sys.modules` leftovers.
+
+A minimal working starter plugin is included in `nulz/plugins/starter_template/`.
+
+---
+
+## 7. Plugin Catalog & Auto-Update Protocol
+
+`nulz` ships with a declarative built-in plugin catalog (`nulz/plugins/plugin-catalog.json`) that enables **1-click installation, enabling, and automatic updates** of external ECU platform plugins hosted on GitHub Releases.
+
+### How Catalog Discovery & Updates Work
+
+1. **Catalog Entry**: Each entry declares `plugin_id`, display `name`, `description`, `author`, `github_repo` (`owner/repo`), `asset_pattern` (for example, `my-ecu-plugin-v{version}.zip`), `api_version`, `tags`, and optional `homepage`.
+2. **Release Resolution**: Queries GitHub Releases over HTTPS (`api.github.com` only, TLS >= 1.2) and selects the newest SemVer release compatible with the running `nulz` Plugin API (`1.0`).
+3. **Fail-Closed Verification**:
+   - Downloads both the plugin `.zip` asset and the release's `SHA256SUMS.txt`.
+   - Verifies exact SHA-256 match (and re-verifies before unpacking to eliminate TOCTOU races).
+   - Runs `inspect_plugin_package()` on the archive before touching the user's plugin directory.
+4. **Safety Gate & Atomic Swap**:
+   - Blocks installation or upgrades while ECU flashing, telemetry recording, or a live bus session is active (`InstallSafetyState`).
+   - Writes install provenance to `.install-meta.json` (source repo, installed version, asset SHA-256, timestamp) inside the installed plugin directory.
+   - Backs up the existing version prior to replacement and rolls back atomically if extraction, manifest verification, or hot-load fails.
+
+### End-to-End Walkthrough: Publishing an External ECU Platform Plugin
+
+1. **Scaffold the plugin**: Copy `nulz/plugins/starter_template/`, set your unique `plugin_id`, `version = "1.0.0"`, `api_version = "1.0"`, and implement `register_core(ctx)` (and optional `register_ui(ctx)`).
+2. **Validate in CI**: Run `verify_plugin_contract()` on your built `.zip` archive in your plugin repository's test suite, plus unit tests covering protocol decoding, checksums, and simulator-backed flashing.
+3. **Package & Generate `SHA256SUMS.txt`**:
+   ```bash
+   zip -r my-ecu-plugin-v1.0.0.zip plugin.toml my_ecu_plugin/
+   shasum -a 256 my-ecu-plugin-v1.0.0.zip > SHA256SUMS.txt
+   ```
+4. **Publish a SemVer GitHub Release**: Tag `v1.0.0` in your plugin repository and upload both `my-ecu-plugin-v1.0.0.zip` and `SHA256SUMS.txt`.
+5. **Install in `nulz`**: Users either install your `.zip` directly via **Plugins -> Install from File...** or, once listed in `nulz/plugins/plugin-catalog.json`, install and auto-update in one click directly from the Plugins Catalog tab.

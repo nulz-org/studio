@@ -21,10 +21,9 @@ import tempfile
 import threading
 from typing import Any, Iterable, Mapping, Sequence
 
-from tools.can_dashboard import channels as dashboard_channels
-from tools.can_dashboard import recording
-from tools.can_dashboard import units as dashboard_units
-from tools.can_dashboard.protocols.base import ProtocolParameter
+from nulz import channels as dashboard_channels
+from nulz import units as dashboard_units
+from nulz.protocols.base import ProtocolParameter
 
 
 SUPPORTED_CSV_DELIMITERS: tuple[str, ...] = (",", ";", "\t")
@@ -50,47 +49,47 @@ _TIME_COLUMN_NAMES: dict[str, float] = {
 
 # RomRaider Logger & common OBD/SSM CSV column aliases -> (preferred catalog keys, logparam).
 ROMRAIDER_CSV_ALIASES: dict[str, tuple[tuple[str, ...], str | None]] = {
-    "engine speed": (("rpm", "stock_rpm", "obd:rpm"), "P8"),
-    "rpm": (("rpm", "stock_rpm", "obd:rpm"), "P8"),
-    "engine coolant temperature": (("coolant", "coolant_551_c", "obd:ect"), "P2"),
-    "coolant temperature": (("coolant", "coolant_551_c", "obd:ect"), "P2"),
-    "coolant temp": (("coolant", "coolant_551_c", "obd:ect"), "P2"),
-    "intake air temperature": (("iat", "intake_air_temp_c", "obd:iat"), "P11"),
-    "intake air temp": (("iat", "intake_air_temp_c", "obd:iat"), "P11"),
+    "engine speed": (("engine_rpm", "rpm", "obd:rpm"), "P8"),
+    "rpm": (("engine_rpm", "rpm", "obd:rpm"), "P8"),
+    "engine coolant temperature": (("coolant_temp_c", "coolant", "obd:ect"), "P2"),
+    "coolant temperature": (("coolant_temp_c", "coolant", "obd:ect"), "P2"),
+    "coolant temp": (("coolant_temp_c", "coolant", "obd:ect"), "P2"),
+    "intake air temperature": (("intake_air_temp_c", "iat", "obd:iat"), "P11"),
+    "intake air temp": (("intake_air_temp_c", "iat", "obd:iat"), "P11"),
     "vehicle speed": (("vehicle_speed_kmh", "vss", "obd:vss"), "P9"),
     "speed": (("vehicle_speed_kmh", "vss", "obd:vss"), "P9"),
     "mass airflow": (("maf", "maf_gs", "obd:maf"), "P12"),
     "mass air flow": (("maf", "maf_gs", "obd:maf"), "P12"),
     "maf": (("maf", "maf_gs", "obd:maf"), "P12"),
-    "ignition total timing": (("ignition_timing", "timing_deg", "obd:timing"), "P10"),
-    "ignition base timing": (("ignition_timing", "timing_deg", "obd:timing"), "P10"),
-    "ignition timing": (("ignition_timing", "timing_deg", "obd:timing"), "P10"),
-    "ignition timing advance": (("ignition_timing", "timing_deg", "obd:timing"), "P10"),
-    "throttle opening angle": (("absolute_throttle", "tps", "throttle_pct", "obd:tps"), "P13"),
-    "throttle position": (("absolute_throttle", "tps", "throttle_pct", "obd:tps"), "P13"),
+    "ignition total timing": (("ignition_timing_deg", "ignition_timing", "timing_deg", "obd:timing"), "P10"),
+    "ignition base timing": (("ignition_timing_deg", "ignition_timing", "timing_deg", "obd:timing"), "P10"),
+    "ignition timing": (("ignition_timing_deg", "ignition_timing", "timing_deg", "obd:timing"), "P10"),
+    "ignition timing advance": (("ignition_timing_deg", "ignition_timing", "timing_deg", "obd:timing"), "P10"),
+    "throttle opening angle": (("throttle_pct", "absolute_throttle", "tps", "obd:tps"), "P13"),
+    "throttle position": (("throttle_pct", "absolute_throttle", "tps", "obd:tps"), "P13"),
     "accelerator pedal angle": (("accel_pedal_pct", "pedal_pct"), None),
-    "engine load": (("calculated_load", "engine_load", "obd:calc_load"), "P1"),
-    "engine load (calculated)": (("calculated_load", "engine_load", "obd:calc_load"), "P1"),
-    "engine load (4-byte)": (("calculated_load", "engine_load", "obd:calc_load"), "P1"),
-    "calculated engine load": (("calculated_load", "engine_load", "obd:calc_load"), "P1"),
-    "manifold absolute pressure": (("map_kpa", "obd:map"), "P7"),
+    "engine load": (("engine_load_pct", "calculated_load", "engine_load", "obd:calc_load"), "P1"),
+    "engine load (calculated)": (("engine_load_pct", "calculated_load", "engine_load", "obd:calc_load"), "P1"),
+    "engine load (4-byte)": (("engine_load_pct", "calculated_load", "engine_load", "obd:calc_load"), "P1"),
+    "calculated engine load": (("engine_load_pct", "calculated_load", "engine_load", "obd:calc_load"), "P1"),
+    "manifold absolute pressure": (("manifold_kpa", "map_kpa", "obd:map"), "P7"),
     "manifold relative pressure": (("boost_kpa", "manifold_rel_pressure"), "P25"),
     "manifold relative sea level pressure": (("boost_kpa", "manifold_rel_pressure"), "P25"),
-    "a/f correction #1": (("stft_b1", "obd:stft_b1"), "P3"),
-    "a/f learning #1": (("ltft_b1", "obd:ltft_b1"), "P4"),
-    "short term fuel trim": (("stft_b1", "obd:stft_b1"), "P3"),
-    "short term fuel trim b1": (("stft_b1", "obd:stft_b1"), "P3"),
-    "long term fuel trim": (("ltft_b1", "obd:ltft_b1"), "P4"),
-    "long term fuel trim b1": (("ltft_b1", "obd:ltft_b1"), "P4"),
+    "a/f correction #1": (("stft_pct", "stft_b1", "obd:stft_b1"), "P3"),
+    "a/f learning #1": (("ltft_pct", "ltft_b1", "obd:ltft_b1"), "P4"),
+    "short term fuel trim": (("stft_pct", "stft_b1", "obd:stft_b1"), "P3"),
+    "short term fuel trim b1": (("stft_pct", "stft_b1", "obd:stft_b1"), "P3"),
+    "long term fuel trim": (("ltft_pct", "ltft_b1", "obd:ltft_b1"), "P4"),
+    "long term fuel trim b1": (("ltft_pct", "ltft_b1", "obd:ltft_b1"), "P4"),
     "short term fuel trim b2": (("stft_b2", "obd:stft_b2"), "P5"),
     "long term fuel trim b2": (("ltft_b2", "obd:ltft_b2"), "P6"),
-    "a/f sensor #1": (("afr_b1", "wideband_afr"), "P58"),
+    "a/f sensor #1": (("afr", "afr_b1", "wideband_afr"), "P58"),
     "battery voltage": (("battery_v", "battery_voltage", "obd:control_voltage"), "P17"),
     "knock sum": (("knock_sum", "knock_count"), None),
     "fine learning knock correction": (("flkc", "knock_timing_state"), None),
     "feedback knock correction": (("fbkc", "knock_timing_state"), None),
-    "gear": (("tcm_gear", "gear_raw"), None),
-    "gear (calculated)": (("tcm_gear", "gear_raw"), None),
+    "gear": (("gear", "gear_raw"), None),
+    "gear (calculated)": (("gear", "gear_raw"), None),
 }
 
 # RomRaider shorthand unit spellings -> canonical units.py strings.
@@ -334,6 +333,8 @@ def map_csv_columns_to_catalog(
     catalog: dashboard_channels.ChannelCatalog | None = None,
 ) -> tuple[tuple[CsvColumnMapping, ...], tuple[ProtocolParameter, ...], dict[str, str]]:
     """Map CSV column headers onto ``ChannelCatalog`` keys and synthesize ``csv:*`` specs."""
+    from nulz import recording
+
     label_index: dict[str, str] = {}
     if catalog is not None:
         for spec in catalog:
@@ -1000,18 +1001,18 @@ class CsvLogProvider(LogFormatProvider):
         self,
         path: Path | str,
         *,
-        can_id: int,
-        schema_path: Path | None = None,
         catalog: dashboard_channels.ChannelCatalog | None = None,
+        can_decoders=None,
+        rule_registry=None,
         progress=None,
     ):
-        from tools.can_dashboard import replay as dashboard_replay
+        from nulz import replay as dashboard_replay
 
         return dashboard_replay.load_timeline(
             path,
-            can_id,
-            schema_path=schema_path,
             catalog=catalog,
+            can_decoders=can_decoders,
+            rule_registry=rule_registry,
             progress=progress,
         )
 
@@ -1058,7 +1059,7 @@ class LogFormatRegistry:
 
 
 def default_log_format_registry() -> LogFormatRegistry:
-    from tools.can_dashboard.formats.providers import builtin_log_format_providers
+    from nulz.formats.providers import builtin_log_format_providers
 
     reg = LogFormatRegistry()
     for provider in builtin_log_format_providers():

@@ -5,8 +5,8 @@ from __future__ import annotations
 import hashlib
 from typing import Any, Callable, Sequence
 
-from tools.can_dashboard.flashing.types import FlashCapabilities, FlashEcuIdentity
-from tools.can_dashboard.plugins.api import FlashResult
+from nulz.flashing.types import FlashCapabilities, FlashEcuIdentity
+from nulz.plugins.api import FlashResult
 
 
 class SimulatedFlashProvider:
@@ -18,9 +18,9 @@ class SimulatedFlashProvider:
         *,
         provider_id: str = "sim.flash",
         display_name: str = "Simulated ECU Flasher",
-        ecu_id: str = "JK08A",
-        rom_id: str = "JK08A",
-        mcu: str = "SH7058",
+        ecu_id: str = "SIM01",
+        rom_id: str = "SIM01",
+        mcu: str = "SIM-MCU",
         block_size: int = 0x10000,
         chunk_size: int = 0x4000,
         battery_voltage: float | None = 12.6,

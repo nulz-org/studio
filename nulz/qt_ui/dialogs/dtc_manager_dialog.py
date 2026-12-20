@@ -25,11 +25,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.diagnostics import (
+from nulz.diagnostics import (
     DiagnosticsProvider,
     DtcDescriptionCatalog,
 )
-from tools.can_dashboard.protocols.base import DtcEntry, ProtocolSession
+from nulz.protocols.base import DtcEntry, ProtocolSession
 
 
 class DtcManagerDialog(QDialog):
@@ -196,7 +196,7 @@ class DtcManagerDialog(QDialog):
         self.clear_btn.setEnabled(can_tx)
         if not has_sess:
             self.status_label.setText(
-                "No diagnostic protocol session attached (OBD-II / UDS / Nissan NCS / SSM2)."
+                "No diagnostic protocol session attached (OBD-II / UDS / plugin diagnostic protocol)."
             )
         elif not is_open:
             self.status_label.setText("Selected diagnostic session is closed.")
@@ -239,7 +239,7 @@ class DtcManagerDialog(QDialog):
             "pending": QColor("#f59e0b"),
             "permanent": QColor("#f97316"),
         }
-        from tools.can_dashboard.protocols.base import decode_j2012_dtc
+        from nulz.protocols.base import decode_j2012_dtc
 
         for row, entry in enumerate(entries):
             code_item = QTableWidgetItem(entry.code)
@@ -253,8 +253,7 @@ class DtcManagerDialog(QDialog):
                 or prov.protocol_id in ("uds", "ssm")
                 or "-" in (entry.code or "")
                 or (
-                    prov.protocol_id == "nissan_ncs"
-                    and raw_int > 0
+                    raw_int > 0
                     and decode_j2012_dtc(raw_int) != (entry.code or "").strip().upper()
                 )
             )

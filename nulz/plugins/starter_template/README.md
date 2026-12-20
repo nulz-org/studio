@@ -1,9 +1,9 @@
 # Starter Example Plugin (`example.starter`)
 
-Minimal template demonstrating a Plugin API v1.0 extension:
+Minimal template demonstrating a `nulz` Plugin API v1.0 extension using `nulz.sdk`:
 
 - `plugin.toml`: manifest declaring `id`, `version`, `api_version = "1.0"`,
-  `entrypoint = "plugin:create_plugin"`, and `capabilities`.
+  `entrypoint = "plugin:create_plugin"`, `default_enabled`, and `capabilities`.
 - `plugin.py`: strictly toolkit-free core registrations (`EventRuleProvider`,
   `PresetProvider`) plus optional Qt UI contribution (`StatusPillSpec` +
   `ctx.add_cleanup()`).
@@ -12,8 +12,8 @@ Minimal template demonstrating a Plugin API v1.0 extension:
 
 ```bash
 uv run python -c "
-from tools.can_dashboard.plugins.sdk import verify_plugin_contract
-report = verify_plugin_contract('tools/can_dashboard/plugins/starter_template')
+from nulz.sdk import verify_plugin_contract
+report = verify_plugin_contract('nulz/plugins/starter_template')
 print(report)
 assert report.passed
 "

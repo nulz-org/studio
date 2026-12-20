@@ -1,11 +1,10 @@
-"""Seekable replay of PEAK TRC 1.1, candump, and dashboard MLG recordings.
+"""Seekable replay of PEAK TRC 1.1, SocketCAN candump, CSV, and MLVLG v2 recordings.
 
-A replay loads the whole file into a timeline of source times before it
-plays. The player feeds the model on the window clock, so playback can pause,
-seek, change speed, and loop a region. A seek rebuilds the model: the map
-tracker and the acceleration timer resume from a checkpoint copy advanced to
-the warm-up start, and the model replays the seconds before the target so
-every rotating context and stock frame is current when playback continues.
+A replay loads the file into a time-ordered timeline before playback. The
+player maps host wall/monotonic time onto source time so playback can pause,
+seek, change speed, and loop a region. On seek, a checkpoint copy of the
+acceleration/drive observer restores history up to the warm-up boundary and
+replays the preceding window so derived state is current when playback resumes.
 """
 
 from __future__ import annotations
@@ -13,19 +12,18 @@ from __future__ import annotations
 from array import array
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
-import copy
 from dataclasses import dataclass
 import math
 from pathlib import Path
+import re
 import struct
 import time
 import warnings
 
-from tools.can_dashboard import csv_log
-from tools.can_dashboard import events as dashboard_events
-from tools.can_dashboard import recording
-from tools.can_dashboard.acceleration import DEFAULT_RANGES
-from tools.can_dashboard.events import (
+from nulz import channels as dashboard_channels
+from nulz import csv_log
+from nulz.acceleration import DEFAULT_RANGES
+from nulz.events import (
     ChannelStats,
     EventDetector,
     EventRecord,
@@ -42,17 +40,15 @@ from tools.can_dashboard.events import (
     save_sidecar,
     sidecar_path,
 )
-from tools.can_dashboard.sources import SourceStatus
-from tools.can_dashboard.model import (
-    OBSERVED_IDS,
-    _STOCK_FIELD_KEYS,
-    DashboardModel,
+from nulz.formats import mlvlg, trc as peak_trc_audit
+from nulz.model import (
     DriveObserver,
     FrameRecord,
     SnapshotRecord,
+    TelemetryModel,
+    _finite,
 )
-from tools.can_dashboard.formats import mlvlg, trc as peak_trc_audit
-from tools.logs import can_telemetry, can_telemetry_schema
+from nulz.sources import SourceStatus
 
 
 SPEEDS = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0)
@@ -60,12 +56,7 @@ WARMUP_SECONDS = 3.0
 CHECKPOINT_SECONDS = 1.0
 MAX_ITEMS_PER_STEP = 8000
 FLAG_ERROR = 0x01
-DRIVE_SOURCES = (
-    "seq8",
-    "vehicle_speed_kmh",
-    "ascd_button_raw",
-    "dashboard_state_raw",
-)
+FLAG_EXTENDED = 0x02
 MLG_HEADER = struct.Struct(">6sHIIIHH")
 _VALID_DLC_BYTES: dict[bytes, int] = {str(d).encode("ascii"): d for d in range(9)}
 _HEX_BYTE_MAP: dict[bytes, int] = {}
@@ -76,6 +67,51 @@ for _v in range(256):
     _HEX_BYTE_MAP[bytes((_hi_u[0], _lo_u[1]))] = _v
     _HEX_BYTE_MAP[bytes((_lo_u[0], _hi_u[1]))] = _v
 _PROGRESS_INTERVAL_SECONDS = 0.08
+
+_CANDUMP_HASH_RE = re.compile(
+    r"^\s*(?:\((?P<ts>\d+(?:\.\d+)?)\)\s+)?(?P<iface>\S+)\s+"
+    r"(?P<id>[0-9A-Fa-f]{1,8})#(?P<data>[0-9A-Fa-f]*)\s*$"
+)
+_CANDUMP_SPACED_RE = re.compile(
+    r"^\s*(?:\((?P<ts>\d+(?:\.\d+)?)\)\s+)?(?P<iface>\S+)\s+"
+    r"(?P<id>[0-9A-Fa-f]{1,8})\s+\[(?P<dlc>\d+)\]"
+    r"(?P<data>(?:\s+[0-9A-Fa-f]{2})*)\s*$"
+)
+
+
+def parse_candump_line(line: str) -> tuple[int, bytes, float | None, bool] | None:
+    """Parse one SocketCAN candump log line into ``(can_id, payload, timestamp, is_extended)``."""
+    if not line or line.lstrip().startswith("#"):
+        return None
+    match = _CANDUMP_HASH_RE.match(line)
+    if match is not None:
+        id_hex = match.group("id")
+        data_hex = match.group("data")
+        if len(data_hex) % 2 != 0:
+            return None
+        try:
+            can_id = int(id_hex, 16)
+            payload = bytes.fromhex(data_hex)
+            ts_raw = match.group("ts")
+            ts = float(ts_raw) if ts_raw is not None else None
+        except ValueError:
+            return None
+        is_ext = len(id_hex) > 3 or can_id > 0x7FF
+        return can_id, payload, ts, is_ext
+
+    match = _CANDUMP_SPACED_RE.match(line)
+    if match is not None:
+        id_hex = match.group("id")
+        try:
+            can_id = int(id_hex, 16)
+            payload = bytes.fromhex(match.group("data").strip())
+            ts_raw = match.group("ts")
+            ts = float(ts_raw) if ts_raw is not None else None
+        except ValueError:
+            return None
+        is_ext = len(id_hex) > 3 or can_id > 0x7FF
+        return can_id, payload, ts, is_ext
+    return None
 
 
 class ReplayError(ValueError):
@@ -107,7 +143,14 @@ class ReplayLoaded:
 class _ProgressReporter:
     """Rate-limited progress publisher with cooperative stop_event checks."""
 
-    __slots__ = ("_filename", "_emit", "_stop_event", "_started_at", "_last_emit", "_last_stage")
+    __slots__ = (
+        "_filename",
+        "_emit",
+        "_stop_event",
+        "_started_at",
+        "_last_emit",
+        "_last_stage",
+    )
 
     def __init__(self, filename: str, emit, stop_event=None) -> None:
         self._filename = filename
@@ -121,7 +164,9 @@ class _ProgressReporter:
         if self._stop_event is not None and self._stop_event.is_set():
             raise _ReplayCancelled()
 
-    def report(self, stage: str, fraction: float, detail: str, *, force: bool = False) -> None:
+    def report(
+        self, stage: str, fraction: float, detail: str, *, force: bool = False
+    ) -> None:
         self.check_cancelled()
         if self._emit is None:
             return
@@ -135,7 +180,9 @@ class _ProgressReporter:
             return
         self._last_emit = now
         self._last_stage = stage
-        clamped = 0.0 if fraction < 0.0 else (1.0 if fraction > 1.0 else float(fraction))
+        clamped = (
+            0.0 if fraction < 0.0 else (1.0 if fraction > 1.0 else float(fraction))
+        )
         self._emit(
             ReplayProgress(
                 filename=self._filename,
@@ -261,7 +308,6 @@ class ReplaySeries:
         p_lo = page_idx * page_sz
         p_hi = min(len(self.times), p_lo + page_sz)
         page_memo: dict[str, array] = {}
-        # Pre-seed memo with any already-cached dependency pages at this page_idx.
         computed = virtual_engine.evaluate_column_slice(
             key,
             self.columns,
@@ -371,8 +417,16 @@ class ReplaySeries:
         bin_dt = _snap_bin_dt(dt_win / buckets)
         inv_bin = 1.0 / bin_dt
         non_neg = self.times[0] >= 0.0
-        b_lo_idx = int(self.times[lo] * inv_bin) if non_neg else math.floor(self.times[lo] * inv_bin)
-        b_hi_idx = int(self.times[hi - 1] * inv_bin) if non_neg else math.floor(self.times[hi - 1] * inv_bin)
+        b_lo_idx = (
+            int(self.times[lo] * inv_bin)
+            if non_neg
+            else math.floor(self.times[lo] * inv_bin)
+        )
+        b_hi_idx = (
+            int(self.times[hi - 1] * inv_bin)
+            if non_neg
+            else math.floor(self.times[hi - 1] * inv_bin)
+        )
         p0 = b_lo_idx // self._DEC_BINS_PER_PAGE
         p1 = b_hi_idx // self._DEC_BINS_PER_PAGE
         if p0 == p1:
@@ -552,22 +606,16 @@ class ReplaySeries:
 
 
 class Timeline:
-    """Replay items of one file in non-decreasing source-time order.
-
-    Times are seconds from the start of the capture: the TRC offset, the MLG
-    elapsed time, or the candump time since the first line.
-    """
+    """Replay items of one file in non-decreasing source-time order."""
 
     kind = ""
-    # The cut last row that a TRC reader excluded, if any.
     incomplete_tail = None
 
-    def __init__(self, path, times, can_id):
+    def __init__(self, path: Path | str, times: array) -> None:
         self.path = Path(path)
         self.times = times
-        self.can_id = can_id
-        self._checkpoints = []
-        self._checkpoint_indices = []
+        self._checkpoints: list[tuple[int, DriveObserver]] = []
+        self._checkpoint_indices: list[int] = []
         self._timer_ranges: tuple[tuple[float, float], ...] = DEFAULT_RANGES
         self.mlg_markers: tuple[EventRecord, ...] = ()
         self.sidecar_markers: tuple[EventRecord, ...] = ()
@@ -575,25 +623,26 @@ class Timeline:
         self.auto_events: tuple[EventRecord, ...] = ()
         self.events: tuple[EventRecord, ...] = ()
         self.series: ReplaySeries | None = None
-        self.watch_session = None
+        self.channel_defs: tuple = ()
+        self.logparam_to_key: dict[str, str] = {}
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.times)
 
     @property
-    def duration(self):
+    def duration(self) -> float:
         return self.times[-1] if len(self.times) else 0.0
 
-    def index_after(self, time):
-        """Index of the first item later than time."""
-        return bisect_right(self.times, time)
+    def index_after(self, time_s: float) -> int:
+        """Index of the first item later than ``time_s``."""
+        return bisect_right(self.times, time_s)
 
-    def index_at(self, time):
-        """Index of the first item at or after time."""
-        return bisect_left(self.times, time)
+    def index_at(self, time_s: float) -> int:
+        """Index of the first item at or after ``time_s``."""
+        return bisect_left(self.times, time_s)
 
-    def observe(self, drive, index):
-        raise NotImplementedError
+    def observe(self, drive: DriveObserver, index: int) -> None:
+        del drive, index
 
     def build_checkpoints(
         self,
@@ -601,7 +650,7 @@ class Timeline:
         *,
         progress: _ProgressReporter | None = None,
         progress_range: tuple[float, float] = (0.0, 1.0),
-    ):
+    ) -> None:
         if timer_ranges is not None:
             merged_ranges: list[tuple[float, float]] = list(DEFAULT_RANGES)
             for pair in timer_ranges:
@@ -609,8 +658,8 @@ class Timeline:
                 if normalized not in merged_ranges:
                     merged_ranges.append(normalized)
             self._timer_ranges = tuple(merged_ranges)
-        drive = DriveObserver(self.can_id, timer_ranges=self._timer_ranges)
-        checkpoints = []
+        drive = DriveObserver(self._timer_ranges)
+        checkpoints: list[tuple[int, DriveObserver]] = []
         due = -math.inf
         times = self.times
         total = len(times)
@@ -619,40 +668,15 @@ class Timeline:
         p_span = p_hi - p_lo
         if progress is not None:
             progress.report("checkpoints", p_lo, "Building seek index...", force=True)
-        if isinstance(self, FrameTimeline):
-            ids_arr = self.ids
-            flags_arr = self.flags
-            payloads_list = self.payloads
-            drive_frame = drive.frame
-            if progress is None:
-                for index in range(total):
-                    t = times[index]
-                    if t >= due:
-                        checkpoints.append((index, drive.clone()))
-                        due = t + CHECKPOINT_SECONDS
-                    if not flags_arr[index]:
-                        drive_frame(t, ids_arr[index], payloads_list[index])
-            else:
-                for index in range(total):
-                    if (index & 0x7FFF) == 0:
-                        frac = p_lo + (p_span * index / total if total else 0.0)
-                        progress.report("checkpoints", frac, f"Indexing {index:,} / {total:,}...")
-                    t = times[index]
-                    if t >= due:
-                        checkpoints.append((index, drive.clone()))
-                        due = t + CHECKPOINT_SECONDS
-                    if not flags_arr[index]:
-                        drive_frame(t, ids_arr[index], payloads_list[index])
-        else:
-            for index in range(total):
-                if progress is not None and (index & 0x7FFF) == 0:
-                    frac = p_lo + (p_span * index / total if total else 0.0)
-                    progress.report("checkpoints", frac, f"Indexing {index:,} / {total:,}...")
-                t = times[index]
-                if t >= due:
-                    checkpoints.append((index, drive.clone()))
-                    due = t + CHECKPOINT_SECONDS
-                observe(drive, index)
+        for index in range(total):
+            if progress is not None and (index & 0x7FFF) == 0:
+                frac = p_lo + (p_span * index / total if total else 0.0)
+                progress.report("checkpoints", frac, f"Indexing {index:,} / {total:,}...")
+            t = times[index]
+            if t >= due:
+                checkpoints.append((index, drive.clone()))
+                due = t + CHECKPOINT_SECONDS
+            observe(drive, index)
         self._checkpoints = checkpoints
         self._checkpoint_indices = [index for index, _drive in checkpoints]
 
@@ -669,16 +693,16 @@ class Timeline:
         self.build_checkpoints(timer_ranges=(*self._timer_ranges, *additions))
         return True
 
-    def checkpoint_before(self, index):
-        """Return the checkpoint index and DriveObserver copy at or before index."""
+    def checkpoint_before(self, index: int) -> tuple[int, DriveObserver]:
+        """Return the checkpoint index and DriveObserver copy at or before ``index``."""
         position = bisect_right(self._checkpoint_indices, index) - 1
         if position < 0:
-            return 0, DriveObserver(self.can_id, timer_ranges=self._timer_ranges)
+            return 0, DriveObserver(self._timer_ranges)
         start, saved = self._checkpoints[position]
         return start, saved.clone()
 
-    def drive_at(self, index):
-        """Return a drive observer that has seen every item before index."""
+    def drive_at(self, index: int) -> DriveObserver:
+        """Return a drive observer that has seen every item before ``index``."""
         start, drive = self.checkpoint_before(index)
         for item in range(start, index):
             self.observe(drive, item)
@@ -742,7 +766,11 @@ class Timeline:
             self._persist_sidecar()
         self.rebuild_events()
         for item in self.events:
-            if item.is_manual and abs(item.time - event.time) <= 1e-6 and item.label == cleaned:
+            if (
+                item.is_manual
+                and abs(item.time - event.time) <= 1e-6
+                and item.label == cleaned
+            ):
                 return item
         return None
 
@@ -755,7 +783,7 @@ class Timeline:
     ) -> EventRecord:
         """Append a manual sidecar marker on this timeline without mutating raw logs."""
         clamped = max(0.0, min(float(self.duration), float(time_s)))
-        cleaned = (str(label).strip() if label is not None else "")
+        cleaned = str(label).strip() if label is not None else ""
         if not cleaned:
             manual_count = sum(1 for ev in self.events if ev.is_manual)
             cleaned = f"Marker {manual_count + 1}"
@@ -786,7 +814,11 @@ class Timeline:
             match = False
             if removed is None:
                 if time_s is not None and abs(item.time - float(time_s)) <= 1e-3:
-                    if label is None or item.label == str(label) or item.original_label == str(label):
+                    if (
+                        label is None
+                        or item.label == str(label)
+                        or item.original_label == str(label)
+                    ):
                         match = True
                 elif time_s is None and label is not None and item.label == str(label):
                     match = True
@@ -816,84 +848,93 @@ class Timeline:
 
 
 class FrameTimeline(Timeline):
-    """Standard frames that the dashboard consumes, and error records."""
+    """Raw CAN frames (11-bit and 29-bit) and error records for TRC/candump replay."""
 
-    def __init__(self, path, kind, times, ids, flags, payloads, can_id):
-        super().__init__(path, times, can_id)
+    def __init__(
+        self,
+        path: Path | str,
+        kind: str,
+        times: array,
+        ids: array,
+        flags: array,
+        payloads: list[bytes],
+    ) -> None:
+        super().__init__(path, times)
         self.kind = kind
         self.ids = ids
         self.flags = flags
         self.payloads = payloads
 
-    def item(self, index, received=None):
+    def item(self, index: int, received: float | None = None) -> FrameRecord:
+        flag = self.flags[index]
         return FrameRecord(
             arbitration_id=self.ids[index],
             data=self.payloads[index],
             timestamp=self.times[index],
             received_monotonic=received,
-            is_error_frame=bool(self.flags[index] & FLAG_ERROR),
+            is_extended_id=bool(flag & FLAG_EXTENDED),
+            is_error_frame=bool(flag & FLAG_ERROR),
         )
-
-    def observe(self, drive, index):
-        if not self.flags[index]:
-            drive.frame(self.times[index], self.ids[index], self.payloads[index])
 
 
 class RecordTimeline(Timeline):
-    """Snapshot records of a dashboard MLG recording, raw values by source."""
+    """Decoded snapshot records of an MLVLG v2 recording."""
 
     kind = "MLG"
 
-    def __init__(self, path, times, columns, can_id, *, channel_defs=()):
-        super().__init__(path, times, can_id)
+    def __init__(
+        self,
+        path: Path | str,
+        times: array,
+        columns: dict[str, array],
+        *,
+        channel_defs=(),
+    ) -> None:
+        super().__init__(path, times)
         self.columns = columns
         self.channel_defs = tuple(channel_defs)
-        self._drive_columns = tuple(
-            (name, columns[name]) for name in DRIVE_SOURCES if name in columns
-        )
+        self._speed_col = columns.get("vehicle_speed_kmh") or columns.get("speed_kmh")
 
-    def item(self, index, received=None):
+    def item(self, index: int, received: float | None = None) -> SnapshotRecord:
         return SnapshotRecord(
-            self.times[index],
-            {name: column[index] for name, column in self.columns.items()},
-            received,
+            timestamp=self.times[index],
+            values={name: column[index] for name, column in self.columns.items()},
+            received_monotonic=received,
+            decoded=True,
         )
 
-    def observe(self, drive, index):
-        drive.record(
-            self.times[index],
-            {name: column[index] for name, column in self._drive_columns},
-        )
+    def observe(self, drive: DriveObserver, index: int) -> None:
+        if self._speed_col is not None:
+            speed = self._speed_col[index]
+            if _finite(speed):
+                drive.update_speed(self.times[index], float(speed))
 
 
 class CsvTimeline(Timeline):
-    """Seekable decoded timeline loaded from a native or RomRaider Logger CSV file."""
+    """Seekable decoded timeline loaded from a CSV or TSV telemetry log."""
 
     kind = "CSV"
 
     def __init__(
         self,
-        path,
-        times,
-        columns,
-        can_id,
+        path: Path | str,
+        times: array,
+        columns: dict[str, array],
         *,
         channel_defs=(),
         logparam_to_key: dict[str, str] | None = None,
         mappings=(),
         delimiter: str = ",",
-    ):
-        super().__init__(path, times, can_id)
+    ) -> None:
+        super().__init__(path, times)
         self.columns = columns
         self.channel_defs = tuple(channel_defs)
         self.logparam_to_key = dict(logparam_to_key or {})
         self.mappings = tuple(mappings)
         self.delimiter = delimiter
-        self._drive_columns = tuple(
-            (name, columns[name]) for name in DRIVE_SOURCES if name in columns
-        )
+        self._speed_col = columns.get("vehicle_speed_kmh") or columns.get("speed_kmh")
 
-    def item(self, index, received=None):
+    def item(self, index: int, received: float | None = None) -> SnapshotRecord:
         row = {name: column[index] for name, column in self.columns.items()}
         lp_vals = None
         if self.logparam_to_key:
@@ -903,37 +944,36 @@ class CsvTimeline(Timeline):
                 if key in self.columns
             }
         return SnapshotRecord(
-            self.times[index],
-            row,
-            received,
+            timestamp=self.times[index],
+            values=row,
+            received_monotonic=received,
             logparam_values=lp_vals,
             decoded=True,
         )
 
-    def observe(self, drive, index):
-        if self._drive_columns:
-            drive.record(
-                self.times[index],
-                {name: column[index] for name, column in self._drive_columns},
-            )
+    def observe(self, drive: DriveObserver, index: int) -> None:
+        if self._speed_col is not None:
+            speed = self._speed_col[index]
+            if _finite(speed):
+                drive.update_speed(self.times[index], float(speed))
 
 
 class _FrameColumns:
-    def __init__(self):
+    def __init__(self) -> None:
         self.times = array("d")
-        self.ids = array("H")
+        self.ids = array("I")
         self.flags = array("B")
-        self.payloads = []
+        self.payloads: list[bytes] = []
 
-    def append(self, time, can_id, flags, payload):
-        if self.times and time < self.times[-1]:
-            time = self.times[-1]
-        self.times.append(time)
-        self.ids.append(can_id)
+    def append(self, time_s: float, can_id: int, flags: int, payload: bytes) -> None:
+        if self.times and time_s < self.times[-1]:
+            time_s = self.times[-1]
+        self.times.append(time_s)
+        self.ids.append(can_id & 0x1FFFFFFF)
         self.flags.append(flags)
         self.payloads.append(payload)
 
-    def timeline(self, path, kind, can_id):
+    def timeline(self, path: Path | str, kind: str) -> FrameTimeline:
         return FrameTimeline(
             path,
             kind,
@@ -941,37 +981,21 @@ class _FrameColumns:
             self.ids,
             self.flags,
             self.payloads,
-            can_id,
         )
 
 
-def _telemetry_ids(can_id: int) -> set[int]:
-    return set(range(can_id, can_id + can_telemetry_schema.WATCH_FRAME_OFFSET + 1))
-
-
 def _load_trc(
-    path,
-    can_id,
+    path: Path | str,
     *,
     progress: _ProgressReporter | None = None,
     progress_range: tuple[float, float] = (0.0, 1.0),
-):
+) -> FrameTimeline:
     path = Path(path)
-    kept = _telemetry_ids(can_id) | set(OBSERVED_IDS)
-    kept_id_bytes: dict[bytes, int] = {}
-    for cid in kept:
-        kept_id_bytes[f"{cid:04X}".encode("ascii")] = cid
-        kept_id_bytes[f"{cid:04x}".encode("ascii")] = cid
-
     columns = _FrameColumns()
-    times_arr = columns.times
-    ids_arr = columns.ids
-    flags_arr = columns.flags
-    payloads_list = columns.payloads
-    times_append = times_arr.append
-    ids_append = ids_arr.append
-    flags_append = flags_arr.append
-    payloads_append = payloads_list.append
+    times_append = columns.times.append
+    ids_append = columns.ids.append
+    flags_append = columns.flags.append
+    payloads_append = columns.payloads.append
     last_time = -math.inf
 
     hex_byte = _HEX_BYTE_MAP
@@ -986,7 +1010,9 @@ def _load_trc(
     p_lo, p_hi = progress_range
     p_span = p_hi - p_lo
     if progress is not None:
-        progress.report("reading", p_lo, f"Reading TRC (0.0 / {size_mb:.1f} MB)...", force=True)
+        progress.report(
+            "reading", p_lo, f"Reading TRC (0.0 / {size_mb:.1f} MB)...", force=True
+        )
 
     incomplete_tail = None
     bytes_read = 0
@@ -1012,9 +1038,13 @@ def _load_trc(
                 except ValueError:
                     value = math.nan
                 if not math.isfinite(value) or not 0 <= value <= 0xFFFFFFFF:
-                    raise peak_trc_audit.TraceError(f"{path}:{line_number}: invalid Unix start seconds")
+                    raise peak_trc_audit.TraceError(
+                        f"{path}:{line_number}: invalid Unix start seconds"
+                    )
                 if unix_start_seconds is not None and value != unix_start_seconds:
-                    raise peak_trc_audit.TraceError(f"{path}:{line_number}: conflicting Unix start seconds")
+                    raise peak_trc_audit.TraceError(
+                        f"{path}:{line_number}: conflicting Unix start seconds"
+                    )
                 unix_start_seconds = value
                 continue
             header = peak_trc_audit.HEADER_RE.match(line)
@@ -1042,7 +1072,8 @@ def _load_trc(
                         reason=str(err),
                     )
                     warnings.warn(
-                        f"{path}: excluded incomplete last row {lno} ({len(stripped_row)} bytes): {err}",
+                        f"{path}: excluded incomplete last row {lno} "
+                        f"({len(stripped_row)} bytes): {err}",
                         peak_trc_audit.IncompleteTailWarning,
                         stacklevel=2,
                     )
@@ -1060,15 +1091,15 @@ def _load_trc(
                     flags_append(FLAG_ERROR)
                     payloads_append(b"")
                 return True
-            if rec.extended or rec.remote or rec.can_id not in kept:
+            if rec.remote:
                 return True
             if t_s < last_time:
                 t_s = last_time
             else:
                 last_time = t_s
             times_append(t_s)
-            ids_append(rec.can_id)
-            flags_append(0)
+            ids_append(rec.can_id & 0x1FFFFFFF)
+            flags_append(FLAG_EXTENDED if rec.extended else 0)
             payloads_append(rec.data if type(rec.data) is bytes else bytes(rec.data))
             return True
 
@@ -1094,16 +1125,17 @@ def _load_trc(
             n_parts = len(parts)
             if n_parts == 0 or parts[0][0] == 59:  # b';'
                 continue
-            if n_parts >= 5 and (parts[2] == rx_tok or parts[2] == tx_tok) and parts[0][-1] == 41:
+            if (
+                n_parts >= 5
+                and (parts[2] == rx_tok or parts[2] == tx_tok)
+                and parts[0][-1] == 41
+            ):
                 dlc = valid_dlc.get(parts[4])
                 if dlc is not None and n_parts == 5 + dlc:
                     id_tok = parts[3]
-                    cid = kept_id_bytes.get(id_tok)
-                    if cid is None:
-                        if len(id_tok) in (4, 8):
-                            continue
-                    else:
+                    if len(id_tok) in (4, 8):
                         try:
+                            cid = int(id_tok, 16)
                             t_s = float(parts[1]) / 1000.0
                             if dlc == 8:
                                 payload = bytes((
@@ -1128,26 +1160,24 @@ def _load_trc(
                         else:
                             last_time = t_s
                         times_append(t_s)
-                        ids_append(cid)
-                        flags_append(0)
+                        ids_append(cid & 0x1FFFFFFF)
+                        flags_append(FLAG_EXTENDED if len(id_tok) == 8 else 0)
                         payloads_append(payload)
                         continue
             _append_fallback(line_number, raw, True)
 
-    timeline = columns.timeline(path, "TRC", can_id)
+    timeline = columns.timeline(path, "TRC")
     timeline.incomplete_tail = incomplete_tail
     return timeline
 
 
 def _load_candump(
-    path,
-    can_id,
+    path: Path | str,
     *,
     progress: _ProgressReporter | None = None,
     progress_range: tuple[float, float] = (0.0, 1.0),
-):
+) -> FrameTimeline:
     path = Path(path)
-    kept = _telemetry_ids(can_id) | set(OBSERVED_IDS)
     columns = _FrameColumns()
     first = None
     last = 0.0
@@ -1156,7 +1186,9 @@ def _load_candump(
     p_lo, p_hi = progress_range
     p_span = p_hi - p_lo
     if progress is not None:
-        progress.report("reading", p_lo, f"Reading candump (0.0 / {size_mb:.1f} MB)...", force=True)
+        progress.report(
+            "reading", p_lo, f"Reading candump (0.0 / {size_mb:.1f} MB)...", force=True
+        )
     bytes_read = 0
     with path.open("r", encoding="utf-8", buffering=262144) as source:
         for idx, line in enumerate(source):
@@ -1168,32 +1200,29 @@ def _load_candump(
                     frac,
                     f"Reading candump ({bytes_read / (1024 * 1024):.1f} / {size_mb:.1f} MB)...",
                 )
-            parsed = can_telemetry.parse_candump_line(line)
+            parsed = parse_candump_line(line)
             if parsed is None:
                 continue
-            frame_id, payload, timestamp = parsed
+            frame_id, payload, timestamp, is_ext = parsed
             if timestamp is not None:
                 if first is None:
                     first = timestamp
                 last = max(last, timestamp - first)
-            if frame_id in kept:
-                columns.append(last, frame_id, 0, payload)
-    return columns.timeline(path, "candump", can_id)
-
-
-def _channel_key(name):
-    return recording.current_channel_name(name).lower()
+            columns.append(last, frame_id, FLAG_EXTENDED if is_ext else 0, payload)
+    return columns.timeline(path, "candump")
 
 
 def _load_mlg(
-    path,
-    can_id,
-    schema_path,
+    path: Path | str,
     *,
+    catalog=None,
     progress: _ProgressReporter | None = None,
     progress_range: tuple[float, float] = (0.0, 1.0),
-):
+) -> RecordTimeline:
     path = Path(path)
+    eff_catalog = (
+        catalog if catalog is not None else dashboard_channels.ChannelCatalog.default()
+    )
     p_lo, p_hi = progress_range
     p_span = p_hi - p_lo
     if progress is not None:
@@ -1202,66 +1231,77 @@ def _load_mlg(
     total_bytes = len(data)
     size_mb = total_bytes / (1024 * 1024)
     data_begin, record_length, fields = mlvlg.parse_header_and_fields(path, data)
-    watch_session = recording.load_watch_sidecar(path)
-    sources_by_name = {
-        _channel_key(binding.spec.name): binding.source
-        for binding in recording.build_bindings(schema_path, watch_session=watch_session)
-    }
-    sources: list[str | None] = []
+
+    elapsed_position: int | None = None
+    date_position: int | None = None
+    column_keys: list[str | None] = []
     extra_channel_defs = []
-    used_extra_keys: set[str] = set()
-    for field in fields:
-        src = sources_by_name.get(_channel_key(field.name))
-        if src is None:
-            raw_name = (field.name or "").strip()
-            if raw_name:
-                slug = csv_log._slugify(raw_name)
-                cat_low = (field.category or "").strip().lower()
-                prefix = "ext:" if "external" in cat_low else "mlg:"
-                cand = f"{prefix}{slug}"
-                suffix = 2
-                while cand in used_extra_keys:
-                    cand = f"{prefix}{slug}_{suffix}"
-                    suffix += 1
-                used_extra_keys.add(cand)
-                src = cand
-                extra_channel_defs.append(
-                    csv_log.ProtocolParameter(
-                        key=cand,
-                        param_id=slug,
-                        label=raw_name,
-                        group=field.category or "MLG Extra",
-                        unit=field.units or "",
-                        digits=max(0, int(field.digits)),
-                        numeric=True,
-                        description=f"MLG recorded channel {raw_name!r}",
-                    )
-                )
-        sources.append(src)
-    if "elapsed" not in sources or "seq8" not in sources:
-        raise ReplayError(
-            f"{path.name} is not a v3 dashboard MLG recording: it has no "
-            "Elapsed or Telemetry seq channel"
-        )
-    elapsed_position = sources.index("elapsed")
-    seq_position = sources.index("seq8")
-    columns = {}
-    kept_appends = []
-    for position, source in enumerate(sources):
-        if source is None or source in {"date", "elapsed"}:
+    used_keys: set[str] = set()
+
+    for idx, fld in enumerate(fields):
+        raw_name = (fld.name or "").strip()
+        low = raw_name.lower()
+        if low in ("elapsed", "time", "time_s", "timestamp") and elapsed_position is None:
+            elapsed_position = idx
+            column_keys.append(None)
             continue
-        column = columns.setdefault(source, array("f"))
+        if low == "date" and date_position is None:
+            date_position = idx
+            column_keys.append(None)
+            continue
+        if not raw_name:
+            column_keys.append(None)
+            continue
+
+        resolved = eff_catalog.resolve_key(raw_name, prefer_exact=True)
+        if resolved is not None and resolved not in used_keys:
+            key = resolved
+        else:
+            slug = csv_log._slugify(raw_name)
+            cat_low = (fld.category or "").strip().lower()
+            if slug in eff_catalog and slug not in used_keys:
+                key = slug
+            else:
+                prefix = "ext:" if "external" in cat_low else ""
+                base_cand = f"{prefix}{slug}" if prefix else slug
+                key = base_cand
+                suffix = 2
+                while key in used_keys:
+                    key = f"{base_cand}_{suffix}"
+                    suffix += 1
+                if key not in eff_catalog:
+                    extra_channel_defs.append(
+                        csv_log.ProtocolParameter(
+                            key=key,
+                            param_id=slug,
+                            label=raw_name,
+                            group=fld.category or "MLG Channels",
+                            unit=fld.units or "",
+                            digits=max(0, int(fld.digits)),
+                            numeric=True,
+                            description=f"MLG recorded channel {raw_name!r}",
+                        )
+                    )
+        used_keys.add(key)
+        column_keys.append(key)
+
+    columns: dict[str, array] = {}
+    kept_appends = []
+    for position, key in enumerate(column_keys):
+        if key is None:
+            continue
+        column = columns.setdefault(key, array("f"))
         fld = fields[position]
         scale = float(getattr(fld, "scale", 1.0))
         transform = float(getattr(fld, "transform", 0.0))
-        is_extra = source in used_extra_keys
-        needs_scale = is_extra and (
+        needs_scale = (
             (math.isfinite(scale) and scale != 1.0)
             or (math.isfinite(transform) and transform != 0.0)
         )
         kept_appends.append((position, column.append, needs_scale, scale, transform))
+
     record = struct.Struct(
-        ">" + "".join(mlvlg.FIELD_STRUCTS[field.field_type][1:] for field in fields)
+        ">" + "".join(mlvlg.FIELD_STRUCTS[fld.field_type][1:] for fld in fields)
     )
     unpack_from = record.unpack_from
     u16_unpack_from = struct.Struct(">H").unpack_from
@@ -1270,15 +1310,16 @@ def _load_mlg(
     times_append = times.append
     mlg_markers: list[EventRecord] = []
     offset = data_begin
-    last_tick = None
     last_data_elapsed: float | None = None
     last_data_ticks: int | None = None
+    cumulative_tick_s: float = 0.0
     pending_early_markers: list[tuple[int, str]] = []
     block_counter = 0
     data_records = 0
     marker_size = mlvlg.MLG_MARKER_MESSAGE_SIZE
     data_block_size = 4 + record_length + 1
     marker_block_size = 4 + marker_size
+
     while offset < total_bytes:
         if progress is not None and (block_counter & 0x1FFF) == 0:
             frac = p_lo + (p_span * offset / total_bytes if total_bytes else 0.0)
@@ -1307,7 +1348,10 @@ def _load_mlg(
                 pending_early_markers.append((marker_ticks, message))
             else:
                 delta_ticks = (marker_ticks - last_data_ticks) & 0xFFFF
-                marker_time = last_data_elapsed + delta_ticks / mlvlg.TIMESTAMP_TICKS_PER_SECOND
+                marker_time = (
+                    last_data_elapsed
+                    + delta_ticks / mlvlg.TIMESTAMP_TICKS_PER_SECOND
+                )
                 mlg_markers.append(
                     EventRecord(
                         time=marker_time,
@@ -1332,12 +1376,25 @@ def _load_mlg(
         data_ticks = u16_unpack_from(data, offset + 2)[0]
         values = unpack_from(data, payload_start)
         offset += data_block_size
-        t_val = float(values[elapsed_position])
+
+        if elapsed_position is not None:
+            t_val = float(values[elapsed_position])
+            if not math.isfinite(t_val) or t_val < 0.0:
+                t_val = last_data_elapsed if last_data_elapsed is not None else 0.0
+        else:
+            if last_data_ticks is not None:
+                delta_ticks = (data_ticks - last_data_ticks) & 0xFFFF
+                cumulative_tick_s += delta_ticks / mlvlg.TIMESTAMP_TICKS_PER_SECOND
+            t_val = cumulative_tick_s
+
         if last_data_elapsed is not None and t_val < last_data_elapsed:
             t_val = last_data_elapsed
+
         if pending_early_markers:
             for marker_ticks, message in pending_early_markers:
-                marker_time = min(t_val, marker_ticks / mlvlg.TIMESTAMP_TICKS_PER_SECOND)
+                marker_time = min(
+                    t_val, marker_ticks / mlvlg.TIMESTAMP_TICKS_PER_SECOND
+                )
                 mlg_markers.append(
                     EventRecord(
                         time=marker_time,
@@ -1348,8 +1405,7 @@ def _load_mlg(
                     )
                 )
             pending_early_markers.clear()
-        # Clamp any marker recorded right before this data block so timestamp
-        # wrap over a long silent gap cannot place a marker past the next block.
+
         if mlg_markers and mlg_markers[-1].time > t_val:
             clamped_t = last_data_elapsed if last_data_elapsed is not None else t_val
             prev = mlg_markers[-1]
@@ -1360,46 +1416,36 @@ def _load_mlg(
                 source=prev.source,
                 original_label=prev.original_label,
             )
+
         last_data_elapsed = t_val
         last_data_ticks = data_ticks
-        seq = values[seq_position]
-        if seq == last_tick:
-            # A bridge record repeats the last snapshot across a gap.
-            continue
-        last_tick = seq
         if times and t_val < times[-1]:
             t_val = times[-1]
         times_append(t_val)
         for position, append_fn, needs_scale, scale, transform in kept_appends:
             raw_v = values[position]
-            if needs_scale and math.isfinite(raw_v):
+            if needs_scale and _finite(raw_v):
                 append_fn((float(raw_v) + transform) * scale)
             else:
-                append_fn(raw_v)
+                append_fn(float(raw_v) if _finite(raw_v) else math.nan)
+
     if data_records == 0:
         raise mlvlg.MlvlgError(f"{path}: MLVLG contains no data records")
-    timeline = RecordTimeline(path, times, columns, can_id, channel_defs=extra_channel_defs)
-    timeline.watch_session = watch_session
+    timeline = RecordTimeline(path, times, columns, channel_defs=extra_channel_defs)
     timeline.mlg_markers = tuple(mlg_markers)
     return timeline
 
 
 def _load_csv(
-    path,
-    can_id,
-    schema_path,
+    path: Path | str,
     *,
     catalog=None,
     progress: _ProgressReporter | None = None,
     progress_range: tuple[float, float] = (0.0, 1.0),
 ) -> CsvTimeline:
-    eff_catalog = catalog
-    if eff_catalog is None and schema_path is not None and Path(schema_path).is_file():
-        from tools.can_dashboard import channels as dashboard_channels
-
-        eff_catalog = dashboard_channels.ChannelCatalog.from_schema(
-            can_telemetry.load_schema(schema_path)
-        )
+    eff_catalog = (
+        catalog if catalog is not None else dashboard_channels.ChannelCatalog.default()
+    )
     parsed = csv_log.parse_csv_log(
         path,
         catalog=eff_catalog,
@@ -1410,7 +1456,6 @@ def _load_csv(
         parsed.path,
         parsed.times,
         parsed.columns,
-        can_id,
         channel_defs=parsed.channel_defs,
         logparam_to_key=parsed.logparam_to_key,
         mappings=parsed.mappings,
@@ -1421,20 +1466,17 @@ def _load_csv(
 def build_analysis(
     timeline: Timeline,
     *,
-    schema_path: Path = can_telemetry.DEFAULT_SCHEMA,
+    can_decoders=None,
+    rule_registry=None,
     progress: _ProgressReporter | None = None,
     progress_range: tuple[float, float] = (0.0, 1.0),
 ) -> tuple[tuple[EventRecord, ...], ReplaySeries]:
-    """Single linear pass producing deterministic auto-events and ReplaySeries."""
-    replay_model = DashboardModel(
-        timeline.can_id,
-        1,
-        schema_path,
-        timer_ranges=timeline._timer_ranges,
+    """Single linear pass producing deterministic plugin auto-events and ``ReplaySeries``."""
+    replay_model = TelemetryModel(
+        can_decoders=can_decoders,
+        acceleration_ranges=timeline._timer_ranges,
     )
-    if timeline.watch_session is not None:
-        replay_model.set_watch_session(timeline.watch_session)
-    detector = EventDetector()
+    detector = EventDetector(rule_registry=rule_registry)
     auto_events: list[EventRecord] = []
     series_times = array("d")
     series_times_append = series_times.append
@@ -1464,182 +1506,59 @@ def build_analysis(
                     columns[key] = col
                     col_items.append((key, col.append))
 
-    is_record = isinstance(timeline, RecordTimeline)
-    last_stock_sample = -math.inf
-    saw_snapshot = False
     times = timeline.times
     total = len(times)
     p_lo, p_hi = progress_range
     p_span = p_hi - p_lo
     if progress is not None:
         progress.report("analyzing", p_lo, f"Analyzing 0 / {total:,}...", force=True)
-    if is_record:
-        tl_cols = timeline.columns
-        seq_col = tl_cols.get("seq8")
-        verified_col = tl_cols.get("schema_verified")
-        speed_col = tl_cols.get("vehicle_speed_kmh")
-        rpm_col = tl_cols.get("stock_rpm")
-        gear_col = tl_cols.get("gear_raw")
-        tcm_gear_col = tl_cols.get("tcm_gear")
-        ascd_col = tl_cols.get("ascd_button_raw")
-        dash_col = tl_cols.get("dashboard_state_raw")
-        stock_cols = tuple(
-            (key, tl_cols[key])
-            for key in _STOCK_FIELD_KEYS
-            if key in tl_cols
-        )
-        field_cols = tuple(
-            (name, tl_cols[name])
-            for name in replay_model._field_names
-            if name in tl_cols
-        )
-        watch_cols = ()
-        if timeline.watch_session is not None:
-            watch_cols = tuple(
-                (
-                    slot.name,
-                    tl_cols[f"watch:{slot.name}"]
-                    if f"watch:{slot.name}" in tl_cols
-                    else tl_cols[slot.name],
-                )
-                for group in timeline.watch_session.groups
-                for slot in group
-                if f"watch:{slot.name}" in tl_cols or slot.name in tl_cols
-            )
-        extra_ext_cols = tuple(
-            (k, col) for k, col in tl_cols.items() if k.startswith("ext:")
-        )
-        extra_proto_cols = tuple(
-            (k, col)
-            for k, col in tl_cols.items()
-            if k.startswith(("obd:", "uds:", "ncs:", "ssm:", "csv:", "mlg:"))
-        )
-        proc_cols = replay_model.process_record_columns
-        det_obs = detector.observe
+
+    det_obs = detector.observe
+    if isinstance(timeline, (RecordTimeline, CsvTimeline)):
         for index in range(total):
             if progress is not None and (index & 0x07FF) == 0:
                 frac = p_lo + (p_span * index / total if total else 0.0)
-                progress.report("analyzing", frac, f"Analyzing {index:,} / {total:,} records...")
+                progress.report(
+                    "analyzing",
+                    frac,
+                    f"Analyzing {index:,} / {total:,} records...",
+                )
             t = times[index]
-            if extra_ext_cols:
-                replay_model.update_external_values(
-                    {k: col[index] for k, col in extra_ext_cols}, now=t
-                )
-            if extra_proto_cols:
-                replay_model.update_protocol_values(
-                    {k: col[index] for k, col in extra_proto_cols}, now=t
-                )
-            snap = proc_cols(
-                t,
-                index,
-                seq_col=seq_col,
-                verified_col=verified_col,
-                speed_col=speed_col,
-                rpm_col=rpm_col,
-                gear_col=gear_col,
-                tcm_gear_col=tcm_gear_col,
-                ascd_col=ascd_col,
-                dash_col=dash_col,
-                stock_cols=stock_cols,
-                field_cols=field_cols,
-                watch_cols=watch_cols,
-                now=t,
-            )
-            if snap is not None:
-                saw_snapshot = True
+            snap = timeline.item(index, t)
+            if replay_model.ingest_snapshot(snap, now=t):
                 ev = det_obs(t, replay_model)
                 if ev:
                     auto_events.extend(ev)
                 _record_row(t)
-            elif not saw_snapshot and (t - last_stock_sample) >= 0.02:
-                numeric = model_numeric()
-                if numeric:
-                    last_stock_sample = t
-                    ev = det_obs(t, replay_model)
-                    if ev:
-                        auto_events.extend(ev)
-                    _record_row(t)
-    elif isinstance(timeline, CsvTimeline):
-        det_obs = detector.observe
-        for index in range(total):
-            if progress is not None and (index & 0x07FF) == 0:
-                frac = p_lo + (p_span * index / total if total else 0.0)
-                progress.report("analyzing", frac, f"Analyzing {index:,} / {total:,} CSV rows...")
-            t = times[index]
-            replay_model.process_record(timeline.item(index, t), t)
-            ev = det_obs(t, replay_model)
-            if ev:
-                auto_events.extend(ev)
-            _record_row(t)
     elif isinstance(timeline, FrameTimeline):
-        ids_arr = timeline.ids
-        flags_arr = timeline.flags
-        payloads_list = timeline.payloads
-        proc_raw = replay_model.process_frame_raw
-        det_obs = detector.observe
         for index in range(total):
             if progress is not None and (index & 0x1FFF) == 0:
                 frac = p_lo + (p_span * index / total if total else 0.0)
-                progress.report("analyzing", frac, f"Analyzing {index:,} / {total:,} frames...")
+                progress.report(
+                    "analyzing",
+                    frac,
+                    f"Analyzing {index:,} / {total:,} frames...",
+                )
             t = times[index]
-            snap = proc_raw(
-                ids_arr[index],
-                payloads_list[index],
-                t,
-                bool(flags_arr[index] & FLAG_ERROR),
-                t,
-            )
-            if snap is not None:
-                saw_snapshot = True
+            frame = timeline.item(index, t)
+            if replay_model.ingest_frame(frame, now=t):
                 ev = det_obs(t, replay_model)
                 if ev:
                     auto_events.extend(ev)
                 _record_row(t)
-            elif not saw_snapshot and (t - last_stock_sample) >= 0.02:
-                # Capture stock-only traces (e.g. TRC without telemetry frames).
-                numeric = model_numeric()
-                if numeric:
-                    last_stock_sample = t
-                    ev = det_obs(t, replay_model)
-                    if ev:
-                        auto_events.extend(ev)
-                    _record_row(t)
-    else:
-        det_obs = detector.observe
-        for index in range(total):
-            if progress is not None and (index & 0x1FFF) == 0:
-                frac = p_lo + (p_span * index / total if total else 0.0)
-                progress.report("analyzing", frac, f"Analyzing {index:,} / {total:,}...")
-            t = times[index]
-            item = timeline.item(index, t)
-            snap = replay_model.process_frame(item, t)
-            if snap is not None:
-                saw_snapshot = True
-                ev = det_obs(t, replay_model)
-                if ev:
-                    auto_events.extend(ev)
-                _record_row(t)
-            elif not saw_snapshot and (t - last_stock_sample) >= 0.02:
-                numeric = model_numeric()
-                if numeric:
-                    last_stock_sample = t
-                    ev = det_obs(t, replay_model)
-                    if ev:
-                        auto_events.extend(ev)
-                    _record_row(t)
 
     gaps = detect_gaps(series_times)
     return tuple(auto_events), ReplaySeries(series_times, columns, gaps)
 
 
 def load_timeline(
-    path,
-    can_id,
-    schema_path=can_telemetry.DEFAULT_SCHEMA,
+    path: Path | str,
     *,
     catalog=None,
+    can_decoders=None,
+    rule_registry=None,
     progress: _ProgressReporter | None = None,
-):
+) -> Timeline:
     """Load one replay file; the suffix selects TRC, MLG, CSV, or candump."""
     path = Path(path)
     suffix = path.suffix.lower()
@@ -1653,22 +1572,21 @@ def load_timeline(
         ana_range = (0.60, 0.99)
     try:
         if suffix == ".trc":
-            timeline = _load_trc(path, can_id, progress=progress, progress_range=read_range)
+            timeline: Timeline = _load_trc(
+                path, progress=progress, progress_range=read_range
+            )
         elif suffix == ".mlg":
             timeline = _load_mlg(
-                path, can_id, schema_path, progress=progress, progress_range=read_range
+                path, catalog=catalog, progress=progress, progress_range=read_range
             )
         elif suffix in (".csv", ".tsv"):
             timeline = _load_csv(
-                path,
-                can_id,
-                schema_path,
-                catalog=catalog,
-                progress=progress,
-                progress_range=read_range,
+                path, catalog=catalog, progress=progress, progress_range=read_range
             )
         else:
-            timeline = _load_candump(path, can_id, progress=progress, progress_range=read_range)
+            timeline = _load_candump(
+                path, progress=progress, progress_range=read_range
+            )
     except (
         OSError,
         UnicodeError,
@@ -1681,13 +1599,13 @@ def load_timeline(
     if not len(timeline):
         raise ReplayError(f"{path.name} holds nothing to replay")
     timeline.build_checkpoints(progress=progress, progress_range=ckpt_range)
-    if schema_path is not None and Path(schema_path).is_file():
-        timeline.auto_events, timeline.series = build_analysis(
-            timeline,
-            schema_path=schema_path,
-            progress=progress,
-            progress_range=ana_range,
-        )
+    timeline.auto_events, timeline.series = build_analysis(
+        timeline,
+        can_decoders=can_decoders,
+        rule_registry=rule_registry,
+        progress=progress,
+        progress_range=ana_range,
+    )
     if progress is not None:
         progress.report("finalizing", 1.0, "Finalizing timeline...", force=True)
     sidecar_markers, sidecar_renames = load_sidecar(path)
@@ -1698,20 +1616,16 @@ def load_timeline(
 
 
 def load_replay(
-    path,
-    can_id,
-    schema_path,
+    path: Path | str,
     emit,
     stop_event=None,
     *,
     catalog=None,
+    can_decoders=None,
+    rule_registry=None,
     emit_progress: bool = False,
-):
-    """Load one replay file on a worker thread and emit its outcome.
-
-    An exception would end the worker without a status and leave the source
-    loading, so every failure becomes a terminal error status.
-    """
+) -> None:
+    """Load one replay file on a worker thread and emit its outcome."""
     replay_path = Path(path)
     reporter = (
         _ProgressReporter(
@@ -1723,12 +1637,13 @@ def load_replay(
         else None
     )
     try:
-        if reporter is not None:
-            timeline = load_timeline(
-                path, can_id, schema_path, catalog=catalog, progress=reporter
-            )
-        else:
-            timeline = load_timeline(path, can_id, schema_path, catalog=catalog)
+        timeline = load_timeline(
+            path,
+            catalog=catalog,
+            can_decoders=can_decoders,
+            rule_registry=rule_registry,
+            progress=reporter,
+        )
     except _ReplayCancelled:
         emit(SourceStatus("stopped", f"cancelled loading {replay_path.name}"))
         return
@@ -1736,114 +1651,102 @@ def load_replay(
         emit(SourceStatus("error", f"replay failed: {error}"))
         return
     except Exception as error:
-        emit(SourceStatus(
-            "error", f"replay failed: {type(error).__name__}: {error}"
-        ))
+        emit(
+            SourceStatus("error", f"replay failed: {type(error).__name__}: {error}")
+        )
         return
     emit(ReplayLoaded(timeline))
 
 
 class ReplayPlayer:
-    """Position, speed, and loop region of one loaded timeline.
+    """Position, speed, and loop region of one loaded timeline."""
 
-    The player maps the window clock onto source time from an anchor that
-    every play, seek, and speed change resets. It hands out index ranges;
-    the caller feeds them to the model and rebuilds the model on a seek.
-    """
-
-    def __init__(self, timeline, speed=1.0, loop=False):
+    def __init__(self, timeline: Timeline, speed: float = 1.0, loop: bool = False) -> None:
         self.timeline = timeline
         self.speed = speed
         self.loop = loop
-        self.loop_in = None
-        self.loop_out = None
-        self.position = 0.0
-        self.index = 0
-        self.playing = False
-        self._anchor_host = None
-        self._anchor_position = 0.0
+        self.loop_in: float | None = None
+        self.loop_out: float | None = None
+        self.position: float = 0.0
+        self.index: int = 0
+        self.playing: bool = False
+        self._anchor_host: float | None = None
+        self._anchor_position: float = 0.0
 
     @property
-    def duration(self):
+    def duration(self) -> float:
         return self.timeline.duration
 
-    def region(self):
-        """Source-time bounds of the loop region."""
+    def region(self) -> tuple[float, float]:
         start = 0.0 if self.loop_in is None else self.loop_in
         stop = self.duration if self.loop_out is None else self.loop_out
         return start, stop
 
-    def _stop(self):
+    def _stop(self) -> float:
         stop = self.region()[1]
         if not self.loop or self.position >= stop:
             return self.duration
         return stop
 
-    def at_stop(self):
+    def at_stop(self) -> bool:
         return self.position >= self._stop()
 
-    def past_region(self):
-        """Whether the position lies at or after the end of the loop region."""
+    def past_region(self) -> bool:
         return self.position >= self.region()[1]
 
-    def _anchor(self, host_now):
+    def _anchor(self, host_now: float) -> None:
         self._anchor_host = host_now
         self._anchor_position = self.position
 
-    def host_time(self, time, host_now):
-        """Window-clock time at which a source time plays, capped at now."""
+    def host_time(self, time_s: float, host_now: float) -> float:
         if self._anchor_host is None:
             return host_now
         return min(
             host_now,
-            self._anchor_host + (time - self._anchor_position) / self.speed,
+            self._anchor_host + (time_s - self._anchor_position) / self.speed,
         )
 
-    def seek_bounds(self, target):
-        """Clamped target and (warmup_first, warmup_last) indices without mutating cursor."""
+    def seek_bounds(self, target: float) -> tuple[float, int, int]:
         clamped = min(max(target, 0.0), self.duration)
         last = self.timeline.index_after(clamped)
         first = self.timeline.index_at(clamped - WARMUP_SECONDS)
         return clamped, first, last
 
-    def apply_seek(self, target, host_now):
-        """Atomically commit a seek position, index, and host anchor."""
+    def apply_seek(self, target: float, host_now: float) -> None:
         clamped = min(max(target, 0.0), self.duration)
         self.position = clamped
         self.index = self.timeline.index_after(clamped)
         self._anchor(host_now)
 
-    def seek(self, target, host_now):
-        """Move to target and return the index range that warms a new model."""
+    def seek(self, target: float, host_now: float) -> tuple[int, int]:
         clamped, first, last = self.seek_bounds(target)
         self.position = clamped
         self.index = last
         self._anchor(host_now)
         return first, last
 
-    def play(self, host_now):
+    def play(self, host_now: float) -> None:
         self.playing = True
         self._anchor(host_now)
 
-    def pause(self):
+    def pause(self) -> None:
         self.playing = False
 
-    def set_speed(self, speed, host_now):
+    def set_speed(self, speed: float, host_now: float) -> None:
         self.speed = speed
         self._anchor(host_now)
 
-    def set_loop_in(self):
+    def set_loop_in(self) -> None:
         self.loop_in = self.position
         if self.loop_out is not None and self.loop_out <= self.loop_in:
             self.loop_out = None
 
-    def set_loop_out(self):
+    def set_loop_out(self) -> None:
         self.loop_out = self.position
         if self.loop_in is not None and self.loop_in >= self.loop_out:
             self.loop_in = None
 
-    def plan_advance(self, host_now):
-        """Return the due item range at host_now without mutating the cursor."""
+    def plan_advance(self, host_now: float) -> AdvancePlan:
         first = self.index
         stop = self._stop()
         if not self.playing or self._anchor_host is None:
@@ -1854,10 +1757,7 @@ class ReplayPlayer:
                 stop_s=stop,
                 at_stop=False,
             )
-        target = (
-            self._anchor_position
-            + (host_now - self._anchor_host) * self.speed
-        )
+        target = self._anchor_position + (host_now - self._anchor_host) * self.speed
         at_stop = target >= stop
         if at_stop:
             target = stop
@@ -1870,13 +1770,13 @@ class ReplayPlayer:
             at_stop=at_stop,
         )
 
-    def commit_advance(self, plan, consumed_end, host_now):
-        """Commit the consumed prefix of plan and return whether stop was reached."""
+    def commit_advance(
+        self, plan: AdvancePlan, consumed_end: int, host_now: float
+    ) -> bool:
         consumed = max(plan.first, min(consumed_end, plan.due_end))
         if consumed < plan.due_end:
             self.index = consumed
             if consumed > plan.first:
-                # Fall behind the window clock rather than skipping items.
                 last_time = self.timeline.times[consumed - 1]
                 self.position = max(self.position, last_time)
                 self._anchor_host = host_now
@@ -1886,8 +1786,7 @@ class ReplayPlayer:
         self.position = max(self.position, plan.target_s)
         return plan.at_stop
 
-    def advance(self, host_now):
-        """Return the item range due now and whether playback hit its stop."""
+    def advance(self, host_now: float) -> tuple[int, int, bool]:
         plan = self.plan_advance(host_now)
         if not self.playing or self._anchor_host is None:
             return plan.first, plan.first, False
@@ -1896,8 +1795,8 @@ class ReplayPlayer:
         return plan.first, consumed_end, ended
 
 
-def next_speed(speed):
-    """The replay speed after speed in SPEEDS, wrapping to the slowest."""
+def next_speed(speed: float) -> float:
+    """The replay speed after ``speed`` in ``SPEEDS``, wrapping to the slowest."""
     for candidate in SPEEDS:
         if candidate > speed + 1e-9:
             return candidate

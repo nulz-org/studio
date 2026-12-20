@@ -16,15 +16,15 @@ import threading
 import time
 from typing import Any
 
-from tools.can_dashboard import PRODUCT_SLUG, __version__
-from tools.can_dashboard.agent.types import (
+from nulz import PRODUCT_SLUG, __version__
+from nulz.agent.types import (
     ChatMessage,
     SessionAgreement,
     SessionMetadata,
     UiAttachment,
     new_agent_id,
 )
-from tools.can_dashboard.mcp.grants import default_config_dir
+from nulz.mcp.grants import default_config_dir
 
 MAX_ARCHIVE_UNPACK_BYTES = 200 * 1024 * 1024  # 200 MiB safety ceiling
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")

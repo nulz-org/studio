@@ -31,8 +31,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.agent.chat_agent import ChatAgent
-from tools.can_dashboard.agent.types import (
+from nulz.agent.chat_agent import ChatAgent
+from nulz.agent.types import (
     AgentEvent,
     ChatMessage,
     ChatQuestion,
@@ -43,28 +43,28 @@ from tools.can_dashboard.agent.types import (
     UiAttachment,
     new_agent_id,
 )
-from tools.can_dashboard.mcp.bridge import (
+from nulz.mcp.bridge import (
     CanTxApprovalDecision,
     CanTxConfirmationRequest,
 )
-from tools.can_dashboard.qt_ui.agent.agreements_dialog import AgreementsDialog
-from tools.can_dashboard.qt_ui.agent.can_confirm_card import CanTxConfirmCard
-from tools.can_dashboard.qt_ui.agent.element_picker import (
+from nulz.qt_ui.agent.agreements_dialog import AgreementsDialog
+from nulz.qt_ui.agent.can_confirm_card import CanTxConfirmCard
+from nulz.qt_ui.agent.element_picker import (
     build_channel_attachment,
     build_replay_attachment,
     build_rom_attachment,
 )
-from tools.can_dashboard.qt_ui.agent.markdown_view import (
+from nulz.qt_ui.agent.markdown_view import (
     decode_deeplink_target,
     render_markdown_html,
     render_markdown_segments,
 )
-from tools.can_dashboard.qt_ui.agent.question_card import QuestionCard
-from tools.can_dashboard.qt_ui.agent.tool_permission_card import ToolPermissionCard
-from tools.can_dashboard.qt_ui.docks import CHANNEL_MIME_TYPE
-from tools.can_dashboard.qt_ui.icons import render_icon
-from tools.can_dashboard.qt_ui.rom.tree_dock import ROM_TABLE_MIME_TYPE
-from tools.can_dashboard.qt_ui.theme import (
+from nulz.qt_ui.agent.question_card import QuestionCard
+from nulz.qt_ui.agent.tool_permission_card import ToolPermissionCard
+from nulz.qt_ui.docks import CHANNEL_MIME_TYPE
+from nulz.qt_ui.icons import render_icon
+from nulz.qt_ui.rom.tree_dock import ROM_TABLE_MIME_TYPE
+from nulz.qt_ui.theme import (
     DARK_THEME,
     MONO_CSS,
     ThemeTokens,
@@ -73,7 +73,7 @@ from tools.can_dashboard.qt_ui.theme import (
 )
 
 if TYPE_CHECKING:
-    from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
+    from nulz.qt_ui.shell import DashboardMainWindow
 
 NEAR_BOTTOM_PX = 48
 

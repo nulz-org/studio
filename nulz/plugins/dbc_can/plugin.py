@@ -5,10 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Sequence
 
-from tools.can_dashboard.extensions import MenuContribution, MenuItemSpec
-from tools.can_dashboard.plugins.api import PLUGIN_API_VERSION, PluginManifest
-from tools.can_dashboard.plugins.dbc_can.protocol import DbcCanProtocol
-from tools.can_dashboard.plugins.host import PluginContext, UiPluginContext
+from nulz.extensions import MenuContribution, MenuItemSpec
+from nulz.plugins.api import PLUGIN_API_VERSION, PluginManifest
+from nulz.plugins.dbc_can.protocol import DbcCanProtocol
+from nulz.plugins.host import PluginContext, UiPluginContext
 
 DBC_CAN_PLUGIN_ID = "dbc_can"
 DBC_CAN_PLUGIN_VERSION = "1.0.0"

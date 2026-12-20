@@ -9,11 +9,11 @@ import threading
 import time
 from typing import Callable, Literal
 
-from tools.can_dashboard.model import FrameRecord
-from tools.can_dashboard.protocols.base import ProtocolSample
-from tools.can_dashboard.replay import ReplayLoaded, ReplayProgress
-from tools.can_dashboard.sources import ControlStatus, EcuIdentity, SourceStatus
-from tools.can_dashboard.transport.external_sensors import ExternalSensorSample
+from nulz.model import FrameRecord
+from nulz.protocols.base import ProtocolSample
+from nulz.replay import ReplayLoaded, ReplayProgress
+from nulz.sources import ControlStatus, EcuIdentity, SourceStatus
+from nulz.transport.external_sensors import ExternalSensorSample
 
 Resource = Literal["source", "mlg", "trc", "excerpt", "settings", "external", "protocol"]
 Offer = Literal["accepted", "frame_limit", "sealed"]

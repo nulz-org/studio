@@ -33,15 +33,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.channels import (
+from nulz.channels import (
     ALERT_OPS,
     AlertRule,
     ChannelCatalog,
     sanitize_alerts,
 )
-from tools.can_dashboard.extensions import WidgetRegistry
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens, configure_form_layout
-from tools.can_dashboard.workspace import (
+from nulz.extensions import WidgetRegistry
+from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, configure_form_layout
+from nulz.workspace import (
     TimerRange,
     WidgetSpec,
     group_ids_by_unit,
@@ -446,11 +446,11 @@ class WidgetEditorDialog(QDialog):
         self._rebuild_note_images()
 
         # Page 7: Road Dyno vehicle preset
-        from tools.can_dashboard.qt_ui.widgets.road_dyno import (
+        from nulz.qt_ui.widgets.road_dyno import (
             _DYNO_PROFILE_KEYS,
             classify_dyno_options,
         )
-        from tools.can_dashboard.road_dyno import VEHICLE_DYNO_PRESETS, VehicleDynoProfile
+        from nulz.road_dyno import VEHICLE_DYNO_PRESETS, VehicleDynoProfile
 
         dyno_page = QWidget()
         dbox = QVBoxLayout(dyno_page)
@@ -503,7 +503,7 @@ class WidgetEditorDialog(QDialog):
             self.note_images_list.addItem(item)
 
     def _note_add_image(self) -> None:
-        from tools.can_dashboard.qt_ui.widgets.note import (
+        from nulz.qt_ui.widgets.note import (
             MAX_NOTE_IMAGES,
             encode_image_file_to_note_entry,
         )
@@ -923,7 +923,7 @@ class WidgetEditorDialog(QDialog):
                 "images": [dict(im) for im in self._note_images],
             }
         elif wtype == "road_dyno":
-            from tools.can_dashboard.road_dyno import VEHICLE_DYNO_PRESETS
+            from nulz.road_dyno import VEHICLE_DYNO_PRESETS
 
             chosen_preset = str(self.dyno_preset_combo.currentData() or "").strip().lower()
             if chosen_preset == "__custom__" and self._dyno_initial_options:

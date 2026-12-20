@@ -7,7 +7,7 @@ import re
 from typing import Any, Mapping
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
+from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
 
 _FENCE_OPEN_RE = re.compile(r"^(\s*)(`{3,}|~{3,})([A-Za-z0-9_+-]*)\s*$")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)(?:\s+#+\s*)?$")

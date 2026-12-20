@@ -33,7 +33,7 @@ def tire_diameter_mm_from_size(width_mm: float, aspect_pct: float, rim_inches: f
 class VehicleDynoProfile:
     """Vehicle mass, gearing, aero, tire, and atmospheric settings for Road Dyno."""
 
-    name: str = "V36 Skyline 250GT (VQ25HR 5AT, 3rd)"
+    name: str = "Generic Sedan (3rd gear)"
     mass_kg: float = 1620.0
     cd: float = 0.29
     frontal_area_m2: float = 2.22
@@ -141,11 +141,20 @@ class VehicleDynoProfile:
         }
 
     @classmethod
-    def from_dict(cls, raw: Mapping[str, Any] | None) -> VehicleDynoProfile:
+    def from_dict(
+        cls,
+        raw: Mapping[str, Any] | None,
+        *,
+        extra_presets: Mapping[str, VehicleDynoProfile] | None = None,
+    ) -> VehicleDynoProfile:
         if not isinstance(raw, Mapping):
             return cls().validated()
         preset_key = str(raw.get("preset", "") or "").strip().lower()
-        base = VEHICLE_DYNO_PRESETS.get(preset_key, cls())
+        base = None
+        if extra_presets:
+            base = extra_presets.get(preset_key)
+        if base is None:
+            base = VEHICLE_DYNO_PRESETS.get(preset_key, cls())
 
         def _f(key: str, default: float) -> float:
             val = raw.get(key)
@@ -193,37 +202,37 @@ class VehicleDynoProfile:
 
 
 VEHICLE_DYNO_PRESETS: dict[str, VehicleDynoProfile] = {
-    "vq25hr_v36_5at": VehicleDynoProfile(
-        name="V36 Skyline 250GT (VQ25HR 5AT, 3rd)",
-        mass_kg=1620.0,
+    "generic_sedan": VehicleDynoProfile(
+        name="Generic Sedan (3rd gear)",
+        mass_kg=1550.0,
         cd=0.29,
         frontal_area_m2=2.22,
         crr=0.013,
-        gear_ratio=1.531,
-        final_drive=3.692,
-        tire_diameter_mm=tire_diameter_mm_from_size(225, 55, 17),
-        max_rpm=7500.0,
+        gear_ratio=1.500,
+        final_drive=3.700,
+        tire_diameter_mm=tire_diameter_mm_from_size(225, 50, 17),
+        max_rpm=7000.0,
     ),
-    "vq37vhr_370z_6mt": VehicleDynoProfile(
-        name="Nissan 370Z (VQ37VHR 6MT, 3rd)",
-        mass_kg=1560.0,
+    "generic_coupe": VehicleDynoProfile(
+        name="Generic Sports Coupe (3rd gear)",
+        mass_kg=1450.0,
         cd=0.30,
-        frontal_area_m2=2.09,
+        frontal_area_m2=2.08,
         crr=0.013,
-        gear_ratio=1.453,
-        final_drive=3.692,
-        tire_diameter_mm=tire_diameter_mm_from_size(275, 35, 19),
+        gear_ratio=1.450,
+        final_drive=3.730,
+        tire_diameter_mm=tire_diameter_mm_from_size(245, 40, 18),
         max_rpm=7500.0,
     ),
-    "subaru_wrx_5mt": VehicleDynoProfile(
-        name="Subaru Impreza WRX (EJ255 5MT, 3rd)",
-        mass_kg=1540.0,
-        cd=0.33,
-        frontal_area_m2=2.14,
+    "generic_hatchback": VehicleDynoProfile(
+        name="Generic Hatchback (3rd gear)",
+        mass_kg=1380.0,
+        cd=0.32,
+        frontal_area_m2=2.16,
         crr=0.014,
-        gear_ratio=1.366,
+        gear_ratio=1.380,
         final_drive=3.900,
-        tire_diameter_mm=tire_diameter_mm_from_size(235, 45, 17),
+        tire_diameter_mm=tire_diameter_mm_from_size(225, 45, 17),
         max_rpm=7000.0,
     ),
 }

@@ -11,7 +11,7 @@ from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, Qt
 from PySide6.QtGui import QIcon, QImage, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
-from tools.can_dashboard import PRODUCT_SLUG
+from nulz import PRODUCT_SLUG
 
 APP_ICON_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">'
@@ -84,12 +84,10 @@ APP_ICON_SVG = (
     '<circle cx="512" cy="516" r="44" fill="#1e293b" stroke="#475569" stroke-width="8"/>'
     '<circle cx="512" cy="516" r="28" fill="url(#hubCap)"/>'
     '<circle cx="512" cy="516" r="12" fill="#38bdf8"/>'
-    # Geometric VQ monogram in lower open mouth (font-independent vector paths)
-    '<path d="M 432 678 L 464 748 L 496 678" fill="none" stroke="#94a3b8" '
-    'stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>'
-    '<circle cx="554" cy="713" r="34" fill="none" stroke="#94a3b8" stroke-width="18"/>'
-    '<path d="M 566 728 L 594 754" fill="none" stroke="#38bdf8" '
-    'stroke-width="18" stroke-linecap="round"/>'
+    # Neutral geometric lower accent arc
+    '<path d="M 444 714 A 196 196 0 0 0 580 714" fill="none" stroke="#475569" '
+    'stroke-width="16" stroke-linecap="round"/>'
+    '<circle cx="512" cy="722" r="14" fill="#38bdf8"/>'
     "</svg>"
 )
 

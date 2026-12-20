@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
+from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens
 
 
 class ToolPermissionCard(QFrame):

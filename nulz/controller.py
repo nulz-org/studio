@@ -1,4 +1,4 @@
-"""Toolkit-free controller for CAN dashboard transport, sessions, and view state."""
+"""Toolkit-free controller for nulz transport, protocol sessions, plugins, replay, and view state."""
 
 from __future__ import annotations
 
@@ -9,46 +9,28 @@ from pathlib import Path
 import queue
 import threading
 import time
-from typing import Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
-from tools.can_dashboard import PRODUCT_SLUG, __version__
-from tools.can_dashboard import channels as dashboard_channels
-from tools.can_dashboard import cli as dashboard_cli
-from tools.can_dashboard import events as dashboard_events
-from tools.can_dashboard import excerpt as replay_excerpt
-from tools.can_dashboard import logfile as dashboard_log
-from tools.can_dashboard import presentation as dashboard_presentation
-from tools.can_dashboard import settings as dashboard_settings
-from tools.can_dashboard import units as dashboard_units
-from tools.can_dashboard import virtuals as dashboard_virtuals
-from tools.can_dashboard import workspace as dashboard_workspace
-from tools.can_dashboard.protocols import (
-    LoggerXmlDefinition,
-    ProtocolParameter,
-    ProtocolRegistry,
-    ProtocolSample,
-    ProtocolSession,
-    RomRaiderLoggerXmlProvider,
-    default_protocol_registry,
-)
-from tools.can_dashboard.acceleration import DEFAULT_RANGES
-from tools.can_dashboard.controller_pages import _ControllerPageControlMixin
-from tools.can_dashboard.controller_recording import _ControllerRecordingMixin
-from tools.can_dashboard.controller_replay import _ControllerReplayMixin
-from tools.can_dashboard.controller_types import (
+from nulz import channels as dashboard_channels
+from nulz import logfile as dashboard_log
+from nulz import presentation as dashboard_presentation
+from nulz import presets as dashboard_presets
+from nulz import road_dyno as dashboard_dyno
+from nulz import settings as dashboard_settings
+from nulz import units as dashboard_units
+from nulz import virtuals as dashboard_virtuals
+from nulz import workspace as dashboard_workspace
+from nulz.acceleration import DEFAULT_RANGES
+from nulz.controller_recording import _ControllerRecordingMixin
+from nulz.controller_replay import _ControllerReplayMixin
+from nulz.controller_types import (
     CONTROL_QUEUE_SIZE,
     DEFAULT_PUMP_BUDGET_NS,
     DEFAULT_REPLAY_BUDGET,
     HERO_HISTORY_LIMIT,
     RUN_METRICS,
-    TELEMETRY_MAP_SOURCE,
-    WATCH_ECHO_TIMEOUT,
-    WATCH_FINAL_COMMANDS,
-    WATCH_FRAME_SPACING,
-    WATCH_METRICS,
     Clock,
     HealthCounters,
-    NeutralTelemetryModel,
     PumpBudget,
     PumpResult,
     RecordingPreflight,
@@ -58,24 +40,22 @@ from tools.can_dashboard.controller_types import (
     StatusRole,
     SystemClock,
     ViewSnapshot,
-    WatchPhase,
-    WatchTx,
     _PendingSeek,
     default_recording_name,
     format_metric,
     format_replay_time,
     hero_catalog,
-    load_watch_catalog,
     schema_status,
 )
-from tools.can_dashboard.events import (
+from nulz.events import (
+    EVENT_KINDS,
     ChannelStats,
     EventDetector,
     EventRecord,
     SeriesWindow,
     TimeSeriesBuffer,
 )
-from tools.can_dashboard.inbox import (
+from nulz.inbox import (
     DEFAULT_DRAIN_LIMIT,
     Envelope,
     Inbox,
@@ -87,37 +67,43 @@ from tools.can_dashboard.inbox import (
     WriterReady,
     WriterSaved,
 )
-from tools.can_dashboard.model import (
-    BASE_TICK_SECONDS,
+from nulz.model import (
     DEFAULT_BITRATE,
-    DEFAULT_CAN_ID,
     DashboardModel,
     FrameClock,
     FrameRecord,
     SnapshotRecord,
+    TelemetryModel,
 )
-from tools.can_dashboard.raw_bus import RawBusMonitor
-from tools.can_dashboard.raw_log import BusRecording
-from tools.can_dashboard.recording import (
+from nulz.protocols import (
+    LoggerXmlDefinition,
+    ProtocolParameter,
+    ProtocolRegistry,
+    ProtocolSample,
+    ProtocolSession,
+    RomRaiderLoggerXmlProvider,
+)
+from nulz.raw_bus import RawBusMonitor
+from nulz.raw_log import BusRecording
+from nulz.recording import (
     FieldBinding,
     TelemetryMlgRecorder,
     build_bindings,
 )
-from tools.can_dashboard.replay import (
+from nulz.replay import (
     MAX_ITEMS_PER_STEP,
     ReplayLoaded,
     ReplayPlayer,
     ReplayProgress,
 )
-from tools.can_dashboard.runtime import (
+from nulz.runtime import (
     AsyncMlgWriter,
     AsyncSettingsWriter,
     MlgMarker,
     MlgRow,
     run_source_with_exit,
 )
-from tools.can_dashboard.settings import HeroChoice
-from tools.can_dashboard.sources import (
+from nulz.sources import (
     ControlMailbox,
     ControlRequest,
     ControlStatus,
@@ -126,24 +112,22 @@ from tools.can_dashboard.sources import (
     PcanConfiguration,
     SourceGate,
     SourceStatus,
+    TrySubmit,
     run_demo,
     run_pcan,
     run_transport,
 )
-from tools.can_dashboard.transport import (
+from nulz.transport import (
     ExternalChannelDef,
     ExternalSensorConnection,
     ExternalSensorSample,
     TransportConfig,
     TransportRegistry,
-    default_transport_registry,
 )
-from tools.can_dashboard.transport.external_sensors import (
+from nulz.transport.external_sensors import (
     make_external_label,
     sanitize_external_key,
 )
-from tools.logs import can_telemetry
-from tools.logs import can_telemetry_schema
 
 LOG = dashboard_log.logger()
 
@@ -151,34 +135,29 @@ LOG = dashboard_log.logger()
 class DashboardController(
     _ControllerReplayMixin,
     _ControllerRecordingMixin,
-    _ControllerPageControlMixin,
 ):
-    """Headless owner of dashboard transport, v3 control/Dynamic Watch, sessions, and view state."""
+    """Headless universal workbench controller for transports, protocols, plugins, and replay."""
 
     def __init__(
         self,
         *,
-        can_id: int = DEFAULT_CAN_ID,
-        tick_divisor: int = 1,
-        schema: Path | None = can_telemetry.DEFAULT_SCHEMA,
-        watch_catalog: Path | None = can_telemetry.DEFAULT_WATCH_CATALOG,
-        watch_catalog_doc: dict | None = None,
         bitrate: int = DEFAULT_BITRATE,
         reset_channel: bool = False,
         replay_speed: float = 1.0,
         replay_loop: bool = False,
         settings: dashboard_settings.Settings | None = None,
         settings_path: Path | None = None,
+        plugin_dirs: Sequence[Path | str] = (),
+        disabled_plugins: Sequence[str] = (),
+        enabled_plugins: Sequence[str] = (),
         inbox: Inbox | None = None,
-        model: DashboardModel | None = None,
+        model: TelemetryModel | None = None,
         clock: Clock | None = None,
         log=None,
         thread_factory=threading.Thread,
         recorder_factory=TelemetryMlgRecorder,
         on_source_status: Callable[[str, str], None] | None = None,
         on_control_status: Callable[[str], None] | None = None,
-        on_stream_command: Callable[[str], None] | None = None,
-        on_autostart_reset: Callable[[], None] | None = None,
         on_record_status: Callable[[str], None] | None = None,
         on_raw_record_status: Callable[[str], None] | None = None,
         on_record_state: Callable[[bool], None] | None = None,
@@ -188,41 +167,16 @@ class DashboardController(
         on_settings_error: Callable[[Path | None, str], None] | None = None,
         plugin_host=None,
     ) -> None:
-        if plugin_host is None:
-            from tools.can_dashboard.plugins import create_plugin_host
-
-            plugin_host = create_plugin_host()
-        self.plugin_host = plugin_host
-        self.tick_divisor = tick_divisor
-        vq_plugin = self.plugin_host.get_plugin("vq_hr")
-        self.has_vq_profile: bool = vq_plugin is not None
-        if self.has_vq_profile:
-            pack = getattr(vq_plugin, "data_pack", None)
-            if schema is None and pack is not None and pack.has_telemetry_schema:
-                schema = pack.schema_path
-            if (
-                watch_catalog is None
-                and pack is not None
-                and pack.has_watch_catalog
-            ):
-                watch_catalog = pack.watch_catalog_path
-            self.schema = schema
-            self.watch_catalog_path = watch_catalog
-        else:
-            self.schema = None if model is None else schema
-            self.watch_catalog_path = None if model is None else watch_catalog
-        self.bitrate = bitrate
-        self.reset_channel = reset_channel
-        self.replay_speed = replay_speed
-        self.replay_loop = replay_loop
+        self.bitrate = int(bitrate)
+        self.reset_channel = bool(reset_channel)
+        self.replay_speed = float(replay_speed)
+        self.replay_loop = bool(replay_loop)
         self.clock: Clock = SystemClock() if clock is None else clock
         self.log = LOG if log is None else log
         self.thread_factory = thread_factory
         self.recorder_factory = recorder_factory
         self._on_source_status = on_source_status
         self._on_control_status = on_control_status
-        self._on_stream_command = on_stream_command
-        self._on_autostart_reset = on_autostart_reset
         self._on_record_status = on_record_status
         self._on_raw_record_status = on_raw_record_status
         self._on_record_state = on_record_state
@@ -233,6 +187,50 @@ class DashboardController(
         self._snapshot_listeners: list[
             Callable[[dict[str, float], float, bool], None]
         ] = []
+
+        self.settings_path = settings_path
+        if settings is not None:
+            self.settings = settings
+        elif self.settings_path is not None:
+            self.settings = dashboard_settings.load(self.settings_path)
+        else:
+            self.settings = dashboard_settings.Settings()
+
+        if plugin_host is None:
+            from nulz.plugins import create_plugin_host
+
+            merged_dirs: list[Path] = []
+            default_dir = dashboard_settings.default_plugins_dir()
+            if default_dir.is_dir():
+                merged_dirs.append(default_dir)
+            for raw_dir in (*self.settings.plugin_dirs, *plugin_dirs):
+                p = Path(raw_dir)
+                if p not in merged_dirs:
+                    merged_dirs.append(p)
+            merged_disabled = tuple(
+                dict.fromkeys((*self.settings.disabled_plugins, *disabled_plugins))
+            )
+            merged_enabled = tuple(
+                dict.fromkeys((*self.settings.enabled_plugins, *enabled_plugins))
+            )
+            plugin_host = create_plugin_host(
+                include_entry_points=True,
+                plugin_dirs=merged_dirs,
+                disabled_ids=merged_disabled,
+                enabled_ids=merged_enabled,
+            )
+        self.plugin_host = plugin_host
+        self._bind_plugin_settings_store()
+
+        self.presentation = dashboard_presentation.build(
+            extra_descriptions=self._plugin_channel_descriptions()
+        )
+        self.hero_catalog, self.hero_choices = hero_catalog(self.presentation)
+        if not self.settings.hero:
+            self.settings = replace(
+                self.settings,
+                hero=self.presentation.default_hero,
+            )
 
         self.inbox = Inbox(self.clock) if inbox is None else inbox
         self.generation = 0
@@ -246,52 +244,17 @@ class DashboardController(
         self._pending_resources: set[Origin] = set()
         self._source_stop_callbacks: list[Callable[[], None]] = []
         self.closing = False
+
+        self._timer_ranges: tuple[tuple[float, float], ...] = DEFAULT_RANGES
         if model is not None:
             self.model = model
-        elif self.has_vq_profile and self.schema is not None:
-            self.model = DashboardModel(can_id, tick_divisor, self.schema)
         else:
-            self.model = NeutralTelemetryModel(can_id, tick_divisor)
-        decoder = getattr(self.model, "decoder", None)
-        decoder_schema = getattr(decoder, "schema", None)
-        if decoder_schema is not None:
-            self.presentation = dashboard_presentation.build(decoder_schema)
-            self.hero_catalog, self.hero_choices = hero_catalog(self.presentation)
-            default_hero = self.presentation.default_hero
-            self._mlg_bindings: tuple[FieldBinding, ...] = (
-                build_bindings(schema, watch_session=self.model.watch_session)
-                if schema is not None
-                else ()
+            self.model = TelemetryModel(
+                can_decoders=self.plugin_host.can_decoders,
+                acceleration_ranges=self._timer_ranges,
             )
-        else:
-            self.presentation = None
-            self.hero_catalog = {}
-            self.hero_choices = ()
-            default_hero = ()
-            self._mlg_bindings = ()
 
-        if watch_catalog_doc is not None:
-            self.watch_catalog = watch_catalog_doc
-        elif self.watch_catalog_path is not None:
-            self.watch_catalog = load_watch_catalog(self.watch_catalog_path)
-        else:
-            self.watch_catalog = None
-
-        self.settings_path = settings_path
-        if settings is not None:
-            self.settings = settings
-        elif self.settings_path is not None or self.presentation is not None:
-            self.settings = dashboard_settings.load(
-                self.settings_path,
-                catalog=self.hero_catalog if self.presentation is not None else None,
-                default_hero=default_hero,
-                registry=self.plugin_host.widgets,
-                dock_registry=self.plugin_host.docks,
-            )
-        else:
-            self.settings = dashboard_settings.Settings()
         self._settings_writer: AsyncSettingsWriter | None = None
-
         self.stop_event: threading.Event | None = None
         self.worker = None
         self._retiring_workers: list[threading.Thread] = []
@@ -299,22 +262,20 @@ class DashboardController(
         self.control_active = False
         self.source_gate = GateHolder(SourceGate(generation=self.generation))
         self._next_request_id = 0
-        self._next_lease_id = 0
         self.source_state = "stopped"
         self.source_detail = "not connected"
         self.control_status = "Control: idle"
-        self.stream_command = "start"
-        self._stream_cmd_sent_at: float | None = None
-        self._stream_cmd_sent_kind: str | None = None
         self._last_raw_status_at: float = 0.0
-        self.autostart_desired = False
         self.demo_source = False
+
         self.transport_registry: TransportRegistry = self.plugin_host.transports
         self.log_format_registry = self.plugin_host.log_formats
+        self.protocol_registry: ProtocolRegistry = self.plugin_host.protocols
         self.transport_provider: str = "python-can"
         self.transport_interface: str = "pcan"
         self.pcan_channel = ""
         self.pcan_listen_only = True
+
         self._external_sensors: dict[
             str,
             tuple[
@@ -329,7 +290,7 @@ class DashboardController(
         self._external_sensor_keys: dict[str, set[str]] = {}
         self._external_channel_defs: dict[str, ExternalChannelDef] = {}
         self._external_sensor_seq = 0
-        self.protocol_registry: ProtocolRegistry = self.plugin_host.protocols
+
         self._protocol_sessions: dict[
             str,
             tuple[
@@ -379,9 +340,9 @@ class DashboardController(
         self.record_status = "MLG: idle"
         self.raw_record_status = "TRC: idle" if self.settings.record_trc else "TRC: off"
 
-        self._timer_ranges: tuple[tuple[float, float], ...] = DEFAULT_RANGES
         self.catalog: dashboard_channels.ChannelCatalog | None = None
         self.virtual_engine: dashboard_virtuals.VirtualEngine | None = None
+        self._mlg_bindings: tuple[FieldBinding, ...] = ()
         self.history = TimeSeriesBuffer()
         self._live_time_origin: float | None = None
         self._live_event_detector = EventDetector(
@@ -399,9 +360,65 @@ class DashboardController(
             key: deque(maxlen=HERO_HISTORY_LIMIT) for key in self.settings.hero
         }
 
-        self.watch_request: WatchTx | None = None
-        self.watch_echo_reported: str | None = None
-        self._watch_generation_counter = 0
+    def _bind_plugin_settings_store(self) -> None:
+        def _get(plugin_id: str) -> dict[str, Any]:
+            current = self.settings.plugin_settings.get(plugin_id, {})
+            return dict(current) if isinstance(current, Mapping) else {}
+
+        def _set(plugin_id: str, data: Mapping[str, Any]) -> None:
+            merged = dict(self.settings.plugin_settings)
+            merged[plugin_id] = dict(data)
+            cleaned = dashboard_settings.normalize_plugin_settings(merged)
+            self.store_settings(plugin_settings=cleaned)
+
+        self.plugin_host.set_plugin_settings_store(_get, _set)
+
+    def _plugin_channel_descriptions(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for provider in self.plugin_host.presets.providers():
+            try:
+                out.update(provider.channel_descriptions())
+            except Exception:
+                continue
+        return out
+
+    def _plugin_channel_aliases(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for provider in self.plugin_host.presets.providers():
+            try:
+                out.update(provider.channel_aliases())
+            except Exception:
+                continue
+        return out
+
+    def dyno_presets(self) -> dict[str, dashboard_dyno.VehicleDynoProfile]:
+        """Return merged built-in generic and plugin-registered Road Dyno presets."""
+        merged = dict(dashboard_dyno.VEHICLE_DYNO_PRESETS)
+        merged.update(self.plugin_host.dyno_presets.all())
+        return merged
+
+    def all_presets(self) -> tuple[dashboard_workspace.SessionPreset, ...]:
+        """Return built-in, plugin-registered, and user-saved session presets."""
+        seen: set[str] = set()
+        out: list[dashboard_workspace.SessionPreset] = []
+        for preset in (
+            *dashboard_presets.builtin_presets(),
+            *self.plugin_host.presets.all_presets(),
+            *self.settings.presets,
+        ):
+            if preset.id in seen:
+                continue
+            seen.add(preset.id)
+            out.append(preset)
+        return tuple(out)
+
+    def event_kinds(self) -> tuple[str, ...]:
+        """Return core event kinds plus any custom kinds registered by plugins."""
+        kinds = list(EVENT_KINDS)
+        for kind in self.plugin_host.event_rules.event_kinds():
+            if kind and kind not in kinds:
+                kinds.append(kind)
+        return tuple(kinds)
 
     def _ensure_settings_writer(self) -> AsyncSettingsWriter:
         if self._settings_writer is None:
@@ -417,11 +434,14 @@ class DashboardController(
 
     def store_settings(self, **changes) -> OSError | None:
         """Adopt changed settings and persist asynchronously when a file is configured."""
-        prev_unit_sys = getattr(self.settings, "unit_system", dashboard_units.DEFAULT_UNIT_SYSTEM)
+        prev_unit_sys = getattr(
+            self.settings, "unit_system", dashboard_units.DEFAULT_UNIT_SYSTEM
+        )
         prev_ch_units = dict(getattr(self.settings, "channel_units", {}) or {})
         self.settings = replace(self.settings, **changes)
         units_changed = (
-            getattr(self.settings, "unit_system", dashboard_units.DEFAULT_UNIT_SYSTEM) != prev_unit_sys
+            getattr(self.settings, "unit_system", dashboard_units.DEFAULT_UNIT_SYSTEM)
+            != prev_unit_sys
             or dict(getattr(self.settings, "channel_units", {}) or {}) != prev_ch_units
         )
         if units_changed:
@@ -446,20 +466,14 @@ class DashboardController(
         *,
         include_replay: bool = True,
         include_live_sessions: bool = True,
-    ) -> dashboard_channels.ChannelCatalog | None:
-        """Build the non-virtual base catalog including external and protocol channels."""
-        decoder = getattr(self.model, "decoder", None)
-        decoder_schema = getattr(decoder, "schema", None)
-        if decoder_schema is None:
-            base_cat = dashboard_channels.ChannelCatalog(())
-        else:
-            watch_session = (
-                getattr(self.model, "watch_session", None) if include_live_sessions else None
-            )
-            base_cat = dashboard_channels.ChannelCatalog.from_schema(
-                decoder_schema,
-                watch_session=watch_session,
-            )
+    ) -> dashboard_channels.ChannelCatalog:
+        """Build the non-virtual base catalog including universal, plugin, external, and protocol channels."""
+        plugin_lps = self.plugin_host.logparam_aliases.all()
+        base_cat = dashboard_channels.ChannelCatalog.default(
+            extra_descriptions=self._plugin_channel_descriptions(),
+            extra_aliases=self._plugin_channel_aliases(),
+            extra_logparams=plugin_lps,
+        )
         ext_channels = tuple(self._external_channel_defs.values())
         if include_replay and include_live_sessions:
             proto_channels = tuple(self._protocol_channel_defs.values())
@@ -487,9 +501,6 @@ class DashboardController(
 
     def sync_workspace_runtime(self) -> None:
         """Rebuild channel catalog, virtual engine, and custom timer ranges from settings."""
-        decoder = getattr(self.model, "decoder", None)
-        decoder_schema = getattr(decoder, "schema", None)
-        watch_session = getattr(self.model, "watch_session", None)
         workspace = dashboard_settings.effective_workspace(
             self.settings,
             preset_registry=self.plugin_host.presets,
@@ -503,31 +514,32 @@ class DashboardController(
         channel_units = dict(getattr(self.settings, "channel_units", {}) or {})
         channel_units_sig = tuple(sorted(channel_units.items()))
         replay_lp_sig = tuple(sorted(self._replay_logparam_aliases.items()))
+        plugin_lp_sig = tuple(sorted(self.plugin_host.logparam_aliases.all().items()))
         catalog_sig = (
-            id(decoder_schema) if decoder_schema is not None else 0,
-            watch_session,
             virtuals,
             ext_channels,
             proto_channels,
             replay_lp_sig,
+            plugin_lp_sig,
             unit_system,
             channel_units_sig,
         )
         if catalog_sig != getattr(self, "_workspace_catalog_sig", None):
             self._workspace_catalog_sig = catalog_sig
             base_cat = self.base_catalog()
-            if base_cat is not None:
-                self.virtual_engine = dashboard_virtuals.VirtualEngine(
-                    base_cat,
-                    virtuals,
-                )
-                self.catalog = self.virtual_engine.catalog.with_unit_preferences(
-                    unit_system=unit_system,
-                    channel_units=channel_units,
-                )
-            else:
-                self.catalog = None
-                self.virtual_engine = None
+            self.virtual_engine = dashboard_virtuals.VirtualEngine(
+                base_cat,
+                virtuals,
+            )
+            self.catalog = self.virtual_engine.catalog.with_unit_preferences(
+                unit_system=unit_system,
+                channel_units=channel_units,
+            )
+            self._mlg_bindings = build_bindings(
+                tuple(base_cat),
+                external_channels=ext_channels,
+                protocol_channels=proto_channels,
+            )
         ranges: list[tuple[float, float]] = list(DEFAULT_RANGES)
         if workspace is not None:
             for tab in workspace.tabs:
@@ -577,11 +589,6 @@ class DashboardController(
         self.control_status = text
         if self._on_control_status is not None:
             self._on_control_status(text)
-
-    def set_stream_command(self, command: str) -> None:
-        self.stream_command = command
-        if self._on_stream_command is not None:
-            self._on_stream_command(command)
 
     def _set_record_status(self, text: str) -> None:
         self.record_status = text
@@ -655,7 +662,8 @@ class DashboardController(
             self._set_raw_record_status("TRC: idle" if enabled else "TRC: off")
         return enabled, error
 
-    def new_model(self, can_id: int) -> None:
+    def new_model(self) -> None:
+        """Reset the universal telemetry model while preserving attached sensor/protocol state."""
         prev_ext = (
             dict(getattr(self.model, "external_values", {}))
             if self._external_sensors
@@ -681,25 +689,18 @@ class DashboardController(
             if self._protocol_sessions
             else {}
         )
-        if self.has_vq_profile and self.schema is not None:
-            self.model = DashboardModel(
-                can_id,
-                self.tick_divisor,
-                self.schema,
-                timer_ranges=self._timer_ranges,
-            )
-        else:
-            self.model = NeutralTelemetryModel(
-                can_id,
-                self.tick_divisor,
-                timer_ranges=self._timer_ranges,
-            )
+        self.model = TelemetryModel(
+            can_decoders=self.plugin_host.can_decoders,
+            acceleration_ranges=self._timer_ranges,
+        )
         if prev_ext:
             self.model.external_values.update(prev_ext)
             self.model.external_updated_at.update(prev_ext_at)
+            self.model.values.update(prev_ext)
         if prev_proto:
             self.model.protocol_values.update(prev_proto)
             self.model.protocol_updated_at.update(prev_proto_at)
+            self.model.values.update(prev_proto)
             self.model.logparam_values.update(prev_lp)
         self.history.clear()
         self.live_events.clear()
@@ -709,33 +710,40 @@ class DashboardController(
         self.data_epoch += 1
         self.last_ui_group = 0
         self.source_drops = 0
-        self.watch_request = None
-        self.watch_echo_reported = None
         self.sync_workspace_runtime()
-        if self.schema is not None:
-            self._mlg_bindings = build_bindings(
-                self.schema,
-                watch_session=None,
-                external_channels=tuple(self._external_channel_defs.values()),
-                protocol_channels=tuple(self._protocol_channel_defs.values()),
-            )
         self._publish_source_gate()
 
     def _allocate_request_id(self) -> int:
         self._next_request_id += 1
         return self._next_request_id
 
-    def _publish_source_gate(
-        self,
-        *,
-        stop_requested: bool = False,
-    ) -> None:
+    def _publish_source_gate(self, *, stop_requested: bool = False) -> None:
         self.source_gate.update(
             SourceGate(
                 generation=self.generation,
                 stop_requested=stop_requested,
             )
         )
+
+    def _submit_control_batch(
+        self,
+        batch: tuple[ControlRequest, ...],
+        *,
+        before_publish: Callable[[], None] | None = None,
+    ) -> TrySubmit:
+        requests = self.control_requests
+        if requests is None:
+            return "closed"
+        if isinstance(requests, ControlMailbox):
+            return requests.try_submit_batch(batch, before_publish=before_publish)
+        try:
+            if before_publish is not None:
+                before_publish()
+            for item in batch:
+                requests.put_nowait(item)
+            return "accepted"
+        except queue.Full:
+            return "full"
 
     def allocate_source_port(self) -> ProducerPort:
         self._next_instance_id += 1
@@ -845,19 +853,6 @@ class DashboardController(
             self.worker is not None and self.worker.is_alive()
         )
 
-    def _parse_can_id(self, value: str | int) -> int | None:
-        max_id = can_telemetry_schema.MAX_BASE_CAN_ID
-        if isinstance(value, int) and not isinstance(value, bool):
-            if 1 <= value <= max_id:
-                return value
-            self.set_source_status("error", f"base CAN ID must be in 0x001..0x{max_id:03X}")
-            return None
-        try:
-            return dashboard_cli.parse_standard_can_id(str(value))
-        except ValueError as error:
-            self.set_source_status("error", str(error))
-            return None
-
     def stop_source(
         self,
         *,
@@ -886,8 +881,6 @@ class DashboardController(
         if self.active_source_port is not None:
             self.active_source_port.seal_frames()
             self.active_source_port = None
-        self.watch_request = None
-        self.watch_echo_reported = None
         self._publish_source_gate(stop_requested=True)
         was_demo = bool(self.demo_source)
         self.demo_source = False
@@ -902,7 +895,9 @@ class DashboardController(
             and not was_demo
         ):
             self._retiring_workers = [
-                w for w in self._retiring_workers if getattr(w, "is_alive", lambda: False)()
+                w
+                for w in self._retiring_workers
+                if getattr(w, "is_alive", lambda: False)()
             ]
             if prev_worker not in self._retiring_workers:
                 self._retiring_workers.append(prev_worker)
@@ -911,12 +906,6 @@ class DashboardController(
         self.control_active = False
         self.pcan_listen_only = True
         self.source_gate = GateHolder(SourceGate(generation=self.generation))
-        self.set_stream_command("start")
-        self._stream_cmd_sent_at = None
-        self._stream_cmd_sent_kind = None
-        self.autostart_desired = False
-        if self._on_autostart_reset is not None:
-            self._on_autostart_reset()
         if self.source_state not in {"stopped", "error"}:
             self.set_source_status("stopped", "source stopped")
         for cb in tuple(self._source_stop_callbacks):
@@ -943,7 +932,9 @@ class DashboardController(
         except ValueError:
             pass
 
-    def _spawn_source_worker(self, *, target, args: tuple, port: ProducerPort, name: str):
+    def _spawn_source_worker(
+        self, *, target, args: tuple, port: ProducerPort, name: str
+    ):
         if isinstance(self.thread_factory, type) and issubclass(
             self.thread_factory, threading.Thread
         ):
@@ -972,9 +963,18 @@ class DashboardController(
         try:
             prov = self.transport_registry.get(norm_provider)
         except KeyError:
-            return False, f"Unknown transport provider: {provider_id!r}", norm_provider, ""
+            return (
+                False,
+                f"Unknown transport provider: {provider_id!r}",
+                norm_provider,
+                "",
+            )
         live_ifaces = prov.live_can_interfaces()
-        default_iface = live_ifaces[0] if live_ifaces else ("pcan" if norm_provider == "python-can" else "can")
+        default_iface = (
+            live_ifaces[0]
+            if live_ifaces
+            else ("pcan" if norm_provider == "python-can" else "can")
+        )
         norm_iface = (interface or default_iface).strip().lower() or default_iface
         norm_proto = (protocol or "").strip().lower()
         if not prov.capabilities.can_frames or not live_ifaces:
@@ -1009,9 +1009,8 @@ class DashboardController(
     def start_pcan(
         self,
         channel: str,
-        can_id_value: str | int,
         *,
-        listen_only: bool,
+        listen_only: bool = False,
         provider_id: str = "python-can",
         interface: str = "pcan",
         bitrate: int | None = None,
@@ -1021,10 +1020,12 @@ class DashboardController(
         capture=None,
         on_stop_recording: Callable[[], None] | None = None,
         on_clear_player: Callable[[], None] | None = None,
-        on_new_model: Callable[[int], None] | None = None,
+        on_new_model: Callable[[], None] | None = None,
     ) -> bool:
         ok_transport, err_transport, norm_provider, norm_iface = (
-            self.validate_live_can_transport(provider_id, interface, protocol=protocol)
+            self.validate_live_can_transport(
+                provider_id, interface, protocol=protocol
+            )
         )
         if not ok_transport:
             if self.source_is_active():
@@ -1041,9 +1042,6 @@ class DashboardController(
             on_stop_recording=on_stop_recording,
             on_clear_player=on_clear_player,
         )
-        can_id = self._parse_can_id(can_id_value)
-        if can_id is None:
-            return False
         stripped = channel.strip()
         if not stripped:
             label = (
@@ -1056,14 +1054,15 @@ class DashboardController(
         if bitrate is not None and int(bitrate) > 0:
             self.bitrate = int(bitrate)
         if on_new_model is not None:
-            on_new_model(can_id)
+            on_new_model()
         else:
-            self.new_model(can_id)
-        eff_reset = self.reset_channel if reset_channel is None else bool(reset_channel)
+            self.new_model()
+        eff_reset = (
+            self.reset_channel if reset_channel is None else bool(reset_channel)
+        )
         config = PcanConfiguration(
             channel=stripped,
             bitrate=self.bitrate,
-            can_id=can_id,
             listen_only=listen_only,
             reset_channel=eff_reset,
             provider_id=norm_provider,
@@ -1110,17 +1109,15 @@ class DashboardController(
     def start_transport(
         self,
         config: TransportConfig,
-        can_id_value: str | int,
         *,
         capture=None,
         on_stop_recording: Callable[[], None] | None = None,
         on_clear_player: Callable[[], None] | None = None,
-        on_new_model: Callable[[int], None] | None = None,
+        on_new_model: Callable[[], None] | None = None,
     ) -> bool:
         """Start any CAN-capable TransportProvider using a session-only TransportConfig."""
         return self.start_pcan(
             config.channel,
-            can_id_value,
             listen_only=config.listen_only,
             provider_id=config.provider_id,
             interface=config.interface,
@@ -1143,13 +1140,6 @@ class DashboardController(
         return tuple(self._external_sensors.keys())
 
     def _rebuild_external_runtime(self) -> None:
-        if self.schema is not None:
-            self._mlg_bindings = build_bindings(
-                self.schema,
-                watch_session=self.model.watch_session,
-                external_channels=tuple(self._external_channel_defs.values()),
-                protocol_channels=tuple(self._protocol_channel_defs.values()),
-            )
         self.sync_workspace_runtime()
         self.data_epoch += 1
 
@@ -1186,8 +1176,6 @@ class DashboardController(
         else:
             sid = f"ext-{self._external_sensor_seq + 1}"
 
-        # Detach any existing sensor with the same ID BEFORE opening the new port/socket
-        # so re-attaching on the same UDP port or COM device does not fail with EADDRINUSE.
         if sid in self._external_sensors:
             self.detach_external_sensor(sid)
 
@@ -1195,7 +1183,9 @@ class DashboardController(
             conn_obj = self.transport_registry.open(config)
             if not isinstance(conn_obj, ExternalSensorConnection):
                 conn_obj.close()
-                raise TypeError("attach_external_sensor requires an ExternalSensorConnection")
+                raise TypeError(
+                    "attach_external_sensor requires an ExternalSensorConnection"
+                )
             conn = conn_obj
         else:
             conn = connection
@@ -1272,7 +1262,11 @@ class DashboardController(
             conn.close()
         except Exception:
             pass
-        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+        if (
+            worker is not None
+            and worker.is_alive()
+            and worker is not threading.current_thread()
+        ):
             worker.join(timeout=0.5)
 
         removed_keys = self._external_sensor_keys.pop(sensor_id, set())
@@ -1328,7 +1322,9 @@ class DashboardController(
             if session_id is not None:
                 self._protocol_keys.setdefault(session_id, set()).add(ch.key)
                 if ch.logparam:
-                    self._protocol_logparams.setdefault(session_id, set()).add(ch.logparam)
+                    self._protocol_logparams.setdefault(session_id, set()).add(
+                        ch.logparam
+                    )
             if self._protocol_channel_defs.get(ch.key) != ch:
                 self._protocol_channel_defs[ch.key] = ch
                 changed = True
@@ -1465,11 +1461,13 @@ class DashboardController(
         protocol_id: str = "SSM",
         protocol_prefix: str = "ssm",
     ) -> LoggerXmlDefinition:
-        """Load a RomRaider ``logger_*.xml`` definition and expose P*/E*/S* in ChannelCatalog."""
+        """Load a RomRaider ``logger_*.xml`` definition and expose parameters in ChannelCatalog."""
         if isinstance(source, LoggerXmlDefinition):
             defn = source
         else:
-            defn = RomRaiderLoggerXmlProvider().load_file(source, protocol_id=protocol_id)
+            defn = RomRaiderLoggerXmlProvider().load_file(
+                source, protocol_id=protocol_id
+            )
         self._logger_xml_def = defn
         params = defn.parameters_for_ecu(
             ecu_id=ecu_id,
@@ -1489,7 +1487,7 @@ class DashboardController(
         start_thread: bool = True,
         poll_interval_s: float = 0.05,
     ) -> str:
-        """Attach an OBD-II / UDS / Nissan NCS / SSM protocol session onto the live timeline."""
+        """Attach an OBD-II / UDS / plugin protocol polling session onto the live timeline."""
         if session_id is not None:
             sid = session_id.strip()
             if not sid:
@@ -1513,7 +1511,9 @@ class DashboardController(
         try:
             self._protocol_keys[sid] = set()
             self._protocol_logparams[sid] = set()
-            self._register_protocol_channel_defs(session.channel_defs(), session_id=sid)
+            self._register_protocol_channel_defs(
+                session.channel_defs(), session_id=sid
+            )
             if start_thread:
                 origin = Origin("protocol", seq, self.generation)
                 port = self.inbox.producer(origin)
@@ -1528,7 +1528,9 @@ class DashboardController(
                             stop_ev.wait(interval)
                     except Exception as exc:
                         if not stop_ev.is_set():
-                            self.log.warning("protocol session %s failed: %s", sid, exc)
+                            self.log.warning(
+                                "protocol session %s failed: %s", sid, exc
+                            )
                             try:
                                 session.close()
                             except Exception:
@@ -1580,7 +1582,11 @@ class DashboardController(
             session.close()
         except Exception:
             pass
-        if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+        if (
+            worker is not None
+            and worker.is_alive()
+            and worker is not threading.current_thread()
+        ):
             worker.join(timeout=0.5)
 
         removed_keys = self._protocol_keys.pop(session_id, set())
@@ -1646,10 +1652,11 @@ class DashboardController(
             return False
         if channels:
             self._register_protocol_channel_defs(channels, session_id=session_id)
-        updated = self.model.update_protocol_values(
+        updated = self.model.ingest_protocol_sample(
             sample.values,
+            timestamp=sample.timestamp if getattr(sample, "timestamp", None) is not None else ts,
+            received_monotonic=ts,
             logparam_values=sample.logparam_values,
-            now=ts,
         )
         if updated:
             self._record_live_sample(ts)
@@ -1680,7 +1687,9 @@ class DashboardController(
         for key in normalized_values:
             if sensor_id is not None:
                 self._external_sensor_keys.setdefault(sensor_id, set()).add(key)
-            if key not in self._external_channel_defs and all(c.key != key for c in inferred):
+            if key not in self._external_channel_defs and all(
+                c.key != key for c in inferred
+            ):
                 inferred.append(
                     ExternalChannelDef(
                         key=key,
@@ -1692,7 +1701,12 @@ class DashboardController(
                 )
         if inferred:
             self._register_external_channel_defs(inferred, sensor_id=sensor_id)
-        updated = self.model.update_external_values(normalized_values, now=ts)
+        updated = self.model.ingest_external_sample(
+            normalized_values,
+            source_id=getattr(sample, "source_id", "") or (sensor_id or ""),
+            timestamp=sample.timestamp if getattr(sample, "timestamp", None) is not None else ts,
+            received_monotonic=ts,
+        )
         if updated:
             self._record_live_sample(ts)
         return updated
@@ -1701,25 +1715,29 @@ class DashboardController(
         self,
         frames: list[tuple[int, bytes, bool, bool, float]],
     ) -> tuple[bool, str, int | None]:
-        """Queue validated raw CAN TX frames onto an active/ACK PCAN connection.
-
-        Each tuple is ``(can_id, data_bytes, is_extended_id, is_remote_frame, spacing_s)``.
-        Returns ``(ok, detail, request_id)``.
-        """
+        """Queue validated raw CAN TX frames onto an active/ACK CAN connection."""
         if not frames:
             return False, "no frames to transmit", None
         if self.player is not None:
             return False, "CAN transmit is unavailable while replay is active", None
         if self.demo_source:
-            return False, "raw CAN transmit requires an active/ACK PCAN connection (not demo)", None
+            return (
+                False,
+                "raw CAN transmit requires an active/ACK CAN connection (not demo)",
+                None,
+            )
         if (
             self.control_requests is None
             or self.worker is None
             or not self.worker.is_alive()
         ):
-            return False, "CAN transmit requires an active PCAN connection", None
+            return False, "CAN transmit requires an active CAN connection", None
         if not self.control_active:
-            return False, "CAN transmit requires an active/ACK connection (currently listen-only)", None
+            return (
+                False,
+                "CAN transmit requires an active/ACK connection (currently listen-only)",
+                None,
+            )
         req_id = self._allocate_request_id()
         batch = tuple(
             ControlRequest(
@@ -1744,50 +1762,39 @@ class DashboardController(
 
     def start_demo(
         self,
-        can_id_value: str | int,
         *,
-        capture=None,
         on_stop_recording: Callable[[], None] | None = None,
         on_clear_player: Callable[[], None] | None = None,
-        on_new_model: Callable[[int], None] | None = None,
+        on_new_model: Callable[[], None] | None = None,
     ) -> bool:
-        if not self.has_vq_profile or self.schema is None:
-            self.set_source_status("stopped", "No telemetry schema active for demo source")
-            return False
+        """Start the built-in universal synthetic telemetry demo source."""
         self.stop_source(
             on_stop_recording=on_stop_recording,
             on_clear_player=on_clear_player,
         )
-        can_id = self._parse_can_id(can_id_value)
-        if can_id is None:
-            return False
         if on_new_model is not None:
-            on_new_model(can_id)
+            on_new_model()
         else:
-            self.new_model(can_id)
+            self.new_model()
         self.demo_source = True
         self.stop_event = threading.Event()
         self.control_requests = ControlMailbox(capacity=CONTROL_QUEUE_SIZE)
-        self.control_active = True
+        self.control_active = False
         self.source_gate = GateHolder(SourceGate(generation=self.generation))
         port = self.allocate_source_port()
         self.worker = self._spawn_source_worker(
             target=run_demo,
-            args=(
-                can_id,
-                self.stop_event,
-                port,
-                self.schema,
-                self.source_capture() if capture is None else capture,
-                self.control_requests,
-            ),
+            args=(self.stop_event, port),
             port=port,
             name="telemetry-demo",
         )
         self.worker.start()
         return True
 
-    def metric_value(self, key: str, now: float | None = None, *, convert_units: bool = True):
+    def metric_value(
+        self, key: str, now: float | None = None, *, convert_units: bool = True
+    ):
+        del now
         if key.startswith("fx:") and self.virtual_engine is not None:
             numeric = self.model.numeric_values()
             val = self.virtual_engine.evaluate(
@@ -1795,35 +1802,9 @@ class DashboardController(
                 numeric.get,
                 check_dynamic_page=False,
             )
-        elif key == "selected_map":
-            val = self.model.selected_map
-        elif key in WATCH_METRICS:
-            val = self.watch_metric(key, now=now)
         elif key in RUN_METRICS:
             run = self.model.drive.acceleration.run(RUN_METRICS[key])
             val = None if run.last is None else run.last.seconds
-        elif key == "rpm":
-            val = self.model.stock_rpm
-            if val is None:
-                val = self.model.value(key)
-        elif key == "stock_rpm":
-            val = self.model.stock_rpm
-        elif key == "vehicle_speed_kmh":
-            val = self.model.vehicle_speed_kmh
-            if val is None:
-                val = self.model.value(key)
-        elif key == "gear":
-            val = self.model.gear
-        elif key == "tcm_gear":
-            val = self.model.tcm_gear
-        elif key == "ascd_button":
-            val = self.model.ascd_button
-        elif key == "dashboard_state":
-            val = self.model.dashboard_state
-        elif key in {"gps_lat", "gps_lon", "gps_status"}:
-            val = getattr(self.model, key)
-            if val is None:
-                val = self.model.value(key)
         else:
             val = self.model.value(key)
         if (
@@ -1838,7 +1819,7 @@ class DashboardController(
         return val
 
     def convert_display_value(self, key: str, base_value: float) -> float:
-        """Convert a canonical base-unit scalar (e.g. alert threshold or fixed axis limit) to display units."""
+        """Convert a canonical base-unit scalar to active display units."""
         fval = float(base_value)
         if not math.isfinite(fval):
             return fval
@@ -1846,19 +1827,13 @@ class DashboardController(
         return conv.apply(fval) if conv is not None else fval
 
     def describe_metric(self, key: str) -> str:
-        """What a metric means; the selected map adds its source."""
+        """Return human-readable channel description from presentation or catalog."""
         if self.presentation is not None:
             text = self.presentation.describe(key)
-        else:
-            spec = self.catalog.get(key) if self.catalog is not None else None
-            text = spec.description if spec is not None and spec.description else ""
-        if key == "selected_map":
-            if getattr(self.model, "telemetry_map", None) is None:
-                source = f"Last observation: {self.model.drive.map.reason}."
-            else:
-                source = f"Source: {TELEMETRY_MAP_SOURCE}."
-            text = f"{text}\n\n{source}" if text else source
-        return text
+            if text:
+                return text
+        spec = self.catalog.get(key) if self.catalog is not None else None
+        return spec.description if spec is not None and spec.description else ""
 
     def snapshot(self, now: float | None = None) -> ViewSnapshot:
         """Build an immutable view snapshot and advance paint-tick state."""
@@ -1875,35 +1850,14 @@ class DashboardController(
 
         stats = self.model.stats(current)
         age = stats.last_snapshot_age
-        if (
-            self.player is None
-            and not self.demo_source
-            and self.source_state == "connected"
-            and self.stream_command == "stop"
-        ):
-            start_holdoff = (
-                self._stream_cmd_sent_kind == "start"
-                and self._stream_cmd_sent_at is not None
-                and current - self._stream_cmd_sent_at < 1.5
-            )
-            if not start_holdoff and age is not None and age > 1.2:
-                self.set_stream_command("start")
         if self.source_state == "error":
             status = StatusBadge("ERROR", "red")
         elif self.source_state not in {"connected"}:
             status = StatusBadge(self.source_state.upper(), "muted")
         elif self.player is not None and not self.player.playing:
             status = StatusBadge("PAUSED", "amber")
-        elif (
-            not self.model.schema_verified
-            and self.model.decoder is not None
-            and self.model.decoder.reported_identity is not None
-            and self.model.decoder.reported_identity
-            != self.model.decoder.expected_identity
-        ):
-            status = StatusBadge("SCHEMA MISMATCH", "red")
         elif age is None:
-            status = StatusBadge(f"WAITING FOR 0x{self.model.can_id:03X}", "amber")
+            status = StatusBadge("WAITING FOR DATA", "amber")
         elif age > 0.5:
             status = StatusBadge(f"STALE {age:.1f}s", "red")
         elif (
@@ -1911,8 +1865,8 @@ class DashboardController(
             and getattr(self.player.timeline, "kind", "") == "CSV"
         ):
             status = StatusBadge("CSV REPLAY", "green")
-        elif not self.model.schema_verified:
-            status = StatusBadge("WAITING FOR HEALTH FRAME", "amber")
+        elif self.demo_source:
+            status = StatusBadge("DEMO", "green")
         else:
             status = StatusBadge("LIVE", "green")
 
@@ -1930,20 +1884,14 @@ class DashboardController(
                     history.append(float(value))
             hero_series.append((key, tuple(history)))
 
-        self.report_watch_echo(current)
-
-        flags = self.model.telemetry_status_flags
-        active_flags = ",".join(
-            name for name, active in flags.items() if active
-        )
         health = HealthCounters(
-            tick=self.model.last_tick if self.model.last_tick is not None else "--",
+            tick=stats.completed_groups,
             groups=stats.completed_groups,
             mismatch=stats.schema_mismatches,
             errors=stats.error_frames,
-            overrun=self.model.value("snapshot_overrun_count", "--"),
-            tx_abort=self.model.value("tx_abort_count", "--"),
-            flags=(active_flags or "none") if self.model.schema_verified else "--",
+            overrun="--",
+            tx_abort="--",
+            flags="ok" if status.role == "green" else "--",
         )
         runs = tuple(
             RunSummary(
@@ -1963,18 +1911,14 @@ class DashboardController(
             status=status,
             schema_text=schema_status(self.model),
             rate_text=(
-                f"Groups: {stats.snapshot_hz:5.1f} Hz | "
+                f"Samples: {stats.snapshot_hz:5.1f} Hz | "
                 f"Frames: {stats.telemetry_frame_hz:6.1f} Hz"
             ),
             loss_text=(
-                f"Loss: {stats.missed_snapshots} | "
-                f"Incomplete: {stats.incomplete_groups} | "
-                f"Malformed: {stats.malformed_frames} | "
-                f"Restarts: {stats.producer_restarts} | "
+                f"Errors: {stats.error_frames} | "
                 f"Source drops: {self.source_drops}"
             ),
             raw_record_text=raw_text,
-            autostart_face=self.autostart_face(),
             new_group=new_group,
             completed_groups=stats.completed_groups,
             health=health,
@@ -2166,7 +2110,7 @@ class DashboardController(
         *,
         on_stop_recording: Callable[[], None] | None = None,
         on_open_replay: Callable[[object], None] | None = None,
-        on_record_snapshot: Callable[[FrameRecord, float], None] | None = None,
+        on_record_snapshot: Callable[[Any, float], None] | None = None,
         on_advance_replay: Callable[[float], bool] | None = None,
         now: float | None = None,
         consume_notices: bool = True,
@@ -2213,8 +2157,6 @@ class DashboardController(
                 break
             if pulled.kind == "empty":
                 self._last_watermark = pulled.observed_at
-                if pulled.observed_at is not None:
-                    self.evaluate_watch_timeouts(pulled.observed_at)
                 break
             envelope = pulled.envelope
             processed += 1
@@ -2280,13 +2222,12 @@ class DashboardController(
             if envelope.origin.resource != "source":
                 self._handle_worker_event(envelope)
                 self._last_watermark = envelope.accepted_at
-                self.evaluate_watch_timeouts(envelope.accepted_at)
                 continue
             if envelope.origin.generation != self.generation:
                 if isinstance(envelope.event, WorkerExited):
                     self._pending_resources.discard(envelope.origin)
                     self._handle_retired_source_event(envelope)
-                elif isinstance(envelope.event, FrameRecord):
+                elif isinstance(envelope.event, (FrameRecord, SnapshotRecord)):
                     self.stale_discards += 1
                 else:
                     self._handle_retired_source_event(envelope)
@@ -2297,14 +2238,10 @@ class DashboardController(
             elif isinstance(event, SourceStatus):
                 self.set_source_status(event.state, event.detail)
                 if event.state == "connected":
-                    # Live frames carry source time from the moment the
-                    # source opened; the bus silence before the first frame
-                    # tells a controller start from a running stream.
                     open_at = event.at if event.at is not None else current
                     self.model.clock = FrameClock(open_at)
                 if event.state in {"stopped", "error"}:
                     self.replay_loading = None
-                    self.watch_request = None
                     stop_recording_fn()
             elif isinstance(event, EcuIdentity):
                 pass
@@ -2317,23 +2254,6 @@ class DashboardController(
                     event.command,
                     event.detail,
                 )
-                if sent and event.command in {"start", "stop"}:
-                    self._stream_cmd_sent_at = (
-                        event.sent_at if event.sent_at is not None else current
-                    )
-                    self._stream_cmd_sent_kind = event.command
-                    self.set_stream_command(
-                        "stop" if event.command == "start" else "start"
-                    )
-                self.note_watch_frame(
-                    event.command or "",
-                    sent,
-                    request_id=event.request_id,
-                    sequence=envelope.sequence,
-                    sent_at=event.sent_at,
-                    accepted_at=envelope.accepted_at,
-                    state=event.state,
-                )
             elif isinstance(event, ReplayProgress):
                 self.replay_loading = event
                 if self._on_replay_bar is not None:
@@ -2341,6 +2261,16 @@ class DashboardController(
             elif isinstance(event, ReplayLoaded):
                 self.replay_loading = None
                 open_replay_fn(event.timeline)
+            elif isinstance(event, SnapshotRecord):
+                snap_now = (
+                    event.received_monotonic
+                    if event.received_monotonic is not None
+                    else envelope.accepted_at
+                )
+                if self.model.ingest_snapshot(event, now=snap_now):
+                    new_snapshot = True
+                    self._record_live_sample(snap_now)
+                    record_snapshot_fn(event, snap_now)
             elif isinstance(event, FrameRecord):
                 frame_now = (
                     event.received_monotonic
@@ -2348,11 +2278,15 @@ class DashboardController(
                     else envelope.accepted_at
                 )
                 if self._external_sensors:
-                    for sid, (conn, _ev, _th, _p, _orig) in tuple(self._external_sensors.items()):
+                    for sid, (conn, _ev, _th, _p, _orig) in tuple(
+                        self._external_sensors.items()
+                    ):
                         try:
                             ext_samples = conn.feed_can_frame(event, now=frame_now)
                         except Exception as exc:
-                            self.log.warning("external sensor %s CAN tap error: %s", sid, exc)
+                            self.log.warning(
+                                "external sensor %s CAN tap error: %s", sid, exc
+                            )
                             continue
                         for ext_sample in ext_samples:
                             if self.ingest_external_sample(
@@ -2364,7 +2298,9 @@ class DashboardController(
                                 new_snapshot = True
                 tap_updated = False
                 if self._can_protocol_taps:
-                    for tid, (tap_fn, _tap_channels) in tuple(self._can_protocol_taps.items()):
+                    for tid, (tap_fn, _tap_channels) in tuple(
+                        self._can_protocol_taps.items()
+                    ):
                         try:
                             tap_sample = tap_fn(event, frame_now)
                         except Exception as exc:
@@ -2379,36 +2315,14 @@ class DashboardController(
                         ):
                             new_snapshot = True
                             tap_updated = True
-                snapshot = self.model.process_frame(event, now=frame_now)
-                if snapshot is not None:
+                decoded_updated = self.model.ingest_frame(event, now=frame_now)
+                if decoded_updated:
                     new_snapshot = True
-                    if (
-                        self.player is None
-                        and not self.demo_source
-                        and self.stream_command != "stop"
-                    ):
-                        stop_holdoff = (
-                            self._stream_cmd_sent_kind == "stop"
-                            and self._stream_cmd_sent_at is not None
-                            and frame_now - self._stream_cmd_sent_at < 0.6
-                        )
-                        if not stop_holdoff:
-                            self.set_stream_command("stop")
-                    self.note_watch_snapshot(
-                        snapshot,
-                        sequence=envelope.sequence,
-                        accepted_at=envelope.accepted_at,
-                    )
                     self._record_live_sample(frame_now)
                     record_snapshot_fn(event, frame_now)
-                elif (
-                    tap_updated
-                    and self.recorder is not None
-                    and not isinstance(self.recorder, (AsyncMlgWriter, TelemetryMlgRecorder))
-                ):
+                elif tap_updated and self.recorder is not None:
                     record_snapshot_fn(event, frame_now)
             self._last_watermark = envelope.accepted_at
-            self.evaluate_watch_timeouts(envelope.accepted_at)
             if self._deferred_mlg_row is not None:
                 inbox_more = True
                 break
@@ -2461,7 +2375,7 @@ class DashboardController(
         *,
         on_stop_recording: Callable[[], None] | None = None,
         on_open_replay: Callable[[object], None] | None = None,
-        on_record_snapshot: Callable[[FrameRecord, float], None] | None = None,
+        on_record_snapshot: Callable[[Any, float], None] | None = None,
         on_advance_replay: Callable[[float], bool] | None = None,
         now: float | None = None,
         max_events: int = DEFAULT_DRAIN_LIMIT,

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from tools.can_dashboard.csv_log import CsvLogProvider, LogFormatProvider
-from tools.can_dashboard.formats import mlvlg as core_mlvlg
-from tools.can_dashboard.formats import trc as core_trc
+from nulz.csv_log import CsvLogProvider, LogFormatProvider
+from nulz.formats import mlvlg as core_mlvlg
+from nulz.formats import trc as core_trc
 
 
 class MlvlgLogFormatProvider(LogFormatProvider):
@@ -29,18 +29,18 @@ class MlvlgLogFormatProvider(LogFormatProvider):
         self,
         path: Path | str,
         *,
-        can_id: int,
-        schema_path: Path | None = None,
         catalog=None,
+        can_decoders=None,
+        rule_registry=None,
         progress=None,
     ):
-        from tools.can_dashboard import replay as dashboard_replay
+        from nulz import replay as dashboard_replay
 
         return dashboard_replay.load_timeline(
             path,
-            can_id,
-            schema_path=schema_path,
             catalog=catalog,
+            can_decoders=can_decoders,
+            rule_registry=rule_registry,
             progress=progress,
         )
 
@@ -68,18 +68,18 @@ class PeakTrcLogFormatProvider(LogFormatProvider):
         self,
         path: Path | str,
         *,
-        can_id: int,
-        schema_path: Path | None = None,
         catalog=None,
+        can_decoders=None,
+        rule_registry=None,
         progress=None,
     ):
-        from tools.can_dashboard import replay as dashboard_replay
+        from nulz import replay as dashboard_replay
 
         return dashboard_replay.load_timeline(
             path,
-            can_id,
-            schema_path=schema_path,
             catalog=catalog,
+            can_decoders=can_decoders,
+            rule_registry=rule_registry,
             progress=progress,
         )
 
@@ -98,18 +98,18 @@ class CandumpLogFormatProvider(LogFormatProvider):
         self,
         path: Path | str,
         *,
-        can_id: int,
-        schema_path: Path | None = None,
         catalog=None,
+        can_decoders=None,
+        rule_registry=None,
         progress=None,
     ):
-        from tools.can_dashboard import replay as dashboard_replay
+        from nulz import replay as dashboard_replay
 
         return dashboard_replay.load_timeline(
             path,
-            can_id,
-            schema_path=schema_path,
             catalog=catalog,
+            can_decoders=can_decoders,
+            rule_registry=rule_registry,
             progress=progress,
         )
 

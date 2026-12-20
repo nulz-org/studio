@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import Any, Literal
 
-from tools.can_dashboard.rom.checksums import ChecksumReport
+from nulz.rom.checksums import ChecksumReport
 
 FlashOperation = Literal["read", "verify", "compare", "write", "recovery"]
 FlashState = Literal[
@@ -59,6 +59,13 @@ class FlashCapabilities:
     erase_blocks: tuple[tuple[int, int], ...] = ()
     protected_prefix_bytes: int = 0
     self_verifying_write: bool = False
+    supports_eeprom: bool = False
+    eeprom_size: int = 0
+    eeprom_description: str = ""
+    supports_reboot: bool = False
+    cal_region_range: tuple[int, int] | None = None
+    ecu_part_prefixes: tuple[str, ...] = ()
+    protected_region_label: str = ""
     notes: str = ""
 
 

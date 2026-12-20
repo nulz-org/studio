@@ -7,15 +7,15 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, Signal
 from PySide6.QtWidgets import QApplication, QFrame, QToolTip, QTreeWidget, QWidget
 
-from tools.can_dashboard.agent.types import UiAttachment, new_agent_id
-from tools.can_dashboard.qt_ui.card_base import WidgetCardBase
-from tools.can_dashboard.qt_ui.docks import ChannelCatalogDock
-from tools.can_dashboard.qt_ui.replay_bar import ReplayScrubber, ReplayTransportBar
-from tools.can_dashboard.qt_ui.rom.table_canvas import _RomTableCanvas
-from tools.can_dashboard.qt_ui.rom.tree_dock import RomCalibrationTreeDock
+from nulz.agent.types import UiAttachment, new_agent_id
+from nulz.qt_ui.card_base import WidgetCardBase
+from nulz.qt_ui.docks import ChannelCatalogDock
+from nulz.qt_ui.replay_bar import ReplayScrubber, ReplayTransportBar
+from nulz.qt_ui.rom.table_canvas import _RomTableCanvas
+from nulz.qt_ui.rom.tree_dock import RomCalibrationTreeDock
 
 if TYPE_CHECKING:
-    from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
+    from nulz.qt_ui.shell import DashboardMainWindow
 
 
 def build_rom_attachment(

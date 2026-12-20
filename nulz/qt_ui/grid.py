@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.qt_ui.card_base import (
+from nulz.qt_ui.card_base import (
     COMPACT_WIDGET_TYPES,
     GRID_BASE_ROWS,
     GRID_GAP_PX,
@@ -41,10 +41,10 @@ from tools.can_dashboard.qt_ui.card_base import (
     WidgetFactoryRegistry,
     WidgetRenderContext,
 )
-from tools.can_dashboard.qt_ui.docks import CHANNEL_MIME_TYPE
-from tools.can_dashboard.qt_ui.tab_bar import WorkspaceTabBar
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
-from tools.can_dashboard.workspace import (
+from nulz.qt_ui.docks import CHANNEL_MIME_TYPE
+from nulz.qt_ui.tab_bar import WorkspaceTabBar
+from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
+from nulz.workspace import (
     GRID_MAX_COLS,
     GRID_MAX_ROWS,
     GridRect,
@@ -209,7 +209,7 @@ class WorkspaceGridCanvas(QWidget):
                 if (
                     existing is not None
                     and existing.spec.type == spec.type
-                    and getattr(existing, "_vq_factory_ref", None) is expected_factory
+                    and getattr(existing, "_nulz_factory_ref", None) is expected_factory
                 ):
                     if getattr(existing, "_theme", None) is not self._theme:
                         existing.set_theme(self._theme)
@@ -729,7 +729,7 @@ class WorkspaceArea(QWidget):
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         title.setStyleSheet("font-size: 16px; font-weight: 600;")
         desc = QLabel(
-            "Load the built-in VQ HR Standard session or create a blank tab to place telemetry widgets."
+            "Load the built-in Starter Telemetry session or create a blank tab to place telemetry widgets."
         )
         desc.setProperty("role", "muted")
         desc.setAlignment(Qt.AlignmentFlag.AlignCenter)

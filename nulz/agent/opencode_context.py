@@ -11,13 +11,13 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from tools.can_dashboard.agent.cli_discovery import (
+from nulz.agent.cli_discovery import (
     build_cli_command,
     build_subprocess_env,
     spawn_cli_process,
     terminate_process_tree,
 )
-from tools.can_dashboard.agent.types import ContextUsage, ModelOption
+from nulz.agent.types import ContextUsage, ModelOption
 
 _URL_RE = re.compile(r"https?://(?:127\.0\.0\.1|localhost):\d+")
 

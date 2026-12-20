@@ -22,12 +22,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.qt_ui.icons import render_icon
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
-from tools.can_dashboard.rom.engine import RomSession
-from tools.can_dashboard.rom.manager import ManagedRomSession, find_matching_table
+from nulz.qt_ui.icons import render_icon
+from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
+from nulz.rom.engine import RomSession
+from nulz.rom.manager import ManagedRomSession, find_matching_table
 
-ROM_TABLE_MIME_TYPE = "application/x-vq-rom-table-id"
+ROM_TABLE_MIME_TYPE = "application/x-nulz-rom-table-id"
 CAT_PATH_ROLE = Qt.ItemDataRole.UserRole + 2
 CAT_META_ROLE = Qt.ItemDataRole.UserRole + 3
 
@@ -210,7 +210,7 @@ class RomCalibrationTreeDock(QFrame):
         self.open_btn = _ElidedPushButton("Open", top_controls)
         self.open_btn.setIconSize(QSize(13, 13))
         self.open_btn.setFixedHeight(26)
-        self.open_btn.setToolTip("Open SH7058/SH7059 ROM image (.bin)")
+        self.open_btn.setToolTip("Open ECU ROM image (.bin)")
         self.open_btn.clicked.connect(self.open_rom_requested.emit)
         quick.addWidget(self.open_btn, 3)
 
@@ -602,7 +602,7 @@ class RomCalibrationTreeDock(QFrame):
             _ct, _cm, has_maps, _tids = _subtree_meta(node)
             if has_maps:
                 for prio, kw in enumerate(
-                    ("ignition", "fuel", "variable valve", "cvtc", "vvel", "electronic throttle", "idle", "limiters", "torque", "maf", "airflow")
+                    ("ignition", "fuel", "variable valve", "vvt", "cam", "valve", "electronic throttle", "idle", "limiters", "torque", "maf", "airflow")
                 ):
                     if kw in low:
                         return (0, f"{prio:02d}_{name}")
@@ -740,7 +740,7 @@ class RomCalibrationTreeDock(QFrame):
             menu.addSeparator()
 
             def _attach_table(tid=table_id) -> None:
-                from tools.can_dashboard.qt_ui.agent.element_picker import build_rom_attachment
+                from nulz.qt_ui.agent.element_picker import build_rom_attachment
 
                 att = build_rom_attachment(self.window(), tid)
                 if att is not None:

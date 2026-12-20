@@ -1,6 +1,6 @@
 """Native RomRaider ECU XML definition provider (``RomFormatProvider``).
 
-Supports standard RomRaider ECU XML files (Nissan, Subaru, BMW, and community
+Supports standard RomRaider ECU XML files (multi-OEM and community
 repositories), including:
 - ``<roms>`` root (or single ``<rom>`` root) with multiple ``<rom>`` entries
 - multi-level and cross-file ``<rom base="...">`` inheritance with cycle checks
@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from xml.parsers import expat
 import zipfile
 
-from tools.can_dashboard.rom.defs import (
+from nulz.rom.defs import (
     MAX_DEF_FILE_BYTES,
     MAX_DEF_ZIP_ENTRIES,
     MAX_DEF_ZIP_TOTAL_BYTES,
@@ -53,28 +53,22 @@ _FILESIZE_RE = re.compile(
 )
 MAX_INHERITANCE_DEPTH = 128
 
-# Canonical VQ telemetry feed logger ID -> dashboard channel_key map.
-_KNOWN_LOGPARAM_CHANNELS: dict[str, str] = {
-    "X_VQ_Engine_Speed": "stock_rpm",
-    "X_VQ_Coolant_Temperature": "coolant_551_c",
-    "X_VQ_Accelerator_Pedal": "app_180_pct",
-    "X_VQ_Base_Fuel_Schedule": "bfs",
-    "X_VQ_Engine_Load": "normalized_load",
-    "X_VQ_Timing_Command": "final_timing",
-    "X_VQ_Total_Airflow": "maf_total",
-    "X_VQ_Throttle_Target": "throttle_target_channel_0",
-    "X_VQ_Absolute_Throttle": "absolute_throttle",
-    "X_VQ_QH0_Flow_Potential": "request_flow",
-    "X_VQ_QH0_Flow_Quantity": "alpha_n_flow",
-    "X_VQ_Intake_Cam_B1": "intake_cvtc_actual_b1",
-    "X_VQ_Intake_Cam_B2": "intake_cvtc_actual_b2",
-    "X_VQ_STFT_B1": "stft_b1",
-    "X_VQ_STFT_B2": "stft_b2",
-    "X_VQ_Intake_Air_Temperature": "iat",
-    "X_VQ_Battery_Voltage": "battery_voltage",
-    "X_VQ_LTFT_B1": "ltft_b1",
-    "X_VQ_LTFT_B2": "ltft_b2",
-}
+# Plugin-extensible logger parameter ID -> dashboard channel_key map.
+_KNOWN_LOGPARAM_CHANNELS: dict[str, str] = {}
+
+
+def register_logparam_aliases(aliases: Mapping[str, str]) -> None:
+    """Register logger parameter ID -> channel_key aliases for RomRaider XML loading."""
+    for logparam, channel_key in aliases.items():
+        lp = str(logparam or "").strip()
+        ck = str(channel_key or "").strip()
+        if lp and ck:
+            _KNOWN_LOGPARAM_CHANNELS[lp] = ck
+
+
+def clear_logparam_aliases() -> None:
+    """Clear registered logger parameter aliases."""
+    _KNOWN_LOGPARAM_CHANNELS.clear()
 
 
 def _strip_ns(tag: str) -> str:
@@ -1160,6 +1154,7 @@ def _materialize_axis(
     scaling_bases: Mapping[str, Mapping[str, str]],
     rom_offset: int = 0,
     is_2d: bool = False,
+    extra_logparam_aliases: Mapping[str, str] | None = None,
 ) -> AxisDef:
     resolved_scalings: list[ScalingDef] = []
     first_scaling_attrs: dict[str, str] = {}
@@ -1174,7 +1169,12 @@ def _materialize_axis(
         "X Axis" if raw_ax.slot == "x" else "Y Axis"
     )
     logparam = raw_ax.attrs.get("logparam", "").strip() or None
-    channel_key = _KNOWN_LOGPARAM_CHANNELS.get(logparam) if logparam else None
+    channel_key: str | None = None
+    if logparam:
+        if extra_logparam_aliases and logparam in extra_logparam_aliases:
+            channel_key = extra_logparam_aliases[logparam]
+        else:
+            channel_key = _KNOWN_LOGPARAM_CHANNELS.get(logparam)
     if is_2d:
         ax_flip = bool(
             _parse_bool(raw_ax.attrs.get("flipx"))
@@ -1286,6 +1286,7 @@ def _materialize_table(
     scaling_bases: Mapping[str, Mapping[str, str]],
     used_ids: dict[str, int],
     rom_offset: int = 0,
+    extra_logparam_aliases: Mapping[str, str] | None = None,
 ) -> TableDef | None:
     if raw.unmatched_child_stub:
         return None
@@ -1424,6 +1425,7 @@ def _materialize_table(
                     default_length=size_x,
                     scaling_bases=scaling_bases,
                     rom_offset=rom_offset,
+                    extra_logparam_aliases=extra_logparam_aliases,
                 )
             except ValueError:
                 return None
@@ -1436,6 +1438,7 @@ def _materialize_table(
                     default_length=size_y,
                     scaling_bases=scaling_bases,
                     rom_offset=rom_offset,
+                    extra_logparam_aliases=extra_logparam_aliases,
                 )
             except ValueError:
                 return None
@@ -1481,6 +1484,7 @@ def _materialize_table(
                     scaling_bases=scaling_bases,
                     rom_offset=rom_offset,
                     is_2d=True,
+                    extra_logparam_aliases=extra_logparam_aliases,
                 )
             except ValueError:
                 return None
@@ -1555,6 +1559,7 @@ def _materialize_rom(
     resolved: _RawRom,
     *,
     extra_scaling_bases: Mapping[str, Mapping[str, str]] | None = None,
+    extra_logparam_aliases: Mapping[str, str] | None = None,
 ) -> RomDefinition | None:
     rf = resolved.romid_fields
     internal_id_string = rf.get("internalidstring", "").strip()
@@ -1606,6 +1611,7 @@ def _materialize_rom(
             scaling_bases=eff_bases,
             used_ids=used_ids,
             rom_offset=offset,
+            extra_logparam_aliases=extra_logparam_aliases,
         )
         if tbl is not None:
             tables.append(tbl)
@@ -1667,6 +1673,7 @@ def parse_romraider_xml(
     source_path: Path | None = None,
     extra_base_roms: Mapping[str, _RawRom] | None = None,
     extra_scaling_bases: Mapping[str, Mapping[str, str]] | None = None,
+    extra_logparam_aliases: Mapping[str, str] | None = None,
 ) -> RomDefinitionPack:
     """Parse a RomRaider ECU XML document string or bytes into a ``RomDefinitionPack``."""
     raw_roms, top_scaling_bases = _parse_xml_document(xml_text, source_path=source_path)
@@ -1695,7 +1702,9 @@ def parse_romraider_xml(
                 extra_scaling_bases=extra_scaling_bases,
             )
             rom_def = _materialize_rom(
-                resolved, extra_scaling_bases=extra_scaling_bases
+                resolved,
+                extra_scaling_bases=extra_scaling_bases,
+                extra_logparam_aliases=extra_logparam_aliases,
             )
             if rom_def is not None:
                 concrete.append(rom_def)
@@ -1720,6 +1729,7 @@ def load_romraider_xml_files(
     *,
     extra_base_roms: Mapping[str, _RawRom] | None = None,
     extra_scaling_bases: Mapping[str, Mapping[str, str]] | None = None,
+    extra_logparam_aliases: Mapping[str, str] | None = None,
 ) -> dict[Path, RomDefinitionPack]:
     """Load multiple RomRaider XML files sharing a cross-file ``<rom base="...">`` pool."""
     raw_by_key: dict[str, _RawRom] = dict(extra_base_roms) if extra_base_roms else {}
@@ -1783,7 +1793,9 @@ def load_romraider_xml_files(
             )
             if resolved.source_path == path:
                 rom_def = _materialize_rom(
-                    resolved, extra_scaling_bases=shared_scalings
+                    resolved,
+                    extra_scaling_bases=shared_scalings,
+                    extra_logparam_aliases=extra_logparam_aliases,
                 )
                 if rom_def is not None:
                     concrete.append(rom_def)
@@ -1926,6 +1938,7 @@ class RomRaiderXmlProvider:
         *,
         extra_base_roms: Mapping[str, _RawRom] | None = None,
         extra_scaling_bases: Mapping[str, Mapping[str, str]] | None = None,
+        extra_logparam_aliases: Mapping[str, str] | None = None,
         preparsed_docs: Sequence[
             tuple[Path, list[_RawRom], dict[str, dict[str, str]]]
         ]
@@ -2010,7 +2023,9 @@ class RomRaiderXmlProvider:
                     extra_scaling_bases=shared_scalings,
                 )
                 rom_def = _materialize_rom(
-                    resolved, extra_scaling_bases=shared_scalings
+                    resolved,
+                    extra_scaling_bases=shared_scalings,
+                    extra_logparam_aliases=extra_logparam_aliases,
                 )
                 if rom_def is not None:
                     concrete.append(rom_def)

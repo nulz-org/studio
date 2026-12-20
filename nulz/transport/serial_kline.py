@@ -8,8 +8,8 @@ import threading
 import time
 from typing import Any, Callable
 
-from tools.can_dashboard.model import DEFAULT_BITRATE
-from tools.can_dashboard.transport.base import (
+from nulz.model import DEFAULT_BITRATE
+from nulz.transport.base import (
     DiscoveredDevice,
     TransportCapabilities,
     TransportConfig,
@@ -335,7 +335,7 @@ class SerialKlineTransport(TransportProvider):
                 choices=(
                     ("4800 baud (Subaru SSM)", 4_800),
                     ("10400 baud (ISO 9141-2 / KWP2000)", 10_400),
-                    ("9600 baud (Nissan Consult-I)", 9_600),
+                    ("9600 baud (Legacy K-Line)", 9_600),
                     ("19200 baud", 19_200),
                 ),
                 description="K-Line UART baud rate",

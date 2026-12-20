@@ -9,13 +9,13 @@ import sys
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
-from tools.can_dashboard import PRODUCT_NAME, __version__
-from tools.can_dashboard import cli as dashboard_cli
-from tools.can_dashboard import logfile as dashboard_log
-from tools.can_dashboard.qt_ui.agent import install_agent_plugin
-from tools.can_dashboard.qt_ui.icons import render_app_icon
-from tools.can_dashboard.qt_ui.rom import install_rom_plugin
-from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
+from nulz import PRODUCT_NAME, __version__
+from nulz import cli as dashboard_cli
+from nulz import logfile as dashboard_log
+from nulz.qt_ui.agent import install_agent_plugin
+from nulz.qt_ui.icons import render_app_icon
+from nulz.qt_ui.rom import install_rom_plugin
+from nulz.qt_ui.shell import DashboardMainWindow
 
 LOG = dashboard_log.logger()
 CLOSE_SIGNALS = (signal.SIGINT, signal.SIGTERM)
@@ -80,13 +80,12 @@ def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
 
     sys.excepthook = _excepthook
     LOG.info(
-        "start %s %s (Qt/%s), python %s on %s, v3 CAN ID 0x%03X",
+        "start %s %s (Qt/%s), python %s on %s",
         PRODUCT_NAME,
         __version__,
         platform_name,
         sys.version.split()[0],
         sys.platform,
-        plan.can_id,
     )
 
     window = DashboardMainWindow(plan)

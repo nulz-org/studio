@@ -9,50 +9,50 @@ import uuid
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox, QPushButton, QToolButton
 
-from tools.can_dashboard import settings as dashboard_settings
-from tools.can_dashboard.extensions import (
+from nulz import settings as dashboard_settings
+from nulz.extensions import (
     DockSpec,
     MenuContribution,
     MenuItemSpec,
     WidgetTypeSpec,
 )
-from tools.can_dashboard.qt_ui.icons import render_icon
-from tools.can_dashboard.qt_ui.rom.dialogs import (
+from nulz.qt_ui.icons import render_icon
+from nulz.qt_ui.rom.dialogs import (
     DefinitionManagerDialog,
     RomDiffSummaryDialog,
     RomInfoDialog,
     TablePropertiesDialog,
 )
-from tools.can_dashboard.qt_ui.rom.tree_dock import (
+from nulz.qt_ui.rom.tree_dock import (
     ROM_TABLE_MIME_TYPE,
     RomCalibrationTreeDock,
 )
-from tools.can_dashboard.qt_ui.rom.widgets import (
+from nulz.qt_ui.rom.widgets import (
     Rom2DWidgetCard,
     Rom3DWidgetCard,
     RomParamsWidgetCard,
 )
 if TYPE_CHECKING:
-    from tools.can_dashboard.qt_ui.shell import DashboardMainWindow
-from tools.can_dashboard.qt_ui.theme import ThemeTokens, scaled_px
-from tools.can_dashboard.rom.def_manager import (
+    from nulz.qt_ui.shell import DashboardMainWindow
+from nulz.qt_ui.theme import ThemeTokens, scaled_px
+from nulz.rom.def_manager import (
     DefinitionManager,
     DefinitionSourceEntry,
 )
-from tools.can_dashboard.rom.defs import (
+from nulz.rom.defs import (
     RomDefinitionPack,
     default_definition_pack_path,
     load_definition_pack,
 )
-from tools.can_dashboard.rom.engine import RomSession
-from tools.can_dashboard.rom.manager import (
+from nulz.rom.engine import RomSession
+from nulz.rom.manager import (
     CrossRomCopyResult,
     RomSessionManager,
     find_matching_table,
 )
-from tools.can_dashboard.rom.ops import TableViewMode
-from tools.can_dashboard.rom.tracker import RomLiveTracker
-from tools.can_dashboard.workspace import TabSpec, WidgetSpec, Workspace
+from nulz.rom.ops import TableViewMode
+from nulz.rom.tracker import RomLiveTracker
+from nulz.workspace import TabSpec, WidgetSpec, Workspace
 
 ROM_DOCK_ID = "rom_tree"
 ROM_MENU_ID = "rom"
@@ -1127,7 +1127,7 @@ class RomWorkbenchPlugin:
                 return
         chosen, _ = QFileDialog.getOpenFileName(
             self.window,
-            "Open SH7058/SH7059 ROM Image",
+            "Open ECU ROM Image",
             self.window.dialog_dir("rom"),
             "ROM Images (*.bin);;All files (*)",
         )

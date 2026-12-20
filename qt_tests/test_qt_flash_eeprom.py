@@ -1,0 +1,454 @@
+"""Headless Qt UI tests for capability-driven Serial EEPROM Read/Write and Reboot in FlashDialog."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+from pathlib import Path
+from typing import Any, Callable
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication
+
+from nulz import logfile
+from nulz.flashing.utils import save_atomic_backup
+from nulz.flashing.simulator import SimulatedFlashProvider
+from nulz.flashing.types import FlashAbortedError, FlashCapabilities
+from nulz.plugins.api import FlashRegistry, FlashResult
+from nulz.qt_ui.dialogs.flash_dialog import (
+    EepromWriteConfirmDialog,
+    FlashDialog,
+)
+from nulz.qt_ui.dialogs.settings_dialog import SettingsDialog
+from nulz.rom.checksums import ChecksumDomainStatus, ChecksumReport
+from nulz.transport.base import DiscoveredDevice, TransportRegistry
+
+EEP_TOTAL_SIZE = 4096
+EEP_PAGE_SIZE = 32
+CAPABLE_PROVIDER_ID = "sim.eeprom_capable"
+ROM_SIZE = 0x40000  # 256 KiB synthetic ROM
+PROTECTED_PREFIX = 0x4000
+CAL_RANGE = (0x4000, 0x20000)
+
+
+def _ensure_qapp() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app  # type: ignore[return-value]
+
+
+def _build_synthetic_rom(size: int = ROM_SIZE, *, tag: bytes = b"SYNROM01") -> bytearray:
+    buf = bytearray((i * 17 + 3) & 0xFF for i in range(size))
+    buf[0x100 : 0x100 + len(tag)] = tag
+    _stamp_sum16(buf)
+    return buf
+
+
+def _compute_sum16(image: bytes | bytearray, start: int, end: int, field: int) -> int:
+    total = 0
+    for off in range(start, end, 2):
+        if off == field:
+            continue
+        total = (total + ((image[off] << 8) | image[off + 1])) & 0xFFFF
+    return total
+
+
+def _stamp_sum16(buf: bytearray) -> None:
+    field = 0x4000
+    cs = _compute_sum16(buf, PROTECTED_PREFIX, len(buf), field)
+    buf[field] = (cs >> 8) & 0xFF
+    buf[field + 1] = cs & 0xFF
+
+
+class _CapabilityDrivenFlashProvider(SimulatedFlashProvider):
+    """Simulated FlashProvider declaring EEPROM read/write, reboot, and cal-region capabilities."""
+
+    def __init__(
+        self,
+        initial_rom: bytes | bytearray,
+        *,
+        initial_eeprom: bytes | bytearray,
+        provider_id: str = CAPABLE_PROVIDER_ID,
+    ) -> None:
+        super().__init__(
+            initial_rom,
+            provider_id=provider_id,
+            display_name="Simulated Capability-Driven Flasher",
+            ecu_id="SYN01",
+            rom_id="SYN01",
+            mcu="SIM-32",
+            block_size=0x4000,
+            chunk_size=0x4000,
+            battery_voltage=12.6,
+            write_hardware_qualified=True,
+        )
+        self.eeprom = bytearray(initial_eeprom)
+        self.kernel_active = False
+
+    def capabilities(self) -> FlashCapabilities:
+        return FlashCapabilities(
+            supports_read=True,
+            supports_verify=True,
+            supports_write=True,
+            supports_block_write=True,
+            supports_recovery=True,
+            write_hardware_qualified=True,
+            read_only_default=True,
+            supported_transports=("simulated",),
+            expected_rom_sizes=(len(self._memory),),
+            block_size=self.block_size,
+            protected_prefix_bytes=PROTECTED_PREFIX,
+            cal_region_range=CAL_RANGE,
+            supports_eeprom=True,
+            eeprom_size=EEP_TOTAL_SIZE,
+            eeprom_description="4 KB Serial EEPROM",
+            supports_reboot=True,
+            protected_region_label="Bootloader",
+            notes="Simulated provider exercising capability-driven FlashDialog EEPROM & cal-only flows.",
+        )
+
+    def verify_image_checksums(self, image: bytes | bytearray) -> ChecksumReport:
+        field = PROTECTED_PREFIX
+        stored = (image[field] << 8) | image[field + 1]
+        calculated = _compute_sum16(image, PROTECTED_PREFIX, len(image), field)
+        return ChecksumReport(
+            layout_key="sim_sum16",
+            domains=(
+                ChecksumDomainStatus(
+                    key="main_sum16",
+                    kind="sum16",
+                    field=field,
+                    stored=stored,
+                    calculated=calculated,
+                ),
+            ),
+        )
+
+    def read_eeprom(
+        self,
+        connection: Any,
+        *,
+        on_status: Callable[[int, int, str], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> bytes:
+        del connection
+        self.kernel_active = True
+        total = len(self.eeprom)
+        out = bytearray()
+        for off in range(0, total, 256):
+            if cancel_check is not None and cancel_check():
+                raise FlashAbortedError("EEPROM read cancelled by operator")
+            end = min(total, off + 256)
+            out.extend(self.eeprom[off:end])
+            if on_status is not None:
+                on_status(end, total, f"Reading EEPROM 0x{off:04X}..0x{end:04X}")
+        return bytes(out)
+
+    def write_eeprom(
+        self,
+        connection: Any,
+        image: bytes,
+        *,
+        confirmed: bool = False,
+        backup_path: Path | None = None,
+        only_changed_pages: bool = True,
+        auto_reboot: bool = False,
+        on_status: Callable[[int, int, str], None] | None = None,
+        on_stage: Callable[[str], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> FlashResult:
+        del connection
+        if not confirmed:
+            return FlashResult(ok=False, detail="write_eeprom requires confirmed=True")
+        if len(image) != len(self.eeprom):
+            return FlashResult(
+                ok=False,
+                detail=f"EEPROM size mismatch: expected {len(self.eeprom)}, got {len(image)}",
+            )
+
+        self.kernel_active = True
+        if on_stage is not None:
+            on_stage("backup")
+        if cancel_check is not None and cancel_check():
+            raise FlashAbortedError("Aborted during pre-write EEPROM backup")
+        if backup_path is not None:
+            save_atomic_backup(bytes(self.eeprom), Path(backup_path), overwrite=False)
+
+        if on_stage is not None:
+            on_stage("writing")
+        pages_written = 0
+        total = len(image)
+        for off in range(0, total, EEP_PAGE_SIZE):
+            if cancel_check is not None and cancel_check():
+                raise FlashAbortedError("Aborted during EEPROM write")
+            end = min(total, off + EEP_PAGE_SIZE)
+            if only_changed_pages and self.eeprom[off:end] == image[off:end]:
+                continue
+            self.eeprom[off:end] = image[off:end]
+            pages_written += 1
+            if on_status is not None:
+                on_status(end, total, f"Writing page 0x{off:04X}")
+
+        if on_stage is not None:
+            on_stage("verifying")
+        if bytes(self.eeprom) != bytes(image):
+            return FlashResult(ok=False, detail="EEPROM post-write verification mismatch")
+
+        if auto_reboot:
+            self.kernel_active = False
+
+        return FlashResult(
+            ok=True,
+            bytes_transferred=pages_written * EEP_PAGE_SIZE,
+            sha256=hashlib.sha256(self.eeprom).hexdigest(),
+            detail=f"EEPROM write complete: {pages_written} page(s) written and verified.",
+        )
+
+    def reboot_ecu(self, connection: Any) -> FlashResult:
+        del connection
+        self.kernel_active = False
+        return FlashResult(ok=True, detail="ECU rebooted into application mode.")
+
+
+def test_flash_dialog_eeprom_buttons_confirm_dialog_and_e2e_read_write(tmp_path: Path) -> None:
+    _ensure_qapp()
+    stock = bytes(_build_synthetic_rom())
+    orig_eep = bytes((i * 31 + 7) & 0xFF for i in range(EEP_TOTAL_SIZE))
+    clone_eep = bytearray(orig_eep)
+    clone_eep[0x01E0:0x0200] = b"\xCA\xFE\xBA\xBE" * 8
+
+    reg = FlashRegistry()
+    basic_sim = SimulatedFlashProvider(stock, provider_id="sim.basic", block_size=0x4000)
+    eep_prov = _CapabilityDrivenFlashProvider(stock, initial_eeprom=orig_eep)
+    reg.register(basic_sim)
+    reg.register(eep_prov)
+
+    dlg = FlashDialog(reg, connection_factory=lambda _prov: object())
+    try:
+        # Basic simulated provider has supports_eeprom=False -> both buttons hidden.
+        dlg.select_provider(basic_sim.provider_id)
+        assert dlg.read_eeprom_btn.isHidden() is True
+        assert dlg.write_eeprom_btn.isHidden() is True
+
+        # Capability-driven provider exposes Read EEPROM, Write EEPROM, and Reboot ECU.
+        dlg.select_provider(CAPABLE_PROVIDER_ID)
+        assert dlg.read_eeprom_btn.isHidden() is False
+        assert dlg.write_eeprom_btn.isHidden() is False
+        assert dlg.read_eeprom_btn.isEnabled() is True
+        assert dlg.write_eeprom_btn.isEnabled() is True
+
+        # Confirm dialog blocks invalid sizes and existing backup paths.
+        existing = tmp_path / "already_there.bin"
+        existing.write_bytes(b"do not overwrite")
+        bad_size_dlg = dlg.build_eeprom_write_confirm_dialog(
+            b"\x00" * 128,
+            label="short.bin",
+            default_backup_path=tmp_path / "new_bkp.bin",
+        )
+        assert isinstance(bad_size_dlg, EepromWriteConfirmDialog)
+        assert bad_size_dlg.confirm_btn.isEnabled() is False
+        assert "4096" in bad_size_dlg.blockers_label.text()
+        bad_size_dlg.close()
+
+        bad_bkp_dlg = dlg.build_eeprom_write_confirm_dialog(
+            bytes(clone_eep),
+            label="clone.bin",
+            default_backup_path=existing,
+        )
+        assert bad_bkp_dlg.confirm_btn.isEnabled() is False
+        assert "already exists" in bad_bkp_dlg.blockers_label.text()
+        fresh_bkp = tmp_path / "fresh_bkp.bin"
+        bad_bkp_dlg.backup_path_edit.setText(str(fresh_bkp))
+        assert bad_bkp_dlg.confirm_btn.isEnabled() is True
+        assert bad_bkp_dlg.selected_backup_path() == fresh_bkp
+        assert bad_bkp_dlg.selected_only_changed_pages() is True
+        # Auto-reboot checkbox must be UNCHECKED by default for safety / multi-step workflows.
+        assert bad_bkp_dlg.auto_reboot_checkbox.isChecked() is False
+        assert bad_bkp_dlg.selected_auto_reboot() is False
+        bad_bkp_dlg.close()
+
+        # End-to-end Read EEPROM via FlashDialog worker
+        read_out_path = tmp_path / "read_eep.bin"
+        got = dlg.run_read_eeprom(read_out_path)
+        assert got == orig_eep
+        assert read_out_path.read_bytes() == orig_eep
+        assert "EEPROM read complete" in dlg.log_box.toPlainText()
+
+        # End-to-end Write EEPROM via FlashDialog worker (auto_reboot=False keeps kernel active)
+        res = dlg.run_write_eeprom(
+            bytes(clone_eep),
+            backup_path=fresh_bkp,
+            only_changed_pages=True,
+            confirmed=True,
+        )
+        assert res.ok is True, res.detail
+        assert fresh_bkp.read_bytes() == orig_eep
+        assert bytes(eep_prov.eeprom) == bytes(clone_eep)
+        assert "1 page(s) written" in dlg.log_box.toPlainText()
+        assert eep_prov.kernel_active is True
+
+        # Explicit Reboot ECU button transitions ECU back to application mode.
+        assert dlg.reboot_ecu_btn.isHidden() is False
+        assert dlg.reboot_ecu_btn.isEnabled() is True
+        rb_res = dlg.run_reboot_ecu()
+        assert rb_res.ok is True, rb_res.detail
+        assert "into application" in rb_res.detail
+        assert eep_prov.kernel_active is False
+
+        # Operator abort during pre-write backup stops before writing and transitions to ABORTED.
+        orig_write_eep = eep_prov.write_eeprom
+        abort_bkp = tmp_path / "aborted_bkp.bin"
+
+        def _abort_on_backup(conn_arg, img_arg, **kw):
+            orig_stage = kw.get("on_stage")
+
+            def _wrapped_stage(stage: str) -> None:
+                if orig_stage is not None:
+                    orig_stage(stage)
+                if stage == "backup":
+                    dlg.request_abort()
+
+            kw["on_stage"] = _wrapped_stage
+            return orig_write_eep(conn_arg, img_arg, **kw)
+
+        eep_prov.write_eeprom = _abort_on_backup  # type: ignore[method-assign]
+        try:
+            other_eep = bytearray(clone_eep)
+            other_eep[0x0000] ^= 0xFF
+            abort_res = dlg.run_write_eeprom(
+                bytes(other_eep),
+                backup_path=abort_bkp,
+                only_changed_pages=True,
+                confirmed=True,
+            )
+            assert abort_res.ok is False
+            assert bytes(eep_prov.eeprom) == bytes(clone_eep)
+            assert "ABORTED" in dlg.state_label.text()
+        finally:
+            eep_prov.write_eeprom = orig_write_eep  # type: ignore[method-assign]
+    finally:
+        dlg.cleanup_signals()
+        dlg.close()
+
+
+def test_flash_dialog_post_write_baseline_labels_settings_gs_usb_and_flasher_log(
+    tmp_path: Path,
+) -> None:
+    _ensure_qapp()
+    stock_bytes = bytes(_build_synthetic_rom())
+    calmod = bytearray(stock_bytes)
+    calmod[0x9000] ^= 0x01
+    _stamp_sum16(calmod)
+    calmod_bytes = bytes(calmod)
+
+    reg = FlashRegistry()
+    eep_prov = _CapabilityDrivenFlashProvider(
+        stock_bytes,
+        initial_eeprom=bytes(EEP_TOTAL_SIZE),
+    )
+    reg.register(eep_prov)
+
+    flash_log_path = tmp_path / logfile.FLASHER_FILE_NAME
+    flog = logfile.configure_flasher(flash_log_path)
+    dlg = FlashDialog(
+        reg,
+        connection_factory=lambda _prov: object(),
+        default_channel="128:5",
+        default_channel_label="canable F072 gs_usb (128:5)",
+        default_interface="gs_usb",
+    )
+    try:
+        dlg.select_provider(CAPABLE_PROVIDER_ID)
+        assert "canable F072 gs_usb (128:5)" in dlg.connection_summary_label.text()
+
+        # 1. Read stock ROM -> establishes _ecu_baseline_bytes = stock_bytes.
+        read_out = dlg.run_read(tmp_path / "stock_read.bin")
+        assert read_out.ok is True
+        assert flash_log_path.exists()
+        assert "ROM" in flash_log_path.read_text(encoding="utf-8")
+
+        # 2. Load calmod via Browse (reference_image=None) -> provider-fallback checksum badge.
+        dlg.set_target_image(calmod_bytes, rom_definition=None, reference_image=None, label="calmod.bin")
+        assert "OK" in dlg.check_checksum_badge.text()
+
+        # 3. Write calmod in fast cal-only mode -> updates ECU baseline to calmod_bytes.
+        wr_out = dlg.run_write(
+            confirmed=True,
+            mode="block",
+            reference_image=dlg._best_reference_for_target(),
+        )
+        assert wr_out.ok is True, wr_out.error
+        assert eep_prov.rom_bytes[PROTECTED_PREFIX:] == calmod_bytes[PROTECTED_PREFIX:]
+
+        # 4. Browse back to stock_bytes -> confirm dialog detects diff against calmod baseline
+        # within cal_region_range (0x4000..0x1FFFF) and offers fast cal-only write.
+        dlg.set_target_image(stock_bytes, rom_definition=None, reference_image=None, label="stock.bin")
+        confirm = dlg.build_confirm_dialog("write")
+        try:
+            assert confirm.mode_combo is not None
+            assert confirm.selected_write_choice() == "block_ref"
+            assert "Calibrations only (0x4000..0x1FFFF, fast)" in confirm.mode_combo.currentText()
+        finally:
+            confirm.close()
+
+        # 5. SettingsDialog displays friendly gs_usb label while committing technical channel "128:5".
+        class _FakeGsUsbProvider:
+            provider_id = "python-can"
+            display_name = "python-can"
+
+            class capabilities:
+                can_frames = True
+
+            def live_can_interfaces(self):
+                return ("pcan", "gs_usb")
+
+            def supported_interfaces(self):
+                return ("pcan", "gs_usb")
+
+            def is_available(self):
+                return (True, "ok")
+
+            def discover(self):
+                return [
+                    DiscoveredDevice(
+                        provider_id="python-can",
+                        interface="gs_usb",
+                        channel="128:5",
+                        label="gs_usb: canable F072 gs_usb (128:5)",
+                        protocol_hint="can",
+                    )
+                ]
+
+        treg = TransportRegistry()
+        treg.register(_FakeGsUsbProvider())  # type: ignore[arg-type]
+        sdlg = SettingsDialog(
+            theme="dark",
+            channel="128:5",
+            channel_label="canable F072 gs_usb (128:5)",
+            ack=True,
+            demo=False,
+            record_trc=False,
+            provider_id="python-can",
+            interface="gs_usb",
+            transport_registry=treg,
+        )
+        try:
+            assert sdlg.channel_combo.currentText() == "canable F072 gs_usb (128:5)"
+            sdlg.scan_adapters()
+            assert sdlg.channel_combo.currentText() == "canable F072 gs_usb (128:5)"
+            sdlg._on_apply()
+            assert sdlg.result_value is not None
+            assert sdlg.result_value.channel == "128:5"
+            assert sdlg.result_value.channel_label == "canable F072 gs_usb (128:5)"
+        finally:
+            sdlg.close()
+    finally:
+        dlg.cleanup_signals()
+        dlg.close()
+        for handler in tuple(flog.handlers):
+            flog.removeHandler(handler)
+            handler.close()
+        flog.addHandler(logging.NullHandler())

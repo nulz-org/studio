@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from tools.can_dashboard.plugins.dbc_can.parser import (
+from nulz.plugins.dbc_can.parser import (
     DBC_EXTENDED_ID_FLAG,
     ByteOrder,
     DbcDatabase,
@@ -12,13 +12,13 @@ from tools.can_dashboard.plugins.dbc_can.parser import (
     load_dbc_file,
     parse_dbc_text,
 )
-from tools.can_dashboard.plugins.dbc_can.plugin import (
+from nulz.plugins.dbc_can.plugin import (
     DBC_CAN_PLUGIN_ID,
     DBC_CAN_PLUGIN_VERSION,
     DbcCanPlugin,
     create_plugin,
 )
-from tools.can_dashboard.plugins.dbc_can.protocol import (
+from nulz.plugins.dbc_can.protocol import (
     DBC_CAN_PROTOCOL_ID,
     DbcCanProtocol,
     DbcCanSession,

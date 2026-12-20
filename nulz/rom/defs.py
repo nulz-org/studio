@@ -4,7 +4,7 @@ Defines the canonical toolkit-free ROM data structures (``RomDefinitionPack``,
 ``RomDefinition``, ``TableDef``, ``AxisDef``, ``ScalingDef``), the safe AST
 scaling expression evaluator, and the JSON definition loader (``schema_version = 1``).
 Multi-format loading (including RomRaider ECU XML) is dispatched through
-``tools.can_dashboard.rom.providers``.
+``nulz.rom.providers``.
 """
 
 from __future__ import annotations
@@ -14,13 +14,14 @@ from dataclasses import dataclass
 from functools import lru_cache
 import json
 import math
+import os
 from pathlib import Path
 import re
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 import zipfile
 
 SCHEMA_VERSION = 1
-DEFAULT_PACK_NAME = "vq-rom-defs.json"
+DEFAULT_PACK_NAME = "rom-defs.json"
 
 MAX_SCALING_EXPR_LEN = 512
 MAX_SCALING_AST_NODES = 128
@@ -1567,15 +1568,27 @@ def load_json_definition_pack(path: Path | str) -> RomDefinitionPack:
 
 def load_definition_pack(path: Path | str) -> RomDefinitionPack:
     """Load a ROM definition pack from JSON, RomRaider XML, ZIP, or directory."""
-    from tools.can_dashboard.rom.providers import default_format_registry
+    from nulz.rom.providers import default_format_registry
 
     return default_format_registry().load_mixed(Path(path))
 
 
-def default_definition_pack_path() -> Path | None:
-    """Locate ``defs/vq-rom-defs.json`` when running from a repository checkout."""
-    repo_root = Path(__file__).resolve().parents[3]
-    candidate = repo_root / "defs" / DEFAULT_PACK_NAME
-    if candidate.is_file():
-        return candidate
+def default_definition_pack_path(
+    search_dirs: Sequence[Path | str] | None = None,
+) -> Path | None:
+    """Locate a default ROM definition pack via ``NULZ_ROM_DEFS_PATH`` or explicit search dirs.
+
+    Returns ``None`` when no explicit environment override or search directory contains
+    a definition pack.
+    """
+    env_override = os.environ.get("NULZ_ROM_DEFS_PATH", "").strip()
+    if env_override:
+        candidate = Path(env_override).expanduser()
+        if candidate.is_file() or candidate.is_dir():
+            return candidate
+    if search_dirs:
+        for base in search_dirs:
+            candidate = Path(base) / DEFAULT_PACK_NAME
+            if candidate.is_file():
+                return candidate
     return None

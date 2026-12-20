@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.settings import normalize_theme, normalize_ui_scale
+from nulz.settings import normalize_theme, normalize_ui_scale
 
 _TRACE_COLOR_CACHE: dict[tuple[str, str], QColor] = {}
 _UI_SCALE: float = 1.0
@@ -168,11 +168,11 @@ class ElidedToolTipFilter(QObject):
 
 def install_app_polish(app: QApplication) -> None:
     """Install the global elided-text tooltip filter once (focus outlines are suppressed via QSS)."""
-    if not app.property("_vq_elided_tooltip_installed"):
+    if not app.property("_nulz_elided_tooltip_installed"):
         flt = ElidedToolTipFilter(app)
         app.installEventFilter(flt)
-        app.setProperty("_vq_elided_tooltip_installed", True)
-        app.setProperty("_vq_elided_tooltip_filter", flt)
+        app.setProperty("_nulz_elided_tooltip_installed", True)
+        app.setProperty("_nulz_elided_tooltip_filter", flt)
 
 
 @dataclass(frozen=True)
@@ -1102,19 +1102,19 @@ def ensure_fusion_style(app: QApplication | None = None) -> None:
     target = app if app is not None else QApplication.instance()
     if target is None:
         return
-    if bool(target.property("_vq_fusion_style_installed")):
+    if bool(target.property("_nulz_fusion_style_installed")):
         return
     try:
         cur_style = target.style()
         if cur_style is not None and cur_style.objectName() == "WorkbenchFusion":
-            target.setProperty("_vq_fusion_style_installed", True)
+            target.setProperty("_nulz_fusion_style_installed", True)
             return
         style = WorkbenchFusionStyle()
         target.setStyle(style)
-        target.setProperty("_vq_fusion_style_installed", True)
+        target.setProperty("_nulz_fusion_style_installed", True)
         # Keep the Python wrapper alive for the lifetime of QApplication so
         # Shiboken6 never drops or double-decrefs the active QProxyStyle.
-        setattr(target, "_vq_fusion_style", style)
+        setattr(target, "_nulz_fusion_style", style)
     except Exception:
         pass
 

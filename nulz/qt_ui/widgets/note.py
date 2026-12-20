@@ -34,15 +34,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.qt_ui.agent.markdown_view import (
+from nulz.qt_ui.agent.markdown_view import (
     decode_deeplink_target,
     render_markdown_html,
     toggle_markdown_task,
 )
-from tools.can_dashboard.qt_ui.card_base import WidgetCardBase, WidgetRenderContext
-from tools.can_dashboard.qt_ui.icons import render_icon
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
-from tools.can_dashboard.workspace import WidgetSpec
+from nulz.qt_ui.card_base import WidgetCardBase, WidgetRenderContext
+from nulz.qt_ui.icons import render_icon
+from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
+from nulz.workspace import WidgetSpec
 
 MAX_NOTE_IMAGE_EDGE = 1600
 MAX_NOTE_IMAGES = 24

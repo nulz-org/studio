@@ -1,0 +1,527 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from nulz import presets
+from nulz import settings
+from nulz.workspace import SessionPreset, TabSpec, WidgetSpec, Workspace
+
+
+CATALOG = ("rpm", "speed", "load", "gear", "stft_b1")
+DEFAULT_HERO = ("rpm", "speed", "load")
+
+
+def load(path):
+    return settings.load(path, catalog=CATALOG, default_hero=DEFAULT_HERO)
+
+
+class DefaultPathTest(unittest.TestCase):
+    def test_macos_uses_application_support(self):
+        path = settings.default_path(
+            "nulz",
+            "nulz",
+            platform="darwin",
+            environ={"HOME": "/Users/operator"},
+        )
+        self.assertEqual(
+            path,
+            Path(
+                "/Users/operator/Library/Application Support/"
+                "nulz/settings.json"
+            ),
+        )
+
+    def test_windows_uses_the_roaming_profile(self):
+        path = settings.default_path(
+            "nulz",
+            "nulz",
+            platform="win32",
+            environ={"HOME": "/home/operator", "APPDATA": "/profile/Roaming"},
+        )
+        self.assertEqual(
+            path,
+            Path("/profile/Roaming/nulz/settings.json"),
+        )
+
+    def test_windows_without_appdata_falls_back_to_the_home_profile(self):
+        path = settings.default_path(
+            "nulz",
+            "nulz",
+            platform="win32",
+            environ={"HOME": "/home/operator"},
+        )
+        self.assertEqual(
+            path,
+            Path("/home/operator/AppData/Roaming/nulz/settings.json"),
+        )
+
+    def test_other_platforms_follow_the_xdg_directory(self):
+        explicit = settings.default_path(
+            "nulz",
+            "nulz",
+            platform="linux",
+            environ={"HOME": "/home/operator", "XDG_CONFIG_HOME": "/cfg"},
+        )
+        implicit = settings.default_path(
+            "nulz",
+            "nulz",
+            platform="linux",
+            environ={"HOME": "/home/operator"},
+        )
+        self.assertEqual(explicit, Path("/cfg/nulz/settings.json"))
+        self.assertEqual(
+            implicit,
+            Path("/home/operator/.config/nulz/settings.json"),
+        )
+
+
+class NormalizeTest(unittest.TestCase):
+    def test_hero_keys_keep_their_order_once_each(self):
+        self.assertEqual(
+            settings.normalize_hero(
+                ["gear", "rpm", "gear", "unknown", 7, "load"],
+                CATALOG,
+            ),
+            ("gear", "rpm", "load"),
+        )
+
+    def test_hero_keys_stop_at_the_limit(self):
+        self.assertEqual(
+            settings.normalize_hero(CATALOG, CATALOG, limit=2),
+            ("rpm", "speed"),
+        )
+
+    def test_documents_of_any_shape_give_the_defaults(self):
+        for document in (None, [], "dark", 4, {"theme": 1, "hero": "rpm"}):
+            with self.subTest(document=document):
+                self.assertEqual(
+                    settings.normalize(
+                        document,
+                        catalog=CATALOG,
+                        default_hero=DEFAULT_HERO,
+                    ),
+                    settings.Settings("dark", DEFAULT_HERO),
+                )
+
+    def test_an_empty_hero_list_is_a_choice_and_stays_empty(self):
+        self.assertEqual(
+            settings.normalize(
+                {"theme": "day", "hero": []},
+                catalog=CATALOG,
+                default_hero=DEFAULT_HERO,
+            ),
+            settings.Settings("day", ()),
+        )
+
+    def test_legacy_v1_light_theme_migrates_to_day(self):
+        result = settings.normalize(
+            {"version": 1, "theme": "light", "hero": ["rpm"]},
+            catalog=CATALOG,
+            default_hero=DEFAULT_HERO,
+        )
+        self.assertEqual(result.theme, "day")
+        self.assertEqual(result.hero, ("rpm",))
+        self.assertIsNone(result.workspace)
+
+    def test_an_unknown_theme_falls_back_to_dark(self):
+        result = settings.normalize(
+            {"theme": "sepia", "hero": ["load"]},
+            catalog=CATALOG,
+            default_hero=DEFAULT_HERO,
+        )
+        self.assertEqual(result, settings.Settings("dark", ("load",)))
+
+    def test_the_timer_bar_is_hidden_unless_stored_as_shown(self):
+        self.assertFalse(settings.Settings().timer)
+        for stored, shown in ((True, True), (False, False), ("yes", False),
+                              (1, False), (None, False)):
+            with self.subTest(stored=stored):
+                result = settings.normalize(
+                    {"timer": stored},
+                    catalog=CATALOG,
+                    default_hero=DEFAULT_HERO,
+                )
+                self.assertIs(result.timer, shown)
+
+    def test_legacy_page_resend_key_is_ignored(self):
+        result = settings.normalize(
+            {"page_resend": False},
+            catalog=CATALOG,
+            default_hero=DEFAULT_HERO,
+        )
+        self.assertFalse(hasattr(result, "page_resend"))
+
+    def test_raw_trc_recording_is_off_unless_stored_as_on(self):
+        self.assertFalse(settings.Settings().record_trc)
+        for stored, enabled in ((True, True), (False, False), ("yes", False),
+                                (1, False), (None, False)):
+            with self.subTest(stored=stored):
+                result = settings.normalize(
+                    {"record_trc": stored},
+                    catalog=CATALOG,
+                    default_hero=DEFAULT_HERO,
+                )
+                self.assertIs(result.record_trc, enabled)
+
+    def test_ui_rate_accepts_allowed_values_and_rejects_others(self):
+        for rate in settings.UI_RATES:
+            result = settings.normalize({"ui_rate": rate})
+            self.assertEqual(result.ui_rate, rate)
+        for bad in (0, 15, 120, True, "60", None):
+            result = settings.normalize({"ui_rate": bad})
+            self.assertEqual(result.ui_rate, settings.DEFAULT_UI_RATE)
+
+    def test_dock_widths_clamp_to_valid_bounds(self):
+        result = settings.normalize(
+            {"dock_widths": {"channels": 900, "rom_tree": 50, "bad": "200", "ack": 300}}
+        )
+        self.assertEqual(result.dock_widths["channels"], 580)
+        self.assertEqual(result.dock_widths["rom_tree"], 180)
+        self.assertNotIn("bad", result.dock_widths)
+        self.assertNotIn("ack", result.dock_widths)
+
+    def test_legacy_feed_key_in_settings_file_is_ignored(self):
+        parsed = settings.normalize(
+            {
+                "version": 2,
+                "theme": "day",
+                "feed": {"enabled": True, "host": "127.0.0.1", "port": 47809},
+            }
+        )
+        self.assertEqual(parsed.theme, "day")
+        doc = settings.to_document(parsed)
+        self.assertNotIn("feed", doc)
+
+    def test_can_bus_and_connection_flags_are_never_persisted(self):
+        injected = {
+            "version": 2,
+            "theme": "day",
+            "channel": "PCAN_USBBUS2",
+            "can_id": "0x6F0",
+            "bitrate": 500000,
+            "ack": True,
+            "listen_only": False,
+            "demo": True,
+            "auto": True,
+            "trc": "capture.trc",
+        }
+        parsed = settings.normalize(injected)
+        doc = settings.to_document(parsed)
+        self.assertEqual(doc["theme"], "day")
+        for forbidden in settings.FORBIDDEN_PERSISTED_KEYS:
+            self.assertNotIn(forbidden, doc)
+
+    def test_effective_workspace_uses_builtin_preset_only_when_none(self):
+        default_ws = settings.effective_workspace(settings.Settings())
+        self.assertEqual(len(default_ws.tabs), len(presets.default_workspace().tabs))
+        empty_ws = Workspace(tabs=(), active_tab_id=None)
+        self.assertEqual(
+            settings.effective_workspace(settings.Settings(workspace=empty_ws)),
+            empty_ws,
+        )
+
+
+class FileTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+
+    def test_a_missing_file_gives_the_defaults(self):
+        self.assertEqual(
+            load(self.directory / "absent.json"),
+            settings.Settings("dark", DEFAULT_HERO),
+        )
+
+    def test_no_path_gives_the_defaults(self):
+        self.assertEqual(load(None), settings.Settings("dark", DEFAULT_HERO))
+
+    def test_a_damaged_file_gives_the_defaults(self):
+        path = self.directory / "settings.json"
+        path.write_text("{ not json", encoding="utf-8")
+        self.assertEqual(load(path), settings.Settings("dark", DEFAULT_HERO))
+
+    def test_saved_v2_settings_round_trip_workspace_and_presets(self):
+        path = self.directory / "nested" / "settings.json"
+        custom_ws = Workspace(
+            active_tab_id="tab-1",
+            tabs=(
+                TabSpec(
+                    id="tab-1",
+                    name="Track",
+                    widgets=(
+                        WidgetSpec(
+                            id="w-1",
+                            type="instrument",
+                            title="Engine speed",
+                            ids=("rpm",),
+                            x=0,
+                            y=0,
+                            w=4,
+                            h=3,
+                            options={"face": "history"},
+                        ),
+                    ),
+                ),
+            ),
+            color_mode="plots",
+            colors={"rpm": "#50d934"},
+            virtuals=presets.default_virtuals()[:1],
+        )
+        saved_preset = SessionPreset(
+            id="preset-track",
+            name="Track Day",
+            workspace=custom_ws,
+            description="Minimal track setup",
+        )
+        chosen = settings.Settings(
+            theme="day",
+            hero=("gear", "rpm"),
+            timer=True,
+            record_trc=True,
+            ui_rate=60,
+            dock_widths={"channels": 310},
+            workspace=custom_ws,
+            presets=(saved_preset,),
+        )
+
+        self.assertEqual(settings.save(path, chosen), path)
+        self.assertEqual(load(path), chosen)
+
+        document = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(document["version"], settings.SETTINGS_VERSION)
+        self.assertEqual(document["theme"], "day")
+        self.assertEqual(document["ui_rate"], 60)
+        self.assertEqual(document["dock_widths"], {"channels": 310})
+        self.assertEqual(document["workspace"]["active"], "tab-1")
+        self.assertEqual(len(document["presets"]), 1)
+        for forbidden in settings.FORBIDDEN_PERSISTED_KEYS:
+            self.assertNotIn(forbidden, document)
+
+    def test_saving_empty_workspace_persists_empty_not_none(self):
+        path = self.directory / "settings.json"
+        empty = Workspace(tabs=(), active_tab_id=None)
+        chosen = settings.Settings(workspace=empty)
+        settings.save(path, chosen)
+        reloaded = settings.load(path)
+        self.assertIsNotNone(reloaded.workspace)
+        self.assertTrue(reloaded.workspace.is_empty)
+
+    def test_corrupt_workspace_inside_valid_settings_falls_back_cleanly(self):
+        path = self.directory / "settings.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "theme": "day",
+                    "ui_rate": 30,
+                    "workspace": {"version": 999, "tabs": "broken"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        loaded = settings.load(path)
+        self.assertEqual(loaded.theme, "day")
+        self.assertEqual(loaded.ui_rate, 30)
+        self.assertIsNone(loaded.workspace)
+
+    def test_saving_leaves_no_temporary_file(self):
+        path = self.directory / "settings.json"
+        settings.save(path, settings.Settings("dark", ("rpm",)))
+        settings.save(path, settings.Settings("day", ()))
+        self.assertEqual(
+            sorted(item.name for item in self.directory.iterdir()),
+            ["settings.json"],
+        )
+
+    def test_a_failed_write_keeps_the_previous_file(self):
+        path = self.directory / "settings.json"
+        previous = settings.Settings("day", ("rpm",))
+        settings.save(path, previous)
+
+        with mock.patch.object(
+            settings.os,
+            "replace",
+            side_effect=OSError("disk full"),
+        ):
+            with self.assertRaises(OSError):
+                settings.save(path, settings.Settings("dark", ("gear",)))
+
+        self.assertEqual(load(path), previous)
+        self.assertEqual(
+            sorted(item.name for item in self.directory.iterdir()),
+            ["settings.json"],
+        )
+
+    def test_ui_scale_sound_effects_and_agent_profiles_round_trip(self):
+        path = self.directory / "settings.json"
+        saved = settings.Settings(
+            ui_scale=1.25,
+            sound_effects=False,
+            agent=settings.AgentSettings(
+                engine="codex",
+                model="gpt-5.4",
+                effort="high",
+                desktop_notifications=False,
+                engine_profiles={
+                    "codex": {
+                        "model": "gpt-5.4",
+                        "effort": "high",
+                        "fast": True,
+                        "model_parameters": {},
+                    },
+                    "claude": {
+                        "model": "claude-sonnet-4-6",
+                        "effort": "medium",
+                        "fast": False,
+                        "model_parameters": {},
+                    },
+                },
+            ),
+        )
+        settings.save(path, saved)
+        loaded = settings.load(path)
+        self.assertAlmostEqual(loaded.ui_scale, 1.25)
+        self.assertFalse(loaded.sound_effects)
+        self.assertFalse(loaded.agent.desktop_notifications)
+        self.assertEqual(loaded.agent.engine_profiles["claude"]["model"], "claude-sonnet-4-6")
+        self.assertEqual(loaded.agent.engine_profiles["codex"]["fast"], True)
+        # Out-of-range or invalid ui_scale falls back safely to 1.0.
+        self.assertEqual(settings.normalize_ui_scale("bad"), 1.0)
+        self.assertEqual(settings.normalize_ui_scale(0.5), 1.0)
+        self.assertEqual(settings.normalize_ui_scale(2.5), 1.0)
+
+    def test_update_preferences_round_trip_and_normalize_invalid_values(self):
+        path = self.directory / "settings.json"
+        saved = settings.Settings(
+            auto_check_updates=False,
+            update_channel="prerelease",
+            skipped_version="v15.2.0-rc.1",
+        )
+        settings.save(path, saved)
+        loaded = settings.load(path)
+        self.assertFalse(loaded.auto_check_updates)
+        self.assertEqual(loaded.update_channel, "prerelease")
+        self.assertEqual(loaded.skipped_version, "15.2.0-rc.1")
+
+        # Invalid values fall back safely to defaults.
+        bad = settings.normalize(
+            {
+                "auto_check_updates": "yes",
+                "update_channel": "nightly",
+                "skipped_version": "not-a-semver",
+            }
+        )
+        self.assertTrue(bad.auto_check_updates)
+        self.assertEqual(bad.update_channel, "stable")
+        self.assertEqual(bad.skipped_version, "")
+
+    def test_auto_connect_defaults_false_and_round_trips(self):
+        path = self.directory / "settings.json"
+        self.assertFalse(settings.Settings().auto_connect)
+        self.assertFalse(settings.normalize(None).auto_connect)
+        self.assertFalse(settings.normalize({}).auto_connect)
+
+        settings.save(path, settings.Settings(auto_connect=True))
+        loaded = settings.load(path)
+        self.assertTrue(loaded.auto_connect)
+        document = json.loads(path.read_text(encoding="utf-8"))
+        self.assertIs(document["auto_connect"], True)
+        for forbidden in settings.FORBIDDEN_PERSISTED_KEYS:
+            self.assertNotIn(forbidden, document)
+
+        for raw in ("yes", "true", 1, 0, None, []):
+            with self.subTest(raw=raw):
+                self.assertFalse(settings.normalize({"auto_connect": raw}).auto_connect)
+
+    def test_neutral_hero_and_unregistered_plugin_widgets_survive_settings_round_trip(self):
+        path = self.directory / "settings.json"
+        self.assertEqual(
+            settings.normalize_hero(["rpm", "gear", "rpm", "ack", "speed"], None),
+            ("rpm", "gear", "speed"),
+        )
+        custom_ws = Workspace(
+            active_tab_id="tab-1",
+            tabs=(
+                TabSpec(
+                    id="tab-1",
+                    name="Custom",
+                    widgets=(
+                        WidgetSpec(
+                            id="w-ui",
+                            type="ext.ui_only_card",
+                            title="UI Plugin Card",
+                            ids=("rpm",),
+                            x=0,
+                            y=0,
+                            w=6,
+                            h=4,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        preset = SessionPreset(id="p-ext", name="Plugin Preset", workspace=custom_ws)
+        saved = settings.Settings(
+            hero=("rpm", "coolant_temp_c"),
+            workspace=custom_ws,
+            presets=(preset,),
+        )
+        settings.save(path, saved)
+        # Loading without catalog or plugin widget registry preserves hero, workspace, and presets.
+        loaded = settings.load(path)
+        self.assertEqual(loaded.hero, ("rpm", "coolant_temp_c"))
+        self.assertIsNotNone(loaded.workspace)
+        assert loaded.workspace is not None
+        self.assertEqual(loaded.workspace.tabs[0].widgets[0].type, "ext.ui_only_card")
+        self.assertEqual(len(loaded.presets), 1)
+        self.assertEqual(loaded.presets[0].workspace.tabs[0].widgets[0].type, "ext.ui_only_card")
+
+    def test_enabled_plugins_and_plugin_settings_round_trip_and_strip_forbidden_keys(self):
+        path = self.directory / "settings.json"
+        saved = settings.Settings(
+            enabled_plugins=("oem.subaru", "ext.dbc_can"),
+            disabled_plugins=("ext.unused",),
+            plugin_settings={
+                "oem.subaru": {"polling_mode": "fast", "sample_rate": 20},
+                "ext.dbc_can": {"dbc_files": ["/tmp/bus.dbc"]},
+            },
+        )
+        settings.save(path, saved)
+        loaded = settings.load(path)
+        self.assertEqual(loaded.enabled_plugins, ("oem.subaru", "ext.dbc_can"))
+        self.assertEqual(loaded.disabled_plugins, ("ext.unused",))
+        self.assertEqual(
+            loaded.plugin_settings["oem.subaru"],
+            {"polling_mode": "fast", "sample_rate": 20},
+        )
+        self.assertEqual(
+            loaded.plugin_settings["ext.dbc_can"],
+            {"dbc_files": ["/tmp/bus.dbc"]},
+        )
+
+        # Normalization drops core.workbench and forbidden CAN transport keys inside plugin_settings.
+        normalized = settings.normalize(
+            {
+                "enabled_plugins": ["core.workbench", "oem.subaru", "oem.subaru", "bad id!"],
+                "plugin_settings": {
+                    "oem.subaru": {
+                        "channel": "PCAN_USBBUS1",
+                        "bitrate": 500000,
+                        "ok_flag": True,
+                        "nested": {"ack": True, "safe": "yes"},
+                    }
+                },
+            }
+        )
+        self.assertEqual(normalized.enabled_plugins, ("oem.subaru",))
+        self.assertEqual(
+            normalized.plugin_settings["oem.subaru"],
+            {"ok_flag": True, "nested": {"safe": "yes"}},
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

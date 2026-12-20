@@ -16,8 +16,8 @@ import sys
 import time
 from typing import Any, Callable, Mapping
 
-from tools.can_dashboard.model import DEFAULT_BITRATE, FrameRecord
-from tools.can_dashboard.transport.base import (
+from nulz.model import DEFAULT_BITRATE, FrameRecord
+from nulz.transport.base import (
     DiscoveredDevice,
     TransportCapabilities,
     TransportConfig,

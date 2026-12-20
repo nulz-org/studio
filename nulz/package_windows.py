@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the native Windows x64 PCAN dashboard application and Inno Setup installer."""
+"""Build the native Windows x64 nulz desktop application and Inno Setup installer."""
 
 from __future__ import annotations
 
@@ -14,36 +14,36 @@ import sys
 import tempfile
 
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.can_dashboard import PRODUCT_NAME, PRODUCT_SLUG, __version__
-from tools.can_dashboard.package_locks import (
+from nulz import PRODUCT_NAME, PRODUCT_SLUG, __version__
+from nulz.package_locks import (
     TARGET_BY_NAME,
     bootstrap_text,
     normalize,
     parse_lock,
+    python_version,
+    requirement_pin,
 )
-from tools.logs import can_telemetry
-from tools.version_index import python_version, requirement_pin
 
 
 APP_NAME = PRODUCT_NAME
 APP_EXE_NAME = f"{APP_NAME}.exe"
-APP_GUID = "{8F4A9C2D-6E1B-4B7A-9D35-2A7E1C4B805F}"
+APP_GUID = "{B2D6E41A-9C37-4F82-A51E-7D4B83F1C902}"
 INSTALLER_BASENAME = f"{PRODUCT_SLUG}-v{__version__}-windows-x64-setup"
 INSTALLER_NAME = f"{INSTALLER_BASENAME}.exe"
-PUBLISHER = "VQ HR ECU Tuning"
-PUBLISHER_URL = "https://github.com/nulz-org/vq"
+PUBLISHER = "nulz"
+PUBLISHER_URL = "https://github.com/nulz-org/studio"
 LOCK_TARGET = TARGET_BY_NAME["windows"]
 BUILD_REQUIREMENTS = LOCK_TARGET.requirements
 PYINSTALLER_VERSION = requirement_pin(BUILD_REQUIREMENTS, "pyinstaller")
 PYTHON_VERSION = python_version()
-ENTRY_POINT = ROOT / "tools/can_dashboard/app.py"
+ENTRY_POINT = ROOT / "nulz/app.py"
 DATA_FILES = (
-    (ROOT / "patches/can-telemetry-schema.json", "patches"),
-    (ROOT / "patches/can-telemetry-watch-catalog.json", "patches"),
+    (ROOT / "nulz/plugins/plugin-catalog.json", "nulz/plugins"),
+    (ROOT / "nulz/plugins/SDK.md", "nulz/plugins"),
 )
 ALLOWED_QT_PLUGINS = frozenset({
     "platforms/qwindows.dll",
@@ -179,10 +179,13 @@ hiddenimports = [
     *collect_submodules("usb"),
     *collect_submodules("libusb_package", filter=lambda name: "__pyinstaller" not in name),
     *collect_submodules("serial"),
-    *collect_submodules("tools.hitachi_flasher", filter=lambda name: ".tests" not in name and not name.endswith(".tests")),
-    *collect_submodules("tools.can_dashboard.mcp"),
-    *collect_submodules("tools.can_dashboard.agent"),
-    *collect_submodules("tools.can_dashboard.qt_ui.agent"),
+    *collect_submodules("nulz.mcp"),
+    *collect_submodules("nulz.agent"),
+    *collect_submodules("nulz.qt_ui.agent"),
+    *collect_submodules("nulz.plugins", filter=lambda name: ".tests" not in name and not name.endswith(".tests")),
+    *collect_submodules("nulz.plugins.subaru"),
+    *collect_submodules("nulz.plugins.dbc_can"),
+    *collect_submodules("nulz.plugins.flashers"),
 ]
 binaries = collect_dynamic_libs("libusb_package")
 datas = {datas!r} + collect_data_files("tzdata")
@@ -548,7 +551,7 @@ def build_installer(
         icon_dir = staging / "icons"
         icon_env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
         _run(
-            (sys.executable, "-m", "tools.can_dashboard.qt_ui.icons", str(icon_dir)),
+            (sys.executable, "-m", "nulz.qt_ui.icons", str(icon_dir)),
             cwd=ROOT,
             env=icon_env,
         )

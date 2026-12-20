@@ -1,11 +1,12 @@
 """Toolkit-free event detection, manual markers, and sidecar persistence.
 
 Events capture both user-triggered manual markers (``Manual``) and
-deterministic transitions detected from decoded telemetry streams (``Knock``,
-``MAP``, ``Launch Control``). Manual markers written during live capture are
-stored natively inside ``.mlg`` files as MLVLG v2 type-1 marker blocks.
-A ``<stem>.events.json`` sidecar is created lazily only for replay-time manual
-annotations and marker renames, keeping raw log files immutable.
+deterministic transitions detected by plugin-registered ``EventRule`` detectors
+(such as ``Alert``, ``Threshold``, or custom domain kinds). Manual markers
+written during live capture are stored natively inside ``.mlg`` files as MLVLG
+v2 type-1 marker blocks. A ``<stem>.events.json`` sidecar is created lazily
+only for replay-time manual annotations and marker renames, keeping raw log
+files immutable.
 """
 
 from __future__ import annotations
@@ -23,8 +24,7 @@ from typing import Mapping, Sequence
 
 
 SIDECAR_VERSION = 1
-EVENT_KINDS: tuple[str, ...] = ("Manual", "Knock", "MAP", "Launch Control")
-KNOCK_RETARD_THRESHOLD_DEG = 1e-4
+EVENT_KINDS: tuple[str, ...] = ("Manual", "Alert", "Threshold")
 DEFAULT_HISTORY_WINDOW_SECONDS = 35.0
 DEFAULT_HISTORY_MAX_SAMPLES = 4096
 GAP_THRESHOLD_SECONDS = 0.5
@@ -899,7 +899,7 @@ class EventDetector:
         elif rule_registry is not None:
             self._rules = tuple(rule_registry.create_rules())
         else:
-            from tools.can_dashboard.plugins import default_plugin_host
+            from nulz.plugins import default_plugin_host
 
             self._rules = tuple(default_plugin_host().event_rules.create_rules())
 

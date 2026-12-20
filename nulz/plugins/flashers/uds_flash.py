@@ -13,16 +13,16 @@ import struct
 import time
 from typing import Any, Callable, Sequence
 
-from tools.can_dashboard.flashing.types import FlashCapabilities, FlashEcuIdentity
-from tools.can_dashboard.plugins.api import (
+from nulz.flashing.types import FlashCapabilities, FlashEcuIdentity
+from nulz.plugins.api import (
     PLUGIN_API_VERSION,
     FlashResult,
     PluginManifest,
 )
-from tools.can_dashboard.plugins.host import PluginContext
-from tools.can_dashboard.protocols.base import IsoTpRequestClient, ProtocolError
-from tools.can_dashboard.transport.base import TransportConnection
-from tools.can_dashboard.transport.isotp import IsoTpError, IsoTpTimeoutError
+from nulz.plugins.host import PluginContext
+from nulz.protocols.base import IsoTpRequestClient, ProtocolError
+from nulz.transport.base import TransportConnection
+from nulz.transport.isotp import IsoTpError, IsoTpTimeoutError
 
 UDS_FLASH_PLUGIN_ID = "uds_flash"
 UDS_FLASH_PROVIDER_ID = "j2534.uds"

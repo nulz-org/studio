@@ -1,14 +1,14 @@
 """Toolkit-free embedded chat agent core and 6 local CLI engine adapters."""
 
-from tools.can_dashboard.agent.acp_engine import ACP_ENGINES, AcpEngine, create_engine
-from tools.can_dashboard.agent.chat_agent import (
+from nulz.agent.acp_engine import ACP_ENGINES, AcpEngine, create_engine
+from nulz.agent.chat_agent import (
     KNOWN_SLASH_COMMANDS,
     ChatAgent,
     ChatQueue,
     parse_slash_command,
 )
-from tools.can_dashboard.agent.claude_engine import ClaudeEngine
-from tools.can_dashboard.agent.cli_discovery import (
+from nulz.agent.claude_engine import ClaudeEngine
+from nulz.agent.cli_discovery import (
     DISCOVERY_SOURCE_LABELS,
     ENGINE_BINARIES,
     ENGINE_ENV_VARS,
@@ -19,12 +19,12 @@ from tools.can_dashboard.agent.cli_discovery import (
     resolve_engine_binary_info,
     source_label,
 )
-from tools.can_dashboard.agent.codex_engine import CodexEngine
-from tools.can_dashboard.agent.cursor_context import (
+from nulz.agent.codex_engine import CodexEngine
+from nulz.agent.cursor_context import (
     decode_token_details_proto,
     read_cursor_context_usage,
 )
-from tools.can_dashboard.agent.engine import (
+from nulz.agent.engine import (
     AgentEngine,
     CompactionResult,
     EngineConfig,
@@ -36,15 +36,15 @@ from tools.can_dashboard.agent.engine import (
     McpServerEndpoint,
     is_tool_allowed_by_policy,
 )
-from tools.can_dashboard.agent.opencode_context import OpenCodeHttpHelper
-from tools.can_dashboard.agent.selfcheck import SelfCheckReport, SelfCheckStep, run_selfcheck
-from tools.can_dashboard.agent.session_store import SessionStore, default_sessions_dir
-from tools.can_dashboard.agent.system_prompt import (
+from nulz.agent.opencode_context import OpenCodeHttpHelper
+from nulz.agent.selfcheck import SelfCheckReport, SelfCheckStep, run_selfcheck
+from nulz.agent.session_store import SessionStore, default_sessions_dir
+from nulz.agent.system_prompt import (
     BASE_SYSTEM_PROMPT,
     build_dynamic_context_snapshot,
     build_system_prompt,
 )
-from tools.can_dashboard.agent.types import (
+from nulz.agent.types import (
     AgentEvent,
     ChatMessage,
     ChatQuestion,

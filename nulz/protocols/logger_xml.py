@@ -25,18 +25,18 @@ from typing import Iterable, Mapping, Sequence
 import xml.etree.ElementTree as ET
 from xml.parsers import expat
 
-from tools.can_dashboard.protocols.base import (
+from nulz.protocols.base import (
     ConversionSpec,
     ProtocolParameter,
 )
-from tools.can_dashboard.rom.defs import (
+from nulz.rom.defs import (
     MAX_DEF_FILE_BYTES,
     eval_scaling_expr,
     normalize_endian,
     normalize_storage_type,
     safe_read_file_bytes,
 )
-from tools.can_dashboard import units as unit_conv
+from nulz import units as unit_conv
 
 
 _FORMAT_DECIMALS_RE = re.compile(r"\.([0#]+)")

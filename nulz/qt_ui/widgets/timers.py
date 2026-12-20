@@ -15,10 +15,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.acceleration import range_name
-from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
-from tools.can_dashboard.workspace import WidgetSpec, sanitize_timer_ranges
+from nulz.acceleration import range_name
+from nulz.qt_ui.grid import WidgetCardBase, WidgetRenderContext
+from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
+from nulz.workspace import WidgetSpec, sanitize_timer_ranges
 
 
 class AccelTimersWidgetCard(WidgetCardBase):

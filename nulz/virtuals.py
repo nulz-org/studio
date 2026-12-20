@@ -17,7 +17,7 @@ import operator
 import re
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from tools.can_dashboard.channels import (
+from nulz.channels import (
     ChannelCatalog,
     ChannelSpec,
     parse_numeric,
@@ -32,8 +32,8 @@ MAX_POWER_EXPONENT = 100.0
 MAX_VIRTUAL_PARAMS = 100
 
 _ID_RE = re.compile(r"^[\w-]{1,80}$")
-_IF_PLACEHOLDER = "__vq_if__"
-_REF_PREFIX = "__vq_ref_"
+_IF_PLACEHOLDER = "__nulz_if__"
+_REF_PREFIX = "__nulz_ref_"
 
 
 class FormulaError(ValueError):
@@ -210,7 +210,7 @@ def _preprocess_formula(source: str) -> tuple[str, dict[str, tuple[str, bool]]]:
     """Translate user formula syntax into a restricted Python expression string.
 
     Returns ``(expr_text, placeholder_map)`` where ``placeholder_map`` maps
-    each synthetic ``__vq_ref_N__`` identifier to ``(raw_token, bracketed)``.
+    each synthetic ``__nulz_ref_N__`` identifier to ``(raw_token, bracketed)``.
     """
     if not isinstance(source, str):
         raise FormulaError("Formula must be a string.", 0)

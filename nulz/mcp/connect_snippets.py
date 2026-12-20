@@ -7,7 +7,8 @@ import shlex
 import sys
 from typing import Literal
 
-from tools.can_dashboard.mcp.grants import MCP_TOKEN_ENV, MCP_URL_ENV
+from nulz.brand import MCP_DASHBOARD_SERVER_NAME
+from nulz.mcp.grants import MCP_TOKEN_ENV, MCP_URL_ENV
 
 AgentClient = Literal["codex", "claude", "antigravity", "cursor", "opencode", "kimi"]
 ClientMode = Literal["cli", "desktop"]
@@ -31,14 +32,14 @@ AGENT_CLIENT_LABELS: dict[AgentClient, str] = {
     "kimi": "Kimi",
 }
 
-MCP_SERVER_KEY = "vq_dashboard"
+MCP_SERVER_KEY = MCP_DASHBOARD_SERVER_NAME
 
 
 def default_stdio_command() -> list[str]:
     """Return argv to launch the --mcp-stdio proxy for the current runtime."""
     if getattr(sys, "frozen", False):
         return [sys.executable, "--mcp-stdio"]
-    return [sys.executable, "-m", "tools.can_dashboard.app", "--mcp-stdio"]
+    return [sys.executable, "-m", "nulz.app", "--mcp-stdio"]
 
 
 def effective_transport(client: AgentClient, mode: ClientMode, transport: McpTransport) -> McpTransport:

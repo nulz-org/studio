@@ -1,0 +1,39 @@
+[project]
+name = "nulz"
+version = "1.0.0"
+description = "Universal multi-ECU telemetry, ROM calibration, flashing, log analysis, and AI/MCP workbench"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11,<3.12"
+dependencies = []
+
+[project.scripts]
+nulz = "nulz.app:main"
+
+[project.urls]
+Homepage = "https://github.com/nulz-org/studio"
+Repository = "https://github.com/nulz-org/studio"
+Issues = "https://github.com/nulz-org/studio/issues"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.3,<9",
+  "pytest-xdist>=3.6,<4",
+]
+
+[build-system]
+requires = ["setuptools>=75.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["nulz*"]
+
+[tool.setuptools.package-data]
+"nulz.plugins" = ["plugin-catalog.json", "SDK.md", "starter_template/**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-q"]
+markers = [
+  "slow: slow integration tests",
+]

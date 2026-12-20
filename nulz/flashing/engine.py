@@ -14,7 +14,7 @@ import tempfile
 import threading
 from typing import Any, Callable, Mapping
 
-from tools.can_dashboard.flashing.types import (
+from nulz.flashing.types import (
     FlashAbortedError,
     FlashCapabilities,
     FlashCompareReport,
@@ -32,18 +32,17 @@ from tools.can_dashboard.flashing.types import (
     is_active_flash_state,
     is_point_of_no_return_state,
 )
-from tools.can_dashboard.plugins.api import FlashProvider, FlashResult
-from tools.can_dashboard.rom.checksums import (
+from nulz.plugins.api import FlashProvider, FlashResult
+from nulz.rom.checksums import (
     ChecksumRegistry,
     ChecksumReport,
     default_checksum_registry,
     verify_rom_definition_checksums,
 )
-from tools.can_dashboard.rom.defs import RomDefinition, parse_hex_bytes
+from nulz.rom.defs import RomDefinition, parse_hex_bytes
 
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _MAX_DIFF_REGIONS = 256
-_NISSAN_PART_PREFIXES: tuple[str, ...] = ("23710", "2371M", "23703", "2371A", "2371B")
 
 
 def _sha256_hex(data: bytes | bytearray) -> str:
@@ -78,6 +77,8 @@ def provider_capabilities(provider: Any) -> FlashCapabilities:
         supports_block_write=callable(getattr(provider, "write_blocks", None)),
         supports_recovery=callable(getattr(provider, "recover_ecu", None))
         or callable(getattr(provider, "write_rom", None)),
+        supports_eeprom=callable(getattr(provider, "read_eeprom", None)),
+        supports_reboot=callable(getattr(provider, "reboot_ecu", None)),
         write_hardware_qualified=False,
         read_only_default=True,
     )
@@ -552,19 +553,26 @@ def _normalize_id_token(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "", (value or "").strip().upper())
 
 
-def _ids_compatible(left: str, right: str) -> bool:
+def _ids_compatible(
+    left: str,
+    right: str,
+    *,
+    part_prefixes: tuple[str, ...] = (),
+) -> bool:
     a = _normalize_id_token(left)
     b = _normalize_id_token(right)
     if not a or not b:
         return False
     if a == b:
         return True
-    # Allow exact Nissan ECU part-number prefix match (e.g. "23710JK08A" <-> "JK08A").
-    for full, short in ((a, b), (b, a)):
-        if len(short) >= 5:
-            for prefix in _NISSAN_PART_PREFIXES:
-                if full == f"{prefix}{short}":
-                    return True
+    # Allow exact OEM ECU part-number prefix match declared by the active flash provider.
+    if part_prefixes:
+        norm_prefixes = tuple(_normalize_id_token(p) for p in part_prefixes if p)
+        for full, short in ((a, b), (b, a)):
+            if len(short) >= 5:
+                for prefix in norm_prefixes:
+                    if prefix and full == f"{prefix}{short}":
+                        return True
     return False
 
 
@@ -1008,11 +1016,19 @@ class FlashStateMachine:
                     )
                 )
             elif ecu_rom_id and not (
-                _ids_compatible(ecu_rom_id, image_rom_id)
-                or _ids_compatible(ecu_rom_id, rom_definition.rom_id.xmlid)
+                _ids_compatible(ecu_rom_id, image_rom_id, part_prefixes=caps.ecu_part_prefixes)
+                or _ids_compatible(
+                    ecu_rom_id,
+                    rom_definition.rom_id.xmlid,
+                    part_prefixes=caps.ecu_part_prefixes,
+                )
                 or (
                     bool(rom_definition.rom_id.ecu_id)
-                    and _ids_compatible(ecu_rom_id, rom_definition.rom_id.ecu_id)
+                    and _ids_compatible(
+                        ecu_rom_id,
+                        rom_definition.rom_id.ecu_id,
+                        part_prefixes=caps.ecu_part_prefixes,
+                    )
                 )
             ):
                 checks.append(
@@ -1893,13 +1909,15 @@ class FlashStateMachine:
             )
             def _writable_blocks(*, cal_only: bool = False) -> tuple[int, ...]:
                 prot = max(0, int(caps.protected_prefix_bytes or 0))
-                cal_end = 0x20000
+                cal_range = caps.cal_region_range
+                cal_start = cal_range[0] if cal_range is not None else prot
+                cal_end = cal_range[1] if cal_range is not None else None
                 if caps.erase_blocks:
                     out = []
                     for idx, (b_start, b_end) in enumerate(caps.erase_blocks):
                         if b_start < prot and b_end <= prot:
                             continue
-                        if cal_only and b_start >= cal_end:
+                        if cal_only and cal_end is not None and (b_end <= cal_start or b_start >= cal_end):
                             continue
                         out.append(idx)
                     return tuple(out)
@@ -1910,7 +1928,7 @@ class FlashStateMachine:
                     b_end = min(len(img), b_start + blk_sz)
                     if b_end <= prot:
                         continue
-                    if cal_only and b_start >= cal_end:
+                    if cal_only and cal_end is not None and (b_end <= cal_start or b_start >= cal_end):
                         continue
                     out.append(idx)
                 return tuple(out)
@@ -1936,8 +1954,8 @@ class FlashStateMachine:
                         "block diff yielded no valid in-range erase blocks for target image; aborting before erase"
                     )
             elif use_block_write:
-                is_hitachi_protected = int(caps.protected_prefix_bytes or 0) == 0x8200
-                target_blocks = _writable_blocks(cal_only=is_hitachi_protected)
+                has_protected_prefix = int(caps.protected_prefix_bytes or 0) > 0
+                target_blocks = _writable_blocks(cal_only=has_protected_prefix)
                 if not target_blocks:
                     target_blocks = tuple(range(total_blocks))
             else:

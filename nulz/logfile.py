@@ -22,8 +22,8 @@ import sys
 import threading
 import traceback
 
-from tools.can_dashboard import PRODUCT_SLUG
-from tools.can_dashboard import settings as dashboard_settings
+from nulz import PRODUCT_SLUG
+from nulz import settings as dashboard_settings
 
 
 FILE_NAME = f"{PRODUCT_SLUG}.log"

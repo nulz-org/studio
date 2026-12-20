@@ -17,22 +17,34 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.controller import format_replay_time
-from tools.can_dashboard.events import EventRecord
-from tools.can_dashboard.qt_ui.icons import render_icon
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
-from tools.can_dashboard.replay import SPEEDS, ReplayProgress
+from nulz.controller import format_replay_time
+from nulz.events import EventRecord
+from nulz.qt_ui.icons import render_icon
+from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
+from nulz.replay import SPEEDS, ReplayProgress
 
 
 def event_color(kind: str, theme: ThemeTokens) -> QColor:
-    """Map an event kind to its semantic color."""
-    if kind == "Knock":
+    """Map an event kind to its semantic color, with deterministic palette fallback."""
+    norm = str(kind or "").strip().lower()
+    if norm in ("knock", "alert", "fault", "error"):
         return QColor(theme.red)
-    if kind == "MAP":
-        return QColor(theme.cyan)
-    if kind == "Launch Control":
+    if norm in ("threshold", "warning", "warn"):
         return QColor(theme.amber)
-    return QColor(theme.green)
+    if norm in ("manual", "marker", "mark"):
+        return QColor(theme.green)
+    if norm == "map":
+        return QColor(theme.cyan)
+    palette = (
+        theme.trace_cyan,
+        theme.trace_blue,
+        theme.trace_violet,
+        theme.trace_orange,
+        theme.trace_yellow,
+        theme.trace_green,
+    )
+    digest = sum((idx + 1) * ord(ch) for idx, ch in enumerate(norm))
+    return QColor(palette[digest % len(palette)])
 
 
 class ReplayScrubber(QWidget):
@@ -219,8 +231,8 @@ class ReplayScrubber(QWidget):
         if agent_plugin is None:
             return
         from PySide6.QtWidgets import QMenu
-        from tools.can_dashboard.agent.types import UiAttachment, new_agent_id
-        from tools.can_dashboard.qt_ui.agent.element_picker import build_replay_attachment
+        from nulz.agent.types import UiAttachment, new_agent_id
+        from nulz.qt_ui.agent.element_picker import build_replay_attachment
 
         menu = QMenu(self)
         pin = self._pin_at(QPointF(pos))

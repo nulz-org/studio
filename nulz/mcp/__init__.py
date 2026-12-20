@@ -1,11 +1,11 @@
 """Toolkit-free local MCP server, protocol, grants, bridge, and stdio proxy."""
 
-from tools.can_dashboard.mcp.bridge import (
+from nulz.mcp.bridge import (
     HeadlessWorkbenchBridge,
     UiFocusSnapshot,
     WorkbenchBridge,
 )
-from tools.can_dashboard.mcp.connect_snippets import (
+from nulz.mcp.connect_snippets import (
     AGENT_CLIENT_LABELS,
     AGENT_CLIENTS,
     MCP_SERVER_KEY,
@@ -16,7 +16,7 @@ from tools.can_dashboard.mcp.connect_snippets import (
     snippet_filename,
     snippet_language,
 )
-from tools.can_dashboard.mcp.errors import (
+from nulz.mcp.errors import (
     BridgeClosedError,
     ConflictError,
     McpToolError,
@@ -24,7 +24,7 @@ from tools.can_dashboard.mcp.errors import (
     SafetyDeniedError,
     ValidationError,
 )
-from tools.can_dashboard.mcp.grants import (
+from nulz.mcp.grants import (
     MCP_TOKEN_ENV,
     MCP_URL_ENV,
     AgentGrant,
@@ -33,10 +33,10 @@ from tools.can_dashboard.mcp.grants import (
     ConnectionGrant,
     ToolActivity,
 )
-from tools.can_dashboard.mcp.protocol import McpProtocolHandler, ToolRegistry, ToolSpec
-from tools.can_dashboard.mcp.read_result import ReadResults
-from tools.can_dashboard.mcp.server import DashboardMcpServer
-from tools.can_dashboard.mcp.stdio_proxy import (
+from nulz.mcp.protocol import McpProtocolHandler, ToolRegistry, ToolSpec
+from nulz.mcp.read_result import ReadResults
+from nulz.mcp.server import DashboardMcpServer
+from nulz.mcp.stdio_proxy import (
     resolve_stdio_target,
     run_stdio_proxy,
     serve_stdio_proxy,

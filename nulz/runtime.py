@@ -9,16 +9,16 @@ import threading
 import time
 from typing import Callable, Literal
 
-from tools.can_dashboard import excerpt as replay_excerpt
-from tools.can_dashboard import settings as dashboard_settings
-from tools.can_dashboard.inbox import (
+from nulz import excerpt as replay_excerpt
+from nulz import settings as dashboard_settings
+from nulz.inbox import (
     ProducerPort,
     WorkerExited,
     WriterFailed,
     WriterReady,
     WriterSaved,
 )
-from tools.can_dashboard.recording import FieldBinding, TelemetryMlgRecorder
+from nulz.recording import FieldBinding, TelemetryMlgRecorder
 
 TryOffer = Literal["accepted", "busy", "full", "closed"]
 DEFAULT_MLG_BACKLOG = 16_384
@@ -48,10 +48,8 @@ class AsyncMlgWriter:
         output: Path,
         start_epoch: float,
         force: bool,
-        schema_path: Path,
         bindings: tuple[FieldBinding, ...],
         port: ProducerPort,
-        watch_session=None,
         external_channels: tuple = (),
         protocol_channels: tuple = (),
         backlog: int = DEFAULT_MLG_BACKLOG,
@@ -61,10 +59,8 @@ class AsyncMlgWriter:
         self.output = Path(output)
         self.start_epoch = start_epoch
         self.force = force
-        self.schema_path = schema_path
         self.bindings = bindings
         self.port = port
-        self.watch_session = watch_session
         self.external_channels = tuple(external_channels)
         self.protocol_channels = tuple(protocol_channels)
         self._backlog = backlog
@@ -119,8 +115,7 @@ class AsyncMlgWriter:
         try:
             rec_kwargs: dict[str, object] = {
                 "force": self.force,
-                "schema_path": self.schema_path,
-                "watch_session": self.watch_session,
+                "bindings": self.bindings,
             }
             if self.external_channels:
                 rec_kwargs["external_channels"] = self.external_channels
@@ -262,7 +257,7 @@ def start_excerpt_worker(
     force: bool,
     port: ProducerPort,
     virtuals: tuple = (),
-    schema_path: Path | None = None,
+    catalog=None,
 ) -> threading.Thread:
     """Run replay excerpt export (MLG, TRC, candump, or CSV) on a non-daemon thread."""
 
@@ -276,7 +271,7 @@ def start_excerpt_worker(
                 target,
                 force=force,
                 virtuals=virtuals,
-                schema_path=schema_path,
+                catalog=catalog,
             )
         except (replay_excerpt.ExcerptError, OSError, ValueError) as error:
             port.post(

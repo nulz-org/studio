@@ -5,16 +5,16 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from tools.can_dashboard.mcp.bridge import WorkbenchBridge
-from tools.can_dashboard import units as dashboard_units
-from tools.can_dashboard.mcp.errors import McpToolError, ValidationError
-from tools.can_dashboard.mcp.protocol import ToolRegistry, ToolSpec
-from tools.can_dashboard.mcp.read_result import (
+from nulz.mcp.bridge import WorkbenchBridge
+from nulz import units as dashboard_units
+from nulz.mcp.errors import McpToolError, ValidationError
+from nulz.mcp.protocol import ToolRegistry, ToolSpec
+from nulz.mcp.read_result import (
     ReadResults,
     extract_read_page,
     read_page_schema_properties,
 )
-from tools.can_dashboard.rom.tracker import project_axis
+from nulz.rom.tracker import project_axis
 
 
 def _match_predicate(value: float | None, op: str, threshold: float) -> bool:

@@ -26,15 +26,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.agent.cli_discovery import (
+from nulz.agent.cli_discovery import (
     ResolvedBinary,
     invalidate_discovery_cache,
     resolve_engine_binary_info,
     source_label,
 )
-from tools.can_dashboard.agent.types import ModelCatalog
-from tools.can_dashboard.qt_ui.theme import configure_form_layout
-from tools.can_dashboard.settings import (
+from nulz.agent.types import ModelCatalog
+from nulz.brand import MCP_DASHBOARD_SERVER_NAME
+from nulz.qt_ui.theme import configure_form_layout
+from nulz.settings import (
     AGENT_ENGINES,
     CLI_TOOL_POLICIES,
     MCP_SCOPES,
@@ -214,7 +215,7 @@ class AgentSettingsDialog(QDialog):
 
         self.mcp_scope_combo = QComboBox(pol_box)
         scope_labels = {
-            "inherit_harness": "Inherit user CLI MCP servers + add vq_dashboard (Recommended)",
+            "inherit_harness": f"Inherit user CLI MCP servers + add {MCP_DASHBOARD_SERVER_NAME} (Recommended)",
             "dashboard_only": "Dashboard MCP only (isolate from user harness MCP)",
         }
         for key in MCP_SCOPES:
@@ -251,8 +252,8 @@ class AgentSettingsDialog(QDialog):
         pol_form.addRow("ROM Edit Policy:", self.rom_policy_combo)
         root.addWidget(pol_box)
 
-        # --- Local MCP Server & Repo Proxies ---
-        mcp_box = QGroupBox("Local MCP Server && Read-Only Repo Proxies", self)
+        # --- Local MCP Server ---
+        mcp_box = QGroupBox("Local MCP Server", self)
         mcp_form = configure_form_layout(QFormLayout(mcp_box), spacing=8)
 
         port_row = QHBoxLayout()
@@ -278,17 +279,6 @@ class AgentSettingsDialog(QDialog):
         browse_repo.clicked.connect(self._browse_repo_root)
         repo_row.addWidget(browse_repo)
         mcp_form.addRow("Repo Root:", repo_row)
-
-        proxy_row = QHBoxLayout()
-        proxy_row.setSpacing(14)
-        self.expose_kb_check = QCheckBox("Expose read-only vq_kb", mcp_box)
-        self.expose_kb_check.setChecked(bool(current.expose_vq_kb))
-        proxy_row.addWidget(self.expose_kb_check)
-        self.expose_consult_check = QCheckBox("Expose read-only vq_consult", mcp_box)
-        self.expose_consult_check.setChecked(bool(current.expose_vq_consult))
-        proxy_row.addWidget(self.expose_consult_check)
-        proxy_row.addStretch(1)
-        mcp_form.addRow("Repo Proxies:", proxy_row)
         root.addWidget(mcp_box)
 
         # --- Native QDialogButtonBox ---
@@ -724,8 +714,6 @@ class AgentSettingsDialog(QDialog):
             mcp_auto_start=self.mcp_auto_start_check.isChecked(),
             mcp_port=int(self.mcp_port_spin.value()),
             repo_root=self.repo_root_edit.text().strip(),
-            expose_vq_kb=self.expose_kb_check.isChecked(),
-            expose_vq_consult=self.expose_consult_check.isChecked(),
         )
         self.accept()
 

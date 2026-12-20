@@ -11,14 +11,14 @@ import struct
 import tempfile
 from typing import Callable, Iterable, Literal
 
-from tools.can_dashboard.rom.checksums import (
+from nulz.rom.checksums import (
     ChecksumProvider,
     ChecksumReport,
     recalculate_checksums as recalc_rom_checksums,
     resolve_checksum_provider,
     verify_checksums as verify_rom_checksums,
 )
-from tools.can_dashboard.rom.defs import (
+from nulz.rom.defs import (
     MAX_STATIC_AXIS_LENGTH,
     STORAGE_WIDTHS,
     AxisDef,
@@ -1026,7 +1026,7 @@ class RomSession:
         if expr == "x" or not expr:
             engs = [float(v) for v in raws]
         else:
-            from tools.can_dashboard.rom.defs import _compile_callable
+            from nulz.rom.defs import _compile_callable
 
             fn = _compile_callable(expr)
             engs = [_eval_eng_safe(fn, v) for v in raws]
@@ -1066,7 +1066,7 @@ class RomSession:
         if expr == "x" or not expr:
             engs = [float(v) for v in raws]
         else:
-            from tools.can_dashboard.rom.defs import _compile_callable
+            from nulz.rom.defs import _compile_callable
 
             fn = _compile_callable(expr)
             engs = [_eval_eng_safe(fn, v) for v in raws]
@@ -1155,7 +1155,7 @@ class RomSession:
         expr = active.expression
         if expr == "x" or not expr:
             return [float(v) for v in raws]
-        from tools.can_dashboard.rom.defs import _compile_callable
+        from nulz.rom.defs import _compile_callable
 
         fn = _compile_callable(expr)
         return [_eval_eng_safe(fn, v) for v in raws]

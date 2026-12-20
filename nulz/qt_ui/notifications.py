@@ -13,8 +13,8 @@ from typing import Callable
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
-from tools.can_dashboard import PRODUCT_NAME
-from tools.can_dashboard.qt_ui.icons import render_app_icon, render_tray_icon
+from nulz import PRODUCT_NAME
+from nulz.qt_ui.icons import render_app_icon, render_tray_icon
 
 
 def _is_headless() -> bool:

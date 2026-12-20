@@ -5,56 +5,42 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Iterable, Sequence
 
-from tools.can_dashboard.formats.providers import builtin_log_format_providers
-from tools.can_dashboard.plugins.api import (
+from nulz.formats.providers import builtin_log_format_providers
+from nulz.plugins.api import (
     PLUGIN_API_VERSION,
     PluginManifest,
 )
-from tools.can_dashboard.plugins.dbc_can import DbcCanPlugin
-from tools.can_dashboard.plugins.flashers import (
-    HitachiCanFlashPlugin,
-    NisprogFlashPlugin,
-    UdsFlashPlugin,
-)
-from tools.can_dashboard.plugins.nissan_tcm import NissanTcmPlugin
-from tools.can_dashboard.plugins.host import PluginContext, PluginHost
-from tools.can_dashboard.plugins.vq_hr import (
-    KNOCK_RETARD_THRESHOLD_DEG,
-    VQ_QH0_AXIS_RULES,
-    VqDataPack,
-    VqEventRuleProvider,
-    VqHrPlugin,
-    VqMcpExtensionProvider,
-    VqPresetProvider,
-)
-from tools.can_dashboard.protocols.obd2 import Obd2Protocol
-from tools.can_dashboard.protocols.ssm import SsmProtocol
-from tools.can_dashboard.protocols.uds import NissanNcsProtocol, UdsProtocol
-from tools.can_dashboard.rom.checksums import (
-    NissanXmlChecksumProvider,
-    Subaru16BitChecksumProvider,
-    Subaru32BitDensoChecksumProvider,
-)
-from tools.can_dashboard.rom.providers import NativeJsonProvider
-from tools.can_dashboard.rom.romraider_xml import RomRaiderXmlProvider
-from tools.can_dashboard.transport.external_sensors import ExternalSensorTransport
-from tools.can_dashboard.transport.j2534 import J2534Transport
-from tools.can_dashboard.transport.python_can import PythonCanTransport
-from tools.can_dashboard.transport.serial_kline import SerialKlineTransport
+from nulz.plugins.dbc_can import DbcCanPlugin
+from nulz.plugins.flashers import UdsFlashPlugin
+from nulz.plugins.host import CORE_PLUGIN_ID, PluginContext, PluginHost
+from nulz.plugins.subaru import SubaruPlugin
+from nulz.protocols.obd2 import Obd2Protocol
+from nulz.protocols.uds import UdsProtocol
+from nulz.rom.providers import NativeJsonProvider
+from nulz.rom.romraider_xml import RomRaiderXmlProvider
+from nulz.transport.external_sensors import ExternalSensorTransport
+from nulz.transport.j2534 import J2534Transport
+from nulz.transport.python_can import PythonCanTransport
+from nulz.transport.serial_kline import SerialKlineTransport
 
 
 class BuiltinCorePlugin:
-    """Registers protocol-agnostic transports, protocols, log formats, and ROM formats."""
+    """Registers universal transports, protocols, log formats, and ROM loaders."""
 
     manifest = PluginManifest(
-        plugin_id="core.workbench",
+        plugin_id=CORE_PLUGIN_ID,
         name="Workbench Core Providers",
         version="1.0.0",
         api_version=PLUGIN_API_VERSION,
-        description="Built-in generic transports, diagnostic protocols, log formats, and ROM loaders.",
-        capabilities=("transport", "protocol", "log_format", "rom_format", "checksum"),
+        description=(
+            "Built-in universal transports, standard diagnostic protocols "
+            "(OBD-II, UDS), log formats, and ROM definition loaders."
+        ),
+        author="nulz",
+        capabilities=("transport", "protocol", "log_format", "rom_format"),
         builtin=True,
         source="builtin",
+        default_enabled=True,
     )
 
     def register_core(self, ctx: PluginContext) -> None:
@@ -69,8 +55,6 @@ class BuiltinCorePlugin:
         for protocol in (
             Obd2Protocol(),
             UdsProtocol(),
-            SsmProtocol(),
-            NissanNcsProtocol(),
         ):
             ctx.register_protocol(protocol)
 
@@ -80,44 +64,31 @@ class BuiltinCorePlugin:
         ctx.register_rom_format(NativeJsonProvider())
         ctx.register_rom_format(RomRaiderXmlProvider())
 
-        for checksum in (
-            NissanXmlChecksumProvider(),
-            Subaru32BitDensoChecksumProvider(),
-            Subaru16BitChecksumProvider(),
-        ):
-            ctx.register_checksum(checksum)
-
-
-# Backwards-compatible alias for the standalone VQ HR reference plugin.
-BuiltinVqDefaultsPlugin = VqHrPlugin
-
 
 def create_plugin_host(
     *,
-    include_vq_defaults: bool = True,
     include_dbc: bool = True,
     include_flashers: bool = True,
-    include_entry_points: bool = False,
+    include_subaru: bool = True,
+    include_entry_points: bool = True,
     plugin_dirs: Sequence[Path | str] = (),
     disabled_ids: Iterable[str] = (),
-    vq_data_pack: VqDataPack | None = None,
+    enabled_ids: Iterable[str] = (),
 ) -> PluginHost:
-    """Create and load a fresh ``PluginHost`` with core (and optional VQ HR / DBC / flasher) plugins."""
+    """Create and load a fresh ``PluginHost`` with core and optional built-in plugins."""
     host = PluginHost()
     host.register_builtin(BuiltinCorePlugin())
-    if include_vq_defaults:
-        host.register_builtin(VqHrPlugin(data_pack=vq_data_pack))
     if include_dbc:
         host.register_builtin(DbcCanPlugin())
     if include_flashers:
-        host.register_builtin(HitachiCanFlashPlugin())
-        host.register_builtin(NissanTcmPlugin())
-        host.register_builtin(NisprogFlashPlugin())
         host.register_builtin(UdsFlashPlugin())
+    if include_subaru:
+        host.register_builtin(SubaruPlugin())
     host.load_core(
         include_entry_points=include_entry_points,
         plugin_dirs=plugin_dirs,
         disabled_ids=disabled_ids,
+        enabled_ids=enabled_ids,
     )
     return host
 
@@ -129,24 +100,15 @@ def default_plugin_host() -> PluginHost:
     """Return the process-wide default ``PluginHost`` initialized with built-in plugins."""
     global _DEFAULT_HOST
     if _DEFAULT_HOST is None:
-        _DEFAULT_HOST = create_plugin_host(include_vq_defaults=True, include_entry_points=False)
+        _DEFAULT_HOST = create_plugin_host()
     return _DEFAULT_HOST
 
 
 __all__ = [
     "BuiltinCorePlugin",
-    "BuiltinVqDefaultsPlugin",
     "DbcCanPlugin",
-    "HitachiCanFlashPlugin",
-    "KNOCK_RETARD_THRESHOLD_DEG",
-    "NissanTcmPlugin",
-    "NisprogFlashPlugin",
+    "SubaruPlugin",
     "UdsFlashPlugin",
-    "VQ_QH0_AXIS_RULES",
-    "VqEventRuleProvider",
-    "VqHrPlugin",
-    "VqMcpExtensionProvider",
-    "VqPresetProvider",
     "create_plugin_host",
     "default_plugin_host",
 ]

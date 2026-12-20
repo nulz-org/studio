@@ -9,8 +9,8 @@ import math
 import re
 from typing import Iterable, Literal
 
-from tools.can_dashboard.rom.defs import ScalingDef
-from tools.can_dashboard.rom.engine import RomSession, match_compatible_scaling
+from nulz.rom.defs import ScalingDef
+from nulz.rom.engine import RomSession, match_compatible_scaling
 
 Scope = Literal["cell", "row", "table"]
 TableViewMode = Literal["current", "compare", "delta", "pct_diff"]
@@ -845,7 +845,7 @@ def compute_diff_summary(
     cur_len = len(session.working)
     base_len = len(base_buf)
     summaries: list[TableDiffSummary] = []
-    from tools.can_dashboard.rom.engine import (
+    from nulz.rom.engine import (
         _UNSIGNED_SPEC,
         _table_effective_bit_mask,
         _unpack_scalar,

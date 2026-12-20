@@ -22,12 +22,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
-from tools.can_dashboard.qt_ui.rom.dialogs import AxisSetupDialog, PclinkMathDialog
-from tools.can_dashboard.qt_ui.rom.heatmap import rom_mono_font, set_tb_active
-from tools.can_dashboard.qt_ui.rom.help_popover import show_help_popover
-from tools.can_dashboard.qt_ui.rom.table_canvas import _RomTableCanvas
-from tools.can_dashboard.qt_ui.theme import (
+from nulz.qt_ui.grid import WidgetCardBase, WidgetRenderContext
+from nulz.qt_ui.rom.dialogs import AxisSetupDialog, PclinkMathDialog
+from nulz.qt_ui.rom.heatmap import rom_mono_font, set_tb_active
+from nulz.qt_ui.rom.help_popover import show_help_popover
+from nulz.qt_ui.rom.table_canvas import _RomTableCanvas
+from nulz.qt_ui.theme import (
     DARK_THEME,
     MONO_CSS,
     ThemeTokens,
@@ -35,11 +35,11 @@ from tools.can_dashboard.qt_ui.theme import (
     format_axis_value,
     scaled_px,
 )
-from tools.can_dashboard.rom.defs import ScalingDef
-from tools.can_dashboard.rom.engine import RomSession
-from tools.can_dashboard.rom.ops import TableViewMode, compute_view_matrix, nudge_selection
-from tools.can_dashboard.rom.tracker import RomLiveTracker, convert_axis_live_value
-from tools.can_dashboard.workspace import WidgetSpec
+from nulz.rom.defs import ScalingDef
+from nulz.rom.engine import RomSession
+from nulz.rom.ops import TableViewMode, compute_view_matrix, nudge_selection
+from nulz.rom.tracker import RomLiveTracker, convert_axis_live_value
+from nulz.workspace import WidgetSpec
 
 
 class _Rom2DCurveCanvas(QWidget):
@@ -555,7 +555,7 @@ class _Rom2DCurveCanvas(QWidget):
                     and math.isfinite(state.fx)
                     and math.isfinite(state.interpolated_output)
                 ):
-                    from tools.can_dashboard.rom.tracker import interpolate_map_output
+                    from nulz.rom.tracker import interpolate_map_output
 
                     live_out_calc = interpolate_map_output((cur_vals,), 0.0, state.fx)
                     live_out = (
@@ -1029,7 +1029,7 @@ class Rom2DWidgetCard(WidgetCardBase):
                 ):
                     live_out = st.interpolated_output
                     if st.fx is not None and math.isfinite(st.fx):
-                        from tools.can_dashboard.rom.tracker import interpolate_map_output
+                        from nulz.rom.tracker import interpolate_map_output
 
                         try:
                             cur_mat = session.read_table_matrix_cached(tbl.id)
@@ -1083,7 +1083,7 @@ class Rom2DWidgetCard(WidgetCardBase):
             self._handle_edited()
 
     def open_properties_dialog(self) -> None:
-        from tools.can_dashboard.qt_ui.rom.dialogs import TablePropertiesDialog
+        from nulz.qt_ui.rom.dialogs import TablePropertiesDialog
 
         session = self._get_session()
         if session is None or not self._table_id:

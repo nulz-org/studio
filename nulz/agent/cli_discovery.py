@@ -69,8 +69,8 @@ DISCOVERY_SOURCE_LABELS: dict[str, str] = {
 DEFAULT_WINDOWS_PATHEXT: tuple[str, ...] = (".com", ".exe", ".bat", ".cmd")
 _SUPPORTED_WINDOWS_PATHEXT: frozenset[str] = frozenset(DEFAULT_WINDOWS_PATHEXT)
 _GENERIC_APP_PATH_NAMES: frozenset[str] = frozenset({"agent"})
-_LOGIN_PATH_START = "__VQ_LOGIN_PATH_START__"
-_LOGIN_PATH_END = "__VQ_LOGIN_PATH_END__"
+_LOGIN_PATH_START = "__NULZ_LOGIN_PATH_START__"
+_LOGIN_PATH_END = "__NULZ_LOGIN_PATH_END__"
 _NATURAL_NUM_RE = re.compile(r"(\d+)")
 
 

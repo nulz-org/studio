@@ -7,8 +7,8 @@ import math
 from pathlib import Path
 from typing import Literal
 
-from tools.can_dashboard.rom.defs import RomDefinition, RomDefinitionPack, TableDef
-from tools.can_dashboard.rom.engine import (
+from nulz.rom.defs import RomDefinition, RomDefinitionPack, TableDef
+from nulz.rom.engine import (
     RomSession,
     match_compatible_scaling,
     match_table_in_definition,

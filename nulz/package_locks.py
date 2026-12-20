@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Generate and check the hash-locked dependency sets of the dashboard packages.
+"""Generate and check the hash-locked dependency sets of nulz desktop packages.
 
 Each target resolves its declared requirement file for one platform and the
 project Python into a lock that pins every distribution with its hashes. The
-installers and the macOS build install a lock with `--require-hashes` and
-`--no-deps`, so they resolve nothing beyond it. `uptime`, which the `pcan`
+installers and the macOS build install a lock with ``--require-hashes`` and
+``--no-deps``, so they resolve nothing beyond it. ``uptime``, which the ``pcan``
 extra of python-can requires, is published only as a source distribution.
 A target names it among its source builds and installs every other entry as
 a wheel; its bootstrap distributions are installed first, so the pinned
@@ -21,16 +21,15 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tomllib
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.version_index import python_version
-
-WRITE_COMMAND = "python tools/can_dashboard/package_locks.py --write"
+WRITE_COMMAND = "python nulz/package_locks.py --write"
 MACOSX_DEPLOYMENT_TARGET = "14.0"
-QT_REQUIREMENTS = "tools/can_dashboard/requirements-qt.txt"
+QT_REQUIREMENTS = "nulz/requirements-qt.txt"
 QT_PACKAGES = ("pyside6-essentials", "pyside6-qtads", "shiboken6")
 FORBIDDEN_PACKAGES = frozenset({
     "numpy",
@@ -38,6 +37,33 @@ FORBIDDEN_PACKAGES = frozenset({
     "pyside6",
     "pyside6-addons",
 })
+
+_REQUIRES_PYTHON_RE = re.compile(r">=(\d+\.\d+)")
+
+
+def python_version(root: Path = ROOT) -> str:
+    """Read the target Python major.minor version from ``pyproject.toml``."""
+    pyproject = Path(root) / "pyproject.toml"
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    spec = str(data.get("project", {}).get("requires-python", "")).strip()
+    match = _REQUIRES_PYTHON_RE.search(spec)
+    if match is None:
+        raise ValueError(
+            f"{pyproject} does not declare a >=X.Y requires-python constraint: {spec!r}"
+        )
+    return match.group(1)
+
+
+def requirement_pin(path: str | Path, package: str, *, root: Path = ROOT) -> str:
+    """Read one exact ``package==version`` pin from a requirements file."""
+    req_path = Path(path)
+    if not req_path.is_absolute():
+        req_path = Path(root) / req_path
+    pins = declared_pins(req_path.read_text(encoding="utf-8"))
+    key = normalize(package)
+    if key not in pins:
+        raise ValueError(f"{path} does not declare an exact pin for {package!r}")
+    return pins[key]
 
 
 @dataclass(frozen=True)
@@ -53,24 +79,24 @@ class LockTarget:
 TARGETS = (
     LockTarget(
         "windows",
-        "tools/can_dashboard/requirements-windows.txt",
-        "tools/can_dashboard/requirements-windows.lock",
+        "nulz/requirements-windows.txt",
+        "nulz/requirements-windows.lock",
         "x86_64-pc-windows-msvc",
         ("setuptools",),
         ("uptime",),
     ),
     LockTarget(
         "macos",
-        "tools/can_dashboard/requirements-macos.txt",
-        "tools/can_dashboard/requirements-macos.lock",
+        "nulz/requirements-macos.txt",
+        "nulz/requirements-macos.lock",
         "aarch64-apple-darwin",
         (),
         ("uptime",),
     ),
     LockTarget(
         "macos-build",
-        "tools/can_dashboard/requirements-macos-build.txt",
-        "tools/can_dashboard/requirements-macos-build.lock",
+        "nulz/requirements-macos-build.txt",
+        "nulz/requirements-macos-build.lock",
         "aarch64-apple-darwin",
         ("setuptools",),
         ("uptime",),
@@ -78,7 +104,7 @@ TARGETS = (
     LockTarget(
         "qt-test-linux",
         QT_REQUIREMENTS,
-        "tools/can_dashboard/requirements-qt-test-linux.lock",
+        "nulz/requirements-qt-test-linux.lock",
         "x86_64-manylinux_2_34",
         (),
         (),

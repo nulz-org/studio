@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.mcp.connect_snippets import (
+from nulz.mcp.connect_snippets import (
     AGENT_CLIENT_LABELS,
     AGENT_CLIENTS,
     AgentClient,
@@ -29,8 +29,8 @@ from tools.can_dashboard.mcp.connect_snippets import (
     effective_transport,
     snippet_filename,
 )
-from tools.can_dashboard.mcp.server import DashboardMcpServer
-from tools.can_dashboard.qt_ui.theme import MONO_CSS
+from nulz.mcp.server import DashboardMcpServer
+from nulz.qt_ui.theme import MONO_CSS
 
 
 class ExternalAgentDialog(QDialog):

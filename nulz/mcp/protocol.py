@@ -8,9 +8,9 @@ import math
 import time
 from typing import Any, Callable
 
-from tools.can_dashboard import PRODUCT_NAME, PRODUCT_SLUG, __version__
-from tools.can_dashboard.mcp.errors import McpToolError, SafetyDeniedError, ValidationError
-from tools.can_dashboard.mcp.grants import ActivityListener, ToolActivity
+from nulz import PRODUCT_NAME, PRODUCT_SLUG, __version__
+from nulz.mcp.errors import McpToolError, SafetyDeniedError, ValidationError
+from nulz.mcp.grants import ActivityListener, ToolActivity
 
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
     "2025-06-18",
@@ -19,11 +19,11 @@ SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
 )
 
 SERVER_INSTRUCTIONS = (
-    f"{PRODUCT_NAME} dashboard MCP server. Provides live and replay telemetry "
-    "inspection, raw CAN bus monitoring, event/acceleration analytics, virtual "
-    "channels, ROM calibration tables and live tracker state, and workbench UI "
-    "state. Large responses return immutable paginated JSON snapshots with "
-    "revision, nextOffset, and next continuation arguments."
+    f"{PRODUCT_NAME} universal ECU workbench MCP server. Provides live and replay "
+    "telemetry inspection, raw CAN bus monitoring, event/acceleration analytics, "
+    "virtual channels, ROM calibration tables and live tracker state, and "
+    "workbench UI state. Large responses return immutable paginated JSON "
+    "snapshots with revision, nextOffset, and next continuation arguments."
 )
 
 READ_ONLY_ANNOTATIONS: dict[str, bool] = {

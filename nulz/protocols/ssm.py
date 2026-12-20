@@ -22,7 +22,7 @@ import math
 import time
 from typing import Any, Callable, Sequence
 
-from tools.can_dashboard.protocols.base import (
+from nulz.protocols.base import (
     DtcEntry,
     EcuInfo,
     IsoTpRequestClient,
@@ -33,14 +33,14 @@ from tools.can_dashboard.protocols.base import (
     ProtocolSample,
     ProtocolSession,
 )
-from tools.can_dashboard.protocols.logger_xml import (
+from nulz.protocols.logger_xml import (
     LoggerEcuParamDef,
     LoggerParamDef,
     LoggerSwitchDef,
     LoggerXmlDefinition,
     decode_logger_raw_bytes,
 )
-from tools.can_dashboard.transport.base import TransportConnection, TransportError
+from nulz.transport.base import TransportConnection, TransportError
 
 SSM_HEADER_BYTE = 0x80
 SSM_ECU_DST = 0x10

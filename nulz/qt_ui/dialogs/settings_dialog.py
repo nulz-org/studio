@@ -27,16 +27,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.audio import (
+from nulz.audio import (
     CUE_LABELS,
     AudioCuePlayer,
     available_system_sounds,
     default_system_sound,
 )
-from tools.can_dashboard.cli import parse_standard_can_id
-from tools.can_dashboard.model import DEFAULT_BITRATE
-from tools.can_dashboard.qt_ui.theme import configure_form_layout
-from tools.can_dashboard.settings import (
+from nulz.cli import parse_standard_can_id
+from nulz.model import DEFAULT_BITRATE
+from nulz.qt_ui.theme import configure_form_layout
+from nulz.settings import (
     DEFAULT_TOOLBAR_BUTTON_STYLE,
     DEFAULT_UI_RATE,
     DEFAULT_UPDATE_CHANNEL,
@@ -49,7 +49,7 @@ from tools.can_dashboard.settings import (
     normalize_ui_scale,
     normalize_update_channel,
 )
-from tools.can_dashboard.transport import (
+from nulz.transport import (
     DiscoveredDevice,
     TransportRegistry,
     default_transport_registry,
@@ -100,11 +100,10 @@ class SettingsDialogResult:
     logs_dir: str
     show_fps_overlay: bool
     channel: str
-    can_id: int
     ack: bool
     demo: bool
-    autostart: bool
     record_trc: bool
+    can_id: int | None = None
     ui_rate: int = DEFAULT_UI_RATE
     ui_scale: float = 1.0
     sound_effects: bool = True
@@ -252,10 +251,9 @@ class SettingsDialog(QDialog):
         show_fps_overlay: bool = False,
         channel: str,
         channel_label: str = "",
-        can_id: int,
+        can_id: int | None = None,
         ack: bool,
         demo: bool,
-        autostart: bool,
         record_trc: bool,
         provider_id: str = "python-can",
         interface: str = "pcan",
@@ -286,8 +284,7 @@ class SettingsDialog(QDialog):
         self.setMinimumHeight(440)
         self._initial_theme = normalize_theme(theme)
         self._initial_scale = normalize_ui_scale(ui_scale)
-        self._initial_can_id = int(can_id)
-        self._initial_autostart = bool(autostart)
+        self._initial_can_id = int(can_id) if can_id is not None else None
         self._last_previewed: tuple[str, float] = (self._initial_theme, self._initial_scale)
         self._on_preview_theme = on_preview_theme
         self._on_preview_appearance = on_preview_appearance
@@ -761,7 +758,7 @@ class SettingsDialog(QDialog):
     def _on_interface_changed(self, text: str) -> None:
         if self._selected_provider_id() != "python-can":
             return
-        from tools.can_dashboard.transport.python_can import _INTERFACE_DEFAULT_CHANNELS
+        from nulz.transport.python_can import _INTERFACE_DEFAULT_CHANNELS
 
         iface = text.strip().lower()
         default_ch = _INTERFACE_DEFAULT_CHANNELS.get(iface)
@@ -949,7 +946,7 @@ class SettingsDialog(QDialog):
             channel_label = ""
         if not channel:
             if provider_id == "python-can":
-                from tools.can_dashboard.transport.python_can import _INTERFACE_DEFAULT_CHANNELS
+                from nulz.transport.python_can import _INTERFACE_DEFAULT_CHANNELS
 
                 channel = _INTERFACE_DEFAULT_CHANNELS.get(interface, "")
             if not channel and not self.demo_check.isChecked():
@@ -995,7 +992,6 @@ class SettingsDialog(QDialog):
             can_id=self._initial_can_id,
             ack=self.ack_check.isChecked(),
             demo=self.demo_check.isChecked(),
-            autostart=self._initial_autostart,
             record_trc=self.trc_check.isChecked(),
             ui_rate=DEFAULT_UI_RATE,
             ui_scale=self._selected_scale(),

@@ -9,8 +9,8 @@ import threading
 import time
 from typing import Any, Callable
 
-from tools.can_dashboard.agent.session_store import SessionStore
-from tools.can_dashboard.agent.types import (
+from nulz.agent.session_store import SessionStore
+from nulz.agent.types import (
     ChatQuestion,
     ChatQuestionOption,
     QuestionRequest,
@@ -18,8 +18,8 @@ from tools.can_dashboard.agent.types import (
     SessionAgreement,
     new_agent_id,
 )
-from tools.can_dashboard.mcp.errors import McpToolError, ValidationError
-from tools.can_dashboard.mcp.protocol import ToolRegistry, ToolSpec
+from nulz.mcp.errors import McpToolError, ValidationError
+from nulz.mcp.protocol import ToolRegistry, ToolSpec
 
 MAX_ATTACHMENT_CHUNK_CHARS = 16_000
 
@@ -445,7 +445,7 @@ def register_chat_tools(
             name="set_session_title",
             description=(
                 "Set or update a concise 2-5 word noun-phrase topic title for the current chat session "
-                "in the user's language (e.g. 'Настройка карты 1', not an imperative prompt copy). "
+                "in the user's language (e.g. 'Fuel map review', not an imperative prompt copy). "
                 "Also call this to refine an auto-generated title when the chat moves past an initial "
                 "check (like available MCP servers) to a concrete main task."
             ),

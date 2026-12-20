@@ -8,7 +8,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from tools.can_dashboard.mcp.errors import ConflictError, ValidationError
+from nulz.mcp.errors import ConflictError, ValidationError
 
 READ_RESULT_LIMIT = 20_000
 DEFAULT_TTL_SECONDS = 600.0

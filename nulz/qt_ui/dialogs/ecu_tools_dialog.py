@@ -26,13 +26,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.diagnostics import (
+from nulz.diagnostics import (
     EcuToolsProvider,
     LearningTableSnapshot,
     SsmLtvProfile,
 )
-from tools.can_dashboard.protocols.base import ProtocolSession
-from tools.can_dashboard.qt_ui.theme import configure_form_layout
+from nulz.protocols.base import ProtocolSession
+from nulz.qt_ui.theme import configure_form_layout
 
 
 class EcuToolsDialog(QDialog):
@@ -193,7 +193,11 @@ class EcuToolsDialog(QDialog):
         has_model = getattr(self.controller, "model", None) is not None
         can_tx = has_sess and is_open and not listen_only
         supports_uds_reset = bool(
-            has_sess and getattr(sess, "protocol_id", "") in ("uds", "nissan_ncs")
+            has_sess
+            and (
+                getattr(sess, "protocol_id", "") == "uds"
+                or bool(getattr(sess, "supports_ecu_reset", False))
+            )
         )
         prev_mode = str(self.reset_mode_combo.currentData() or "learned")
         desired_modes: list[tuple[str, str]] = [

@@ -28,18 +28,18 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.channels import ChannelCatalog, eval_alert_rule
-from tools.can_dashboard.extensions import WidgetRegistry, default_widget_registry
-from tools.can_dashboard.qt_ui.docks import CHANNEL_MIME_TYPE
-from tools.can_dashboard.qt_ui.icons import render_icon
-from tools.can_dashboard.qt_ui.theme import (
+from nulz.channels import ChannelCatalog, eval_alert_rule
+from nulz.extensions import WidgetRegistry, default_widget_registry
+from nulz.qt_ui.docks import CHANNEL_MIME_TYPE
+from nulz.qt_ui.icons import render_icon
+from nulz.qt_ui.theme import (
     DARK_THEME,
     MONO_FONT_FAMILIES,
     ThemeTokens,
     current_ui_scale,
     scaled_px,
 )
-from tools.can_dashboard.workspace import GRID_COLS, WidgetSpec
+from nulz.workspace import GRID_COLS, WidgetSpec
 
 GRID_MIN_COLS = GRID_COLS
 GRID_MIN_WIDTH_PX = 1060
@@ -469,7 +469,7 @@ class WidgetCardBase(QFrame):
         agent_plugin = getattr(self.window(), "agent_plugin", None)
         if agent_plugin is not None:
             def _attach_widget() -> None:
-                from tools.can_dashboard.qt_ui.agent.element_picker import build_widget_attachment
+                from nulz.qt_ui.agent.element_picker import build_widget_attachment
 
                 agent_plugin.attach_to_chat(build_widget_attachment(self))
 
@@ -684,5 +684,5 @@ class WidgetFactoryRegistry:
     def create(self, spec: WidgetSpec, parent: QWidget | None = None) -> WidgetCardBase:
         factory = self._factories.get(spec.type)
         card = factory(spec, parent) if factory is not None else PlaceholderWidgetCard(spec, parent)
-        card._vq_factory_ref = factory  # type: ignore[attr-defined]
+        card._nulz_factory_ref = factory  # type: ignore[attr-defined]
         return card

@@ -13,9 +13,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.qt_ui.icons import render_icon
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
-from tools.can_dashboard.workspace import TabSpec
+from nulz.qt_ui.icons import render_icon
+from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
+from nulz.workspace import TabSpec
 
 
 class WorkspaceTabBar(QWidget):

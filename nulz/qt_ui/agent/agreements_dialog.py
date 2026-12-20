@@ -19,9 +19,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.agent.chat_agent import ChatAgent
-from tools.can_dashboard.agent.types import SessionAgreement
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens
+from nulz.agent.chat_agent import ChatAgent
+from nulz.agent.types import SessionAgreement
+from nulz.qt_ui.theme import DARK_THEME, ThemeTokens
 
 
 class AgreementsDialog(QDialog):

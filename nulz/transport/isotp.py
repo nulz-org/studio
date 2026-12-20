@@ -1,7 +1,7 @@
 """Shared ISO 15765-2 (ISO-TP) framing, segmentation, Flow Control, and reassembly engine.
 
 Usable across all CAN and J2534 transport backends, ECU identity probes in
-``sources.py``, diagnostic protocols (OBD-II, UDS/NCS, SSM), and MCP tools.
+``sources.py``, diagnostic protocols (OBD-II, UDS, SSM), and MCP tools.
 """
 
 from __future__ import annotations

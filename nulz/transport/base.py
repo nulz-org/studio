@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Literal, Mapping, Sequence
 
-from tools.can_dashboard.model import DEFAULT_BITRATE, FrameRecord
+from nulz.model import DEFAULT_BITRATE, FrameRecord
 
 
 TransportKind = Literal["can", "kline", "external_sensor"]

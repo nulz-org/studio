@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from tools.can_dashboard.qt_ui.grid import WidgetFactoryRegistry
-from tools.can_dashboard.qt_ui.widgets.bars import CombinedBarsWidgetCard
-from tools.can_dashboard.qt_ui.widgets.channel_table import ChannelTableWidgetCard
-from tools.can_dashboard.qt_ui.widgets.note import NoteWidgetCard
-from tools.can_dashboard.qt_ui.widgets.number_scale import (
+from nulz.qt_ui.grid import WidgetFactoryRegistry
+from nulz.qt_ui.widgets.bars import CombinedBarsWidgetCard
+from nulz.qt_ui.widgets.channel_table import ChannelTableWidgetCard
+from nulz.qt_ui.widgets.note import NoteWidgetCard
+from nulz.qt_ui.widgets.number_scale import (
     NumberWidgetCard,
     ScaleWidgetCard,
 )
-from tools.can_dashboard.qt_ui.widgets.road_dyno import RoadDynoWidgetCard
-from tools.can_dashboard.qt_ui.widgets.time_plot import TimePlotWidgetCard
-from tools.can_dashboard.qt_ui.widgets.timers import AccelTimersWidgetCard
+from nulz.qt_ui.widgets.road_dyno import RoadDynoWidgetCard
+from nulz.qt_ui.widgets.time_plot import TimePlotWidgetCard
+from nulz.qt_ui.widgets.timers import AccelTimersWidgetCard
 
 
 def register_telemetry_widgets(registry: WidgetFactoryRegistry) -> WidgetFactoryRegistry:

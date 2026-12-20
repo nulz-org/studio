@@ -34,8 +34,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard import logfile as dashboard_log
-from tools.can_dashboard.flashing import (
+from nulz import logfile as dashboard_log
+from nulz.flashing import (
+    FlashAbortedError,
     FlashCompareReport,
     FlashEcuIdentity,
     FlashOperation,
@@ -46,32 +47,27 @@ from tools.can_dashboard.flashing import (
     FlashStateMachine,
     FlashWriteMode,
     compare_rom_images,
+    crc16_ccitt_reflected,
     is_point_of_no_return_state,
     provider_capabilities,
+    save_atomic_backup,
 )
-from tools.can_dashboard.flashing.engine import _format_size, _ids_compatible
-from tools.can_dashboard.plugins.api import FlashProvider, FlashRegistry, FlashResult, TransportRegistry
-from tools.can_dashboard.qt_ui.theme import MONO_CSS, configure_form_layout
-from tools.can_dashboard.rom.checksums import (
+from nulz.flashing.engine import _format_size, _ids_compatible
+from nulz.plugins.api import FlashProvider, FlashRegistry, FlashResult, TransportRegistry
+from nulz.qt_ui.theme import MONO_CSS, configure_form_layout
+from nulz.rom.checksums import (
     ChecksumRegistry,
     ChecksumReport,
     recalculate_rom_definition_checksums,
     verify_rom_definition_checksums,
 )
-from tools.can_dashboard.rom.defs import RomDefinition
-from tools.can_dashboard.rom.engine import MAX_ROM_IMAGE_BYTES, safe_read_file_bytes
-from tools.can_dashboard.transport.base import TransportConfig
-from tools.hitachi_flasher import (
-    EEP_TOTAL_SIZE,
-    FlashCancelledError,
-    crc16_ccitt_reflected,
-    save_atomic_backup,
-)
+from nulz.rom.defs import RomDefinition
+from nulz.rom.engine import MAX_ROM_IMAGE_BYTES, safe_read_file_bytes
+from nulz.transport.base import TransportConfig
 
 _UNSET: Any = object()
 _VBAT_WARN_THRESHOLD_V = 11.8
 _VBAT_HARD_FLOOR_V = 10.5
-_HITACHI_CAL_END = 0x20000
 
 
 class _FlashWorkerSignals(QObject):
@@ -270,10 +266,14 @@ class EepromWriteConfirmDialog(QDialog):
         default_backup_path: Path,
         vbat: float | None,
         warnings: list[str],
+        expected_eeprom_size: int = 0,
+        eeprom_description: str = "",
+        supports_reboot: bool = True,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._image_size = int(image_size)
+        self._expected_eeprom_size = max(0, int(expected_eeprom_size))
         self.setWindowTitle("Confirm Write EEPROM")
         self.setModal(True)
         self.setMinimumWidth(620)
@@ -312,19 +312,22 @@ class EepromWriteConfirmDialog(QDialog):
 
         self.mode_combo = QComboBox(self)
         self.mode_combo.addItem("Changed pages only (fast, recommended)", True)
-        self.mode_combo.addItem("Write all 128 pages (force)", False)
+        self.mode_combo.addItem("Write all pages (force)", False)
         form.addRow("Write Mode:", self.mode_combo)
 
         self.auto_reboot_checkbox = QCheckBox(
-            "Auto-reboot ECU after write (WDT 0xA7)", self
+            "Auto-reboot ECU after write", self
         )
         self.auto_reboot_checkbox.setChecked(False)
         self.auto_reboot_checkbox.setToolTip(
-            "When unchecked, the RAM-kernel stays active so you can run another "
-            "EEPROM read/write immediately, then click Reboot ECU when finished. "
+            "When unchecked, the programming session stays active so you can run another "
+            "EEPROM read/write immediately, then reboot the ECU when finished. "
             "On error, the ECU is never auto-rebooted."
         )
-        form.addRow("Post-write:", self.auto_reboot_checkbox)
+        if supports_reboot:
+            form.addRow("Post-write:", self.auto_reboot_checkbox)
+        else:
+            self.auto_reboot_checkbox.setVisible(False)
 
         if vbat is not None:
             self.vbat_label = QLabel(f"{vbat:.2f} V", self)
@@ -347,8 +350,9 @@ class EepromWriteConfirmDialog(QDialog):
         self.blockers_label.setStyleSheet("color: #F87171; font-weight: 600;")
         root.addWidget(self.blockers_label)
 
+        eep_desc = (eeprom_description or "").strip() or "ECU Serial EEPROM"
         note = QLabel(
-            "Writes Serial EEPROM (ST M95320) only; internal flash is untouched. "
+            f"Writes {eep_desc} only; internal flash is untouched. "
             "Current EEPROM is backed up automatically before writing. "
             "If auto-reboot is off, use Reboot ECU or cycle ignition when finished.",
             self,
@@ -397,9 +401,12 @@ class EepromWriteConfirmDialog(QDialog):
 
     def _refresh_blockers(self) -> None:
         blockers: list[str] = []
-        if self._image_size != EEP_TOTAL_SIZE:
+        if self._image_size <= 0:
+            blockers.append("EEPROM image is empty.")
+        elif self._expected_eeprom_size > 0 and self._image_size != self._expected_eeprom_size:
             blockers.append(
-                f"EEPROM image must be exactly {EEP_TOTAL_SIZE} bytes (4.0 KB), got {self._image_size} bytes."
+                f"EEPROM image must be exactly {self._expected_eeprom_size} bytes "
+                f"({_format_size(self._expected_eeprom_size)}), got {self._image_size} bytes."
             )
         bkp = self.selected_backup_path()
         if bkp is None:
@@ -744,15 +751,15 @@ class FlashDialog(QDialog):
         tools_row.setSpacing(8)
         self.read_eeprom_btn = QPushButton("Read EEPROM", self)
         self.read_eeprom_btn.setToolTip(
-            "Read the 4 KB Serial EEPROM via CAN (ST M95320 10 FA RAM-kernel; works in normal and bootloader modes)."
+            "Read the ECU Serial EEPROM via the selected flasher backend."
         )
         self.write_eeprom_btn = QPushButton("Write EEPROM", self)
         self.write_eeprom_btn.setToolTip(
-            "Write a 4 KB Serial EEPROM image (VIN / NATS / adaptations) via 10 FA RAM-kernel with automatic pre-write backup."
+            "Write an ECU Serial EEPROM image with mandatory automatic pre-write backup."
         )
         self.reboot_ecu_btn = QPushButton("Reboot ECU", self)
         self.reboot_ecu_btn.setToolTip(
-            "Reboot the ECU out of RAM-kernel or low-ROM bootloader back into normal application mode."
+            "Reboot the ECU back into normal application mode."
         )
         self.verify_btn = QPushButton("Verify ECU", self)
         self.compare_btn = QPushButton("Compare ECU", self)
@@ -1003,8 +1010,6 @@ class FlashDialog(QDialog):
             self.connection_summary_label.setText("No backend selected")
             return
         short_name = {
-            "hitachi.can_native": "Hitachi CAN",
-            "nisprog.sh705x": "nisprog",
             "j2534.uds": "UDS CAN",
         }.get(prov.provider_id, prov.display_name)
         parts = [short_name]
@@ -1160,7 +1165,7 @@ class FlashDialog(QDialog):
             self.fix_checksums_btn.setVisible(False)
             return
 
-        # 1. Size check (hard constraint: 1.0 MB SH7058 vs 1.5 MB SH7059)
+        # 1. Size check (hard constraint against probed ECU size or declared expected ROM sizes)
         size_str = _format_size(len(img))
         if ident is not None and ident.rom_size > 0 and len(img) != ident.rom_size:
             self._last_size_ok = False
@@ -1491,13 +1496,30 @@ class FlashDialog(QDialog):
         self.settings_btn.setEnabled(not active)
         self.identify_btn.setEnabled(can_run)
         self.read_btn.setEnabled(can_run and bool(caps and caps.supports_read))
-        has_eeprom = prov is not None and callable(getattr(prov, "read_eeprom", None))
+        eep_capable = bool(caps and caps.supports_eeprom)
+        has_eeprom = prov is not None and callable(getattr(prov, "read_eeprom", None)) and (
+            eep_capable or getattr(caps, "eeprom_size", 0) == 0
+        )
+        has_write_eeprom = prov is not None and callable(getattr(prov, "write_eeprom", None)) and (
+            eep_capable or getattr(caps, "eeprom_size", 0) == 0
+        )
+        eep_desc = (caps.eeprom_description or "").strip() if caps is not None else ""
+        eep_size = max(0, int(caps.eeprom_size)) if caps is not None else 0
+        if has_eeprom:
+            eep_label = eep_desc or (f"{_format_size(eep_size)} Serial EEPROM" if eep_size > 0 else "ECU Serial EEPROM")
+            self.read_eeprom_btn.setToolTip(f"Read {eep_label} via the selected flasher backend.")
+        if has_write_eeprom:
+            eep_label = eep_desc or (f"{_format_size(eep_size)} Serial EEPROM" if eep_size > 0 else "ECU Serial EEPROM")
+            self.write_eeprom_btn.setToolTip(
+                f"Write {eep_label} image with mandatory automatic pre-write backup."
+            )
         self.read_eeprom_btn.setVisible(has_eeprom)
         self.read_eeprom_btn.setEnabled(can_run and has_eeprom)
-        has_write_eeprom = prov is not None and callable(getattr(prov, "write_eeprom", None))
         self.write_eeprom_btn.setVisible(has_write_eeprom)
         self.write_eeprom_btn.setEnabled(can_run and has_write_eeprom)
-        has_reboot_ecu = prov is not None and callable(getattr(prov, "reboot_ecu", None))
+        has_reboot_ecu = prov is not None and callable(getattr(prov, "reboot_ecu", None)) and (
+            bool(caps and caps.supports_reboot) or caps is None or not hasattr(caps, "supports_reboot")
+        )
         self.reboot_ecu_btn.setVisible(has_reboot_ecu)
         self.reboot_ecu_btn.setEnabled(can_run and has_reboot_ecu)
         self.verify_btn.setEnabled(can_run and has_img and bool(caps and caps.supports_verify))
@@ -1788,7 +1810,7 @@ class FlashDialog(QDialog):
                         except RuntimeError:
                             pass
 
-        th = threading.Thread(target=_runner, name=f"vq-flash-{seq}", daemon=True)
+        th = threading.Thread(target=_runner, name=f"nulz-flash-{seq}", daemon=True)
         self._worker_thread = th
         th.start()
         return seq
@@ -1956,44 +1978,53 @@ class FlashDialog(QDialog):
         if operation == "write":
             prov = self.selected_provider()
             caps = provider_capabilities(prov) if prov is not None else None
-            is_hitachi_protected = bool(
-                caps is not None and caps.protected_prefix_bytes == 0x8200
+            prot_prefix = max(0, int(caps.protected_prefix_bytes)) if caps is not None else 0
+            prot_label = (caps.protected_region_label or "").strip() if caps is not None else ""
+            cal_range = caps.cal_region_range if caps is not None else None
+            full_label = (
+                f"Full flash (0x{prot_prefix:X}..end)"
+                if prot_prefix > 0
+                else "Full flash"
             )
-            full_label = "Full flash (0x8200..end)" if is_hitachi_protected else "Full flash"
             ref = self._best_reference_for_target()
             if ref is not None and caps is not None and caps.supports_block_write:
                 cmp = compare_rom_images(ref, payload, block_size=caps.block_size or 0x1000)
-                if cmp.identical:
+                if cal_range is not None and len(cal_range) == 2 and cal_range[1] > cal_range[0]:
+                    cal_start, cal_end = int(cal_range[0]), int(cal_range[1])
+                    cal_str = f"0x{cal_start:X}..0x{cal_end - 1:X}"
+                    if cmp.identical:
+                        write_mode_options = [
+                            (full_label, "full"),
+                            (f"Calibrations only ({cal_str})", "block_ref"),
+                        ]
+                        write_mode_note = "Image is byte-identical to baseline ROM."
+                    else:
+                        outside_cal = any(
+                            r.offset < cal_start or (r.offset + r.length) > cal_end
+                            for r in cmp.diff_regions
+                        )
+                        if not outside_cal and not self._last_rom_id_warning:
+                            write_mode_options = [
+                                (f"Calibrations only ({cal_str}, fast)", "block_ref"),
+                                (full_label, "full"),
+                            ]
+                            write_mode_note = (
+                                f"{cmp.differing_bytes} B changed in calibration area ({cal_str})."
+                            )
+                        else:
+                            write_mode_options = [
+                                (full_label, "full"),
+                            ]
+                            write_mode_note = (
+                                f"{cmp.differing_bytes} B changed outside calibration area "
+                                f"({cal_str}); full flash required."
+                            )
+                elif cmp.identical:
                     write_mode_options = [
                         (full_label, "full"),
-                        (
-                            "Calibrations only (0x8200..0x1FFFF)"
-                            if is_hitachi_protected
-                            else "Changed blocks only",
-                            "block_ref",
-                        ),
+                        ("Changed blocks only", "block_ref"),
                     ]
                     write_mode_note = "Image is byte-identical to baseline ROM."
-                elif is_hitachi_protected:
-                    code_changed = any(
-                        (r.offset + r.length) > _HITACHI_CAL_END for r in cmp.diff_regions
-                    )
-                    if not code_changed and not self._last_rom_id_warning:
-                        write_mode_options = [
-                            ("Calibrations only (0x8200..0x1FFFF, fast)", "block_ref"),
-                            (full_label, "full"),
-                        ]
-                        write_mode_note = (
-                            f"{cmp.differing_bytes} B changed in calibration area (0x8200..0x1FFFF)."
-                        )
-                    else:
-                        write_mode_options = [
-                            (full_label, "full"),
-                        ]
-                        write_mode_note = (
-                            f"{cmp.differing_bytes} B changed, including code >= 0x20000 "
-                            "(full flash required)."
-                        )
                 else:
                     write_mode_options = [
                         (f"Changed blocks only ({len(cmp.differing_blocks)} block(s))", "block_ref"),
@@ -2006,12 +2037,17 @@ class FlashDialog(QDialog):
                 write_mode_options = [
                     (full_label, "full"),
                 ]
-                write_mode_note = (
-                    "Writes full flash (0x8200..end). Open via ROM Editor or Read ROM first "
-                    "to enable fast calibration-only diff write."
-                    if is_hitachi_protected
-                    else "Writes full flash image."
-                )
+                if prot_prefix > 0:
+                    prot_note = f" ({prot_label} protected)" if prot_label else ""
+                    if cal_range is not None:
+                        write_mode_note = (
+                            f"Writes full flash (0x{prot_prefix:X}..end{prot_note}). "
+                            "Open via ROM Editor or Read ROM first to enable fast calibration-only diff write."
+                        )
+                    else:
+                        write_mode_note = f"Writes full flash (0x{prot_prefix:X}..end{prot_note})."
+                else:
+                    write_mode_note = "Writes full flash image."
 
         return FlashConfirmDialog(
             operation=operation,
@@ -2505,6 +2541,8 @@ class FlashDialog(QDialog):
             stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
             default_backup_path = base_dir / f"{prefix}_eeprom_backup_{stamp}.bin"
 
+        prov = self.selected_provider()
+        caps = provider_capabilities(prov) if prov is not None else None
         return EepromWriteConfirmDialog(
             ecu_summary=ecu_summary,
             image_label=eff_label,
@@ -2514,6 +2552,9 @@ class FlashDialog(QDialog):
             default_backup_path=default_backup_path,
             vbat=self._last_voltage,
             warnings=warnings,
+            expected_eeprom_size=int(caps.eeprom_size) if caps is not None else 0,
+            eeprom_description=(caps.eeprom_description if caps is not None else ""),
+            supports_reboot=bool(caps.supports_reboot) if caps is not None else True,
             parent=self,
         )
 
@@ -2560,7 +2601,7 @@ class FlashDialog(QDialog):
                         except RuntimeError:
                             pass
 
-        th = threading.Thread(target=_runner, name=f"vq-flash-id-{seq}", daemon=True)
+        th = threading.Thread(target=_runner, name=f"nulz-flash-id-{seq}", daemon=True)
         self._worker_thread = th
         th.start()
         return True
@@ -2622,11 +2663,14 @@ class FlashDialog(QDialog):
                     kwargs["cancel_check"] = cancel_evt.is_set
                 data = bytes(read_eeprom_fn(conn, **kwargs))
                 save_atomic_backup(data, out_path, overwrite=True)
-            except FlashCancelledError as exc:
+            except FlashAbortedError as exc:
                 err_msg = f"ABORTED: {exc}"
                 data = None
             except Exception as exc:
-                err_msg = str(exc)
+                if cancel_evt.is_set() or type(exc).__name__.endswith("CancelledError"):
+                    err_msg = f"ABORTED: {exc}"
+                else:
+                    err_msg = str(exc)
                 data = None
             finally:
                 self._close_connection(conn, owns)
@@ -2639,7 +2683,7 @@ class FlashDialog(QDialog):
                         except RuntimeError:
                             pass
 
-        th = threading.Thread(target=_runner, name=f"vq-flash-eep-{seq}", daemon=True)
+        th = threading.Thread(target=_runner, name=f"nulz-flash-eep-{seq}", daemon=True)
         self._worker_thread = th
         th.start()
         return True
@@ -2674,8 +2718,18 @@ class FlashDialog(QDialog):
             self._append_log(msg)
             return False
         payload = bytes(image)
-        if len(payload) != EEP_TOTAL_SIZE:
-            msg = f"WRITE EEPROM blocked: image must be {EEP_TOTAL_SIZE} bytes, got {len(payload)}."
+        caps = provider_capabilities(prov)
+        expected_eep_size = max(0, int(caps.eeprom_size))
+        if not payload:
+            msg = "WRITE EEPROM blocked: image is empty."
+            self._last_start_error = msg
+            self._append_log(msg)
+            return False
+        if expected_eep_size > 0 and len(payload) != expected_eep_size:
+            msg = (
+                f"WRITE EEPROM blocked: image must be {expected_eep_size} bytes "
+                f"({_format_size(expected_eep_size)}), got {len(payload)}."
+            )
             self._last_start_error = msg
             self._append_log(msg)
             return False
@@ -2747,12 +2801,15 @@ class FlashDialog(QDialog):
                 result = res if isinstance(res, FlashResult) else FlashResult(ok=bool(res), detail=str(res))
                 if not result.ok and cancel_evt.is_set():
                     err_msg = f"ABORTED: {result.detail}"
-            except FlashCancelledError as exc:
+            except FlashAbortedError as exc:
                 err_msg = f"ABORTED: {exc}"
                 result = FlashResult(ok=False, detail=str(exc))
             except Exception as exc:
-                err_msg = str(exc)
-                result = FlashResult(ok=False, detail=err_msg)
+                if cancel_evt.is_set() or type(exc).__name__.endswith("CancelledError"):
+                    err_msg = f"ABORTED: {exc}"
+                else:
+                    err_msg = str(exc)
+                result = FlashResult(ok=False, detail=str(exc))
             finally:
                 self._close_connection(conn, owns)
                 self._emit_safe(self._signals.eeprom_write_finished, seq, result, err_msg)
@@ -2764,7 +2821,7 @@ class FlashDialog(QDialog):
                         except RuntimeError:
                             pass
 
-        th = threading.Thread(target=_runner, name=f"vq-flash-eep-wr-{seq}", daemon=True)
+        th = threading.Thread(target=_runner, name=f"nulz-flash-eep-wr-{seq}", daemon=True)
         self._worker_thread = th
         th.start()
         return True
@@ -2841,7 +2898,7 @@ class FlashDialog(QDialog):
                         except RuntimeError:
                             pass
 
-        th = threading.Thread(target=_runner, name=f"vq-flash-reboot-{seq}", daemon=True)
+        th = threading.Thread(target=_runner, name=f"nulz-flash-reboot-{seq}", daemon=True)
         self._worker_thread = th
         th.start()
         return True
@@ -2885,9 +2942,17 @@ class FlashDialog(QDialog):
         self.start_read(output_path=out_path)
 
     def _on_read_eeprom_clicked(self) -> None:
-        if self.selected_provider() is None:
+        prov = self.selected_provider()
+        if prov is None:
             self._append_log("EEPROM read aborted: no flasher provider selected.")
             return
+        caps = provider_capabilities(prov)
+        eep_size = max(0, int(caps.eeprom_size))
+        title = (
+            f"Save {_format_size(eep_size)} Serial EEPROM Dump"
+            if eep_size > 0
+            else "Save Serial EEPROM Dump"
+        )
         start_dir = self._get_dir("rom") if self._get_dir is not None else ""
         default_name = (
             f"{self._last_identity.display_id}_eeprom.bin"
@@ -2897,7 +2962,7 @@ class FlashDialog(QDialog):
         initial = str(Path(start_dir) / default_name) if start_dir else default_name
         chosen, _ = QFileDialog.getSaveFileName(
             self,
-            "Save 4 KB Serial EEPROM Dump",
+            title,
             initial,
             "EEPROM Images (*.bin);;All files (*)",
         )
@@ -2910,13 +2975,21 @@ class FlashDialog(QDialog):
         self.start_read_eeprom(out_path)
 
     def _on_write_eeprom_clicked(self) -> None:
-        if self.selected_provider() is None:
+        prov = self.selected_provider()
+        if prov is None:
             self._append_log("EEPROM write aborted: no flasher provider selected.")
             return
+        caps = provider_capabilities(prov)
+        eep_size = max(0, int(caps.eeprom_size))
+        title = (
+            f"Select {_format_size(eep_size)} Serial EEPROM Image to Write"
+            if eep_size > 0
+            else "Select Serial EEPROM Image to Write"
+        )
         start_dir = self._get_dir("rom") if self._get_dir is not None else ""
         chosen, _ = QFileDialog.getOpenFileName(
             self,
-            "Select 4 KB Serial EEPROM Image to Write",
+            title,
             start_dir,
             "EEPROM Images (*.bin);;All files (*)",
         )
@@ -2931,13 +3004,14 @@ class FlashDialog(QDialog):
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "EEPROM Read Error", f"Failed to read {in_path}:\n{exc}")
             return
-        if len(data) != EEP_TOTAL_SIZE:
-            QMessageBox.warning(
-                self,
-                "Invalid EEPROM Image",
-                f"Serial EEPROM image must be exactly {EEP_TOTAL_SIZE} bytes (4.0 KB), "
-                f"got {len(data)} bytes:\n{in_path}",
+        if not data or (eep_size > 0 and len(data) != eep_size):
+            detail = (
+                f"Serial EEPROM image must be exactly {eep_size} bytes ({_format_size(eep_size)}), "
+                f"got {len(data)} bytes:\n{in_path}"
+                if eep_size > 0
+                else f"Serial EEPROM image is empty:\n{in_path}"
             )
+            QMessageBox.warning(self, "Invalid EEPROM Image", detail)
             return
         ident = self._last_identity
         prefix = ident.display_id if ident is not None and ident.display_id else in_path.stem

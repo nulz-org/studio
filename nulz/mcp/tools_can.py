@@ -5,68 +5,25 @@ from __future__ import annotations
 import time
 from typing import Any, Sequence
 
-from tools.can_dashboard.controller_pages import _catalog_entry_to_slot
-from tools.can_dashboard.controller_types import CONTROL_QUEUE_SIZE
-from tools.can_dashboard.mcp.bridge import (
-    CanTxApprovalDecision,
+from nulz.controller_types import CONTROL_QUEUE_SIZE
+from nulz.mcp.bridge import (
     CanTxConfirmationRequest,
     CanTxFrameSpec,
     WorkbenchBridge,
     detect_dangerous_sids,
 )
-from tools.can_dashboard.mcp.errors import McpToolError
-from tools.can_dashboard.mcp.protocol import ToolRegistry, ToolSpec
-from tools.can_dashboard.raw_bus import RawCanFrame, parse_hex_bytes
-from tools.can_dashboard.sources import CALIBRATION_REQUEST, CALIBRATION_REQUEST_ID
-from tools.can_dashboard.transport.isotp import (
+from nulz.mcp.errors import McpToolError
+from nulz.mcp.protocol import ToolRegistry, ToolSpec
+from nulz.raw_bus import RawCanFrame, parse_hex_bytes
+from nulz.transport.isotp import (
     IsoTpReceiver,
     encode_flow_control,
 )
-from tools.logs import can_telemetry_schema
 
 MAX_TX_BATCH = 64
 MAX_EXPECT_TIMEOUT_MS = 10_000
 MAX_EXPECT_FRAMES = 256
 ISOTP_FLOW_CONTROL = encode_flow_control()
-
-
-def _resolve_mcp_watch_args(
-    ctrl,
-    args: dict[str, Any],
-) -> tuple[tuple[can_telemetry_schema.WatchSlotSpec, ...], int]:
-    preset = args.get("preset")
-    parameters = args.get("parameters")
-    divider_raw = args.get("divider")
-    if preset:
-        try:
-            slots, default_div = ctrl.resolve_watch_preset(str(preset))
-        except ValueError as error:
-            raise McpToolError(str(error)) from error
-        divider = default_div if divider_raw is None else int(divider_raw)
-        return slots, divider
-    if not isinstance(parameters, list) or not parameters:
-        raise McpToolError(
-            "set_dynamic_watch requires either 'preset' or a non-empty 'parameters' list."
-        )
-    by_name = {
-        str(row["name"]): row
-        for row in ctrl.watch_catalog_parameters()
-        if isinstance(row, dict) and "name" in row
-    }
-    slots = []
-    missing = []
-    for name in parameters:
-        entry = by_name.get(str(name))
-        if entry is None:
-            missing.append(str(name))
-        else:
-            slots.append(_catalog_entry_to_slot(entry))
-    if missing:
-        raise McpToolError(
-            f"Unknown Dynamic Watch catalog parameters: {', '.join(missing)}"
-        )
-    divider = 1 if divider_raw is None else int(divider_raw)
-    return tuple(slots), divider
 
 
 def parse_can_id(value: Any, *, extended: bool = False) -> int:
@@ -572,18 +529,41 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
         if action not in {
             "connect",
             "disconnect",
-            "discover_adapters",
-            "stream_start",
-            "stream_stop",
-            "autostart_on",
-            "autostart_off",
-            "set_dynamic_watch",
-            "clear_dynamic_watch",
+            "status",
+            "reconnect",
         }:
             raise McpToolError(f"Unsupported CAN connection action: {action!r}")
 
-        if action == "discover_adapters":
-            return _discover_adapters_payload()
+        if action == "status":
+            def _status() -> dict[str, Any]:
+                ctrl = bridge.controller()
+                mode = "idle"
+                if ctrl.player is not None:
+                    mode = "replay"
+                elif ctrl.demo_source:
+                    mode = "demo"
+                elif ctrl.source_is_active():
+                    mode = "live"
+                model_can_id = getattr(ctrl.model, "can_id", None)
+                return {
+                    "action": "status",
+                    "connected": bool(ctrl.source_is_active()),
+                    "mode": mode,
+                    "provider": getattr(ctrl, "transport_provider", None),
+                    "interface": getattr(ctrl, "transport_interface", None),
+                    "channel": getattr(ctrl, "pcan_channel", "") or None,
+                    "bitrate": int(ctrl.bitrate),
+                    "can_id": f"0x{int(model_can_id):03X}" if model_can_id is not None else None,
+                    "listen_only": bool(getattr(ctrl, "pcan_listen_only", not ctrl.control_active)),
+                    "control_active": bool(ctrl.control_active),
+                    "source_state": ctrl.source_state,
+                    "source_detail": ctrl.source_detail,
+                    "granted_tx_ids": [
+                        f"0x{cid:X}" for cid in bridge.can_tx_gate().granted_tx_ids()
+                    ],
+                }
+
+            return bridge.invoke(_status)
 
         if action == "disconnect":
             def _disconnect() -> dict[str, Any]:
@@ -600,248 +580,152 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
 
             return bridge.invoke(_disconnect)
 
-        if action == "connect":
-            raw_provider = str(args.get("provider", "python-can")).strip().lower() or "python-can"
-            raw_interface = str(args.get("interface", "")).strip().lower()
-            raw_channel = str(args.get("channel", "")).strip()
-            listen_only = bool(args.get("listen_only", True))
-            raw_bitrate = args.get("bitrate")
-            bitrate_val = int(raw_bitrate) if raw_bitrate is not None else None
-            if bitrate_val is not None and not (1_200 <= bitrate_val <= 8_000_000):
-                raise McpToolError(f"bitrate out of range (1200..8000000): {bitrate_val}")
+        # connect / reconnect
+        is_reconnect = action == "reconnect"
+        raw_bitrate = args.get("bitrate")
+        bitrate_val = int(raw_bitrate) if raw_bitrate is not None else None
+        if bitrate_val is not None and not (1_200 <= bitrate_val <= 8_000_000):
+            raise McpToolError(f"bitrate out of range (1200..8000000): {bitrate_val}")
 
-            def _validate_connect() -> tuple[str, str, str, bool, int, int]:
-                if bridge.is_flashing_active():
-                    raise McpToolError("Blocked while ECU flashing is active.")
-                ctrl = bridge.controller()
-                ok_tr, err_tr, norm_prov, norm_iface = ctrl.validate_live_can_transport(
-                    raw_provider, raw_interface
-                )
-                if not ok_tr:
-                    raise McpToolError(err_tr)
-                prov = ctrl.transport_registry.get(norm_prov)
-                hw_listen_only = prov.supports_hardware_listen_only(norm_iface)
-                ch = raw_channel
-                if not ch:
-                    if norm_prov == "python-can":
-                        default_ch_map = {
-                            "pcan": "PCAN_USBBUS1",
-                            "socketcan": "can0",
-                            "virtual": "vcan0",
-                            "gs_usb": "0",
-                            "kvaser": "0",
-                            "vector": "0",
-                        }
-                        ch = default_ch_map.get(norm_iface, "")
-                    if not ch:
-                        raise McpToolError(
-                            f"connect requires a non-empty 'channel' for {norm_prov}/{norm_iface}"
-                        )
-                can_id_val = args.get("can_id")
-                cid = (
-                    int(ctrl.model.can_id)
-                    if can_id_val is None
-                    else parse_can_id(can_id_val, extended=False)
-                )
-                if not (1 <= cid <= can_telemetry_schema.MAX_BASE_CAN_ID):
-                    raise McpToolError(
-                        f"can_id must be in 0x001..0x{can_telemetry_schema.MAX_BASE_CAN_ID:03X}, got 0x{cid:X}"
-                    )
-                cur_br = bitrate_val or int(ctrl.bitrate)
-                return norm_prov, norm_iface, ch, hw_listen_only, cid, cur_br
-
-            provider_id, interface, channel, hw_listen_only, can_id, eff_bitrate = (
-                bridge.invoke(_validate_connect)
-            )
-            # Require explicit operator confirmation whenever active bus ACK is
-            # enabled OR the chosen adapter lacks hardware listen-only support.
-            requires_ack_confirmation = (not listen_only) or (not hw_listen_only)
-            if requires_ack_confirmation:
-                rationale = _require_rationale(args)
-                req = CanTxConfirmationRequest(
-                    kind="control_connection",
-                    action="connect_ack",
-                    rationale=rationale,
-                    interface=f"{provider_id}:{interface}:{channel}",
-                    bitrate=eff_bitrate,
-                    ack_mode=True,
-                    allow_session_grant=False,
-                )
-                approved, detail, _used = _confirm_tx(bridge, req)
-                if not approved:
-                    return {
-                        "action": "connect",
-                        "approved": False,
-                        "connected": False,
-                        "hardware_listen_only": hw_listen_only,
-                        "reason": detail,
-                    }
-
-            # Always revoke prior session TX grants when opening/switching a CAN transport
-            # so approvals granted on e.g. virtual:vcan0 cannot carry over to a live vehicle bus.
-            revoked = bridge.can_tx_gate().revoke_session_grants()
-
-            def _connect() -> dict[str, Any]:
-                if bridge.is_flashing_active():
-                    raise McpToolError("Blocked while ECU flashing is active.")
-                ctrl = bridge.controller()
-                ok = ctrl.start_pcan(
-                    channel,
-                    can_id,
-                    listen_only=listen_only,
-                    provider_id=provider_id,
-                    interface=interface,
-                    bitrate=bitrate_val,
-                )
-                if ok:
-                    bridge.sync_source_mode(
-                        channel=channel,
-                        can_id=can_id,
-                        ack=not listen_only,
-                        demo=False,
-                        provider_id=provider_id,
-                        interface=interface,
-                        bitrate=int(ctrl.bitrate),
-                    )
-                return {
-                    "action": "connect",
-                    "approved": True,
-                    "ok": ok,
-                    "provider": provider_id,
-                    "interface": interface,
-                    "channel": channel,
-                    "bitrate": int(ctrl.bitrate),
-                    "can_id": f"0x{can_id:03X}",
-                    "listen_only": listen_only,
-                    "hardware_listen_only": hw_listen_only,
-                    "revoked_tx_grants": [f"0x{cid:X}" for cid in revoked],
-                    "source_state": ctrl.source_state,
-                    "source_detail": ctrl.source_detail,
-                }
-
-            return bridge.invoke(_connect)
-
-        # All remaining actions transmit frames onto the CAN bus and require confirmation.
-        rationale = _require_rationale(args)
-
-        def _prepare_control() -> tuple[str, int, bool, tuple[CanTxFrameSpec, ...], int]:
+        def _validate_connect() -> tuple[str, str, str, bool, bool, int | None, int]:
             if bridge.is_flashing_active():
                 raise McpToolError("Blocked while ECU flashing is active.")
             ctrl = bridge.controller()
-            if not ctrl.control_ready():
-                raise McpToolError(ctrl.control_status)
-            if ctrl.demo_source:
-                interface = "DEMO"
+            if is_reconnect:
+                raw_provider = (
+                    str(args.get("provider", "")).strip().lower()
+                    or str(getattr(ctrl, "transport_provider", "python-can") or "python-can").strip().lower()
+                )
+                raw_interface = (
+                    str(args.get("interface", "")).strip().lower()
+                    or str(getattr(ctrl, "transport_interface", "") or "").strip().lower()
+                )
+                raw_channel = (
+                    str(args.get("channel", "")).strip()
+                    or str(getattr(ctrl, "pcan_channel", "") or "").strip()
+                )
+                if "listen_only" in args and args["listen_only"] is not None:
+                    eff_listen_only = bool(args["listen_only"])
+                else:
+                    eff_listen_only = bool(getattr(ctrl, "pcan_listen_only", not ctrl.control_active))
             else:
-                prov = getattr(ctrl, "transport_provider", "python-can") or "python-can"
-                iface = getattr(ctrl, "transport_interface", "pcan") or "pcan"
-                ch = ctrl.pcan_channel or "PCAN"
-                interface = f"{prov}:{iface}:{ch}"
-            bitrate = int(ctrl.bitrate)
-            preview: list[CanTxFrameSpec] = []
-            if action in {"stream_start", "stream_stop", "autostart_on", "autostart_off"}:
-                cmd_map = {
-                    "stream_start": "start",
-                    "stream_stop": "stop",
-                    "autostart_on": "autostart_on",
-                    "autostart_off": "autostart_off",
-                }
-                cid, payload = can_telemetry_schema.control_frame(
-                    ctrl.model.decoder.schema,
-                    ctrl.model.can_id,
-                    cmd_map[action],
-                )
-                preview.append(CanTxFrameSpec(can_id=cid, data=bytes(payload)))
-            elif action == "clear_dynamic_watch":
-                cid, payload = can_telemetry_schema.control_frame(
-                    ctrl.model.decoder.schema,
-                    ctrl.model.can_id,
-                    "watch_clear",
-                )
-                preview.append(CanTxFrameSpec(can_id=cid, data=bytes(payload)))
-            elif action == "set_dynamic_watch":
-                slots, divider = _resolve_mcp_watch_args(ctrl, args)
-                groups = can_telemetry_schema.pack_watch_slots(slots)
-                preview_gen = (int(ctrl.model.watch_active_generation or 0) % 63) + 1
-                cid, frames = can_telemetry_schema.watch_commands(
-                    ctrl.model.can_id,
-                    preview_gen,
-                    groups,
-                    divider=divider,
-                )
-                for _cmd, payload in frames:
-                    preview.append(CanTxFrameSpec(can_id=cid, data=bytes(payload)))
-            return (
-                interface,
-                bitrate,
-                bool(ctrl.control_active),
-                tuple(preview),
-                int(ctrl.generation),
+                raw_provider = str(args.get("provider", "python-can")).strip().lower() or "python-can"
+                raw_interface = str(args.get("interface", "")).strip().lower()
+                raw_channel = str(args.get("channel", "")).strip()
+                eff_listen_only = bool(args.get("listen_only", True))
+
+            ok_tr, err_tr, norm_prov, norm_iface = ctrl.validate_live_can_transport(
+                raw_provider, raw_interface
             )
+            if not ok_tr:
+                raise McpToolError(err_tr)
+            prov = ctrl.transport_registry.get(norm_prov)
+            hw_listen_only = prov.supports_hardware_listen_only(norm_iface)
+            ch = raw_channel
+            if not ch:
+                if norm_prov == "python-can":
+                    default_ch_map = {
+                        "pcan": "PCAN_USBBUS1",
+                        "socketcan": "can0",
+                        "virtual": "vcan0",
+                        "gs_usb": "0",
+                        "kvaser": "0",
+                        "vector": "0",
+                    }
+                    ch = default_ch_map.get(norm_iface, "")
+                if not ch:
+                    raise McpToolError(
+                        f"{action} requires a non-empty 'channel' for {norm_prov}/{norm_iface}"
+                    )
+            can_id_val = args.get("can_id")
+            cid: int | None
+            if can_id_val is None:
+                raw_cid = getattr(ctrl.model, "can_id", None)
+                cid = int(raw_cid) if raw_cid is not None else None
+            else:
+                cid = parse_can_id(can_id_val, extended=False)
+                if not (0 <= cid <= 0x7FF):
+                    raise McpToolError(f"can_id must be in 0x000..0x7FF, got 0x{cid:X}")
+            cur_br = bitrate_val or int(ctrl.bitrate)
+            return norm_prov, norm_iface, ch, eff_listen_only, hw_listen_only, cid, cur_br
 
-        interface, bitrate, ack_mode, preview_frames, gen_pre = bridge.invoke(
-            _prepare_control
+        provider_id, interface, channel, listen_only, hw_listen_only, can_id, eff_bitrate = (
+            bridge.invoke(_validate_connect)
         )
-        req = CanTxConfirmationRequest(
-            kind="control_connection",
-            action=action,
-            rationale=rationale,
-            interface=interface,
-            bitrate=bitrate,
-            ack_mode=ack_mode,
-            frames=preview_frames,
-            tx_ids=tuple(sorted({f.can_id for f in preview_frames})),
-            dangerous_sids=detect_dangerous_sids(preview_frames),
-            allow_session_grant=False,
-            source_generation=gen_pre,
-        )
-        approved, detail, _used = _confirm_tx(bridge, req)
-        if not approved:
-            return {
-                "action": action,
-                "approved": False,
-                "ok": False,
-                "reason": detail,
-            }
-
-        def _execute() -> dict[str, Any]:
-            if bridge.is_flashing_active():
-                raise McpToolError("Blocked while ECU flashing is active.")
-            ctrl = bridge.controller()
-            if int(ctrl.generation) != gen_pre or not ctrl.control_ready():
+        # Require explicit operator confirmation whenever active bus ACK is
+        # enabled OR the chosen adapter lacks hardware listen-only support.
+        requires_ack_confirmation = (not listen_only) or (not hw_listen_only)
+        if requires_ack_confirmation:
+            rationale = _require_rationale(args)
+            req = CanTxConfirmationRequest(
+                kind="control_connection",
+                action="reconnect_ack" if is_reconnect else "connect_ack",
+                rationale=rationale,
+                interface=f"{provider_id}:{interface}:{channel}",
+                bitrate=eff_bitrate,
+                ack_mode=True,
+                allow_session_grant=False,
+            )
+            approved, detail, _used = _confirm_tx(bridge, req)
+            if not approved:
                 return {
                     "action": action,
                     "approved": False,
-                    "ok": False,
-                    "reason": "CAN connection changed while awaiting operator confirmation; command cancelled.",
+                    "connected": False,
+                    "hardware_listen_only": hw_listen_only,
+                    "reason": detail,
                 }
-            if action == "stream_start":
-                ok = ctrl.send_stream_command("start")
-            elif action == "stream_stop":
-                ok = ctrl.send_stream_command("stop")
-            elif action == "autostart_on":
-                ok = ctrl.send_stream_command("autostart_on")
-            elif action == "autostart_off":
-                ok = ctrl.send_stream_command("autostart_off")
-            elif action == "clear_dynamic_watch":
-                ok = ctrl.clear_watch()
-            else:
-                slots, divider = _resolve_mcp_watch_args(ctrl, args)
-                ok = ctrl.send_watch_slots(slots, divider=divider)
+
+        # Always revoke prior session TX grants when opening/switching a CAN transport
+        # so approvals granted on e.g. virtual:vcan0 cannot carry over to a live vehicle bus.
+        revoked = bridge.can_tx_gate().revoke_session_grants()
+
+        def _connect() -> dict[str, Any]:
+            if bridge.is_flashing_active():
+                raise McpToolError("Blocked while ECU flashing is active.")
+            ctrl = bridge.controller()
+            if is_reconnect:
+                ctrl.stop_source()
+            ok = ctrl.start_pcan(
+                channel,
+                listen_only=listen_only,
+                provider_id=provider_id,
+                interface=interface,
+                bitrate=bitrate_val,
+            )
+            if ok:
+                bridge.sync_source_mode(
+                    channel=channel,
+                    can_id=can_id,
+                    ack=not listen_only,
+                    demo=False,
+                    provider_id=provider_id,
+                    interface=interface,
+                    bitrate=int(ctrl.bitrate),
+                )
             return {
                 "action": action,
                 "approved": True,
-                "ok": bool(ok),
-                "control_status": ctrl.control_status,
+                "ok": ok,
+                "provider": provider_id,
+                "interface": interface,
+                "channel": channel,
+                "bitrate": int(ctrl.bitrate),
+                "can_id": f"0x{can_id:03X}" if can_id is not None else None,
+                "listen_only": listen_only,
+                "hardware_listen_only": hw_listen_only,
+                "revoked_tx_grants": [f"0x{cid:X}" for cid in revoked],
+                "source_state": ctrl.source_state,
+                "source_detail": ctrl.source_detail,
             }
 
-        return bridge.invoke(_execute)
+        return bridge.invoke(_connect)
 
     registry.register(
         ToolSpec(
             name="send_can_frames",
             description=(
-                "Transmit 1..64 validated Classic CAN frames on an active/ACK PCAN connection "
+                "Transmit 1..64 validated Classic CAN frames on an active/ACK CAN connection "
                 "after explicit operator confirmation, optionally capturing RX responses and "
                 "reassembling ISO-TP multi-frame replies."
             ),
@@ -907,9 +791,9 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
         ToolSpec(
             name="control_can_connection",
             description=(
-                "Connect/disconnect PCAN or send v3 telemetry stream/Dynamic Watch control commands. "
-                "Passive listen-only connect and disconnect run directly; ACK connect and "
-                "all CAN TX commands require explicit operator confirmation."
+                "Connect, disconnect, reconnect, or inspect status of a live CAN bus adapter. "
+                "Passive listen-only connect, status, and disconnect run directly; active ACK "
+                "connect/reconnect requires explicit operator confirmation."
             ),
             input_schema={
                 "type": "object",
@@ -920,13 +804,8 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                         "enum": [
                             "connect",
                             "disconnect",
-                            "discover_adapters",
-                            "stream_start",
-                            "stream_stop",
-                            "autostart_on",
-                            "autostart_off",
-                            "set_dynamic_watch",
-                            "clear_dynamic_watch",
+                            "status",
+                            "reconnect",
                         ],
                     },
                     "provider": {"type": "string"},
@@ -935,9 +814,6 @@ def register_can_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> None:
                     "bitrate": {"type": "integer", "minimum": 1200, "maximum": 8000000},
                     "can_id": {"type": ["integer", "string"]},
                     "listen_only": {"type": "boolean"},
-                    "preset": {"type": "string"},
-                    "parameters": {"type": "array", "items": {"type": "string"}},
-                    "divider": {"type": "integer", "enum": [1, 2, 4, 8]},
                     "rationale": {"type": "string"},
                 },
             },

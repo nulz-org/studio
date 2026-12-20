@@ -5,7 +5,7 @@ from __future__ import annotations
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtWidgets import QApplication, QFrame, QLabel, QVBoxLayout, QWidget
 
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
+from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
 
 _ACTIVE_POPOVER: HelpPopover | None = None
 _ACTIVE_ANCHOR_ID: int | None = None

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 import time
 from typing import Any, Callable, Sequence
 
-from tools.can_dashboard.protocols.base import (
+from nulz.protocols.base import (
     DtcEntry,
     EcuInfo,
     IsoTpRequestClient,
@@ -27,8 +27,8 @@ from tools.can_dashboard.protocols.base import (
     ProtocolSession,
     decode_j2012_dtc,
 )
-from tools.can_dashboard.transport.base import TransportConnection
-from tools.can_dashboard.transport.isotp import IsoTpTimeoutError
+from nulz.transport.base import TransportConnection
+from nulz.transport.isotp import IsoTpTimeoutError
 
 OBD2_FUNCTIONAL_TX_ID = 0x7DF
 OBD2_PHYSICAL_TX_ID = 0x7E0

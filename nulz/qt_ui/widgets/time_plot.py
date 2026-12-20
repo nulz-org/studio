@@ -12,15 +12,15 @@ from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QMouseEvent, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
-from tools.can_dashboard.channels import parse_numeric
-from tools.can_dashboard.events import (
+from nulz.channels import parse_numeric
+from nulz.events import (
     EventRecord,
     SeriesWindow,
     decimate_minmax_anchored,
 )
-from tools.can_dashboard.qt_ui.card_base import display_threshold_value
-from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
-from tools.can_dashboard.qt_ui.theme import (
+from nulz.qt_ui.card_base import display_threshold_value
+from nulz.qt_ui.grid import WidgetCardBase, WidgetRenderContext
+from nulz.qt_ui.theme import (
     DARK_THEME,
     MONO_FONT_FAMILIES,
     ThemeTokens,
@@ -28,7 +28,7 @@ from tools.can_dashboard.qt_ui.theme import (
     format_axis_value as _fmt_axis_val,
     scaled_px,
 )
-from tools.can_dashboard.workspace import (
+from nulz.workspace import (
     WidgetSpec,
     group_ids_by_unit,
     resolve_plot_panes,

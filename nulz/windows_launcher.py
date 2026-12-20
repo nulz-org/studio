@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Windows GUI startup supervisor for pythonw.exe launches.
 
-Runs the dashboard as a child process with stdout and stderr captured to
+Runs nulz as a child process with stdout and stderr captured to
 ``startup.log`` and displays a native Win32 MessageBox on any nonzero exit
 (including missing Qt DLLs, QPA plugin load errors, or import failures) so
 ``pythonw.exe`` never fails silently.
@@ -17,9 +17,9 @@ import subprocess
 import sys
 import tempfile
 
-from tools.can_dashboard import PRODUCT_NAME, PRODUCT_SLUG, __version__
+from nulz import PRODUCT_NAME, PRODUCT_SLUG, __version__
 
-STARTUP_LOG_ENV = "VQ_DASHBOARD_STARTUP_LOG"
+STARTUP_LOG_ENV = "NULZ_STARTUP_LOG"
 DEFAULT_LOG_NAME = "startup.log"
 MB_OK = 0x00000000
 MB_ICONERROR = 0x00000010
@@ -48,8 +48,8 @@ def resolve_startup_log(cwd: Path | None = None) -> Path:
 
 
 def child_command(argv: list[str], *, executable: str | None = None) -> list[str]:
-    """Return the child command line for launching the dashboard app."""
-    return [executable or sys.executable, "-m", "tools.can_dashboard.app", *argv]
+    """Return the child command line for launching nulz."""
+    return [executable or sys.executable, "-m", "nulz.app", *argv]
 
 
 def format_exit_code(returncode: int) -> str:
@@ -115,7 +115,7 @@ def run_supervised(
     runner=subprocess.run,
     dialog=show_error_dialog,
 ) -> int:
-    """Run the dashboard child process and surface any failure visibly."""
+    """Run the nulz child process and surface any failure visibly."""
     log_path = resolve_startup_log(cwd=cwd)
     command = child_command(argv, executable=executable)
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

@@ -15,29 +15,28 @@ import re
 from typing import Any
 import uuid
 
-from tools.can_dashboard import presets as dashboard_presets
-from tools.can_dashboard import settings as dashboard_settings
-from tools.can_dashboard.channels import COLOR_MODES, is_valid_color_spec
-from tools.can_dashboard.controller_types import default_recording_name
-from tools.can_dashboard.excerpt import ExcerptError, save_excerpt
-from tools.can_dashboard.extensions import default_widget_registry
-from tools.can_dashboard.mcp.bridge import (
+from nulz import settings as dashboard_settings
+from nulz.channels import COLOR_MODES, is_valid_color_spec
+from nulz.controller_types import default_recording_name
+from nulz.excerpt import ExcerptError, save_excerpt
+from nulz.extensions import default_widget_registry
+from nulz.mcp.bridge import (
     RomEditConfirmationRequest,
     WorkbenchBridge,
 )
-from tools.can_dashboard.mcp.errors import (
+from nulz.mcp.errors import (
     McpToolError,
     NotFoundError,
     SafetyDeniedError,
     ValidationError,
 )
-from tools.can_dashboard.mcp.protocol import ToolRegistry, ToolSpec
-from tools.can_dashboard.replay import ReplayError, load_timeline
-from tools.can_dashboard.rom import ops as rom_ops
-from tools.can_dashboard.rom.checksums import verify_checksums as verify_rom_checksums
-from tools.can_dashboard.rom.engine import MirrorParityError, RomSession
-from tools.can_dashboard.virtuals import MAX_VIRTUAL_PARAMS, VirtualParam
-from tools.can_dashboard.workspace import (
+from nulz.mcp.protocol import ToolRegistry, ToolSpec
+from nulz.replay import ReplayError, load_timeline
+from nulz.rom import ops as rom_ops
+from nulz.rom.checksums import verify_checksums as verify_rom_checksums
+from nulz.rom.engine import MirrorParityError, RomSession
+from nulz.virtuals import MAX_VIRTUAL_PARAMS, VirtualParam
+from nulz.workspace import (
     GRID_COLS,
     MAX_PRESETS,
     MAX_TABS,
@@ -177,28 +176,27 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 raise ValidationError(f"Invalid replay path: {exc}") from exc
             if not is_file:
                 raise McpToolError(f"Replay file not found: {replay_path}")
-            can_id_val = args.get("can_id")
-
-            def _get_load_params() -> tuple[int, Path | None, Any]:
+            def _get_load_params() -> tuple[Any, Any, Any]:
                 if bridge.is_flashing_active():
                     raise McpToolError("Blocked while ECU flashing is active.")
                 ctrl = bridge.controller()
-                cid = int(ctrl.model.can_id) if can_id_val is None else int(
-                    int(str(can_id_val), 0) if isinstance(can_id_val, str) else can_id_val
-                )
-                return cid, ctrl.schema, ctrl.base_catalog(
-                    include_replay=False,
-                    include_live_sessions=False,
+                return (
+                    ctrl.base_catalog(
+                        include_replay=False,
+                        include_live_sessions=False,
+                    ),
+                    ctrl.plugin_host.can_decoders,
+                    ctrl.plugin_host.event_rules,
                 )
 
-            can_id, schema, base_cat = bridge.invoke(_get_load_params)
+            base_cat, can_decoders, rule_registry = bridge.invoke(_get_load_params)
             # Load timeline off the UI thread so large logs do not block Qt.
             try:
                 timeline = load_timeline(
                     replay_path,
-                    can_id,
-                    schema_path=schema,
                     catalog=base_cat,
+                    can_decoders=can_decoders,
+                    rule_registry=rule_registry,
                 )
             except ReplayError as error:
                 raise McpToolError(str(error)) from error
@@ -209,7 +207,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 ctrl = bridge.controller()
                 ctrl.stop_source()
                 ctrl.stop_all_protocol_sessions()
-                ctrl.new_model(can_id)
+                ctrl.new_model()
                 ctrl.open_replay(timeline)
                 player = ctrl.player
                 if player is not None:
@@ -568,11 +566,11 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 start,
                 stop,
                 ws.virtuals,
-                ctrl.schema,
+                ctrl.catalog,
                 out_dir,
             )
 
-        timeline, start, stop, virtuals, schema, out_dir = bridge.invoke(
+        timeline, start, stop, virtuals, catalog, out_dir = bridge.invoke(
             _snapshot_for_export
         )
         suffix_map = {
@@ -608,7 +606,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                 force=False,
                 origin=start,
                 virtuals=virtuals,
-                schema_path=schema,
+                catalog=catalog,
             )
         except ExcerptError as error:
             raise McpToolError(str(error)) from error
@@ -1431,7 +1429,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     hint + "Specify a new output_path or pass overwrite=True."
                 )
 
-            from tools.can_dashboard.rom.checksums import ChecksumError
+            from nulz.rom.checksums import ChecksumError
 
             is_saving_in_place = src_path is not None and dest == src_path.resolve()
             try:
@@ -2050,7 +2048,7 @@ def register_write_tools(registry: ToolRegistry, bridge: WorkbenchBridge) -> Non
                     default_ws = default_preset.workspace
                     notice = f"Restored {default_preset.name} preset"
                 else:
-                    from tools.can_dashboard.workspace import neutral_default_workspace
+                    from nulz.workspace import neutral_default_workspace
 
                     default_ws = neutral_default_workspace()
                     notice = "Restored default workspace"

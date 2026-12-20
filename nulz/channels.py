@@ -1,10 +1,10 @@
-"""Unified telemetry channel catalog, alert evaluation, and graph coloring.
+"""Universal telemetry channel catalog, alert evaluation, and graph coloring.
 
-All canonical keys originate from the wire schema (fixed, rotating context,
-and dynamic-page fields), stock CAN decoders, drive observers, dynamic-page
-status metrics, and registered virtual (fx) parameters. Display labels, units,
-short aliases, and dynamic-page ownership are resolved deterministically
-without importing any GUI toolkit.
+All canonical keys originate from standard universal telemetry channels,
+active diagnostic protocols (OBD-II, UDS, or OEM plugins), external sensors,
+plugin CAN/DBC decoders, imported logs, and registered virtual (``fx:``)
+parameters. Display labels, units, and short aliases are resolved
+deterministically without importing any GUI toolkit.
 """
 
 from __future__ import annotations
@@ -14,10 +14,8 @@ import math
 import re
 from typing import Any, Iterable, Mapping
 
-from tools.can_dashboard import descriptions
-from tools.can_dashboard import stock
-from tools.can_dashboard import units as dashboard_units
-from tools.logs import can_telemetry
+from nulz import descriptions
+from nulz import units as dashboard_units
 
 
 AUTO_TRACE_PALETTE: tuple[str, ...] = (
@@ -66,88 +64,39 @@ SIGNIFICANT_UNITS: frozenset[str] = frozenset({
     "RPM",
     "rpm",
     "km/h",
+    "mph",
     "%",
     "V",
     "ms",
+    "deg",
     "degBTDC",
     "degCA",
     "degC",
+    "degF",
+    "kPa",
+    "psi",
+    "bar",
     "g/s",
     "s",
     "AFR",
-    "deg",
+    "lambda",
     "ratio",
 })
 
-# Fields whose values are formatted as strings by code in model.py even when
-# their wire scale has no explicit enumeration/bits metadata.
-_CODE_STRING_FIELDS: frozenset[str] = frozenset({
-    "fuel_inhibit_mask",
-    "knock_channel_mask_latched",
-    "knock_surface_state",
-    "watch_state",
-    "cmd_status",
-})
-
 EXPLICIT_ALIASES: dict[str, str] = {
-    "rpm": "rpm",
-    "stock_rpm": "can_rpm",
+    "engine_rpm": "rpm",
     "vehicle_speed_kmh": "vss",
-    "vehicle_speed_284_kmh": "vss284",
-    "maf_b1": "mafb1",
-    "maf_b2": "mafb2",
-    "maf_total": "maf_total",
-    "normalized_load": "eng_load",
-    "final_timing": "ign",
-    "apc_command": "apc",
-    "injection_average_ms": "inj",
-    "injection_0": "inj0",
-    "injection_1": "inj1",
-    "coolant": "ect",
-    "coolant_551_c": "ect551",
-    "app_180_pct": "app",
-    "iat": "iat",
-    "oil_temperature_did_source": "oil_t",
-    "battery_voltage": "vbat",
-    "bfs": "bfs",
-    "measured_afr_b1": "afr1",
-    "measured_afr_b2": "afr2",
-    "af_state_factor": "af_state",
-    "target_afr": "tgt_afr",
-    "lambda_error_b1_pct": "lam_err1",
-    "lambda_error_b2_pct": "lam_err2",
-    "total_fuel_trim_b1_pct": "trim1",
-    "total_fuel_trim_b2_pct": "trim2",
-    "idc_b1_pct": "idc1",
-    "idc_b2_pct": "idc2",
-    "stft_b1": "stft1",
-    "stft_b2": "stft2",
-    "ltft_b1": "ltft1",
-    "ltft_b2": "ltft2",
-    "absolute_throttle": "tps",
-    "intake_cvtc_actual_b1": "cvtc_in1",
-    "intake_cvtc_actual_b2": "cvtc_in2",
-    "intake_cvtc_target": "cvtc_in_tgt",
-    "exhaust_cvtc_actual_b1": "cvtc_ex1",
-    "exhaust_cvtc_actual_b2": "cvtc_ex2",
-    "exhaust_cvtc_target": "cvtc_ex_tgt",
-    "intake_cvtc_duty_b1": "cvtc_duty1",
-    "intake_cvtc_duty_b2": "cvtc_duty2",
-    "knock_timing_state": "knock_ret",
-    "knock_count_latched": "knock_cnt",
-    "tcm_gear": "gear",
-    "gear": "selector",
-    "selected_map": "map",
-    "throttle_target_channel_0": "thr_tgt1",
-    "lateral_g": "lat_g",
-    "longitudinal_g": "lon_g",
-    "yaw_rate_deg_s": "yaw",
-    "steering_angle_deg": "steer",
-    "rear_wheel_slip_pct": "slip",
-    "wheel_speed_fl_kmh": "ws_fl",
-    "wheel_speed_fr_kmh": "ws_fr",
-    "wheel_speed_rl_kmh": "ws_rl",
-    "wheel_speed_rr_kmh": "ws_rr",
+    "throttle_pct": "tps",
+    "coolant_temp_c": "ect",
+    "intake_air_temp_c": "iat",
+    "engine_load_pct": "load",
+    "ignition_timing_deg": "ign",
+    "afr": "afr",
+    "stft_pct": "stft",
+    "ltft_pct": "ltft",
+    "battery_v": "vbat",
+    "manifold_kpa": "map",
+    "oil_temp_c": "oil_t",
 }
 
 _BANK_KEY_PATTERNS: tuple[tuple[re.Pattern[str], int], ...] = (
@@ -164,7 +113,7 @@ _BANK_LABEL_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 @dataclass(frozen=True)
 class ChannelSpec:
-    """Descriptor of one selectable dashboard channel."""
+    """Descriptor of one selectable telemetry channel."""
 
     key: str
     label: str
@@ -362,42 +311,31 @@ def bank_part(key: str, label: str | None = None) -> tuple[str, int] | None:
     return None
 
 
-def _is_field_numeric(field: Mapping[str, Any]) -> bool:
-    if field["name"] in _CODE_STRING_FIELDS:
-        return False
-    if "conversion" in field:
-        return True
-    if any(tag in field for tag in ("values", "bits", "field")):
-        return False
-    return True
-
-
-def _code_channels() -> tuple[ChannelSpec, ...]:
-    """Canonical code, derived, stock, drive-observer, and Dynamic Watch status channels."""
-    from tools.can_dashboard import model as dashboard_model
-
+def universal_channels(
+    extra_descriptions: Mapping[str, str] | None = None,
+) -> tuple[ChannelSpec, ...]:
+    """Return the built-in universal engine/vehicle/performance telemetry channels."""
     core: tuple[tuple[str, str, str, str, int, bool, str], ...] = (
-        ("rpm", "Engine speed", "Engine", "RPM", 0, True, "stock"),
-        ("vehicle_speed_kmh", "Vehicle speed", "Vehicle", "km/h", 1, True, "stock"),
-        ("coolant", "Coolant temperature", "Temperatures", "degC", 0, True, "stock"),
-        ("stock_rpm", "Stock CAN RPM", "Stock CAN", "RPM", 0, True, "stock"),
-        ("gear", "Selector", "Transmission", "", 0, False, "stock"),
-        ("tcm_gear", "Gear", "Transmission", "", 0, True, "stock"),
-        ("selected_map", "Selected map", "Context", "", 0, True, "observer"),
-        ("ascd_button", "ASCD input", "Context", "", 0, False, "stock"),
-        ("dashboard_state", "Dashboard state", "Context", "", 0, False, "stock"),
+        ("engine_rpm", "Engine speed", "Engine", "RPM", 0, True, "telemetry"),
+        ("vehicle_speed_kmh", "Vehicle speed", "Vehicle", "km/h", 1, True, "telemetry"),
+        ("throttle_pct", "Throttle position", "Engine", "%", 1, True, "telemetry"),
+        ("coolant_temp_c", "Coolant temperature", "Temperatures", "degC", 1, True, "telemetry"),
+        ("intake_air_temp_c", "Intake air temperature", "Temperatures", "degC", 1, True, "telemetry"),
+        ("engine_load_pct", "Engine load", "Engine", "%", 1, True, "telemetry"),
+        ("ignition_timing_deg", "Ignition timing", "Ignition", "deg", 1, True, "telemetry"),
+        ("afr", "Air-fuel ratio", "Fuel & Air", "AFR", 2, True, "telemetry"),
+        ("stft_pct", "Short-term fuel trim", "Fuel & Air", "%", 2, True, "telemetry"),
+        ("ltft_pct", "Long-term fuel trim", "Fuel & Air", "%", 2, True, "telemetry"),
+        ("battery_v", "Battery voltage", "Supply", "V", 2, True, "telemetry"),
+        ("manifold_kpa", "Manifold pressure", "Fuel & Air", "kPa", 1, True, "telemetry"),
+        ("oil_temp_c", "Oil temperature", "Temperatures", "degC", 1, True, "telemetry"),
         ("zero_to_100_s", "0-100 km/h", "Performance", "s", 2, True, "observer"),
         ("hundred_to_200_s", "100-200 km/h", "Performance", "s", 2, True, "observer"),
         ("gps_lat", "GPS latitude", "Context", "deg", 6, True, "gps"),
         ("gps_lon", "GPS longitude", "Context", "deg", 6, True, "gps"),
         ("gps_status", "GPS source", "Context", "", 0, False, "gps"),
-        ("watch_status", "Watch session", "Dynamic Watch", "", 0, False, "watch"),
-        ("watch_echo", "Watch echo", "Dynamic Watch", "", 0, False, "watch"),
-        ("watch_slots", "Active slots", "Dynamic Watch", "", 0, True, "watch"),
-        ("watch_rate", "Watch divider", "Dynamic Watch", "", 0, False, "watch"),
-        ("watch_unknown", "Unknown watch frames", "Dynamic Watch", "", 0, True, "watch"),
     )
-    items: list[ChannelSpec] = [
+    return tuple(
         ChannelSpec(
             key=key,
             label=label,
@@ -405,71 +343,16 @@ def _code_channels() -> tuple[ChannelSpec, ...]:
             unit=unit,
             digits=digits,
             numeric=numeric,
-            description=descriptions.describe(key),
+            description=descriptions.describe(key, extra_descriptions),
             source=source,
+            raw_name=key,
         )
         for key, label, group, unit, digits, numeric, source in core
-    ]
-    for key, label, unit, digits, category in dashboard_model.DERIVED_SPECS:
-        items.append(
-            ChannelSpec(
-                key=key,
-                label=label,
-                group=category,
-                unit=unit,
-                digits=digits,
-                numeric=True,
-                description=descriptions.describe(key),
-                source="derived",
-            )
-        )
-    for field in stock.FIELDS:
-        items.append(
-            ChannelSpec(
-                key=field.key,
-                label=field.label,
-                group=field.category,
-                unit=field.unit,
-                digits=field.digits,
-                numeric=True,
-                description=descriptions.describe(field.key),
-                source="stock",
-            )
-        )
-    return tuple(items)
-
-
-def _dynamic_membership(
-    profile: Mapping[str, Any],
-) -> tuple[dict[str, tuple[int, ...]], dict[int, str]]:
-    """Map raw field names on the dynamic page to the config IDs that carry them."""
-    labels = can_telemetry.configuration_labels(profile)
-    dynamic = profile.get("dynamic")
-    if dynamic is None:
-        return {}, labels
-    membership: dict[str, list[int]] = {}
-    for field in profile["fields"]:
-        if (
-            field["page"] == dynamic["page"]
-            and field["offset"] < dynamic["configuration_offset"]
-        ):
-            membership.setdefault(field["name"], []).append(0)
-    for row in profile.get("configurations", ()):
-        cfg_id = row["id"]
-        seen_in_cfg: set[str] = set()
-        for group in row["groups"]:
-            for name in group:
-                if name not in seen_in_cfg:
-                    seen_in_cfg.add(name)
-                    membership.setdefault(name, []).append(cfg_id)
-    return (
-        {name: tuple(ids) for name, ids in membership.items()},
-        labels,
     )
 
 
 class ChannelCatalog:
-    """Immutable catalog of telemetry, stock, observer, and virtual channels."""
+    """Immutable catalog of universal, protocol, external, plugin, and virtual channels."""
 
     def __init__(
         self,
@@ -477,11 +360,16 @@ class ChannelCatalog:
         *,
         config_labels: Mapping[int, str] | None = None,
         extra_logparams: Mapping[str, str] | None = None,
+        extra_aliases: Mapping[str, str] | None = None,
     ) -> None:
         self._config_labels: dict[int, str] = dict(config_labels or {})
+        alias_overrides: dict[str, str] = dict(EXPLICIT_ALIASES)
+        if extra_aliases:
+            for k, v in extra_aliases.items():
+                if k and v:
+                    alias_overrides[str(k)] = str(v)
+
         raw_list = list(channels)
-        # Assign deterministic, collision-free aliases: base channels first,
-        # then virtual channels.
         used_aliases: set[str] = set(RESERVED_FORMULA_IDENTIFIERS)
         assigned: list[ChannelSpec] = []
         base_items = [ch for ch in raw_list if not ch.is_virtual]
@@ -504,7 +392,7 @@ class ChannelCatalog:
         for item in base_items:
             if item.key in by_key:
                 continue
-            preferred = item.alias or EXPLICIT_ALIASES.get(item.key) or item.key
+            preferred = item.alias or alias_overrides.get(item.key) or item.key
             alias = _claim_alias(preferred)
             eff_base = item.base_unit or item.unit
             eff_choices = item.unit_choices or (
@@ -560,98 +448,46 @@ class ChannelCatalog:
         self._by_logparam: dict[str, str] = by_logparam
 
     @classmethod
-    def from_schema(
+    def default(
         cls,
-        schema: Mapping[str, Any] | None = None,
         *,
-        watch_session: can_telemetry.WatchSession | None = None,
+        extra_descriptions: Mapping[str, str] | None = None,
+        extra_aliases: Mapping[str, str] | None = None,
+        extra_logparams: Mapping[str, str] | None = None,
     ) -> ChannelCatalog:
-        """Build the catalog from a parsed v3 wire schema and optional Watch session."""
-        if schema is None:
-            schema = can_telemetry.load_schema(can_telemetry.DEFAULT_SCHEMA)
-        specs: list[ChannelSpec] = list(_code_channels())
-        seen_keys = {spec.key for spec in specs}
-        for field in can_telemetry.schema_fields(schema):
-            raw_name = field["name"]
-            key = can_telemetry.engineering_key(raw_name)
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            dashboard = field.get("dashboard") or {}
-            label = dashboard.get("panel_label") or dashboard.get("label") or key
-            group = dashboard.get("group") or "Telemetry"
-            unit = can_telemetry.display_unit(field)
-            digits = dashboard.get("digits", 0)
-            hexadecimal = bool(dashboard.get("hexadecimal", False))
-            description = dashboard.get("description") or descriptions.describe(key)
-            specs.append(
-                ChannelSpec(
-                    key=key,
-                    label=label,
-                    group=group,
-                    unit=unit,
-                    digits=digits,
-                    numeric=_is_field_numeric(field),
-                    hexadecimal=hexadecimal,
-                    description=description,
-                    source="telemetry",
-                    raw_name=raw_name,
-                )
-            )
-        if watch_session is not None:
-            for slot in watch_session.slots:
-                wkey = f"watch:{slot.name}"
-                if wkey in seen_keys:
-                    continue
-                seen_keys.add(wkey)
-                specs.append(
-                    ChannelSpec(
-                        key=wkey,
-                        label=slot.label or slot.name,
-                        group="Dynamic Watch",
-                        unit=slot.unit,
-                        digits=slot.digits,
-                        numeric=True,
-                        description=slot.description or f"Dynamic Watch RAM 0x{slot.address:08X}",
-                        source="watch",
-                        raw_name=slot.name,
-                    )
-                )
-        return cls(specs)
+        """Build the default universal telemetry channel catalog."""
+        return cls(
+            universal_channels(extra_descriptions),
+            extra_logparams=extra_logparams,
+            extra_aliases=extra_aliases,
+        )
 
-    @classmethod
-    def from_profile(cls, profile: Mapping[str, Any] | None = None) -> ChannelCatalog:
-        """Build the catalog from a v3 wire schema."""
-        return cls.from_schema(profile)
-
-    def with_watch_session(
-        self, watch_session: can_telemetry.WatchSession | None
+    def with_channels(
+        self,
+        extra_channels: Iterable[ChannelSpec],
+        *,
+        replace_source: str | None = None,
     ) -> ChannelCatalog:
-        """Return a new catalog replacing any dynamic watch slot channels."""
+        """Return a new catalog adding (or replacing by source) extra ``ChannelSpec`` entries."""
         base = [
             spec
             for spec in self._ordered
-            if not spec.is_virtual and not spec.key.startswith("watch:")
+            if not spec.is_virtual
+            and (replace_source is None or spec.source != replace_source)
         ]
         virtuals = [spec for spec in self._ordered if spec.is_virtual]
-        watch_specs: list[ChannelSpec] = []
-        if watch_session is not None:
-            for slot in watch_session.slots:
-                watch_specs.append(
-                    ChannelSpec(
-                        key=f"watch:{slot.name}",
-                        label=slot.label or slot.name,
-                        group="Dynamic Watch",
-                        unit=slot.unit,
-                        digits=slot.digits,
-                        numeric=True,
-                        description=slot.description or f"Dynamic Watch RAM 0x{slot.address:08X}",
-                        source="watch",
-                        raw_name=slot.name,
-                    )
-                )
+        seen = {spec.key for spec in base} | {spec.key for spec in virtuals}
+        added: list[ChannelSpec] = []
+        for spec in extra_channels:
+            if not isinstance(spec, ChannelSpec):
+                continue
+            key = spec.key.strip()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            added.append(spec)
         return ChannelCatalog(
-            (*base, *watch_specs, *virtuals),
+            (*base, *added, *virtuals),
             config_labels=self._config_labels,
             extra_logparams=self._extra_logparams,
         )
@@ -695,7 +531,7 @@ class ChannelCatalog:
     def with_protocol_channels(
         self, protocol_channels: Iterable[Any]
     ) -> ChannelCatalog:
-        """Return a new catalog replacing any diagnostic protocol (OBD/UDS/SSM) channels."""
+        """Return a new catalog replacing any diagnostic protocol channels."""
         base = [
             spec
             for spec in self._ordered
@@ -746,7 +582,7 @@ class ChannelCatalog:
         descriptions: Mapping[str, str] | None = None,
         aliases: Mapping[str, str] | None = None,
     ) -> ChannelCatalog:
-        """Build a protocol-agnostic ``ChannelCatalog`` solely from active protocol parameters."""
+        """Build a protocol-agnostic ``ChannelCatalog`` from active protocol parameters."""
         desc_map = dict(descriptions or {})
         alias_map = dict(aliases or {})
         base = cls(()).with_protocol_channels(parameters)
@@ -766,7 +602,7 @@ class ChannelCatalog:
     def with_logparam_aliases(
         self, logparam_to_key: Mapping[str, str]
     ) -> ChannelCatalog:
-        """Return a new catalog exposing extra RomRaider logparam aliases (e.g. P2 -> coolant)."""
+        """Return a new catalog exposing extra logger parameter aliases (e.g. P2 -> coolant_temp_c)."""
         merged = dict(self._extra_logparams)
         for lp, key in (logparam_to_key or {}).items():
             lp_low = str(lp or "").strip().lower()
@@ -826,7 +662,10 @@ class ChannelCatalog:
     def with_virtuals(self, virtual_specs: Iterable[ChannelSpec]) -> ChannelCatalog:
         """Return a new catalog replacing any existing virtual channels."""
         base = [spec for spec in self._ordered if not spec.is_virtual]
-        virtuals = [replace(spec, is_virtual=True, group="Virtual (fx)") for spec in virtual_specs]
+        virtuals = [
+            replace(spec, is_virtual=True, group="Virtual (fx)")
+            for spec in virtual_specs
+        ]
         return ChannelCatalog(
             (*base, *virtuals),
             config_labels=self._config_labels,
@@ -932,7 +771,7 @@ class ChannelCatalog:
         *,
         _seen: set[str] | None = None,
     ) -> str | None:
-        """All v3 core and active Dynamic Watch channels are live; no inactive fixed pages."""
+        del key, active_config_id, _seen
         return None
 
     def dynamic_groups(self) -> dict[int, tuple[str, ...]]:
@@ -951,11 +790,7 @@ def assign_workspace_colors(
     color_mode: str = "significant",
     overrides: Mapping[str, str] | None = None,
 ) -> ColorAssignment:
-    """Assign distinct trace colors minimizing collisions among neighboring signals.
-
-    ``tabs`` is any iterable of objects exposing ``.widgets`` where each widget
-    exposes ``.type``, ``.ids``, ``.x``, ``.y``, and ``.options``.
-    """
+    """Assign distinct trace colors minimizing collisions among neighboring signals."""
     mode = color_mode if color_mode in COLOR_MODES else "significant"
     neighbors: dict[str, set[str]] = {}
     visual_ids: set[str] = set()
@@ -997,7 +832,6 @@ def assign_workspace_colors(
 
     tab_list = list(tabs)
 
-    # 1. Plots and combined bars form cliques and always participate visually.
     for tab in tab_list:
         for widget in tab.widgets:
             if widget.type in ("plot", "bars"):
@@ -1006,7 +840,6 @@ def assign_workspace_colors(
                     enqueue(key)
                 clique(list(widget.ids))
 
-    # 2. Compact instruments and scale tiles form top-to-bottom, left-to-right sequences.
     for tab in tab_list:
         instruments = sorted(
             (w for w in tab.widgets if w.type in ("instrument", "scale") and w.ids),
@@ -1018,7 +851,6 @@ def assign_workspace_colors(
             enqueue(key)
         sequence(first_ids)
 
-    # 3. Tables connect consecutive rows and bank pairs.
     for tab in tab_list:
         for widget in tab.widgets:
             if widget.type == "table":
@@ -1036,7 +868,6 @@ def assign_workspace_colors(
                         ]
                         sequence(bank_ids)
 
-    # 4. Dynamic-page groups and full catalog tail.
     for keys in catalog.dynamic_groups().values():
         for key in keys:
             enqueue(key)

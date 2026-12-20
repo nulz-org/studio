@@ -21,19 +21,19 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard.channels import bank_part, eval_alert_rule
-from tools.can_dashboard.events import ChannelStats, SparklineData
-from tools.can_dashboard.qt_ui.card_base import base_metric_value
-from tools.can_dashboard.qt_ui.grid import WidgetCardBase, WidgetRenderContext
-from tools.can_dashboard.qt_ui.theme import (
+from nulz.channels import bank_part, eval_alert_rule
+from nulz.events import ChannelStats, SparklineData
+from nulz.qt_ui.card_base import base_metric_value
+from nulz.qt_ui.grid import WidgetCardBase, WidgetRenderContext
+from nulz.qt_ui.theme import (
     DARK_THEME,
     MONO_FONT_FAMILIES,
     ThemeTokens,
     current_ui_scale,
     scaled_px,
 )
-from tools.can_dashboard.qt_ui.widgets.time_plot import _draw_crisp_polyline
-from tools.can_dashboard.workspace import WidgetSpec
+from nulz.qt_ui.widgets.time_plot import _draw_crisp_polyline
+from nulz.workspace import WidgetSpec
 
 SPARKLINE_ROLE = Qt.ItemDataRole.UserRole + 10
 COLOR_ROLE = Qt.ItemDataRole.UserRole + 11

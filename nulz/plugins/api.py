@@ -16,15 +16,16 @@ import operator
 import re
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
-from tools.can_dashboard.csv_log import LogFormatProvider, LogFormatRegistry
-from tools.can_dashboard.diagnostics import DiagnosticsProvider
-from tools.can_dashboard.events import EventRecord
-from tools.can_dashboard.protocols.base import ProtocolProvider, ProtocolRegistry
-from tools.can_dashboard.rom.checksums import ChecksumProvider, ChecksumRegistry
-from tools.can_dashboard.rom.providers import RomFormatProvider, RomFormatRegistry
-from tools.can_dashboard.transport.base import TransportProvider, TransportRegistry
-from tools.can_dashboard.virtuals import VirtualParam
-from tools.can_dashboard.workspace import SessionPreset
+from nulz.csv_log import LogFormatProvider, LogFormatRegistry
+from nulz.diagnostics import DiagnosticsProvider
+from nulz.events import EventRecord
+from nulz.protocols.base import ProtocolProvider, ProtocolRegistry
+from nulz.road_dyno import VehicleDynoProfile
+from nulz.rom.checksums import ChecksumProvider, ChecksumRegistry
+from nulz.rom.providers import RomFormatProvider, RomFormatRegistry
+from nulz.transport.base import TransportProvider, TransportRegistry
+from nulz.virtuals import VirtualParam
+from nulz.workspace import SessionPreset
 
 PLUGIN_API_VERSION = "1.0"
 
@@ -86,6 +87,10 @@ class PluginManifest:
     capabilities: tuple[str, ...] = ()
     builtin: bool = False
     source: str = "builtin"
+    default_enabled: bool = True
+    requires_restart_on_toggle: bool = False
+    homepage: str = ""
+    tags: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         norm_id = validate_plugin_id(self.plugin_id)
@@ -95,6 +100,16 @@ class PluginManifest:
         if not isinstance(self.version, str) or not self.version.strip():
             raise ValueError(f"plugin {norm_id!r}: version must be a non-empty string")
         parse_api_version(self.api_version)
+        object.__setattr__(self, "default_enabled", bool(self.default_enabled))
+        object.__setattr__(
+            self, "requires_restart_on_toggle", bool(self.requires_restart_on_toggle)
+        )
+        object.__setattr__(self, "homepage", str(self.homepage or "").strip())
+        if isinstance(self.tags, str):
+            norm_tags = (self.tags.strip(),) if self.tags.strip() else ()
+        else:
+            norm_tags = tuple(str(t).strip() for t in self.tags if str(t).strip())
+        object.__setattr__(self, "tags", norm_tags)
 
 
 # ---------------------------------------------------------------------------
@@ -212,8 +227,9 @@ def _expr_is_structurally_linear(expr: str) -> bool:
 class AxisBindingRule:
     """Declarative scaled-axis live-tracker binding rule.
 
-    Replaces hardcoded vendor unit heuristics (such as QH0 flow rules) with
-    plugin-registered declarative rules evaluated in ascending ``priority``.
+    Replaces hardcoded unit heuristics (such as mass-airflow or load scaling
+    rules) with plugin-registered declarative rules evaluated in ascending
+    ``priority``.
     """
 
     rule_id: str
@@ -753,6 +769,269 @@ class LiveTuningRegistry:
 
 
 # ---------------------------------------------------------------------------
+# CanFrameDecoderProvider & CanFrameDecoderRegistry
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class CanFrameDecoderProvider(Protocol):
+    """Plugin contract for decoding live or replayed CAN frames into channels.
+
+    Required attributes/methods:
+    - ``decoder_id: str``
+    - ``display_name: str``
+    - ``decode_frame(can_id, data, *, is_extended_id=False, timestamp=0.0) -> Mapping[str, Any] | None``
+
+    Optional attributes/methods recognized by workbench consumers:
+    - ``priority: int`` (ascending evaluation order; default ``100``)
+    - ``supported_can_ids() -> frozenset[int]``
+    - ``can_handle_frame(can_id, *, is_extended_id=False) -> bool``
+    - ``reset() -> None`` (reset stateful decoder buffers for a new session/replay)
+    - ``start_stream(connection, **options) -> Any``
+    - ``stop_stream(connection) -> None``
+    - ``handle_control(command, payload=None) -> Any``
+    """
+
+    decoder_id: str
+    display_name: str
+
+    def decode_frame(
+        self,
+        can_id: int,
+        data: bytes,
+        *,
+        is_extended_id: bool = False,
+        timestamp: float = 0.0,
+    ) -> Mapping[str, Any] | None:
+        ...
+
+
+class CanFrameDecoderRegistry:
+    """Priority-ordered registry of ``CanFrameDecoderProvider`` plugins."""
+
+    def __init__(self, providers: Sequence[CanFrameDecoderProvider] = ()) -> None:
+        self._providers: dict[str, CanFrameDecoderProvider] = {}
+        self._order: list[str] = []
+        for provider in providers:
+            self.register(provider)
+
+    def register(
+        self, provider: CanFrameDecoderProvider, *, replace: bool = True
+    ) -> None:
+        did = str(getattr(provider, "decoder_id", "") or "").strip().lower()
+        if not did:
+            raise ValueError("CanFrameDecoderProvider.decoder_id cannot be empty")
+        if did in self._providers and not replace:
+            raise ValueError(f"CAN frame decoder {did!r} already registered")
+        if did not in self._providers:
+            self._order.append(did)
+        self._providers[did] = provider
+
+    def unregister(self, decoder_id: str) -> None:
+        key = decoder_id.strip().lower()
+        self._providers.pop(key, None)
+        if key in self._order:
+            self._order.remove(key)
+
+    def get(self, decoder_id: str) -> CanFrameDecoderProvider | None:
+        return self._providers.get(decoder_id.strip().lower())
+
+    def providers(self) -> tuple[CanFrameDecoderProvider, ...]:
+        indexed = [
+            (int(getattr(self._providers[did], "priority", 100)), idx, self._providers[did])
+            for idx, did in enumerate(self._order)
+            if did in self._providers
+        ]
+        indexed.sort(key=lambda item: (item[0], item[1]))
+        return tuple(item[2] for item in indexed)
+
+    def decode_frame(
+        self,
+        can_id: int,
+        data: bytes,
+        *,
+        is_extended_id: bool = False,
+        timestamp: float = 0.0,
+    ) -> dict[str, Any]:
+        """Decode one CAN frame across all registered decoders and merge channel values."""
+        merged: dict[str, Any] = {}
+        for provider in self.providers():
+            can_handle = getattr(provider, "can_handle_frame", None)
+            if callable(can_handle) and not can_handle(
+                can_id, is_extended_id=is_extended_id
+            ):
+                continue
+            decoded = provider.decode_frame(
+                can_id,
+                data,
+                is_extended_id=is_extended_id,
+                timestamp=timestamp,
+            )
+            if decoded:
+                merged.update(decoded)
+        return merged
+
+    def reset_all(self) -> None:
+        """Invoke optional ``reset()`` on every registered CAN frame decoder."""
+        for provider in self.providers():
+            reset_fn = getattr(provider, "reset", None)
+            if callable(reset_fn):
+                reset_fn()
+
+
+# ---------------------------------------------------------------------------
+# LogParamAliasRegistry
+# ---------------------------------------------------------------------------
+
+
+class LogParamAliasRegistry:
+    """Maps external logger parameter IDs (e.g. RomRaider logparams) to canonical channel keys."""
+
+    def __init__(self, aliases: Mapping[str, str] | None = None) -> None:
+        self._aliases: dict[str, str] = {}
+        self._ci_index: dict[str, str] = {}
+        if aliases:
+            self.register_many(aliases)
+
+    def register(
+        self, alias: str, channel_key: str, *, replace: bool = True
+    ) -> None:
+        norm_alias = str(alias or "").strip()
+        norm_key = str(channel_key or "").strip()
+        if not norm_alias:
+            raise ValueError("logparam alias cannot be empty")
+        if not norm_key:
+            raise ValueError(f"channel_key for logparam alias {norm_alias!r} cannot be empty")
+        ci = norm_alias.lower()
+        existing_alias = self._ci_index.get(ci)
+        if existing_alias is not None and not replace:
+            raise ValueError(f"logparam alias {norm_alias!r} already registered")
+        if existing_alias is not None and existing_alias != norm_alias:
+            self._aliases.pop(existing_alias, None)
+        self._aliases[norm_alias] = norm_key
+        self._ci_index[ci] = norm_alias
+
+    def register_many(
+        self, aliases: Mapping[str, str], *, replace: bool = True
+    ) -> tuple[str, ...]:
+        """Atomically register a mapping of ``{alias: channel_key}`` entries."""
+        validated: list[tuple[str, str, str]] = []
+        seen_ci: set[str] = set()
+        for raw_alias, raw_key in aliases.items():
+            norm_alias = str(raw_alias or "").strip()
+            norm_key = str(raw_key or "").strip()
+            if not norm_alias:
+                raise ValueError("logparam alias cannot be empty")
+            if not norm_key:
+                raise ValueError(
+                    f"channel_key for logparam alias {norm_alias!r} cannot be empty"
+                )
+            ci = norm_alias.lower()
+            if ci in seen_ci:
+                raise ValueError(f"duplicate logparam alias {norm_alias!r} in batch")
+            if not replace and ci in self._ci_index:
+                raise ValueError(f"logparam alias {norm_alias!r} already registered")
+            seen_ci.add(ci)
+            validated.append((norm_alias, norm_key, ci))
+        for norm_alias, norm_key, ci in validated:
+            existing_alias = self._ci_index.get(ci)
+            if existing_alias is not None and existing_alias != norm_alias:
+                self._aliases.pop(existing_alias, None)
+            self._aliases[norm_alias] = norm_key
+            self._ci_index[ci] = norm_alias
+        return tuple(item[0] for item in validated)
+
+    def unregister(self, alias: str) -> None:
+        ci = str(alias or "").strip().lower()
+        existing = self._ci_index.pop(ci, None)
+        if existing is not None:
+            self._aliases.pop(existing, None)
+
+    def resolve(self, alias: str, default: str | None = None) -> str | None:
+        ci = str(alias or "").strip().lower()
+        existing = self._ci_index.get(ci)
+        if existing is None:
+            return default
+        return self._aliases.get(existing, default)
+
+    def aliases_for(self, channel_key: str) -> tuple[str, ...]:
+        target = str(channel_key or "").strip()
+        return tuple(k for k, v in self._aliases.items() if v == target)
+
+    def all(self) -> dict[str, str]:
+        return dict(self._aliases)
+
+    def __len__(self) -> int:
+        return len(self._aliases)
+
+    def __contains__(self, alias: object) -> bool:
+        if not isinstance(alias, str):
+            return False
+        return alias.strip().lower() in self._ci_index
+
+
+# ---------------------------------------------------------------------------
+# DynoPresetRegistry
+# ---------------------------------------------------------------------------
+
+
+class DynoPresetRegistry:
+    """Ordered registry of plugin-contributed Road Dyno vehicle profiles."""
+
+    def __init__(
+        self, presets: Mapping[str, VehicleDynoProfile] | None = None
+    ) -> None:
+        self._presets: dict[str, VehicleDynoProfile] = {}
+        self._order: list[str] = []
+        if presets:
+            for preset_id, profile in presets.items():
+                self.register(preset_id, profile)
+
+    def register(
+        self,
+        preset_id: str,
+        profile: VehicleDynoProfile,
+        *,
+        replace: bool = True,
+    ) -> None:
+        pid = str(preset_id or "").strip().lower()
+        if not pid:
+            raise ValueError("dyno preset_id cannot be empty")
+        if not isinstance(profile, VehicleDynoProfile):
+            raise TypeError(
+                f"dyno preset {pid!r} must be a VehicleDynoProfile, got {type(profile).__name__}"
+            )
+        if pid in self._presets and not replace:
+            raise ValueError(f"dyno preset {pid!r} already registered")
+        if pid not in self._presets:
+            self._order.append(pid)
+        self._presets[pid] = profile.validated()
+
+    def unregister(self, preset_id: str) -> None:
+        pid = str(preset_id or "").strip().lower()
+        self._presets.pop(pid, None)
+        if pid in self._order:
+            self._order.remove(pid)
+
+    def get(self, preset_id: str) -> VehicleDynoProfile | None:
+        return self._presets.get(str(preset_id or "").strip().lower())
+
+    def all(self) -> dict[str, VehicleDynoProfile]:
+        return {pid: self._presets[pid] for pid in self._order if pid in self._presets}
+
+    def preset_ids(self) -> tuple[str, ...]:
+        return tuple(pid for pid in self._order if pid in self._presets)
+
+    def __len__(self) -> int:
+        return len(self._presets)
+
+    def __contains__(self, preset_id: object) -> bool:
+        if not isinstance(preset_id, str):
+            return False
+        return preset_id.strip().lower() in self._presets
+
+
+# ---------------------------------------------------------------------------
 # WorkbenchPlugin protocol
 # ---------------------------------------------------------------------------
 
@@ -774,11 +1053,14 @@ class WorkbenchPlugin(Protocol):
 __all__ = [
     "AxisBindingRegistry",
     "AxisBindingRule",
+    "CanFrameDecoderProvider",
+    "CanFrameDecoderRegistry",
     "ChecksumProvider",
     "ChecksumRegistry",
     "DiagnosticsExtensionProvider",
     "DiagnosticsProvider",
     "DiagnosticsRegistry",
+    "DynoPresetRegistry",
     "EventRule",
     "EventRuleProvider",
     "EventRuleRegistry",
@@ -789,6 +1071,7 @@ __all__ = [
     "LiveTuningRegistry",
     "LogFormatProvider",
     "LogFormatRegistry",
+    "LogParamAliasRegistry",
     "McpExtensionProvider",
     "McpExtensionRegistry",
     "PLUGIN_API_VERSION",
@@ -801,6 +1084,7 @@ __all__ = [
     "RomFormatRegistry",
     "TransportProvider",
     "TransportRegistry",
+    "VehicleDynoProfile",
     "WorkbenchPlugin",
     "evaluate_scale_expression",
     "is_api_compatible",

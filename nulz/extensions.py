@@ -366,7 +366,7 @@ BUILTIN_WIDGET_SPECS: tuple[WidgetTypeSpec, ...] = (
         requires_channels=False,
         supports_alerts=False,
         compact=False,
-        default_options_factory=lambda: {"preset": "vq25hr_v36_5at"},
+        default_options_factory=lambda: {"preset": "generic_sedan"},
     ),
     WidgetTypeSpec(
         type_id="note",

@@ -13,17 +13,17 @@ import os
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from tools.can_dashboard.rom.defs import (
+from nulz.rom.defs import (
     DEFAULT_PACK_NAME,
     SCHEMA_VERSION,
     RomDefinition,
     RomDefinitionPack,
 )
-from tools.can_dashboard.rom.providers import (
+from nulz.rom.providers import (
     RomFormatRegistry,
     default_format_registry,
 )
-from tools.can_dashboard.rom.romraider_xml import (
+from nulz.rom.romraider_xml import (
     RomRaiderXmlProvider,
     _RawRom,
     _parse_source_xml_documents,

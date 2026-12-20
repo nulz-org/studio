@@ -20,13 +20,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tools.can_dashboard import PRODUCT_NAME
-from tools.can_dashboard.settings import (
+from nulz import PRODUCT_NAME
+from nulz.settings import (
     DEFAULT_UPDATE_CHANNEL,
     normalize_skipped_version,
     normalize_update_channel,
 )
-from tools.can_dashboard.updater import (
+from nulz.updater import (
     ChecksumError,
     InstallSafetyState,
     LaunchInstallResult,
@@ -378,7 +378,7 @@ class UpdateDialog(QDialog):
             if not cancel_ev.is_set():
                 _safe_emit(signals.check_finished, seq, res)
 
-        threading.Thread(target=_worker, name="vq-update-check", daemon=True).start()
+        threading.Thread(target=_worker, name="nulz-update-check", daemon=True).start()
 
     def _on_check_finished(self, seq: int, result: object) -> None:
         if self._closed or seq != self._op_seq:
@@ -549,7 +549,7 @@ class UpdateDialog(QDialog):
             else:
                 _safe_emit(signals.download_finished, seq, verified)
 
-        threading.Thread(target=_worker, name="vq-update-download", daemon=True).start()
+        threading.Thread(target=_worker, name="nulz-update-download", daemon=True).start()
 
     def _on_download_progress(self, seq: int, done: object, total: object) -> None:
         if self._closed or seq != self._op_seq or not self._downloading or self._cancel_event.is_set():

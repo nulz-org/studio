@@ -18,16 +18,16 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QPushButton, QWidget
 
-from tools.can_dashboard.qt_ui.rom.heatmap import (
+from nulz.qt_ui.rom.heatmap import (
     delta_color,
     heatmap_color,
     rom_mono_font,
 )
-from tools.can_dashboard.qt_ui.rom.help_popover import show_help_popover
-from tools.can_dashboard.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
-from tools.can_dashboard.rom.defs import ScalingDef, TableDef
-from tools.can_dashboard.rom.engine import RomSession
-from tools.can_dashboard.rom.ops import (
+from nulz.qt_ui.rom.help_popover import show_help_popover
+from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
+from nulz.rom.defs import ScalingDef, TableDef
+from nulz.rom.engine import RomSession
+from nulz.rom.ops import (
     TableViewMode,
     compute_view_matrix,
     copy_selection_tsv,
@@ -41,7 +41,7 @@ from tools.can_dashboard.rom.ops import (
     paste_selection_tsv,
     smooth_selection,
 )
-from tools.can_dashboard.rom.tracker import (
+from nulz.rom.tracker import (
     TRAIL_LENGTH_CHOICES,
     MapTrackingState,
     RomLiveTracker,
@@ -715,7 +715,7 @@ class _RomTableCanvas(QWidget):
             sel_cells = list(self.selected_cells)
 
             def _attach_rom(cells_arg=sel_cells) -> None:
-                from tools.can_dashboard.qt_ui.agent.element_picker import build_rom_attachment
+                from nulz.qt_ui.agent.element_picker import build_rom_attachment
 
                 att = build_rom_attachment(
                     self.window(), tbl.id, cells=cells_arg if cells_arg else None
