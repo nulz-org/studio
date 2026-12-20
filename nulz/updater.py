@@ -208,6 +208,81 @@ def extract_changelog_markdown(body: str) -> str:
     return "\n".join(normalized)
 
 
+def build_combined_changelog(
+    releases: Sequence["ReleaseInfo"],
+    *,
+    current_version: str,
+    latest: "ReleaseInfo | None" = None,
+) -> str:
+    """Aggregate cleaned changelogs for all releases between ``current_version`` and ``latest`` (newest first)."""
+    try:
+        cur_sv = parse_semver(current_version)
+    except ValueError:
+        return extract_changelog_markdown(latest.body) if latest is not None else ""
+
+    max_sv = latest.semver if latest is not None else None
+    included: list[ReleaseInfo] = []
+    seen_versions: set[SemVer] = set()
+    for rel in sorted(releases, key=lambda item: item.semver, reverse=True):
+        if rel.semver <= cur_sv:
+            continue
+        if max_sv is not None and rel.semver > max_sv:
+            continue
+        if rel.semver in seen_versions:
+            continue
+        seen_versions.add(rel.semver)
+        included.append(rel)
+
+    if not included:
+        return extract_changelog_markdown(latest.body) if latest is not None else ""
+
+    if len(included) == 1:
+        return extract_changelog_markdown(included[0].body)
+
+    sections: list[str] = []
+    for rel in included:
+        cleaned = extract_changelog_markdown(rel.body)
+        if not cleaned:
+            continue
+        first_line = cleaned.splitlines()[0].strip().lower()
+        ver_tag = f"v{rel.version}".lower()
+        if first_line.startswith("#") and ver_tag in first_line:
+            sections.append(cleaned)
+        else:
+            demoted_lines: list[str] = []
+            in_fence = False
+            fence_char = ""
+            fence_len = 0
+            for ln in cleaned.splitlines():
+                fm = _MD_FENCE_RE.match(ln)
+                if fm is not None:
+                    token = fm.group(1)
+                    trailing = ln[fm.end():]
+                    if not in_fence:
+                        if not (token[0] == "`" and "`" in trailing):
+                            in_fence = True
+                            fence_char = token[0]
+                            fence_len = len(token)
+                    elif token[0] == fence_char and len(token) >= fence_len and ln.strip() == token:
+                        in_fence = False
+                        fence_char = ""
+                        fence_len = 0
+                    demoted_lines.append(ln)
+                    continue
+                if not in_fence:
+                    hm = _MD_HEADING_RE.match(ln)
+                    if hm is not None:
+                        lvl = min(6, len(hm.group(1)) + 1)
+                        demoted_lines.append(f"{'#' * lvl} {hm.group(2)}")
+                        continue
+                demoted_lines.append(ln)
+            sections.append(f"## v{rel.version}\n\n" + "\n".join(demoted_lines))
+
+    if sections:
+        return "\n\n".join(sections)
+    return extract_changelog_markdown(latest.body) if latest is not None else ""
+
+
 class UpdateError(RuntimeError):
     """Base error raised for update discovery, download, verification, or launch failures."""
 
@@ -595,6 +670,8 @@ class UpdateCheckResult:
     latest: ReleaseInfo | None
     update_available: bool
     skipped: bool
+    releases_between: tuple[ReleaseInfo, ...] = ()
+    changelog_markdown: str = ""
 
     @property
     def should_notify(self) -> bool:
@@ -1191,17 +1268,22 @@ class UpdateClient:
             raw_items.extend(payload)
             if not payload:
                 break
-            # Stop early once we have found at least one installable candidate (or any candidate on unsupported OS).
+            # Stop early once we have found an installable candidate (or any candidate on unsupported OS)
+            # AND have either reached current_semver or exhausted pagination (so multi-release changelogs
+            # include every intermediate release).
             so_far = parse_releases(
                 raw_items,
                 channel=channel,
                 target=self.platform_target,
                 product_slug=self.product_slug,
             )
-            if self.platform_target.supported:
-                if any(rel.is_installable for rel in so_far):
-                    return so_far
-            elif so_far:
+            has_candidate = (
+                any(rel.is_installable for rel in so_far)
+                if self.platform_target.supported
+                else bool(so_far)
+            )
+            covered_current = bool(so_far) and min(rel.semver for rel in so_far) <= self.current_semver
+            if has_candidate and (covered_current or page_next is None):
                 return so_far
             next_url = page_next
 
@@ -1230,6 +1312,21 @@ class UpdateClient:
             and skipped_version
             and versions_equal(latest.version, skipped_version)
         )
+        releases_between: tuple[ReleaseInfo, ...] = ()
+        changelog_md = ""
+        if update_available and latest is not None:
+            between_list: list[ReleaseInfo] = []
+            seen_sv: set[SemVer] = set()
+            for rel in sorted(releases, key=lambda item: item.semver, reverse=True):
+                if self.current_semver < rel.semver <= latest.semver and rel.semver not in seen_sv:
+                    seen_sv.add(rel.semver)
+                    between_list.append(rel)
+            releases_between = tuple(between_list)
+            changelog_md = build_combined_changelog(
+                releases_between,
+                current_version=self.current_version,
+                latest=latest,
+            )
         return UpdateCheckResult(
             current_version=self.current_version,
             channel=norm_channel,
@@ -1239,6 +1336,8 @@ class UpdateClient:
             latest=latest,
             update_available=update_available,
             skipped=skipped,
+            releases_between=releases_between,
+            changelog_markdown=changelog_md,
         )
 
     def fetch_checksums_manifest(

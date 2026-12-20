@@ -596,6 +596,7 @@ class RomDiffSummaryDialog(QDialog):
                 or (session.compare_path.name if session.compare_path else "Compare ROM")
             )
             self.against_combo.addItem(f"Compare ROM ({name})", "compare")
+            self.against_combo.setCurrentIndex(1)
         self.against_combo.currentIndexChanged.connect(self.refresh)
         top.addWidget(self.against_combo)
         top.addStretch(1)

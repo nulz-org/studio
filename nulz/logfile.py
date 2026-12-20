@@ -30,6 +30,10 @@ FILE_NAME = f"{PRODUCT_SLUG}.log"
 LOGGER_NAME = PRODUCT_SLUG
 MAX_BYTES = 512 * 1024
 BACKUP_COUNT = 2
+FLASHER_FILE_NAME = "flasher.log"
+FLASHER_LOGGER_NAME = f"{PRODUCT_SLUG}.flasher"
+FLASHER_MAX_BYTES = 2 * 1024 * 1024
+FLASHER_BACKUP_COUNT = 5
 FORMAT = "%(asctime)s %(levelname)s %(message)s"
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 
@@ -49,6 +53,16 @@ def logger():
     return log
 
 
+def flasher_logger():
+    """Return the dedicated ECU flasher logger, silent until configured."""
+    log = logging.getLogger(FLASHER_LOGGER_NAME)
+    log.propagate = False
+    if not log.handlers:
+        log.addHandler(logging.NullHandler())
+    log.setLevel(logging.INFO)
+    return log
+
+
 def default_path(product_name, product_slug, *, platform=None, environ=None):
     """Return the per-user log file, beside the settings file."""
     return dashboard_settings.default_path(
@@ -59,14 +73,24 @@ def default_path(product_name, product_slug, *, platform=None, environ=None):
     ).with_name(FILE_NAME)
 
 
-def configure(path, *, max_bytes=MAX_BYTES, backup_count=BACKUP_COUNT):
-    """Send the dashboard log to a rotating file at path.
+def flasher_default_path(product_name, product_slug, *, platform=None, environ=None):
+    """Return the per-user dedicated flasher log file, beside the settings file."""
+    return dashboard_settings.default_path(
+        product_name,
+        product_slug,
+        platform=platform,
+        environ=environ,
+    ).with_name(FLASHER_FILE_NAME)
 
-    A file that cannot be opened leaves the logger silent instead of ending
-    the run, because the log is a diagnostic and not a function of the
-    dashboard.
-    """
-    log = logger()
+
+def _configure_rotating(
+    log: logging.Logger,
+    path,
+    *,
+    max_bytes: int,
+    backup_count: int,
+    delay: bool = False,
+) -> logging.Logger:
     for handler in tuple(log.handlers):
         log.removeHandler(handler)
         handler.close()
@@ -78,6 +102,7 @@ def configure(path, *, max_bytes=MAX_BYTES, backup_count=BACKUP_COUNT):
             maxBytes=max_bytes,
             backupCount=backup_count,
             encoding="utf-8",
+            delay=delay,
         )
     except OSError:
         log.addHandler(logging.NullHandler())
@@ -85,6 +110,37 @@ def configure(path, *, max_bytes=MAX_BYTES, backup_count=BACKUP_COUNT):
     handler.setFormatter(logging.Formatter(FORMAT, TIME_FORMAT))
     log.addHandler(handler)
     return log
+
+
+def configure(path, *, max_bytes=MAX_BYTES, backup_count=BACKUP_COUNT):
+    """Send the dashboard log to a rotating file at path.
+
+    A file that cannot be opened leaves the logger silent instead of ending
+    the run, because the log is a diagnostic and not a function of the
+    dashboard.
+    """
+    return _configure_rotating(
+        logger(),
+        path,
+        max_bytes=max_bytes,
+        backup_count=backup_count,
+    )
+
+
+def configure_flasher(
+    path,
+    *,
+    max_bytes=FLASHER_MAX_BYTES,
+    backup_count=FLASHER_BACKUP_COUNT,
+):
+    """Send ECU flasher activity to a dedicated rotating ``flasher.log`` file."""
+    return _configure_rotating(
+        flasher_logger(),
+        path,
+        max_bytes=max_bytes,
+        backup_count=backup_count,
+        delay=True,
+    )
 
 
 def install_hooks(log, root=None):

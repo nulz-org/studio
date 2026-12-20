@@ -13,6 +13,7 @@ from typing import Any, Callable
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -33,6 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tools.can_dashboard import logfile as dashboard_log
 from tools.can_dashboard.flashing import (
     FlashCompareReport,
     FlashEcuIdentity,
@@ -81,6 +83,7 @@ class _FlashWorkerSignals(QObject):
     identify_finished = Signal(int, object, str)
     eeprom_finished = Signal(int, object, str, str)
     eeprom_write_finished = Signal(int, object, str)
+    reboot_finished = Signal(int, object, str)
     worker_exited = Signal()
 
 
@@ -312,6 +315,17 @@ class EepromWriteConfirmDialog(QDialog):
         self.mode_combo.addItem("Write all 128 pages (force)", False)
         form.addRow("Write Mode:", self.mode_combo)
 
+        self.auto_reboot_checkbox = QCheckBox(
+            "Auto-reboot ECU after write (WDT 0xA7)", self
+        )
+        self.auto_reboot_checkbox.setChecked(False)
+        self.auto_reboot_checkbox.setToolTip(
+            "When unchecked, the RAM-kernel stays active so you can run another "
+            "EEPROM read/write immediately, then click Reboot ECU when finished. "
+            "On error, the ECU is never auto-rebooted."
+        )
+        form.addRow("Post-write:", self.auto_reboot_checkbox)
+
         if vbat is not None:
             self.vbat_label = QLabel(f"{vbat:.2f} V", self)
             self.vbat_label.setStyleSheet(f"font-family: {MONO_CSS};")
@@ -335,7 +349,8 @@ class EepromWriteConfirmDialog(QDialog):
 
         note = QLabel(
             "Writes Serial EEPROM (ST M95320) only; internal flash is untouched. "
-            "Current EEPROM will be backed up automatically before writing, and the ECU will reboot cleanly afterwards.",
+            "Current EEPROM is backed up automatically before writing. "
+            "If auto-reboot is off, use Reboot ECU or cycle ignition when finished.",
             self,
         )
         note.setProperty("role", "muted")
@@ -365,6 +380,9 @@ class EepromWriteConfirmDialog(QDialog):
 
     def selected_only_changed_pages(self) -> bool:
         return bool(self.mode_combo.currentData())
+
+    def selected_auto_reboot(self) -> bool:
+        return bool(self.auto_reboot_checkbox.isChecked())
 
     def _on_browse_backup(self) -> None:
         initial = self.backup_path_edit.text().strip() or "ecu_eeprom_backup.bin"
@@ -410,6 +428,7 @@ class FlashDialog(QDialog):
         connection_factory: Callable[[FlashProvider], Any] | None = None,
         default_transport_provider: str = "",
         default_channel: str = "",
+        default_channel_label: str = "",
         default_interface: str = "",
         default_bitrate: int = 500_000,
         default_reset_channel: bool = False,
@@ -437,6 +456,9 @@ class FlashDialog(QDialog):
         self._default_interface = default_interface.strip()
         self._default_bitrate = int(default_bitrate) if default_bitrate else 500_000
         self._default_reset_channel = bool(default_reset_channel)
+        self._channel_labels: dict[str, str] = {}
+        if self._default_channel and default_channel_label.strip():
+            self._channel_labels[self._default_channel] = default_channel_label.strip()
         self._rom_definition_resolver = rom_definition_resolver
         self._live_bus_conflict_provider = live_bus_conflict_provider
         self._on_disconnect_live_bus = on_disconnect_live_bus
@@ -461,6 +483,8 @@ class FlashDialog(QDialog):
 
         self._last_read_bytes: bytes | None = None
         self._last_read_path: Path | None = None
+        self._ecu_baseline_bytes: bytes | None = None
+        self._active_write_image: bytes | None = None
         self._last_identity: FlashEcuIdentity | None = None
         self._last_voltage: float | None = None
         self._last_outcome: FlashSessionOutcome | None = None
@@ -514,6 +538,9 @@ class FlashDialog(QDialog):
         )
         self._signals.eeprom_write_finished.connect(
             self._handle_eeprom_write_finished, Qt.ConnectionType.QueuedConnection
+        )
+        self._signals.reboot_finished.connect(
+            self._handle_reboot_finished, Qt.ConnectionType.QueuedConnection
         )
 
         self._machine = FlashStateMachine(
@@ -723,6 +750,10 @@ class FlashDialog(QDialog):
         self.write_eeprom_btn.setToolTip(
             "Write a 4 KB Serial EEPROM image (VIN / NATS / adaptations) via 10 FA RAM-kernel with automatic pre-write backup."
         )
+        self.reboot_ecu_btn = QPushButton("Reboot ECU", self)
+        self.reboot_ecu_btn.setToolTip(
+            "Reboot the ECU out of RAM-kernel or low-ROM bootloader back into normal application mode."
+        )
         self.verify_btn = QPushButton("Verify ECU", self)
         self.compare_btn = QPushButton("Compare ECU", self)
         self.open_readback_btn = QPushButton("Open Readback...", self)
@@ -730,6 +761,7 @@ class FlashDialog(QDialog):
         for btn in (
             self.read_eeprom_btn,
             self.write_eeprom_btn,
+            self.reboot_ecu_btn,
             self.verify_btn,
             self.compare_btn,
             self.open_readback_btn,
@@ -756,6 +788,7 @@ class FlashDialog(QDialog):
             self.read_btn,
             self.read_eeprom_btn,
             self.write_eeprom_btn,
+            self.reboot_ecu_btn,
             self.verify_btn,
             self.compare_btn,
             self.write_btn,
@@ -772,6 +805,7 @@ class FlashDialog(QDialog):
         self.read_btn.clicked.connect(self._on_read_clicked)
         self.read_eeprom_btn.clicked.connect(self._on_read_eeprom_clicked)
         self.write_eeprom_btn.clicked.connect(self._on_write_eeprom_clicked)
+        self.reboot_ecu_btn.clicked.connect(self._on_reboot_ecu_clicked)
         self.verify_btn.clicked.connect(self._on_verify_clicked)
         self.compare_btn.clicked.connect(self._on_compare_clicked)
         self.write_btn.clicked.connect(self._on_write_clicked)
@@ -910,6 +944,8 @@ class FlashDialog(QDialog):
             return
         if len(devices) == 1:
             dev = devices[0]
+            if dev.label:
+                self._channel_labels[dev.channel] = dev.label
             self.channel_edit.setText(dev.channel)
             self._append_log(f"Detected adapter: {dev.label} ({dev.channel})")
             return
@@ -924,6 +960,8 @@ class FlashDialog(QDialog):
         )
         if ok and picked in labels:
             dev = devices[labels.index(picked)]
+            if dev.label:
+                self._channel_labels[dev.channel] = dev.label
             self.channel_edit.setText(dev.channel)
             self._append_log(f"Selected adapter: {dev.label} ({dev.channel})")
 
@@ -975,7 +1013,16 @@ class FlashDialog(QDialog):
             parts.append(f"{baud} bps")
         ch = self.channel_edit.text().strip()
         if ch:
-            parts.append(ch.replace("\\", "/").rsplit("/", 1)[-1] if ch.lower().endswith(".dll") else ch)
+            if ch.lower().endswith(".dll"):
+                parts.append(ch.replace("\\", "/").rsplit("/", 1)[-1])
+            else:
+                friendly = self._channel_labels.get(ch, "").strip()
+                if friendly and ch not in friendly:
+                    parts.append(f"{friendly} ({ch})")
+                elif friendly:
+                    parts.append(friendly)
+                else:
+                    parts.append(ch)
         self.connection_summary_label.setText(" · ".join(parts))
 
     def _refresh_ecu_status_badges(
@@ -1195,10 +1242,10 @@ class FlashDialog(QDialog):
             elif not writable_bad:
                 self._last_checksum_valid = True
                 if cs_from_provider_fallback:
-                    self._last_checksum_text = "Checksums: dual-SUM16 OK (no def)"
+                    self._last_checksum_text = "Checksums: dual-SUM16 OK (load ROM defs for runtime32)"
                     tip = (
                         f"{cs_report.layout_key}: {writable_total} bootloader domain(s) valid; "
-                        "runtime32 checksums are unchecked without a matching ROM definition."
+                        "load a ROM definition pack to verify runtime32 checksums as well."
                     )
                     self._set_badge(self.check_checksum_badge, self._last_checksum_text, "warn", tip)
                 else:
@@ -1450,6 +1497,9 @@ class FlashDialog(QDialog):
         has_write_eeprom = prov is not None and callable(getattr(prov, "write_eeprom", None))
         self.write_eeprom_btn.setVisible(has_write_eeprom)
         self.write_eeprom_btn.setEnabled(can_run and has_write_eeprom)
+        has_reboot_ecu = prov is not None and callable(getattr(prov, "reboot_ecu", None))
+        self.reboot_ecu_btn.setVisible(has_reboot_ecu)
+        self.reboot_ecu_btn.setEnabled(can_run and has_reboot_ecu)
         self.verify_btn.setEnabled(can_run and has_img and bool(caps and caps.supports_verify))
         self.compare_btn.setEnabled(can_run and has_img and bool(caps and caps.supports_read))
         self.write_btn.setEnabled(can_run and has_img and bool(caps and caps.supports_write))
@@ -1474,6 +1524,7 @@ class FlashDialog(QDialog):
     # ------------------------------------------------------------------
 
     def _append_log(self, text: str) -> None:
+        dashboard_log.flasher_logger().info("%s", text)
         if not self._closed:
             self.log_box.appendPlainText(text)
 
@@ -1533,22 +1584,31 @@ class FlashDialog(QDialog):
         if prog.bytes_total > 0:
             pct = max(0, min(100, int(round(100.0 * prog.bytes_done / prog.bytes_total))))
             self.progress_bar.setValue(pct)
+            blk_suffix = (
+                f" · blk {prog.block_index}/{prog.block_total}"
+                if prog.block_index is not None
+                and prog.block_total is not None
+                and prog.block_total > 0
+                else ""
+            )
             elapsed = time.monotonic() - self._op_started_at if self._op_started_at > 0 else 0.0
             if elapsed >= 0.4 and 0 < prog.bytes_done < prog.bytes_total:
                 rate_kib = (prog.bytes_done / 1024.0) / elapsed
                 rem_s = max(0.0, (prog.bytes_total - prog.bytes_done) / (prog.bytes_done / elapsed))
                 rem_m, rem_sec = divmod(int(round(rem_s)), 60)
                 eta = f"{rem_m}m {rem_sec:02d}s" if rem_m > 0 else f"{rem_sec}s"
-                self.progress_bar.setFormat(f"%p%  ({rate_kib:.1f} KB/s, ETA {eta})")
+                self.progress_bar.setFormat(f"%p%{blk_suffix}  ({rate_kib:.1f} KB/s, ETA {eta})")
             else:
-                self.progress_bar.setFormat("%p%")
+                self.progress_bar.setFormat(f"%p%{blk_suffix}")
         if prog.message:
             state_changed = prog.state != self._last_progress_state
             block_changed = (
                 prog.block_index is not None and prog.block_index != self._last_progress_block
             )
             is_final = prog.bytes_total > 0 and prog.bytes_done >= prog.bytes_total
-            if state_changed or block_changed or is_final or prog.bytes_total == 0:
+            # During ROM read, show per-block progress in the progress bar without spamming the session log.
+            log_block_change = block_changed and prog.state != "reading"
+            if state_changed or log_block_change or is_final or prog.bytes_total == 0:
                 self._append_log(f"[{prog.state.upper()}] {prog.message}")
             self._last_progress_state = prog.state
             self._last_progress_block = prog.block_index
@@ -1765,11 +1825,30 @@ class FlashDialog(QDialog):
                 self._last_read_bytes = outcome.rom_bytes
                 self._last_read_path = outcome.backup_path
                 self._reference_image = outcome.rom_bytes
+                self._ecu_baseline_bytes = outcome.rom_bytes
             if outcome.operation == "compare" and outcome.compare_report is not None:
                 if outcome.ok and outcome.rom_bytes is not None:
                     self._reference_image = outcome.rom_bytes
+                    self._ecu_baseline_bytes = outcome.rom_bytes
                 self._log_compare_report(outcome.compare_report)
-            if not outcome.ok and outcome.error:
+            if outcome.operation in ("write", "recovery"):
+                written_img = self._active_write_image
+                self._active_write_image = None
+                if outcome.ok and written_img is not None:
+                    self._reference_image = written_img
+                    self._ecu_baseline_bytes = written_img
+            if outcome.ok:
+                dashboard_log.logger().info(
+                    "flasher %s complete (state=%s)",
+                    outcome.operation,
+                    outcome.state,
+                )
+            elif outcome.error:
+                dashboard_log.logger().error(
+                    "flasher %s failed: %s",
+                    outcome.operation,
+                    outcome.error,
+                )
                 self._append_log(f"{outcome.operation.upper()} failed: {outcome.error}")
                 if outcome.ecu_corrupted_possible:
                     self._append_log(
@@ -1820,7 +1899,7 @@ class FlashDialog(QDialog):
     def _best_reference_for_target(self) -> bytes | None:
         if not self._target_image:
             return None
-        for cand in (self._last_read_bytes, self._reference_image):
+        for cand in (self._ecu_baseline_bytes, self._reference_image, self._last_read_bytes):
             if cand is not None and len(cand) == len(self._target_image):
                 return cand
         return None
@@ -2097,8 +2176,16 @@ class FlashDialog(QDialog):
         payload = self._target_image
         defn = self._rom_definition
         eff_policy = policy if policy is not None else self.current_policy()
+        self._active_write_image = None if eff_policy.dry_run else payload
         cs_verifier = self._checksum_verifier
         tid, channel = self._snapshot_transport_selection()
+        dashboard_log.logger().info(
+            "flasher write start (provider=%s, mode=%s, dry_run=%s, size=%d)",
+            prov.provider_id,
+            mode,
+            eff_policy.dry_run,
+            len(payload),
+        )
 
         def _work() -> FlashSessionOutcome:
             conn = None
@@ -2188,8 +2275,15 @@ class FlashDialog(QDialog):
             return False
 
         eff_policy = policy if policy is not None else self.current_policy()
+        self._active_write_image = None if eff_policy.dry_run else payload
         cs_verifier = self._checksum_verifier
         tid, channel = self._snapshot_transport_selection()
+        dashboard_log.logger().info(
+            "flasher recovery start (provider=%s, dry_run=%s, size=%d)",
+            prov.provider_id,
+            eff_policy.dry_run,
+            len(payload),
+        )
 
         def _work() -> FlashSessionOutcome:
             conn = None
@@ -2332,16 +2426,42 @@ class FlashDialog(QDialog):
                 self._current_state = "aborted"
                 self.state_label.setText("State: ABORTED")
                 self._append_log(f"Write EEPROM aborted: {err.removeprefix('ABORTED:').strip()}")
+                dashboard_log.logger().warning("flasher write_eeprom aborted")
             elif err or result is None or not result.ok:
                 self._current_state = "error"
                 self.state_label.setText("State: ERROR")
                 detail = err or (result.detail if result is not None else "unknown EEPROM write error")
                 self._append_log(f"Write EEPROM failed: {detail}")
+                dashboard_log.logger().error("flasher write_eeprom failed: %s", detail)
             else:
                 self.progress_bar.setValue(100)
                 self._current_state = "complete"
                 self.state_label.setText("State: COMPLETE")
                 self._append_log(result.detail or "Write EEPROM complete.")
+                dashboard_log.logger().info("flasher write_eeprom complete")
+        finally:
+            self._finish_worker_common(seq, result)
+
+    def _handle_reboot_finished(
+        self, seq: int, result: FlashResult | None, err: str
+    ) -> None:
+        if self._closed:
+            return
+        try:
+            if err or result is None or not result.ok:
+                self._current_state = "error"
+                self.state_label.setText("State: ERROR")
+                detail = err or (result.detail if result is not None else "unknown reboot error")
+                self._append_log(f"Reboot ECU failed: {detail}")
+                dashboard_log.logger().error("flasher reboot_ecu failed: %s", detail)
+            else:
+                self.progress_bar.setValue(100)
+                self._current_state = "complete"
+                self.state_label.setText("State: COMPLETE")
+                if "into application" in (result.detail or "").lower():
+                    self.ecu_boot_badge.setVisible(False)
+                self._append_log(result.detail or "ECU reboot complete.")
+                dashboard_log.logger().info("flasher reboot_ecu complete")
         finally:
             self._finish_worker_common(seq, result)
 
@@ -2536,6 +2656,7 @@ class FlashDialog(QDialog):
         *,
         backup_path: Path | str,
         only_changed_pages: bool = True,
+        auto_reboot: bool = False,
         confirmed: bool = True,
     ) -> bool:
         prov, err = self._preflight_guard_check("write")
@@ -2608,16 +2729,21 @@ class FlashDialog(QDialog):
 
             try:
                 conn, owns = self._open_connection(prov, transport_id=tid, channel=channel)
-                res = write_eeprom_fn(
-                    conn,
-                    payload,
-                    confirmed=True,
-                    backup_path=bkp_path,
-                    only_changed_pages=bool(only_changed_pages),
-                    on_status=_on_status,
-                    on_stage=_on_stage,
-                    cancel_check=cancel_evt.is_set,
-                )
+                try:
+                    params = inspect.signature(write_eeprom_fn).parameters
+                except (TypeError, ValueError):
+                    params = {}
+                call_kwargs: dict[str, Any] = {
+                    "confirmed": True,
+                    "backup_path": bkp_path,
+                    "only_changed_pages": bool(only_changed_pages),
+                    "on_status": _on_status,
+                    "on_stage": _on_stage,
+                    "cancel_check": cancel_evt.is_set,
+                }
+                if "auto_reboot" in params:
+                    call_kwargs["auto_reboot"] = bool(auto_reboot)
+                res = write_eeprom_fn(conn, payload, **call_kwargs)
                 result = res if isinstance(res, FlashResult) else FlashResult(ok=bool(res), detail=str(res))
                 if not result.ok and cancel_evt.is_set():
                     err_msg = f"ABORTED: {result.detail}"
@@ -2649,17 +2775,82 @@ class FlashDialog(QDialog):
         *,
         backup_path: Path | str,
         only_changed_pages: bool = True,
+        auto_reboot: bool = False,
         confirmed: bool = True,
     ) -> FlashResult:
         if not self.start_write_eeprom(
             image,
             backup_path=backup_path,
             only_changed_pages=only_changed_pages,
+            auto_reboot=auto_reboot,
             confirmed=confirmed,
         ):
             return FlashResult(ok=False, detail=self._last_start_error or "EEPROM write could not be started")
         res = self.wait_for_operation()
         return res if isinstance(res, FlashResult) else FlashResult(ok=False, detail="EEPROM write timed out")
+
+    def start_reboot_ecu(self) -> bool:
+        prov, err = self._preflight_guard_check("read")
+        if prov is None or err:
+            return False
+        reboot_fn = getattr(prov, "reboot_ecu", None)
+        if not callable(reboot_fn):
+            msg = f"Provider {prov.provider_id!r} does not support explicit ECU reboot."
+            self._last_start_error = msg
+            self._append_log(msg)
+            return False
+        tid, channel = self._snapshot_transport_selection()
+        self._op_seq += 1
+        seq = self._op_seq
+        self._operation_active = True
+        self._pending_op_seq = seq
+        self._pending_result = None
+        self._pending_done = False
+        self._op_started_at = time.monotonic()
+        self._current_state = "preflight"
+        self.state_label.setText("State: REBOOTING ECU")
+        self.progress_bar.setFormat("%p%")
+        self.progress_bar.setValue(0)
+        if self._on_flashing_active_changed is not None:
+            self._on_flashing_active_changed(True)
+        self._sync_controls()
+        with self._signal_lock:
+            self._worker_running = True
+        dashboard_log.logger().info("flasher reboot_ecu start (provider=%s)", prov.provider_id)
+
+        def _runner() -> None:
+            conn = None
+            owns = False
+            result: FlashResult | None = None
+            err_msg = ""
+            try:
+                conn, owns = self._open_connection(prov, transport_id=tid, channel=channel)
+                res = reboot_fn(conn)
+                result = res if isinstance(res, FlashResult) else FlashResult(ok=bool(res), detail=str(res))
+            except Exception as exc:
+                err_msg = str(exc)
+                result = FlashResult(ok=False, detail=err_msg)
+            finally:
+                self._close_connection(conn, owns)
+                self._emit_safe(self._signals.reboot_finished, seq, result, err_msg)
+                with self._signal_lock:
+                    self._worker_running = False
+                    if self._defer_signal_delete:
+                        try:
+                            self._signals.worker_exited.emit()
+                        except RuntimeError:
+                            pass
+
+        th = threading.Thread(target=_runner, name=f"vq-flash-reboot-{seq}", daemon=True)
+        self._worker_thread = th
+        th.start()
+        return True
+
+    def run_reboot_ecu(self) -> FlashResult:
+        if not self.start_reboot_ecu():
+            return FlashResult(ok=False, detail=self._last_start_error or "ECU reboot could not be started")
+        res = self.wait_for_operation()
+        return res if isinstance(res, FlashResult) else FlashResult(ok=False, detail="ECU reboot timed out")
 
     # ------------------------------------------------------------------
     # UI button handlers
@@ -2766,8 +2957,12 @@ class FlashDialog(QDialog):
             data,
             backup_path=bkp,
             only_changed_pages=confirm_dlg.selected_only_changed_pages(),
+            auto_reboot=confirm_dlg.selected_auto_reboot(),
             confirmed=True,
         )
+
+    def _on_reboot_ecu_clicked(self) -> None:
+        self.start_reboot_ecu()
 
     def _on_verify_clicked(self) -> None:
         self.start_verify()
@@ -2859,6 +3054,7 @@ class FlashDialog(QDialog):
                 self._signals.identify_finished,
                 self._signals.eeprom_finished,
                 self._signals.eeprom_write_finished,
+                self._signals.reboot_finished,
             ):
                 try:
                     sig.disconnect()

@@ -436,8 +436,15 @@ class UpdateDialog(QDialog):
         if result.update_available:
             skip_note = " (previously skipped)" if result.skipped else ""
             pre_tag = " [pre-release]" if latest.prerelease else ""
-            self.status_label.setText(f"Update available: v{latest.version}{pre_tag}{skip_note}")
-            changelog = extract_changelog_markdown(latest.body)
+            span_note = (
+                f" ({len(result.releases_between)} releases since v{result.current_version})"
+                if len(result.releases_between) > 1
+                else ""
+            )
+            self.status_label.setText(
+                f"Update available: v{latest.version}{pre_tag}{span_note}{skip_note}"
+            )
+            changelog = result.changelog_markdown or extract_changelog_markdown(latest.body)
             if changelog:
                 try:
                     self.notes_browser.setMarkdown(changelog)

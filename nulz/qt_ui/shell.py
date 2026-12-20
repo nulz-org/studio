@@ -272,6 +272,7 @@ class DashboardMainWindow(QMainWindow):
         self._mounted_plugin_widget_factories: set[str] = set()
         self._mounted_plugin_widget_factory_refs: dict[str, Any] = {}
         self._last_plugin_menu_sig: tuple | None = None
+        self._channel_display_labels: dict[tuple[str, str], str] = {}
         self.map_badge: QLabel | None = None
         self.page_switch_btn: QToolButton | None = None
         self._workspace: Workspace = dashboard_settings.effective_workspace(
@@ -394,6 +395,30 @@ class DashboardMainWindow(QMainWindow):
     def theme(self) -> ThemeTokens:
         return self._theme
 
+    def _set_channel_display_label(self, interface: str, channel: str, label: str) -> None:
+        iface = (interface or "").strip().lower()
+        ch = (channel or "").strip()
+        lbl = (label or "").strip()
+        if iface and ch and lbl:
+            self._channel_display_labels[(iface, ch)] = lbl
+
+    def _format_channel_display(self) -> str:
+        ch = (self._channel or "").strip()
+        iface = (self._transport_interface or "").strip().lower()
+        if not ch or iface != "gs_usb":
+            return ch
+        key = (iface, ch)
+        cached = self._channel_display_labels.get(key)
+        if cached is not None:
+            return cached
+        if self._demo or self.plan.smoke_test:
+            return ch
+        from tools.can_dashboard.transport.python_can import resolve_channel_display_name
+
+        resolved = resolve_channel_display_name(iface, ch)
+        self._channel_display_labels[key] = resolved
+        return resolved
+
     def _make_vdivider(self) -> QFrame:
         div = QFrame(self)
         div.setFrameShape(QFrame.Shape.VLine)
@@ -456,6 +481,12 @@ class DashboardMainWindow(QMainWindow):
             shortcut="Alt+R",
             checkable=True,
         )
+        self.act_flasher = _mk(
+            "ECU Flasher...",
+            "Flasher",
+            "ECU Flasher (Read / Write ROM & EEPROM)",
+            self.open_flash_dialog,
+        )
         self.act_settings = _mk(
             "Settings...",
             "Settings",
@@ -487,6 +518,7 @@ class DashboardMainWindow(QMainWindow):
         self.mark_btn = self.add_toolbar_action_button(self.top_bar, self.act_mark)
         self.replay_btn = self.add_toolbar_action_button(self.top_bar, self.act_replay)
         self.top_bar.addSeparator()
+        self.flasher_btn = self.add_toolbar_action_button(self.top_bar, self.act_flasher)
         self.settings_btn = self.add_toolbar_action_button(self.top_bar, self.act_settings)
 
         # Off-toolbar labels kept updated for status queries; live state lives in QStatusBar.
@@ -1433,6 +1465,7 @@ class DashboardMainWindow(QMainWindow):
         self.act_replay.setChecked(replay_open)
         self.act_replay.blockSignals(False)
 
+        self.act_flasher.setIcon(render_icon("chip", t.soft, ico_s))
         self.act_settings.setIcon(render_icon("gear", t.soft, ico_s))
 
         ch_icon = render_icon("channels", t.text if ch_open else t.soft, scaled_px(14))
@@ -1612,6 +1645,7 @@ class DashboardMainWindow(QMainWindow):
         self.act_record.setEnabled(not eff_in_replay and not flashing and (eff_recording or eff_connected))
         self.act_mark.setEnabled(eff_recording and not eff_in_replay and not flashing)
         self.act_replay.setEnabled(not flashing)
+        self.act_flasher.setEnabled(not flashing)
         self.act_settings.setEnabled(not flashing)
         if getattr(self, "page_switch_btn", None) is not None:
             self.page_switch_btn.setEnabled(not flashing)
@@ -1730,7 +1764,11 @@ class DashboardMainWindow(QMainWindow):
         ):
             self._last_dock_refresh_mono = now
             self.channel_dock.refresh_values(self.controller)
-        source_short = "Trace" if in_replay else ("Demo" if self._demo else self._channel)
+        source_short = (
+            "Trace"
+            if in_replay
+            else ("Demo" if self._demo else self._format_channel_display())
+        )
         plugin_segments: list[tuple[str, str]] = []
         for contributor in tuple(self._status_bar_contributors):
             try:
@@ -3242,6 +3280,7 @@ class DashboardMainWindow(QMainWindow):
             logs_dir=self.controller.settings.logs_dir,
             show_fps_overlay=self.controller.settings.show_fps_overlay,
             channel=self._channel,
+            channel_label=self._format_channel_display(),
             can_id=self._can_id,
             ack=self._ack,
             demo=self._demo,
@@ -3285,6 +3324,8 @@ class DashboardMainWindow(QMainWindow):
         self._transport_provider = res.provider_id
         self._transport_interface = res.interface
         self._channel = res.channel
+        if res.channel_label:
+            self._set_channel_display_label(res.interface, res.channel, res.channel_label)
         self._bitrate = res.bitrate
         self._ack = res.ack
         self._demo = res.demo
@@ -3606,6 +3647,7 @@ class DashboardMainWindow(QMainWindow):
             transport_registry=self.plugin_host.transports,
             default_transport_provider=self._transport_provider,
             default_channel=self._channel,
+            default_channel_label=self._format_channel_display(),
             default_interface=self._transport_interface,
             default_bitrate=self._bitrate,
             default_reset_channel=bool(getattr(self.controller, "reset_channel", False)),

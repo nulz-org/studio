@@ -63,6 +63,7 @@ from tools.hitachi_flasher import (
     extract_gs_usb_device_from_python_can,
     probe_candlelight_isotp,
     recalc_dual_sum16,
+    reboot_eeprom_kernel,
     run_eeprom_kernel_read,
     run_eeprom_kernel_write,
     verify_dual_sum16,
@@ -392,6 +393,7 @@ class HitachiCanFlashProvider:
         on_status: Callable[[int, int, str], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
         use_ram_kernel: bool = True,
+        auto_reboot: bool = True,
     ) -> bytes:
         cb = self._compose_progress_cb(on_progress, on_status)
         with self._open_flasher(connection) as flasher:
@@ -402,6 +404,7 @@ class HitachiCanFlashProvider:
                     cancel_check=cancel_check,
                     clock=self._clock,
                     sleep=self._sleep,
+                    auto_reboot=auto_reboot,
                 )
                 return rep.data
             return flasher.read_eeprom(on_progress=cb, cancel_check=cancel_check)
@@ -414,6 +417,7 @@ class HitachiCanFlashProvider:
         confirmed: bool = False,
         backup_path: Path | str | None = None,
         only_changed_pages: bool = True,
+        auto_reboot: bool = False,
         on_status: Callable[[int, int, str], None] | None = None,
         on_stage: Callable[[str], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
@@ -422,12 +426,14 @@ class HitachiCanFlashProvider:
             return FlashResult(
                 ok=False,
                 detail="Hitachi CAN EEPROM write rejected: confirmed=True required.",
+                ecu_modified=False,
             )
         target = bytes(image)
         if len(target) != EEP_TOTAL_SIZE:
             return FlashResult(
                 ok=False,
                 detail=f"Hitachi CAN EEPROM write rejected: image must be {EEP_TOTAL_SIZE} bytes, got {len(target)}.",
+                ecu_modified=False,
             )
         if backup_path is not None:
             bkp = Path(backup_path)
@@ -435,6 +441,7 @@ class HitachiCanFlashProvider:
                 return FlashResult(
                     ok=False,
                     detail=f"Hitachi CAN EEPROM write rejected: backup path already exists ({bkp}).",
+                    ecu_modified=False,
                 )
 
         try:
@@ -449,11 +456,17 @@ class HitachiCanFlashProvider:
                     cancel_check=cancel_check,
                     clock=self._clock,
                     sleep=self._sleep,
+                    auto_reboot=auto_reboot,
                 )
             bkp_note = (
                 f"; pre-write backup saved to {saved_bkp} (SHA-256: {cur_rep.sha256[:12]})"
                 if saved_bkp is not None
                 else f"; pre-write EEPROM SHA-256: {cur_rep.sha256[:12]}"
+            )
+            reboot_note = (
+                "; ECU rebooted via WDT"
+                if auto_reboot
+                else "; RAM-kernel kept active (use Reboot ECU when finished)"
             )
             return FlashResult(
                 ok=True,
@@ -462,8 +475,9 @@ class HitachiCanFlashProvider:
                 detail=(
                     f"Hitachi CAN EEPROM write complete ({wrep.pages_written} page(s) written, "
                     f"{wrep.pages_skipped} skipped, CRC-16: 0x{wrep.crc16_ecu:04X}, "
-                    f"SHA-256: {wrep.sha256[:12]}, {wrep.elapsed_s:.2f}s{bkp_note})."
+                    f"SHA-256: {wrep.sha256[:12]}, {wrep.elapsed_s:.2f}s{bkp_note}{reboot_note})."
                 ),
+                ecu_modified=wrep.pages_written > 0,
             )
         except (
             EepKernelError,
@@ -478,6 +492,50 @@ class HitachiCanFlashProvider:
             OSError,
         ) as exc:
             return FlashResult(ok=False, detail=str(exc))
+
+    def reboot_ecu(
+        self,
+        connection: Any,
+        *,
+        on_progress: Callable[[int, int, str], None] | None = None,
+    ) -> FlashResult:
+        """Explicitly reboot the ECU out of RAM-kernel / bootloader back to application."""
+        try:
+            with self._open_flasher(connection) as flasher:
+                method, ident = reboot_eeprom_kernel(
+                    flasher,
+                    on_progress=on_progress,
+                    clock=self._clock,
+                    sleep=self._sleep,
+                )
+            method_label = "WDT 0xA7" if method == "ram_kernel_wdt" else "session 10 81"
+            if ident is not None:
+                parts = []
+                if ident.rom_id:
+                    parts.append(f"ROM ID: {ident.rom_id}")
+                if ident.part_number:
+                    parts.append(f"Part: {ident.part_number}")
+                if ident.battery_voltage_v is not None:
+                    parts.append(f"{ident.battery_voltage_v:.2f} V")
+                info = f" ({', '.join(parts)})" if parts else ""
+                mode = "bootloader" if ident.in_bootloader else "application"
+                return FlashResult(
+                    ok=True,
+                    detail=f"ECU rebooted into {mode} via {method_label}{info}.",
+                    ecu_modified=False,
+                )
+            return FlashResult(
+                ok=True,
+                detail=f"ECU reboot command sent via {method_label} (re-identify to confirm application mode).",
+                ecu_modified=False,
+            )
+        except (
+            EepKernelError,
+            FlashProtocolError,
+            HitachiTransportError,
+            ProtocolError,
+        ) as exc:
+            return FlashResult(ok=False, detail=str(exc), ecu_modified=False)
 
     def verify_image_checksums(self, image: bytes | bytearray) -> ChecksumReport | None:
         """Verify Hitachi bootloader dual-SUM16 checksums (0x8200 / 0x20000) without a RomDefinition."""
@@ -568,8 +626,10 @@ class HitachiCanFlashProvider:
             return FlashResult(
                 ok=False,
                 detail="Hitachi CAN write rejected: confirmed=True required.",
+                ecu_modified=False,
             )
         ref = self._matching_reference(connection, len(image))
+        wrote_ok = False
         try:
             with self._open_flasher(connection) as flasher:
                 rep = flasher.write_rom(
@@ -577,23 +637,34 @@ class HitachiCanFlashProvider:
                     reference_image=ref,
                     on_progress=self._wrap_progress(on_progress, skip_erase_polls=True),
                 )
+            wrote_ok = bool(rep.ok)
             return FlashResult(
                 ok=rep.ok,
                 bytes_transferred=rep.bytes_written,
                 sha256=rep.sha256,
                 detail=rep.detail,
+                ecu_modified=True if rep.bytes_written > 0 else False,
+            )
+        except (FlashSafetyViolationError, FlashCancelledError) as exc:
+            return FlashResult(ok=False, detail=str(exc), ecu_modified=False)
+        except FlashWriteInterruptedError as exc:
+            return FlashResult(
+                ok=False,
+                bytes_transferred=exc.bytes_written,
+                detail=str(exc),
+                ecu_modified=True,
             )
         except (
-            FlashSafetyViolationError,
-            FlashWriteInterruptedError,
-            FlashCancelledError,
             FlashProtocolError,
             HitachiTransportError,
             ProtocolError,
         ) as exc:
-            return FlashResult(ok=False, detail=str(exc))
+            return FlashResult(ok=False, detail=str(exc), ecu_modified=False)
         finally:
-            self._last_read = None
+            if wrote_ok:
+                self.prime_reference(connection, image)
+            else:
+                self._last_read = None
 
     def write_blocks(
         self,
@@ -608,11 +679,13 @@ class HitachiCanFlashProvider:
             return FlashResult(
                 ok=False,
                 detail="Hitachi CAN block write rejected: confirmed=True required.",
+                ecu_modified=False,
             )
         if not image:
             return FlashResult(
                 ok=False,
                 detail="Hitachi CAN block write rejected: image is empty.",
+                ecu_modified=False,
             )
         block_set = {int(b) for b in blocks}
         if not block_set:
@@ -621,6 +694,7 @@ class HitachiCanFlashProvider:
                 bytes_transferred=0,
                 sha256=hashlib.sha256(image).hexdigest(),
                 detail="No differing erase blocks to write.",
+                ecu_modified=False,
             )
         caps = self.capabilities()
         total_blocks = len(caps.erase_blocks) if caps.erase_blocks else (len(image) // _AUTO_BLOCK_SIZE)
@@ -631,6 +705,7 @@ class HitachiCanFlashProvider:
                     f"Hitachi CAN block write rejected: image size 0x{len(image):X} "
                     "is too small for block addressing."
                 ),
+                ecu_modified=False,
             )
         invalid_blocks = sorted(b for b in block_set if b < 0 or b >= total_blocks)
         if invalid_blocks:
@@ -640,6 +715,7 @@ class HitachiCanFlashProvider:
                     f"Hitachi CAN block write rejected: out-of-range block indices "
                     f"{invalid_blocks} (valid range 0..{total_blocks - 1})."
                 ),
+                ecu_modified=False,
             )
         if block_set & _LOW_ROM_BLOCK_INDICES:
             return FlashResult(
@@ -648,6 +724,7 @@ class HitachiCanFlashProvider:
                     f"Hitachi CAN block write rejected: blocks {sorted(block_set & _LOW_ROM_BLOCK_INDICES)} "
                     "overlap protected low-ROM [0x0000..0x7FFF]."
                 ),
+                ecu_modified=False,
             )
 
         ref = self._matching_reference(connection, len(image))
@@ -656,6 +733,7 @@ class HitachiCanFlashProvider:
             if self._mcu_mode() == "AUTO"
             else _EXPLICIT_CAL_BLOCK_INDICES
         )
+        wrote_ok = False
         try:
             with self._open_flasher(connection) as flasher:
                 if block_set <= cal_blocks and ref is not None:
@@ -670,23 +748,34 @@ class HitachiCanFlashProvider:
                         reference_image=ref,
                         on_progress=self._wrap_progress(on_progress, skip_erase_polls=True),
                     )
+            wrote_ok = bool(rep.ok)
             return FlashResult(
                 ok=rep.ok,
                 bytes_transferred=rep.bytes_written,
                 sha256=rep.sha256,
                 detail=rep.detail,
+                ecu_modified=True if rep.bytes_written > 0 else False,
+            )
+        except (FlashSafetyViolationError, FlashCancelledError) as exc:
+            return FlashResult(ok=False, detail=str(exc), ecu_modified=False)
+        except FlashWriteInterruptedError as exc:
+            return FlashResult(
+                ok=False,
+                bytes_transferred=exc.bytes_written,
+                detail=str(exc),
+                ecu_modified=True,
             )
         except (
-            FlashSafetyViolationError,
-            FlashWriteInterruptedError,
-            FlashCancelledError,
             FlashProtocolError,
             HitachiTransportError,
             ProtocolError,
         ) as exc:
-            return FlashResult(ok=False, detail=str(exc))
+            return FlashResult(ok=False, detail=str(exc), ecu_modified=False)
         finally:
-            self._last_read = None
+            if wrote_ok:
+                self.prime_reference(connection, image)
+            else:
+                self._last_read = None
 
     def recover_ecu(
         self,
@@ -700,30 +789,43 @@ class HitachiCanFlashProvider:
             return FlashResult(
                 ok=False,
                 detail="Hitachi CAN recovery rejected: confirmed=True required.",
+                ecu_modified=False,
             )
+        wrote_ok = False
         try:
             with self._open_flasher(connection) as flasher:
                 rep = flasher.recover_ecu(
                     backup_image,
                     on_progress=self._wrap_progress(on_progress, skip_erase_polls=True),
                 )
+            wrote_ok = bool(rep.ok)
             return FlashResult(
                 ok=rep.ok,
                 bytes_transferred=rep.bytes_written,
                 sha256=rep.sha256,
                 detail=rep.detail,
+                ecu_modified=True if rep.bytes_written > 0 else False,
+            )
+        except (FlashSafetyViolationError, FlashCancelledError) as exc:
+            return FlashResult(ok=False, detail=str(exc), ecu_modified=False)
+        except FlashWriteInterruptedError as exc:
+            return FlashResult(
+                ok=False,
+                bytes_transferred=exc.bytes_written,
+                detail=str(exc),
+                ecu_modified=True,
             )
         except (
-            FlashSafetyViolationError,
-            FlashWriteInterruptedError,
-            FlashCancelledError,
             FlashProtocolError,
             HitachiTransportError,
             ProtocolError,
         ) as exc:
-            return FlashResult(ok=False, detail=str(exc))
+            return FlashResult(ok=False, detail=str(exc), ecu_modified=False)
         finally:
-            self._last_read = None
+            if wrote_ok:
+                self.prime_reference(connection, backup_image)
+            else:
+                self._last_read = None
 
 
 class HitachiCanFlashPlugin:

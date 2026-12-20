@@ -105,6 +105,64 @@ def _normalize_channel_for_interface(interface: str, channel: str) -> Any:
     return cleaned
 
 
+def format_gs_usb_label(product: str, channel: str) -> str:
+    """Format a human-readable gs_usb display name while keeping bus:addr visible."""
+    ch = str(channel or "").strip()
+    prod = str(product or "").strip()
+    if not prod:
+        return ch
+    if not ch or ch in prod:
+        return prod
+    return f"{prod} ({ch})"
+
+
+def resolve_channel_display_name(interface: str, channel: str) -> str:
+    """Resolve a friendly display label for ``gs_usb`` channels (e.g. ``canable F072 gs_usb (128:5)``)."""
+    ch = str(channel or "").strip()
+    if not ch or (interface or "").strip().lower() != "gs_usb":
+        return ch
+    try:
+        ensure_pyusb_libusb_backend()
+        from tools.hitachi_flasher.candlelight_isotp import _find_gs_usb_devices
+        import usb.util
+
+        for idx, dev in enumerate(_find_gs_usb_devices()):
+            try:
+                bus_val = getattr(dev, "bus", None)
+                addr_val = getattr(dev, "address", None)
+                dev_ch = (
+                    f"{int(bus_val)}:{int(addr_val)}"
+                    if bus_val is not None and addr_val is not None
+                    else str(idx)
+                )
+                if dev_ch != ch and str(idx) != ch:
+                    continue
+                prod = ""
+                prev_timeout = getattr(dev, "default_timeout", None)
+                try:
+                    if prev_timeout is not None:
+                        dev.default_timeout = min(int(prev_timeout), 200)
+                    prod = str(getattr(dev, "product", "") or "").strip()
+                except Exception:
+                    prod = ""
+                finally:
+                    if prev_timeout is not None:
+                        try:
+                            dev.default_timeout = prev_timeout
+                        except Exception:
+                            pass
+                if prod:
+                    return format_gs_usb_label(prod, ch)
+            finally:
+                try:
+                    usb.util.dispose_resources(dev)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return ch
+
+
 def _build_python_can_kwargs(config: TransportConfig, can_module: Any) -> dict[str, Any]:
     iface = (config.interface or "pcan").strip().lower()
     channel = _normalize_channel_for_interface(iface, config.channel)
@@ -487,7 +545,7 @@ class PythonCanTransport(TransportProvider):
                             if bus_val is not None and addr_val is not None
                             else str(idx)
                         )
-                        label = f"gs_usb: {prod} ({ch})" if prod else f"gs_usb: {ch}"
+                        label = f"gs_usb: {format_gs_usb_label(prod, ch)}"
                         _add(
                             "gs_usb",
                             ch,

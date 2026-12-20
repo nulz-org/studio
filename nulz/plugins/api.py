@@ -627,6 +627,7 @@ class FlashResult:
     bytes_transferred: int = 0
     sha256: str = ""
     detail: str = ""
+    ecu_modified: bool | None = None
 
 
 @runtime_checkable

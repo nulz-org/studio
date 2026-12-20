@@ -29,7 +29,7 @@ from tools.hitachi_flasher import (
     HitachiFlasherConfig,
     build_synthetic_rom,
 )
-from tools.hitachi_flasher.tests.test_eep_kernel_client import _HandoffCanBus
+from tools.hitachi_flasher.simulator import HitachiEepHandoffBus as _HandoffCanBus
 
 
 def _ensure_qapp() -> QApplication:
@@ -162,6 +162,9 @@ def test_flash_dialog_eeprom_buttons_confirm_dialog_and_e2e_read_write(tmp_path:
         assert bad_bkp_dlg.confirm_btn.isEnabled() is True
         assert bad_bkp_dlg.selected_backup_path() == fresh_bkp
         assert bad_bkp_dlg.selected_only_changed_pages() is True
+        # Auto-reboot WDT checkbox must be UNCHECKED by default for safety / multi-step workflows.
+        assert bad_bkp_dlg.auto_reboot_checkbox.isChecked() is False
+        assert bad_bkp_dlg.selected_auto_reboot() is False
         bad_bkp_dlg.close()
 
         # End-to-end Read EEPROM via FlashDialog worker
@@ -171,7 +174,7 @@ def test_flash_dialog_eeprom_buttons_confirm_dialog_and_e2e_read_write(tmp_path:
         assert read_out_path.read_bytes() == orig_eep
         assert "EEPROM read complete" in dlg.log_box.toPlainText()
 
-        # End-to-end Write EEPROM via FlashDialog worker
+        # End-to-end Write EEPROM via FlashDialog worker (auto_reboot=False default keeps RAM-kernel alive)
         res = dlg.run_write_eeprom(
             bytes(clone_eep),
             backup_path=fresh_bkp,
@@ -182,6 +185,15 @@ def test_flash_dialog_eeprom_buttons_confirm_dialog_and_e2e_read_write(tmp_path:
         assert fresh_bkp.read_bytes() == orig_eep
         assert bytes(sim.eeprom) == bytes(clone_eep)
         assert "1 page(s) written" in dlg.log_box.toPlainText()
+        assert bridge.kernel_bus is not None
+
+        # Explicit Reboot ECU button brings ECU back out of RAM-kernel to application mode.
+        assert dlg.reboot_ecu_btn.isHidden() is False
+        assert dlg.reboot_ecu_btn.isEnabled() is True
+        rb_res = dlg.run_reboot_ecu()
+        assert rb_res.ok is True, rb_res.detail
+        assert "into application" in rb_res.detail
+        assert bridge.kernel_bus is None
 
         # Operator abort during pre-write backup stops before writing and transitions to ABORTED.
         orig_read_all = hitachi_prov.write_eeprom
@@ -217,3 +229,137 @@ def test_flash_dialog_eeprom_buttons_confirm_dialog_and_e2e_read_write(tmp_path:
     finally:
         dlg.cleanup_signals()
         dlg.close()
+
+
+def test_flash_dialog_post_write_baseline_labels_settings_gs_usb_and_flasher_log(
+    tmp_path: Path,
+) -> None:
+    import logging
+
+    from tools.can_dashboard import logfile
+    from tools.can_dashboard.qt_ui.dialogs.settings_dialog import SettingsDialog
+    from tools.can_dashboard.transport.base import DiscoveredDevice, TransportRegistry
+    from tools.hitachi_flasher import recalc_dual_sum16
+
+    _ensure_qapp()
+    stock = bytearray(build_synthetic_rom(rom_size=0x180000, key32=0x04C9BD9F, part_tag=b"11ME3B00000"))
+    recalc_dual_sum16(stock)
+    stock_bytes = bytes(stock)
+
+    calmod = bytearray(stock_bytes)
+    calmod[0x9000] ^= 0x01
+    recalc_dual_sum16(calmod)
+    calmod_bytes = bytes(calmod)
+
+    sim = HitachiEcuSimulator(stock_bytes, part_number=b"11ME3B00000")
+    bridge = _HandoffCanBus(sim)
+    conn = _EepBridgeConnection(bridge)
+    conn.open()
+
+    reg = FlashRegistry()
+    hitachi_prov = _fast_hitachi_provider()
+    reg.register(hitachi_prov)
+
+    flash_log_path = tmp_path / logfile.FLASHER_FILE_NAME
+    flog = logfile.configure_flasher(flash_log_path)
+    dlg = FlashDialog(
+        reg,
+        connection_factory=lambda _prov: conn,
+        default_channel="128:5",
+        default_channel_label="canable F072 gs_usb (128:5)",
+        default_interface="gs_usb",
+    )
+    try:
+        dlg.select_provider(HITACHI_CAN_PROVIDER_ID)
+        assert "canable F072 gs_usb (128:5)" in dlg.connection_summary_label.text()
+
+        # 1. Read stock ROM -> establishes _ecu_baseline_bytes = stock_bytes.
+        read_out = dlg.run_read(tmp_path / "stock_read.bin")
+        assert read_out.ok is True
+        assert flash_log_path.exists()
+        assert "ROM" in flash_log_path.read_text(encoding="utf-8")
+
+        # 2. Load calmod via Browse (reference_image=None) -> checksum badge clarifies runtime32.
+        dlg.set_target_image(calmod_bytes, rom_definition=None, reference_image=None, label="calmod.bin")
+        assert dlg.check_checksum_badge.text() == "Checksums: dual-SUM16 OK (load ROM defs for runtime32)"
+
+        # 3. Write calmod in fast cal-only mode -> updates ECU baseline to calmod_bytes.
+        wr_out = dlg.run_write(
+            confirmed=True,
+            mode="block",
+            reference_image=dlg._best_reference_for_target(),
+        )
+        assert wr_out.ok is True, wr_out.error
+        assert bytes(sim.flash[0x8200:]) == calmod_bytes[0x8200:]
+
+        # 4. Browse back to stock_bytes -> confirm dialog must detect the diff against calmod,
+        # NOT falsely report "byte-identical to baseline ROM".
+        dlg.set_target_image(stock_bytes, rom_definition=None, reference_image=None, label="stock.bin")
+        confirm = dlg.build_confirm_dialog("write")
+        try:
+            assert confirm.mode_combo is not None
+            assert confirm.selected_write_choice() == "block_ref"
+            assert "Calibrations only (0x8200..0x1FFFF, fast)" in confirm.mode_combo.currentText()
+        finally:
+            confirm.close()
+
+        # 5. SettingsDialog displays friendly gs_usb label while committing technical channel "128:5".
+        class _FakeGsUsbProvider:
+            provider_id = "python-can"
+            display_name = "python-can"
+
+            class capabilities:
+                can_frames = True
+
+            def live_can_interfaces(self):
+                return ("pcan", "gs_usb")
+
+            def supported_interfaces(self):
+                return ("pcan", "gs_usb")
+
+            def is_available(self):
+                return (True, "ok")
+
+            def discover(self):
+                return [
+                    DiscoveredDevice(
+                        provider_id="python-can",
+                        interface="gs_usb",
+                        channel="128:5",
+                        label="gs_usb: canable F072 gs_usb (128:5)",
+                        protocol_hint="can",
+                    )
+                ]
+
+        treg = TransportRegistry()
+        treg.register(_FakeGsUsbProvider())  # type: ignore[arg-type]
+        sdlg = SettingsDialog(
+            theme="dark",
+            channel="128:5",
+            channel_label="canable F072 gs_usb (128:5)",
+            can_id=0x700,
+            ack=True,
+            demo=False,
+            autostart=False,
+            record_trc=False,
+            provider_id="python-can",
+            interface="gs_usb",
+            transport_registry=treg,
+        )
+        try:
+            assert sdlg.channel_combo.currentText() == "canable F072 gs_usb (128:5)"
+            sdlg.scan_adapters()
+            assert sdlg.channel_combo.currentText() == "canable F072 gs_usb (128:5)"
+            sdlg._on_apply()
+            assert sdlg.result_value is not None
+            assert sdlg.result_value.channel == "128:5"
+            assert sdlg.result_value.channel_label == "canable F072 gs_usb (128:5)"
+        finally:
+            sdlg.close()
+    finally:
+        dlg.cleanup_signals()
+        dlg.close()
+        for handler in tuple(flog.handlers):
+            flog.removeHandler(handler)
+            handler.close()
+        flog.addHandler(logging.NullHandler())

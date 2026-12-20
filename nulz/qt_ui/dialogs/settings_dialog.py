@@ -120,6 +120,19 @@ class SettingsDialogResult:
     skipped_version: str = ""
     toolbar_button_style: str = DEFAULT_TOOLBAR_BUTTON_STYLE
     dock_hover_open: bool = False
+    channel_label: str = ""
+
+
+def _display_label_for_device(dev: DiscoveredDevice) -> str:
+    """Return the user-facing combo label for a discovered adapter."""
+    if (dev.interface or "").strip().lower() == "gs_usb":
+        raw = str(dev.label or "").strip()
+        prefix = f"{dev.interface}: "
+        if raw.lower().startswith(prefix.lower()):
+            raw = raw[len(prefix) :].strip()
+        if raw:
+            return raw
+    return dev.channel
 
 
 class SoundOverridesDialog(QDialog):
@@ -238,6 +251,7 @@ class SettingsDialog(QDialog):
         logs_dir: str = "",
         show_fps_overlay: bool = False,
         channel: str,
+        channel_label: str = "",
         can_id: int,
         ack: bool,
         demo: bool,
@@ -461,9 +475,22 @@ class SettingsDialog(QDialog):
         if init_prov == "python-can":
             for ch in ("PCAN_USBBUS1", "PCAN_USBBUS2", "PCAN_USBBUS3", "PCAN_USBBUS4"):
                 self.channel_combo.addItem(ch)
-        if channel and self.channel_combo.findText(channel) < 0:
-            self.channel_combo.addItem(channel)
-        self.channel_combo.setCurrentText(channel)
+        init_iface = (interface or "").strip().lower()
+        friendly_ch = channel_label.strip() if init_iface == "gs_usb" else ""
+        if channel and friendly_ch and friendly_ch != channel:
+            init_dev = DiscoveredDevice(
+                provider_id=init_prov,
+                interface="gs_usb",
+                channel=channel,
+                label=f"gs_usb: {friendly_ch}",
+                protocol_hint="can",
+            )
+            self.channel_combo.addItem(friendly_ch, init_dev)
+            self.channel_combo.setCurrentIndex(self.channel_combo.count() - 1)
+        else:
+            if channel and self.channel_combo.findText(channel) < 0:
+                self.channel_combo.addItem(channel)
+            self.channel_combo.setCurrentText(channel)
         self.channel_combo.currentIndexChanged.connect(self._on_discovered_channel_selected)
         self.scan_adapters_btn = QPushButton("Scan...", conn_tab)
         self.scan_adapters_btn.setToolTip("Discover connected adapters, J2534 PassThru DLLs, and serial ports")
@@ -800,23 +827,35 @@ class SettingsDialog(QDialog):
                 app.restoreOverrideCursor()
 
         self._discovered_devices = list(found)
+        cur_idx = self.channel_combo.currentIndex()
         cur_text = self.channel_combo.currentText().strip()
-        stale_pcan_for_other = pid != "python-can" and cur_text.upper().startswith("PCAN_USBBUS")
+        cur_data = (
+            self.channel_combo.itemData(cur_idx)
+            if cur_idx >= 0 and self.channel_combo.itemText(cur_idx) == self.channel_combo.currentText()
+            else None
+        )
+        cur_channel = (
+            cur_data.channel
+            if isinstance(cur_data, DiscoveredDevice)
+            else cur_text
+        )
+        stale_pcan_for_other = pid != "python-can" and cur_channel.upper().startswith("PCAN_USBBUS")
         self.channel_combo.blockSignals(True)
         self.channel_combo.clear()
         for dev in found:
-            self.channel_combo.addItem(dev.channel, dev)
+            disp = _display_label_for_device(dev)
+            self.channel_combo.addItem(disp, dev)
             idx = self.channel_combo.count() - 1
             self.channel_combo.setItemData(idx, dev.label, role=3)  # Qt.ItemDataRole.ToolTipRole
-        matched_idx = next((i for i, d in enumerate(found) if d.channel == cur_text), -1)
+        matched_idx = next((i for i, d in enumerate(found) if d.channel == cur_channel), -1)
         if matched_idx >= 0:
             self.channel_combo.setCurrentIndex(matched_idx)
         elif found:
             if cur_text and not stale_pcan_for_other:
-                self.channel_combo.addItem(cur_text, None)
+                self.channel_combo.addItem(cur_text, cur_data if isinstance(cur_data, DiscoveredDevice) else None)
             self.channel_combo.setCurrentIndex(0)
         elif cur_text and not stale_pcan_for_other:
-            self.channel_combo.addItem(cur_text, None)
+            self.channel_combo.addItem(cur_text, cur_data if isinstance(cur_data, DiscoveredDevice) else None)
             self.channel_combo.setCurrentText(cur_text)
         self.channel_combo.blockSignals(False)
         if self.channel_combo.currentIndex() >= 0:
@@ -895,7 +934,19 @@ class SettingsDialog(QDialog):
                 self.error_label.show()
                 self.interface_combo.setFocus()
                 return
-        channel = self.channel_combo.currentText().strip()
+        cur_ch_idx = self.channel_combo.currentIndex()
+        cur_ch_data = (
+            self.channel_combo.itemData(cur_ch_idx)
+            if cur_ch_idx >= 0
+            and self.channel_combo.itemText(cur_ch_idx) == self.channel_combo.currentText()
+            else None
+        )
+        if isinstance(cur_ch_data, DiscoveredDevice):
+            channel = cur_ch_data.channel.strip()
+            channel_label = _display_label_for_device(cur_ch_data)
+        else:
+            channel = self.channel_combo.currentText().strip()
+            channel_label = ""
         if not channel:
             if provider_id == "python-can":
                 from tools.can_dashboard.transport.python_can import _INTERFACE_DEFAULT_CHANNELS
@@ -963,6 +1014,7 @@ class SettingsDialog(QDialog):
                 self.toolbar_style_combo.currentData()
             ),
             dock_hover_open=self.dock_hover_check.isChecked(),
+            channel_label=channel_label if interface == "gs_usb" else "",
         )
         self._committed = True
         self.accept()

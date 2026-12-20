@@ -848,3 +848,81 @@ def test_dashboard_hitachi_provider_eeprom_ram_kernel_read_and_write(tmp_path: P
     assert bkp_path.read_bytes() == orig_eep
     assert bytes(sim.eeprom) == bytes(clone_eep)
     assert "backup" in stages and "writing" in stages
+    # Default auto_reboot=False keeps RAM-kernel active until explicit reboot_ecu().
+    assert bridge.kernel_bus is not None
+    rb = provider.reboot_ecu(conn)
+    assert rb.ok is True, rb.detail
+    assert "WDT 0xA7" in rb.detail
+    assert "into application" in rb.detail
+    assert bridge.kernel_bus is None
+
+
+def test_hitachi_block_write_identical_cal_blocks_and_pre_erase_not_corrupted() -> None:
+    """Identical Hitachi block-mode write targets cal blocks (never 0..7), and pre-erase errors stay safe."""
+    stock = build_synthetic_rom(rom_size=0x180000, key32=0x04C9BD9F, part_tag=b"11ME3B00000")
+    sim = HitachiEcuSimulator(stock, part_number=b"11ME3B00000")
+    conn = _SimulatorDashboardConnection(sim)
+    conn.open()
+    provider = _fast_provider(mcu="auto", qualified=True)
+    sm = FlashStateMachine()
+
+    # 1. Read ROM reports block_index / block_total on progress callbacks.
+    read_blocks: list[tuple[int | None, int | None]] = []
+    read_out = sm.read_rom(
+        provider,
+        conn,
+        on_progress=lambda p: read_blocks.append((p.block_index, p.block_total)),
+    )
+    assert read_out.ok is True
+    assert any(bi is not None and bt is not None and bt > 0 for bi, bt in read_blocks)
+
+    # 2. Block-mode write with byte-identical reference selects cal blocks [8..31], never protected [0..7].
+    policy = FlashPolicy(
+        read_only=False,
+        dry_run=False,
+        allow_unqualified_write=False,
+        require_checksum=False,
+        require_rom_id_match=False,
+        require_size_match=True,
+        require_readback_backup=False,
+        verify_after_write=False,
+        require_confirmation_token=False,
+    )
+    out = sm.write_rom(
+        provider,
+        conn,
+        stock,
+        policy=policy,
+        confirmed=True,
+        mode="block",
+        reference_image=stock,
+    )
+    assert out.ok is True, out.error
+    assert out.blocks_written and all(b >= 8 for b in out.blocks_written)
+
+    # 3. Pre-erase rejection sets ecu_corrupted_possible=False (no false CRITICAL alarm).
+    bad_conn_sim = HitachiEcuSimulator(stock, part_number=b"11ME3B00000", battery_voltage_v=10.2)
+    bad_conn = _SimulatorDashboardConnection(bad_conn_sim)
+    bad_conn.open()
+    low_v_out = sm.write_rom(
+        provider,
+        bad_conn,
+        stock,
+        policy=FlashPolicy(
+            read_only=False,
+            dry_run=False,
+            allow_unqualified_write=False,
+            require_checksum=False,
+            require_rom_id_match=False,
+            require_size_match=True,
+            require_readback_backup=False,
+            verify_after_write=False,
+            require_confirmation_token=False,
+            min_battery_voltage=10.0,  # let provider's own 11.0 V check reject pre-erase
+        ),
+        confirmed=True,
+        mode="full",
+    )
+    assert low_v_out.ok is False
+    assert low_v_out.ecu_corrupted_possible is False
+    assert low_v_out.blocks_written == ()

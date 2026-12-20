@@ -1422,11 +1422,30 @@ class FlashStateMachine:
 
             def _prog(done: int, total: int) -> None:
                 self._check_cancelled()
+                blk_idx: int | None = None
+                blk_total: int | None = None
+                if total > 0:
+                    if caps.erase_blocks:
+                        blk_total = len(caps.erase_blocks)
+                        if done <= 0:
+                            blk_idx = 0
+                        else:
+                            blk_idx = blk_total
+                            for idx, (_s, end) in enumerate(caps.erase_blocks, start=1):
+                                if done <= end:
+                                    blk_idx = idx
+                                    break
+                    else:
+                        blk_sz = max(1, int(caps.block_size or 0x1000))
+                        blk_total = max(1, (total + blk_sz - 1) // blk_sz)
+                        blk_idx = min(blk_total, max(0, (done + blk_sz - 1) // blk_sz))
                 self._set_state(
                     "reading",
                     on_progress=on_progress,
                     bytes_done=done,
                     bytes_total=total,
+                    block_index=blk_idx,
+                    block_total=blk_total,
                     message=f"Reading ECU ROM ({_format_size(done)} / {_format_size(total)})...",
                 )
 
@@ -1872,6 +1891,30 @@ class FlashStateMachine:
             total_blocks = _total_blocks_for_image(
                 len(img), block_size=caps.block_size, erase_blocks=caps.erase_blocks
             )
+            def _writable_blocks(*, cal_only: bool = False) -> tuple[int, ...]:
+                prot = max(0, int(caps.protected_prefix_bytes or 0))
+                cal_end = 0x20000
+                if caps.erase_blocks:
+                    out = []
+                    for idx, (b_start, b_end) in enumerate(caps.erase_blocks):
+                        if b_start < prot and b_end <= prot:
+                            continue
+                        if cal_only and b_start >= cal_end:
+                            continue
+                        out.append(idx)
+                    return tuple(out)
+                blk_sz = max(1, int(caps.block_size or 0x1000))
+                out = []
+                for idx in range(total_blocks):
+                    b_start = idx * blk_sz
+                    b_end = min(len(img), b_start + blk_sz)
+                    if b_end <= prot:
+                        continue
+                    if cal_only and b_start >= cal_end:
+                        continue
+                    out.append(idx)
+                return tuple(out)
+
             write_blocks_fn = getattr(provider, "write_blocks", None)
             use_block_write = (
                 mode == "block" and caps.supports_block_write and callable(write_blocks_fn)
@@ -1892,6 +1935,11 @@ class FlashStateMachine:
                     raise RuntimeError(
                         "block diff yielded no valid in-range erase blocks for target image; aborting before erase"
                     )
+            elif use_block_write:
+                is_hitachi_protected = int(caps.protected_prefix_bytes or 0) == 0x8200
+                target_blocks = _writable_blocks(cal_only=is_hitachi_protected)
+                if not target_blocks:
+                    target_blocks = tuple(range(total_blocks))
             else:
                 target_blocks = tuple(range(total_blocks))
             actual_blocks = target_blocks if use_block_write else tuple(range(total_blocks))
@@ -1984,6 +2032,7 @@ class FlashStateMachine:
                     on_progress=_write_prog,
                 )
             if not res.ok:
+                corrupted = res.ecu_modified is not False
                 self._set_state(
                     "error",
                     on_progress=on_progress,
@@ -1999,8 +2048,8 @@ class FlashStateMachine:
                     backup_path=backup_path,
                     compare_report=compare_report,
                     preflight=preflight,
-                    blocks_written=actual_blocks,
-                    ecu_corrupted_possible=True,
+                    blocks_written=actual_blocks if corrupted else (),
+                    ecu_corrupted_possible=corrupted,
                     error=res.detail or "ECU flash write failed",
                 )
 
@@ -2260,6 +2309,7 @@ class FlashStateMachine:
                     on_progress=_rec_prog,
                 )
             if not res.ok:
+                corrupted = res.ecu_modified is not False
                 self._set_state(
                     "error",
                     on_progress=on_progress,
@@ -2273,8 +2323,8 @@ class FlashStateMachine:
                     bytes_transferred=res.bytes_transferred,
                     sha256=img_sha,
                     preflight=preflight,
-                    blocks_written=all_blocks,
-                    ecu_corrupted_possible=True,
+                    blocks_written=all_blocks if corrupted else (),
+                    ecu_corrupted_possible=corrupted,
                     error=res.detail or "ECU recovery write failed",
                 )
 

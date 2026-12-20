@@ -991,7 +991,7 @@ def test_qt_step0a2_multi_rom_ux_parity(qt_app, tmp_path, monkeypatch):
         plugin.set_compare_view("delta")
         diff_dlg = RomDiffSummaryDialog(sess_a, parent=window)
         assert diff_dlg.against_combo.count() == 2
-        diff_dlg.against_combo.setCurrentIndex(1)
+        assert diff_dlg.against_combo.currentData() == "compare"
         assert diff_dlg.table.rowCount() >= 3
         diff_dlg.close()
 

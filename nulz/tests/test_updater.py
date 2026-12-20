@@ -1378,6 +1378,78 @@ class SafetyAndInstallHandoffTest(unittest.TestCase):
         )
         self.assertEqual(updater.extract_changelog_markdown(only_boilerplate), "")
 
+    def test_multi_release_changelog_aggregates_all_intermediate_releases(self) -> None:
+        def _mk_rel(ver: str, note: str, pub: str) -> dict:
+            return {
+                "tag_name": f"v{ver}",
+                "name": f"v{ver}",
+                "draft": False,
+                "prerelease": False,
+                "published_at": pub,
+                "html_url": f"https://github.com/irudoy/v/releases/tag/v{ver}",
+                "body": f"Build from commit `1111111`.\n\n## Changes\n- {note}\n\n## Artifacts\n| File |\n",
+                "assets": [
+                    {
+                        "name": f"vq-can-telemetry-v{ver}-macos-arm64.zip",
+                        "browser_download_url": f"https://github.com/irudoy/v/releases/download/v{ver}/vq-can-telemetry-v{ver}-macos-arm64.zip",
+                        "size": 1024,
+                    },
+                    {
+                        "name": "SHA256SUMS.txt",
+                        "browser_download_url": f"https://github.com/irudoy/v/releases/download/v{ver}/SHA256SUMS.txt",
+                        "size": 128,
+                    },
+                ],
+            }
+
+        page1_url = "https://api.github.com/repos/irudoy/v/releases?per_page=50"
+        payload = json.dumps(
+            [
+                _mk_rel("14.21.0", "Add multi-release changelog", "2026-12-20T00:00:00Z"),
+                _mk_rel("14.20.1", "Harden gs_usb transport", "2026-12-19T00:00:00Z"),
+                _mk_rel("14.20.0", "Add 10 FA EEPROM kernel", "2026-12-18T00:00:00Z"),
+                _mk_rel("14.19.0", "Already installed version", "2026-12-17T00:00:00Z"),
+            ]
+        ).encode("utf-8")
+        client = updater.UpdateClient(
+            repo="irudoy/v",
+            current_version="14.19.0",
+            platform_target=updater.PlatformTarget("macos", "arm64", True, "macOS arm64"),
+            is_packaged=True,
+            opener_factory=lambda _fn: _FakeOpener({page1_url: payload}),
+        )
+        res = client.check_for_updates(channel="stable")
+        self.assertTrue(res.update_available)
+        self.assertEqual([r.version for r in res.releases_between], ["14.21.0", "14.20.1", "14.20.0"])
+        self.assertIn("## v14.21.0", res.changelog_markdown)
+        self.assertIn("Add multi-release changelog", res.changelog_markdown)
+        self.assertIn("## v14.20.1", res.changelog_markdown)
+        self.assertIn("Harden gs_usb transport", res.changelog_markdown)
+        self.assertIn("## v14.20.0", res.changelog_markdown)
+        self.assertIn("Add 10 FA EEPROM kernel", res.changelog_markdown)
+        self.assertNotIn("Already installed version", res.changelog_markdown)
+        self.assertLess(
+            res.changelog_markdown.index("## v14.21.0"),
+            res.changelog_markdown.index("## v14.20.1"),
+        )
+        self.assertLess(
+            res.changelog_markdown.index("## v14.20.1"),
+            res.changelog_markdown.index("## v14.20.0"),
+        )
+
+        # Single-release jump keeps compact format without redundant version heading.
+        single_client = updater.UpdateClient(
+            repo="irudoy/v",
+            current_version="14.20.1",
+            platform_target=updater.PlatformTarget("macos", "arm64", True, "macOS arm64"),
+            is_packaged=True,
+            opener_factory=lambda _fn: _FakeOpener({page1_url: payload}),
+        )
+        res_single = single_client.check_for_updates(channel="stable")
+        self.assertEqual([r.version for r in res_single.releases_between], ["14.21.0"])
+        self.assertNotIn("## v14.21.0", res_single.changelog_markdown)
+        self.assertIn("Add multi-release changelog", res_single.changelog_markdown)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -138,6 +138,9 @@ class DefaultCliServices:
 
     def configure_log(self, path: Path) -> None:
         dashboard_log.configure(path)
+        dashboard_log.configure_flasher(
+            path.with_name(dashboard_log.FLASHER_FILE_NAME)
+        )
 
     def write_stdout(self, text: str) -> None:
         print(text)

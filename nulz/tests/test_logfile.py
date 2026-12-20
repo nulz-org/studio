@@ -194,6 +194,28 @@ class LogFileTest(unittest.TestCase):
         self.assertTrue(errors.failed)
         self.assertIn("ValueError: no console", self.path.read_text())
 
+    def test_flasher_logger_uses_dedicated_rotating_flasher_log(self):
+        self.assertEqual(logfile.FLASHER_FILE_NAME, "flasher.log")
+        self.assertEqual(logfile.FLASHER_MAX_BYTES, 2 * 1024 * 1024)
+        self.assertEqual(logfile.FLASHER_BACKUP_COUNT, 5)
+        flash_path = self.path.with_name(logfile.FLASHER_FILE_NAME)
+        main_log = logfile.configure(self.path)
+        flog = logfile.configure_flasher(flash_path, max_bytes=1024, backup_count=2)
+        try:
+            # Delay=True keeps flasher.log absent until a flasher event is emitted.
+            self.assertFalse(flash_path.exists())
+            flog.info("flasher session started")
+            main_log.info("dashboard started")
+            self.assertTrue(flash_path.exists())
+            self.assertIn("flasher session started", flash_path.read_text(encoding="utf-8"))
+            self.assertNotIn("flasher session started", self.path.read_text(encoding="utf-8"))
+            self.assertNotIn("dashboard started", flash_path.read_text(encoding="utf-8"))
+        finally:
+            for handler in tuple(flog.handlers):
+                flog.removeHandler(handler)
+                handler.close()
+            flog.addHandler(logging.NullHandler())
+
 
 if __name__ == "__main__":
     unittest.main()
