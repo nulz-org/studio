@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QGroupBox,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -602,15 +603,34 @@ class FlashDialog(QDialog):
 
         self.transport_combo = QComboBox(self.settings_dialog)
         self.transport_combo.setMinimumHeight(24)
-        self.transport_combo.currentIndexChanged.connect(self._on_config_changed)
+        self.transport_combo.currentIndexChanged.connect(self._on_transport_changed)
         settings_form.addRow("Transport:", self.transport_combo)
 
+        ch_row = QHBoxLayout()
+        ch_row.setSpacing(6)
         self.channel_edit = QLineEdit(self.settings_dialog)
         self.channel_edit.setMinimumHeight(24)
         self.channel_edit.setText(self._default_channel)
         self.channel_edit.setPlaceholderText("e.g. PCAN_USBBUS1")
         self.channel_edit.textChanged.connect(self._on_config_changed)
-        settings_form.addRow("Channel:", self.channel_edit)
+        self.detect_channel_btn = QPushButton("Detect...", self.settings_dialog)
+        self.detect_channel_btn.setAutoDefault(False)
+        self.detect_channel_btn.setDefault(False)
+        self.detect_channel_btn.setToolTip(
+            "Discover connected adapters or registered J2534 PassThru DLLs."
+        )
+        self.detect_channel_btn.clicked.connect(self._on_detect_channel_clicked)
+        ch_row.addWidget(self.channel_edit, 1)
+        ch_row.addWidget(self.detect_channel_btn)
+        settings_form.addRow("Channel:", ch_row)
+
+        self.kline_baud_label = QLabel("K-Line Read Baud:", self.settings_dialog)
+        self.kline_baud_combo = QComboBox(self.settings_dialog)
+        self.kline_baud_combo.setMinimumHeight(24)
+        self.kline_baud_combo.currentIndexChanged.connect(self._on_kline_baud_changed)
+        self.kline_baud_label.setVisible(False)
+        self.kline_baud_combo.setVisible(False)
+        settings_form.addRow(self.kline_baud_label, self.kline_baud_combo)
 
         sd_layout.addLayout(settings_form)
         sd_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self.settings_dialog)
@@ -823,6 +843,112 @@ class FlashDialog(QDialog):
         self._run_local_image_audit()
         self._sync_controls()
 
+    def _on_transport_changed(self, *_args: Any) -> None:
+        self._update_channel_placeholder_and_autofill()
+        self._on_config_changed()
+
+    def _update_channel_placeholder_and_autofill(self) -> None:
+        tid = str(self.transport_combo.currentData() or "").strip()
+        if tid == "j2534":
+            self.channel_edit.setPlaceholderText(
+                r"e.g. C:\Program Files\Scanmatik\smj2534.dll"
+            )
+        elif tid == "serial-kline":
+            self.channel_edit.setPlaceholderText("e.g. COM4 or /dev/ttyUSB0")
+        else:
+            self.channel_edit.setPlaceholderText("e.g. PCAN_USBBUS1")
+
+        # When switching to J2534, auto-fill a discovered PassThru DLL if the
+        # channel field is empty or still holds a non-DLL CAN channel name.
+        if tid == "j2534" and self._transport_registry is not None:
+            cur = self.channel_edit.text().strip()
+            looks_like_dll = cur.lower().endswith(".dll")
+            if not cur or not looks_like_dll:
+                tp = self._transport_registry.get("j2534")
+                if tp is not None and callable(getattr(tp, "discover", None)):
+                    try:
+                        devices = tp.discover()
+                    except Exception:
+                        devices = []
+                    if devices:
+                        self.channel_edit.blockSignals(True)
+                        self.channel_edit.setText(devices[0].channel)
+                        self.channel_edit.blockSignals(False)
+
+    def _on_detect_channel_clicked(self) -> None:
+        tid = str(self.transport_combo.currentData() or "").strip()
+        if not tid or self._transport_registry is None:
+            self._append_log("No transport plugin available for adapter discovery.")
+            return
+        tp = self._transport_registry.get(tid)
+        if tp is None or not callable(getattr(tp, "discover", None)):
+            self._append_log(f"Transport {tid!r} does not support automatic discovery.")
+            return
+        try:
+            devices = list(tp.discover())
+        except Exception as exc:
+            self._append_log(f"Adapter discovery failed ({tid}): {exc}")
+            return
+        if not devices:
+            self._append_log(f"No adapters discovered for transport {tid!r}.")
+            return
+        if len(devices) == 1:
+            dev = devices[0]
+            self.channel_edit.setText(dev.channel)
+            self._append_log(f"Detected adapter: {dev.label} ({dev.channel})")
+            return
+        labels = [f"{d.label}  [{d.channel}]" for d in devices]
+        picked, ok = QInputDialog.getItem(
+            self.settings_dialog,
+            "Select Adapter",
+            "Discovered adapters:",
+            labels,
+            0,
+            False,
+        )
+        if ok and picked in labels:
+            dev = devices[labels.index(picked)]
+            self.channel_edit.setText(dev.channel)
+            self._append_log(f"Selected adapter: {dev.label} ({dev.channel})")
+
+    def _refresh_kline_baud_controls(self, prov: FlashProvider | None) -> None:
+        rates_fn = getattr(prov, "supported_read_baudrates", None) if prov is not None else None
+        set_fn = getattr(prov, "set_read_baudrate", None) if prov is not None else None
+        if not (callable(rates_fn) and callable(set_fn)):
+            self.kline_baud_label.setVisible(False)
+            self.kline_baud_combo.setVisible(False)
+            return
+        rates = tuple(int(r) for r in rates_fn())
+        current_baud = int(getattr(prov, "read_baudrate", rates[0] if rates else 10_400))
+        labels = {
+            10_400: "10 400 bps (default, safest)",
+            38_400: "38 400 bps (fast, ~4 min)",
+            57_600: "57 600 bps (faster, ~3 min)",
+            115_200: "115 200 bps (max, ~2 min)",
+        }
+        self.kline_baud_combo.blockSignals(True)
+        self.kline_baud_combo.clear()
+        sel_idx = 0
+        for idx, baud in enumerate(rates):
+            self.kline_baud_combo.addItem(labels.get(baud, f"{baud} bps"), baud)
+            if baud == current_baud:
+                sel_idx = idx
+        self.kline_baud_combo.setCurrentIndex(sel_idx)
+        self.kline_baud_combo.blockSignals(False)
+        self.kline_baud_label.setVisible(True)
+        self.kline_baud_combo.setVisible(True)
+
+    def _on_kline_baud_changed(self, *_args: Any) -> None:
+        prov = self.selected_provider()
+        set_fn = getattr(prov, "set_read_baudrate", None) if prov is not None else None
+        val = self.kline_baud_combo.currentData()
+        if callable(set_fn) and val is not None:
+            try:
+                set_fn(int(val))
+            except Exception as exc:
+                self._append_log(f"Failed to set K-Line read baud: {exc}")
+        self._refresh_connection_summary()
+
     def _refresh_connection_summary(self) -> None:
         prov = self.selected_provider()
         if prov is None:
@@ -830,11 +956,18 @@ class FlashDialog(QDialog):
             return
         short_name = {
             "hitachi.can_native": "Hitachi CAN",
+            "nissan.tcm_mpc555": "Nissan TCM (K-Line)",
             "nisprog.sh705x": "nisprog",
             "j2534.uds": "UDS CAN",
         }.get(prov.provider_id, prov.display_name)
+        parts = [short_name]
+        if callable(getattr(prov, "supported_read_baudrates", None)):
+            baud = int(getattr(prov, "read_baudrate", 10_400))
+            parts.append(f"{baud} bps")
         ch = self.channel_edit.text().strip()
-        self.connection_summary_label.setText(f"{short_name} · {ch}" if ch else short_name)
+        if ch:
+            parts.append(ch.replace("\\", "/").rsplit("/", 1)[-1] if ch.lower().endswith(".dll") else ch)
+        self.connection_summary_label.setText(" · ".join(parts))
 
     def _refresh_ecu_status_badges(
         self,
@@ -1211,6 +1344,8 @@ class FlashDialog(QDialog):
     def _on_provider_changed(self) -> None:
         prov = self.selected_provider()
         self._refresh_transport_combo(prov)
+        self._update_channel_placeholder_and_autofill()
+        self._refresh_kline_baud_controls(prov)
         self._refresh_bus_conflict_banner()
         self._refresh_connection_summary()
         self._run_local_image_audit()
@@ -1289,6 +1424,8 @@ class FlashDialog(QDialog):
             self.provider_combo,
             self.transport_combo,
             self.channel_edit,
+            self.detect_channel_btn,
+            self.kline_baud_combo,
             self.browse_image_btn,
             self.fix_checksums_btn,
         ):
@@ -1442,7 +1579,11 @@ class FlashDialog(QDialog):
             raise RuntimeError(f"Transport plugin {tid!r} is not registered.")
         ch = self.channel_edit.text().strip() if channel is None else channel.strip()
         can_bitrate = self._default_bitrate if self._default_bitrate >= 50_000 else 500_000
-        if tid == "serial-kline":
+        pref_fn = getattr(prov, "preferred_transport_config", None)
+        pref_cfg = pref_fn(tid, ch) if callable(pref_fn) else None
+        if isinstance(pref_cfg, TransportConfig):
+            cfg = pref_cfg
+        elif tid == "serial-kline":
             cfg = TransportConfig(
                 provider_id=tid,
                 channel=ch,
@@ -2131,7 +2272,7 @@ class FlashDialog(QDialog):
                 visible_extras = [
                     f"{k}={v}"
                     for k, v in (ident.extra or {}).items()
-                    if k in ("cal_id", "hw_id") and v
+                    if k in ("cal_id", "hw_id", "app_header", "cal_header", "boot_readable") and v
                 ]
                 ext_str = f" · {', '.join(visible_extras)}" if visible_extras else ""
                 self._append_log(

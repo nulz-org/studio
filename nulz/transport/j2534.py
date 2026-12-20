@@ -518,6 +518,13 @@ class J2534Connection(TransportConnection):
     def channel_id(self) -> int | None:
         return self._channel_id
 
+    @property
+    def has_hardware_checksum(self) -> bool:
+        """Return True when J2534 DLL appends/validates ISO 9141/14230 checksums automatically."""
+        if self._protocol_id not in (J2534_PROTOCOL_ISO9141, J2534_PROTOCOL_ISO14230):
+            return False
+        return not bool(self.config.option("no_checksum", False))
+
     def _last_error_text(self) -> str:
         if self._api is None or not hasattr(self._api, "PassThruGetLastError"):
             return ""
@@ -974,6 +981,80 @@ class J2534Connection(TransportConnection):
         out = bytes(self._kline_rx_buf[:want])
         del self._kline_rx_buf[: len(out)]
         return out
+
+    def read_kline_message(self, timeout_s: float = 0.5) -> bytes | None:
+        """Read one complete ISO 9141 / ISO 14230 PassThru message, preserving frame boundaries."""
+        api = self._api
+        ch_id = self._channel_id
+        if api is None or ch_id is None:
+            raise TransportError("J2534 channel is not open")
+        if self._protocol_id not in (J2534_PROTOCOL_ISO9141, J2534_PROTOCOL_ISO14230):
+            raise TransportError(
+                "read_kline_message requires J2534 ISO9141 or ISO14230 protocol"
+            )
+        if self._kline_rx_buf:
+            buffered = bytes(self._kline_rx_buf)
+            self._kline_rx_buf.clear()
+            return buffered
+        deadline = time.monotonic() + max(0.001, float(timeout_s))
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return None
+            rem_ms = max(1, int(round(rem * 1000.0)))
+            msg = PASSTHRU_MSG()
+            num = ctypes.c_uint32(1)
+            status = api.PassThruReadMsgs(
+                ch_id, ctypes.byref(msg), ctypes.byref(num), rem_ms
+            )
+            if status == J2534_ERR_TIMEOUT:
+                return None
+            if status != J2534_ERR_BUFFER_EMPTY:
+                self._check("PassThruReadMsgs(K-Line)", status)
+            if status == J2534_ERR_BUFFER_EMPTY or num.value == 0:
+                rem_after = deadline - time.monotonic()
+                if rem_after <= 0.0:
+                    return None
+                time.sleep(min(0.005, rem_after))
+                continue
+            if msg.RxStatus & J2534_RX_IGNORE_MASK:
+                continue
+            chunk = _extract_msg_bytes(msg)
+            if chunk:
+                return chunk
+
+    def set_kline_timings(
+        self,
+        *,
+        p1_max: int | None = None,
+        p3_min: int | None = None,
+        p4_min: int | None = None,
+        loopback: int | None = None,
+    ) -> None:
+        """Configure optional ISO 9141 / ISO 14230 timing and loopback parameters via SET_CONFIG."""
+        api = self._api
+        ch_id = self._channel_id
+        if api is None or ch_id is None:
+            raise TransportError("J2534 channel is not open")
+        items: list[tuple[int, int]] = []
+        if p1_max is not None:
+            items.append((J2534_CFG_P1_MAX, int(p1_max)))
+        if p3_min is not None:
+            items.append((J2534_CFG_P3_MIN, int(p3_min)))
+        if p4_min is not None:
+            items.append((J2534_CFG_P4_MIN, int(p4_min)))
+        if loopback is not None:
+            items.append((J2534_CFG_LOOPBACK, int(loopback)))
+        if not items:
+            return
+        arr = (SCONFIG * len(items))(*(SCONFIG(Parameter=p, Value=v) for p, v in items))
+        cfg_list = SCONFIG_LIST(NumOfParams=len(items), ConfigPtr=arr)
+        self._check(
+            "PassThruIoctl(SET_CONFIG)",
+            api.PassThruIoctl(
+                ch_id, J2534_IOCTL_SET_CONFIG, ctypes.byref(cfg_list), None
+            ),
+        )
 
     def set_baudrate(self, baudrate: int) -> None:
         api = self._api
