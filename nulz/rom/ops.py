@@ -853,6 +853,30 @@ def compute_diff_summary(
     import struct as _struct
 
     for tbl in session.definition.tables:
+        if tbl.is_multi_segment_switch:
+            valid_regions = [
+                (addr, seg_len)
+                for addr, seg_len in tbl.switch_regions
+                if 0 <= addr and addr + seg_len <= cur_len and addr + seg_len <= base_len
+            ]
+            if valid_regions and any(
+                session.working[addr : addr + seg_len] != base_buf[addr : addr + seg_len]
+                for addr, seg_len in valid_regions
+            ):
+                summaries.append(
+                    TableDiffSummary(
+                        table_id=tbl.id,
+                        name=tbl.name,
+                        category=tbl.category,
+                        type=tbl.type,
+                        changed_cells=1,
+                        total_cells=1,
+                        min_delta=None,
+                        max_delta=None,
+                        mean_delta=None,
+                    )
+                )
+            continue
         byte_len = tbl.byte_length
         valid_addrs = [
             addr

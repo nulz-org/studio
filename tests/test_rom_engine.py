@@ -3326,6 +3326,348 @@ class TestStep0A2MultiRomAndChecksums(unittest.TestCase):
             self.assertEqual(s_a2.definition, d_a2)
             self.assertEqual(len(mgr), 3)
 
+    def test_multi_segment_switch_json_atomic_io_undo_redo_and_diff(self) -> None:
+        """Multi-segment Switch patches disjoint ROM regions atomically with clean Undo/Redo and diff tracking."""
+        from nulz.rom.defs import parse_definition_pack_document
+        from nulz.rom.manager import copy_table_between_sessions
+
+        desc_addr = 0x0100
+        attr_addr = 0x0240
+        enabled_desc = bytes.fromhex("01 02 03 04 05 06 07 08 09 0A 0B 0C")
+        enabled_attr = bytes.fromhex("AA 55")
+        disabled_desc = bytes(12)
+        disabled_attr = bytes.fromhex("00 00")
+
+        pack_doc = {
+            "schema_version": 1,
+            "roms": [
+                {
+                    "rom_id": {
+                        "xmlid": "SYNTH_MSW",
+                        "internal_id_address": 0x0010,
+                        "internal_id_string": "SYNTH_MSW",
+                        "file_size": 0x400,
+                    },
+                    "tables": [
+                        {
+                            "id": "dtc-p0420",
+                            "type": "Switch",
+                            "name": "P0420 Catalyst Efficiency DTC",
+                            "category": "Diagnostics",
+                            "storage_type": "bloblist",
+                            "endian": "big",
+                            "size_x": 1,
+                            "size_y": 1,
+                            "states": [
+                                {
+                                    "name": "Enabled",
+                                    "segments": [
+                                        {"address": desc_addr, "data": enabled_desc.hex()},
+                                        {"address": attr_addr, "data": enabled_attr.hex()},
+                                    ],
+                                },
+                                {
+                                    "name": "Disabled",
+                                    "segments": [
+                                        {"address": desc_addr, "data": disabled_desc.hex()},
+                                        {"address": attr_addr, "data": disabled_attr.hex()},
+                                    ],
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        pack = parse_definition_pack_document(pack_doc)
+        rom_def = pack.by_id("SYNTH_MSW")
+        assert rom_def is not None
+        sw = rom_def.table_by_id("dtc-p0420")
+        assert sw is not None
+        self.assertTrue(sw.is_multi_segment_switch)
+        self.assertEqual(sw.address, desc_addr)
+        self.assertEqual(sw.byte_length, 14)
+        self.assertEqual(sw.switch_regions, ((desc_addr, 12), (attr_addr, 2)))
+
+        stock = bytearray(0x400)
+        stock[0x0010 : 0x0010 + 9] = b"SYNTH_MSW"
+        stock[desc_addr : desc_addr + 12] = enabled_desc
+        stock[attr_addr : attr_addr + 2] = enabled_attr
+        # Sentinel bytes between and around segments must remain completely untouched.
+        stock[desc_addr + 12 : desc_addr + 16] = b"\xDE\xAD\xBE\xEF"
+        stock[attr_addr - 2 : attr_addr] = b"\xCA\xFE"
+        stock[attr_addr + 2 : attr_addr + 4] = b"\xBA\xBE"
+
+        sess = RomSession(rom_def, bytes(stock))
+        state_name, raw = sess.read_switch_state(sw.id)
+        self.assertEqual(state_name, "Enabled")
+        self.assertEqual(raw, enabled_desc + enabled_attr)
+        self.assertEqual(sess.read_table_raw_bytes(sw.id), enabled_desc + enabled_attr)
+        self.assertFalse(sess.is_table_modified(sw.id))
+        self.assertEqual(sess.modified_table_counts(), {})
+
+        # Single atomic write updates both disjoint regions in ONE transaction.
+        tx_events: list[tuple[str, int]] = []
+        sess.add_transaction_listener(lambda tx, kind: tx_events.append((kind, len(tx.changes))))
+        self.assertTrue(sess.write_switch_state(sw.id, "Disabled"))
+        self.assertEqual(tx_events, [("commit", 2)])
+        self.assertEqual(sess.undo_depth, 1)
+        self.assertEqual(bytes(sess.working[desc_addr : desc_addr + 12]), disabled_desc)
+        self.assertEqual(bytes(sess.working[attr_addr : attr_addr + 2]), disabled_attr)
+        self.assertEqual(bytes(sess.working[desc_addr + 12 : desc_addr + 16]), b"\xDE\xAD\xBE\xEF")
+        self.assertEqual(bytes(sess.working[attr_addr - 2 : attr_addr]), b"\xCA\xFE")
+        self.assertEqual(bytes(sess.working[attr_addr + 2 : attr_addr + 4]), b"\xBA\xBE")
+
+        self.assertEqual(sess.read_switch_state(sw.id), ("Disabled", disabled_desc + disabled_attr))
+        self.assertTrue(sess.is_table_modified(sw.id))
+        self.assertEqual(sess.modified_cells(sw.id), {(0, 0)})
+        self.assertEqual(sess.modified_table_counts(), {sw.id: 1})
+        diffs = compute_diff_summary(sess, against="stock")
+        self.assertEqual(len(diffs), 1)
+        self.assertEqual(diffs[0].table_id, sw.id)
+        self.assertEqual(diffs[0].changed_cells, 1)
+
+        # No-op repeat write returns False and does not push a duplicate undo frame.
+        self.assertFalse(sess.write_switch_state(sw.id, "Disabled"))
+        self.assertEqual(sess.undo_depth, 1)
+
+        # Single Undo restores BOTH segments atomically.
+        undone = sess.undo()
+        self.assertIsNotNone(undone)
+        self.assertEqual(sess.read_switch_state(sw.id)[0], "Enabled")
+        self.assertEqual(bytes(sess.working), bytes(stock))
+        self.assertFalse(sess.is_table_modified(sw.id))
+        self.assertEqual(compute_diff_summary(sess, against="stock"), [])
+
+        # Single Redo re-applies BOTH segments atomically.
+        redone = sess.redo()
+        self.assertIsNotNone(redone)
+        self.assertEqual(sess.read_switch_state(sw.id)[0], "Disabled")
+        self.assertTrue(sess.is_table_modified(sw.id))
+
+        # Revert table and short-term undo restore both segments cleanly.
+        self.assertTrue(sess.revert_table(sw.id))
+        self.assertEqual(sess.read_switch_state(sw.id)[0], "Enabled")
+        self.assertFalse(sess.is_table_modified(sw.id))
+        self.assertTrue(sess.write_switch_state(sw.id, "Disabled"))
+        self.assertTrue(sess.undo_short_term(sw.id))
+        self.assertEqual(sess.read_switch_state(sw.id)[0], "Enabled")
+
+        # Partial divergence (only second segment changed) reports unknown state + modified.
+        sess.working[attr_addr] ^= 0x01
+        sess._bump_revision()
+        self.assertIsNone(sess.read_switch_state(sw.id)[0])
+        self.assertTrue(sess.is_table_modified(sw.id))
+        self.assertEqual(len(compute_diff_summary(sess, against="stock")), 1)
+        self.assertTrue(sess.revert_selection(sw.id, [(0, 0)]))
+        self.assertEqual(sess.read_switch_state(sw.id)[0], "Enabled")
+
+        # Cross-ROM copy_table works cleanly between two multi-segment switch tables.
+        sess_b = RomSession(rom_def, bytes(stock))
+        self.assertTrue(sess.write_switch_state(sw.id, "Disabled"))
+        copy_res = copy_table_between_sessions(sess, sw.id, sess_b, sw.id)
+        self.assertEqual(copy_res.cells_copied, 1)
+        self.assertEqual(sess_b.read_switch_state(sw.id)[0], "Disabled")
+
+        # Validation rejects overlapping segments, mismatched segment layouts, and mixed states.
+        bad_overlap = {
+            **pack_doc,
+            "roms": [
+                {
+                    **pack_doc["roms"][0],
+                    "tables": [
+                        {
+                            "id": "bad1",
+                            "type": "Switch",
+                            "name": "Overlap",
+                            "storage_type": "bloblist",
+                            "states": [
+                                {
+                                    "name": "A",
+                                    "segments": [
+                                        {"address": 0x100, "data": "01020304"},
+                                        {"address": 0x102, "data": "AA"},
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        with self.assertRaises(ValueError):
+            parse_definition_pack_document(bad_overlap)
+
+        bad_mismatch = {
+            **pack_doc,
+            "roms": [
+                {
+                    **pack_doc["roms"][0],
+                    "tables": [
+                        {
+                            "id": "bad2",
+                            "type": "Switch",
+                            "name": "Mismatch",
+                            "storage_type": "bloblist",
+                            "states": [
+                                {
+                                    "name": "A",
+                                    "segments": [{"address": 0x100, "data": "0102"}],
+                                },
+                                {
+                                    "name": "B",
+                                    "segments": [{"address": 0x104, "data": "0304"}],
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        with self.assertRaises(ValueError):
+            parse_definition_pack_document(bad_mismatch)
+
+        bad_mixed = {
+            **pack_doc,
+            "roms": [
+                {
+                    **pack_doc["roms"][0],
+                    "tables": [
+                        {
+                            "id": "bad3",
+                            "type": "Switch",
+                            "name": "Mixed",
+                            "address": 0x100,
+                            "storage_type": "bloblist",
+                            "states": [
+                                {
+                                    "name": "A",
+                                    "segments": [{"address": 0x100, "data": "0102"}],
+                                },
+                                {"name": "B", "data_hex": "0304"},
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        with self.assertRaises(ValueError):
+            parse_definition_pack_document(bad_mixed)
+
+        # Multi-segment switch rejects mirrors, and non-Switch tables reject state segments.
+        bad_mirrors = {
+            **pack_doc,
+            "roms": [
+                {
+                    **pack_doc["roms"][0],
+                    "tables": [
+                        {
+                            "id": "bad4",
+                            "type": "Switch",
+                            "name": "MirroredMultiSeg",
+                            "storage_type": "bloblist",
+                            "mirrors": [0x300],
+                            "states": [
+                                {
+                                    "name": "A",
+                                    "segments": [
+                                        {"address": 0x100, "data": "0102"},
+                                        {"address": 0x200, "data": "0304"},
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        with self.assertRaises(ValueError):
+            parse_definition_pack_document(bad_mirrors)
+
+        bad_non_switch = {
+            **pack_doc,
+            "roms": [
+                {
+                    **pack_doc["roms"][0],
+                    "tables": [
+                        {
+                            "id": "bad5",
+                            "type": "1D",
+                            "name": "NonSwitchSegments",
+                            "address": 0x100,
+                            "storage_type": "uint8",
+                            "states": [
+                                {
+                                    "name": "A",
+                                    "segments": [{"address": 0x100, "data": "01"}],
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        with self.assertRaises(ValueError):
+            parse_definition_pack_document(bad_non_switch)
+
+        # Direct TableDef construction: write_switch_state rejects partially overlapping segments
+        # and capture_short_term_baseline rejects out-of-bounds segment ranges.
+        from nulz.rom.defs import RomDefinition, RomIdDef, SwitchStateDef, TableDef
+
+        overlap_tbl = TableDef(
+            id="ov-sw",
+            type="Switch",
+            name="OverlapDirect",
+            category="Test",
+            description="",
+            address=0x100,
+            storage_type="bloblist",
+            endian="big",
+            size_x=1,
+            size_y=1,
+            states=(
+                SwitchStateDef(
+                    name="On",
+                    data=b"\x01\x02\x03\x04\xAA\xBB",
+                    segments=((0x100, b"\x01\x02\x03\x04"), (0x102, b"\xAA\xBB")),
+                ),
+            ),
+        )
+        oob_tbl = TableDef(
+            id="oob-sw",
+            type="Switch",
+            name="OobDirect",
+            category="Test",
+            description="",
+            address=0x100,
+            storage_type="bloblist",
+            endian="big",
+            size_x=1,
+            size_y=1,
+            states=(
+                SwitchStateDef(
+                    name="On",
+                    data=b"\x01\x02\x03\x04",
+                    segments=((0x100, b"\x01\x02"), (0x3FF, b"\x03\x04")),
+                ),
+            ),
+        )
+        direct_def = RomDefinition(
+            rom_id=RomIdDef(
+                xmlid="DIRECT_MSW",
+                internal_id_address=0,
+                internal_id_string="",
+                file_size=0x400,
+            ),
+            checksum_layout=None,
+            tables=(overlap_tbl, oob_tbl),
+        )
+        direct_sess = RomSession(direct_def, bytes(stock))
+        with self.assertRaises(ValueError):
+            direct_sess.write_switch_state("ov-sw", "On")
+        with self.assertRaises(IndexError):
+            direct_sess.capture_short_term_baseline("oob-sw")
+
 
 if __name__ == "__main__":
     unittest.main()

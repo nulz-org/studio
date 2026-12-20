@@ -5,17 +5,28 @@ from __future__ import annotations
 import inspect
 import math
 from pathlib import Path
+import time
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 import uuid
 
-from PySide6.QtCore import QObject, QSize, Qt, Signal
+from PySide6.QtCore import QObject, QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QFileDialog,
+    QFrame,
+    QHBoxLayout,
     QInputDialog,
+    QLabel,
     QMenu,
     QMessageBox,
+    QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QToolButton,
+    QVBoxLayout,
+    QWidget,
 )
 
 from nulz import settings as dashboard_settings
@@ -133,6 +144,350 @@ class _LiveTuningSignalBridge(QObject):
     status_changed = Signal(object, object)
 
 
+def _is_flash_only_notice(text: str) -> bool:
+    low = str(text or "").strip().lower()
+    return bool(low and ("flash_only" in low or "flash-only" in low))
+
+
+def _render_live_dot_icon(color_hex: str, size: int = 10) -> QIcon:
+    """Render a crisp HiDPI status dot QIcon for the topbar Live button."""
+    icon = QIcon()
+    col = QColor(color_hex)
+    for dpr in (1, 2):
+        px = max(8, int(size)) * dpr
+        pm = QPixmap(px, px)
+        pm.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pm)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        diameter = float(px) * 0.68
+        margin = (float(px) - diameter) * 0.5
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(col)
+        painter.drawEllipse(QRectF(margin, margin, diameter, diameter))
+        painter.end()
+        pm.setDevicePixelRatio(float(dpr))
+        icon.addPixmap(pm)
+    return icon
+
+
+class _LiveTuningPopover(QFrame):
+    """Compact popup panel for Live Edit status, pool usage, mapped slots, and actions."""
+
+    def __init__(
+        self,
+        plugin: RomWorkbenchPlugin,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(
+            parent,
+            Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint,
+        )
+        self.setObjectName("LiveTuningPopover")
+        self._plugin = plugin
+        self._slot_unmap_buttons: dict[int, QPushButton] = {}
+        self.action_buttons: dict[str, QPushButton] = {}
+        self.header_label: QLabel | None = None
+        self.pool_bar: QProgressBar | None = None
+        self.pool_summary_label: QLabel | None = None
+        self._rebuild_gen: int = 0
+        self._last_hidden_at: float = 0.0
+        self.setMinimumWidth(scaled_px(292))
+        self.setMaximumWidth(scaled_px(340))
+        self._root = QVBoxLayout(self)
+        self._root.setContentsMargins(10, 10, 10, 10)
+        self._root.setSpacing(8)
+        self.rebuild()
+
+    def hideEvent(self, event) -> None:
+        self._last_hidden_at = time.monotonic()
+        super().hideEvent(event)
+
+    def _clear_layout(self, layout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
+            if item is None:
+                continue
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+            elif item.layout() is not None:
+                sub_layout = item.layout()
+                self._clear_layout(sub_layout)
+                sub_layout.deleteLater()
+
+    def rebuild(self) -> None:
+        self._rebuild_gen += 1
+        self._clear_layout(self._root)
+        self._slot_unmap_buttons.clear()
+        self.action_buttons.clear()
+        self.pool_bar = None
+        self.pool_summary_label = None
+
+        plugin = self._plugin
+        session = plugin.session
+        t = plugin.window.theme
+        mgr = (
+            plugin._live_tuning
+            if (plugin._live_tuning is not None and plugin._live_tuning.session is session)
+            else None
+        )
+        st = plugin._live_status(mgr)
+        rom_meta = session.definition.live_tuning if session is not None else None
+        max_slots = plugin._max_slots_for(mgr, session, st)
+        pool_size = (
+            st.pool_size
+            if st.pool_size > 0
+            else (rom_meta.pool_size if rom_meta is not None else 0)
+        )
+        lt_avail = (
+            session is not None
+            and (mgr is not None or plugin._find_live_tuning_provider(session) is not None)
+        )
+
+        self.setStyleSheet(
+            f"QFrame#LiveTuningPopover {{ background-color: {t.surface}; "
+            f"border: 1px solid {t.line}; border-radius: 6px; }}"
+        )
+
+        if st.ram_diverged:
+            status_text = "Live Edit: Diverged"
+            dot_col = "#ef4444" if t.is_dark else "#dc2626"
+        elif st.armed:
+            status_text = "Live Edit: Enabled"
+            dot_col = "#22c55e" if t.is_dark else "#16a34a"
+        elif st.locked_keep_ram:
+            status_text = "Live Edit: RAM active"
+            dot_col = "#f59e0b" if t.is_dark else "#d97706"
+        else:
+            status_text = "Live Edit: Off"
+            dot_col = "#6b7280" if t.is_dark else "#9ca3af"
+
+        # 1. Header row
+        hdr_row = QHBoxLayout()
+        hdr_row.setContentsMargins(0, 0, 0, 0)
+        hdr_row.setSpacing(6)
+
+        dot_lbl = QLabel(self)
+        dot_sz = scaled_px(10)
+        dot_lbl.setPixmap(_render_live_dot_icon(dot_col, dot_sz).pixmap(dot_sz, dot_sz))
+        dot_lbl.setFixedSize(dot_sz, dot_sz)
+        hdr_row.addWidget(dot_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.header_label = QLabel(status_text, self)
+        self.header_label.setStyleSheet(
+            f"color: {t.text}; font-size: {scaled_px(12)}px; font-weight: 700; "
+            "border: none; background: transparent;"
+        )
+        hdr_row.addWidget(self.header_label, 1)
+
+        if st.fingerprint_hex:
+            fp_lbl = QLabel(f"FP {st.fingerprint_hex}", self)
+            fp_lbl.setStyleSheet(
+                f"color: {t.muted}; font-family: {MONO_CSS}; font-size: {scaled_px(10)}px; "
+                "border: none; background: transparent;"
+            )
+            hdr_row.addWidget(fp_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._root.addLayout(hdr_row)
+
+        # 2. Pool usage section when enabled, RAM active, or slots are allocated.
+        if st.armed or st.locked_keep_ram or st.active_slot_count > 0:
+            pct = int(round((100.0 * st.pool_used) / pool_size)) if pool_size > 0 else 0
+            pct = max(0, min(100, pct))
+            pool_txt = (
+                f"Slots: {st.active_slot_count}/{max_slots}  \u00b7  "
+                f"RAM Pool: {st.pool_used} / {pool_size} B ({pct}%)"
+            )
+            self.pool_summary_label = QLabel(pool_txt, self)
+            self.pool_summary_label.setStyleSheet(
+                f"color: {t.soft}; font-family: {MONO_CSS}; font-size: {scaled_px(10)}px; "
+                "border: none; background: transparent;"
+            )
+            self._root.addWidget(self.pool_summary_label)
+
+            self.pool_bar = QProgressBar(self)
+            self.pool_bar.setTextVisible(False)
+            self.pool_bar.setFixedHeight(6)
+            self.pool_bar.setRange(0, max(1, pool_size))
+            self.pool_bar.setValue(min(max(1, pool_size), max(0, st.pool_used)))
+            bar_col = "#ef4444" if pct >= 95 else ("#f59e0b" if pct >= 80 else "#22c55e")
+            self.pool_bar.setStyleSheet(
+                f"QProgressBar {{ background-color: {t.bg}; border: 1px solid {t.thin}; "
+                f"border-radius: 3px; }} "
+                f"QProgressBar::chunk {{ background-color: {bar_col}; border-radius: 2px; }}"
+            )
+            self._root.addWidget(self.pool_bar)
+
+        # 3. Active mapped tables list with per-slot Unmap button.
+        if st.active_slots:
+            sep1 = QFrame(self)
+            sep1.setFrameShape(QFrame.Shape.HLine)
+            sep1.setStyleSheet(f"color: {t.thin};")
+            self._root.addWidget(sep1)
+
+            slots_hdr = QLabel("Active RAM Tables", self)
+            slots_hdr.setStyleSheet(
+                f"color: {t.muted}; font-size: {scaled_px(10)}px; font-weight: 600; "
+                "border: none; background: transparent;"
+            )
+            self._root.addWidget(slots_hdr)
+
+            list_host = QWidget(self)
+            list_host.setStyleSheet("background: transparent; border: none;")
+            list_v = QVBoxLayout(list_host)
+            list_v.setContentsMargins(0, 0, 0, 0)
+            list_v.setSpacing(4)
+            for alloc in st.active_slots:
+                row_w = QWidget(list_host)
+                row_w.setStyleSheet("background: transparent; border: none;")
+                row_l = QHBoxLayout(row_w)
+                row_l.setContentsMargins(0, 0, 0, 0)
+                row_l.setSpacing(6)
+
+                name_lbl = QLabel(alloc.table_name or f"Slot #{alloc.slot}", row_w)
+                name_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+                name_lbl.setToolTip(
+                    f"{alloc.table_name} (slot #{alloc.slot}, ROM 0x{alloc.rom_addr:06X}, {alloc.length} B)"
+                )
+                name_lbl.setStyleSheet(
+                    f"color: {t.text}; font-size: {scaled_px(11)}px; border: none; background: transparent;"
+                )
+                row_l.addWidget(name_lbl, 1)
+
+                len_lbl = QLabel(f"{alloc.length} B", row_w)
+                len_lbl.setStyleSheet(
+                    f"color: {t.muted}; font-family: {MONO_CSS}; font-size: {scaled_px(10)}px; "
+                    "border: none; background: transparent;"
+                )
+                row_l.addWidget(len_lbl, 0)
+
+                unmap_btn = QPushButton("Unmap", row_w)
+                unmap_btn.setFixedHeight(scaled_px(21))
+                unmap_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                unmap_btn.setStyleSheet(
+                    f"font-size: {scaled_px(10)}px; padding: 0px 6px; min-height: 0px;"
+                )
+                unmap_btn.setEnabled(mgr is not None and st.armed)
+                if not st.armed:
+                    unmap_btn.setToolTip(
+                        "Enable Live Edit to unmap individual RAM slots"
+                    )
+                unmap_btn.clicked.connect(
+                    lambda _c=False, slot_idx=alloc.slot: self._on_unmap_slot(slot_idx)
+                )
+                self._slot_unmap_buttons[alloc.slot] = unmap_btn
+                row_l.addWidget(unmap_btn, 0)
+                list_v.addWidget(row_w)
+
+            if len(st.active_slots) > 4:
+                scroll = QScrollArea(self)
+                scroll.setWidgetResizable(True)
+                scroll.setFrameShape(QFrame.Shape.NoFrame)
+                scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+                scroll.setMaximumHeight(scaled_px(136))
+                scroll.setWidget(list_host)
+                self._root.addWidget(scroll)
+            else:
+                self._root.addWidget(list_host)
+
+        # 4. Real error notice (excluding calm flash_only notices)
+        if st.last_error and not _is_flash_only_notice(st.last_error):
+            err_col = "#ef4444" if t.is_dark else "#dc2626"
+            err_lbl = QLabel(st.last_error, self)
+            err_lbl.setWordWrap(True)
+            err_lbl.setStyleSheet(
+                f"color: {err_col}; font-size: {scaled_px(10)}px; "
+                "border: none; background: transparent;"
+            )
+            self._root.addWidget(err_lbl)
+
+        # 5. Action buttons
+        sep2 = QFrame(self)
+        sep2.setFrameShape(QFrame.Shape.HLine)
+        sep2.setStyleSheet(f"color: {t.thin};")
+        self._root.addWidget(sep2)
+
+        def _add_action(key: str, text: str, cb: Callable[[], Any], *, enabled: bool = True) -> QPushButton:
+            btn = QPushButton(text, self)
+            btn.setEnabled(enabled)
+            btn.setMinimumHeight(scaled_px(26))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            def _run() -> None:
+                self._plugin._close_live_popover()
+                cb()
+
+            btn.clicked.connect(_run)
+            self.action_buttons[key] = btn
+            self._root.addWidget(btn)
+            return btn
+
+        has_edits = bool(
+            session is not None
+            and (
+                session.total_modified_cells() > 0
+                or session.modified_byte_count() > 0
+                or st.active_slot_count > 0
+                or st.locked_keep_ram
+            )
+        )
+
+        if st.armed:
+            _add_action(
+                "disable",
+                "Disable Live Edit...",
+                plugin.prompt_disable_live_tuning,
+                enabled=True,
+            )
+            _add_action(
+                "verify",
+                "Verify RAM Readback",
+                lambda: plugin.live_verify_readback(interactive=True),
+                enabled=mgr is not None,
+            )
+            _add_action(
+                "commit",
+                "Commit Changes to Flash...",
+                plugin.commit_live_to_rom_flash,
+                enabled=session is not None,
+            )
+        else:
+            _add_action(
+                "enable",
+                "Enable Live Edit",
+                lambda: plugin.arm_live_tuning(interactive=True),
+                enabled=lt_avail,
+            )
+            _add_action(
+                "reconnect",
+                "Reconnect Sync",
+                lambda: plugin.live_reconnect_sync(interactive=True),
+                enabled=lt_avail,
+            )
+            if st.locked_keep_ram or st.ram_diverged or st.active_slot_count > 0:
+                _add_action(
+                    "revert",
+                    "Revert RAM to Flash",
+                    lambda: plugin.live_revert_all(interactive=True),
+                    enabled=mgr is not None,
+                )
+            if has_edits:
+                _add_action(
+                    "commit",
+                    "Commit Changes to Flash...",
+                    plugin.commit_live_to_rom_flash,
+                    enabled=session is not None,
+                )
+
+        self.adjustSize()
+
+    def _on_unmap_slot(self, slot: int) -> None:
+        gen_before = self._rebuild_gen
+        self._plugin.live_unmap_slot(slot, interactive=True)
+        if self.isVisible() and self._rebuild_gen == gen_before:
+            self.rebuild()
+
+
 class RomWorkbenchPlugin:
     """Self-contained ROM calibration plugin registered solely through workbench extensions."""
 
@@ -149,6 +504,7 @@ class RomWorkbenchPlugin:
         self._live_tuning: LiveTuningManagerProtocol | None = None
         self._live_tuning_listener: Callable[[LiveTuningStatus], None] | None = None
         self._live_tuning_tx_session: RomSession | None = None
+        self._live_popover: _LiveTuningPopover | None = None
         self._last_live_error_toasted: str = ""
         self._lt_bridge = _LiveTuningSignalBridge(window)
         self._lt_bridge.bus_event.connect(self._handle_bus_lifecycle_event)
@@ -175,7 +531,7 @@ class RomWorkbenchPlugin:
         self.tree_dock.session_close_requested.connect(self._on_close_rom_requested)
         self.tree_dock.load_defs_requested.connect(self.open_definition_manager)
         self.tree_dock.open_rom_requested.connect(self.prompt_open_rom)
-        self.tree_dock.compare_rom_requested.connect(self.prompt_load_compare)
+        self.tree_dock.compare_rom_requested.connect(self.prompt_compare_rom)
         self.tree_dock.export_rom_requested.connect(self.prompt_export_rom)
         self.tree_dock.open_params_requested.connect(self.open_params_widget)
         self.tree_dock.diff_requested.connect(self.open_diff_dialog)
@@ -199,13 +555,14 @@ class RomWorkbenchPlugin:
         self.status_pill.clicked.connect(self._on_pill_clicked)
         window.add_topbar_extension_widget(self.status_pill)
 
-        # Live Edit status pill in the Extensions toolbar (visible when ROM supports Live Tuning).
+        # Live Edit topbar button matching standard toolbar controls (visible when ROM supports Live Tuning).
         self.live_status_pill = QToolButton(window)
         self.live_status_pill.setObjectName("RomLivePillBtn")
         self.live_status_pill.setAutoRaise(False)
         self.live_status_pill.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.live_status_pill.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.live_status_pill.setText("LIVE: OFF")
+        self.live_status_pill.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.live_status_pill.setIconSize(QSize(scaled_px(10), scaled_px(10)))
+        self.live_status_pill.setText("Live")
         self.live_status_pill.setToolTip("ECU Live Edit status")
         self.live_status_pill.clicked.connect(self._on_live_pill_clicked)
         self.live_status_pill.hide()
@@ -442,7 +799,7 @@ class RomWorkbenchPlugin:
                 ),
                 MenuItemSpec(
                     item_id="rom.live.toggle_arm",
-                    label="Arm Live Edit",
+                    label="Enable Live Edit",
                     separator_before=True,
                     checkable=True,
                     order=82,
@@ -450,7 +807,7 @@ class RomWorkbenchPlugin:
                 ),
                 MenuItemSpec(
                     item_id="rom.live.revert_all",
-                    label="Disarm & Revert RAM",
+                    label="Revert RAM to Flash",
                     order=83,
                     handler=lambda: self.live_revert_all(interactive=True),
                 ),
@@ -595,6 +952,8 @@ class RomWorkbenchPlugin:
 
     def _on_live_session_transaction(self, _tx: Any, _kind: str) -> None:
         self._last_live_error_toasted = ""
+        if not getattr(self.window, "closed", False) and self._live_tuning is not None:
+            self._refresh_live_tuning_ui()
 
     def _attach_live_tuning_listener(self, mgr: LiveTuningManagerProtocol) -> None:
         def _on_status(
@@ -693,7 +1052,18 @@ class RomWorkbenchPlugin:
                 return provider
         return None
 
+    def _close_live_popover(self) -> None:
+        pop = self._live_popover
+        self._live_popover = None
+        if pop is not None:
+            try:
+                pop.close()
+                pop.deleteLater()
+            except RuntimeError:
+                pass
+
     def _teardown_live_tuning(self) -> None:
+        self._close_live_popover()
         mgr = self._live_tuning
         listener = self._live_tuning_listener
         tx_session = self._live_tuning_tx_session
@@ -796,11 +1166,19 @@ class RomWorkbenchPlugin:
             return
         if mgr is None or mgr is not self._live_tuning:
             return
-        if status.last_error:
+        if status.last_error and not _is_flash_only_notice(status.last_error):
             self._push_live_error_toast(status.last_error)
         else:
             self._last_live_error_toasted = ""
         self._refresh_live_tuning_ui()
+        if self._live_popover is not None:
+            try:
+                if self._live_popover.isVisible():
+                    self._live_popover.rebuild()
+                else:
+                    self._close_live_popover()
+            except RuntimeError:
+                self._live_popover = None
 
     def _refresh_live_tuning_ui(self) -> None:
         self._update_live_status_pill()
@@ -823,6 +1201,7 @@ class RomWorkbenchPlugin:
         mgr = self._ensure_live_tuning_manager()
         if mgr is None:
             msg = "Live Edit is unavailable for the active ROM."
+            self.window._sync_menu_states(force=True)
             if interactive:
                 self.window.toasts.push(f"Live Edit: {msg}")
                 return None
@@ -837,14 +1216,15 @@ class RomWorkbenchPlugin:
         try:
             status = mgr.arm(**arm_kwargs)
         except Exception as exc:
+            self.window._sync_menu_states(force=True)
             if interactive:
                 err_text = str(exc) or self._live_error_text(mgr)
-                self._push_live_error_toast(err_text, prefix="Live Edit arm failed")
+                self._push_live_error_toast(err_text, prefix="Live Edit enable failed")
                 return self._live_status(mgr)
             raise
         max_slots = self._max_slots_for(mgr, self.session, status)
         self.window.toasts.push(
-            f"Live Edit armed ({status.active_slot_count}/{max_slots} slots, "
+            f"Live Edit enabled ({status.active_slot_count}/{max_slots} slots, "
             f"{status.pool_used}/{status.pool_size} B)"
         )
         return status
@@ -857,6 +1237,7 @@ class RomWorkbenchPlugin:
     ) -> LiveTuningStatus | None:
         mgr = self._live_tuning
         if mgr is None:
+            self.window._sync_menu_states(force=True)
             return None
         prev_error = self._live_error_text(mgr)
         if prev_error == self._last_live_error_toasted and "LOCK_KEEP_RAM" in prev_error:
@@ -864,29 +1245,119 @@ class RomWorkbenchPlugin:
         try:
             status = self._call_manager_disarm(mgr, revert=revert)
         except Exception as exc:
+            self.window._sync_menu_states(force=True)
             if interactive:
                 err_text = str(exc) or self._live_error_text(mgr)
-                self._push_live_error_toast(err_text, prefix="Live Edit disarm failed")
+                self._push_live_error_toast(err_text, prefix="Live Edit disable failed")
                 return self._live_status(mgr)
             raise
-        if status.last_error and not status.locked_keep_ram:
+        if (
+            status.last_error
+            and not _is_flash_only_notice(status.last_error)
+            and not status.locked_keep_ram
+        ):
             self._push_live_error_toast(status.last_error)
             return status
         if revert:
-            self.window.toasts.push("Live Edit disarmed and ECU RAM reverted to Flash")
+            self.window.toasts.push("Live Edit disabled and ECU RAM reverted to Flash")
         elif status.locked_keep_ram:
-            self.window.toasts.push("Live Edit disarmed (RAM overlays locked in ECU)")
+            self.window.toasts.push("Live Edit disabled (changes active in ECU RAM)")
         else:
-            self.window.toasts.push("Live Edit disarmed")
+            self.window.toasts.push("Live Edit disabled")
         return status
+
+    def enable_live_tuning(
+        self,
+        *,
+        session_key: int | None = None,
+        expected_fingerprint: int | None = None,
+        interactive: bool = False,
+    ) -> LiveTuningStatus | None:
+        """Alias for ``arm_live_tuning`` using Enable/Disable terminology."""
+        return self.arm_live_tuning(
+            session_key=session_key,
+            expected_fingerprint=expected_fingerprint,
+            interactive=interactive,
+        )
+
+    def disable_live_tuning(
+        self,
+        *,
+        revert: bool = False,
+        interactive: bool = False,
+    ) -> LiveTuningStatus | None:
+        """Alias for ``disarm_live_tuning`` using Enable/Disable terminology."""
+        return self.disarm_live_tuning(revert=revert, interactive=interactive)
+
+    def prompt_disable_live_tuning(self) -> LiveTuningStatus | None:
+        """Ask the user whether to keep live RAM overlays active or revert back to Flash."""
+        mgr = self._live_tuning
+        if mgr is None or not mgr.armed:
+            self.window._sync_menu_states(force=True)
+            return None
+        box = QMessageBox(self.window)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Disable Live Edit")
+        box.setText("Disable Live Edit?")
+        box.setInformativeText(
+            "Choose what to do with changes currently active in ECU RAM:"
+        )
+        keep_btn = box.addButton(
+            "Keep changes active in RAM (until ignition off)",
+            QMessageBox.ButtonRole.AcceptRole,
+        )
+        revert_btn = box.addButton(
+            "Revert ECU back to Flash",
+            QMessageBox.ButtonRole.DestructiveRole,
+        )
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(keep_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is keep_btn:
+            return self.disarm_live_tuning(revert=False, interactive=True)
+        if clicked is revert_btn:
+            return self.live_revert_all(interactive=True)
+        self.window._sync_menu_states(force=True)
+        return None
 
     def toggle_live_tuning_arm(
         self, *, interactive: bool = False
     ) -> LiveTuningStatus | None:
         mgr = self._live_tuning
         if mgr is not None and mgr.armed:
-            return self.disarm_live_tuning(revert=False, interactive=interactive)
+            if interactive:
+                return self.prompt_disable_live_tuning()
+            return self.disarm_live_tuning(revert=False, interactive=False)
         return self.arm_live_tuning(interactive=interactive)
+
+    def live_unmap_slot(
+        self, slot: int, *, interactive: bool = False
+    ) -> LiveTuningStatus | None:
+        mgr = self._live_tuning
+        if mgr is None:
+            if interactive:
+                self.window.toasts.push("Live Edit is unavailable for the active ROM.")
+                return None
+            raise LiveTuningError("Live Edit is unavailable for the active ROM.")
+        self._last_live_error_toasted = ""
+        try:
+            status = mgr.unmap_slot(int(slot))
+        except Exception as exc:
+            if interactive:
+                err_text = str(exc) or self._live_error_text(mgr)
+                self._push_live_error_toast(err_text, prefix="Unmap RAM slot failed")
+                return self._live_status(mgr)
+            raise
+        self._refresh_live_tuning_ui()
+        if status.last_error and not _is_flash_only_notice(status.last_error):
+            if interactive:
+                self._push_live_error_toast(
+                    status.last_error, prefix="Unmap RAM slot failed"
+                )
+            return status
+        self.window.toasts.push(f"Unmapped ECU RAM slot #{slot}")
+        return status
 
     def live_revert_all(self, *, interactive: bool = False) -> LiveTuningStatus | None:
         mgr = self._ensure_live_tuning_manager()
@@ -899,6 +1370,7 @@ class RomWorkbenchPlugin:
         try:
             status = mgr.revert_all()
         except Exception as exc:
+            self.window._sync_menu_states(force=True)
             if interactive:
                 err_text = str(exc) or self._live_error_text(mgr)
                 self._push_live_error_toast(err_text, prefix="ECU RAM revert failed")
@@ -973,7 +1445,12 @@ class RomWorkbenchPlugin:
             return
         if self._live_tuning is not None and self._live_tuning.armed:
             status = self.disarm_live_tuning(revert=False, interactive=True)
-            if status is not None and status.last_error and not status.locked_keep_ram:
+            if (
+                status is not None
+                and status.last_error
+                and not _is_flash_only_notice(status.last_error)
+                and not status.locked_keep_ram
+            ):
                 self.window.toasts.push(
                     f"Warning: ECU RAM lock failed before flashing ({status.last_error}); "
                     "verify bus connection before writing ROM."
@@ -983,49 +1460,39 @@ class RomWorkbenchPlugin:
     def _on_live_pill_clicked(self) -> None:
         if self.session is None:
             return
-        menu = QMenu(self.window)
-        mgr = (
-            self._live_tuning
-            if (self._live_tuning is not None and self._live_tuning.session is self.session)
-            else None
+        if self._live_popover is not None:
+            try:
+                was_visible = self._live_popover.isVisible()
+                hidden_at = self._live_popover._last_hidden_at
+                recently_hidden = hidden_at > 0.0 and (time.monotonic() - hidden_at) < 0.2
+            except RuntimeError:
+                was_visible = False
+                recently_hidden = False
+            self._close_live_popover()
+            if was_visible or recently_hidden:
+                return
+        popover = _LiveTuningPopover(self, self.window)
+        self._live_popover = popover
+        anchor = self.live_status_pill.mapToGlobal(
+            self.live_status_pill.rect().bottomLeft()
         )
-        st = self._live_status(mgr)
-        lt_avail = mgr is not None or self._find_live_tuning_provider(self.session) is not None
-
-        arm_act = menu.addAction(
-            "Disarm (Keep RAM)" if st.armed else "Arm Live Edit",
-            lambda: self.toggle_live_tuning_arm(interactive=True),
-        )
-        arm_act.setEnabled(lt_avail)
-        rev_act = menu.addAction(
-            "Disarm & Revert RAM",
-            lambda: self.live_revert_all(interactive=True),
-        )
-        rev_act.setEnabled(
-            mgr is not None
-            and (
-                st.armed
-                or st.locked_keep_ram
-                or st.ram_diverged
-                or st.active_slot_count > 0
-                or st.connected
-            )
-        )
-        ver_act = menu.addAction(
-            "Verify RAM Readback",
-            lambda: self.live_verify_readback(interactive=True),
-        )
-        ver_act.setEnabled(
-            mgr is not None and (st.connected or st.armed or st.locked_keep_ram)
-        )
-        rec_act = menu.addAction(
-            "Reconnect Sync",
-            lambda: self.live_reconnect_sync(interactive=True),
-        )
-        rec_act.setEnabled(lt_avail)
-        menu.addSeparator()
-        menu.addAction("Commit Changes to Flash...", self.commit_live_to_rom_flash)
-        menu.exec(self.live_status_pill.mapToGlobal(self.live_status_pill.rect().bottomLeft()))
+        pos = QPoint(anchor.x(), anchor.y() + 4)
+        screen = QApplication.screenAt(anchor) or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            w = popover.sizeHint().width()
+            h = popover.sizeHint().height()
+            if pos.x() + w > avail.right() - 6:
+                pos.setX(max(avail.left() + 6, avail.right() - w - 6))
+            if pos.y() + h > avail.bottom() - 6:
+                pos.setY(
+                    max(
+                        avail.top() + 6,
+                        self.live_status_pill.mapToGlobal(QPoint(0, 0)).y() - h - 4,
+                    )
+                )
+        popover.move(pos)
+        popover.show()
 
     def _update_live_status_pill(self) -> None:
         session = self.session
@@ -1036,7 +1503,8 @@ class RomWorkbenchPlugin:
         )
         rom_meta = session.definition.live_tuning if session is not None else None
         if session is None or (rom_meta is None and mgr is None):
-            self.live_status_pill.hide()
+            self._close_live_popover()
+            self.window.set_topbar_widget_visible(self.live_status_pill, False)
             return
 
         t = self.window.theme
@@ -1047,30 +1515,29 @@ class RomWorkbenchPlugin:
             if st.pool_size > 0
             else (rom_meta.pool_size if rom_meta is not None else 0)
         )
-        if st.armed:
-            text = f"LIVE: ARMED ({st.active_slot_count}/{max_slots}, {st.pool_used}/{pool_size} B)"
-            if st.ram_diverged:
-                accent = "#ef4444" if t.is_dark else "#dc2626"
-            else:
-                accent = "#22c55e" if t.is_dark else "#15803d"
-        elif st.ram_diverged:
-            text = "LIVE: DIVERGED (DISARMED)"
-            accent = "#ef4444" if t.is_dark else "#dc2626"
+        if st.ram_diverged:
+            text = "Live \u00b7 Diverged"
+            dot_col = "#ef4444" if t.is_dark else "#dc2626"
+            status_desc = "Diverged"
+        elif st.armed:
+            text = f"Live \u00b7 {st.active_slot_count}/{max_slots}"
+            dot_col = "#22c55e" if t.is_dark else "#16a34a"
+            status_desc = f"Enabled ({st.active_slot_count}/{max_slots} slots, {st.pool_used}/{pool_size} B)"
         elif st.locked_keep_ram:
-            text = "LIVE: LOCKED (RAM)"
-            accent = "#f59e0b" if t.is_dark else "#b45309"
+            text = "Live \u00b7 RAM active"
+            dot_col = "#f59e0b" if t.is_dark else "#d97706"
+            status_desc = "RAM active (until ignition off)"
         else:
-            text = "LIVE: OFF"
-            accent = t.muted
+            text = "Live"
+            dot_col = "#6b7280" if t.is_dark else "#9ca3af"
+            status_desc = "Off"
 
+        dot_sz = scaled_px(10)
+        self.live_status_pill.setIconSize(QSize(dot_sz, dot_sz))
+        self.live_status_pill.setIcon(_render_live_dot_icon(dot_col, dot_sz))
         self.live_status_pill.setText(text)
-        border = accent if (st.armed or st.ram_diverged or st.locked_keep_ram) else t.line
-        self.live_status_pill.setStyleSheet(
-            f"QToolButton#RomLivePillBtn {{ color: {accent}; border: 1px solid {border}; "
-            f"border-radius: 3px; padding: 1px 6px; font-family: {MONO_CSS}; "
-            f"font-size: {scaled_px(10)}px; font-weight: 700; }}"
-        )
-        tip_lines = [f"Live Edit: {text}"]
+        self.live_status_pill.setStyleSheet("")
+        tip_lines = [f"Live Edit: {status_desc}"]
         if st.fingerprint_hex:
             tip_lines.append(f"ECU Fingerprint: {st.fingerprint_hex}")
         if st.active_slots:
@@ -1080,10 +1547,10 @@ class RomWorkbenchPlugin:
             if len(st.active_slots) > 6:
                 slot_names += f", +{len(st.active_slots) - 6} more"
             tip_lines.append(f"Active RAM slots: {slot_names}")
-        if st.last_error:
+        if st.last_error and not _is_flash_only_notice(st.last_error):
             tip_lines.append(f"Last error: {st.last_error}")
         self.live_status_pill.setToolTip("\n".join(tip_lines))
-        self.live_status_pill.show()
+        self.window.set_topbar_widget_visible(self.live_status_pill, True)
 
     @staticmethod
     def _dirty_summary_text(session: RomSession) -> str:
@@ -1150,7 +1617,7 @@ class RomWorkbenchPlugin:
             actions["rom.live.toggle_arm"].setEnabled(lt_avail)
             actions["rom.live.toggle_arm"].setChecked(lt_status.armed)
             actions["rom.live.toggle_arm"].setText(
-                "Disarm (Keep RAM)" if lt_status.armed else "Arm Live Edit"
+                "Disable Live Edit..." if lt_status.armed else "Enable Live Edit"
             )
         if "rom.live.revert_all" in actions:
             actions["rom.live.revert_all"].setEnabled(
@@ -1555,6 +2022,57 @@ class RomWorkbenchPlugin:
         self.window.toasts.push(
             f"Comparing {self.session.definition.rom_id.xmlid} against {cmp_entry.display_title()}"
         )
+
+    def prompt_compare_rom(self) -> None:
+        """Smart Compare action: auto-compare single other open ROM, choose among 2+, or browse .bin."""
+        if self.session is None:
+            QMessageBox.information(self.window, "Compare ROM", "Open a primary ROM (.bin) first.")
+            return
+        others = self.session_manager.other_sessions()
+        if not others:
+            self.prompt_load_compare()
+            return
+        active_entry = self.session_manager.active_entry
+        already_comparing_only_other = (
+            len(others) == 1
+            and active_entry is not None
+            and active_entry.compare_session_id == others[0].session_id
+        )
+        if len(others) == 1 and not already_comparing_only_other:
+            try:
+                self.compare_with_open_rom(others[0].session_id)
+            except Exception as exc:
+                QMessageBox.warning(self.window, "Compare Error", str(exc))
+            return
+        browse_label = "Browse .bin..."
+        clear_label = "Clear Compare"
+        labels = [f"[{idx + 1}] {e.display_title()}" for idx, e in enumerate(others)]
+        label_map = dict(zip(labels, others))
+        choices = [*labels, browse_label]
+        if self.session.has_compare:
+            choices.append(clear_label)
+        chosen_label, ok = QInputDialog.getItem(
+            self.window,
+            "Compare ROM",
+            "Select an open ROM to compare against, or browse for a .bin file:",
+            choices,
+            0,
+            False,
+        )
+        if not ok or not chosen_label:
+            return
+        if chosen_label == browse_label:
+            self.prompt_load_compare()
+            return
+        if chosen_label == clear_label:
+            self.clear_compare()
+            return
+        match = label_map.get(chosen_label)
+        if match is not None:
+            try:
+                self.compare_with_open_rom(match.session_id)
+            except Exception as exc:
+                QMessageBox.warning(self.window, "Compare Error", str(exc))
 
     def prompt_compare_open_rom(self) -> None:
         if self.session is None:

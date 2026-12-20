@@ -493,6 +493,28 @@ class LiveTuningMetadataAndContractsTest(unittest.TestCase):
         assert rom is not None and rom.live_tuning is not None
         self.assertEqual(rom.live_tuning.protocol, "")
         self.assertEqual(rom.live_tuning.pool_base, 0)
+        self.assertIsNone(rom.live_tuning.config_addr)
+
+    def test_live_tuning_rom_meta_config_addr_parsing_and_validation(self) -> None:
+        self.assertIsNone(LiveTuningRomMeta().config_addr)
+
+        doc_int = _sample_pack_dict()
+        doc_int["roms"][0]["live_tuning"]["config_addr"] = 0x00142300
+        rom_int = parse_definition_pack_document(doc_int).by_id("SYNTH_LT01")
+        assert rom_int is not None and rom_int.live_tuning is not None
+        self.assertEqual(rom_int.live_tuning.config_addr, 0x00142300)
+
+        doc_hex = _sample_pack_dict()
+        doc_hex["roms"][0]["live_tuning"]["config_addr"] = "0x000DBF00"
+        rom_hex = parse_definition_pack_document(doc_hex).by_id("SYNTH_LT01")
+        assert rom_hex is not None and rom_hex.live_tuning is not None
+        self.assertEqual(rom_hex.live_tuning.config_addr, 0x000DBF00)
+
+        for bad_val in (True, -1):
+            doc_bad = _sample_pack_dict()
+            doc_bad["roms"][0]["live_tuning"]["config_addr"] = bad_val
+            with self.assertRaises(ValueError):
+                parse_definition_pack_document(doc_bad)
 
     def test_live_tuning_status_error_and_protocol_exports(self) -> None:
         slot = LiveSlotAllocation(

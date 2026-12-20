@@ -8,19 +8,24 @@ from unittest import mock
 
 import pytest
 from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QImage, QPainter
-from PySide6.QtWidgets import QApplication
+from PySide6.QtGui import QImage, QKeyEvent, QPainter
+from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
 
 from nulz import cli
+from nulz.flashing import FlashCapabilities, SimulatedFlashProvider
 from nulz.plugins.api import LiveTuningProvider
+from nulz.plugins.flashers import UdsFlashProvider
 from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
 from nulz.qt_ui.rom import install_rom_plugin
+from nulz.qt_ui.rom.dialogs import RomDiffSummaryDialog
+from nulz.qt_ui.rom.tree_dock import LIVE_BADGE_ROLE
 from nulz.qt_ui.rom.widgets import (
     Rom2DWidgetCard,
     Rom3DWidgetCard,
     RomParamsWidgetCard,
 )
 from nulz.qt_ui.shell import DashboardMainWindow
+from nulz.rom.checksums import recalculate_checksums
 from nulz.rom.defs import RomDefinition, TableDef
 from nulz.rom.engine import RomSession, Transaction
 from nulz.rom.live_tuning import (
@@ -429,6 +434,7 @@ class _MockLiveTuningManager:
         self.active_map_slot: int | None = None
         self.ecu_reset_cleared: bool = False
         self.fail_lock_keep_ram: bool = False
+        self.fail_next_live_write: str = ""
         self.verify_override: tuple[bool, list[str]] | None = None
         self._session.add_transaction_listener(self._on_transaction)
 
@@ -491,11 +497,14 @@ class _MockLiveTuningManager:
             tbl = self._table_for_offset(ch.offset)
             meta = tbl.live_tuning if tbl is not None else None
             if tbl is None or meta is None or not meta.is_live_tunable:
+                # Flash-only edits stay local without ECU writes, divergence, or error alarm.
+                return
+            if self.fail_next_live_write:
+                err = self.fail_next_live_write
+                self.fail_next_live_write = ""
                 for off in range(ch.offset, ch.offset + len(ch.after)):
                     self._cell_states[off] = LiveSyncState.FAILED
-                self._last_error = (
-                    f"flash_only: table {tbl.name if tbl else hex(ch.offset)} requires ROM flash"
-                )
+                self._last_error = err
                 self._emit()
                 return
             if meta.capability != "direct_scalar":
@@ -730,11 +739,15 @@ def test_live_tuning_provider_lookup_sync_badges_and_flash_only_rejection(
         live_3d = session.table("tbl-live-3d")
         live_scalar = session.table("tbl-live-scalar")
 
-        # Initial disarmed state: pill visible with LIVE: OFF and tree tags present.
+        # Initial off state: normal topbar button visible with "Live" and compact tree live icon (no [LIVE]/[FLASH] text).
         assert not plugin.live_status_pill.isHidden()
-        assert plugin.live_status_pill.text() == "LIVE: OFF"
-        assert "[LIVE]" in plugin.tree_dock._table_items[live_2d.id].text(0)
-        assert "[FLASH]" in plugin.tree_dock._table_items[flash_2d.id].text(0)
+        assert window._topbar_widget_actions[plugin.live_status_pill].isVisible()
+        assert plugin.live_status_pill.text() == "Live"
+        assert not plugin.live_status_pill.icon().isNull()
+        assert "[LIVE]" not in plugin.tree_dock._table_items[live_2d.id].text(0)
+        assert "[FLASH]" not in plugin.tree_dock._table_items[flash_2d.id].text(0)
+        assert plugin.tree_dock._table_items[live_2d.id].data(0, LIVE_BADGE_ROLE) == "live"
+        assert plugin.tree_dock._table_items[flash_2d.id].data(0, LIVE_BADGE_ROLE) == ""
         assert "Live Tuning: LIVE" in plugin.tree_dock._table_items[live_2d.id].toolTip(0)
         assert "FLASH-ONLY" in plugin.tree_dock._table_items[flash_2d.id].toolTip(0)
 
@@ -768,14 +781,14 @@ def test_live_tuning_provider_lookup_sync_badges_and_flash_only_rejection(
         assert card_params._row_refs[live_scalar.id]["live_badge"].text() == "LIVE"
         assert card_params._row_refs["tbl-flash-scalar"]["live_badge"].text() == "FLASH-ONLY"
 
-        # Arm Live Edit and verify topbar pill + ROM menu action state.
+        # Enable Live Edit and verify topbar button + ROM menu action state.
         status = plugin.arm_live_tuning()
         qt_app.processEvents()
         assert status is not None and status.armed
-        assert plugin.live_status_pill.text() == "LIVE: ARMED (0/8, 0/1024 B)"
+        assert plugin.live_status_pill.text() == "Live \u00b7 0/8"
         arm_action = window._menu_actions["rom.live.toggle_arm"]
         assert arm_action.isChecked()
-        assert "Disarm" in arm_action.text()
+        assert arm_action.text() == "Disable Live Edit..."
 
         # Edit a cell on the live 2D table -> syncs to RAM and updates cell/card/tree badges.
         sc_live = session.active_scaling(live_2d.id)
@@ -790,9 +803,8 @@ def test_live_tuning_provider_lookup_sync_badges_and_flash_only_rejection(
         assert card_live_2d.table_canvas._cell_live_state(live_2d, 0, 0) == LiveSyncState.SYNCED
         assert card_live_2d.live_sync_badge.text() == "SYNCED"
         assert "[SYNCED]" in plugin.tree_dock._table_items[live_2d.id].text(0)
-        assert plugin.live_status_pill.text() == (
-            f"LIVE: ARMED (1/8, {live_2d.byte_length}/1024 B)"
-        )
+        assert plugin.tree_dock._table_items[live_2d.id].data(0, LIVE_BADGE_ROLE) == "synced"
+        assert plugin.live_status_pill.text() == "Live \u00b7 1/8"
 
         # Edit a cell on the live 3D table and direct scalar -> SYNCED on both cards.
         sc_3d = session.active_scaling(live_3d.id)
@@ -812,15 +824,16 @@ def test_live_tuning_provider_lookup_sync_badges_and_flash_only_rejection(
         assert card_live_3d.table_canvas._cell_live_state(live_3d, 0, 0) == LiveSyncState.SYNCED
         assert card_params._row_refs[live_scalar.id]["live_badge"].text() == "SYNCED"
 
-        # Render 2D table canvas (with 3px corner sync indicator) and 3D canvas in dark & day themes.
+        # Render 2D table canvas (with corner triangle sync indicator), 3D canvas, and tree dock in dark & day themes.
         card_live_2d.view_toggle_btn.setChecked(True)
         for theme_name in ("dark", "day"):
             window.apply_theme_name(theme_name)
             qt_app.processEvents()
             _assert_rendered_non_blank(_render_to_image(card_live_2d))
             _assert_rendered_non_blank(_render_to_image(card_live_3d))
+            _assert_rendered_non_blank(_render_to_image(plugin.tree_dock))
 
-        # Edit a cell on the flash_only 2D table -> fail-closed FAILED with ZERO ECU writes.
+        # Edit a cell on the flash_only 2D table -> calm LOCAL ONLY with ZERO ECU writes, ZERO error toasts, and calm green topbar.
         toasts: list[str] = []
         orig_push = window.toasts.push
 
@@ -840,21 +853,25 @@ def test_live_tuning_provider_lookup_sync_badges_and_flash_only_rejection(
             qt_app.processEvents()
 
             assert mgr.write_count == writes_before
-            assert mgr.table_state(flash_2d) == LiveSyncState.FAILED
-            assert card_flash_2d.live_sync_badge.text() == "FAILED"
-            assert "[FAILED]" in plugin.tree_dock._table_items[flash_2d.id].text(0)
-            assert "flash_only" in mgr.status.last_error
-            assert "flash_only" in plugin.live_status_pill.toolTip()
-            assert len([m for m in toasts if "flash_only" in m]) == 1
+            assert not mgr.status.ram_diverged
+            assert card_flash_2d.live_sync_badge.text() == "LOCAL ONLY"
+            assert "[LOCAL]" in plugin.tree_dock._table_items[flash_2d.id].text(0)
+            assert "[FAILED]" not in plugin.tree_dock._table_items[flash_2d.id].text(0)
+            assert plugin.live_status_pill.text() == "Live \u00b7 2/8"
+            assert toasts == []
 
-            # Repeating the same rejected edit still surfaces a fresh toast.
+            # Real CAN/ECU write error on a live-tunable table still fails closed -> FAILED + error toast.
+            mgr.fail_next_live_write = "ECU CAN write timeout (0x0100)"
             assert session.write_table_cells(
-                flash_2d.id,
-                {(0, 0): orig_flash_val + 2 * sc_flash.fine_step()},
-                label="Flash-only repeat edit",
+                live_2d.id,
+                {(0, 0): orig_val + 2 * sc_live.fine_step()},
+                label="Live write fault",
             )
             qt_app.processEvents()
-            assert len([m for m in toasts if "flash_only" in m]) == 2
+            assert mgr.table_state(live_2d) == LiveSyncState.FAILED
+            assert card_live_2d.live_sync_badge.text() == "FAILED"
+            assert "[FAILED]" in plugin.tree_dock._table_items[live_2d.id].text(0)
+            assert any("CAN write timeout" in m for m in toasts)
     finally:
         window.shutdown()
         window.close()
@@ -903,19 +920,20 @@ def test_live_tuning_bus_lifecycle_disconnect_ecu_reset_map_slot_and_revert(
         assert mgr.armed
         assert card_live_2d.live_sync_badge.text() == "SYNCED"
 
-        # CAN bus disconnect auto-disarms fail-closed and shows DIVERGED.
+        # CAN bus disconnect auto-disarms fail-closed, shows Diverged on topbar, and keeps SYNCED on card (Q3).
         window.controller.emit_bus_lifecycle("disconnected")
         qt_app.processEvents()
         assert not mgr.armed
         assert mgr.status.ram_diverged
-        assert plugin.live_status_pill.text() == "LIVE: DIVERGED (DISARMED)"
+        assert plugin.live_status_pill.text() == "Live \u00b7 Diverged"
+        assert card_live_2d.live_sync_badge.text() == "SYNCED"
 
-        # Re-arm recovers active slots.
+        # Re-enable recovers active slots.
         plugin.arm_live_tuning()
         qt_app.processEvents()
         assert mgr.armed
         assert len(mgr.status.active_slots) == 1
-        assert f"1/8, {live_2d.byte_length}/1024 B" in plugin.live_status_pill.text()
+        assert plugin.live_status_pill.text() == "Live \u00b7 1/8"
 
         # Transient telemetry stall (ecu_reset while RAM intact) is ignored.
         mgr.ecu_reset_cleared = False
@@ -924,26 +942,27 @@ def test_live_tuning_bus_lifecycle_disconnect_ecu_reset_map_slot_and_revert(
         assert mgr.armed
         assert len(mgr.status.active_slots) == 1
 
-        # Real ECU reset clears RAM overlays, auto-disarms, and marks cells FAILED/DIVERGED.
+        # Real ECU reset clears RAM overlays, auto-disarms, and marks cells FAILED/Diverged.
         mgr.ecu_reset_cleared = True
         window.controller.emit_bus_lifecycle("ecu_reset")
         qt_app.processEvents()
         assert not mgr.armed
         assert mgr.status.ram_diverged
         assert mgr.status.active_slots == ()
-        assert plugin.live_status_pill.text() == "LIVE: DIVERGED (DISARMED)"
+        assert plugin.live_status_pill.text() == "Live \u00b7 Diverged"
         assert card_live_2d.live_sync_badge.text() == "FAILED"
 
-        # Revert All clears divergence and restores LIVE badge.
+        # Revert All clears divergence and restores LIVE badge (compact icon in tree, no [LIVE] text).
         rev_status = plugin.live_revert_all()
         qt_app.processEvents()
         assert rev_status is not None
         assert mgr.revert_count == 1
         assert not mgr.armed
         assert not mgr.status.ram_diverged
-        assert plugin.live_status_pill.text() == "LIVE: OFF"
+        assert plugin.live_status_pill.text() == "Live"
         assert card_live_2d.live_sync_badge.text() == "LIVE"
-        assert "[LIVE]" in plugin.tree_dock._table_items[live_2d.id].text(0)
+        assert "[LIVE]" not in plugin.tree_dock._table_items[live_2d.id].text(0)
+        assert plugin.tree_dock._table_items[live_2d.id].data(0, LIVE_BADGE_ROLE) == "live"
     finally:
         window.shutdown()
         window.close()
@@ -982,11 +1001,11 @@ def test_live_tuning_lock_ram_verify_reconnect_and_commit_to_flash_handoff(
         # Readback verification succeeds against simulated ECU RAM.
         assert plugin.live_verify_readback() is True
 
-        # Disarm with revert=False locks RAM overlays in place.
+        # Disarm with revert=False keeps changes active in RAM (no "LOCKED" jargon in UI).
         lock_status = plugin.disarm_live_tuning(revert=False)
         qt_app.processEvents()
         assert lock_status is not None and lock_status.locked_keep_ram
-        assert plugin.live_status_pill.text() == "LIVE: LOCKED (RAM)"
+        assert plugin.live_status_pill.text() == "Live \u00b7 RAM active"
 
         # Reconnect Sync discovers mapped slot.
         discovered = plugin.live_reconnect_sync()
@@ -1047,11 +1066,13 @@ def test_non_live_tuning_rom_hides_live_ui_and_disables_actions(
         assert window.plugin_host.live_tuning_providers.for_rom(session.definition) == ()
         assert plugin.live_tuning is None
         assert plugin.live_status_pill.isHidden()
+        assert not window._topbar_widget_actions[plugin.live_status_pill].isVisible()
 
         for item in plugin.tree_dock._table_items.values():
             txt = item.text(0)
             assert "[LIVE]" not in txt
             assert "[FLASH]" not in txt
+            assert item.data(0, LIVE_BADGE_ROLE) == ""
 
         spec_2d = plugin.open_table_widget("syn02-2d")
         spec_3d = plugin.open_table_widget("syn02-3d")
@@ -1243,7 +1264,7 @@ def test_interactive_live_tuning_errors_and_lock_keep_ram_failure(
             assert "LOCK_KEEP_RAM" in dis_st.last_error
             assert len(toasts) == 1
             assert "LOCK_KEEP_RAM" in toasts[0]
-            assert not any("Live Edit disarmed" in m for m in toasts)
+            assert not any("Live Edit disabled" in m for m in toasts)
 
             # 8. commit_live_to_rom_flash when LOCK_KEEP_RAM fails -> surfaces clear warning.
             assert plugin.arm_live_tuning(interactive=True) is not None
@@ -1259,7 +1280,7 @@ def test_interactive_live_tuning_errors_and_lock_keep_ram_failure(
             assert any(
                 "Warning: ECU RAM lock failed before flashing" in m for m in toasts
             )
-            assert not any("Live Edit disarmed" in m for m in toasts)
+            assert not any("Live Edit disabled" in m for m in toasts)
     finally:
         window.shutdown()
         window.close()
@@ -1298,6 +1319,796 @@ def test_flash_dialog_conflict_banner_and_auto_disarm_on_disconnect_for_flashing
         assert "active Live Edit session" in banner_texts[0]
         assert not mgr.armed
         assert banner_hidden_after_disconnect == [True]
+    finally:
+        window.shutdown()
+        window.close()
+        qt_app.processEvents()
+
+
+def test_live_tuning_popover_unmap_and_disable_choice_dialog(
+    qt_app, tmp_path
+) -> None:
+    window, plugin, session, _provider, mgr, _rom2 = _make_window_with_syn_live(tmp_path)
+    try:
+        live_2d = session.table("tbl-live-2d")
+
+        # Click Live button while OFF -> compact popover with Enable Live Edit & Reconnect Sync.
+        plugin._on_live_pill_clicked()
+        qt_app.processEvents()
+        pop = plugin._live_popover
+        assert pop is not None and pop.isVisible()
+        assert pop.header_label is not None and pop.header_label.text() == "Live Edit: Off"
+        assert "enable" in pop.action_buttons
+        assert pop.action_buttons["enable"].text() == "Enable Live Edit"
+        assert "reconnect" in pop.action_buttons
+        _assert_rendered_non_blank(_render_to_image(pop))
+        pop.close()
+
+        # Enable Live Edit, edit live_2d -> popover shows pool progress bar, active slot + Unmap button.
+        plugin.arm_live_tuning()
+        sc = session.active_scaling(live_2d.id)
+        assert session.write_table_cells(
+            live_2d.id, {(0, 0): session.read_cell(live_2d.id, 0, 0) + sc.fine_step()}
+        )
+        qt_app.processEvents()
+
+        plugin._on_live_pill_clicked()
+        qt_app.processEvents()
+        pop = plugin._live_popover
+        assert pop is not None and pop.isVisible()
+        assert pop.header_label is not None and pop.header_label.text() == "Live Edit: Enabled"
+        assert pop.pool_bar is not None and pop.pool_bar.value() == live_2d.byte_length
+        assert pop.pool_summary_label is not None and "Slots: 1/8" in pop.pool_summary_label.text()
+        assert 0 in pop._slot_unmap_buttons
+        assert pop.action_buttons["disable"].text() == "Disable Live Edit..."
+        assert "verify" in pop.action_buttons
+        assert "commit" in pop.action_buttons
+        _assert_rendered_non_blank(_render_to_image(pop))
+
+        # Click Unmap button inside popover -> unmaps slot 0 and updates topbar & popover.
+        pop._slot_unmap_buttons[0].click()
+        qt_app.processEvents()
+        assert mgr.status.active_slot_count == 0
+        assert plugin.live_status_pill.text() == "Live \u00b7 0/8"
+        pop.close()
+
+        # Disable choice dialog: option 1 -> "Keep changes active in RAM (until ignition off)".
+        def _pick_keep_ram(box_self: QMessageBox) -> int:
+            for btn in box_self.buttons():
+                if "Keep changes active in RAM" in btn.text():
+                    box_self._chosen_btn = btn
+                    return 0
+            raise AssertionError("Keep RAM choice button missing")
+
+        with (
+            mock.patch.object(QMessageBox, "exec", _pick_keep_ram),
+            mock.patch.object(
+                QMessageBox, "clickedButton", lambda self: getattr(self, "_chosen_btn", None)
+            ),
+        ):
+            res = plugin.prompt_disable_live_tuning()
+        qt_app.processEvents()
+        assert res is not None and not res.armed and res.locked_keep_ram
+        assert plugin.live_status_pill.text() == "Live \u00b7 RAM active"
+
+        # Popover in RAM active state shows "Live Edit: RAM active" and "Revert RAM to Flash".
+        plugin._on_live_pill_clicked()
+        qt_app.processEvents()
+        pop = plugin._live_popover
+        assert pop is not None
+        assert pop.header_label is not None and pop.header_label.text() == "Live Edit: RAM active"
+        assert "revert" in pop.action_buttons
+        assert pop.action_buttons["revert"].text() == "Revert RAM to Flash"
+        pop.close()
+
+        # Re-enable and test option 2 -> "Revert ECU back to Flash".
+        plugin.arm_live_tuning()
+        assert mgr.armed
+
+        def _pick_revert_flash(box_self: QMessageBox) -> int:
+            for btn in box_self.buttons():
+                if "Revert ECU back to Flash" in btn.text():
+                    box_self._chosen_btn = btn
+                    return 0
+            raise AssertionError("Revert to Flash choice button missing")
+
+        with (
+            mock.patch.object(QMessageBox, "exec", _pick_revert_flash),
+            mock.patch.object(
+                QMessageBox, "clickedButton", lambda self: getattr(self, "_chosen_btn", None)
+            ),
+        ):
+            res2 = plugin.prompt_disable_live_tuning()
+        qt_app.processEvents()
+        assert res2 is not None and not res2.armed and not res2.locked_keep_ram
+        assert plugin.live_status_pill.text() == "Live"
+    finally:
+        window.shutdown()
+        window.close()
+        qt_app.processEvents()
+
+
+def test_flash_dialog_checksum_audit_provider_autoselect_and_view_diff(
+    qt_app, tmp_path
+) -> None:
+    """FlashDialog validates checksums via checksum_layout/registry, auto-selects ECU provider, and opens View Diff."""
+    rom_size = 0x1000
+    pack_doc = {
+        "schema_version": 1,
+        "roms": [
+            {
+                "rom_id": {
+                    "xmlid": "SYNCS01",
+                    "internal_id_address": 0x0010,
+                    "internal_id_string": "SYNCS01",
+                    "ecu_id": "BENCH-ECU-01",
+                    "make": "BenchMotor",
+                    "model": "BenchECU",
+                    "memmodel": "SH705X",
+                    "endian": "big",
+                    "file_size": rom_size,
+                },
+                "checksum_layout": {
+                    "key": "bench_sum16",
+                    "rom_size": rom_size,
+                    "recalculation_order": ["main_sum16"],
+                    "sum16": [
+                        {
+                            "key": "main_sum16",
+                            "field": 0x0FFE,
+                            "start": 0x0000,
+                            "end": 0x1000,
+                            "exclusions": [0x0FFE],
+                        }
+                    ],
+                    "runtime32": [],
+                },
+                "tables": [
+                    {
+                        "id": "tbl-cs-2d",
+                        "type": "2D",
+                        "name": "Test Curve",
+                        "category": "Fuel",
+                        "address": 0x0100,
+                        "storage_type": "uint8",
+                        "endian": "big",
+                        "size_x": 4,
+                        "scaling": {
+                            "units": "%",
+                            "expression": "x",
+                            "to_raw": "x",
+                            "format": "0",
+                        },
+                        "x_axis": {
+                            "kind": "static",
+                            "name": "Index",
+                            "static_values": [1, 2, 3, 4],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    pack_path = tmp_path / "cs_pack.json"
+    pack_path.write_text(json.dumps(pack_doc), encoding="utf-8")
+
+    raw = bytearray(rom_size)
+    raw[0x0010 : 0x0017] = b"SYNCS01"
+    raw[0x0100:0x0104] = bytes([10, 20, 30, 40])
+    from nulz.rom.defs import load_definition_pack
+
+    loaded_pack = load_definition_pack(pack_path)
+    rom_def = loaded_pack.by_id("SYNCS01")
+    assert rom_def is not None and rom_def.checksum_layout is not None
+    valid_rom = recalculate_checksums(bytes(raw), rom_def.checksum_layout)
+    rom_path = tmp_path / "SYNCS01.bin"
+    rom_path.write_bytes(valid_rom)
+
+    class _BenchMatchedFlashProvider(SimulatedFlashProvider):
+        provider_id = "bench.sh705x.can"
+        display_name = "Bench SH705X CAN Flasher"
+        supported_ecus = ("SH705X", "BenchMotor")
+
+        def capabilities(self) -> FlashCapabilities:
+            return FlashCapabilities(
+                supports_read=True,
+                supports_verify=True,
+                supports_write=True,
+                write_hardware_qualified=True,
+                supported_transports=("simulated",),
+                expected_rom_sizes=(rom_size,),
+                ecu_part_prefixes=("BENCH-ECU-",),
+            )
+
+    plan = cli.parse_cli(
+        [
+            "--demo",
+            "--no-auto-connect",
+            "--no-log-file",
+            "--settings",
+            str(tmp_path / "settings.json"),
+        ]
+    )
+    assert isinstance(plan, cli.LaunchDashboard)
+    window = DashboardMainWindow(plan)
+    try:
+        # Register generic UDS fallback FIRST, then the ECU-matching provider SECOND.
+        window.plugin_host.flash_providers.register(UdsFlashProvider())
+        window.plugin_host.flash_providers.register(
+            _BenchMatchedFlashProvider(
+                valid_rom,
+                provider_id="bench.sh705x.can",
+                display_name="Bench SH705X CAN Flasher",
+            )
+        )
+
+        plugin = getattr(window, "rom_plugin", None) or install_rom_plugin(window)
+        plugin.load_definition_pack(pack_path, persist=False)
+        session = plugin.open_rom(rom_path, persist=False, reveal_dock=False, interactive=False)
+        qt_app.processEvents()
+
+        # 1. Clean ROM: Checksums OK (never "no definition"), ECU provider auto-selected, View Diff disabled.
+        inspected: list[dict[str, object]] = []
+
+        def _inspect_clean(dlg_self: FlashDialog) -> int:
+            prov = dlg_self.selected_provider()
+            inspected.append(
+                {
+                    "cs_text": dlg_self.check_checksum_badge.text(),
+                    "cs_valid": dlg_self._last_checksum_valid,
+                    "provider_id": prov.provider_id if prov is not None else "",
+                    "diff_enabled": dlg_self.view_diff_btn.isEnabled(),
+                }
+            )
+            return int(FlashDialog.DialogCode.Rejected)
+
+        with mock.patch.object(FlashDialog, "exec", _inspect_clean):
+            window.open_flash_dialog()
+        assert len(inspected) == 1
+        assert inspected[0]["cs_valid"] is True
+        assert "no definition" not in str(inspected[0]["cs_text"]).lower()
+        assert "OK" in str(inspected[0]["cs_text"])
+        assert inspected[0]["provider_id"] == "bench.sh705x.can"
+        assert inspected[0]["diff_enabled"] is False
+
+        # 2. Edited ROM: View Diff... enabled and clicking it opens RomDiffSummaryDialog.
+        assert session.write_table_cells("tbl-cs-2d", {(0, 0): 25.0})
+        diff_opened: list[bool] = []
+
+        def _inspect_dirty(dlg_self: FlashDialog) -> int:
+            assert dlg_self.view_diff_btn.isEnabled()
+            assert "no definition" not in dlg_self.check_checksum_badge.text().lower()
+            with mock.patch.object(
+                RomDiffSummaryDialog,
+                "exec",
+                lambda _self: (diff_opened.append(True), int(RomDiffSummaryDialog.DialogCode.Accepted))[1],
+            ):
+                dlg_self.view_diff_btn.click()
+            return int(FlashDialog.DialogCode.Rejected)
+
+        with mock.patch.object(FlashDialog, "exec", _inspect_dirty):
+            window.open_flash_dialog()
+        assert diff_opened == [True]
+    finally:
+        window.shutdown()
+        window.close()
+        qt_app.processEvents()
+
+
+def test_table_editor_hotkey_consistency_across_table_2d_and_3d(
+    qt_app, tmp_path
+) -> None:
+    """Verify -, Shift+-, =, Shift+=, Numpad +/-, Shift+Numpad +/-, and Enter/F2 hotkeys."""
+    window, plugin, session, _provider, _mgr, _rom2 = _make_window_with_syn_live(tmp_path)
+    try:
+        tbl_3d = session.table("tbl-live-3d")  # fine=1.0, coarse=2.0
+        tbl_2d = session.table("tbl-live-2d")  # fine=0.5, coarse=2.0
+        spec_3d = plugin.open_table_widget(tbl_3d.id)
+        spec_2d = plugin.open_table_widget(tbl_2d.id)
+        assert spec_3d is not None and spec_2d is not None
+        qt_app.processEvents()
+
+        card_3d = window.workspace_area.canvas._cards[spec_3d.id]
+        card_2d = window.workspace_area.canvas._cards[spec_2d.id]
+        assert isinstance(card_3d, Rom3DWidgetCard)
+        assert isinstance(card_2d, Rom2DWidgetCard)
+
+        math_calls: list[str] = []
+        card_3d.table_canvas.math_requested.disconnect(card_3d.open_math_dialog)
+        card_3d.table_canvas.math_requested.connect(math_calls.append)
+
+        canvas = card_3d.table_canvas
+        canvas.select_cells([(0, 0)], anchor=(0, 0))
+        base = session.read_cell(tbl_3d.id, 0, 0)
+
+        def _send(widget, key, mods=Qt.KeyboardModifier.NoModifier, text=""):
+            widget.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, key, mods, text))
+
+        # Plain '-' -> fine decrement (-1.0)
+        _send(canvas, Qt.Key.Key_Minus, Qt.KeyboardModifier.NoModifier, "-")
+        assert session.read_cell(tbl_3d.id, 0, 0) == pytest.approx(base - 1.0)
+
+        # Shift+'-' (Key_Minus + Shift) -> coarse decrement (-2.0)
+        _send(canvas, Qt.Key.Key_Minus, Qt.KeyboardModifier.ShiftModifier, "_")
+        assert session.read_cell(tbl_3d.id, 0, 0) == pytest.approx(base - 3.0)
+
+        # Shift+'-' delivered as Key_Underscore on US keyboard -> coarse decrement (-2.0)
+        _send(canvas, Qt.Key.Key_Underscore, Qt.KeyboardModifier.ShiftModifier, "_")
+        assert session.read_cell(tbl_3d.id, 0, 0) == pytest.approx(base - 5.0)
+
+        # Plain '=' -> fine increment (+1.0), MUST NOT open math dialog!
+        _send(canvas, Qt.Key.Key_Equal, Qt.KeyboardModifier.NoModifier, "=")
+        assert session.read_cell(tbl_3d.id, 0, 0) == pytest.approx(base - 4.0)
+        assert math_calls == []
+
+        # Shift+'=' (Key_Equal + Shift) -> coarse increment (+2.0)
+        _send(canvas, Qt.Key.Key_Equal, Qt.KeyboardModifier.ShiftModifier, "+")
+        assert session.read_cell(tbl_3d.id, 0, 0) == pytest.approx(base - 2.0)
+
+        # Shift+'=' delivered as Key_Plus + Shift on US keyboard -> coarse increment (+2.0)
+        _send(canvas, Qt.Key.Key_Plus, Qt.KeyboardModifier.ShiftModifier, "+")
+        assert session.read_cell(tbl_3d.id, 0, 0) == pytest.approx(base)
+
+        # Numpad '+' -> fine increment (+1.0)
+        _send(canvas, Qt.Key.Key_Plus, Qt.KeyboardModifier.KeypadModifier, "+")
+        assert session.read_cell(tbl_3d.id, 0, 0) == pytest.approx(base + 1.0)
+
+        # Shift+Numpad '+' -> coarse increment (+2.0)
+        _send(
+            canvas,
+            Qt.Key.Key_Plus,
+            Qt.KeyboardModifier.KeypadModifier | Qt.KeyboardModifier.ShiftModifier,
+            "+",
+        )
+        assert session.read_cell(tbl_3d.id, 0, 0) == pytest.approx(base + 3.0)
+
+        # Numpad '-' -> fine decrement (-1.0)
+        _send(canvas, Qt.Key.Key_Minus, Qt.KeyboardModifier.KeypadModifier, "-")
+        assert session.read_cell(tbl_3d.id, 0, 0) == pytest.approx(base + 2.0)
+
+        # Shift+Numpad '-' -> coarse decrement (-2.0)
+        _send(
+            canvas,
+            Qt.Key.Key_Minus,
+            Qt.KeyboardModifier.KeypadModifier | Qt.KeyboardModifier.ShiftModifier,
+            "-",
+        )
+        assert session.read_cell(tbl_3d.id, 0, 0) == pytest.approx(base)
+
+        # Enter / Return / F2 open Set Value / Adjust dialog.
+        _send(canvas, Qt.Key.Key_Return)
+        _send(canvas, Qt.Key.Key_Enter)
+        _send(canvas, Qt.Key.Key_F2)
+        assert math_calls == ["", "", ""]
+
+        # Verify consistency on 2D curve canvas and 3D surface canvas as well.
+        base_2d = session.read_cell(tbl_2d.id, 0, 0)
+        card_2d.curve_canvas.math_requested.disconnect(card_2d.open_math_dialog)
+        curve_math: list[str] = []
+        card_2d.curve_canvas.math_requested.connect(curve_math.append)
+        _send(card_2d.curve_canvas, Qt.Key.Key_Equal, Qt.KeyboardModifier.NoModifier, "=")
+        assert session.read_cell(tbl_2d.id, 0, 0) == pytest.approx(base_2d + 0.5)
+        assert curve_math == []
+        _send(card_2d.curve_canvas, Qt.Key.Key_Underscore, Qt.KeyboardModifier.ShiftModifier, "_")
+        assert session.read_cell(tbl_2d.id, 0, 0) == pytest.approx(base_2d - 1.5)
+        _send(card_2d.curve_canvas, Qt.Key.Key_F2)
+        assert curve_math == [""]
+
+        _send(card_3d.surface_canvas, Qt.Key.Key_Equal, Qt.KeyboardModifier.NoModifier, "=")
+        assert session.read_cell(tbl_3d.id, 0, 0) == pytest.approx(base + 1.0)
+        _send(card_3d.surface_canvas, Qt.Key.Key_Minus, Qt.KeyboardModifier.ShiftModifier, "_")
+        assert session.read_cell(tbl_3d.id, 0, 0) == pytest.approx(base - 1.0)
+    finally:
+        window.shutdown()
+        window.close()
+        qt_app.processEvents()
+
+
+def test_compare_button_defaults_to_open_rom_chooser_or_file_picker(
+    qt_app, tmp_path
+) -> None:
+    """Compare button auto-compares 1 other open ROM, offers chooser for 2+, or opens file dialog for 0."""
+    window, plugin, session1, _provider, _mgr, rom2_path = _make_window_with_syn_live(tmp_path)
+    try:
+        # 1. With 0 other open ROMs -> opens .bin file dialog.
+        with mock.patch.object(
+            QFileDialog, "getOpenFileName", return_value=("", "")
+        ) as file_dlg:
+            plugin.tree_dock.compare_btn.click()
+            qt_app.processEvents()
+        assert file_dlg.call_count == 1
+        assert not session1.has_compare
+
+        # 2. Open a second ROM -> switching back to ROM1 and clicking Compare auto-compares with NO file dialog.
+        sid1 = plugin.session_manager.active_session_id
+        assert sid1 is not None
+        sess2 = plugin.open_rom(rom2_path, persist=False, reveal_dock=False, interactive=False)
+        plugin.switch_active_rom(sid1)
+        qt_app.processEvents()
+
+        with mock.patch.object(
+            QFileDialog, "getOpenFileName", side_effect=AssertionError("must not open file picker")
+        ):
+            plugin.tree_dock.compare_btn.click()
+            qt_app.processEvents()
+        assert session1.compare_session is sess2
+
+        # 2b. Repeat-click Compare while already comparing with the single other open ROM ->
+        # opens chooser with open ROM, "Browse .bin...", and "Clear Compare".
+        repeat_items: list[list[str]] = []
+
+        def _pick_clear(_parent, _title, _label, items, *_args):
+            repeat_items.append(list(items))
+            return "Clear Compare", True
+
+        with mock.patch.object(QInputDialog, "getItem", side_effect=_pick_clear):
+            plugin.tree_dock.compare_btn.click()
+            qt_app.processEvents()
+        assert len(repeat_items) == 1
+        assert "Browse .bin..." in repeat_items[0]
+        assert "Clear Compare" in repeat_items[0]
+        assert not session1.has_compare
+
+        # 3. Open a third ROM -> clicking Compare offers quick chooser with "Browse .bin..." option.
+        rom3_path = tmp_path / "SYN02_copy.bin"
+        rom3_path.write_bytes(rom2_path.read_bytes())
+        sess3 = plugin.open_rom(rom3_path, persist=False, reveal_dock=False, interactive=False)
+        plugin.switch_active_rom(sid1)
+        plugin.clear_compare()
+        qt_app.processEvents()
+
+        captured_items: list[list[str]] = []
+
+        def _pick_second_open(_parent, _title, _label, items, *_args):
+            captured_items.append(list(items))
+            return items[1], True
+
+        with mock.patch.object(QInputDialog, "getItem", side_effect=_pick_second_open):
+            plugin.tree_dock.compare_btn.click()
+            qt_app.processEvents()
+        assert len(captured_items) == 1
+        assert captured_items[0][-1] == "Browse .bin..."
+        assert session1.compare_session is sess3
+
+        # Choosing "Browse .bin..." from the 2+ chooser invokes the file picker.
+        with (
+            mock.patch.object(QInputDialog, "getItem", return_value=("Browse .bin...", True)),
+            mock.patch.object(QFileDialog, "getOpenFileName", return_value=("", "")) as browse_dlg,
+        ):
+            plugin.tree_dock.compare_btn.click()
+            qt_app.processEvents()
+        assert browse_dlg.call_count == 1
+    finally:
+        window.shutdown()
+        window.close()
+        qt_app.processEvents()
+
+
+def test_live_popover_ram_active_unmap_disabled_autohide_toggle_and_cancel_menu_sync(
+    qt_app, tmp_path
+) -> None:
+    """Verify popover Unmap disabled when RAM active, auto-hide toggle, single rebuild, error guard, and Cancel checkmark sync."""
+    window, plugin, session, _provider, mgr, _rom2 = _make_window_with_syn_live(tmp_path)
+    try:
+        live_2d = session.table("tbl-live-2d")
+        arm_action = window._menu_actions["rom.live.toggle_arm"]
+
+        # 1. Enable Live Edit, edit live_2d to allocate slot 0, then disable keeping RAM active.
+        plugin.arm_live_tuning()
+        sc = session.active_scaling(live_2d.id)
+        assert session.write_table_cells(
+            live_2d.id, {(0, 0): session.read_cell(live_2d.id, 0, 0) + sc.fine_step()}
+        )
+        qt_app.processEvents()
+        assert arm_action.isChecked()
+
+        # Simulate clicking checkable menu action (Qt toggles it False) and pressing Cancel in dialog.
+        arm_action.setChecked(False)
+        with (
+            mock.patch.object(QMessageBox, "exec", return_value=int(QMessageBox.StandardButton.Cancel)),
+            mock.patch.object(QMessageBox, "clickedButton", return_value=None),
+        ):
+            res = plugin.prompt_disable_live_tuning()
+        qt_app.processEvents()
+        assert res is None
+        assert mgr.armed
+        assert arm_action.isChecked() is True
+
+        # Disable with Keep RAM -> Unmap button in popover MUST be disabled while not armed.
+        plugin.disarm_live_tuning(revert=False)
+        qt_app.processEvents()
+        assert not mgr.armed and mgr.status.locked_keep_ram
+        assert arm_action.isChecked() is False
+
+        plugin._on_live_pill_clicked()
+        qt_app.processEvents()
+        pop = plugin._live_popover
+        assert pop is not None and pop.isVisible()
+        assert 0 in pop._slot_unmap_buttons
+        assert not pop._slot_unmap_buttons[0].isEnabled()
+
+        # Simulate Qt Popup auto-hide on pill click: hide() records _last_hidden_at, immediate click stays closed.
+        pop.hide()
+        qt_app.processEvents()
+        plugin._on_live_pill_clicked()
+        qt_app.processEvents()
+        assert plugin._live_popover is None
+
+        # Next click immediately reopens the popover.
+        plugin._on_live_pill_clicked()
+        qt_app.processEvents()
+        assert plugin._live_popover is not None and plugin._live_popover.isVisible()
+        plugin._close_live_popover()
+
+        # Simulate arm failure after checkable menu item toggled True -> checkmark restored to False.
+        arm_action.setChecked(True)
+        with mock.patch.object(mgr, "arm", side_effect=LiveTuningError("bus busy")):
+            plugin.arm_live_tuning(interactive=True)
+        qt_app.processEvents()
+        assert not mgr.armed
+        assert arm_action.isChecked() is False
+
+        # Re-arm -> Unmap enabled, single rebuild on unmap, and error status suppresses success toast.
+        plugin.arm_live_tuning()
+        qt_app.processEvents()
+        plugin._on_live_pill_clicked()
+        qt_app.processEvents()
+        pop = plugin._live_popover
+        assert pop is not None and pop._slot_unmap_buttons[0].isEnabled()
+
+        toasts: list[str] = []
+        err_status = LiveTuningStatus(
+            armed=True,
+            connected=True,
+            active_slots=mgr.status.active_slots,
+            pool_used=mgr.status.pool_used,
+            pool_size=mgr.status.pool_size,
+            last_error="slot unmap refused",
+        )
+        with (
+            mock.patch.object(mgr, "unmap_slot", return_value=err_status),
+            mock.patch.object(window.toasts, "push", side_effect=lambda m, *a, **kw: toasts.append(m)),
+        ):
+            plugin.live_unmap_slot(0, interactive=True)
+        assert not any("Unmapped ECU RAM slot" in m for m in toasts)
+        assert any("slot unmap refused" in m for m in toasts)
+
+        # Normal unmap emits status -> popover rebuilds once (not twice).
+        gen_before = pop._rebuild_gen
+        pop._slot_unmap_buttons[0].click()
+        qt_app.processEvents()
+        assert pop._rebuild_gen == gen_before + 1
+
+        # Flash-only notice in status.last_error does NOT trigger lock-failure error toast in disarm/commit.
+        toasts.clear()
+        flash_notice_status = LiveTuningStatus(
+            armed=False,
+            locked_keep_ram=False,
+            connected=True,
+            last_error="table is flash_only",
+        )
+        with (
+            mock.patch.object(mgr, "disarm", return_value=flash_notice_status),
+            mock.patch.object(window.toasts, "push", side_effect=lambda m, *a, **kw: toasts.append(m)),
+        ):
+            plugin.disarm_live_tuning(revert=False, interactive=True)
+        assert not any("flash_only" in m for m in toasts)
+    finally:
+        window.shutdown()
+        window.close()
+        qt_app.processEvents()
+
+
+def test_multi_segment_table_properties_diff_jump_provider_tokens_and_2d_key_guards(
+    qt_app, tmp_path
+) -> None:
+    """Verify multi-segment TablePropertiesDialog hex, hidden Diff jump_btn, provider token boundary, delegate sizeHint, and 2D curve key guards."""
+    from PySide6.QtWidgets import QStyleOptionViewItem
+
+    from nulz.qt_ui.rom.dialogs import TablePropertiesDialog
+    from nulz.rom.defs import parse_definition_pack_document
+
+    # 1. TablePropertiesDialog multi-segment switch properties + per-segment raw hex + RomDiffSummaryDialog jump_btn.
+    pack_doc = {
+        "schema_version": 1,
+        "roms": [
+            {
+                "rom_id": {
+                    "xmlid": "SYN_PROP",
+                    "internal_id_address": 0x0010,
+                    "internal_id_string": "SYN_PROP",
+                    "make": "Bench",
+                    "model": "STI",
+                    "memmodel": "CAN",
+                    "file_size": 0x400,
+                },
+                "tables": [
+                    {
+                        "id": "sw-multi",
+                        "type": "Switch",
+                        "name": "Multi-Seg DTC",
+                        "category": "Diagnostics",
+                        "storage_type": "bloblist",
+                        "endian": "big",
+                        "size_x": 1,
+                        "size_y": 1,
+                        "states": [
+                            {
+                                "name": "Enabled",
+                                "segments": [
+                                    {"address": 0x0100, "data": "11223344"},
+                                    {"address": 0x0240, "data": "AABB"},
+                                ],
+                            },
+                            {
+                                "name": "Disabled",
+                                "segments": [
+                                    {"address": 0x0100, "data": "00000000"},
+                                    {"address": 0x0240, "data": "0000"},
+                                ],
+                            },
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+    rom_def = parse_definition_pack_document(pack_doc).by_id("SYN_PROP")
+    assert rom_def is not None
+    raw = bytearray(0x400)
+    raw[0x0010:0x0018] = b"SYN_PROP"
+    raw[0x0100:0x0104] = bytes.fromhex("11223344")
+    raw[0x0104:0x0108] = bytes.fromhex("DEADBEEF")
+    raw[0x0240:0x0242] = bytes.fromhex("AABB")
+    sess = RomSession(rom_def, bytes(raw))
+
+    prop_dlg = TablePropertiesDialog(sess, "sw-multi")
+    try:
+        assert "0x000100..0x000103 (4B)" in prop_dlg.addresses_label.text()
+        assert "0x000240..0x000241 (2B)" in prop_dlg.addresses_label.text()
+        assert prop_dlg.region_combo.count() == 2
+        assert prop_dlg.region_combo.itemData(0) == "segment:0"
+        assert prop_dlg.region_combo.itemData(1) == "segment:1"
+        seg0_hex = prop_dlg.hex_view.toPlainText()
+        assert "0x000100" in seg0_hex and "11" in seg0_hex and "44" in seg0_hex
+        assert "DE" not in seg0_hex and "AD" not in seg0_hex
+
+        prop_dlg.region_combo.setCurrentIndex(1)
+        seg1_hex = prop_dlg.hex_view.toPlainText()
+        assert "0x000240" in seg1_hex and "AA" in seg1_hex and "BB" in seg1_hex
+    finally:
+        prop_dlg.close()
+
+    diff_no_jump = RomDiffSummaryDialog(sess, on_jump=None)
+    diff_with_jump = RomDiffSummaryDialog(sess, on_jump=lambda _tid: None)
+    try:
+        assert diff_no_jump.jump_btn.isHidden() is True
+        assert diff_with_jump.jump_btn.isHidden() is False
+    finally:
+        diff_no_jump.close()
+        diff_with_jump.close()
+
+    # 2. FlashDialog _best_matching_provider_id token boundaries: "STI"/"CAN" must not match "diagnostics"/"scan".
+    window, plugin, live_sess, _provider, _mgr, _rom2 = _make_window_with_syn_live(tmp_path)
+    try:
+        class _FalseSubstrProvider(SimulatedFlashProvider):
+            provider_id = "generic.scan.diagnostics"
+            display_name = "Generic Scan & Diagnostics Program"
+            supported_ecus = ("ScanDiagnostics",)
+
+            def capabilities(self) -> FlashCapabilities:
+                return FlashCapabilities(
+                    supports_read=True,
+                    supports_verify=True,
+                    supports_write=True,
+                    supported_transports=("simulated",),
+                    expected_rom_sizes=(),
+                )
+
+        class _ExactTokenProvider(SimulatedFlashProvider):
+            provider_id = "subaru.can.sti"
+            display_name = "Subaru STI CAN Flasher"
+            supported_ecus = ("STI", "CAN")
+
+            def capabilities(self) -> FlashCapabilities:
+                return FlashCapabilities(
+                    supports_read=True,
+                    supports_verify=True,
+                    supports_write=True,
+                    supported_transports=("simulated",),
+                    expected_rom_sizes=(),
+                )
+
+        from nulz.plugins.api import FlashRegistry
+
+        # False substring ("scan"/"diagnostics"/"program") must NOT score above generic UDS fallback.
+        reg_false = FlashRegistry()
+        reg_false.register(UdsFlashProvider())
+        reg_false.register(
+            _FalseSubstrProvider(
+                bytes(raw),
+                provider_id="generic.scan.diagnostics",
+                display_name="Generic Scan & Diagnostics Program",
+            )
+        )
+        dlg_false = FlashDialog(
+            reg_false,
+            active_rom_bytes=bytes(raw),
+            active_rom_definition=rom_def,
+            parent=window,
+        )
+        try:
+            assert dlg_false._best_matching_provider_id() == ""
+        finally:
+            dlg_false.close()
+
+        # Real token-bounded match ("STI", "CAN") selects the matching provider.
+        reg = FlashRegistry()
+        reg.register(
+            _FalseSubstrProvider(
+                bytes(raw),
+                provider_id="generic.scan.diagnostics",
+                display_name="Generic Scan & Diagnostics Program",
+            )
+        )
+        reg.register(
+            _ExactTokenProvider(
+                bytes(raw),
+                provider_id="subaru.can.sti",
+                display_name="Subaru STI CAN Flasher",
+            )
+        )
+
+        dlg = FlashDialog(
+            reg,
+            active_rom_bytes=bytes(raw),
+            active_rom_definition=rom_def,
+            parent=window,
+        )
+        try:
+            assert dlg._best_matching_provider_id() == "subaru.can.sti"
+        finally:
+            dlg.close()
+
+        # 3. _RomTreeItemDelegate.sizeHint reserves badge width for live-badged items.
+        live_item = plugin.tree_dock._table_items["tbl-live-2d"]
+        flash_item = plugin.tree_dock._table_items["tbl-flash-2d"]
+        delegate = plugin.tree_dock._tree_delegate
+        opt = QStyleOptionViewItem()
+        live_idx = plugin.tree_dock.tree.indexFromItem(live_item, 0)
+        flash_idx = plugin.tree_dock.tree.indexFromItem(flash_item, 0)
+        assert live_item.data(0, LIVE_BADGE_ROLE)
+        assert not flash_item.data(0, LIVE_BADGE_ROLE)
+        live_base_w = super(type(delegate), delegate).sizeHint(opt, live_idx).width()
+        assert delegate.sizeHint(opt, live_idx).width() == live_base_w + delegate._badge_width()
+        flash_base_w = super(type(delegate), delegate).sizeHint(opt, flash_idx).width()
+        assert delegate.sizeHint(opt, flash_idx).width() == flash_base_w
+
+        # 4. 2D curve canvas guards Ctrl+Up / Alt+Up and non-current view mode.
+        tbl_2d = live_sess.table("tbl-live-2d")
+        spec_2d = plugin.open_table_widget(tbl_2d.id)
+        assert spec_2d is not None
+        qt_app.processEvents()
+        card_2d = window.workspace_area.canvas._cards[spec_2d.id]
+        assert isinstance(card_2d, Rom2DWidgetCard)
+        base_2d = live_sess.read_cell(tbl_2d.id, 0, 0)
+
+        card_2d.curve_canvas.keyPressEvent(
+            QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Up, Qt.KeyboardModifier.ControlModifier, "")
+        )
+        card_2d.curve_canvas.keyPressEvent(
+            QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Up, Qt.KeyboardModifier.AltModifier, "")
+        )
+        assert live_sess.read_cell(tbl_2d.id, 0, 0) == pytest.approx(base_2d)
+
+        card_2d.curve_canvas.set_view_mode("compare")
+        card_2d.curve_canvas.keyPressEvent(
+            QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Up, Qt.KeyboardModifier.NoModifier, "")
+        )
+        card_2d.curve_canvas.keyPressEvent(
+            QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Equal, Qt.KeyboardModifier.NoModifier, "=")
+        )
+        assert live_sess.read_cell(tbl_2d.id, 0, 0) == pytest.approx(base_2d)
     finally:
         window.shutdown()
         window.close()

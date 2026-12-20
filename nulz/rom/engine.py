@@ -1028,6 +1028,15 @@ class RomSession:
     ) -> bytes:
         tbl = self.table(table_id)
         buf = self._buffer(source)
+        if tbl.is_multi_segment_switch:
+            chunks: list[bytes] = []
+            for addr, seg_len in tbl.switch_regions:
+                if addr < 0 or addr + seg_len > len(buf):
+                    raise IndexError(
+                        f"switch segment range [0x{addr:X}, 0x{addr + seg_len:X}) out of bounds for buffer of length {len(buf)}"
+                    )
+                chunks.append(bytes(buf[addr : addr + seg_len]))
+            return b"".join(chunks)
         byte_len = tbl.byte_length
         if tbl.address < 0 or tbl.address + byte_len > len(buf):
             raise IndexError(
@@ -1203,6 +1212,23 @@ class RomSession:
     ) -> tuple[str | None, bytes]:
         tbl = self.table(table_id)
         buf = self._buffer(source)
+        if tbl.is_multi_segment_switch and tbl.states:
+            regions = tbl.switch_regions
+            seg_chunks: list[bytes] = []
+            for addr, seg_len in regions:
+                if addr < 0 or addr + seg_len > len(buf):
+                    raise IndexError(
+                        f"switch {tbl.name!r} segment at 0x{addr:X} out of bounds for buffer ({len(buf)} bytes)"
+                    )
+                seg_chunks.append(bytes(buf[addr : addr + seg_len]))
+            raw = b"".join(seg_chunks)
+            for st in tbl.states:
+                if st.is_multi_segment and all(
+                    bytes(buf[addr : addr + len(seg_data)]) == seg_data
+                    for addr, seg_data in st.segments
+                ):
+                    return st.name, raw
+            return None, raw
         if tbl.address < 0 or tbl.address + tbl.byte_length > len(buf):
             raise IndexError(
                 f"switch {tbl.name!r} at 0x{tbl.address:X} out of bounds for buffer ({len(buf)} bytes)"
@@ -1265,12 +1291,30 @@ class RomSession:
         return True
 
     def capture_short_term_baseline(self, table_id: str) -> None:
-        """Snapshot current table bytes (primary + mirrors) for Undo Short Term Changes."""
+        """Snapshot current table bytes (primary + mirrors or switch segments) for Undo Short Term Changes."""
         tbl = self.table(table_id)
-        self._short_term[table_id] = {
-            addr: bytes(self.working[addr : addr + tbl.byte_length])
-            for addr in tbl.all_addresses
-        }
+        buf_len = len(self.working)
+        if tbl.is_multi_segment_switch:
+            snap: dict[int, bytes] = {}
+            for addr, seg_len in tbl.switch_regions:
+                if addr < 0 or addr + seg_len > buf_len:
+                    raise IndexError(
+                        f"switch {tbl.name!r} segment [0x{addr:X}, 0x{addr + seg_len:X}) "
+                        f"out of bounds for ROM image ({buf_len} bytes)"
+                    )
+                snap[addr] = bytes(self.working[addr : addr + seg_len])
+            self._short_term[table_id] = snap
+            return
+        byte_len = tbl.byte_length
+        snap = {}
+        for addr in tbl.all_addresses:
+            if addr < 0 or addr + byte_len > buf_len:
+                raise IndexError(
+                    f"table {tbl.name!r} range [0x{addr:X}, 0x{addr + byte_len:X}) "
+                    f"out of bounds for ROM image ({buf_len} bytes)"
+                )
+            snap[addr] = bytes(self.working[addr : addr + byte_len])
+        self._short_term[table_id] = snap
 
     def write_table_cells(
         self,
@@ -1338,6 +1382,34 @@ class RomSession:
             raise ValueError(f"table {tbl.name!r} is not a Switch")
         for st in tbl.states:
             if st.name == state_name:
+                if st.is_multi_segment:
+                    edits: dict[int, bytes] = {}
+                    covered: list[tuple[int, int]] = []
+                    for addr, seg_data in st.segments:
+                        seg_len = len(seg_data)
+                        if seg_len <= 0:
+                            raise ValueError(
+                                f"switch {tbl.name!r} state {state_name!r} has empty segment at 0x{addr:X}"
+                            )
+                        seg_end = addr + seg_len
+                        if addr < 0 or seg_end > len(self.working):
+                            raise IndexError(
+                                f"switch {tbl.name!r} segment [0x{addr:X}, 0x{seg_end:X}) "
+                                f"out of bounds for ROM image ({len(self.working)} bytes)"
+                            )
+                        for prev_start, prev_end in covered:
+                            if addr < prev_end and prev_start < seg_end:
+                                raise ValueError(
+                                    f"switch {tbl.name!r} state {state_name!r} has overlapping segments "
+                                    f"[0x{addr:X}, 0x{seg_end:X}) and [0x{prev_start:X}, 0x{prev_end:X})"
+                                )
+                        covered.append((addr, seg_end))
+                        edits[addr] = seg_data
+                    return self._commit(
+                        edits,
+                        label=f"Set {tbl.name} = {state_name}",
+                        table_id=table_id,
+                    )
                 if len(st.data) != tbl.byte_length:
                     raise ValueError(
                         f"switch state {state_name!r} length {len(st.data)} != {tbl.byte_length}"
@@ -1607,6 +1679,18 @@ class RomSession:
         if not cell_list:
             return False
         eff_mask = _table_effective_bit_mask(tbl)
+        if tbl.is_multi_segment_switch:
+            edits: dict[int, bytes] = {}
+            for addr, seg_len in tbl.switch_regions:
+                if addr < 0 or addr + seg_len > len(self.stock_bytes):
+                    raise IndexError(
+                        f"switch segment range [0x{addr:X}, 0x{addr + seg_len:X}) out of bounds for stock image"
+                    )
+                edits[addr] = self.stock_bytes[addr : addr + seg_len]
+            self._append_stale_checksum_revert_if_stock(edits)
+            return self._commit(
+                edits, label="Revert selection to stock", table_id=table_id
+            )
         if tbl.is_switch or tbl.is_bitwise or tbl.storage_type == "bloblist":
             edits: dict[int, bytes] = {}
             byte_len = tbl.byte_length
@@ -1645,6 +1729,20 @@ class RomSession:
 
     def revert_table(self, table_id: str) -> bool:
         tbl = self.table(table_id)
+        if tbl.is_multi_segment_switch:
+            edits: dict[int, bytes] = {}
+            for addr, seg_len in tbl.switch_regions:
+                if addr < 0 or addr + seg_len > len(self.stock_bytes):
+                    raise IndexError(
+                        f"switch segment range [0x{addr:X}, 0x{addr + seg_len:X}) out of bounds for stock image"
+                    )
+                edits[addr] = self.stock_bytes[addr : addr + seg_len]
+            self._append_stale_checksum_revert_if_stock(edits)
+            return self._commit(
+                edits,
+                label=f"Revert {tbl.name} to stock",
+                table_id=table_id,
+            )
         eff_mask = _table_effective_bit_mask(tbl)
         if eff_mask is not None:
             all_cells = [(r, c) for r in range(tbl.rows) for c in range(tbl.cols)]
@@ -1676,10 +1774,23 @@ class RomSession:
         if cached is not None:
             return cached
         tbl = self.table(table_id)
-        byte_len = tbl.byte_length
         mv_work = memoryview(self.working)
         mv_stock = memoryview(self.stock_bytes)
         max_len = min(len(self.working), len(self.stock_bytes))
+        if tbl.is_multi_segment_switch:
+            valid_regions = [
+                (addr, seg_len)
+                for addr, seg_len in tbl.switch_regions
+                if 0 <= addr and addr + seg_len <= max_len
+            ]
+            is_diff = any(
+                mv_work[addr : addr + seg_len] != mv_stock[addr : addr + seg_len]
+                for addr, seg_len in valid_regions
+            )
+            res: frozenset[tuple[int, int]] = frozenset({(0, 0)}) if is_diff else frozenset()
+            self._modified_cells_cache[table_id] = res
+            return res
+        byte_len = tbl.byte_length
         valid_addrs = [
             addr for addr in tbl.all_addresses if 0 <= addr and addr + byte_len <= max_len
         ]

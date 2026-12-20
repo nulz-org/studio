@@ -5,8 +5,18 @@ from __future__ import annotations
 import textwrap
 from typing import Any, Callable
 
-from PySide6.QtCore import QMimeData, QPoint, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QDrag, QKeyEvent, QMouseEvent
+from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QDrag,
+    QIcon,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPalette,
+    QPolygonF,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -17,6 +27,9 @@ from PySide6.QtWidgets import (
     QMenu,
     QPushButton,
     QSizePolicy,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -32,6 +45,27 @@ from nulz.rom.manager import ManagedRomSession, find_matching_table
 ROM_TABLE_MIME_TYPE = "application/x-nulz-rom-table-id"
 CAT_PATH_ROLE = Qt.ItemDataRole.UserRole + 2
 CAT_META_ROLE = Qt.ItemDataRole.UserRole + 3
+LIVE_BADGE_ROLE = Qt.ItemDataRole.UserRole + 4
+
+
+def _tree_live_badge_kind(
+    tbl,
+    *,
+    rom_has_live_tuning: bool = False,
+    live_state: LiveSyncState = LiveSyncState.IDLE,
+) -> str:
+    """Return compact QPainter badge kind for live-tunable tree items, or ``''`` for flash-only."""
+    if not rom_has_live_tuning:
+        return ""
+    if tbl.live_tuning is None or not tbl.live_tuning.is_live_tunable:
+        return ""
+    if live_state == LiveSyncState.FAILED:
+        return "failed"
+    if live_state == LiveSyncState.PENDING:
+        return "pending"
+    if live_state == LiveSyncState.SYNCED:
+        return "synced"
+    return "live"
 
 
 def _tree_item_label(
@@ -40,6 +74,7 @@ def _tree_item_label(
     *,
     rom_has_live_tuning: bool = False,
     live_state: LiveSyncState = LiveSyncState.IDLE,
+    live_armed: bool = False,
 ) -> str:
     sync_tag = (
         f" [{tbl.copy_count}x]"
@@ -48,16 +83,16 @@ def _tree_item_label(
     )
     lt_tag = ""
     if rom_has_live_tuning:
-        if live_state == LiveSyncState.FAILED:
-            lt_tag = " [FAILED]"
-        elif live_state == LiveSyncState.PENDING:
-            lt_tag = " [PENDING]"
-        elif live_state == LiveSyncState.SYNCED:
-            lt_tag = " [SYNCED]"
-        elif tbl.live_tuning is not None and tbl.live_tuning.is_live_tunable:
-            lt_tag = " [LIVE]"
-        else:
-            lt_tag = " [FLASH]"
+        is_live = bool(tbl.live_tuning is not None and tbl.live_tuning.is_live_tunable)
+        if is_live:
+            if live_state == LiveSyncState.FAILED:
+                lt_tag = " [FAILED]"
+            elif live_state == LiveSyncState.PENDING:
+                lt_tag = " [PENDING]"
+            elif live_state == LiveSyncState.SYNCED:
+                lt_tag = " [SYNCED]"
+        elif (live_armed and mod_n > 0) or live_state == LiveSyncState.FAILED:
+            lt_tag = " [LOCAL]"
     star = f"  *{mod_n}" if mod_n else ""
     return f"{tbl.name}{sync_tag}{lt_tag}{star}"
 
@@ -67,6 +102,8 @@ def _tree_item_tooltip(
     *,
     rom_has_live_tuning: bool = False,
     live_state: LiveSyncState = LiveSyncState.IDLE,
+    mod_n: int = 0,
+    live_armed: bool = False,
 ) -> str:
     tip_parts = [f"{tbl.name} ({tbl.type})"]
     if rom_has_live_tuning:
@@ -80,13 +117,103 @@ def _tree_item_tooltip(
                 f"Live Tuning: LIVE ({tbl.live_tuning.capability}){st_sfx}"
             )
         else:
-            st_sfx = " \u00b7 FAILED" if live_state == LiveSyncState.FAILED else ""
+            st_sfx = (
+                " \u00b7 LOCAL ONLY"
+                if ((live_armed and mod_n > 0) or live_state == LiveSyncState.FAILED)
+                else ""
+            )
             tip_parts.append(f"Live Tuning: FLASH-ONLY (requires ROM flash){st_sfx}")
     if tbl.has_mirrors:
         tip_parts.extend(tbl.mirror_summary_lines())
     if tbl.description:
         tip_parts.append(textwrap.fill(tbl.description, width=68))
     return "\n".join(tip_parts)
+
+
+class _RomTreeItemDelegate(QStyledItemDelegate):
+    """Paints a compact QPainter lightning icon on live-tunable ROM tree items."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._theme: ThemeTokens = DARK_THEME
+
+    def set_theme(self, theme: ThemeTokens) -> None:
+        self._theme = theme
+
+    def _badge_color(self, kind: str) -> QColor:
+        t = self._theme
+        if kind == "synced":
+            return QColor("#22c55e" if t.is_dark else "#15803d")
+        if kind == "pending":
+            return QColor("#f59e0b" if t.is_dark else "#b45309")
+        if kind == "failed":
+            return QColor("#ef4444" if t.is_dark else "#dc2626")
+        return QColor(t.cyan)
+
+    @staticmethod
+    def _badge_width() -> int:
+        return max(14, scaled_px(16))
+
+    def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:
+        size = super().sizeHint(option, index)
+        badge = index.data(LIVE_BADGE_ROLE)
+        if isinstance(badge, str) and badge:
+            return QSize(size.width() + self._badge_width(), size.height())
+        return size
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
+        badge = index.data(LIVE_BADGE_ROLE)
+        if not isinstance(badge, str) or not badge:
+            super().paint(painter, option, index)
+            return
+
+        badge_w = self._badge_width()
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        style = opt.widget.style() if opt.widget is not None else QApplication.style()
+
+        bg_opt = QStyleOptionViewItem(opt)
+        bg_opt.text = ""
+        bg_opt.icon = QIcon()
+        bg_opt.features &= ~(
+            QStyleOptionViewItem.ViewItemFeature.HasDisplay
+            | QStyleOptionViewItem.ViewItemFeature.HasDecoration
+        )
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, bg_opt, painter, opt.widget)
+
+        text_opt = QStyleOptionViewItem(opt)
+        text_opt.rect = option.rect.adjusted(0, 0, -badge_w, 0)
+        text_opt.state &= ~(
+            QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_HasFocus
+        )
+        text_opt.backgroundBrush = QBrush(Qt.BrushStyle.NoBrush)
+        pal = QPalette(text_opt.palette)
+        pal.setColor(QPalette.ColorRole.Highlight, QColor(0, 0, 0, 0))
+        pal.setBrush(QPalette.ColorRole.Highlight, QBrush(Qt.BrushStyle.NoBrush))
+        text_opt.palette = pal
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, text_opt, painter, opt.widget)
+
+        # Draw crisp compact lightning-bolt indicator in the reserved right strip.
+        bx = float(option.rect.right() - badge_w + 1)
+        by = float(option.rect.top())
+        bh = float(option.rect.height())
+        cx = bx + badge_w * 0.5
+        cy = by + bh * 0.5
+        s = max(4.0, min(5.5, bh * 0.28))
+        bolt = QPolygonF([
+            QPointF(cx + s * 0.12, cy - s * 0.95),
+            QPointF(cx - s * 0.62, cy + s * 0.08),
+            QPointF(cx - s * 0.04, cy + s * 0.08),
+            QPointF(cx - s * 0.22, cy + s * 0.95),
+            QPointF(cx + s * 0.62, cy - s * 0.12),
+            QPointF(cx + s * 0.04, cy - s * 0.12),
+        ])
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._badge_color(badge))
+        painter.drawPolygon(bolt)
+        painter.restore()
 
 
 class _ElidedPushButton(QPushButton):
@@ -265,7 +392,7 @@ class RomCalibrationTreeDock(QFrame):
         self.compare_btn = _ElidedPushButton("Compare", top_controls)
         self.compare_btn.setIconSize(QSize(13, 13))
         self.compare_btn.setFixedHeight(26)
-        self.compare_btn.setToolTip("Load a second ROM image for comparison")
+        self.compare_btn.setToolTip("Compare active ROM against another open ROM or .bin image")
         self.compare_btn.clicked.connect(self.compare_rom_requested.emit)
         quick.addWidget(self.compare_btn, 4)
 
@@ -335,6 +462,8 @@ class RomCalibrationTreeDock(QFrame):
         layout.addWidget(top_controls)
 
         self.tree = _DraggableRomTree(self)
+        self._tree_delegate = _RomTreeItemDelegate(self.tree)
+        self.tree.setItemDelegate(self._tree_delegate)
         self.tree.table_activated.connect(self.table_open_requested.emit)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._open_tree_context_menu)
@@ -406,6 +535,7 @@ class RomCalibrationTreeDock(QFrame):
         self.search_input.setFixedHeight(btn_h)
         self.user_level_combo.setFixedHeight(btn_h)
         self.user_level_combo.setFixedWidth(scaled_px(60))
+        self._tree_delegate.set_theme(theme)
         self._on_mod_toggled(self.modified_only_btn.isChecked())
         self.tree.viewport().update()
 
@@ -430,6 +560,12 @@ class RomCalibrationTreeDock(QFrame):
     ) -> None:
         self._get_live_tuning = getter
         self.refresh_live_state()
+
+    def _is_live_armed(self) -> bool:
+        if self._get_live_tuning is None or self._session is None:
+            return False
+        mgr = self._get_live_tuning()
+        return bool(mgr is not None and mgr.session is self._session and mgr.armed)
 
     def _table_live_state(self, tbl: Any) -> LiveSyncState:
         if self._get_live_tuning is None or self._session is None:
@@ -582,6 +718,8 @@ class RomCalibrationTreeDock(QFrame):
                 cat_item.setToolTip(0, label)
 
         rom_has_lt = self._session.definition.live_tuning is not None
+        live_armed = self._is_live_armed() if rom_has_lt else False
+        badge_changed = False
         for tbl_id, child in self._table_items.items():
             try:
                 tbl = self._session.table(tbl_id)
@@ -590,11 +728,25 @@ class RomCalibrationTreeDock(QFrame):
             mod_n = mod_counts.get(tbl_id, 0)
             lt_state = self._table_live_state(tbl) if rom_has_lt else LiveSyncState.IDLE
             want_txt = _tree_item_label(
-                tbl, mod_n, rom_has_live_tuning=rom_has_lt, live_state=lt_state
+                tbl,
+                mod_n,
+                rom_has_live_tuning=rom_has_lt,
+                live_state=lt_state,
+                live_armed=live_armed,
             )
             want_tip = _tree_item_tooltip(
+                tbl,
+                rom_has_live_tuning=rom_has_lt,
+                live_state=lt_state,
+                mod_n=mod_n,
+                live_armed=live_armed,
+            )
+            want_badge = _tree_live_badge_kind(
                 tbl, rom_has_live_tuning=rom_has_lt, live_state=lt_state
             )
+            if child.data(0, LIVE_BADGE_ROLE) != want_badge:
+                child.setData(0, LIVE_BADGE_ROLE, want_badge)
+                badge_changed = True
             if child.toolTip(0) != want_tip:
                 child.setToolTip(0, want_tip)
             if child.text(0) != want_txt:
@@ -608,6 +760,8 @@ class RomCalibrationTreeDock(QFrame):
                 else:
                     child.setIcon(0, ico_cfg_mod if mod_n else ico_cfg)
                     child.setForeground(0, c_mod if mod_n else c_cfg)
+        if badge_changed:
+            self.tree.viewport().update()
 
     def rebuild_tree(self) -> None:
         prev_expanded: set[str] = set()
@@ -726,16 +880,28 @@ class RomCalibrationTreeDock(QFrame):
             rom_has_lt = bool(
                 self._session is not None and self._session.definition.live_tuning is not None
             )
+            live_armed = self._is_live_armed() if rom_has_lt else False
             for tbl, mod_n in node["tables"]:
                 lt_state = self._table_live_state(tbl) if rom_has_lt else LiveSyncState.IDLE
                 child = QTreeWidgetItem(
                     [
                         _tree_item_label(
-                            tbl, mod_n, rom_has_live_tuning=rom_has_lt, live_state=lt_state
+                            tbl,
+                            mod_n,
+                            rom_has_live_tuning=rom_has_lt,
+                            live_state=lt_state,
+                            live_armed=live_armed,
                         )
                     ]
                 )
                 child.setData(0, Qt.ItemDataRole.UserRole, tbl.id)
+                child.setData(
+                    0,
+                    LIVE_BADGE_ROLE,
+                    _tree_live_badge_kind(
+                        tbl, rom_has_live_tuning=rom_has_lt, live_state=lt_state
+                    ),
+                )
                 if tbl.is_3d:
                     child.setIcon(0, ico_3d_mod if mod_n else ico_3d)
                     child.setForeground(0, c_mod if mod_n else c_3d)
@@ -748,7 +914,11 @@ class RomCalibrationTreeDock(QFrame):
                 child.setToolTip(
                     0,
                     _tree_item_tooltip(
-                        tbl, rom_has_live_tuning=rom_has_lt, live_state=lt_state
+                        tbl,
+                        rom_has_live_tuning=rom_has_lt,
+                        live_state=lt_state,
+                        mod_n=mod_n,
+                        live_armed=live_armed,
                     ),
                 )
                 if parent_item is None:

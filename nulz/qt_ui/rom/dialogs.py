@@ -623,6 +623,7 @@ class RomDiffSummaryDialog(QDialog):
         actions = QHBoxLayout()
         self.jump_btn = QPushButton("Open Table", self)
         self.jump_btn.clicked.connect(self._jump_selected)
+        self.jump_btn.setVisible(on_jump is not None)
         actions.addWidget(self.jump_btn)
 
         self.revert_table_btn = QPushButton("Revert Table to Stock", self)
@@ -1339,16 +1340,35 @@ class TablePropertiesDialog(QDialog):
         meta_form.addRow("Table ID:", QLabel(tbl.id))
         meta_form.addRow("Category:", QLabel(tbl.category))
         meta_form.addRow("Type / User Level:", QLabel(f"{tbl.type} · Level {tbl.userlevel}"))
-        addrs = ", ".join(f"0x{a:06X}" for a in tbl.all_addresses)
-        meta_form.addRow("ROM Address(es):", QLabel(addrs))
-        mask_txt = f" · bit_mask=0x{tbl.bit_mask:X}" if tbl.bit_mask is not None else ""
-        meta_form.addRow(
-            "Storage:",
-            QLabel(
-                f"{tbl.storage_type} ({tbl.endian}-endian, {tbl.element_width}B/elem"
-                f"{mask_txt}) · {tbl.rows}x{tbl.cols} ({tbl.byte_length} bytes)"
-            ),
-        )
+        if tbl.is_multi_segment_switch:
+            addrs = ", ".join(
+                f"0x{addr:06X}..0x{addr + seg_len - 1:06X} ({seg_len}B)"
+                if seg_len > 1
+                else f"0x{addr:06X} (1B)"
+                for addr, seg_len in tbl.switch_regions
+            )
+            self.addresses_label = QLabel(addrs)
+            self.addresses_label.setWordWrap(True)
+            meta_form.addRow("ROM Address(es):", self.addresses_label)
+            meta_form.addRow(
+                "Storage:",
+                QLabel(
+                    f"{tbl.storage_type} ({tbl.endian}-endian, "
+                    f"{len(tbl.switch_regions)} segments, {tbl.byte_length} bytes total)"
+                ),
+            )
+        else:
+            addrs = ", ".join(f"0x{a:06X}" for a in tbl.all_addresses)
+            self.addresses_label = QLabel(addrs)
+            meta_form.addRow("ROM Address(es):", self.addresses_label)
+            mask_txt = f" · bit_mask=0x{tbl.bit_mask:X}" if tbl.bit_mask is not None else ""
+            meta_form.addRow(
+                "Storage:",
+                QLabel(
+                    f"{tbl.storage_type} ({tbl.endian}-endian, {tbl.element_width}B/elem"
+                    f"{mask_txt}) · {tbl.rows}x{tbl.cols} ({tbl.byte_length} bytes)"
+                ),
+            )
         flags = [
             name
             for name, flag in (
@@ -1447,15 +1467,22 @@ class TablePropertiesDialog(QDialog):
         return (self._session, self._tbl)
 
     def _rebuild_region_combo(self) -> None:
-        prev_region = self.region_combo.currentData() or "table"
+        prev_region = self.region_combo.currentData()
         _sess, tbl = self._active_hex_table()
         self.region_combo.blockSignals(True)
         try:
             self.region_combo.clear()
             if tbl is not None:
-                self.region_combo.addItem(
-                    f"Table @ 0x{tbl.address:06X} ({tbl.byte_length}B)", "table"
-                )
+                if tbl.is_multi_segment_switch:
+                    for idx_seg, (seg_addr, seg_len) in enumerate(tbl.switch_regions):
+                        self.region_combo.addItem(
+                            f"Segment {idx_seg + 1} @ 0x{seg_addr:06X} ({seg_len}B)",
+                            f"segment:{idx_seg}",
+                        )
+                else:
+                    self.region_combo.addItem(
+                        f"Table @ 0x{tbl.address:06X} ({tbl.byte_length}B)", "table"
+                    )
                 if tbl.x_axis is not None and tbl.x_axis.kind == "rom" and tbl.x_axis.address is not None:
                     self.region_combo.addItem(
                         f"X Axis @ 0x{tbl.x_axis.address:06X} ({tbl.x_axis.byte_length}B)", "x_axis"
@@ -1464,7 +1491,7 @@ class TablePropertiesDialog(QDialog):
                     self.region_combo.addItem(
                         f"Y Axis @ 0x{tbl.y_axis.address:06X} ({tbl.y_axis.byte_length}B)", "y_axis"
                     )
-                idx = self.region_combo.findData(prev_region)
+                idx = self.region_combo.findData(prev_region) if prev_region is not None else -1
                 self.region_combo.setCurrentIndex(idx if idx >= 0 else 0)
         finally:
             self.region_combo.blockSignals(False)
@@ -1483,12 +1510,22 @@ class TablePropertiesDialog(QDialog):
                 f"Table {self._tbl.name!r} has no name-matched counterpart in compare ROM {rid}."
             )
             return
-        if region == "x_axis" and tbl.x_axis is not None and tbl.x_axis.address is not None:
+        if isinstance(region, str) and region.startswith("segment:"):
+            seg_idx = int(region.split(":", 1)[1])
+            regions = tbl.switch_regions
+            if 0 <= seg_idx < len(regions):
+                addr, length = regions[seg_idx]
+            else:
+                addr = tbl.address
+                length = tbl.byte_length
+        elif region == "x_axis" and tbl.x_axis is not None and tbl.x_axis.address is not None:
             addr = tbl.x_axis.address
             length = tbl.x_axis.byte_length
         elif region == "y_axis" and tbl.y_axis is not None and tbl.y_axis.address is not None:
             addr = tbl.y_axis.address
             length = tbl.y_axis.byte_length
+        elif tbl.is_multi_segment_switch and tbl.switch_regions:
+            addr, length = tbl.switch_regions[0]
         else:
             addr = tbl.address
             length = tbl.byte_length

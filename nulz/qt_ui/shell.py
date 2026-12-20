@@ -1008,15 +1008,20 @@ class DashboardMainWindow(QMainWindow):
 
     def set_topbar_widget_visible(self, widget: QWidget, visible: bool) -> None:
         """Explicitly show or hide a toolbar-mounted widget via its owning QAction."""
+        want = bool(visible)
         act = self._topbar_widget_actions.get(widget)
         if act is not None:
-            want = bool(visible)
-            if act.isVisible() != want:
-                act.setVisible(want)
-                if self._topbar_widget_owners.get(widget) is getattr(self, "ext_bar", None):
+            changed = act.isVisible() != want
+            act.setVisible(want)
+            widget.setVisible(want)
+            if changed:
+                owner = self._topbar_widget_owners.get(widget)
+                if owner is getattr(self, "ext_bar", None):
                     self._sync_ext_toolbar_visibility()
+                if owner is not None:
+                    owner.updateGeometry()
         else:
-            widget.setVisible(bool(visible))
+            widget.setVisible(want)
 
     def add_topbar_extension_widget(
         self, widget: QWidget, *, toolbar_id: str | None = None
@@ -3578,7 +3583,9 @@ class DashboardMainWindow(QMainWindow):
         active_mirror_mismatches = 0
         if rom_session is not None:
             active_bytes = bytes(rom_session.working)
-            orig = getattr(rom_session, "original", None)
+            orig = getattr(rom_session, "stock_bytes", None)
+            if orig is None:
+                orig = getattr(rom_session, "original", None)
             if orig is not None:
                 active_original_bytes = bytes(orig)
             active_def = rom_session.definition
@@ -3621,9 +3628,11 @@ class DashboardMainWindow(QMainWindow):
             active_rom_bytes=active_bytes,
             active_rom_original_bytes=active_original_bytes,
             active_rom_definition=active_def,
+            active_rom_session=rom_session,
             active_rom_label=active_label,
             active_rom_dirty=active_dirty,
             active_rom_mirror_mismatches=active_mirror_mismatches,
+            on_active_rom_changed=getattr(rom_plugin, "_on_rom_edited", None),
             rom_definition_resolver=_resolve_rom_def,
             live_bus_conflict_provider=self._flash_bus_conflict_reason,
             on_disconnect_live_bus=self._disconnect_live_bus_for_flashing,

@@ -888,7 +888,16 @@ class RomParamsWidgetCard(WidgetCardBase):
             badge.hide()
             return
         lt_state = self._table_live_state(session, tbl)
-        lbl, accent, tip = live_badge_presentation(tbl, lt_state, self._theme)
+        mgr = self._get_live_tuning() if self._get_live_tuning is not None else None
+        lt_armed = bool(mgr is not None and mgr.session is session and mgr.armed)
+        is_mod = session.is_table_modified(tbl.id)
+        lbl, accent, tip = live_badge_presentation(
+            tbl,
+            lt_state,
+            self._theme,
+            is_modified=is_mod,
+            live_armed=lt_armed,
+        )
         badge.setText(lbl)
         badge.setToolTip(tip)
         badge.setStyleSheet(
@@ -918,20 +927,28 @@ class RomParamsWidgetCard(WidgetCardBase):
         mod_counts = session.modified_table_counts()
         if only_table_id is not None and only_table_id in self._row_refs:
             edited_tbl: TableDef = self._row_refs[only_table_id]["tbl"]
-            edited_ranges = [
-                (addr, addr + max(1, edited_tbl.byte_length))
-                for addr in edited_tbl.all_addresses
-            ]
+            edited_ranges = (
+                [(addr, addr + max(1, seg_len)) for addr, seg_len in edited_tbl.switch_regions]
+                if edited_tbl.is_multi_segment_switch
+                else [
+                    (addr, addr + max(1, edited_tbl.byte_length))
+                    for addr in edited_tbl.all_addresses
+                ]
+            )
             targets: list[tuple[str, dict]] = []
             for tid, ref in self._row_refs.items():
                 if tid == only_table_id:
                     targets.append((tid, ref))
                     continue
                 other: TableDef = ref["tbl"]
-                o_len = max(1, other.byte_length)
+                other_ranges = (
+                    [(addr, addr + max(1, seg_len)) for addr, seg_len in other.switch_regions]
+                    if other.is_multi_segment_switch
+                    else [(o_addr, o_addr + max(1, other.byte_length)) for o_addr in other.all_addresses]
+                )
                 if any(
-                    o_addr < e_end and e_start < o_addr + o_len
-                    for o_addr in other.all_addresses
+                    o_start < e_end and e_start < o_end
+                    for o_start, o_end in other_ranges
                     for e_start, e_end in edited_ranges
                 ):
                     targets.append((tid, ref))

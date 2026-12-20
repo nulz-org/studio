@@ -858,6 +858,7 @@ class LiveTuningRomMeta:
     allowed_windows: tuple[tuple[int, int], ...] = ()
     direct_scalars: tuple[LiveTuningDirectScalarMeta, ...] = ()
     pool_base: int = 0
+    config_addr: int | None = None
 
     def scalar_by_id(self, scalar_id: int) -> LiveTuningDirectScalarMeta | None:
         for spec in self.direct_scalars:
@@ -925,7 +926,24 @@ class AxisDef:
 @dataclass(frozen=True)
 class SwitchStateDef:
     name: str
-    data: bytes
+    data: bytes = b""
+    segments: tuple[tuple[int, bytes], ...] = ()
+
+    @property
+    def is_multi_segment(self) -> bool:
+        return bool(self.segments)
+
+    @property
+    def total_bytes(self) -> int:
+        if self.segments:
+            return sum(len(seg_data) for _addr, seg_data in self.segments)
+        return len(self.data)
+
+    def resolved_segments(self, base_address: int) -> tuple[tuple[int, bytes], ...]:
+        """Return ``((address, bytes), ...)`` covering every byte patched by this state."""
+        if self.segments:
+            return self.segments
+        return ((base_address, self.data),)
 
 
 @dataclass(frozen=True)
@@ -973,7 +991,26 @@ class TableDef:
         return STORAGE_WIDTHS[self.storage_type]
 
     @property
+    def is_multi_segment_switch(self) -> bool:
+        return bool(
+            self.is_switch
+            and self.states
+            and any(st.is_multi_segment for st in self.states)
+        )
+
+    @property
+    def switch_regions(self) -> tuple[tuple[int, int], ...]:
+        """Return ``((address, length), ...)`` regions owned by a Switch table."""
+        if self.is_multi_segment_switch and self.states:
+            return tuple(
+                (addr, len(seg_data)) for addr, seg_data in self.states[0].segments
+            )
+        return tuple((addr, self.byte_length) for addr in self.all_addresses)
+
+    @property
     def byte_length(self) -> int:
+        if self.is_multi_segment_switch and self.states:
+            return sum(len(seg_data) for _addr, seg_data in self.states[0].segments)
         if self.storage_type == "bloblist" and self.states:
             return len(self.states[0].data)
         return self.element_width * self.size_x * self.size_y
@@ -1351,6 +1388,21 @@ def _parse_live_tuning_rom_meta(
             )
         )
     pool_base_raw = raw.get("pool_base")
+    config_addr_raw = raw.get("config_addr")
+    if config_addr_raw is None:
+        config_addr: int | None = None
+    elif isinstance(config_addr_raw, bool):
+        raise ValueError(
+            f"live_tuning.config_addr must be an integer, got {config_addr_raw!r}"
+        )
+    elif isinstance(config_addr_raw, str):
+        config_addr = int(config_addr_raw.strip(), 0)
+    else:
+        config_addr = int(config_addr_raw)
+    if config_addr is not None and config_addr < 0:
+        raise ValueError(
+            f"live_tuning.config_addr must be non-negative, got {config_addr!r}"
+        )
     return LiveTuningRomMeta(
         protocol=str(raw.get("protocol", "")),
         pool_size=int(raw.get("pool_size", 0)),
@@ -1360,6 +1412,7 @@ def _parse_live_tuning_rom_meta(
         allowed_windows=windows,
         direct_scalars=tuple(scalars),
         pool_base=int(pool_base_raw) if pool_base_raw is not None else 0,
+        config_addr=config_addr,
     )
 
 
@@ -1475,27 +1528,114 @@ def _parse_table_dict(raw: dict[str, Any]) -> TableDef:
         raise ValueError(f"unsupported table type: {table_type!r}")
     storage_type = normalize_storage_type(raw["storage_type"])
     states_raw = raw.get("states")
-    states = (
-        tuple(
-            SwitchStateDef(
-                name=str(item["name"]),
-                data=bytes.fromhex(str(item["data_hex"])),
-            )
-            for item in states_raw
-        )
-        if states_raw is not None
-        else None
-    )
-    if states is not None and states:
-        expected_len = len(states[0].data)
-        if expected_len <= 0:
-            raise ValueError(f"switch table {raw.get('name')!r} has empty state data")
-        for st in states[1:]:
-            if len(st.data) != expected_len:
-                raise ValueError(
-                    f"switch table {raw.get('name')!r} has inconsistent state lengths "
-                    f"({len(st.data)} != {expected_len})"
+    states: tuple[SwitchStateDef, ...] | None = None
+    if states_raw is not None:
+        parsed_states: list[SwitchStateDef] = []
+        for item in states_raw:
+            sname = str(item["name"])
+            segs_raw = item.get("segments")
+            if segs_raw is not None:
+                if table_type != "Switch":
+                    raise ValueError(
+                        f"table {raw.get('name')!r} ({table_type}) cannot define state segments; "
+                        f"multi-segment states are only supported on Switch tables"
+                    )
+                if not isinstance(segs_raw, list) or not segs_raw:
+                    raise ValueError(
+                        f"switch table {raw.get('name')!r} state {sname!r} segments must be a non-empty list"
+                    )
+                segs: list[tuple[int, bytes]] = []
+                covered: list[tuple[int, int]] = []
+                for seg in segs_raw:
+                    if not isinstance(seg, dict):
+                        raise ValueError(
+                            f"switch table {raw.get('name')!r} state {sname!r} segment must be an object"
+                        )
+                    seg_addr_raw = seg.get("address")
+                    if seg_addr_raw is None or isinstance(seg_addr_raw, bool):
+                        raise ValueError(
+                            f"switch table {raw.get('name')!r} state {sname!r} segment has invalid address {seg_addr_raw!r}"
+                        )
+                    seg_addr = (
+                        int(seg_addr_raw.strip(), 0)
+                        if isinstance(seg_addr_raw, str)
+                        else int(seg_addr_raw)
+                    )
+                    if seg_addr < 0:
+                        raise ValueError(
+                            f"switch table {raw.get('name')!r} state {sname!r} segment address must be non-negative, got {seg_addr!r}"
+                        )
+                    raw_hex = (
+                        seg["data_hex"]
+                        if "data_hex" in seg and seg["data_hex"] is not None
+                        else seg.get("data")
+                    )
+                    if raw_hex is None:
+                        raise ValueError(
+                            f"switch table {raw.get('name')!r} state {sname!r} segment missing data"
+                        )
+                    seg_bytes = parse_hex_bytes(str(raw_hex), strict_single_token=True)
+                    if not seg_bytes:
+                        raise ValueError(
+                            f"switch table {raw.get('name')!r} state {sname!r} has empty segment data"
+                        )
+                    seg_end = seg_addr + len(seg_bytes)
+                    for prev_start, prev_end in covered:
+                        if seg_addr < prev_end and prev_start < seg_end:
+                            raise ValueError(
+                                f"switch table {raw.get('name')!r} state {sname!r} has overlapping segments "
+                                f"[0x{seg_addr:X}, 0x{seg_end:X}) and [0x{prev_start:X}, 0x{prev_end:X})"
+                            )
+                    covered.append((seg_addr, seg_end))
+                    segs.append((seg_addr, seg_bytes))
+                parsed_states.append(
+                    SwitchStateDef(
+                        name=sname,
+                        data=b"".join(sb for _sa, sb in segs),
+                        segments=tuple(segs),
+                    )
                 )
+            else:
+                raw_hex = (
+                    item["data_hex"]
+                    if "data_hex" in item and item["data_hex"] is not None
+                    else item.get("data", "")
+                )
+                parsed_states.append(
+                    SwitchStateDef(
+                        name=sname,
+                        data=parse_hex_bytes(str(raw_hex), strict_single_token=True),
+                    )
+                )
+        states = tuple(parsed_states)
+    if states is not None and states:
+        has_multi = any(st.is_multi_segment for st in states)
+        has_single = any(not st.is_multi_segment for st in states)
+        if has_multi and has_single:
+            raise ValueError(
+                f"switch table {raw.get('name')!r} cannot mix single-region and multi-segment states"
+            )
+        if has_multi:
+            expected_layout = tuple(
+                (addr, len(sb)) for addr, sb in states[0].segments
+            )
+            for st in states[1:]:
+                layout = tuple((addr, len(sb)) for addr, sb in st.segments)
+                if layout != expected_layout:
+                    raise ValueError(
+                        f"switch table {raw.get('name')!r} state {st.name!r} has mismatched "
+                        f"segment layout {layout!r} != {expected_layout!r}"
+                    )
+        else:
+            expected_len = len(states[0].data)
+            if expected_len <= 0:
+                raise ValueError(f"switch table {raw.get('name')!r} has empty state data")
+            for st in states[1:]:
+                if len(st.data) != expected_len:
+                    raise ValueError(
+                        f"switch table {raw.get('name')!r} has inconsistent state lengths "
+                        f"({len(st.data)} != {expected_len})"
+                    )
     bits_raw = raw.get("bits")
     bits = (
         tuple(
@@ -1512,7 +1652,11 @@ def _parse_table_dict(raw: dict[str, Any]) -> TableDef:
                 raise ValueError(
                     f"bit position {b.position} out of range 0..{max_bits - 1} for {storage_type!r}"
                 )
-    address = int(raw["address"])
+    raw_address = raw.get("address")
+    if raw_address is None and states and states[0].is_multi_segment:
+        address = states[0].segments[0][0]
+    else:
+        address = int(raw_address)
     if address < 0:
         raise ValueError(f"table address must be non-negative, got {address!r}")
     size_x = int(raw.get("size_x", 1))
@@ -1526,6 +1670,11 @@ def _parse_table_dict(raw: dict[str, Any]) -> TableDef:
     endian = normalize_endian(raw.get("endian"), default="big")
     primary_scaling = _parse_scaling_dict(raw.get("scaling"))
     scalings = _parse_scalings_list(raw.get("scalings"), primary_scaling)
+    mirrors = _parse_mirrors(raw.get("mirrors"), address)
+    if states and any(st.is_multi_segment for st in states) and raw.get("mirrors"):
+        raise ValueError(
+            f"multi-segment switch table {raw.get('name')!r} cannot define mirrors"
+        )
     return TableDef(
         id=str(raw["id"]),
         type=table_type,
@@ -1543,7 +1692,7 @@ def _parse_table_dict(raw: dict[str, Any]) -> TableDef:
         y_axis=_parse_axis_dict(raw.get("y_axis")),
         states=states,
         bits=bits,
-        mirrors=_parse_mirrors(raw.get("mirrors"), address),
+        mirrors=mirrors,
         swap_xy=bool(raw.get("swap_xy", False)),
         flip_x=bool(raw.get("flip_x", False)),
         flip_y=bool(raw.get("flip_y", False)),

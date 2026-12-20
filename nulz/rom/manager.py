@@ -103,7 +103,12 @@ def copy_table_between_sessions(
                     break
         if chosen_state is None:
             for st in dst_states:
-                if st.data == src_raw:
+                st_bytes = (
+                    b"".join(seg_data for _a, seg_data in st.segments)
+                    if st.is_multi_segment
+                    else st.data
+                )
+                if st_bytes == src_raw:
                     chosen_state = st.name
                     break
         if chosen_state is None:

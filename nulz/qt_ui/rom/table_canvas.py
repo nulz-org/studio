@@ -59,28 +59,61 @@ def live_badge_presentation(
     tbl: TableDef,
     sync_state: LiveSyncState,
     theme: ThemeTokens,
+    *,
+    is_modified: bool = False,
+    live_armed: bool = False,
 ) -> tuple[str, str, str]:
     """Return ``(label, accent_hex, tooltip)`` for a table/param live-tuning badge."""
     meta = tbl.live_tuning
     is_live = bool(meta is not None and meta.is_live_tunable)
     cap = meta.capability if meta is not None else "flash_only"
+    if not is_live:
+        if (is_modified and live_armed) or sync_state == LiveSyncState.FAILED:
+            return (
+                "LOCAL ONLY",
+                theme.muted,
+                "Edited locally only (flash-only table; requires flashing ROM to apply to ECU)",
+            )
+        return ("FLASH-ONLY", theme.muted, "Flash-only: changes require flashing ROM to ECU")
     if sync_state == LiveSyncState.FAILED:
         accent = "#ef4444" if theme.is_dark else "#dc2626"
-        tip = (
-            f"Live sync FAILED ({cap})"
-            if is_live
-            else "Flash-only table: live RAM edit was refused (requires ROM flash)"
-        )
-        return ("FAILED", accent, tip)
+        return ("FAILED", accent, f"Live sync FAILED ({cap})")
     if sync_state == LiveSyncState.PENDING:
         accent = "#f59e0b" if theme.is_dark else "#b45309"
         return ("PENDING", accent, f"Live RAM write pending ({cap})")
     if sync_state == LiveSyncState.SYNCED:
         accent = "#22c55e" if theme.is_dark else "#15803d"
         return ("SYNCED", accent, f"Synced to ECU live RAM ({cap})")
-    if is_live:
-        return ("LIVE", theme.cyan, f"Live tunable in ECU RAM ({cap})")
-    return ("FLASH-ONLY", theme.muted, "Flash-only: changes require flashing ROM to ECU")
+    return ("LIVE", theme.cyan, f"Live tunable in ECU RAM ({cap})")
+
+
+def classify_nudge_key(event: QKeyEvent) -> tuple[int, bool] | None:
+    """Classify table/curve/surface nudge shortcuts into ``(steps, coarse)``.
+
+    - Plain ``-`` / Numpad ``-`` -> ``(-1, False)`` (fine decrement)
+    - ``Shift+-`` / ``_`` / ``Shift+Numpad -`` -> ``(-1, True)`` (coarse decrement)
+    - Plain ``=`` / Numpad ``+`` / unshifted ``+`` -> ``(+1, False)`` (fine increment)
+    - ``Shift+=`` / ``Shift++`` / ``Shift+Numpad +`` -> ``(+1, True)`` (coarse increment)
+    - ``PageUp`` / ``PageDown`` -> ``(+1, True)`` / ``(-1, True)``
+    """
+    mods = event.modifiers()
+    if mods & (
+        Qt.KeyboardModifier.ControlModifier
+        | Qt.KeyboardModifier.MetaModifier
+        | Qt.KeyboardModifier.AltModifier
+    ):
+        return None
+    key = event.key()
+    shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+    if key == Qt.Key.Key_PageUp:
+        return (1, True)
+    if key == Qt.Key.Key_PageDown:
+        return (-1, True)
+    if key in (Qt.Key.Key_Equal, Qt.Key.Key_Plus):
+        return (1, shift)
+    if key in (Qt.Key.Key_Minus, Qt.Key.Key_Underscore):
+        return (-1, shift or key == Qt.Key.Key_Underscore)
+    return None
 
 
 class _RomTableCanvas(QWidget):
@@ -505,24 +538,18 @@ class _RomTableCanvas(QWidget):
             event.accept()
             return
 
-        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F2):
             self.math_requested.emit("")
             event.accept()
             return
-        if key == Qt.Key.Key_PageUp:
-            self._run_op(lambda s, tid, cells: nudge_selection(s, tid, cells, steps=1, coarse=True))
-            event.accept()
-            return
-        if key == Qt.Key.Key_PageDown:
-            self._run_op(lambda s, tid, cells: nudge_selection(s, tid, cells, steps=-1, coarse=True))
-            event.accept()
-            return
-        if key == Qt.Key.Key_Plus:
-            self._run_op(lambda s, tid, cells: nudge_selection(s, tid, cells, steps=1, coarse=shift))
-            event.accept()
-            return
-        if key == Qt.Key.Key_Minus:
-            self._run_op(lambda s, tid, cells: nudge_selection(s, tid, cells, steps=-1, coarse=shift))
+        nudge = classify_nudge_key(event)
+        if nudge is not None:
+            steps, coarse = nudge
+            self._run_op(
+                lambda s, tid, cells, st=steps, co=coarse: nudge_selection(
+                    s, tid, cells, steps=st, coarse=co
+                )
+            )
             event.accept()
             return
         if ctrl and key == Qt.Key.Key_C:
@@ -548,7 +575,7 @@ class _RomTableCanvas(QWidget):
             return
         if not ctrl and not alt:
             typed = event.text()
-            if typed and len(typed) == 1 and (typed.isdigit() or typed in (".", "=", "*", "/", "%")):
+            if typed and len(typed) == 1 and (typed.isdigit() or typed in (".", "*", "/", "%")):
                 self.math_requested.emit(typed)
                 event.accept()
                 return
@@ -1051,12 +1078,14 @@ class _RomTableCanvas(QWidget):
         left, top, cell_w, cell_h = self._grid_geometry(tbl)
         rail_w = self._rail_w if tbl.is_3d else 0.0
 
-        # Per-cell Live Tuning RAM sync 3px corner indicator (top-left of cell).
-        if self._cell_live_state_fn is not None and cell_w >= 8 and cell_h >= 8:
+        # Per-cell Live Tuning RAM sync corner triangle (top-left, matching top-right modified triangle).
+        is_live_tbl = bool(tbl.live_tuning is not None and tbl.live_tuning.is_live_tunable)
+        if is_live_tbl and self._cell_live_state_fn is not None and cell_w >= 8 and cell_h >= 8:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            tri_sz = min(6.0, max(4.5, min(cell_w, cell_h) * 0.28))
             halo = QColor("#101216" if t.is_dark else "#ffffff")
-            halo.setAlpha(190)
-            halo_pen = QPen(halo, 0.7)
+            halo.setAlpha(185)
+            halo_pen = QPen(halo, 0.8)
             for r in range(tbl.rows):
                 disp_r = self._disp_row(r, tbl.rows, tbl.is_3d)
                 for c in range(tbl.cols):
@@ -1064,11 +1093,18 @@ class _RomTableCanvas(QWidget):
                     col_hex = LIVE_SYNC_INDICATOR_COLORS.get(live_st)
                     if col_hex is None:
                         continue
-                    cx = left + c * cell_w + 1.5
-                    cy = top + disp_r * cell_h + 1.5
-                    painter.setPen(halo_pen)
+                    x0 = left + c * cell_w
+                    y0 = top + disp_r * cell_h
+                    tri = QPolygonF([
+                        QPointF(x0, y0),
+                        QPointF(x0 + tri_sz, y0),
+                        QPointF(x0, y0 + tri_sz),
+                    ])
+                    painter.setPen(Qt.PenStyle.NoPen)
                     painter.setBrush(QColor(col_hex))
-                    painter.drawRoundedRect(QRectF(cx, cy, 3.0, 3.0), 0.8, 0.8)
+                    painter.drawPolygon(tri)
+                    painter.setPen(halo_pen)
+                    painter.drawLine(QPointF(x0 + tri_sz, y0), QPointF(x0, y0 + tri_sz))
             painter.setBrush(Qt.BrushStyle.NoBrush)
 
         tracker = self._get_tracker()

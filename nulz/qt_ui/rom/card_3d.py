@@ -28,6 +28,7 @@ from nulz.qt_ui.rom.heatmap import heatmap_color, rom_mono_font, set_tb_active
 from nulz.qt_ui.rom.help_popover import show_help_popover
 from nulz.qt_ui.rom.table_canvas import (
     _RomTableCanvas,
+    classify_nudge_key,
     live_badge_presentation,
 )
 from nulz.qt_ui.theme import (
@@ -40,7 +41,7 @@ from nulz.qt_ui.theme import (
 from nulz.rom.defs import ScalingDef
 from nulz.rom.engine import RomSession
 from nulz.rom.live_tuning import LiveSyncState
-from nulz.rom.ops import TableViewMode, compute_view_matrix
+from nulz.rom.ops import TableViewMode, compute_view_matrix, nudge_selection
 from nulz.rom.tracker import RomLiveTracker, convert_axis_live_value
 from nulz.workspace import WidgetSpec
 
@@ -226,8 +227,22 @@ class _Rom3DSurfaceCanvas(QWidget):
             self.reset_camera()
             event.accept()
             return
-        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F2):
             self.math_requested.emit("")
+            event.accept()
+            return
+        nudge = classify_nudge_key(event)
+        if nudge is not None and session is not None and self._table_id and self._view_mode == "current":
+            steps, coarse = nudge
+            sel = self._selected_set() or {(0, 0)}
+            try:
+                if session.active_scaling(self._table_id).is_writable and nudge_selection(
+                    session, self._table_id, sel, steps=steps, coarse=coarse
+                ):
+                    self.edited.emit()
+                    self.update()
+            except (KeyError, ValueError, ZeroDivisionError, IndexError):
+                pass
             event.accept()
             return
         if ctrl and key == Qt.Key.Key_Z and session is not None:
@@ -1369,6 +1384,10 @@ class Rom3DWidgetCard(WidgetCardBase):
         mod_n = len(session._modified_cells_cached(tbl.id))
         rom_has_lt = session.definition.live_tuning is not None
         lt_state = self._table_live_state(tbl) if rom_has_lt else LiveSyncState.IDLE
+        lt_mgr = self._get_live_tuning() if self._get_live_tuning is not None else None
+        lt_armed = bool(
+            rom_has_lt and lt_mgr is not None and lt_mgr.session is session and lt_mgr.armed
+        )
         sig = (
             id(session),
             session.revision,
@@ -1378,11 +1397,18 @@ class Rom3DWidgetCard(WidgetCardBase):
             mod_n,
             rom_has_lt,
             lt_state,
+            lt_armed,
         )
         if sig != self._last_meta_sig:
             self._last_meta_sig = sig
             if rom_has_lt:
-                lt_lbl, lt_accent, lt_tip = live_badge_presentation(tbl, lt_state, t)
+                lt_lbl, lt_accent, lt_tip = live_badge_presentation(
+                    tbl,
+                    lt_state,
+                    t,
+                    is_modified=mod_n > 0,
+                    live_armed=lt_armed,
+                )
                 self.live_sync_badge.setText(lt_lbl)
                 self.live_sync_badge.setToolTip(lt_tip)
                 self.live_sync_badge.setStyleSheet(

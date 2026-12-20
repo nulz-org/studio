@@ -28,6 +28,7 @@ from nulz.qt_ui.rom.heatmap import rom_mono_font, set_tb_active
 from nulz.qt_ui.rom.help_popover import show_help_popover
 from nulz.qt_ui.rom.table_canvas import (
     _RomTableCanvas,
+    classify_nudge_key,
     live_badge_presentation,
 )
 from nulz.qt_ui.theme import (
@@ -290,9 +291,27 @@ class _Rom2DCurveCanvas(QWidget):
                 self._commit_selection({nxt}, nxt, nxt)
             event.accept()
             return
-        if key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
-            steps = 1 if key in (Qt.Key.Key_Up, Qt.Key.Key_PageUp) else -1
-            coarse = shift or key in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown)
+        if not ctrl and not alt and key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            if self._view_mode != "current":
+                super().keyPressEvent(event)
+                return
+            steps = 1 if key == Qt.Key.Key_Up else -1
+            coarse = shift
+            if not session.active_scaling(tbl.id).is_writable:
+                event.accept()
+                return
+            cells = {(0, i) for i in self._sync_selection_from_table(n)}
+            try:
+                if nudge_selection(session, tbl.id, cells, steps=steps, coarse=coarse):
+                    self.edited.emit()
+                    self.update()
+            except (ValueError, ZeroDivisionError, IndexError):
+                pass
+            event.accept()
+            return
+        nudge = classify_nudge_key(event)
+        if nudge is not None and self._view_mode == "current":
+            steps, coarse = nudge
             if not session.active_scaling(tbl.id).is_writable:
                 event.accept()
                 return
@@ -309,7 +328,7 @@ class _Rom2DCurveCanvas(QWidget):
             self._commit_selection(set(range(n)), 0, max(0, n - 1))
             event.accept()
             return
-        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F2):
             self.math_requested.emit("")
             event.accept()
             return
@@ -335,7 +354,7 @@ class _Rom2DCurveCanvas(QWidget):
             return
         if not ctrl and not alt:
             typed = event.text()
-            if typed and len(typed) == 1 and (typed.isdigit() or typed in (".", "=", "*", "/", "%")):
+            if typed and len(typed) == 1 and (typed.isdigit() or typed in (".", "*", "/", "%")):
                 self.math_requested.emit(typed)
                 event.accept()
                 return
@@ -1005,18 +1024,31 @@ class Rom2DWidgetCard(WidgetCardBase):
         tracker = self._get_tracker()
         rom_has_lt = session.definition.live_tuning is not None
         lt_state = self._table_live_state(tbl) if rom_has_lt else LiveSyncState.IDLE
+        mod_n = len(session._modified_cells_cached(tbl.id))
+        lt_mgr = self._get_live_tuning() if self._get_live_tuning is not None else None
+        lt_armed = bool(
+            rom_has_lt and lt_mgr is not None and lt_mgr.session is session and lt_mgr.armed
+        )
         sig = (
             id(session),
             session.revision,
             t.name,
             round(current_ui_scale(), 2),
+            mod_n,
             rom_has_lt,
             lt_state,
+            lt_armed,
         )
         if sig != self._last_meta_sig:
             self._last_meta_sig = sig
             if rom_has_lt:
-                lt_lbl, lt_accent, lt_tip = live_badge_presentation(tbl, lt_state, t)
+                lt_lbl, lt_accent, lt_tip = live_badge_presentation(
+                    tbl,
+                    lt_state,
+                    t,
+                    is_modified=mod_n > 0,
+                    live_armed=lt_armed,
+                )
                 self.live_sync_badge.setText(lt_lbl)
                 self.live_sync_badge.setToolTip(lt_tip)
                 self.live_sync_badge.setStyleSheet(

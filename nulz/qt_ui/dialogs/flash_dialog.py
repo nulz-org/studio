@@ -6,6 +6,7 @@ import datetime as _dt
 import hashlib
 import inspect
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any, Callable
@@ -58,11 +59,14 @@ from nulz.qt_ui.theme import MONO_CSS, configure_form_layout
 from nulz.rom.checksums import (
     ChecksumRegistry,
     ChecksumReport,
+    recalculate_checksums as recalc_rom_checksums,
     recalculate_rom_definition_checksums,
+    resolve_checksum_provider,
+    verify_checksums as verify_rom_checksums,
     verify_rom_definition_checksums,
 )
 from nulz.rom.defs import RomDefinition
-from nulz.rom.engine import MAX_ROM_IMAGE_BYTES, safe_read_file_bytes
+from nulz.rom.engine import MAX_ROM_IMAGE_BYTES, RomSession, safe_read_file_bytes
 from nulz.transport.base import TransportConfig
 
 _UNSET: Any = object()
@@ -442,9 +446,11 @@ class FlashDialog(QDialog):
         active_rom_bytes: bytes | None = None,
         active_rom_original_bytes: bytes | None = None,
         active_rom_definition: RomDefinition | None = None,
+        active_rom_session: RomSession | None = None,
         active_rom_label: str = "",
         active_rom_dirty: bool = False,
         active_rom_mirror_mismatches: int = 0,
+        on_active_rom_changed: Callable[[], None] | None = None,
         rom_definition_resolver: Callable[[bytes], RomDefinition | None] | None = None,
         live_bus_conflict_provider: Callable[[], str] | None = None,
         on_disconnect_live_bus: Callable[[], None] | None = None,
@@ -456,6 +462,7 @@ class FlashDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self._registry = flash_registry
+        self._checksum_registry = checksum_registry
         self._transport_registry = transport_registry
         self._connection_factory = connection_factory
         self._default_transport_provider = default_transport_provider.strip()
@@ -467,6 +474,8 @@ class FlashDialog(QDialog):
         if self._default_channel and default_channel_label.strip():
             self._channel_labels[self._default_channel] = default_channel_label.strip()
         self._rom_definition_resolver = rom_definition_resolver
+        self._active_rom_session: RomSession | None = active_rom_session
+        self._on_active_rom_changed = on_active_rom_changed
         self._live_bus_conflict_provider = live_bus_conflict_provider
         self._on_disconnect_live_bus = on_disconnect_live_bus
         self._on_flashing_active_changed = on_flashing_active_changed
@@ -474,6 +483,12 @@ class FlashDialog(QDialog):
         self._get_dir = get_dir
         self._remember_dir = remember_dir
 
+        if active_rom_bytes is None and active_rom_session is not None:
+            active_rom_bytes = bytes(active_rom_session.working)
+        if active_rom_original_bytes is None and active_rom_session is not None:
+            active_rom_original_bytes = bytes(active_rom_session.stock_bytes)
+        if active_rom_definition is None and active_rom_session is not None:
+            active_rom_definition = active_rom_session.definition
         self._target_image: bytes = bytes(active_rom_bytes) if active_rom_bytes else b""
         self._reference_image: bytes | None = (
             bytes(active_rom_original_bytes) if active_rom_original_bytes else None
@@ -697,7 +712,14 @@ class FlashDialog(QDialog):
         self.browse_image_btn = QPushButton("Browse...", rom_box)
         self.browse_image_btn.setMinimumWidth(96)
         self.browse_image_btn.clicked.connect(self._on_browse_image)
+        self.view_diff_btn = QPushButton("View Diff...", rom_box)
+        self.view_diff_btn.setMinimumWidth(96)
+        self.view_diff_btn.setToolTip(
+            "Inspect table-by-table changes in the active ROM image before flashing."
+        )
+        self.view_diff_btn.clicked.connect(self._on_view_diff_clicked)
         file_row.addWidget(self.image_path_edit, 1)
+        file_row.addWidget(self.view_diff_btn)
         file_row.addWidget(self.browse_image_btn)
         rom_layout.addLayout(file_row)
 
@@ -790,6 +812,7 @@ class FlashDialog(QDialog):
             self.disconnect_bus_btn,
             self.settings_btn,
             self.identify_btn,
+            self.view_diff_btn,
             self.browse_image_btn,
             self.fix_checksums_btn,
             self.read_btn,
@@ -1104,8 +1127,15 @@ class FlashDialog(QDialog):
     def _can_recalculate_checksums(self) -> bool:
         if not self._target_image:
             return False
-        if self._rom_definition is not None and self._rom_definition.checksum_layout is not None:
-            return True
+        if self._rom_definition is not None:
+            if (
+                resolve_checksum_provider(
+                    self._rom_definition, registry=self._checksum_registry
+                )
+                is not None
+                or self._rom_definition.checksum_layout is not None
+            ):
+                return True
         prov = self.selected_provider()
         return prov is not None and callable(getattr(prov, "recalculate_image_checksums", None))
 
@@ -1116,14 +1146,39 @@ class FlashDialog(QDialog):
         prov = self.selected_provider()
         prov_recalc = getattr(prov, "recalculate_image_checksums", None) if prov is not None else None
         try:
-            if self._rom_definition is not None and self._rom_definition.checksum_layout is not None:
+            cs_provider = (
+                resolve_checksum_provider(
+                    self._rom_definition, registry=self._checksum_registry
+                )
+                if self._rom_definition is not None
+                else None
+            )
+            if cs_provider is not None and self._rom_definition is not None:
                 updated = recalculate_rom_definition_checksums(
-                    self._target_image, self._rom_definition
+                    self._target_image,
+                    self._rom_definition,
+                    registry=self._checksum_registry,
                 )
                 if callable(prov_recalc):
                     try:
                         updated = bytes(prov_recalc(updated))
-                        updated = recalculate_rom_definition_checksums(updated, self._rom_definition)
+                        updated = recalculate_rom_definition_checksums(
+                            updated,
+                            self._rom_definition,
+                            registry=self._checksum_registry,
+                        )
+                    except Exception:
+                        pass
+            elif self._rom_definition is not None and self._rom_definition.checksum_layout is not None:
+                updated = recalc_rom_checksums(
+                    self._target_image, self._rom_definition.checksum_layout
+                )
+                if callable(prov_recalc):
+                    try:
+                        updated = bytes(prov_recalc(updated))
+                        updated = recalc_rom_checksums(
+                            updated, self._rom_definition.checksum_layout
+                        )
                     except Exception:
                         pass
             elif callable(prov_recalc):
@@ -1222,8 +1277,23 @@ class FlashDialog(QDialog):
                     cs_report = vres
                 elif isinstance(vres, bool):
                     cs_bool = vres
-            elif self._rom_definition is not None and self._rom_definition.checksum_layout is not None:
-                cs_report = verify_rom_definition_checksums(img, self._rom_definition)
+            elif self._rom_definition is not None:
+                cs_report = verify_rom_definition_checksums(
+                    img, self._rom_definition, registry=self._checksum_registry
+                )
+                if cs_report is None and self._rom_definition.checksum_layout is not None:
+                    cs_report = verify_rom_checksums(
+                        img, self._rom_definition.checksum_layout
+                    )
+                if (
+                    cs_report is None
+                    and prov is not None
+                    and callable(getattr(prov, "verify_image_checksums", None))
+                ):
+                    maybe_rep = prov.verify_image_checksums(img)  # type: ignore[attr-defined]
+                    if isinstance(maybe_rep, ChecksumReport):
+                        cs_report = maybe_rep
+                        cs_from_provider_fallback = True
             elif prov is not None and callable(getattr(prov, "verify_image_checksums", None)):
                 maybe_rep = prov.verify_image_checksums(img)  # type: ignore[attr-defined]
                 if isinstance(maybe_rep, ChecksumReport):
@@ -1373,6 +1443,80 @@ class FlashDialog(QDialog):
                 break
         self.transport_combo.blockSignals(False)
 
+    def _best_matching_provider_id(self) -> str:
+        """Return the highest-scoring registered FlashProvider for the active ROM, if any."""
+        providers = self._registry.providers()
+        if len(providers) <= 1:
+            return providers[0].provider_id if providers else ""
+        rom_def = self._rom_definition
+        img_len = len(self._target_image)
+        if rom_def is None and img_len <= 0:
+            return ""
+
+        def _score(prov: FlashProvider) -> int:
+            caps = provider_capabilities(prov)
+            score = 0
+            pid_low = prov.provider_id.strip().lower()
+            haystack = " ".join(
+                (
+                    pid_low,
+                    prov.display_name.lower(),
+                    *(str(e).lower() for e in (prov.supported_ecus or ())),
+                )
+            )
+            if rom_def is not None:
+                rid = rom_def.rom_id
+                id_candidates = [
+                    s.strip().upper()
+                    for s in (rid.ecu_id, rid.xmlid, rid.case_id)
+                    if s and s.strip()
+                ]
+                if caps.ecu_part_prefixes and any(
+                    cand.startswith(pref.strip().upper())
+                    for cand in id_candidates
+                    for pref in caps.ecu_part_prefixes
+                    if pref and pref.strip()
+                ):
+                    score += 40
+                def _has_token(tok_str: str) -> bool:
+                    t_low = tok_str.strip().lower()
+                    return len(t_low) >= 3 and (
+                        re.search(
+                            rf"(?<![a-z0-9]){re.escape(t_low)}(?![a-z0-9])",
+                            haystack,
+                        )
+                        is not None
+                    )
+
+                for tok in (rid.memmodel, rid.flash_method, rid.checksum_module):
+                    if _has_token(tok):
+                        score += 30
+                for tok in (rid.make, rid.model):
+                    if _has_token(tok):
+                        score += 20
+                for tok in (rid.ecu_id, rid.xmlid):
+                    if _has_token(tok):
+                        score += 10
+                eff_size = img_len if img_len > 0 else rid.file_size
+                if eff_size > 0 and caps.expected_rom_sizes and eff_size in caps.expected_rom_sizes:
+                    score += 15
+            elif img_len > 0 and caps.expected_rom_sizes and img_len in caps.expected_rom_sizes:
+                score += 15
+
+            if score > 0:
+                if caps.write_hardware_qualified:
+                    score += 5
+                if pid_low != "j2534.uds":
+                    score += 2
+            return score
+
+        scored = [(_score(prov), idx, prov.provider_id) for idx, prov in enumerate(providers)]
+        first_score = scored[0][0]
+        best_score, _best_idx, best_pid = max(scored, key=lambda item: (item[0], -item[1]))
+        if best_score > first_score:
+            return best_pid
+        return ""
+
     def refresh_providers(self) -> None:
         current = self.selected_provider()
         prev_id = current.provider_id if current is not None else ""
@@ -1382,6 +1526,10 @@ class FlashDialog(QDialog):
             self.provider_combo.addItem(prov.display_name, prov.provider_id)
         if prev_id:
             self.select_provider(prev_id)
+        else:
+            best_id = self._best_matching_provider_id()
+            if best_id:
+                self.select_provider(best_id)
         self.provider_combo.blockSignals(False)
         self._on_provider_changed()
 
@@ -1418,6 +1566,7 @@ class FlashDialog(QDialog):
         *,
         rom_definition: RomDefinition | None | Any = _UNSET,
         reference_image: bytes | bytearray | None | Any = _UNSET,
+        active_rom_session: RomSession | None | Any = _UNSET,
         label: str = "",
         dirty: bool = False,
         mirror_mismatches: int = 0,
@@ -1425,6 +1574,8 @@ class FlashDialog(QDialog):
         self._target_image = bytes(image)
         if reference_image is not _UNSET:
             self._reference_image = bytes(reference_image) if reference_image is not None else None
+        if active_rom_session is not _UNSET:
+            self._active_rom_session = active_rom_session
         if rom_definition is _UNSET or rom_definition is None:
             resolved: RomDefinition | None = None
             if self._target_image and self._rom_definition_resolver is not None:
@@ -1441,6 +1592,49 @@ class FlashDialog(QDialog):
         self._refresh_target_display()
         self._run_local_image_audit()
         self._sync_controls()
+
+    def _can_view_diff(self) -> bool:
+        sess = self._active_rom_session
+        if sess is None:
+            return False
+        return bool(
+            sess.has_compare
+            or sess.total_modified_cells() > 0
+            or sess.modified_byte_count() > 0
+        )
+
+    def _on_diff_session_changed(self) -> None:
+        sess = self._active_rom_session
+        if sess is not None:
+            self._target_image = bytes(sess.working)
+            self._reference_image = bytes(sess.stock_bytes)
+            self._target_dirty = bool(sess.is_dirty)
+            self._target_mirror_mismatches = len(sess.check_mirror_parity(source="current"))
+            dirty_suffix = " (unsaved edits)" if self._target_dirty else ""
+            self._target_label = (
+                f"{sess.definition.rom_id.xmlid} (active editor ROM{dirty_suffix})"
+            )
+            self._refresh_target_display()
+            self._run_local_image_audit()
+            self._sync_controls()
+        if self._on_active_rom_changed is not None:
+            try:
+                self._on_active_rom_changed()
+            except Exception:
+                pass
+
+    def _on_view_diff_clicked(self) -> None:
+        sess = self._active_rom_session
+        if sess is None:
+            return
+        from nulz.qt_ui.rom.dialogs import RomDiffSummaryDialog
+
+        dlg = RomDiffSummaryDialog(
+            sess,
+            on_changed=self._on_diff_session_changed,
+            parent=self,
+        )
+        dlg.exec()
 
     def current_policy(self, *, dry_run: bool = False) -> FlashPolicy:
         prov = self.selected_provider()
@@ -1491,6 +1685,17 @@ class FlashDialog(QDialog):
             self.fix_checksums_btn,
         ):
             widget.setEnabled(not active)
+
+        can_diff = (not active) and self._can_view_diff()
+        self.view_diff_btn.setEnabled(can_diff)
+        if can_diff:
+            self.view_diff_btn.setToolTip(
+                "Inspect table-by-table changes in the active ROM image before flashing."
+            )
+        else:
+            self.view_diff_btn.setToolTip(
+                "Available when the active ROM Editor session has edits or a compare ROM."
+            )
 
         self.disconnect_bus_btn.setEnabled(not active)
         self.settings_btn.setEnabled(not active)
@@ -3102,7 +3307,13 @@ class FlashDialog(QDialog):
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "ROM Read Error", f"Failed to read {path}:\n{exc}")
             return
-        self.set_target_image(data, rom_definition=None, reference_image=None, label=str(path))
+        self.set_target_image(
+            data,
+            rom_definition=None,
+            reference_image=None,
+            active_rom_session=None,
+            label=str(path),
+        )
 
     # ------------------------------------------------------------------
     # Cleanup & close guards
