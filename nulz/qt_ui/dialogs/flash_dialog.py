@@ -490,6 +490,11 @@ class FlashDialog(QDialog):
         self._pending_result: Any = None
         self._pending_done = False
         self._last_start_error = ""
+        self._channel_by_transport: dict[str, str] = {}
+        if self._default_transport_provider and self._default_channel:
+            self._channel_by_transport[self._default_transport_provider] = self._default_channel
+        self._active_transport_id: str = self._default_transport_provider
+        self._j2534_autofill_attempted: bool = False
 
         self._signals = _FlashWorkerSignals()
         self._signals.state_changed.connect(
@@ -839,41 +844,52 @@ class FlashDialog(QDialog):
         self.settings_dialog.activateWindow()
 
     def _on_config_changed(self, *_args: Any) -> None:
+        tid = str(self.transport_combo.currentData() or "").strip()
+        if tid:
+            self._active_transport_id = tid
+            self._channel_by_transport[tid] = self.channel_edit.text().strip()
         self._refresh_connection_summary()
         self._run_local_image_audit()
         self._sync_controls()
 
     def _on_transport_changed(self, *_args: Any) -> None:
-        self._update_channel_placeholder_and_autofill()
+        self._sync_channel_for_transport()
         self._on_config_changed()
 
-    def _update_channel_placeholder_and_autofill(self) -> None:
-        tid = str(self.transport_combo.currentData() or "").strip()
-        if tid == "j2534":
+    def _sync_channel_for_transport(self) -> None:
+        prev_tid = self._active_transport_id
+        new_tid = str(self.transport_combo.currentData() or "").strip()
+        if prev_tid and prev_tid != new_tid:
+            self._channel_by_transport[prev_tid] = self.channel_edit.text().strip()
+
+        if new_tid == "j2534":
             self.channel_edit.setPlaceholderText(
                 r"e.g. C:\Program Files\Scanmatik\smj2534.dll"
             )
-        elif tid == "serial-kline":
+        elif new_tid == "serial-kline":
             self.channel_edit.setPlaceholderText("e.g. COM4 or /dev/ttyUSB0")
         else:
             self.channel_edit.setPlaceholderText("e.g. PCAN_USBBUS1")
 
-        # When switching to J2534, auto-fill a discovered PassThru DLL if the
-        # channel field is empty or still holds a non-DLL CAN channel name.
-        if tid == "j2534" and self._transport_registry is not None:
-            cur = self.channel_edit.text().strip()
-            looks_like_dll = cur.lower().endswith(".dll")
-            if not cur or not looks_like_dll:
-                tp = self._transport_registry.get("j2534")
-                if tp is not None and callable(getattr(tp, "discover", None)):
-                    try:
-                        devices = tp.discover()
-                    except Exception:
-                        devices = []
-                    if devices:
-                        self.channel_edit.blockSignals(True)
-                        self.channel_edit.setText(devices[0].channel)
-                        self.channel_edit.blockSignals(False)
+        if new_tid != prev_tid:
+            restored = self._channel_by_transport.get(new_tid, "")
+            if not restored and new_tid == "j2534" and not self._j2534_autofill_attempted:
+                self._j2534_autofill_attempted = True
+                if self._transport_registry is not None:
+                    tp = self._transport_registry.get("j2534")
+                    if tp is not None and callable(getattr(tp, "discover", None)):
+                        try:
+                            devices = tp.discover()
+                        except Exception:
+                            devices = []
+                        if devices:
+                            restored = devices[0].channel
+                            self._channel_by_transport[new_tid] = restored
+            if restored or new_tid in ("j2534", "serial-kline"):
+                self.channel_edit.blockSignals(True)
+                self.channel_edit.setText(restored)
+                self.channel_edit.blockSignals(False)
+            self._active_transport_id = new_tid
 
     def _on_detect_channel_clicked(self) -> None:
         tid = str(self.transport_combo.currentData() or "").strip()
@@ -912,25 +928,19 @@ class FlashDialog(QDialog):
             self._append_log(f"Selected adapter: {dev.label} ({dev.channel})")
 
     def _refresh_kline_baud_controls(self, prov: FlashProvider | None) -> None:
-        rates_fn = getattr(prov, "supported_read_baudrates", None) if prov is not None else None
+        options_fn = getattr(prov, "read_baud_options", None) if prov is not None else None
         set_fn = getattr(prov, "set_read_baudrate", None) if prov is not None else None
-        if not (callable(rates_fn) and callable(set_fn)):
+        if not (callable(options_fn) and callable(set_fn)):
             self.kline_baud_label.setVisible(False)
             self.kline_baud_combo.setVisible(False)
             return
-        rates = tuple(int(r) for r in rates_fn())
-        current_baud = int(getattr(prov, "read_baudrate", rates[0] if rates else 10_400))
-        labels = {
-            10_400: "10 400 bps (default, safest)",
-            38_400: "38 400 bps (fast, ~4 min)",
-            57_600: "57 600 bps (faster, ~3 min)",
-            115_200: "115 200 bps (max, ~2 min)",
-        }
+        options = tuple((str(lbl), int(baud)) for lbl, baud in options_fn())
+        current_baud = int(getattr(prov, "read_baudrate", options[0][1] if options else 10_400))
         self.kline_baud_combo.blockSignals(True)
         self.kline_baud_combo.clear()
         sel_idx = 0
-        for idx, baud in enumerate(rates):
-            self.kline_baud_combo.addItem(labels.get(baud, f"{baud} bps"), baud)
+        for idx, (label, baud) in enumerate(options):
+            self.kline_baud_combo.addItem(label, baud)
             if baud == current_baud:
                 sel_idx = idx
         self.kline_baud_combo.setCurrentIndex(sel_idx)
@@ -956,12 +966,11 @@ class FlashDialog(QDialog):
             return
         short_name = {
             "hitachi.can_native": "Hitachi CAN",
-            "nissan.tcm_mpc555": "Nissan TCM (K-Line)",
             "nisprog.sh705x": "nisprog",
             "j2534.uds": "UDS CAN",
         }.get(prov.provider_id, prov.display_name)
         parts = [short_name]
-        if callable(getattr(prov, "supported_read_baudrates", None)):
+        if callable(getattr(prov, "read_baud_options", None)):
             baud = int(getattr(prov, "read_baudrate", 10_400))
             parts.append(f"{baud} bps")
         ch = self.channel_edit.text().strip()
@@ -1344,7 +1353,7 @@ class FlashDialog(QDialog):
     def _on_provider_changed(self) -> None:
         prov = self.selected_provider()
         self._refresh_transport_combo(prov)
-        self._update_channel_placeholder_and_autofill()
+        self._sync_channel_for_transport()
         self._refresh_kline_baud_controls(prov)
         self._refresh_bus_conflict_banner()
         self._refresh_connection_summary()
@@ -2272,8 +2281,10 @@ class FlashDialog(QDialog):
                 visible_extras = [
                     f"{k}={v}"
                     for k, v in (ident.extra or {}).items()
-                    if k in ("cal_id", "hw_id", "app_header", "cal_header", "boot_readable") and v
+                    if k in ("cal_id", "hw_id") and v
                 ]
+                if ident.extra and ident.extra.get("summary"):
+                    visible_extras.append(ident.extra["summary"])
                 ext_str = f" · {', '.join(visible_extras)}" if visible_extras else ""
                 self._append_log(
                     f"ECU identified: {ident.display_id} ({ident.mcu or '?'}{size_str}{v_str}){boot_str}{ext_str}"

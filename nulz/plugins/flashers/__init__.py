@@ -1,4 +1,4 @@
-"""Built-in ECU flasher plugins (Hitachi Native CAN, Nissan TCM K-Line, nisprog/npkern, and generic J2534/UDS)."""
+"""Built-in ECU flasher plugins (Hitachi Native CAN, nisprog/npkern, and generic J2534/UDS)."""
 
 from tools.can_dashboard.plugins.flashers.hitachi_can import (
     HITACHI_CAN_PLUGIN_ID,
@@ -24,23 +24,6 @@ from tools.can_dashboard.plugins.flashers.nisprog import (
     npkern_cks_add8,
     npkern_crc16_baad,
 )
-from tools.can_dashboard.plugins.flashers.nissan_tcm import (
-    MPC555_BAUD_IDS,
-    MPC555_BOOT_SIZE,
-    MPC555_ERASE_BLOCKS,
-    MPC555_ROM_SIZE,
-    NISSAN_TCM_PLUGIN_ID,
-    NISSAN_TCM_PROVIDER_ID,
-    BoschMpc555TcmSimulator,
-    NissanTcmFlashPlugin,
-    NissanTcmMpc555Client,
-    NissanTcmMpc555Config,
-    NissanTcmMpc555FlashProvider,
-    build_synthetic_mpc555_rom,
-    crc16_xmodem,
-    mpc555_app_sum16,
-    verify_mpc555_image_checksums,
-)
 from tools.can_dashboard.plugins.flashers.uds_flash import (
     UDS_FLASH_PLUGIN_ID,
     UDS_FLASH_PROVIDER_ID,
@@ -50,24 +33,13 @@ from tools.can_dashboard.plugins.flashers.uds_flash import (
 )
 
 __all__ = [
-    "BoschMpc555TcmSimulator",
     "HITACHI_CAN_PLUGIN_ID",
     "HITACHI_CAN_PROVIDER_ID",
     "HitachiCanFlashPlugin",
     "HitachiCanFlashProvider",
     "HitachiCanPluginConfig",
-    "MPC555_BAUD_IDS",
-    "MPC555_BOOT_SIZE",
-    "MPC555_ERASE_BLOCKS",
-    "MPC555_ROM_SIZE",
-    "NISSAN_TCM_PLUGIN_ID",
-    "NISSAN_TCM_PROVIDER_ID",
     "NISPROG_PLUGIN_ID",
     "NISPROG_PROVIDER_ID",
-    "NissanTcmFlashPlugin",
-    "NissanTcmMpc555Client",
-    "NissanTcmMpc555Config",
-    "NissanTcmMpc555FlashProvider",
     "NisprogConfig",
     "NisprogFlashPlugin",
     "NisprogFlashProvider",
@@ -82,10 +54,6 @@ __all__ = [
     "UdsFlashPlugin",
     "UdsFlashProvider",
     "boot_crc16_reflected",
-    "build_synthetic_mpc555_rom",
-    "crc16_xmodem",
-    "mpc555_app_sum16",
     "npkern_cks_add8",
     "npkern_crc16_baad",
-    "verify_mpc555_image_checksums",
 ]

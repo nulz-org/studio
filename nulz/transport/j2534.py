@@ -1106,6 +1106,7 @@ class J2534Connection(TransportConnection):
         payload = b"\x81\x10\xF1\x81" if request is None else bytes(request)
         tx = _make_passthru_msg(self._protocol_id, payload)
         rx = PASSTHRU_MSG()
+        rx.ProtocolID = int(self._protocol_id)
         self._check(
             "PassThruIoctl(FAST_INIT)",
             api.PassThruIoctl(
