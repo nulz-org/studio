@@ -1297,19 +1297,40 @@ class RomSupersession:
             raise ValueError("RomSupersession.target must be a non-empty string")
         norm_source = self.source.strip().upper()
         norm_target = self.target.strip().upper()
-        if norm_source == norm_target or _normalize_rom_id_token(norm_source) == _normalize_rom_id_token(norm_target):
+        norm_source_tok = _normalize_rom_id_token(norm_source)
+        norm_target_tok = _normalize_rom_id_token(norm_target)
+        if not norm_source_tok:
+            raise ValueError(
+                f"RomSupersession.source must contain alphanumeric characters, got {self.source!r}"
+            )
+        if not norm_target_tok:
+            raise ValueError(
+                f"RomSupersession.target must contain alphanumeric characters, got {self.target!r}"
+            )
+        if norm_source == norm_target or norm_source_tok == norm_target_tok:
             raise ValueError(
                 f"RomSupersession source and target cannot be identical ({norm_source!r})"
             )
         object.__setattr__(self, "source", norm_source)
         object.__setattr__(self, "target", norm_target)
 
-        norm_kind = str(self.kind or "factory-update").strip() or "factory-update"
-        object.__setattr__(self, "kind", norm_kind)
-        object.__setattr__(self, "mcu", str(self.mcu or "").strip())
-        object.__setattr__(self, "trim_scope", str(self.trim_scope or "").strip())
-        object.__setattr__(self, "tcm_pairing_note", str(self.tcm_pairing_note or "").strip())
-        object.__setattr__(self, "evidence", str(self.evidence or "").strip())
+        for str_attr, default_val in (
+            ("kind", "factory-update"),
+            ("mcu", ""),
+            ("trim_scope", ""),
+            ("tcm_pairing_note", ""),
+            ("evidence", ""),
+        ):
+            raw_str = getattr(self, str_attr)
+            if raw_str is None:
+                cleaned_str = default_val
+            elif isinstance(raw_str, str):
+                cleaned_str = raw_str.strip() or default_val
+            else:
+                raise ValueError(
+                    f"RomSupersession.{str_attr} must be a string, got {raw_str!r}"
+                )
+            object.__setattr__(self, str_attr, cleaned_str)
 
         for attr_name in ("flash_size", "splice_offset", "bootloader_hash_start", "bootloader_hash_end"):
             val = getattr(self, attr_name)
@@ -1326,6 +1347,11 @@ class RomSupersession:
             raise ValueError(
                 f"RomSupersession {norm_source}->{norm_target}: "
                 f"splice_offset ({self.splice_offset:#x}) exceeds flash_size ({self.flash_size:#x})"
+            )
+        if self.splice_offset > 0 and self.bootloader_hash_end > 0 and self.bootloader_hash_end > self.splice_offset:
+            raise ValueError(
+                f"RomSupersession {norm_source}->{norm_target}: "
+                f"bootloader_hash_end ({self.bootloader_hash_end:#x}) exceeds splice_offset ({self.splice_offset:#x})"
             )
 
         if not isinstance(self.requires_full_write, bool):
@@ -1344,6 +1370,11 @@ class RomSupersession:
                 raise ValueError(
                     f"RomSupersession.required_key32 value {key!r} out of 32-bit unsigned range"
                 )
+            if key in (0x00000000, 0xFFFFFFFF):
+                raise ValueError(
+                    f"RomSupersession {norm_source}->{norm_target}: "
+                    f"required_key32 sentinel value {key:#010x} is not allowed"
+                )
             if key not in seen_keys:
                 seen_keys.add(key)
                 norm_keys.append(key)
@@ -1360,6 +1391,11 @@ class RomSupersession:
             if _SHA256_HEX_RE.fullmatch(cleaned) is None:
                 raise ValueError(
                     f"RomSupersession {norm_source}->{norm_target}: invalid SHA-256 digest {digest!r}"
+                )
+            if cleaned in ("0" * 64, "f" * 64):
+                raise ValueError(
+                    f"RomSupersession {norm_source}->{norm_target}: "
+                    f"allowed_bootloader_sha256 sentinel digest {cleaned!r} is not allowed"
                 )
             if cleaned not in seen_hashes:
                 seen_hashes.add(cleaned)
@@ -1448,14 +1484,9 @@ def find_supersession(
     *,
     part_prefixes: Sequence[str] = (),
 ) -> RomSupersession | None:
-    """Resolve a declared ``RomSupersession`` matching ``source_rom_id -> target_rom_id``."""
+    """Resolve a unique declared ``RomSupersession`` matching ``source_rom_id -> target_rom_id``."""
     if not supersessions or not source_rom_id or not target_rom_id:
         return None
-    direct = supersessions.get(source_rom_id.strip().upper())
-    if direct is not None and rom_ids_compatible(
-        direct.target, target_rom_id, part_prefixes=part_prefixes
-    ):
-        return direct
     matches: list[RomSupersession] = []
     for entry in supersessions.values():
         if rom_ids_compatible(
@@ -1974,6 +2005,16 @@ def _parse_int_or_hex(raw: Any, field_name: str, *, default: int = 0) -> int:
     raise ValueError(f"{field_name} must be an integer, got {raw!r}")
 
 
+def _parse_optional_str_field(
+    raw: Any, field_name: str, *, default: str = ""
+) -> str:
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        raise ValueError(f"{field_name} must be a string or null, got {raw!r}")
+    return raw.strip() or default
+
+
 def _parse_supersession_dict(raw: Any, *, key_source: str | None = None) -> RomSupersession:
     if not isinstance(raw, dict):
         raise ValueError(f"supersession entry must be a JSON object, got {type(raw).__name__}")
@@ -1993,9 +2034,21 @@ def _parse_supersession_dict(raw: Any, *, key_source: str | None = None) -> RomS
     if not isinstance(target_val, str) or not target_val.strip():
         raise ValueError(f"supersession entry {source_val!r} missing non-empty 'target'")
 
-    kind_raw = raw.get("kind", "factory-update")
-    if not isinstance(kind_raw, str):
-        raise ValueError(f"supersession {source_val!r} 'kind' must be a string, got {kind_raw!r}")
+    kind_val = _parse_optional_str_field(
+        raw.get("kind"), f"supersession[{source_val}].kind", default="factory-update"
+    )
+    mcu_val = _parse_optional_str_field(
+        raw.get("mcu"), f"supersession[{source_val}].mcu", default=""
+    )
+    trim_scope_val = _parse_optional_str_field(
+        raw.get("trim_scope"), f"supersession[{source_val}].trim_scope", default=""
+    )
+    tcm_note_val = _parse_optional_str_field(
+        raw.get("tcm_pairing_note"), f"supersession[{source_val}].tcm_pairing_note", default=""
+    )
+    evidence_val = _parse_optional_str_field(
+        raw.get("evidence"), f"supersession[{source_val}].evidence", default=""
+    )
 
     req_keys_raw = raw.get("required_key32", ())
     if req_keys_raw is None:
@@ -2027,8 +2080,8 @@ def _parse_supersession_dict(raw: Any, *, key_source: str | None = None) -> RomS
     return RomSupersession(
         source=source_val,
         target=target_val,
-        kind=kind_raw,
-        mcu=str(raw.get("mcu", "")),
+        kind=kind_val,
+        mcu=mcu_val,
         flash_size=_parse_int_or_hex(raw.get("flash_size"), f"supersession[{source_val}].flash_size", default=0),
         splice_offset=_parse_int_or_hex(raw.get("splice_offset"), f"supersession[{source_val}].splice_offset", default=0),
         bootloader_hash_start=_parse_int_or_hex(
@@ -2044,9 +2097,9 @@ def _parse_supersession_dict(raw: Any, *, key_source: str | None = None) -> RomS
         required_key32=required_key32,
         allowed_bootloader_sha256=allowed_hashes,
         requires_full_write=req_full,
-        trim_scope=str(raw.get("trim_scope", "")),
-        tcm_pairing_note=str(raw.get("tcm_pairing_note", "")),
-        evidence=str(raw.get("evidence", "")),
+        trim_scope=trim_scope_val,
+        tcm_pairing_note=tcm_note_val,
+        evidence=evidence_val,
     )
 
 
@@ -2148,8 +2201,13 @@ def _resolve_inherited_tables(
     by_xmlid: dict[str, tuple[RomDefinition, str | None]] = {}
     for rom, inherits_from in raw_entries:
         key = rom.rom_id.xmlid.strip().upper()
-        if key not in by_xmlid:
-            by_xmlid[key] = (rom, inherits_from)
+        if not key:
+            raise ValueError("ROM definition entry has empty rom_id.xmlid")
+        if key in by_xmlid:
+            raise ValueError(
+                f"duplicate ROM xmlid {rom.rom_id.xmlid!r} in definition pack"
+            )
+        by_xmlid[key] = (rom, inherits_from)
 
     resolved: list[RomDefinition] = []
     for rom, inherits_from in raw_entries:
@@ -2279,7 +2337,7 @@ def load_json_definition_pack(path: Path | str) -> RomDefinitionPack:
             ]
             candidates = [
                 name
-                for name in members
+                for name in sorted(members)
                 if (norm := name.replace("\\", "/")) == DEFAULT_PACK_NAME
                 or norm.endswith(f"/{DEFAULT_PACK_NAME}")
             ]

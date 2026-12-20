@@ -106,7 +106,7 @@ def _sample_supersession_dict(
         "source": source,
         "target": target,
         "kind": "factory-update",
-        "mcu": "MCU-SH-SIM",
+        "mcu": "MCU-SIM",
         "flash_size": flash_size,
         "splice_offset": splice_offset,
         "bootloader_hash_start": bl_start,
@@ -156,7 +156,7 @@ class _SupersessionSimProvider(SimulatedFlashProvider):
             initial_rom,
             ecu_id=ecu_id,
             rom_id=rom_id,
-            mcu="MCU-SH-SIM",
+            mcu="MCU-SIM",
             block_size=block_size,
             chunk_size=0x1000,
             write_hardware_qualified=True,
@@ -662,6 +662,157 @@ class TableInheritanceAndSplitPackTests(unittest.TestCase):
             self.assertFalse(statuses_dis[1].loaded)
             self.assertIn("ECU_V2", pack_dis.supersessions)
 
+    def test_supersession_hardening_invariants_sentinels_ambiguity_and_duplicates(self) -> None:
+        # 1. Sentinel values rejected: empty normalized token, 0x0/0xFFFFFFFF key32, all-0/all-f SHA-256
+        with self.assertRaisesRegex(ValueError, "alphanumeric"):
+            RomSupersession(source="---", target="ECU_V3")
+        with self.assertRaisesRegex(ValueError, "alphanumeric"):
+            RomSupersession(source="ECU_V2", target="___")
+        for sentinel_key in (0x00000000, 0xFFFFFFFF):
+            with self.assertRaisesRegex(ValueError, "sentinel"):
+                RomSupersession(
+                    source="ECU_V2",
+                    target="ECU_V3",
+                    required_key32=(sentinel_key,),
+                )
+        for sentinel_sha in ("0" * 64, "f" * 64):
+            with self.assertRaisesRegex(ValueError, "sentinel"):
+                RomSupersession(
+                    source="ECU_V2",
+                    target="ECU_V3",
+                    flash_size=0x4000,
+                    splice_offset=0x1000,
+                    bootloader_hash_start=0x0000,
+                    bootloader_hash_end=0x1000,
+                    allowed_bootloader_sha256=(sentinel_sha,),
+                )
+
+        # 2. bootloader_hash_end > splice_offset rejected in RomSupersession
+        with self.assertRaisesRegex(ValueError, "exceeds splice_offset"):
+            RomSupersession(
+                source="ECU_V2",
+                target="ECU_V3",
+                flash_size=0x4000,
+                splice_offset=0x0800,
+                bootloader_hash_start=0x0000,
+                bootloader_hash_end=0x1000,
+                allowed_bootloader_sha256=("a" * 64,),
+            )
+
+        # 3. JSON null in optional string fields normalizes to "" (not "None"); non-strings rejected
+        sup_null_doc = _sample_supersession_dict("ECU_V2", "ECU_V3")
+        sup_null_doc["mcu"] = None
+        sup_null_doc["trim_scope"] = None
+        sup_null_doc["tcm_pairing_note"] = None
+        sup_null_doc["evidence"] = None
+        sup_null_doc["kind"] = None
+        pack_null = parse_definition_pack_document(
+            {"schema_version": 1, "supersessions": [sup_null_doc]}
+        )
+        parsed = pack_null.supersessions["ECU_V2"]
+        self.assertEqual(parsed.kind, "factory-update")
+        self.assertEqual(parsed.mcu, "")
+        self.assertEqual(parsed.trim_scope, "")
+        self.assertEqual(parsed.tcm_pairing_note, "")
+        self.assertEqual(parsed.evidence, "")
+
+        sup_bad_str = _sample_supersession_dict("ECU_V2", "ECU_V3")
+        sup_bad_str["trim_scope"] = 12345
+        with self.assertRaisesRegex(ValueError, "must be a string or null"):
+            parse_definition_pack_document(
+                {"schema_version": 1, "supersessions": [sup_bad_str]}
+            )
+
+        # 4. find_supersession rejects ambiguous part_prefixes match even when one matches directly
+        sup_short = RomSupersession(source="CAL01A", target="CAL02A")
+        sup_prefixed = RomSupersession(source="PARTCAL01A", target="CAL02A")
+        pack_ambig = RomDefinitionPack(
+            schema_version=1,
+            source_path=None,
+            roms=(),
+            supersessions={"CAL01A": sup_short, "PARTCAL01A": sup_prefixed},
+        )
+        self.assertIsNone(
+            pack_ambig.find_supersession("CAL01A", "CAL02A", part_prefixes=("PART",))
+        )
+
+        # 5. Duplicate normalized xmlid rejected in single pack / split dir
+        with self.assertRaisesRegex(ValueError, "duplicate ROM xmlid"):
+            parse_definition_pack_document(
+                {
+                    "schema_version": 1,
+                    "roms": [
+                        _rom_entry("CAL_DUP", tables=[_sample_table("t1", 0x200)]),
+                        _rom_entry("cal_dup", tables=[_sample_table("t2", 0x220)]),
+                    ],
+                }
+            )
+
+        # 6. DefinitionManager targeted conflict poisoning leaves unrelated sources intact
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            f0 = root / "s0.romdef.json"
+            f1 = root / "s1.romdef.json"
+            f2 = root / "s2.romdef.json"
+            f0.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "supersessions": [
+                            _sample_supersession_dict("ECU_A1", "ECU_A2", bl_sha256="a" * 64),
+                            _sample_supersession_dict("ECU_M1", "ECU_M2", bl_sha256="c" * 64),
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # f1 conflicts on ECU_A1 AND also mentions unrelated ECU_X1 -> ECU_X2
+            f1.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "supersessions": [
+                            _sample_supersession_dict("ECU_A1", "ECU_A2", bl_sha256="b" * 64),
+                            _sample_supersession_dict("ECU_X1", "ECU_X2", bl_sha256="d" * 64),
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            f2.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "supersessions": [
+                            _sample_supersession_dict("ECU_X1", "ECU_X2", bl_sha256="d" * 64),
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            mgr = DefinitionManager(
+                [
+                    DefinitionSourceEntry(str(f0), enabled=True),
+                    DefinitionSourceEntry(str(f1), enabled=True),
+                    DefinitionSourceEntry(str(f2), enabled=True),
+                ]
+            )
+            pack, statuses = mgr.load_all()
+            self.assertTrue(statuses[0].loaded)
+            self.assertFalse(statuses[1].loaded)
+            self.assertTrue(statuses[2].loaded)
+            self.assertNotIn("ECU_A1", pack.supersessions)
+            self.assertIn("ECU_M1", pack.supersessions)
+            self.assertIn("ECU_X1", pack.supersessions)
+
+        # 7. expected_confirmation_token rejects malformed supersession_pair
+        with self.assertRaises(ValueError):
+            expected_confirmation_token("ECU_V2", "a" * 64, supersession_pair="ECU_V2_NO_ARROW")
+        with self.assertRaises(ValueError):
+            expected_confirmation_token("ECU_V2", "a" * 64, supersession_pair=("ECU_V2", ""))
+        with self.assertRaises(ValueError):
+            expected_confirmation_token("ECU_V2", "a" * 64, supersession_pair=123)  # type: ignore[arg-type]
+
 
 class FlashSupersessionStateMachineTests(unittest.TestCase):
     """Tests for two-stage fail-closed ROM supersession in FlashStateMachine."""
@@ -678,7 +829,7 @@ class FlashSupersessionStateMachineTests(unittest.TestCase):
             source="ECU_V2",
             target="ECU_V3",
             kind="factory-update",
-            mcu="MCU-SH-SIM",
+            mcu="MCU-SIM",
             flash_size=len(self.v3_img),
             splice_offset=0x1000,
             bootloader_hash_start=0x0000,
@@ -1038,6 +1189,125 @@ class FlashSupersessionStateMachineTests(unittest.TestCase):
             self.assertEqual(sim.write_rom_calls, 0)
             self.assertEqual(sim.write_calls, 0)
             self.assertEqual(sim.rom_bytes, self.v2_img)
+
+    def test_stage_a_hardening_bootloader_protected_prefix_conflicting_key32_and_cs_fallback(self) -> None:
+        v3_sha = hashlib.sha256(self.v3_img).hexdigest()
+        sup_token = expected_confirmation_token(
+            "ECU_V2", v3_sha, supersession_pair=("ECU_V2", "ECU_V3")
+        )
+        with tempfile.TemporaryDirectory() as bdir:
+            pol = FlashPolicy(
+                read_only=False,
+                dry_run=False,
+                allow_declared_supersession=True,
+                require_readback_backup=True,
+                backup_dir=Path(bdir),
+            )
+
+            # 1. ECU in low-ROM bootloader mode rejected in Stage A
+            sim_boot = self._sim(ecu_id="ECU_V2", rom_id="ECU_V2")
+            sim_boot.corrupted = True
+            pf_boot = self.fsm.preflight_write(
+                sim_boot,
+                None,
+                self.v3_img,
+                rom_definition=self.v3_def,
+                policy=pol,
+                confirmed=True,
+                confirm_token=sup_token,
+                supersessions=self.supersessions,
+                write_mode="full",
+            )
+            self.assertFalse(pf_boot.passed)
+            self.assertIn(
+                "bootloader",
+                next(c for c in pf_boot.checks if c.code == "rom_supersession").detail.lower(),
+            )
+
+            # 2. splice_offset < provider protected_prefix_bytes rejected in Stage A
+            sim_prot = self._sim(
+                ecu_id="ECU_V2", rom_id="ECU_V2", protected_prefix_bytes=0x2000
+            )
+            pf_prot = self.fsm.preflight_write(
+                sim_prot,
+                None,
+                self.v3_img,
+                rom_definition=self.v3_def,
+                policy=pol,
+                confirmed=True,
+                confirm_token=sup_token,
+                supersessions=self.supersessions,
+                write_mode="full",
+            )
+            self.assertFalse(pf_prot.passed)
+            self.assertIn(
+                "protected_prefix_bytes",
+                next(c for c in pf_prot.checks if c.code == "rom_supersession").detail,
+            )
+
+            # 3. Conflicting key32 vs key32_5fe0 in ident.extra rejected fail-closed
+            sim_conflict = self._sim(ecu_id="ECU_V2", rom_id="ECU_V2")
+            orig_ident = sim_conflict.identify_ecu()
+            conflict_ident = FlashEcuIdentity(
+                ecu_id=orig_ident.ecu_id,
+                rom_id=orig_ident.rom_id,
+                mcu=orig_ident.mcu,
+                rom_size=orig_ident.rom_size,
+                protocol=orig_ident.protocol,
+                battery_voltage=orig_ident.battery_voltage,
+                extra={"key32": "0x11223344", "key32_5fe0": "0x55667788"},
+            )
+            pf_conflict = self.fsm.preflight_write(
+                sim_conflict,
+                None,
+                self.v3_img,
+                rom_definition=self.v3_def,
+                policy=pol,
+                confirmed=True,
+                confirm_token=sup_token,
+                ecu_identity=conflict_ident,
+                supersessions=self.supersessions,
+                write_mode="full",
+            )
+            self.assertFalse(pf_conflict.passed)
+            self.assertIn(
+                "conflicting ECU key32",
+                next(c for c in pf_conflict.checks if c.code == "rom_supersession").detail,
+            )
+
+            # 4. Stage A checksum fallback to definition.checksum_layout when registry is empty
+            empty_fsm = FlashStateMachine(checksum_registry=ChecksumRegistry())
+            sim_ok = self._sim(ecu_id="ECU_V2", rom_id="ECU_V2")
+            pf_fallback = empty_fsm.preflight_write(
+                sim_ok,
+                None,
+                self.v3_img,
+                rom_definition=self.v3_def,
+                policy=pol,
+                confirmed=True,
+                confirm_token=sup_token,
+                supersessions=self.supersessions,
+                write_mode="full",
+            )
+            self.assertTrue(pf_fallback.passed, pf_fallback.blocking_failures)
+            self.assertTrue(
+                next(c for c in pf_fallback.checks if c.code == "checksum_valid").passed
+            )
+
+            # 5. Live write outcome returns spliced rom_bytes
+            out = empty_fsm.write_rom(
+                sim_ok,
+                None,
+                self.v3_img,
+                rom_definition=self.v3_def,
+                policy=pol,
+                confirmed=True,
+                confirm_token=sup_token,
+                mode="full",
+                supersessions=self.supersessions,
+            )
+            self.assertTrue(out.ok, out.error)
+            self.assertEqual(out.rom_bytes, self.v2_img[:0x1000] + self.v3_img[0x1000:])
 
 
 if __name__ == "__main__":

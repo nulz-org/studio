@@ -49,6 +49,7 @@ from nulz.flashing import (
     FlashWriteMode,
     compare_rom_images,
     crc16_ccitt_reflected,
+    expected_confirmation_token,
     is_point_of_no_return_state,
     provider_capabilities,
     save_atomic_backup,
@@ -491,8 +492,10 @@ class FlashDialog(QDialog):
         self._supersessions: dict[str, RomSupersession] = (
             dict(supersessions) if supersessions else {}
         )
+        self._detected_supersession: RomSupersession | None = None
         self._active_supersession: RomSupersession | None = None
         self._supersession_detail: str = ""
+        self._last_rom_id_mismatch: bool = False
         self._active_rom_session: RomSession | None = active_rom_session
         self._on_active_rom_changed = on_active_rom_changed
         self._live_bus_conflict_provider = live_bus_conflict_provider
@@ -1185,18 +1188,33 @@ class FlashDialog(QDialog):
             return False, self._last_checksum_text, ""
         prov = self.selected_provider()
         prov_recalc = getattr(prov, "recalculate_image_checksums", None) if prov is not None else None
+        sup_splice = (
+            self._active_supersession.splice_offset
+            if (
+                self._active_supersession is not None
+                and self.allow_supersession_checkbox.isChecked()
+                and 0 < self._active_supersession.splice_offset <= len(self._target_image)
+            )
+            else 0
+        )
+        orig_prefix = self._target_image[:sup_splice] if sup_splice > 0 else b""
+        eff_def = (
+            _definition_without_stock_prefix(self._rom_definition)
+            if (sup_splice > 0 and self._rom_definition is not None)
+            else self._rom_definition
+        )
         try:
             cs_provider = (
                 resolve_checksum_provider(
-                    self._rom_definition, registry=self._checksum_registry
+                    eff_def, registry=self._checksum_registry
                 )
-                if self._rom_definition is not None
+                if eff_def is not None
                 else None
             )
-            if cs_provider is not None and self._rom_definition is not None:
+            if cs_provider is not None and eff_def is not None:
                 updated = recalculate_rom_definition_checksums(
                     self._target_image,
-                    self._rom_definition,
+                    eff_def,
                     registry=self._checksum_registry,
                 )
                 if callable(prov_recalc):
@@ -1204,20 +1222,20 @@ class FlashDialog(QDialog):
                         updated = bytes(prov_recalc(updated))
                         updated = recalculate_rom_definition_checksums(
                             updated,
-                            self._rom_definition,
+                            eff_def,
                             registry=self._checksum_registry,
                         )
                     except Exception:
                         pass
-            elif self._rom_definition is not None and self._rom_definition.checksum_layout is not None:
+            elif eff_def is not None and eff_def.checksum_layout is not None:
                 updated = recalc_rom_checksums(
-                    self._target_image, self._rom_definition.checksum_layout
+                    self._target_image, eff_def.checksum_layout
                 )
                 if callable(prov_recalc):
                     try:
                         updated = bytes(prov_recalc(updated))
                         updated = recalc_rom_checksums(
-                            updated, self._rom_definition.checksum_layout
+                            updated, eff_def.checksum_layout
                         )
                     except Exception:
                         pass
@@ -1228,6 +1246,8 @@ class FlashDialog(QDialog):
         except Exception as exc:
             self._append_log(f"Checksum recalculation failed: {exc}")
             return False, f"Error: {exc}", ""
+        if sup_splice > 0:
+            updated = orig_prefix + bytes(updated)[sup_splice:]
         self._target_image = bytes(updated)
         sha8 = hashlib.sha256(self._target_image).hexdigest()[:8].upper()
         self._refresh_target_display()
@@ -1250,6 +1270,8 @@ class FlashDialog(QDialog):
         self._last_size_ok = True
         self._last_size_blocker = ""
         self._last_rom_id_warning = ""
+        self._last_rom_id_mismatch = False
+        self._detected_supersession = None
         self._active_supersession = None
         self._supersession_detail = ""
         self._last_checksum_valid = True
@@ -1287,11 +1309,13 @@ class FlashDialog(QDialog):
             )
 
         # 2. ROM ID comparison & declared supersession detection
+        allow_sup_checked = bool(self.allow_supersession_checkbox.isChecked())
         if self._rom_definition is not None and ident is not None and not ident.in_bootloader:
             xmlid = self._rom_definition.rom_id.xmlid
             ecu_tag = ident.rom_id or ident.ecu_id
             part_prefixes = caps.ecu_part_prefixes if caps is not None else ()
             if ecu_tag and not _ids_compatible(ecu_tag, xmlid, part_prefixes=part_prefixes):
+                self._last_rom_id_mismatch = True
                 matched_sup = find_supersession(
                     self._supersessions,
                     ecu_tag,
@@ -1305,12 +1329,13 @@ class FlashDialog(QDialog):
                         self._rom_definition.rom_id.ecu_id,
                         part_prefixes=part_prefixes,
                     )
-                self._active_supersession = matched_sup
+                self._detected_supersession = matched_sup
                 if matched_sup is not None:
                     self._supersession_detail = _format_supersession_detail(matched_sup)
                     self.supersession_detail_label.setText(self._supersession_detail)
                     self.supersession_detail_label.setVisible(True)
-                    if self.allow_supersession_checkbox.isChecked():
+                    if allow_sup_checked:
+                        self._active_supersession = matched_sup
                         self._last_rom_id_warning = self._supersession_detail
                     else:
                         self._last_rom_id_warning = (
@@ -1339,16 +1364,17 @@ class FlashDialog(QDialog):
             self.supersession_detail_label.setVisible(False)
 
         # 3. Checksums (hard constraint; ignores immutable low-ROM < protected_prefix_bytes)
+        sup_active = allow_sup_checked and (self._active_supersession is not None)
         prot_end = max(
             0,
             int(caps.protected_prefix_bytes) if caps is not None else 0,
             int(self._active_supersession.splice_offset)
-            if self._active_supersession is not None
+            if (sup_active and self._active_supersession is not None)
             else 0,
         )
         cs_def = (
             _definition_without_stock_prefix(self._rom_definition)
-            if (self._active_supersession is not None and self._rom_definition is not None)
+            if (sup_active and self._rom_definition is not None)
             else self._rom_definition
         )
         cs_report: ChecksumReport | None = None
@@ -1674,6 +1700,9 @@ class FlashDialog(QDialog):
         self._target_label = label or f"ROM ({_format_size(len(self._target_image))})"
         self._target_dirty = bool(dirty)
         self._target_mirror_mismatches = int(mirror_mismatches)
+        self.allow_supersession_checkbox.blockSignals(True)
+        self.allow_supersession_checkbox.setChecked(False)
+        self.allow_supersession_checkbox.blockSignals(False)
         self._refresh_target_display()
         self._run_local_image_audit()
         self._sync_controls()
@@ -1724,10 +1753,28 @@ class FlashDialog(QDialog):
     def _on_supersession_toggled(self, _checked: bool) -> None:
         self._run_local_image_audit()
 
-    def current_policy(self, *, dry_run: bool = False) -> FlashPolicy:
+    def current_policy(
+        self, *, dry_run: bool = False, operation: FlashOperation = "write"
+    ) -> FlashPolicy:
         prov = self.selected_provider()
         caps = provider_capabilities(prov) if prov is not None else None
+        if operation == "recovery":
+            return FlashPolicy(
+                read_only=False,
+                dry_run=bool(dry_run),
+                allow_unqualified_write=False,
+                allow_declared_supersession=False,
+                require_checksum=True,
+                require_rom_id_match=False,
+                require_size_match=True,
+                require_readback_backup=False,
+                verify_after_write=not bool(caps and caps.self_verifying_write),
+                require_confirmation_token=False,
+                min_battery_voltage=_VBAT_HARD_FLOOR_V,
+                backup_dir=None,
+            )
         allow_sup = bool(self.allow_supersession_checkbox.isChecked())
+        require_id = bool(allow_sup or self._rom_definition is not None)
         backup_dir: Path | None = None
         if allow_sup:
             rom_dir = self._get_dir("rom") if self._get_dir is not None else ""
@@ -1738,11 +1785,11 @@ class FlashDialog(QDialog):
             allow_unqualified_write=False,
             allow_declared_supersession=allow_sup,
             require_checksum=True,
-            require_rom_id_match=allow_sup,
+            require_rom_id_match=require_id,
             require_size_match=True,
             require_readback_backup=allow_sup,
             verify_after_write=not bool(caps and caps.self_verifying_write),
-            require_confirmation_token=False,
+            require_confirmation_token=allow_sup,
             min_battery_voltage=_VBAT_HARD_FLOOR_V,
             backup_dir=backup_dir,
         )
@@ -2160,9 +2207,16 @@ class FlashDialog(QDialog):
             if outcome.operation in ("write", "recovery"):
                 written_img = self._active_write_image
                 self._active_write_image = None
-                if outcome.ok and written_img is not None:
-                    self._reference_image = written_img
-                    self._ecu_baseline_bytes = written_img
+                if outcome.ok:
+                    if outcome.rom_bytes is not None:
+                        self._reference_image = outcome.rom_bytes
+                        self._ecu_baseline_bytes = outcome.rom_bytes
+                    elif outcome.preflight is not None and outcome.preflight.supersession is not None:
+                        self._reference_image = None
+                        self._ecu_baseline_bytes = None
+                    elif written_img is not None:
+                        self._reference_image = written_img
+                        self._ecu_baseline_bytes = written_img
             if outcome.ok:
                 dashboard_log.logger().info(
                     "flasher %s complete (state=%s)",
@@ -2263,6 +2317,31 @@ class FlashDialog(QDialog):
             blockers.append(
                 f"{self._last_checksum_text}. Recalculate checksums before flashing."
             )
+        allow_sup_checked = bool(self.allow_supersession_checkbox.isChecked())
+        if operation == "write":
+            if allow_sup_checked:
+                if ident is None:
+                    blockers.append(
+                        "Run 'Identify ECU' before approving a declared ROM supersession."
+                    )
+                elif ident.in_bootloader:
+                    blockers.append(
+                        "ECU is in low-ROM bootloader mode; ROM supersession requires normal ECU identity."
+                    )
+                elif self._active_supersession is None:
+                    blockers.append(
+                        "No declared ROM supersession matches the identified ECU and target image."
+                    )
+            elif self._last_rom_id_mismatch:
+                if self._detected_supersession is not None:
+                    blockers.append(
+                        f"ECU ROM ID does not match target image. Enable 'Allow declared ROM supersession' "
+                        f"to authorize {self._detected_supersession.source} -> {self._detected_supersession.target}."
+                    )
+                else:
+                    blockers.append(
+                        f"ECU ROM ID does not match target image ({self._last_rom_id_warning})."
+                    )
         if self._last_rom_id_warning and operation == "write":
             warnings.append(self._last_rom_id_warning)
         if self._last_voltage is not None and self._last_voltage < _VBAT_WARN_THRESHOLD_V:
@@ -2528,7 +2607,33 @@ class FlashDialog(QDialog):
             return False
         payload = self._target_image
         defn = self._rom_definition
-        eff_policy = policy if policy is not None else self.current_policy()
+        eff_policy = policy if policy is not None else self.current_policy(operation="write")
+        confirm_token = ""
+        if eff_policy.allow_declared_supersession and eff_policy.require_confirmation_token and not eff_policy.dry_run:
+            if self._last_identity is None:
+                msg = "WRITE blocked: run 'Identify ECU' before starting a declared ROM supersession."
+                self._last_start_error = msg
+                self._append_log(msg)
+                return False
+            if self._last_identity.in_bootloader:
+                msg = "WRITE blocked: ECU is in low-ROM bootloader mode; ROM supersession requires normal ECU identity."
+                self._last_start_error = msg
+                self._append_log(msg)
+                return False
+            if self._active_supersession is None:
+                msg = "WRITE blocked: no declared ROM supersession matches the identified ECU and target image."
+                self._last_start_error = msg
+                self._append_log(msg)
+                return False
+            confirm_token = expected_confirmation_token(
+                self._last_identity.display_id,
+                hashlib.sha256(payload).hexdigest(),
+                operation="write",
+                supersession_pair=(
+                    self._active_supersession.source,
+                    self._active_supersession.target,
+                ),
+            )
         self._active_write_image = None if eff_policy.dry_run else payload
         cs_verifier = self._checksum_verifier
         sup_map = self._supersessions or None
@@ -2553,7 +2658,7 @@ class FlashDialog(QDialog):
                     rom_definition=defn,
                     policy=eff_policy,
                     confirmed=True,
-                    confirm_token="",
+                    confirm_token=confirm_token,
                     mode=mode,
                     checksum_verifier=cs_verifier,
                     ecu_identity=None,
@@ -2629,7 +2734,7 @@ class FlashDialog(QDialog):
             self._append_log(msg)
             return False
 
-        eff_policy = policy if policy is not None else self.current_policy()
+        eff_policy = policy if policy is not None else self.current_policy(operation="recovery")
         self._active_write_image = None if eff_policy.dry_run else payload
         cs_verifier = self._checksum_verifier
         tid, channel = self._snapshot_transport_selection()

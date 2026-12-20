@@ -330,40 +330,60 @@ class DefinitionManager:
                     fmt_ids.append(provider.format_id)
 
                 if source_supersessions:
+                    existing_by_src_tok: dict[str, tuple[str, RomSupersession]] = {
+                        _normalize_rom_id_token(k): (k, v)
+                        for k, v in merged_supersessions.items()
+                    }
+                    existing_by_dst_tok: dict[str, list[str]] = {}
+                    for k, v in merged_supersessions.items():
+                        existing_by_dst_tok.setdefault(
+                            _normalize_rom_id_token(v.target), []
+                        ).append(k)
+
+                    conflict_reasons: list[str] = []
+                    conflict_tokens: set[str] = set()
                     for sup_entry in source_supersessions.values():
-                        tok = _normalize_rom_id_token(sup_entry.source)
-                        if tok in poisoned_sup_tokens:
-                            raise ValueError(
-                                f"conflicting supersession for source {sup_entry.source!r} across enabled sources"
+                        src_tok = _normalize_rom_id_token(sup_entry.source)
+                        dst_tok = _normalize_rom_id_token(sup_entry.target)
+                        if src_tok in poisoned_sup_tokens:
+                            conflict_tokens.add(src_tok)
+                            conflict_reasons.append(
+                                f"conflicting supersession for previously disputed source {sup_entry.source!r}"
                             )
-                    try:
-                        candidate_sup = merge_supersessions(
-                            merged_supersessions, source_supersessions
-                        )
-                    except ValueError:
-                        # Fail-closed: remove any disputed or chained source entries from the active pack.
-                        src_tokens = {
-                            _normalize_rom_id_token(e.source)
-                            for e in source_supersessions.values()
-                        }
-                        dst_tokens = {
-                            _normalize_rom_id_token(e.target)
-                            for e in source_supersessions.values()
-                        }
-                        for existing_key in list(merged_supersessions.keys()):
-                            existing_entry = merged_supersessions[existing_key]
-                            ex_src_tok = _normalize_rom_id_token(existing_entry.source)
-                            ex_dst_tok = _normalize_rom_id_token(existing_entry.target)
-                            if (
-                                ex_src_tok in src_tokens
-                                or ex_src_tok in dst_tokens
-                                or ex_dst_tok in src_tokens
-                            ):
-                                merged_supersessions.pop(existing_key, None)
-                                poisoned_sup_tokens.add(ex_src_tok)
-                        poisoned_sup_tokens.update(src_tokens)
-                        raise
-                    merged_supersessions = candidate_sup
+                        if src_tok in existing_by_src_tok:
+                            ex_k, ex_v = existing_by_src_tok[src_tok]
+                            if ex_v != sup_entry:
+                                conflict_tokens.add(src_tok)
+                                merged_supersessions.pop(ex_k, None)
+                                conflict_reasons.append(
+                                    f"conflicting duplicate supersession for source {sup_entry.source!r}: "
+                                    f"{ex_v.source}->{ex_v.target} vs {sup_entry.source}->{sup_entry.target}"
+                                )
+                        if dst_tok in existing_by_src_tok:
+                            ex_k, ex_v = existing_by_src_tok[dst_tok]
+                            conflict_tokens.add(src_tok)
+                            conflict_tokens.add(dst_tok)
+                            merged_supersessions.pop(ex_k, None)
+                            conflict_reasons.append(
+                                f"multi-hop supersession chain is not allowed: "
+                                f"{sup_entry.source} -> {sup_entry.target} -> {ex_v.target}"
+                            )
+                        if src_tok in existing_by_dst_tok:
+                            for ex_k in existing_by_dst_tok[src_tok]:
+                                ex_v = merged_supersessions.pop(ex_k, None)
+                                conflict_tokens.add(src_tok)
+                                conflict_tokens.add(_normalize_rom_id_token(ex_k))
+                                if ex_v is not None:
+                                    conflict_reasons.append(
+                                        f"multi-hop supersession chain is not allowed: "
+                                        f"{ex_v.source} -> {ex_v.target} -> {sup_entry.target}"
+                                    )
+                    if conflict_tokens:
+                        poisoned_sup_tokens.update(conflict_tokens)
+                        raise ValueError("; ".join(conflict_reasons))
+                    merged_supersessions = merge_supersessions(
+                        merged_supersessions, source_supersessions
+                    )
 
                 if first_loaded_path is None:
                     first_loaded_path = src

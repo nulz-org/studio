@@ -57,7 +57,7 @@ class _SimSupProvider(SimulatedFlashProvider):
             display_name="Simulated Supersession Flasher",
             ecu_id=ecu_id,
             rom_id=rom_id,
-            mcu="MCU-SH-SIM",
+            mcu="MCU-SIM",
             block_size=0x1000,
             chunk_size=0x1000,
             write_hardware_qualified=True,
@@ -148,7 +148,7 @@ def test_flash_dialog_supersession_toggle_confirm_and_write(tmp_path: Path) -> N
         source="ECU_V2",
         target="ECU_V3",
         kind="factory-update",
-        mcu="MCU-SH-SIM",
+        mcu="MCU-SIM",
         flash_size=len(v3_img),
         splice_offset=0x1000,
         bootloader_hash_start=0x0000,
@@ -174,11 +174,23 @@ def test_flash_dialog_supersession_toggle_confirm_and_write(tmp_path: Path) -> N
         get_dir=lambda _k: str(tmp_path),
     )
     try:
-        # Unchecked by default (fail-closed)
+        # 1. Unchecked by default (fail-closed)
         assert not dlg.allow_supersession_checkbox.isChecked()
-        assert not dlg.current_policy().allow_declared_supersession
+        pol_default = dlg.current_policy()
+        assert pol_default.allow_declared_supersession is False
+        assert pol_default.require_rom_id_match is True
 
-        # Probe ECU identity -> supersession detail shown
+        # 2. Blind supersession approval without Identify ECU is blocked in confirm dialog and start_write
+        dlg.allow_supersession_checkbox.setChecked(True)
+        blind_confirm = dlg.build_confirm_dialog("write")
+        assert not blind_confirm.confirm_btn.isEnabled()
+        assert "Identify ECU" in blind_confirm.blockers_label.text()
+        blind_confirm.deleteLater()
+        assert dlg.start_write(mode="full") is False
+        assert sim.write_calls == 0
+
+        # 3. Uncheck checkbox, identify ECU -> mismatch is BLOCKED when checkbox is unchecked (no bypass!)
+        dlg.allow_supersession_checkbox.setChecked(False)
         assert dlg.start_identify() is True
         ident = dlg.wait_for_operation()
         assert ident is not None
@@ -186,13 +198,48 @@ def test_flash_dialog_supersession_toggle_confirm_and_write(tmp_path: Path) -> N
         assert "ECU_V2 -> ECU_V3" in dlg.supersession_detail_label.text()
         assert "Sedan 5AT" in dlg.supersession_detail_label.text()
 
-        # Enable supersession checkbox -> policy enforces full write + backup + ROM ID match
+        unchecked_confirm = dlg.build_confirm_dialog("write")
+        assert not unchecked_confirm.confirm_btn.isEnabled()
+        assert "Allow declared ROM supersession" in unchecked_confirm.blockers_label.text()
+        unchecked_confirm.deleteLater()
+        unchecked_out = dlg.run_write(mode="full")
+        assert not unchecked_out.ok
+        assert sim.write_calls == 0
+
+        # 4. Enable supersession checkbox -> policy enforces full write + backup + ROM ID match + token
         dlg.allow_supersession_checkbox.setChecked(True)
         pol = dlg.current_policy()
         assert pol.allow_declared_supersession is True
         assert pol.require_rom_id_match is True
         assert pol.require_readback_backup is True
+        assert pol.require_confirmation_token is True
         assert pol.backup_dir == tmp_path
+
+        # 5. Recovery policy ignores supersession checkbox completely
+        rec_pol = dlg.current_policy(operation="recovery")
+        assert rec_pol.allow_declared_supersession is False
+        assert rec_pol.require_rom_id_match is False
+        assert rec_pol.require_readback_backup is False
+        assert rec_pol.require_confirmation_token is False
+        rec_confirm = dlg.build_confirm_dialog("recovery")
+        assert rec_confirm.confirm_btn.isEnabled()
+        rec_confirm.deleteLater()
+
+        # 6. Pre-spliced offline image with stale checksum recalculates cleanly preserving [0..splice)
+        pre_spliced_bad = bytearray(v2_img[:0x1000] + v3_img[0x1000:])
+        pre_spliced_bad[0x2000] ^= 0x5A
+        dlg.set_target_image(bytes(pre_spliced_bad), rom_definition=v3_def, label="pre_spliced.bin")
+        # set_target_image resets supersession checkbox to False
+        assert not dlg.allow_supersession_checkbox.isChecked()
+        dlg.allow_supersession_checkbox.setChecked(True)
+        ok_cs, _cs_txt, _sha8 = dlg.recalculate_target_checksums()
+        assert ok_cs is True
+        assert dlg._target_image[:0x1000] == v2_img[:0x1000]
+
+        # Restore unspliced V3 image & re-enable checkbox
+        dlg.set_target_image(v3_img, rom_definition=v3_def, label="ECU_V3.bin")
+        assert not dlg.allow_supersession_checkbox.isChecked()
+        dlg.allow_supersession_checkbox.setChecked(True)
 
         confirm = dlg.build_confirm_dialog("write")
         assert confirm.confirm_btn.isEnabled()
@@ -203,10 +250,40 @@ def test_flash_dialog_supersession_toggle_confirm_and_write(tmp_path: Path) -> N
         assert "ECU_V2 -> ECU_V3" in confirm.supersession_label.text()
         confirm.deleteLater()
 
-        # End-to-end simulated V2 -> V3 full write with in-memory prefix splice
+        # 7. ECU swap between Identify and Write is blocked by confirmation token binding!
+        alt_sup = RomSupersession(
+            source="ECU_V2B",
+            target="ECU_V3",
+            kind="factory-update",
+            mcu="MCU-SIM",
+            flash_size=len(v3_img),
+            splice_offset=0x1000,
+            bootloader_hash_start=0x0000,
+            bootloader_hash_end=0x1000,
+            required_key32=(0x11223344,),
+            allowed_bootloader_sha256=(bl_sha,),
+            requires_full_write=True,
+        )
+        dlg._supersessions[alt_sup.source] = alt_sup
+        sim.ecu_id = "ECU_V2B"
+        sim.rom_id = "ECU_V2B"
+        swap_out = dlg.run_write(mode="full")
+        assert not swap_out.ok
+        assert "operator_confirmation" in swap_out.error
+        assert sim.write_calls == 0
+
+        # Restore identified ECU_V2, re-identify it, and run end-to-end V2 -> V3 full write
+        sim.ecu_id = "ECU_V2"
+        sim.rom_id = "ECU_V2"
+        assert dlg.start_identify() is True
+        assert dlg.wait_for_operation() is not None
         outcome = dlg.run_write(mode="full")
         assert outcome.ok, outcome.error
-        assert sim.rom_bytes == v2_img[:0x1000] + v3_img[0x1000:]
+        expected_spliced = v2_img[:0x1000] + v3_img[0x1000:]
+        assert sim.rom_bytes == expected_spliced
+        # Post-splice ECU baseline reflects actually written spliced bytes (not unspliced V3)
+        assert dlg._ecu_baseline_bytes == expected_spliced
+        assert dlg._reference_image == expected_spliced
         assert outcome.backup_path is not None and outcome.backup_path.is_file()
         assert "Supersession [OK]" in dlg.log_box.toPlainText()
     finally:

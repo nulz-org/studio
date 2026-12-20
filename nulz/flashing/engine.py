@@ -580,6 +580,7 @@ def _definition_without_stock_prefix(definition: RomDefinition) -> RomDefinition
 def _parse_identity_key32(ident: FlashEcuIdentity | None) -> tuple[int | None, str]:
     if ident is None or not ident.extra:
         return None, ""
+    parsed: list[tuple[str, int]] = []
     for key_name in ("key32", "key32_5fe0"):
         raw = ident.extra.get(key_name)
         if raw is None or not str(raw).strip():
@@ -590,8 +591,17 @@ def _parse_identity_key32(ident: FlashEcuIdentity | None) -> tuple[int | None, s
             return None, f"invalid {key_name} value {raw!r}: {exc}"
         if not (0 <= val <= 0xFFFFFFFF):
             return None, f"{key_name} value {raw!r} out of 32-bit unsigned range"
-        return val, ""
-    return None, ""
+        parsed.append((key_name, val))
+    if not parsed:
+        return None, ""
+    first_name, first_val = parsed[0]
+    for other_name, other_val in parsed[1:]:
+        if other_val != first_val:
+            return (
+                None,
+                f"conflicting ECU key32 metadata: {first_name}=0x{first_val:08X} != {other_name}=0x{other_val:08X}",
+            )
+    return first_val, ""
 
 
 def _resolve_supersession_for_target(
@@ -737,7 +747,7 @@ def _verify_writable_image_checksums(
         reg = checksum_registry or default_checksum_registry()
         try:
             report = verify_rom_definition_checksums(image, eff_def, registry=reg)
-            if report is None and ignore_stock_prefix and eff_def.checksum_layout is not None:
+            if report is None and eff_def.checksum_layout is not None:
                 report = verify_checksums(image, eff_def.checksum_layout)
         except Exception as exc:
             return False, None, f"Checksum verification failed: {exc}"
@@ -1297,6 +1307,10 @@ class FlashStateMachine:
                     )
                 else:
                     sup_issues: list[str] = []
+                    if ident is not None and ident.in_bootloader:
+                        sup_issues.append(
+                            "ECU is in low-ROM bootloader mode; ROM supersession requires normal application identity"
+                        )
                     if matched_sup.flash_size <= 0:
                         sup_issues.append("supersession entry must declare positive flash_size")
                     elif len(img) != matched_sup.flash_size:
@@ -1332,6 +1346,20 @@ class FlashStateMachine:
                     ):
                         sup_issues.append(
                             f"supersession entry requires valid positive splice_offset (got 0x{matched_sup.splice_offset:X})"
+                        )
+                    if (
+                        matched_sup.splice_offset > 0
+                        and matched_sup.bootloader_hash_end > matched_sup.splice_offset
+                    ):
+                        sup_issues.append(
+                            f"bootloader_hash_end (0x{matched_sup.bootloader_hash_end:X}) exceeds splice_offset (0x{matched_sup.splice_offset:X})"
+                        )
+                    if (
+                        caps.protected_prefix_bytes > 0
+                        and matched_sup.splice_offset < caps.protected_prefix_bytes
+                    ):
+                        sup_issues.append(
+                            f"supersession splice_offset (0x{matched_sup.splice_offset:X}) is smaller than provider protected_prefix_bytes (0x{caps.protected_prefix_bytes:X})"
                         )
                     if matched_sup.requires_full_write and write_mode != "full":
                         sup_issues.append(
@@ -1490,6 +1518,8 @@ class FlashStateMachine:
                 reg = self._checksum_registry or default_checksum_registry()
                 try:
                     report = verify_rom_definition_checksums(img, eff_cs_def, registry=reg)
+                    if report is None and eff_cs_def.checksum_layout is not None:
+                        report = verify_checksums(img, eff_cs_def.checksum_layout)
                 except Exception as exc:
                     checks.append(
                         FlashPreflightCheck(
@@ -2124,6 +2154,7 @@ class FlashStateMachine:
         self._cancel_event.clear()
         eff_policy = policy if policy is not None else FlashPolicy()
         img_sha = ""
+        effective_sha = ""
         backup_path: Path | None = None
         compare_report: FlashCompareReport | None = None
         preflight: FlashPreflightReport | None = None
@@ -2134,6 +2165,7 @@ class FlashStateMachine:
                 raise ValueError(f"invalid flash write mode {mode!r}; expected 'block' or 'full'")
             img = bytes(image)
             img_sha = _sha256_hex(img) if img else ""
+            effective_sha = img_sha
             caps = provider_capabilities(provider)
             self._set_state("preflight", on_progress=on_progress, message="Running preflight gates...")
             self._check_cancelled()
@@ -2635,6 +2667,7 @@ class FlashStateMachine:
                 dry_run=False,
                 bytes_transferred=res.bytes_transferred or len(effective_img),
                 sha256=effective_sha,
+                rom_bytes=effective_img if active_supersession is not None else None,
                 backup_path=backup_path,
                 compare_report=compare_report,
                 preflight=preflight,
@@ -2648,7 +2681,7 @@ class FlashStateMachine:
                 operation="write",
                 state="aborted",
                 dry_run=eff_policy.dry_run,
-                sha256=img_sha,
+                sha256=effective_sha or img_sha,
                 backup_path=backup_path,
                 compare_report=compare_report,
                 preflight=preflight,
@@ -2663,7 +2696,7 @@ class FlashStateMachine:
                 operation="write",
                 state="error",
                 dry_run=eff_policy.dry_run,
-                sha256=img_sha,
+                sha256=effective_sha or img_sha,
                 backup_path=backup_path,
                 compare_report=compare_report,
                 preflight=preflight,

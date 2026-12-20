@@ -224,13 +224,24 @@ def expected_confirmation_token(
         if isinstance(supersession_pair, RomSupersession):
             raw_src, raw_dst = supersession_pair.source, supersession_pair.target
         elif isinstance(supersession_pair, tuple) and len(supersession_pair) == 2:
+            if not isinstance(supersession_pair[0], str) or not isinstance(supersession_pair[1], str):
+                raise ValueError(
+                    f"supersession_pair tuple elements must be strings, got {supersession_pair!r}"
+                )
             raw_src, raw_dst = supersession_pair[0], supersession_pair[1]
         elif isinstance(supersession_pair, str) and "->" in supersession_pair:
             raw_src, raw_dst = supersession_pair.split("->", 1)
         else:
-            raw_src, raw_dst = str(supersession_pair), ""
-        src_clean = _TOKEN_ID_RE.sub("", (raw_src or "").strip().upper())[:16] or "ECU"
-        dst_clean = _TOKEN_ID_RE.sub("", (raw_dst or "").strip().upper())[:16] or "TARGET"
+            raise ValueError(
+                f"invalid supersession_pair {supersession_pair!r}; expected RomSupersession, "
+                f"(source, target) tuple, or 'SOURCE->TARGET' string"
+            )
+        src_clean = _TOKEN_ID_RE.sub("", raw_src.strip().upper())[:16]
+        dst_clean = _TOKEN_ID_RE.sub("", raw_dst.strip().upper())[:16]
+        if not src_clean or not dst_clean:
+            raise ValueError(
+                f"supersession_pair {supersession_pair!r} must contain non-empty source and target tokens"
+            )
         return f"{prefix}-{src_clean}->{dst_clean}-{sha8}"
     cleaned = _TOKEN_ID_RE.sub("", (ecu_id or "").strip().upper())[:16] or "ECU"
     return f"{prefix}-{cleaned}-{sha8}"
