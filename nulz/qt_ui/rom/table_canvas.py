@@ -27,6 +27,7 @@ from nulz.qt_ui.rom.help_popover import show_help_popover
 from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
 from nulz.rom.defs import ScalingDef, TableDef
 from nulz.rom.engine import RomSession
+from nulz.rom.live_tuning import LiveSyncState
 from nulz.rom.ops import (
     TableViewMode,
     compute_view_matrix,
@@ -47,6 +48,40 @@ from nulz.rom.tracker import (
     RomLiveTracker,
 )
 
+LIVE_SYNC_INDICATOR_COLORS: dict[LiveSyncState, str] = {
+    LiveSyncState.PENDING: "#f59e0b",
+    LiveSyncState.SYNCED: "#22c55e",
+    LiveSyncState.FAILED: "#ef4444",
+}
+
+
+def live_badge_presentation(
+    tbl: TableDef,
+    sync_state: LiveSyncState,
+    theme: ThemeTokens,
+) -> tuple[str, str, str]:
+    """Return ``(label, accent_hex, tooltip)`` for a table/param live-tuning badge."""
+    meta = tbl.live_tuning
+    is_live = bool(meta is not None and meta.is_live_tunable)
+    cap = meta.capability if meta is not None else "flash_only"
+    if sync_state == LiveSyncState.FAILED:
+        accent = "#ef4444" if theme.is_dark else "#dc2626"
+        tip = (
+            f"Live sync FAILED ({cap})"
+            if is_live
+            else "Flash-only table: live RAM edit was refused (requires ROM flash)"
+        )
+        return ("FAILED", accent, tip)
+    if sync_state == LiveSyncState.PENDING:
+        accent = "#f59e0b" if theme.is_dark else "#b45309"
+        return ("PENDING", accent, f"Live RAM write pending ({cap})")
+    if sync_state == LiveSyncState.SYNCED:
+        accent = "#22c55e" if theme.is_dark else "#15803d"
+        return ("SYNCED", accent, f"Synced to ECU live RAM ({cap})")
+    if is_live:
+        return ("LIVE", theme.cyan, f"Live tunable in ECU RAM ({cap})")
+    return ("FLASH-ONLY", theme.muted, "Flash-only: changes require flashing ROM to ECU")
+
 
 class _RomTableCanvas(QWidget):
     """Pure QPainter 3D/2D heatmap table with static-layer cache, keyboard editing, and live overlay."""
@@ -65,11 +100,14 @@ class _RomTableCanvas(QWidget):
         get_tracker: Callable[[], RomLiveTracker],
         table_id: str,
         parent: QWidget | None = None,
+        *,
+        cell_live_state_fn: Callable[[int], LiveSyncState] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self._get_session = get_session
         self._get_tracker = get_tracker
+        self._cell_live_state_fn: Callable[[int], LiveSyncState] | None = cell_live_state_fn
         self._table_id = table_id
         self._theme: ThemeTokens = DARK_THEME
         self._view_mode: TableViewMode = "current"
@@ -197,6 +235,35 @@ class _RomTableCanvas(QWidget):
         self._sync_y_help_btn()
         self._invalidate_static()
         self.update()
+
+    def set_cell_live_state_fn(
+        self, fn: Callable[[int], LiveSyncState] | None
+    ) -> None:
+        self._cell_live_state_fn = fn
+        self.update()
+
+    def _cell_live_state(self, tbl: TableDef, row: int, col: int) -> LiveSyncState:
+        fn = self._cell_live_state_fn
+        if fn is None:
+            return LiveSyncState.IDLE
+        width = max(1, tbl.element_width)
+        rel = tbl.storage_index(row, col) * width
+        has_pending = False
+        has_synced = False
+        for base in tbl.all_addresses:
+            for b in range(width):
+                st = fn(base + rel + b)
+                if st == LiveSyncState.FAILED:
+                    return LiveSyncState.FAILED
+                if st == LiveSyncState.PENDING:
+                    has_pending = True
+                elif st == LiveSyncState.SYNCED:
+                    has_synced = True
+        if has_pending:
+            return LiveSyncState.PENDING
+        if has_synced:
+            return LiveSyncState.SYNCED
+        return LiveSyncState.IDLE
 
     def set_view_mode(self, mode: TableViewMode) -> None:
         self._view_mode = mode
@@ -981,6 +1048,29 @@ class _RomTableCanvas(QWidget):
         pix = self._ensure_static_pixmap(session, tbl)
         painter.drawPixmap(0, 0, pix)
 
+        left, top, cell_w, cell_h = self._grid_geometry(tbl)
+        rail_w = self._rail_w if tbl.is_3d else 0.0
+
+        # Per-cell Live Tuning RAM sync 3px corner indicator (top-left of cell).
+        if self._cell_live_state_fn is not None and cell_w >= 8 and cell_h >= 8:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            halo = QColor("#101216" if t.is_dark else "#ffffff")
+            halo.setAlpha(190)
+            halo_pen = QPen(halo, 0.7)
+            for r in range(tbl.rows):
+                disp_r = self._disp_row(r, tbl.rows, tbl.is_3d)
+                for c in range(tbl.cols):
+                    live_st = self._cell_live_state(tbl, r, c)
+                    col_hex = LIVE_SYNC_INDICATOR_COLORS.get(live_st)
+                    if col_hex is None:
+                        continue
+                    cx = left + c * cell_w + 1.5
+                    cy = top + disp_r * cell_h + 1.5
+                    painter.setPen(halo_pen)
+                    painter.setBrush(QColor(col_hex))
+                    painter.drawRoundedRect(QRectF(cx, cy, 3.0, 3.0), 0.8, 0.8)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+
         tracker = self._get_tracker()
         state: MapTrackingState | None = None
         if tracker.session is session:
@@ -993,8 +1083,6 @@ class _RomTableCanvas(QWidget):
             painter.end()
             return
 
-        left, top, cell_w, cell_h = self._grid_geometry(tbl)
-        rail_w = self._rail_w if tbl.is_3d else 0.0
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         # Hit counts / avg log corner badges painted over cached cells.

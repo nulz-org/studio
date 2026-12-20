@@ -129,6 +129,21 @@ from nulz.rom.checksums import (
     resolve_checksum_provider,
     verify_rom_definition_checksums,
 )
+from nulz.rom.defs import (
+    LiveTuningDirectScalarMeta,
+    LiveTuningRomMeta,
+    LiveTuningTableMeta,
+)
+from nulz.rom.engine import TransactionListener
+from nulz.rom.live_tuning import (
+    LiveSlotAllocation,
+    LiveSyncState,
+    LiveTuningError,
+    LiveTuningManagerProtocol,
+    LiveTuningSession,
+    LiveTuningStateListener,
+    LiveTuningStatus,
+)
 from nulz.rom.providers import (
     NativeJsonProvider,
     default_format_registry,
@@ -196,8 +211,18 @@ __all__ = [
     "FlashState",
     "FlashWriteMode",
     "IsoTpRequestClient",
+    "LiveSlotAllocation",
+    "LiveSyncState",
+    "LiveTuningDirectScalarMeta",
+    "LiveTuningError",
+    "LiveTuningManagerProtocol",
     "LiveTuningProvider",
     "LiveTuningRegistry",
+    "LiveTuningRomMeta",
+    "LiveTuningSession",
+    "LiveTuningStateListener",
+    "LiveTuningStatus",
+    "LiveTuningTableMeta",
     "LogFormatProvider",
     "LogFormatRegistry",
     "LogParamAliasRegistry",
@@ -235,6 +260,7 @@ __all__ = [
     "ToolBarItemSpec",
     "ToolBarLocation",
     "ToolBarRegistry",
+    "TransactionListener",
     "TransportCapabilities",
     "TransportConfig",
     "TransportConnection",

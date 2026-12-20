@@ -715,24 +715,20 @@ class FlashRegistry:
 
 @runtime_checkable
 class LiveTuningProvider(Protocol):
-    """Interface stub for future real-time RAM calibration / live-tuning plugins."""
+    """Plugin contract for real-time RAM calibration / live-tuning backends."""
 
     provider_id: str
     display_name: str
-    supported_ecus: tuple[str, ...]
-    supports_live_ram: bool
 
-    def read_live_table(self, connection: Any, table_id: str) -> bytes:
+    def supports_rom(self, rom_def: Any) -> bool:
         ...
 
-    def write_live_table(
+    def create_manager(
         self,
-        connection: Any,
-        table_id: str,
-        payload: bytes,
-        *,
-        confirmed: bool = False,
-    ) -> bool:
+        session: Any,
+        controller: Any,
+        **kwargs: Any,
+    ) -> Any:
         ...
 
 
@@ -766,6 +762,20 @@ class LiveTuningRegistry:
 
     def providers(self) -> tuple[LiveTuningProvider, ...]:
         return tuple(self._providers[pid] for pid in self._order if pid in self._providers)
+
+    def for_rom(self, rom_def: Any) -> tuple[LiveTuningProvider, ...]:
+        """Return registered providers whose ``supports_rom(rom_def)`` returns True."""
+        matched: list[LiveTuningProvider] = []
+        for provider in self.providers():
+            supports_fn = getattr(provider, "supports_rom", None)
+            if not callable(supports_fn):
+                continue
+            try:
+                if supports_fn(rom_def):
+                    matched.append(provider)
+            except Exception:
+                continue
+        return tuple(matched)
 
 
 # ---------------------------------------------------------------------------

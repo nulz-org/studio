@@ -261,7 +261,16 @@ class DashboardController(
         self.control_requests: ControlMailbox | queue.Queue | None = None
         self.control_active = False
         self.source_gate = GateHolder(SourceGate(generation=self.generation))
+        self._request_id_lock = threading.Lock()
         self._next_request_id = 0
+        self._can_rx_lock = threading.Lock()
+        self._can_rx_listeners: list[
+            tuple[int | None, Callable[[int, bytes], None]]
+        ] = []
+        self._can_rx_capture_seen: dict[int, FrameRecord] = {}
+        self._bus_lifecycle_lock = threading.Lock()
+        self._bus_lifecycle_listeners: list[Callable[[str], None]] = []
+        self._disconnect_emitted_gen: int = -1
         self.source_state = "stopped"
         self.source_detail = "not connected"
         self.control_status = "Control: idle"
@@ -714,8 +723,9 @@ class DashboardController(
         self._publish_source_gate()
 
     def _allocate_request_id(self) -> int:
-        self._next_request_id += 1
-        return self._next_request_id
+        with self._request_id_lock:
+            self._next_request_id += 1
+            return self._next_request_id
 
     def _publish_source_gate(self, *, stop_requested: bool = False) -> None:
         self.source_gate.update(
@@ -827,7 +837,9 @@ class DashboardController(
                 return frame
             if stamp or self.raw_bus_monitor.wants_all_frames:
                 self.raw_bus_monitor.record_frame(frame, direction="rx")
-            return self.bus_recording.capture(frame, stamp=stamp)
+            stamped = self.bus_recording.capture(frame, stamp=stamp)
+            self._dispatch_can_rx(stamped, from_capture=True)
+            return stamped
 
         def record_tx(request, sent_at: float) -> None:
             if generation != self.generation:
@@ -877,11 +889,17 @@ class DashboardController(
             on_clear_player()
         elif self._on_replay_bar is not None:
             self._on_replay_bar()
+        prev_generation = self.generation
         self.generation += 1
         if self.active_source_port is not None:
             self.active_source_port.seal_frames()
             self.active_source_port = None
         self._publish_source_gate(stop_requested=True)
+        was_active = (
+            self.worker is not None
+            or self.control_requests is not None
+            or self.source_state in {"connected", "connecting"}
+        )
         was_demo = bool(self.demo_source)
         self.demo_source = False
         if self.stop_event is not None:
@@ -904,10 +922,19 @@ class DashboardController(
         self.worker = None
         self.control_requests = None
         self.control_active = False
+        with self._can_rx_lock:
+            self._can_rx_capture_seen.clear()
         self.pcan_listen_only = True
         self.source_gate = GateHolder(SourceGate(generation=self.generation))
         if self.source_state not in {"stopped", "error"}:
             self.set_source_status("stopped", "source stopped")
+        if (
+            was_active
+            and not was_demo
+            and self._disconnect_emitted_gen != prev_generation
+        ):
+            self._disconnect_emitted_gen = prev_generation
+            self.emit_bus_lifecycle("disconnected")
         for cb in tuple(self._source_stop_callbacks):
             try:
                 cb()
@@ -931,6 +958,139 @@ class DashboardController(
             self._source_stop_callbacks.remove(callback)
         except ValueError:
             pass
+
+    def add_can_rx_listener(
+        self,
+        arb_id: int | None,
+        cb: Callable[[int, bytes], None],
+    ) -> None:
+        """Subscribe to incoming CAN frames matching ``arb_id`` (or all frames when ``None``)."""
+        target_id = None if arb_id is None else int(arb_id)
+        with self._can_rx_lock:
+            entry = (target_id, cb)
+            if entry not in self._can_rx_listeners:
+                self._can_rx_listeners.append(entry)
+
+    def remove_can_rx_listener(
+        self,
+        cb: Callable[[int, bytes], None],
+    ) -> None:
+        """Unsubscribe a previously registered CAN RX callback."""
+        with self._can_rx_lock:
+            self._can_rx_listeners = [
+                entry for entry in self._can_rx_listeners if entry[1] != cb
+            ]
+
+    def _dispatch_can_rx(
+        self,
+        frame: FrameRecord,
+        *,
+        from_capture: bool,
+    ) -> None:
+        if frame.is_remote_frame or frame.is_error_frame:
+            return
+        if not self._can_rx_listeners:
+            if not from_capture and self._can_rx_capture_seen:
+                with self._can_rx_lock:
+                    if self._can_rx_capture_seen.get(id(frame)) is frame:
+                        del self._can_rx_capture_seen[id(frame)]
+            return
+        arb_id = frame.arbitration_id
+        with self._can_rx_lock:
+            if not from_capture:
+                if self._can_rx_capture_seen.get(id(frame)) is frame:
+                    del self._can_rx_capture_seen[id(frame)]
+                    return
+            matching = tuple(
+                cb
+                for target_id, cb in self._can_rx_listeners
+                if target_id is None or target_id == arb_id
+            )
+            if not matching:
+                return
+            if from_capture:
+                self._can_rx_capture_seen[id(frame)] = frame
+        payload = frame.data if type(frame.data) is bytes else bytes(frame.data)
+        for cb in matching:
+            try:
+                cb(arb_id, payload)
+            except Exception:
+                self.log.exception("CAN RX listener failed for 0x%X", arb_id)
+
+    def send_can_frame(
+        self,
+        arb_id: int,
+        payload: bytes,
+        *,
+        command: str = "live_tuning",
+        is_extended_id: bool = False,
+    ) -> bool:
+        """Submit a single 8-byte CAN frame onto an active ACK connection."""
+        raw = bytes(payload)
+        if len(raw) != 8:
+            raise ValueError(f"CAN frame payload must be 8 bytes, got {len(raw)}")
+        if isinstance(arb_id, bool) or not isinstance(arb_id, int):
+            raise TypeError(f"arb_id must be an int, got {type(arb_id).__name__}")
+        max_id = 0x1FFFFFFF if is_extended_id else 0x7FF
+        if not (0 <= arb_id <= max_id):
+            raise ValueError(
+                f"CAN arbitration ID 0x{arb_id:X} out of range 0..0x{max_id:X}"
+            )
+        if self.player is not None or self.demo_source:
+            return False
+        if self.control_requests is None or not self.control_active:
+            return False
+        if self.worker is not None and not self.worker.is_alive():
+            return False
+        req_id = self._allocate_request_id()
+        req = ControlRequest(
+            command=str(command or "live_tuning"),
+            can_id=int(arb_id),
+            payload=raw,
+            spacing=0.0,
+            request_id=req_id,
+            frame_index=0,
+            final=True,
+            is_extended_id=bool(is_extended_id),
+        )
+        for attempt in range(5):
+            result = self._submit_control_batch((req,))
+            if result == "accepted":
+                return True
+            if result != "busy" or attempt == 4:
+                return False
+            time.sleep(0.001)
+        return False
+
+    def add_bus_lifecycle_listener(
+        self,
+        cb: Callable[[str], None],
+    ) -> None:
+        """Subscribe to bus lifecycle events ('disconnected', 'ecu_reset', 'map_slot_changed')."""
+        with self._bus_lifecycle_lock:
+            if cb not in self._bus_lifecycle_listeners:
+                self._bus_lifecycle_listeners.append(cb)
+
+    def remove_bus_lifecycle_listener(
+        self,
+        cb: Callable[[str], None],
+    ) -> None:
+        """Unsubscribe a previously registered bus lifecycle callback."""
+        with self._bus_lifecycle_lock:
+            try:
+                self._bus_lifecycle_listeners.remove(cb)
+            except ValueError:
+                pass
+
+    def emit_bus_lifecycle(self, event: str) -> None:
+        """Emit a bus lifecycle event to all registered listeners."""
+        with self._bus_lifecycle_lock:
+            listeners = tuple(self._bus_lifecycle_listeners)
+        for cb in listeners:
+            try:
+                cb(event)
+            except Exception:
+                self.log.exception("bus lifecycle listener failed for %s", event)
 
     def _spawn_source_worker(
         self, *, target, args: tuple, port: ProducerPort, name: str
@@ -2235,25 +2395,42 @@ class DashboardController(
             event = envelope.event
             if isinstance(event, WorkerExited):
                 self._pending_resources.discard(envelope.origin)
+                if (
+                    not self.demo_source
+                    and self._disconnect_emitted_gen != self.generation
+                ):
+                    self._disconnect_emitted_gen = self.generation
+                    self.emit_bus_lifecycle("disconnected")
             elif isinstance(event, SourceStatus):
                 self.set_source_status(event.state, event.detail)
                 if event.state == "connected":
+                    if self._disconnect_emitted_gen == self.generation:
+                        self._disconnect_emitted_gen = -1
                     open_at = event.at if event.at is not None else current
                     self.model.clock = FrameClock(open_at)
                 if event.state in {"stopped", "error"}:
                     self.replay_loading = None
                     stop_recording_fn()
+                    if (
+                        not self.demo_source
+                        and self._disconnect_emitted_gen != self.generation
+                    ):
+                        self._disconnect_emitted_gen = self.generation
+                        self.emit_bus_lifecycle("disconnected")
             elif isinstance(event, EcuIdentity):
                 pass
             elif isinstance(event, ControlStatus):
                 sent = event.state == "sent"
-                prefix = "Control" if sent else "Control error"
-                self.set_control_status(f"{prefix}: {event.detail}")
-                (self.log.info if sent else self.log.error)(
-                    "control %s: %s",
-                    event.command,
-                    event.detail,
-                )
+                if sent and event.command == "live_tuning":
+                    self.log.debug("control %s: %s", event.command, event.detail)
+                else:
+                    prefix = "Control" if sent else "Control error"
+                    self.set_control_status(f"{prefix}: {event.detail}")
+                    (self.log.info if sent else self.log.error)(
+                        "control %s: %s",
+                        event.command,
+                        event.detail,
+                    )
             elif isinstance(event, ReplayProgress):
                 self.replay_loading = event
                 if self._on_replay_bar is not None:
@@ -2315,6 +2492,7 @@ class DashboardController(
                         ):
                             new_snapshot = True
                             tap_updated = True
+                self._dispatch_can_rx(event, from_capture=False)
                 decoded_updated = self.model.ingest_frame(event, now=frame_now)
                 if decoded_updated:
                     new_snapshot = True

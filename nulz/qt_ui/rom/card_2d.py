@@ -6,7 +6,7 @@ from dataclasses import replace
 import math
 import textwrap
 import time
-from typing import Callable
+from typing import Any, Callable
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPen
@@ -26,7 +26,10 @@ from nulz.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from nulz.qt_ui.rom.dialogs import AxisSetupDialog, PclinkMathDialog
 from nulz.qt_ui.rom.heatmap import rom_mono_font, set_tb_active
 from nulz.qt_ui.rom.help_popover import show_help_popover
-from nulz.qt_ui.rom.table_canvas import _RomTableCanvas
+from nulz.qt_ui.rom.table_canvas import (
+    _RomTableCanvas,
+    live_badge_presentation,
+)
 from nulz.qt_ui.theme import (
     DARK_THEME,
     MONO_CSS,
@@ -37,6 +40,7 @@ from nulz.qt_ui.theme import (
 )
 from nulz.rom.defs import ScalingDef
 from nulz.rom.engine import RomSession
+from nulz.rom.live_tuning import LiveSyncState
 from nulz.rom.ops import TableViewMode, compute_view_matrix, nudge_selection
 from nulz.rom.tracker import RomLiveTracker, convert_axis_live_value
 from nulz.workspace import WidgetSpec
@@ -640,6 +644,7 @@ class Rom2DWidgetCard(WidgetCardBase):
         get_tracker: Callable[[], RomLiveTracker],
         get_catalog: Callable[[], object | None],
         on_rom_edited: Callable[[], None],
+        get_live_tuning: Callable[[], Any | None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(spec, parent)
@@ -647,6 +652,7 @@ class Rom2DWidgetCard(WidgetCardBase):
         self._get_tracker = get_tracker
         self._get_catalog = get_catalog
         self._on_rom_edited = on_rom_edited
+        self._get_live_tuning = get_live_tuning
         self._table_id = str(spec.options.get("table_id", ""))
         self._fit_to_card: bool = bool(spec.options.get("fit_to_card", False))
         self._last_meta_sig: tuple | None = None
@@ -699,6 +705,11 @@ class Rom2DWidgetCard(WidgetCardBase):
 
         bar.addStretch(1)
 
+        self.live_sync_badge = QLabel("", self._toolbar_wrap)
+        self.live_sync_badge.setObjectName("RomLiveSyncBadge")
+        self.live_sync_badge.hide()
+        bar.addWidget(self.live_sync_badge)
+
         self.mirror_badge = QPushButton("", self._toolbar_wrap)
         self.mirror_badge.setObjectName("RomMirrorBadge")
         self.mirror_badge.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -734,7 +745,13 @@ class Rom2DWidgetCard(WidgetCardBase):
             if self._fit_to_card
             else Qt.ScrollBarPolicy.ScrollBarAsNeeded
         )
-        self.table_canvas = _RomTableCanvas(get_session, get_tracker, self._table_id, self._table_scroll)
+        self.table_canvas = _RomTableCanvas(
+            get_session,
+            get_tracker,
+            self._table_id,
+            self._table_scroll,
+            cell_live_state_fn=self._cell_live_state,
+        )
         self._table_scroll.setWidget(self.table_canvas)
         self.curve_canvas = _Rom2DCurveCanvas(
             get_session,
@@ -926,11 +943,47 @@ class Rom2DWidgetCard(WidgetCardBase):
             self.curve_canvas.update()
             self.table_canvas.update()
 
+    def _active_live_manager(self) -> Any | None:
+        if self._get_live_tuning is None:
+            return None
+        mgr = self._get_live_tuning()
+        if mgr is None or mgr.session is not self._get_session():
+            return None
+        return mgr
+
+    def _cell_live_state(self, addr: int) -> LiveSyncState:
+        mgr = self._active_live_manager()
+        if mgr is None:
+            return LiveSyncState.IDLE
+        return mgr.cell_state(addr)
+
+    def _table_live_state(self, tbl: Any) -> LiveSyncState:
+        mgr = self._active_live_manager()
+        if mgr is None:
+            return LiveSyncState.IDLE
+        try:
+            return mgr.table_state(tbl)
+        except TypeError:
+            try:
+                return mgr.table_state(tbl.id)
+            except KeyError:
+                return LiveSyncState.IDLE
+        except KeyError:
+            return LiveSyncState.IDLE
+
+    def refresh_live_state(self) -> None:
+        self._last_meta_sig = None
+        self._update_meta()
+        self.curve_canvas.update()
+        self.table_canvas.update()
+
     def _clear_stale_meta(self) -> None:
         self._last_meta_sig = None
         self.unit_label.setText("")
         self.unit_label.hide()
         self.mirror_badge.hide()
+        self.live_sync_badge.setText("")
+        self.live_sync_badge.hide()
         self._table_help_text = ""
         self._mirror_help_text = ""
         self._title_help_btn.hide()
@@ -950,9 +1003,30 @@ class Rom2DWidgetCard(WidgetCardBase):
             self._clear_stale_meta()
             return
         tracker = self._get_tracker()
-        sig = (id(session), session.revision, t.name, round(current_ui_scale(), 2))
+        rom_has_lt = session.definition.live_tuning is not None
+        lt_state = self._table_live_state(tbl) if rom_has_lt else LiveSyncState.IDLE
+        sig = (
+            id(session),
+            session.revision,
+            t.name,
+            round(current_ui_scale(), 2),
+            rom_has_lt,
+            lt_state,
+        )
         if sig != self._last_meta_sig:
             self._last_meta_sig = sig
+            if rom_has_lt:
+                lt_lbl, lt_accent, lt_tip = live_badge_presentation(tbl, lt_state, t)
+                self.live_sync_badge.setText(lt_lbl)
+                self.live_sync_badge.setToolTip(lt_tip)
+                self.live_sync_badge.setStyleSheet(
+                    f"color: {lt_accent}; border: 1px solid {lt_accent}; border-radius: 3px; "
+                    f"background: transparent; padding: 0px 5px; font-family: {MONO_CSS}; "
+                    f"font-size: {scaled_px(9)}px; font-weight: 700;"
+                )
+                self.live_sync_badge.show()
+            else:
+                self.live_sync_badge.hide()
             active_sc = session.active_scaling(tbl.id)
             x_sc = session.active_axis_scaling(tbl.id, "x") if tbl.x_axis is not None else None
             unit = active_sc.units if active_sc else ""

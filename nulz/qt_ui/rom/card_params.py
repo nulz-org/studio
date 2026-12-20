@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import textwrap
-from typing import Callable
+from typing import Any, Callable
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QFocusEvent, QKeyEvent
@@ -29,9 +29,11 @@ from PySide6.QtWidgets import (
 from nulz.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.rom.dialogs import RomDiffSummaryDialog
+from nulz.qt_ui.rom.table_canvas import live_badge_presentation
 from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, format_axis_value, scaled_px
 from nulz.rom.defs import ScalingDef, TableDef
 from nulz.rom.engine import RomSession
+from nulz.rom.live_tuning import LiveSyncState
 from nulz.rom.ops import apply_pclink_math
 from nulz.workspace import WidgetSpec
 
@@ -109,11 +111,13 @@ class RomParamsWidgetCard(WidgetCardBase):
         *,
         get_session: Callable[[], RomSession | None],
         on_rom_edited: Callable[[], None],
+        get_live_tuning: Callable[[], Any | None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(spec, parent)
         self._get_session = get_session
         self._on_rom_edited = on_rom_edited
+        self._get_live_tuning = get_live_tuning
         self._category_filter: str = str(spec.options.get("category", "")).strip()
         self._collapsed: set[str] = set()
         self._defaults_collapsed_session: int | None = None
@@ -679,6 +683,12 @@ class RomParamsWidgetCard(WidgetCardBase):
         )
         nrow.addWidget(help_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         nrow.addWidget(rev_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        live_badge = QLabel("", name_wrap)
+        live_badge.setObjectName("ParamLiveBadge")
+        live_badge.setFixedHeight(16)
+        self._apply_live_badge(live_badge, tbl, session)
+        nrow.addWidget(live_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         nrow.addStretch(1)
 
         row_ref: dict = {
@@ -686,6 +696,7 @@ class RomParamsWidgetCard(WidgetCardBase):
             "name_lbl": name_lbl,
             "help_btn": help_btn,
             "rev_btn": rev_btn,
+            "live_badge": live_badge,
             "modified": is_modified,
         }
 
@@ -854,6 +865,48 @@ class RomParamsWidgetCard(WidgetCardBase):
         self._row_refs[tbl.id] = row_ref
         self._container_layout.addWidget(row_widget)
 
+    def _table_live_state(self, session: RomSession, tbl: TableDef) -> LiveSyncState:
+        if self._get_live_tuning is None:
+            return LiveSyncState.IDLE
+        mgr = self._get_live_tuning()
+        if mgr is None or mgr.session is not session:
+            return LiveSyncState.IDLE
+        try:
+            return mgr.table_state(tbl)
+        except TypeError:
+            try:
+                return mgr.table_state(tbl.id)
+            except KeyError:
+                return LiveSyncState.IDLE
+        except KeyError:
+            return LiveSyncState.IDLE
+
+    def _apply_live_badge(
+        self, badge: QLabel, tbl: TableDef, session: RomSession
+    ) -> None:
+        if session.definition.live_tuning is None:
+            badge.hide()
+            return
+        lt_state = self._table_live_state(session, tbl)
+        lbl, accent, tip = live_badge_presentation(tbl, lt_state, self._theme)
+        badge.setText(lbl)
+        badge.setToolTip(tip)
+        badge.setStyleSheet(
+            f"color: {accent}; border: 1px solid {accent}; border-radius: 3px; "
+            f"background: transparent; padding: 0px 4px; font-family: {MONO_CSS}; "
+            f"font-size: {scaled_px(9)}px; font-weight: 700;"
+        )
+        badge.show()
+
+    def refresh_live_state(self) -> None:
+        session = self._get_session()
+        if session is None or not self._row_refs:
+            return
+        for ref in self._row_refs.values():
+            badge = ref.get("live_badge")
+            if badge is not None:
+                self._apply_live_badge(badge, ref["tbl"], session)
+
     def sync_values_in_place(self, *, only_table_id: str | None = None) -> None:
         """Update parameter values and modified badges in-place in <1 ms without rebuilding widgets."""
         session = self._get_session()
@@ -891,6 +944,9 @@ class RomParamsWidgetCard(WidgetCardBase):
                 ref["modified"] = is_mod
                 ref["name_lbl"].setStyleSheet(self._name_lbl_style(is_mod))
                 ref["rev_btn"].setVisible(is_mod)
+            badge = ref.get("live_badge")
+            if badge is not None:
+                self._apply_live_badge(badge, tbl, session)
             kind = ref.get("kind")
             try:
                 if kind == "scalar":

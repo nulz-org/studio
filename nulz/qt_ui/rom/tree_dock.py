@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import textwrap
+from typing import Any, Callable
 
 from PySide6.QtCore import QMimeData, QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QDrag, QKeyEvent, QMouseEvent
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
 from nulz.qt_ui.icons import render_icon
 from nulz.qt_ui.theme import DARK_THEME, MONO_CSS, ThemeTokens, scaled_px
 from nulz.rom.engine import RomSession
+from nulz.rom.live_tuning import LiveSyncState
 from nulz.rom.manager import ManagedRomSession, find_matching_table
 
 ROM_TABLE_MIME_TYPE = "application/x-nulz-rom-table-id"
@@ -32,14 +34,59 @@ CAT_PATH_ROLE = Qt.ItemDataRole.UserRole + 2
 CAT_META_ROLE = Qt.ItemDataRole.UserRole + 3
 
 
-def _tree_item_label(tbl, mod_n: int) -> str:
+def _tree_item_label(
+    tbl,
+    mod_n: int,
+    *,
+    rom_has_live_tuning: bool = False,
+    live_state: LiveSyncState = LiveSyncState.IDLE,
+) -> str:
     sync_tag = (
         f" [{tbl.copy_count}x]"
         if tbl.mirrors
         else (" [sync]" if tbl.has_mirrors else "")
     )
+    lt_tag = ""
+    if rom_has_live_tuning:
+        if live_state == LiveSyncState.FAILED:
+            lt_tag = " [FAILED]"
+        elif live_state == LiveSyncState.PENDING:
+            lt_tag = " [PENDING]"
+        elif live_state == LiveSyncState.SYNCED:
+            lt_tag = " [SYNCED]"
+        elif tbl.live_tuning is not None and tbl.live_tuning.is_live_tunable:
+            lt_tag = " [LIVE]"
+        else:
+            lt_tag = " [FLASH]"
     star = f"  *{mod_n}" if mod_n else ""
-    return f"{tbl.name}{sync_tag}{star}"
+    return f"{tbl.name}{sync_tag}{lt_tag}{star}"
+
+
+def _tree_item_tooltip(
+    tbl,
+    *,
+    rom_has_live_tuning: bool = False,
+    live_state: LiveSyncState = LiveSyncState.IDLE,
+) -> str:
+    tip_parts = [f"{tbl.name} ({tbl.type})"]
+    if rom_has_live_tuning:
+        if tbl.live_tuning is not None and tbl.live_tuning.is_live_tunable:
+            st_sfx = (
+                f" \u00b7 {live_state.value.upper()}"
+                if live_state != LiveSyncState.IDLE
+                else ""
+            )
+            tip_parts.append(
+                f"Live Tuning: LIVE ({tbl.live_tuning.capability}){st_sfx}"
+            )
+        else:
+            st_sfx = " \u00b7 FAILED" if live_state == LiveSyncState.FAILED else ""
+            tip_parts.append(f"Live Tuning: FLASH-ONLY (requires ROM flash){st_sfx}")
+    if tbl.has_mirrors:
+        tip_parts.extend(tbl.mirror_summary_lines())
+    if tbl.description:
+        tip_parts.append(textwrap.fill(tbl.description, width=68))
+    return "\n".join(tip_parts)
 
 
 class _ElidedPushButton(QPushButton):
@@ -159,6 +206,7 @@ class RomCalibrationTreeDock(QFrame):
         self.setObjectName("RomTreeDock")
         self._theme: ThemeTokens = DARK_THEME
         self._session: RomSession | None = None
+        self._get_live_tuning: Callable[[], Any | None] | None = None
         self._open_sessions: tuple[ManagedRomSession, ...] = ()
         self._active_session_id: str | None = None
         self._pack_summary: str = "No definitions loaded"
@@ -377,6 +425,33 @@ class RomCalibrationTreeDock(QFrame):
             self.info_label.setText(summary)
             self.info_label.show()
 
+    def set_live_tuning_getter(
+        self, getter: Callable[[], Any | None] | None
+    ) -> None:
+        self._get_live_tuning = getter
+        self.refresh_live_state()
+
+    def _table_live_state(self, tbl: Any) -> LiveSyncState:
+        if self._get_live_tuning is None or self._session is None:
+            return LiveSyncState.IDLE
+        mgr = self._get_live_tuning()
+        if mgr is None or mgr.session is not self._session:
+            return LiveSyncState.IDLE
+        try:
+            return mgr.table_state(tbl)
+        except TypeError:
+            try:
+                return mgr.table_state(tbl.id)
+            except KeyError:
+                return LiveSyncState.IDLE
+        except KeyError:
+            return LiveSyncState.IDLE
+
+    def refresh_live_state(self) -> None:
+        if self._session is None or not self._table_items:
+            return
+        self.refresh_modified_state()
+
     def set_session(self, session: RomSession | None) -> None:
         self._session = session
         self._has_user_tree_state = False
@@ -506,13 +581,22 @@ class RomCalibrationTreeDock(QFrame):
                 cat_item.setText(0, label)
                 cat_item.setToolTip(0, label)
 
+        rom_has_lt = self._session.definition.live_tuning is not None
         for tbl_id, child in self._table_items.items():
             try:
                 tbl = self._session.table(tbl_id)
             except KeyError:
                 continue
             mod_n = mod_counts.get(tbl_id, 0)
-            want_txt = _tree_item_label(tbl, mod_n)
+            lt_state = self._table_live_state(tbl) if rom_has_lt else LiveSyncState.IDLE
+            want_txt = _tree_item_label(
+                tbl, mod_n, rom_has_live_tuning=rom_has_lt, live_state=lt_state
+            )
+            want_tip = _tree_item_tooltip(
+                tbl, rom_has_live_tuning=rom_has_lt, live_state=lt_state
+            )
+            if child.toolTip(0) != want_tip:
+                child.setToolTip(0, want_tip)
             if child.text(0) != want_txt:
                 child.setText(0, want_txt)
                 if tbl.is_3d:
@@ -639,8 +723,18 @@ class RomCalibrationTreeDock(QFrame):
                 elif depth == 0 and not is_dtc and idx < 3:
                     cat_item.setExpanded(True)
 
+            rom_has_lt = bool(
+                self._session is not None and self._session.definition.live_tuning is not None
+            )
             for tbl, mod_n in node["tables"]:
-                child = QTreeWidgetItem([_tree_item_label(tbl, mod_n)])
+                lt_state = self._table_live_state(tbl) if rom_has_lt else LiveSyncState.IDLE
+                child = QTreeWidgetItem(
+                    [
+                        _tree_item_label(
+                            tbl, mod_n, rom_has_live_tuning=rom_has_lt, live_state=lt_state
+                        )
+                    ]
+                )
                 child.setData(0, Qt.ItemDataRole.UserRole, tbl.id)
                 if tbl.is_3d:
                     child.setIcon(0, ico_3d_mod if mod_n else ico_3d)
@@ -651,12 +745,12 @@ class RomCalibrationTreeDock(QFrame):
                 else:
                     child.setIcon(0, ico_cfg_mod if mod_n else ico_cfg)
                     child.setForeground(0, c_mod if mod_n else c_cfg)
-                tip_parts = [f"{tbl.name} ({tbl.type})"]
-                if tbl.has_mirrors:
-                    tip_parts.extend(tbl.mirror_summary_lines())
-                if tbl.description:
-                    tip_parts.append(textwrap.fill(tbl.description, width=68))
-                child.setToolTip(0, "\n".join(tip_parts))
+                child.setToolTip(
+                    0,
+                    _tree_item_tooltip(
+                        tbl, rom_has_live_tuning=rom_has_lt, live_state=lt_state
+                    ),
+                )
                 if parent_item is None:
                     self.tree.addTopLevelItem(child)
                 else:

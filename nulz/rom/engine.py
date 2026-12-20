@@ -187,6 +187,9 @@ class Transaction:
     changes: tuple[ByteChange, ...]
 
 
+TransactionListener = Callable[[Transaction, str], None]
+
+
 @dataclass(frozen=True)
 class MirrorMismatch:
     """One diverged synchronized mirror region detected in a ROM buffer."""
@@ -462,6 +465,7 @@ class RomSession:
         self._modified_counts_cache: dict[str, int] | None = None
         self._active_table_scalings: dict[str, ScalingDef] = {}
         self._active_axis_scalings: dict[tuple[str, str], ScalingDef] = {}
+        self._transaction_listeners: list[TransactionListener] = []
 
         for mismatch in self.check_mirror_parity(source="current"):
             self.warnings.append(f"Mirrored copy mismatch: {mismatch.describe()}")
@@ -489,6 +493,40 @@ class RomSession:
         if self.checksum_provider is None:
             return None
         return (self.checksum_provider.provider_id, self.checksum_provider.display_name)
+
+    def checksum_offsets(self) -> frozenset[int]:
+        """Return every ROM byte offset occupied by checksum fields or save-synced checksums."""
+        offsets: set[int] = set(self._synced_checksum_offsets)
+        layout = self.definition.checksum_layout
+        if layout is not None:
+            for domain in layout.sum16_domains:
+                offsets.update(range(domain.field, domain.field + 2))
+            for domain in layout.runtime32_domains:
+                offsets.update(range(domain.sum_field, domain.sum_field + 4))
+                offsets.update(range(domain.xor_field, domain.xor_field + 4))
+        for cs in self.definition.xml_checksums:
+            width = 2 if "16" in (cs.type or "").lower() else 4
+            if cs.sum_loc is not None and cs.sum_loc >= 0:
+                offsets.update(range(cs.sum_loc, cs.sum_loc + width))
+            if cs.xor_loc is not None and cs.xor_loc >= 0:
+                offsets.update(range(cs.xor_loc, cs.xor_loc + width))
+        return frozenset(offsets)
+
+    def add_transaction_listener(self, listener: TransactionListener) -> None:
+        """Subscribe to committed, undone, and redone ``Transaction`` events."""
+        if listener not in self._transaction_listeners:
+            self._transaction_listeners.append(listener)
+
+    def remove_transaction_listener(self, listener: TransactionListener) -> None:
+        """Unsubscribe a previously registered ``TransactionListener``."""
+        try:
+            self._transaction_listeners.remove(listener)
+        except ValueError:
+            pass
+
+    def _notify_transaction_listeners(self, tx: Transaction, kind: str) -> None:
+        for listener in tuple(self._transaction_listeners):
+            listener(tx, kind)
 
     def _bump_revision(self, *, clear_compare_only: bool = False) -> None:
         self._revision += 1
@@ -1217,11 +1255,13 @@ class RomSession:
             self.capture_short_term_baseline(table_id)
         for ch in changes:
             self.working[ch.offset : ch.offset + len(ch.after)] = ch.after
-        self._undo_stack.append(Transaction(label=label, table_id=table_id, changes=changes))
+        tx = Transaction(label=label, table_id=table_id, changes=changes)
+        self._undo_stack.append(tx)
         if len(self._undo_stack) > MAX_UNDO_HISTORY:
             del self._undo_stack[: len(self._undo_stack) - MAX_UNDO_HISTORY]
         self._redo_stack.clear()
         self._bump_revision()
+        self._notify_transaction_listeners(tx, "commit")
         return True
 
     def capture_short_term_baseline(self, table_id: str) -> None:
@@ -1494,6 +1534,7 @@ class RomSession:
             self.working[ch.offset : ch.offset + len(ch.before)] = ch.before
         self._redo_stack.append(tx)
         self._bump_revision()
+        self._notify_transaction_listeners(tx, "undo")
         return tx
 
     def redo(self) -> Transaction | None:
@@ -1504,6 +1545,7 @@ class RomSession:
             self.working[ch.offset : ch.offset + len(ch.after)] = ch.after
         self._undo_stack.append(tx)
         self._bump_revision()
+        self._notify_transaction_listeners(tx, "redo")
         return tx
 
     def undo_short_term(self, table_id: str) -> bool:

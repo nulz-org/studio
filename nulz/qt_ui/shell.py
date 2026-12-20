@@ -3485,9 +3485,20 @@ class DashboardMainWindow(QMainWindow):
             reasons.append("active live CAN/diagnostic connection")
         if safety.recording:
             reasons.append("active telemetry recording")
+        rom_plugin = getattr(self, "rom_plugin", None)
+        lt = getattr(rom_plugin, "live_tuning", None)
+        if lt is not None and getattr(lt, "armed", False):
+            reasons.append("active Live Edit session")
         return ", ".join(reasons)
 
     def _disconnect_live_bus_for_flashing(self) -> None:
+        rom_plugin = getattr(self, "rom_plugin", None)
+        lt = getattr(rom_plugin, "live_tuning", None)
+        if lt is not None and getattr(lt, "armed", False):
+            try:
+                rom_plugin.disarm_live_tuning(revert=False, interactive=False)
+            except Exception:
+                pass
         worker = getattr(self.controller, "worker", None)
         self.controller.stop_all_protocol_sessions()
         self.controller.stop_all_external_sensors()

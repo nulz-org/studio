@@ -1,0 +1,883 @@
+"""Toolkit-free unit tests for vendor-neutral Live Tuning contracts and controller hooks."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+from nulz import controller as dashboard_controller
+from nulz import model, settings as dashboard_settings, sources
+from nulz.inbox import Inbox, WorkerExited
+from nulz.model import FrameRecord
+from nulz.plugins import (
+    PLUGIN_API_VERSION,
+    LiveTuningProvider,
+    LiveTuningRegistry,
+    PluginContext,
+    PluginHost,
+    PluginManifest,
+    verify_plugin_contract,
+)
+from nulz.rom import (
+    LiveSlotAllocation,
+    LiveSyncState,
+    LiveTuningDirectScalarMeta,
+    LiveTuningError,
+    LiveTuningManagerProtocol,
+    LiveTuningRomMeta,
+    LiveTuningSession,
+    LiveTuningStateListener,
+    LiveTuningStatus,
+    LiveTuningTableMeta,
+    RomDefinition,
+    RomSession,
+    Transaction,
+    TransactionListener,
+    XmlChecksumDef,
+)
+from nulz.rom.defs import parse_definition_pack_document
+from nulz import sdk
+
+
+class _FakeClock:
+    def __init__(self, monotonic: float = 100.0, wall_time: float = 1700000000.0) -> None:
+        self._monotonic = monotonic
+        self._wall_time = wall_time
+
+    def advance(self, seconds: float) -> float:
+        self._monotonic += seconds
+        self._wall_time += seconds
+        return self._monotonic
+
+    def monotonic(self) -> float:
+        return self._monotonic
+
+    def wall_time(self) -> float:
+        return self._wall_time
+
+    def strftime(self, _fmt: str) -> str:
+        return "2026-12-20_12-00-00"
+
+
+class _AliveWorker:
+    name = "fake-can-worker"
+
+    def __init__(self, alive: bool = True) -> None:
+        self._alive = alive
+
+    def is_alive(self) -> bool:
+        return self._alive
+
+
+def _sample_pack_dict(*, include_rom_defaults_only: bool = False) -> dict:
+    rom_lt: dict
+    if include_rom_defaults_only:
+        rom_lt = {
+            "pool_size": 1024,
+            "max_slots": 8,
+            "max_slot_length": 256,
+            "staging_size": 64,
+            "allowed_windows": [[0x0100, 0x0300]],
+        }
+    else:
+        rom_lt = {
+            "protocol": "generic_ramtune_v1",
+            "pool_size": 2048,
+            "max_slots": 16,
+            "max_slot_length": 512,
+            "staging_size": 128,
+            "pool_base": 0x20001000,
+            "allowed_windows": [[0x0100, 0x0200], [0x0240, 0x02C0]],
+            "direct_scalars": [
+                {
+                    "scalar_id": 0,
+                    "name": "fuel_k_factor",
+                    "rom_addr": 0x0110,
+                    "shadow_off": 0x00,
+                    "width": 2,
+                    "total_bytes": 2,
+                    "allowed_sub_offs": [0],
+                    "reject_zero": True,
+                    "requires_mscf": False,
+                },
+                {
+                    "scalar_id": 7,
+                    "name": "rev_limit_cut",
+                    "rom_addr": None,
+                    "shadow_off": 0x10,
+                    "width": 2,
+                    "total_bytes": 8,
+                    "allowed_sub_offs": [0, 2, 4, 6],
+                    "reject_zero": False,
+                    "requires_mscf": True,
+                },
+            ],
+        }
+
+    return {
+        "schema_version": 1,
+        "roms": [
+            {
+                "rom_id": {
+                    "xmlid": "SYNTH_LT01",
+                    "internal_id_address": 0x0010,
+                    "internal_id_string": "SYNTH_LT01",
+                    "ecu_id": "SYNTH_LT01",
+                    "make": "Generic",
+                    "model": "Bench",
+                    "file_size": 0x400,
+                },
+                "checksum_layout": {
+                    "key": "synth_dual",
+                    "rom_size": 0x400,
+                    "recalculation_order": ["sum16_cal", "runtime32_main"],
+                    "sum16": [
+                        {
+                            "key": "sum16_cal",
+                            "field": 0x03F0,
+                            "start": 0x0000,
+                            "end": 0x03F2,
+                            "exclusions": [0x03F0],
+                        }
+                    ],
+                    "runtime32": [
+                        {
+                            "key": "runtime32_main",
+                            "sum_field": 0x03F8,
+                            "xor_field": 0x03FC,
+                            "start": 0x0000,
+                            "end": 0x0400,
+                            "exclusions": [0x03F8, 0x03FC],
+                        }
+                    ],
+                },
+                "live_tuning": rom_lt,
+                "tables": [
+                    {
+                        "id": "fuel_map",
+                        "type": "3D",
+                        "name": "Base Fuel Map",
+                        "category": "Fuel",
+                        "address": 0x0120,
+                        "storage_type": "uint8",
+                        "endian": "big",
+                        "size_x": 4,
+                        "size_y": 2,
+                        "scaling": {
+                            "units": "raw",
+                            "expression": "x",
+                            "to_raw": "x",
+                            "format": "0",
+                        },
+                        "live_tuning": {
+                            "capability": "2d_finisher",
+                            "linked_addresses": [0x0130, 0x0140],
+                            "map_slot": 1,
+                        },
+                        "x_axis": {
+                            "kind": "rom",
+                            "name": "RPM",
+                            "address": 0x0160,
+                            "storage_type": "uint8",
+                            "endian": "big",
+                            "length": 4,
+                            "scaling": {
+                                "units": "RPM",
+                                "expression": "x * 50",
+                                "to_raw": "x / 50",
+                                "format": "0",
+                            },
+                            "live_tuning": {
+                                "capability": "explicit_axis",
+                                "axis_mono": "u8",
+                            },
+                        },
+                        "y_axis": {
+                            "kind": "static",
+                            "name": "Row",
+                            "length": 2,
+                            "static_values": [0, 1],
+                        },
+                    },
+                    {
+                        "id": "rev_limit_map1",
+                        "type": "1D",
+                        "name": "Rev Limit Slot 1",
+                        "category": "Limiters",
+                        "address": 0x0180,
+                        "storage_type": "uint16",
+                        "endian": "big",
+                        "size_x": 1,
+                        "size_y": 1,
+                        "scaling": {
+                            "units": "RPM",
+                            "expression": "x",
+                            "to_raw": "x",
+                            "format": "0",
+                        },
+                        "live_tuning": {
+                            "capability": "ms_limiter_shadow",
+                            "scalar_id": 7,
+                            "sub_off": 2,
+                            "map_slot": 1,
+                        },
+                    },
+                    {
+                        "id": "flash_only_tbl",
+                        "type": "1D",
+                        "name": "Flash Only Parameter",
+                        "category": "Misc",
+                        "address": 0x0190,
+                        "storage_type": "uint8",
+                        "endian": "big",
+                        "size_x": 1,
+                        "size_y": 1,
+                        "scaling": {
+                            "units": "raw",
+                            "expression": "x",
+                            "to_raw": "x",
+                            "format": "0",
+                        },
+                        "live_tuning": {
+                            "capability": "flash_only",
+                        },
+                    },
+                ],
+            }
+        ],
+    }
+
+
+def _make_sample_image() -> bytearray:
+    buf = bytearray(0x400)
+    buf[0x0010 : 0x0010 + len(b"SYNTH_LT01")] = b"SYNTH_LT01"
+    for idx in range(8):
+        buf[0x0120 + idx] = 10 + idx
+    for idx in range(4):
+        buf[0x0160 + idx] = 20 + idx * 10
+    return buf
+
+
+class _StubLiveManager:
+    """Minimal neutral manager implementing ``LiveTuningManagerProtocol``."""
+
+    def __init__(self, session: RomSession) -> None:
+        self._session = session
+        self._status = LiveTuningStatus(pool_size=2048)
+        self._listeners: list[LiveTuningStateListener] = []
+
+    @property
+    def armed(self) -> bool:
+        return self._status.armed
+
+    @property
+    def status(self) -> LiveTuningStatus:
+        return self._status
+
+    @property
+    def session(self) -> RomSession:
+        return self._session
+
+    def add_listener(self, listener: LiveTuningStateListener) -> None:
+        if listener not in self._listeners:
+            self._listeners.append(listener)
+
+    def remove_listener(self, listener: LiveTuningStateListener) -> None:
+        if listener in self._listeners:
+            self._listeners.remove(listener)
+
+    def arm(self, session_key: int | None = None) -> LiveTuningStatus:
+        del session_key
+        self._status = LiveTuningStatus(armed=True, connected=True, pool_size=2048)
+        return self._status
+
+    def disarm(
+        self,
+        *,
+        revert: bool = False,
+        lock_keep_ram: bool = False,
+        session_key: int | None = None,
+    ) -> LiveTuningStatus:
+        del revert, session_key
+        self._status = LiveTuningStatus(
+            armed=False, locked_keep_ram=lock_keep_ram, connected=True, pool_size=2048
+        )
+        return self._status
+
+    def revert_all(self) -> LiveTuningStatus:
+        self._status = LiveTuningStatus(armed=self._status.armed, connected=True, pool_size=2048)
+        return self._status
+
+    def readback_verify_all(self) -> tuple[bool, list[str]]:
+        return True, []
+
+    def reconnect_sync(self) -> LiveTuningStatus:
+        return self._status
+
+    def unmap_slot(self, slot: int) -> LiveTuningStatus:
+        del slot
+        return self._status
+
+    def cell_state(self, rom_addr: int) -> LiveSyncState:
+        del rom_addr
+        return LiveSyncState.IDLE
+
+    def table_state(self, table) -> LiveSyncState:
+        del table
+        return LiveSyncState.IDLE
+
+    def on_bus_disconnect(self) -> None:
+        self._status = LiveTuningStatus(armed=False, connected=False, pool_size=2048)
+
+    def on_ecu_reset(self) -> None:
+        self._status = LiveTuningStatus(armed=False, connected=False, pool_size=2048)
+
+    def on_active_map_slot_changed(self, map_slot: int | None) -> None:
+        del map_slot
+
+    def close(self) -> None:
+        self._listeners.clear()
+
+
+class _MatchingLiveTuningProvider:
+    provider_id = "acme.ramtune"
+    display_name = "Acme Live Tuning"
+
+    def supports_rom(self, rom_def: RomDefinition) -> bool:
+        lt = getattr(rom_def, "live_tuning", None)
+        return lt is not None and lt.protocol == "generic_ramtune_v1"
+
+    def create_manager(self, session: RomSession, controller, **kwargs) -> _StubLiveManager:
+        del controller, kwargs
+        return _StubLiveManager(session)
+
+
+class _OtherLiveTuningProvider:
+    provider_id = "other.ramtune"
+    display_name = "Other Live Tuning"
+
+    def supports_rom(self, rom_def: RomDefinition) -> bool:
+        lt = getattr(rom_def, "live_tuning", None)
+        return lt is not None and lt.protocol == "other_protocol_v2"
+
+    def create_manager(self, session: RomSession, controller, **kwargs):
+        del session, controller, kwargs
+        return None
+
+
+class _LegacyLiveTuningProvider:
+    provider_id = "legacy.live"
+    display_name = "Legacy Stub Provider"
+
+
+class _BrokenLiveTuningProvider:
+    provider_id = "broken.live"
+    display_name = "Broken Provider"
+
+    def supports_rom(self, rom_def) -> bool:
+        del rom_def
+        raise RuntimeError("boom in supports_rom")
+
+    def create_manager(self, session, controller, **kwargs):
+        del session, controller, kwargs
+        return None
+
+
+class _LiveTuningPlugin:
+    manifest = PluginManifest(
+        plugin_id="acme.live_tuning",
+        name="Acme Live Tuning Plugin",
+        version="1.0.0",
+        api_version=PLUGIN_API_VERSION,
+        capabilities=("live_tuning",),
+        builtin=True,
+    )
+
+    def register_core(self, ctx: PluginContext) -> None:
+        ctx.register_live_tuning(_MatchingLiveTuningProvider())
+
+
+class LiveTuningMetadataAndContractsTest(unittest.TestCase):
+    def test_parse_full_live_tuning_metadata_from_json_pack(self) -> None:
+        pack = parse_definition_pack_document(_sample_pack_dict())
+        rom = pack.by_id("SYNTH_LT01")
+        self.assertIsNotNone(rom)
+        assert rom is not None
+
+        lt = rom.live_tuning
+        self.assertIsInstance(lt, LiveTuningRomMeta)
+        assert lt is not None
+        self.assertEqual(lt.protocol, "generic_ramtune_v1")
+        self.assertEqual(lt.pool_size, 2048)
+        self.assertEqual(lt.max_slots, 16)
+        self.assertEqual(lt.max_slot_length, 512)
+        self.assertEqual(lt.staging_size, 128)
+        self.assertEqual(lt.pool_base, 0x20001000)
+        self.assertEqual(lt.allowed_windows, ((0x0100, 0x0200), (0x0240, 0x02C0)))
+
+        self.assertTrue(lt.contains_rom_range(0x0100, 0x100))
+        self.assertTrue(lt.contains_rom_range(0x0240, 0x80))
+        self.assertFalse(lt.contains_rom_range(0x0100, 0x101))
+        self.assertFalse(lt.contains_rom_range(0x01F0, 0x60))
+        self.assertFalse(lt.contains_rom_range(0x0120, 0))
+        self.assertFalse(lt.contains_rom_range(0x0120, -4))
+
+        s0 = lt.scalar_by_id(0)
+        self.assertIsInstance(s0, LiveTuningDirectScalarMeta)
+        assert s0 is not None
+        self.assertEqual(s0.name, "fuel_k_factor")
+        self.assertEqual(s0.rom_addr, 0x0110)
+        self.assertEqual(s0.width, 2)
+        self.assertEqual(s0.total_bytes, 2)
+        self.assertEqual(s0.allowed_sub_offs, (0,))
+        self.assertTrue(s0.reject_zero)
+        self.assertFalse(s0.requires_mscf)
+
+        s7 = lt.scalar_by_id(7)
+        assert s7 is not None
+        self.assertIsNone(s7.rom_addr)
+        self.assertEqual(s7.shadow_off, 0x10)
+        self.assertEqual(s7.total_bytes, 8)
+        self.assertEqual(s7.allowed_sub_offs, (0, 2, 4, 6))
+        self.assertTrue(s7.requires_mscf)
+        self.assertIsNone(lt.scalar_by_id(99))
+
+        fuel = rom.table_by_id("fuel_map")
+        assert fuel is not None
+        self.assertIsInstance(fuel.live_tuning, LiveTuningTableMeta)
+        assert fuel.live_tuning is not None
+        self.assertTrue(fuel.live_tuning.is_live_tunable)
+        self.assertEqual(fuel.live_tuning.capability, "2d_finisher")
+        self.assertEqual(fuel.live_tuning.linked_addresses, (0x0130, 0x0140))
+        self.assertEqual(fuel.live_tuning.map_slot, 1)
+
+        assert fuel.x_axis is not None and fuel.x_axis.live_tuning is not None
+        self.assertTrue(fuel.x_axis.live_tuning.is_live_tunable)
+        self.assertEqual(fuel.x_axis.live_tuning.capability, "explicit_axis")
+        self.assertEqual(fuel.x_axis.live_tuning.axis_mono, "u8")
+
+        assert fuel.y_axis is not None
+        self.assertIsNone(fuel.y_axis.live_tuning)
+
+        rev = rom.table_by_id("rev_limit_map1")
+        assert rev is not None and rev.live_tuning is not None
+        self.assertTrue(rev.live_tuning.is_live_tunable)
+        self.assertEqual(rev.live_tuning.scalar_id, 7)
+        self.assertEqual(rev.live_tuning.sub_off, 2)
+        self.assertEqual(rev.live_tuning.map_slot, 1)
+
+        flash_only = rom.table_by_id("flash_only_tbl")
+        assert flash_only is not None and flash_only.live_tuning is not None
+        self.assertFalse(flash_only.live_tuning.is_live_tunable)
+
+    def test_neutral_defaults_for_live_tuning_rom_and_table_meta(self) -> None:
+        default_rom_meta = LiveTuningRomMeta()
+        self.assertEqual(default_rom_meta.protocol, "")
+        self.assertEqual(default_rom_meta.pool_base, 0)
+        self.assertEqual(default_rom_meta.pool_size, 0)
+        self.assertEqual(default_rom_meta.allowed_windows, ())
+        self.assertEqual(default_rom_meta.direct_scalars, ())
+
+        default_tbl_meta = LiveTuningTableMeta()
+        self.assertEqual(default_tbl_meta.capability, "flash_only")
+        self.assertFalse(default_tbl_meta.is_live_tunable)
+
+        pack = parse_definition_pack_document(
+            _sample_pack_dict(include_rom_defaults_only=True)
+        )
+        rom = pack.by_id("SYNTH_LT01")
+        assert rom is not None and rom.live_tuning is not None
+        self.assertEqual(rom.live_tuning.protocol, "")
+        self.assertEqual(rom.live_tuning.pool_base, 0)
+
+    def test_live_tuning_status_error_and_protocol_exports(self) -> None:
+        slot = LiveSlotAllocation(
+            slot=0,
+            rom_addr=0x0120,
+            pool_off=0x00,
+            length=8,
+            flags=1,
+            gen=2,
+            table_name="Base Fuel Map",
+        )
+        status = LiveTuningStatus(
+            armed=True,
+            connected=True,
+            active_slots=(slot,),
+            pool_used=8,
+            pool_size=2048,
+            fingerprint_hex="DEADBEEF",
+        )
+        self.assertEqual(status.active_slot_count, 1)
+        self.assertEqual(LiveSyncState.SYNCED.value, "synced")
+
+        err = LiveTuningError("gate rejected", status="ERR_LOCKED")
+        self.assertEqual(str(err), "gate rejected")
+        self.assertEqual(err.status, "ERR_LOCKED")
+
+        pack = parse_definition_pack_document(_sample_pack_dict())
+        rom = pack.by_id("SYNTH_LT01")
+        assert rom is not None
+        session = RomSession(rom, bytes(_make_sample_image()))
+        mgr = _StubLiveManager(session)
+        self.assertIsInstance(mgr, LiveTuningManagerProtocol)
+        self.assertIs(LiveTuningSession, LiveTuningManagerProtocol)
+
+        for name in (
+            "LiveTuningProvider",
+            "LiveTuningRegistry",
+            "LiveTuningManagerProtocol",
+            "LiveTuningSession",
+            "LiveSyncState",
+            "LiveTuningError",
+            "LiveSlotAllocation",
+            "LiveTuningStatus",
+            "LiveTuningStateListener",
+            "LiveTuningTableMeta",
+            "LiveTuningDirectScalarMeta",
+            "LiveTuningRomMeta",
+            "TransactionListener",
+        ):
+            self.assertTrue(hasattr(sdk, name), f"nulz.sdk missing {name}")
+            self.assertIn(name, sdk.__all__)
+
+
+class RomSessionLiveHooksTest(unittest.TestCase):
+    def test_checksum_offsets_cover_layout_xml_and_synced_offsets(self) -> None:
+        pack = parse_definition_pack_document(_sample_pack_dict())
+        rom = pack.by_id("SYNTH_LT01")
+        assert rom is not None
+        rom_with_xml = RomDefinition(
+            rom_id=rom.rom_id,
+            checksum_layout=rom.checksum_layout,
+            tables=rom.tables,
+            xml_checksums=(
+                XmlChecksumDef(type="subarudbw16", sum_loc=0x03E0, xor_loc=0x03E4),
+                XmlChecksumDef(type="subarudbw32", sum_loc=0x03D0, xor_loc=0x03D8),
+            ),
+            live_tuning=rom.live_tuning,
+        )
+        session = RomSession(rom_with_xml, bytes(_make_sample_image()))
+        offsets = session.checksum_offsets()
+
+        for expected in (
+            *range(0x03F0, 0x03F2),
+            *range(0x03F8, 0x0400),
+            *range(0x03E0, 0x03E2),
+            *range(0x03E4, 0x03E6),
+            *range(0x03D0, 0x03D4),
+            *range(0x03D8, 0x03DC),
+        ):
+            self.assertIn(expected, offsets)
+        self.assertNotIn(0x0120, offsets)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = Path(tmpdir) / "out.bin"
+            session.write_table_cells("fuel_map", {(0, 0): 99.0})
+            session.save_as(out_path, recalculate_checksums=True)
+            after_save = session.checksum_offsets()
+            self.assertTrue(offsets.issubset(after_save))
+
+    def test_transaction_listeners_emit_commit_undo_redo_and_unsubscribe(self) -> None:
+        pack = parse_definition_pack_document(_sample_pack_dict())
+        rom = pack.by_id("SYNTH_LT01")
+        assert rom is not None
+        session = RomSession(rom, bytes(_make_sample_image()))
+
+        events: list[tuple[str, str | None, int]] = []
+
+        def listener(tx: Transaction, kind: str) -> None:
+            events.append((kind, tx.table_id, len(tx.changes)))
+
+        session.add_transaction_listener(listener)
+        session.add_transaction_listener(listener)  # duplicate ignored
+
+        self.assertTrue(session.write_table_cells("fuel_map", {(0, 0): 42.0}))
+        self.assertEqual(events, [("commit", "fuel_map", 1)])
+
+        undone = session.undo()
+        self.assertIsNotNone(undone)
+        self.assertEqual(events[-1], ("undo", "fuel_map", 1))
+
+        redone = session.redo()
+        self.assertIsNotNone(redone)
+        self.assertEqual(events[-1], ("redo", "fuel_map", 1))
+
+        session.remove_transaction_listener(listener)
+        session.remove_transaction_listener(listener)  # idempotent
+        self.assertTrue(session.write_table_cells("fuel_map", {(0, 1): 77.0}))
+        self.assertEqual(len(events), 3)
+
+
+class LiveTuningPluginContractTest(unittest.TestCase):
+    def test_registry_for_rom_and_plugin_host_contract(self) -> None:
+        pack = parse_definition_pack_document(_sample_pack_dict())
+        rom = pack.by_id("SYNTH_LT01")
+        assert rom is not None
+
+        reg = LiveTuningRegistry(
+            (
+                _MatchingLiveTuningProvider(),
+                _OtherLiveTuningProvider(),
+                _LegacyLiveTuningProvider(),  # type: ignore[arg-type]
+                _BrokenLiveTuningProvider(),
+            )
+        )
+        matched = reg.for_rom(rom)
+        self.assertEqual([p.provider_id for p in matched], ["acme.ramtune"])
+        self.assertIsInstance(matched[0], LiveTuningProvider)
+
+        host = PluginHost()
+        host.register_builtin(_LiveTuningPlugin())
+        records = host.load_core(include_entry_points=False)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].state, "loaded")
+        self.assertEqual(
+            [p.provider_id for p in host.live_tuning_providers.for_rom(rom)],
+            ["acme.ramtune"],
+        )
+
+        self.assertTrue(host.unload_plugin("acme.live_tuning"))
+        self.assertEqual(host.live_tuning_providers.providers(), ())
+        self.assertEqual(host.live_tuning_providers.for_rom(rom), ())
+
+        report = verify_plugin_contract(_LiveTuningPlugin())
+        self.assertTrue(report.passed, f"contract issues: {report.issues}")
+        self.assertEqual(report.errors, ())
+        self.assertEqual(report.warnings, ())
+
+
+class ControllerLiveTuningHooksTest(unittest.TestCase):
+    def _make_controller(self) -> tuple[dashboard_controller.DashboardController, _FakeClock, list[str]]:
+        clock = _FakeClock()
+        control_statuses: list[str] = []
+        ctrl = dashboard_controller.DashboardController(
+            model=model.TelemetryModel(),
+            settings=dashboard_settings.Settings(),
+            inbox=Inbox(clock),
+            clock=clock,
+            on_control_status=control_statuses.append,
+        )
+        ctrl.generation = 1
+        return ctrl, clock, control_statuses
+
+    def test_allocate_request_id_is_thread_safe(self) -> None:
+        ctrl, _clock, _statuses = self._make_controller()
+
+        def worker(_idx: int) -> list[int]:
+            return [ctrl._allocate_request_id() for _ in range(100)]
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(worker, range(8)))
+        all_ids = [rid for batch in results for rid in batch]
+        self.assertEqual(len(all_ids), 800)
+        self.assertEqual(len(set(all_ids)), 800)
+        self.assertEqual(min(all_ids), 1)
+        self.assertEqual(max(all_ids), 800)
+
+    def test_can_rx_listener_filtering_and_large_burst_capture_to_pump_dedup(self) -> None:
+        ctrl, clock, _statuses = self._make_controller()
+        port = ctrl.allocate_source_port()
+        capture = ctrl.source_capture()
+
+        filtered_rx: list[tuple[int, bytes]] = []
+        wildcard_rx: list[tuple[int, bytes]] = []
+        ctrl.add_can_rx_listener(0x5A0, lambda arb, data: filtered_rx.append((arb, data)))
+        ctrl.add_can_rx_listener(None, lambda arb, data: wildcard_rx.append((arb, data)))
+
+        # Simulate a 300-frame multi-packet burst (>200) passing through capture AND inbox pump.
+        for idx in range(300):
+            ts = clock.advance(0.001)
+            payload = bytes([idx & 0xFF, (idx >> 8) & 0xFF, 0, 0, 0, 0, 0, 0])
+            frame = FrameRecord(
+                arbitration_id=0x5A0,
+                data=payload,
+                timestamp=ts,
+                received_monotonic=ts,
+            )
+            stamped = capture(frame, stamp=True)
+            port(stamped)
+
+        # Also send an unrelated ID and a remote frame through capture + pump.
+        ts = clock.advance(0.001)
+        other_frame = FrameRecord(
+            arbitration_id=0x5A1,
+            data=b"\xAA" * 8,
+            timestamp=ts,
+            received_monotonic=ts,
+        )
+        port(capture(other_frame, stamp=True))
+        rtr_frame = FrameRecord(
+            arbitration_id=0x5A0,
+            data=b"",
+            timestamp=ts,
+            received_monotonic=ts,
+            is_remote_frame=True,
+        )
+        port(capture(rtr_frame, stamp=True))
+
+        # Capture already delivered each frame once.
+        self.assertEqual(len(filtered_rx), 300)
+        self.assertEqual(len(wildcard_rx), 301)
+
+        # Drain all 302 frames via pump_step; zero replays must occur.
+        while ctrl.pump_step().more_work:
+            pass
+        self.assertEqual(len(filtered_rx), 300)
+        self.assertEqual(len(wildcard_rx), 301)
+
+        # A frame injected directly into the inbox (bypassing capture) is still delivered once.
+        ts = clock.advance(0.001)
+        direct_frame = FrameRecord(
+            arbitration_id=0x5A0,
+            data=b"\xDE\xAD\xBE\xEF\x01\x02\x03\x04",
+            timestamp=ts,
+            received_monotonic=ts,
+        )
+        port(direct_frame)
+        ctrl.pump_step()
+        self.assertEqual(len(filtered_rx), 301)
+        self.assertEqual(filtered_rx[-1], (0x5A0, b"\xDE\xAD\xBE\xEF\x01\x02\x03\x04"))
+
+        # Unsubscribe removes callbacks cleanly.
+        ctrl.remove_can_rx_listener(filtered_rx.append)  # non-registered noop
+        cb = lambda arb, data: filtered_rx.append((arb, data))
+        ctrl.add_can_rx_listener(0x5A0, cb)
+        ctrl.remove_can_rx_listener(cb)
+
+        # stop_source clears any un-pumped capture dedup entries.
+        pending_frame = FrameRecord(
+            arbitration_id=0x5A0,
+            data=b"\x00" * 8,
+            timestamp=clock.advance(0.001),
+            received_monotonic=clock.monotonic(),
+        )
+        capture(pending_frame, stamp=True)
+        self.assertGreater(len(ctrl._can_rx_capture_seen), 0)
+        ctrl.stop_source()
+        self.assertEqual(len(ctrl._can_rx_capture_seen), 0)
+
+    def test_send_can_frame_validation_gates_and_live_tuning_control_status(self) -> None:
+        ctrl, _clock, control_statuses = self._make_controller()
+        payload = bytes(range(8))
+
+        # Validation errors.
+        with self.assertRaises(ValueError):
+            ctrl.send_can_frame(0x500, b"\x01\x02")
+        with self.assertRaises(ValueError):
+            ctrl.send_can_frame(0x800, payload)
+        with self.assertRaises(ValueError):
+            ctrl.send_can_frame(-1, payload)
+        with self.assertRaises(TypeError):
+            ctrl.send_can_frame(True, payload)  # type: ignore[arg-type]
+
+        # Stopped session rejected.
+        self.assertFalse(ctrl.send_can_frame(0x500, payload))
+
+        # Active mailbox but listen-only rejected.
+        mailbox = sources.ControlMailbox(capacity=8)
+        ctrl.control_requests = mailbox
+        ctrl.control_active = False
+        ctrl.worker = _AliveWorker(True)
+        self.assertFalse(ctrl.send_can_frame(0x500, payload))
+
+        # Demo rejected.
+        ctrl.control_active = True
+        ctrl.demo_source = True
+        self.assertFalse(ctrl.send_can_frame(0x500, payload))
+        ctrl.demo_source = False
+
+        # Replay rejected.
+        ctrl.player = mock.Mock()
+        self.assertFalse(ctrl.send_can_frame(0x500, payload))
+        ctrl.player = None
+
+        # Dead worker rejected.
+        ctrl.worker = _AliveWorker(False)
+        self.assertFalse(ctrl.send_can_frame(0x500, payload))
+
+        # Active ACK session succeeds for standard and extended frames.
+        ctrl.worker = _AliveWorker(True)
+        self.assertTrue(ctrl.send_can_frame(0x500, payload))
+        self.assertTrue(
+            ctrl.send_can_frame(0x18DAF110, payload, command="custom_cmd", is_extended_id=True)
+        )
+        drained = [mailbox.get_nowait(), mailbox.get_nowait()]
+        self.assertTrue(mailbox.empty())
+        self.assertEqual(len(drained), 2)
+        self.assertEqual(drained[0].command, "live_tuning")
+        self.assertEqual(drained[0].can_id, 0x500)
+        self.assertEqual(drained[0].payload, payload)
+        self.assertFalse(drained[0].is_extended_id)
+        self.assertTrue(drained[0].final)
+        self.assertEqual(drained[1].command, "custom_cmd")
+        self.assertEqual(drained[1].can_id, 0x18DAF110)
+        self.assertTrue(drained[1].is_extended_id)
+
+        # Retry on transient "busy" up to 5 attempts.
+        outcomes = iter(["busy", "busy", "accepted"])
+        with mock.patch.object(
+            ctrl, "_submit_control_batch", side_effect=lambda _b: next(outcomes)
+        ) as submit_mock:
+            self.assertTrue(ctrl.send_can_frame(0x500, payload))
+            self.assertEqual(submit_mock.call_count, 3)
+
+        # ControlStatus("sent", ..., "live_tuning") must NOT overwrite control_status.
+        port = ctrl.allocate_source_port()
+        ctrl.set_control_status("Control: ready")
+        before_len = len(control_statuses)
+        port(sources.ControlStatus("sent", "tx ok", "live_tuning"))
+        ctrl.pump_step()
+        self.assertEqual(ctrl.control_status, "Control: ready")
+        self.assertEqual(len(control_statuses), before_len)
+
+        # ControlStatus("error", ..., "live_tuning") DOES update control_status.
+        port(sources.ControlStatus("error", "tx failed", "live_tuning"))
+        ctrl.pump_step()
+        self.assertEqual(ctrl.control_status, "Control error: tx failed")
+
+    def test_bus_lifecycle_listeners_and_disconnect_rules(self) -> None:
+        ctrl, clock, _statuses = self._make_controller()
+        events: list[str] = []
+        ctrl.add_bus_lifecycle_listener(events.append)
+
+        # Stopping while already stopped emits nothing.
+        ctrl.stop_source()
+        self.assertEqual(events, [])
+
+        # Stopping a demo session emits nothing.
+        ctrl.demo_source = True
+        ctrl.source_state = "connected"
+        ctrl.worker = _AliveWorker(True)
+        ctrl.stop_source()
+        self.assertEqual(events, [])
+
+        # Stopping an active live CAN session emits "disconnected".
+        ctrl.source_state = "connected"
+        ctrl.worker = _AliveWorker(True)
+        ctrl.stop_source()
+        self.assertEqual(events, ["disconnected"])
+
+        # WorkerExited in pump_step emits "disconnected".
+        events.clear()
+        port = ctrl.allocate_source_port()
+        port(WorkerExited(at=clock.advance(1.0), detail="adapter removed"))
+        ctrl.pump_step()
+        self.assertEqual(events, ["disconnected"])
+
+        # Plugins/decoders can emit ecu_reset and map_slot_changed directly.
+        ctrl.emit_bus_lifecycle("ecu_reset")
+        ctrl.emit_bus_lifecycle("map_slot_changed")
+        self.assertEqual(events, ["disconnected", "ecu_reset", "map_slot_changed"])
+
+        ctrl.remove_bus_lifecycle_listener(events.append)
+        ctrl.emit_bus_lifecycle("ecu_reset")
+        self.assertEqual(events, ["disconnected", "ecu_reset", "map_slot_changed"])
+
+
+if __name__ == "__main__":
+    unittest.main()

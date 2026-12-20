@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import inspect
+import math
 from pathlib import Path
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 import uuid
 
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox, QPushButton, QToolButton
+from PySide6.QtCore import QObject, QSize, Qt, Signal
+from PySide6.QtWidgets import (
+    QFileDialog,
+    QInputDialog,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QToolButton,
+)
 
 from nulz import settings as dashboard_settings
 from nulz.extensions import (
@@ -34,7 +43,7 @@ from nulz.qt_ui.rom.widgets import (
 )
 if TYPE_CHECKING:
     from nulz.qt_ui.shell import DashboardMainWindow
-from nulz.qt_ui.theme import ThemeTokens, scaled_px
+from nulz.qt_ui.theme import MONO_CSS, ThemeTokens, scaled_px
 from nulz.rom.def_manager import (
     DefinitionManager,
     DefinitionSourceEntry,
@@ -45,6 +54,12 @@ from nulz.rom.defs import (
     load_definition_pack,
 )
 from nulz.rom.engine import RomSession
+from nulz.rom.live_tuning import (
+    LiveSlotAllocation,
+    LiveTuningError,
+    LiveTuningManagerProtocol,
+    LiveTuningStatus,
+)
 from nulz.rom.manager import (
     CrossRomCopyResult,
     RomSessionManager,
@@ -111,6 +126,13 @@ ROM_DOCK_SPEC = DockSpec(
 )
 
 
+class _LiveTuningSignalBridge(QObject):
+    """Thread-safe Qt signal bridge for Live Tuning lifecycle and status notifications."""
+
+    bus_event = Signal(str)
+    status_changed = Signal(object, object)
+
+
 class RomWorkbenchPlugin:
     """Self-contained ROM calibration plugin registered solely through workbench extensions."""
 
@@ -124,6 +146,15 @@ class RomWorkbenchPlugin:
         self._compare_view: TableViewMode = "current"
         self.tracker = RomLiveTracker(axis_bindings=window.plugin_host.axis_bindings)
         self.tracker.attach_controller(window.controller)
+        self._live_tuning: LiveTuningManagerProtocol | None = None
+        self._live_tuning_listener: Callable[[LiveTuningStatus], None] | None = None
+        self._live_tuning_tx_session: RomSession | None = None
+        self._last_live_error_toasted: str = ""
+        self._lt_bridge = _LiveTuningSignalBridge(window)
+        self._lt_bridge.bus_event.connect(self._handle_bus_lifecycle_event)
+        self._lt_bridge.status_changed.connect(self._apply_live_tuning_status)
+        if hasattr(window.controller, "add_bus_lifecycle_listener"):
+            window.controller.add_bus_lifecycle_listener(self._on_bus_lifecycle_event)
 
         # Register calibration widget specs and Qt factories.
         for spec in ROM_WIDGET_SPECS:
@@ -135,6 +166,7 @@ class RomWorkbenchPlugin:
         # Register ROM Calibration Tree side dock.
         window.dock_registry.register(ROM_DOCK_SPEC, replace=True)
         self.tree_dock = RomCalibrationTreeDock(window)
+        self.tree_dock.set_live_tuning_getter(lambda: self._live_tuning)
         self.tree_dock.table_open_requested.connect(self.open_table_widget)
         self.tree_dock.table_revert_requested.connect(self._revert_single_table)
         self.tree_dock.table_properties_requested.connect(self.open_table_properties)
@@ -166,6 +198,18 @@ class RomWorkbenchPlugin:
         self.status_pill.setToolTip("ROM session status (click for ROM Info or Open ROM)")
         self.status_pill.clicked.connect(self._on_pill_clicked)
         window.add_topbar_extension_widget(self.status_pill)
+
+        # Live Edit status pill in the Extensions toolbar (visible when ROM supports Live Tuning).
+        self.live_status_pill = QToolButton(window)
+        self.live_status_pill.setObjectName("RomLivePillBtn")
+        self.live_status_pill.setAutoRaise(False)
+        self.live_status_pill.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.live_status_pill.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.live_status_pill.setText("LIVE: OFF")
+        self.live_status_pill.setToolTip("ECU Live Edit status")
+        self.live_status_pill.clicked.connect(self._on_live_pill_clicked)
+        self.live_status_pill.hide()
+        window.add_topbar_extension_widget(self.live_status_pill)
 
         # Keep rom_toggle_btn off the tab strip now that PySide6-QtAds provides the side Auto-Hide tab.
         self.rom_toggle_btn = QPushButton("ROM", window.tab_bar)
@@ -397,6 +441,38 @@ class RomWorkbenchPlugin:
                     handler=lambda: self.revert_all(confirm=True),
                 ),
                 MenuItemSpec(
+                    item_id="rom.live.toggle_arm",
+                    label="Arm Live Edit",
+                    separator_before=True,
+                    checkable=True,
+                    order=82,
+                    handler=lambda: self.toggle_live_tuning_arm(interactive=True),
+                ),
+                MenuItemSpec(
+                    item_id="rom.live.revert_all",
+                    label="Disarm & Revert RAM",
+                    order=83,
+                    handler=lambda: self.live_revert_all(interactive=True),
+                ),
+                MenuItemSpec(
+                    item_id="rom.live.verify",
+                    label="Verify RAM Readback",
+                    order=84,
+                    handler=lambda: self.live_verify_readback(interactive=True),
+                ),
+                MenuItemSpec(
+                    item_id="rom.live.reconnect",
+                    label="Reconnect Sync",
+                    order=85,
+                    handler=lambda: self.live_reconnect_sync(interactive=True),
+                ),
+                MenuItemSpec(
+                    item_id="rom.live.commit_flash",
+                    label="Commit Changes to Flash...",
+                    order=86,
+                    handler=self.commit_live_to_rom_flash,
+                ),
+                MenuItemSpec(
                     item_id="rom.reset_trails",
                     label="Reset All Snake Trails",
                     separator_before=True,
@@ -434,6 +510,7 @@ class RomWorkbenchPlugin:
         if active is None or not active.has_compare:
             self.set_compare_view("current")
         self.tracker.set_session(active)
+        self._sync_live_tuning_for_active_session()
         self.tree_dock.set_open_sessions(
             self.session_manager.sessions, self.session_manager.active_session_id
         )
@@ -443,6 +520,570 @@ class RomWorkbenchPlugin:
         self._refresh_open_cards()
         self._refresh_chrome(tree_mode="rebuild")
         self.window.update_ecu_identity_label()
+
+    @property
+    def live_tuning(self) -> LiveTuningManagerProtocol | None:
+        return self._live_tuning
+
+    def set_live_tuning_manager(
+        self, manager: LiveTuningManagerProtocol | None
+    ) -> None:
+        """Bind an explicit live-tuning manager (for tests or custom providers)."""
+        if manager is self._live_tuning:
+            self._refresh_live_tuning_ui()
+            return
+        self._teardown_live_tuning()
+        if manager is not None:
+            self._live_tuning = manager
+            self._sync_initial_map_slot(manager)
+            self._attach_live_tuning_listener(manager)
+        self._refresh_live_tuning_ui()
+
+    def _current_telemetry_map_slot(self) -> int | None:
+        model = getattr(self.window.controller, "model", None)
+        if model is None:
+            return None
+        # ``selected_map`` / ``telemetry_map`` use 1-based human map numbers (1..5),
+        # whereas Live Tuning ``map_slot`` and raw ``active_map_index`` are 0-based (0..4).
+        candidates: list[Any] = [
+            getattr(model, "telemetry_map", None),
+            getattr(model, "selected_map", None),
+        ]
+        val_fn = getattr(model, "value", None)
+        if callable(val_fn):
+            for key in ("telemetry_map", "selected_map"):
+                try:
+                    candidates.append(val_fn(key))
+                except Exception:
+                    pass
+        for raw in candidates:
+            if raw is None or isinstance(raw, bool):
+                continue
+            if isinstance(raw, float) and not math.isfinite(raw):
+                continue
+            try:
+                map_num = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if map_num >= 1:
+                return map_num - 1
+        raw_idx = getattr(model, "active_map_index", None)
+        if raw_idx is None and callable(val_fn):
+            try:
+                raw_idx = val_fn("active_map_index")
+            except Exception:
+                raw_idx = None
+        if raw_idx is None:
+            raw_map = getattr(model, "raw", None)
+            if isinstance(raw_map, dict):
+                raw_idx = raw_map.get("active_map_index")
+        if raw_idx is not None and not isinstance(raw_idx, bool):
+            if isinstance(raw_idx, float) and not math.isfinite(raw_idx):
+                return None
+            try:
+                slot = int(raw_idx)
+            except (TypeError, ValueError):
+                return None
+            if 0 <= slot < 5:
+                return slot
+        return None
+
+    def _sync_initial_map_slot(self, mgr: LiveTuningManagerProtocol) -> None:
+        slot = self._current_telemetry_map_slot()
+        if slot is not None:
+            mgr.on_active_map_slot_changed(slot)
+
+    def _on_live_session_transaction(self, _tx: Any, _kind: str) -> None:
+        self._last_live_error_toasted = ""
+
+    def _attach_live_tuning_listener(self, mgr: LiveTuningManagerProtocol) -> None:
+        def _on_status(
+            status: LiveTuningStatus, _mgr: LiveTuningManagerProtocol = mgr
+        ) -> None:
+            self._on_live_tuning_state_changed(_mgr, status)
+
+        self._live_tuning_listener = _on_status
+        if hasattr(mgr, "add_listener"):
+            mgr.add_listener(_on_status)
+        elif hasattr(mgr, "add_state_listener"):
+            mgr.add_state_listener(_on_status)
+        self._live_tuning_tx_session = mgr.session
+        if hasattr(mgr.session, "add_transaction_listener"):
+            mgr.session.add_transaction_listener(self._on_live_session_transaction)
+
+    @staticmethod
+    def _live_status(mgr: LiveTuningManagerProtocol | None) -> LiveTuningStatus:
+        if mgr is None:
+            return LiveTuningStatus()
+        raw = getattr(mgr, "status", None)
+        if callable(raw):
+            res = raw()
+            return res if isinstance(res, LiveTuningStatus) else LiveTuningStatus()
+        if isinstance(raw, LiveTuningStatus):
+            return raw
+        return LiveTuningStatus()
+
+    @classmethod
+    def _live_error_text(cls, mgr: LiveTuningManagerProtocol | None) -> str:
+        if mgr is None:
+            return ""
+        direct = getattr(mgr, "last_error", "")
+        if direct:
+            return str(direct)
+        try:
+            return str(cls._live_status(mgr).last_error or "")
+        except Exception:
+            return ""
+
+    @classmethod
+    def _max_slots_for(
+        cls,
+        mgr: LiveTuningManagerProtocol | None,
+        session: RomSession | None,
+        status: LiveTuningStatus | None = None,
+    ) -> int:
+        if status is not None and getattr(status, "max_slots", 0):
+            return int(getattr(status, "max_slots"))
+        if mgr is not None and getattr(mgr, "max_slots", 0):
+            return int(getattr(mgr, "max_slots"))
+        rom_meta = session.definition.live_tuning if session is not None else None
+        if rom_meta is not None and getattr(rom_meta, "max_slots", 0):
+            return int(rom_meta.max_slots)
+        return 16
+
+    @staticmethod
+    def _call_manager_disarm(
+        mgr: LiveTuningManagerProtocol, *, revert: bool
+    ) -> LiveTuningStatus:
+        kwargs: dict[str, Any] = {"revert": revert}
+        try:
+            sig = inspect.signature(mgr.disarm)
+            if "lock_keep_ram" in sig.parameters:
+                kwargs["lock_keep_ram"] = not revert
+        except (TypeError, ValueError):
+            pass
+        return mgr.disarm(**kwargs)
+
+    def _push_live_error_toast(
+        self, error_text: str, *, prefix: str = "Live Edit"
+    ) -> None:
+        text = str(error_text).strip()
+        if not text:
+            return
+        if text == self._last_live_error_toasted:
+            return
+        self._last_live_error_toasted = text
+        self.window.toasts.push(f"{prefix}: {text}")
+
+    def _find_live_tuning_provider(self, session: RomSession | None) -> Any | None:
+        if session is None:
+            return None
+        registry = getattr(self.window.plugin_host, "live_tuning_providers", None)
+        if registry is None:
+            return None
+        for_rom = getattr(registry, "for_rom", None)
+        if callable(for_rom):
+            matches = tuple(for_rom(session.definition))
+            return matches[0] if matches else None
+        if session.definition.live_tuning is None:
+            return None
+        for provider in registry.providers():
+            supports = getattr(provider, "supports_rom", None)
+            if callable(supports) and supports(session.definition):
+                return provider
+        return None
+
+    def _teardown_live_tuning(self) -> None:
+        mgr = self._live_tuning
+        listener = self._live_tuning_listener
+        tx_session = self._live_tuning_tx_session
+        self._live_tuning = None
+        self._live_tuning_listener = None
+        self._live_tuning_tx_session = None
+        self._last_live_error_toasted = ""
+        if tx_session is not None and hasattr(tx_session, "remove_transaction_listener"):
+            tx_session.remove_transaction_listener(self._on_live_session_transaction)
+        if mgr is not None:
+            if listener is not None:
+                if hasattr(mgr, "remove_listener"):
+                    mgr.remove_listener(listener)
+                elif hasattr(mgr, "remove_state_listener"):
+                    mgr.remove_state_listener(listener)
+            if mgr.armed:
+                try:
+                    self._call_manager_disarm(mgr, revert=False)
+                except Exception:
+                    pass
+            if hasattr(mgr, "close"):
+                try:
+                    mgr.close()
+                except Exception:
+                    pass
+
+    def _ensure_live_tuning_manager(self) -> LiveTuningManagerProtocol | None:
+        active = self.session
+        if active is None:
+            return None
+        if self._live_tuning is not None and self._live_tuning.session is active:
+            return self._live_tuning
+        if self._live_tuning is not None:
+            self._teardown_live_tuning()
+        provider = self._find_live_tuning_provider(active)
+        if provider is None:
+            return None
+        create_mgr = getattr(provider, "create_manager", None)
+        if not callable(create_mgr):
+            return None
+        mgr = create_mgr(active, self.window.controller)
+        if mgr is None:
+            return None
+        try:
+            self._sync_initial_map_slot(mgr)
+            self._attach_live_tuning_listener(mgr)
+        except Exception:
+            if hasattr(mgr, "close"):
+                try:
+                    mgr.close()
+                except Exception:
+                    pass
+            raise
+        self._live_tuning = mgr
+        return mgr
+
+    def _sync_live_tuning_for_active_session(self) -> None:
+        active = self.session
+        if self._live_tuning is not None and self._live_tuning.session is active:
+            self._update_live_status_pill()
+            return
+        self._teardown_live_tuning()
+        if active is not None:
+            self._ensure_live_tuning_manager()
+        self._update_live_status_pill()
+
+    def _on_bus_lifecycle_event(self, event_name: str) -> None:
+        try:
+            self._lt_bridge.bus_event.emit(str(event_name))
+        except RuntimeError:
+            pass
+
+    def _handle_bus_lifecycle_event(self, event_name: str) -> None:
+        if getattr(self.window, "closed", False):
+            return
+        mgr = self._live_tuning
+        if mgr is None:
+            return
+        if event_name == "disconnected":
+            mgr.on_bus_disconnect()
+        elif event_name == "ecu_reset":
+            mgr.on_ecu_reset()
+        elif event_name == "map_slot_changed":
+            slot = self._current_telemetry_map_slot()
+            if slot is not None:
+                mgr.on_active_map_slot_changed(slot)
+
+    def _on_live_tuning_state_changed(
+        self, mgr: LiveTuningManagerProtocol, status: LiveTuningStatus
+    ) -> None:
+        try:
+            self._lt_bridge.status_changed.emit(mgr, status)
+        except RuntimeError:
+            pass
+
+    def _apply_live_tuning_status(
+        self, mgr: LiveTuningManagerProtocol | None, status: LiveTuningStatus
+    ) -> None:
+        if getattr(self.window, "closed", False):
+            return
+        if mgr is None or mgr is not self._live_tuning:
+            return
+        if status.last_error:
+            self._push_live_error_toast(status.last_error)
+        else:
+            self._last_live_error_toasted = ""
+        self._refresh_live_tuning_ui()
+
+    def _refresh_live_tuning_ui(self) -> None:
+        self._update_live_status_pill()
+        self._refresh_open_cards_live_state()
+        self.tree_dock.refresh_live_state()
+        self.window._sync_menu_states(force=True)
+
+    def _refresh_open_cards_live_state(self) -> None:
+        for card in self.window.workspace_area.canvas.all_cards():
+            if isinstance(card, (Rom3DWidgetCard, Rom2DWidgetCard, RomParamsWidgetCard)):
+                card.refresh_live_state()
+
+    def arm_live_tuning(
+        self,
+        *,
+        session_key: int | None = None,
+        expected_fingerprint: int | None = None,
+        interactive: bool = False,
+    ) -> LiveTuningStatus | None:
+        mgr = self._ensure_live_tuning_manager()
+        if mgr is None:
+            msg = "Live Edit is unavailable for the active ROM."
+            if interactive:
+                self.window.toasts.push(f"Live Edit: {msg}")
+                return None
+            raise LiveTuningError(msg)
+        self._sync_initial_map_slot(mgr)
+        self._last_live_error_toasted = ""
+        arm_kwargs: dict[str, Any] = {}
+        if session_key is not None:
+            arm_kwargs["session_key"] = session_key
+        if expected_fingerprint is not None:
+            arm_kwargs["expected_fingerprint"] = expected_fingerprint
+        try:
+            status = mgr.arm(**arm_kwargs)
+        except Exception as exc:
+            if interactive:
+                err_text = str(exc) or self._live_error_text(mgr)
+                self._push_live_error_toast(err_text, prefix="Live Edit arm failed")
+                return self._live_status(mgr)
+            raise
+        max_slots = self._max_slots_for(mgr, self.session, status)
+        self.window.toasts.push(
+            f"Live Edit armed ({status.active_slot_count}/{max_slots} slots, "
+            f"{status.pool_used}/{status.pool_size} B)"
+        )
+        return status
+
+    def disarm_live_tuning(
+        self,
+        *,
+        revert: bool = False,
+        interactive: bool = False,
+    ) -> LiveTuningStatus | None:
+        mgr = self._live_tuning
+        if mgr is None:
+            return None
+        prev_error = self._live_error_text(mgr)
+        if prev_error == self._last_live_error_toasted and "LOCK_KEEP_RAM" in prev_error:
+            self._last_live_error_toasted = ""
+        try:
+            status = self._call_manager_disarm(mgr, revert=revert)
+        except Exception as exc:
+            if interactive:
+                err_text = str(exc) or self._live_error_text(mgr)
+                self._push_live_error_toast(err_text, prefix="Live Edit disarm failed")
+                return self._live_status(mgr)
+            raise
+        if status.last_error and not status.locked_keep_ram:
+            self._push_live_error_toast(status.last_error)
+            return status
+        if revert:
+            self.window.toasts.push("Live Edit disarmed and ECU RAM reverted to Flash")
+        elif status.locked_keep_ram:
+            self.window.toasts.push("Live Edit disarmed (RAM overlays locked in ECU)")
+        else:
+            self.window.toasts.push("Live Edit disarmed")
+        return status
+
+    def toggle_live_tuning_arm(
+        self, *, interactive: bool = False
+    ) -> LiveTuningStatus | None:
+        mgr = self._live_tuning
+        if mgr is not None and mgr.armed:
+            return self.disarm_live_tuning(revert=False, interactive=interactive)
+        return self.arm_live_tuning(interactive=interactive)
+
+    def live_revert_all(self, *, interactive: bool = False) -> LiveTuningStatus | None:
+        mgr = self._ensure_live_tuning_manager()
+        if mgr is None:
+            if interactive:
+                self.window.toasts.push("Live Edit is unavailable for the active ROM.")
+                return None
+            raise LiveTuningError("Live Edit is unavailable for the active ROM.")
+        self._last_live_error_toasted = ""
+        try:
+            status = mgr.revert_all()
+        except Exception as exc:
+            if interactive:
+                err_text = str(exc) or self._live_error_text(mgr)
+                self._push_live_error_toast(err_text, prefix="ECU RAM revert failed")
+                return self._live_status(mgr)
+            raise
+        self.window.toasts.push("Reverted all live edits in ECU RAM")
+        return status
+
+    def live_verify_readback(self, *, interactive: bool = False) -> bool:
+        mgr = self._ensure_live_tuning_manager()
+        if mgr is None:
+            if interactive:
+                self.window.toasts.push("Live Edit is unavailable for the active ROM.")
+                return False
+            raise LiveTuningError("Live Edit is unavailable for the active ROM.")
+        self._last_live_error_toasted = ""
+        try:
+            raw_res = mgr.readback_verify_all()
+        except Exception as exc:
+            if interactive:
+                err_text = str(exc) or self._live_error_text(mgr)
+                self._push_live_error_toast(
+                    err_text, prefix="ECU RAM readback verify failed"
+                )
+                return False
+            raise
+        if isinstance(raw_res, tuple) and len(raw_res) == 2:
+            ok = bool(raw_res[0])
+            verify_errors = [str(e).strip() for e in (raw_res[1] or ()) if str(e).strip()]
+        else:
+            ok = bool(raw_res)
+            verify_errors = []
+        if ok:
+            self.window.toasts.push("ECU RAM readback verified OK")
+        elif interactive:
+            err_text = "; ".join(verify_errors) if verify_errors else self._live_error_text(mgr)
+            if err_text:
+                self._push_live_error_toast(err_text)
+        return ok
+
+    def live_reconnect_sync(
+        self, *, interactive: bool = False
+    ) -> tuple[LiveSlotAllocation, ...]:
+        mgr = self._ensure_live_tuning_manager()
+        if mgr is None:
+            if interactive:
+                self.window.toasts.push("Live Edit is unavailable for the active ROM.")
+                return ()
+            raise LiveTuningError("Live Edit is unavailable for the active ROM.")
+        self._last_live_error_toasted = ""
+        try:
+            raw_res = mgr.reconnect_sync()
+        except Exception as exc:
+            if interactive:
+                err_text = str(exc) or self._live_error_text(mgr)
+                self._push_live_error_toast(err_text, prefix="RAM slot discovery failed")
+                return ()
+            raise
+        if isinstance(raw_res, LiveTuningStatus):
+            st = raw_res
+            slots = tuple(st.active_slots)
+        else:
+            slots = tuple(raw_res)
+            st = self._live_status(mgr)
+        self.window.toasts.push(
+            f"Discovered {len(slots)} active ECU RAM slot(s) ({st.pool_used}/{st.pool_size} B)"
+        )
+        return slots
+
+    def commit_live_to_rom_flash(self) -> None:
+        if self.session is None:
+            return
+        if self._live_tuning is not None and self._live_tuning.armed:
+            status = self.disarm_live_tuning(revert=False, interactive=True)
+            if status is not None and status.last_error and not status.locked_keep_ram:
+                self.window.toasts.push(
+                    f"Warning: ECU RAM lock failed before flashing ({status.last_error}); "
+                    "verify bus connection before writing ROM."
+                )
+        self.window.open_flash_dialog()
+
+    def _on_live_pill_clicked(self) -> None:
+        if self.session is None:
+            return
+        menu = QMenu(self.window)
+        mgr = (
+            self._live_tuning
+            if (self._live_tuning is not None and self._live_tuning.session is self.session)
+            else None
+        )
+        st = self._live_status(mgr)
+        lt_avail = mgr is not None or self._find_live_tuning_provider(self.session) is not None
+
+        arm_act = menu.addAction(
+            "Disarm (Keep RAM)" if st.armed else "Arm Live Edit",
+            lambda: self.toggle_live_tuning_arm(interactive=True),
+        )
+        arm_act.setEnabled(lt_avail)
+        rev_act = menu.addAction(
+            "Disarm & Revert RAM",
+            lambda: self.live_revert_all(interactive=True),
+        )
+        rev_act.setEnabled(
+            mgr is not None
+            and (
+                st.armed
+                or st.locked_keep_ram
+                or st.ram_diverged
+                or st.active_slot_count > 0
+                or st.connected
+            )
+        )
+        ver_act = menu.addAction(
+            "Verify RAM Readback",
+            lambda: self.live_verify_readback(interactive=True),
+        )
+        ver_act.setEnabled(
+            mgr is not None and (st.connected or st.armed or st.locked_keep_ram)
+        )
+        rec_act = menu.addAction(
+            "Reconnect Sync",
+            lambda: self.live_reconnect_sync(interactive=True),
+        )
+        rec_act.setEnabled(lt_avail)
+        menu.addSeparator()
+        menu.addAction("Commit Changes to Flash...", self.commit_live_to_rom_flash)
+        menu.exec(self.live_status_pill.mapToGlobal(self.live_status_pill.rect().bottomLeft()))
+
+    def _update_live_status_pill(self) -> None:
+        session = self.session
+        mgr = (
+            self._live_tuning
+            if (self._live_tuning is not None and self._live_tuning.session is session)
+            else None
+        )
+        rom_meta = session.definition.live_tuning if session is not None else None
+        if session is None or (rom_meta is None and mgr is None):
+            self.live_status_pill.hide()
+            return
+
+        t = self.window.theme
+        st = self._live_status(mgr)
+        max_slots = self._max_slots_for(mgr, session, st)
+        pool_size = (
+            st.pool_size
+            if st.pool_size > 0
+            else (rom_meta.pool_size if rom_meta is not None else 0)
+        )
+        if st.armed:
+            text = f"LIVE: ARMED ({st.active_slot_count}/{max_slots}, {st.pool_used}/{pool_size} B)"
+            if st.ram_diverged:
+                accent = "#ef4444" if t.is_dark else "#dc2626"
+            else:
+                accent = "#22c55e" if t.is_dark else "#15803d"
+        elif st.ram_diverged:
+            text = "LIVE: DIVERGED (DISARMED)"
+            accent = "#ef4444" if t.is_dark else "#dc2626"
+        elif st.locked_keep_ram:
+            text = "LIVE: LOCKED (RAM)"
+            accent = "#f59e0b" if t.is_dark else "#b45309"
+        else:
+            text = "LIVE: OFF"
+            accent = t.muted
+
+        self.live_status_pill.setText(text)
+        border = accent if (st.armed or st.ram_diverged or st.locked_keep_ram) else t.line
+        self.live_status_pill.setStyleSheet(
+            f"QToolButton#RomLivePillBtn {{ color: {accent}; border: 1px solid {border}; "
+            f"border-radius: 3px; padding: 1px 6px; font-family: {MONO_CSS}; "
+            f"font-size: {scaled_px(10)}px; font-weight: 700; }}"
+        )
+        tip_lines = [f"Live Edit: {text}"]
+        if st.fingerprint_hex:
+            tip_lines.append(f"ECU Fingerprint: {st.fingerprint_hex}")
+        if st.active_slots:
+            slot_names = ", ".join(
+                f"#{s.slot} {s.table_name} ({s.length} B)" for s in st.active_slots[:6]
+            )
+            if len(st.active_slots) > 6:
+                slot_names += f", +{len(st.active_slots) - 6} more"
+            tip_lines.append(f"Active RAM slots: {slot_names}")
+        if st.last_error:
+            tip_lines.append(f"Last error: {st.last_error}")
+        self.live_status_pill.setToolTip("\n".join(tip_lines))
+        self.live_status_pill.show()
 
     @staticmethod
     def _dirty_summary_text(session: RomSession) -> str:
@@ -498,6 +1139,40 @@ class RomWorkbenchPlugin:
         if "rom.revert_all" in actions:
             actions["rom.revert_all"].setEnabled(mod_n > 0 or mod_bytes > 0)
 
+        lt_mgr = (
+            self._live_tuning
+            if (self._live_tuning is not None and self._live_tuning.session is self.session)
+            else None
+        )
+        lt_status = self._live_status(lt_mgr)
+        lt_avail = lt_mgr is not None or self._find_live_tuning_provider(self.session) is not None
+        if "rom.live.toggle_arm" in actions:
+            actions["rom.live.toggle_arm"].setEnabled(lt_avail)
+            actions["rom.live.toggle_arm"].setChecked(lt_status.armed)
+            actions["rom.live.toggle_arm"].setText(
+                "Disarm (Keep RAM)" if lt_status.armed else "Arm Live Edit"
+            )
+        if "rom.live.revert_all" in actions:
+            actions["rom.live.revert_all"].setEnabled(
+                lt_mgr is not None
+                and (
+                    lt_status.armed
+                    or lt_status.locked_keep_ram
+                    or lt_status.ram_diverged
+                    or lt_status.active_slot_count > 0
+                    or lt_status.connected
+                )
+            )
+        if "rom.live.verify" in actions:
+            actions["rom.live.verify"].setEnabled(
+                lt_mgr is not None
+                and (lt_status.connected or lt_status.armed or lt_status.locked_keep_ram)
+            )
+        if "rom.live.reconnect" in actions:
+            actions["rom.live.reconnect"].setEnabled(lt_avail)
+        if "rom.live.commit_flash" in actions:
+            actions["rom.live.commit_flash"].setEnabled(has_rom)
+
     def set_compare_view(self, mode: TableViewMode) -> None:
         self._compare_view = mode
         for card in self.window.workspace_area.canvas.all_cards():
@@ -512,6 +1187,7 @@ class RomWorkbenchPlugin:
             get_tracker=lambda: self.tracker,
             get_catalog=lambda: self.window.controller.catalog,
             on_rom_edited=self._on_rom_edited,
+            get_live_tuning=lambda: self._live_tuning,
             parent=parent,
         )
         card.set_view_mode(self._compare_view)
@@ -524,6 +1200,7 @@ class RomWorkbenchPlugin:
             get_tracker=lambda: self.tracker,
             get_catalog=lambda: self.window.controller.catalog,
             on_rom_edited=self._on_rom_edited,
+            get_live_tuning=lambda: self._live_tuning,
             parent=parent,
         )
         card.set_view_mode(self._compare_view)
@@ -534,10 +1211,24 @@ class RomWorkbenchPlugin:
             spec,
             get_session=lambda: self.session,
             on_rom_edited=self._on_rom_edited,
+            get_live_tuning=lambda: self._live_tuning,
             parent=parent,
         )
 
     def _on_shutdown(self) -> None:
+        if hasattr(self.window.controller, "remove_bus_lifecycle_listener"):
+            self.window.controller.remove_bus_lifecycle_listener(
+                self._on_bus_lifecycle_event
+            )
+        for sig, slot in (
+            (self._lt_bridge.bus_event, self._handle_bus_lifecycle_event),
+            (self._lt_bridge.status_changed, self._apply_live_tuning_status),
+        ):
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+        self._teardown_live_tuning()
         if self.session is not None and self.session.source_path is not None:
             resolved = str(self.session.source_path.resolve())
             if self.window.controller.settings.last_rom_path != resolved:
@@ -675,6 +1366,7 @@ class RomWorkbenchPlugin:
             self.window.controller.flush_settings()
         if not reused_same_active:
             self.tracker.set_session(sess)
+            self._sync_live_tuning_for_active_session()
         self.tree_dock.set_open_sessions(
             self.session_manager.sessions, self.session_manager.active_session_id
         )
@@ -735,6 +1427,7 @@ class RomWorkbenchPlugin:
         if not sess.has_compare:
             self.set_compare_view("current")
         self.tracker.set_session(sess)
+        self._sync_live_tuning_for_active_session()
         self.tree_dock.set_open_sessions(
             self.session_manager.sessions, self.session_manager.active_session_id
         )
@@ -790,6 +1483,7 @@ class RomWorkbenchPlugin:
                 self.set_compare_view("current")
         if active_changed:
             self.tracker.set_session(active)
+            self._sync_live_tuning_for_active_session()
         self.tree_dock.set_open_sessions(
             self.session_manager.sessions, self.session_manager.active_session_id
         )
@@ -1686,6 +2380,7 @@ class RomWorkbenchPlugin:
             self.status_pill.setText("ROM: None")
             self.status_pill.setToolTip("No ROM image loaded (click to open ROM)")
             self.status_pill.setStyleSheet("")
+            self._update_live_status_pill()
             self.window._sync_menu_states(force=True)
             return
         rid = self.session.definition.rom_id.xmlid
@@ -1728,6 +2423,7 @@ class RomWorkbenchPlugin:
             tip_lines.append(f"Compare: {cmp_lbl}")
         self.status_pill.setToolTip("\n".join(tip_lines))
         self.status_pill.setStyleSheet("")
+        self._update_live_status_pill()
         self.window._sync_menu_states(force=True)
 
 

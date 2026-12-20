@@ -816,6 +816,63 @@ class ScalingDef:
 
 
 @dataclass(frozen=True)
+class LiveTuningTableMeta:
+    """Live-tuning capability and binding metadata for one table, parameter, or axis."""
+
+    capability: str = "flash_only"
+    scalar_id: int | None = None
+    sub_off: int | None = None
+    linked_addresses: tuple[int, ...] = ()
+    axis_mono: str | None = None
+    map_slot: int | None = None
+
+    @property
+    def is_live_tunable(self) -> bool:
+        return self.capability != "flash_only"
+
+
+@dataclass(frozen=True)
+class LiveTuningDirectScalarMeta:
+    """Direct scalar or map-switching limiter shadow descriptor in ROM metadata."""
+
+    scalar_id: int
+    name: str
+    rom_addr: int | None
+    shadow_off: int
+    width: int
+    total_bytes: int
+    allowed_sub_offs: tuple[int, ...] = (0,)
+    reject_zero: bool = False
+    requires_mscf: bool = False
+
+
+@dataclass(frozen=True)
+class LiveTuningRomMeta:
+    """ROM-level live-tuning capabilities, pool bounds, and allowed calibration windows."""
+
+    protocol: str = ""
+    pool_size: int = 0
+    max_slots: int = 0
+    max_slot_length: int = 0
+    staging_size: int = 0
+    allowed_windows: tuple[tuple[int, int], ...] = ()
+    direct_scalars: tuple[LiveTuningDirectScalarMeta, ...] = ()
+    pool_base: int = 0
+
+    def scalar_by_id(self, scalar_id: int) -> LiveTuningDirectScalarMeta | None:
+        for spec in self.direct_scalars:
+            if spec.scalar_id == scalar_id:
+                return spec
+        return None
+
+    def contains_rom_range(self, address: int, length: int) -> bool:
+        return length > 0 and any(
+            start <= address and address + length <= end
+            for start, end in self.allowed_windows
+        )
+
+
+@dataclass(frozen=True)
 class AxisDef:
     kind: str  # "rom" | "static"
     name: str
@@ -831,6 +888,7 @@ class AxisDef:
     description: str = ""
     scalings: tuple[ScalingDef, ...] = ()
     flip: bool = False
+    live_tuning: LiveTuningTableMeta | None = None
 
     @property
     def available_scalings(self) -> tuple[ScalingDef, ...]:
@@ -900,6 +958,7 @@ class TableDef:
     flip_y: bool = False
     userlevel: int = 1
     scalings: tuple[ScalingDef, ...] = ()
+    live_tuning: LiveTuningTableMeta | None = None
 
     @property
     def available_scalings(self) -> tuple[ScalingDef, ...]:
@@ -1096,6 +1155,7 @@ class RomDefinition:
     tables: tuple[TableDef, ...]
     xml_checksums: tuple[XmlChecksumDef, ...] = ()
     source_path: Path | None = None
+    live_tuning: LiveTuningRomMeta | None = None
 
     def table_by_id(self, table_id: str) -> TableDef | None:
         for table in self.tables:
@@ -1237,6 +1297,72 @@ def _parse_mirrors(raw: Any, primary_address: int | None) -> tuple[int, ...]:
     return tuple(seen)
 
 
+def _parse_live_tuning_table_meta(
+    raw: dict[str, Any] | None,
+) -> LiveTuningTableMeta | None:
+    if raw is None or not isinstance(raw, dict):
+        return None
+    linked_raw = raw.get("linked_addresses") or ()
+    linked = tuple(int(addr) for addr in linked_raw)
+    scalar_id_raw = raw.get("scalar_id")
+    sub_off_raw = raw.get("sub_off")
+    axis_mono_raw = raw.get("axis_mono")
+    map_slot_raw = raw.get("map_slot")
+    return LiveTuningTableMeta(
+        capability=str(raw.get("capability", "flash_only")),
+        scalar_id=int(scalar_id_raw) if scalar_id_raw is not None else None,
+        sub_off=int(sub_off_raw) if sub_off_raw is not None else None,
+        linked_addresses=linked,
+        axis_mono=str(axis_mono_raw) if axis_mono_raw is not None else None,
+        map_slot=int(map_slot_raw) if map_slot_raw is not None else None,
+    )
+
+
+def _parse_live_tuning_rom_meta(
+    raw: dict[str, Any] | None,
+) -> LiveTuningRomMeta | None:
+    if raw is None or not isinstance(raw, dict):
+        return None
+    windows_raw = raw.get("allowed_windows") or ()
+    windows = tuple((int(pair[0]), int(pair[1])) for pair in windows_raw)
+    scalars: list[LiveTuningDirectScalarMeta] = []
+    for item in raw.get("direct_scalars") or ():
+        if not isinstance(item, dict):
+            continue
+        rom_addr_raw = item.get("rom_addr")
+        width = int(item.get("width", 1))
+        total_raw = item.get("total_bytes")
+        allowed_raw = item.get("allowed_sub_offs")
+        scalars.append(
+            LiveTuningDirectScalarMeta(
+                scalar_id=int(item["scalar_id"]),
+                name=str(item.get("name", "")),
+                rom_addr=int(rom_addr_raw) if rom_addr_raw is not None else None,
+                shadow_off=int(item.get("shadow_off", 0)),
+                width=width,
+                total_bytes=int(total_raw) if total_raw is not None else width,
+                allowed_sub_offs=(
+                    tuple(int(off) for off in allowed_raw)
+                    if allowed_raw is not None
+                    else (0,)
+                ),
+                reject_zero=bool(item.get("reject_zero", False)),
+                requires_mscf=bool(item.get("requires_mscf", False)),
+            )
+        )
+    pool_base_raw = raw.get("pool_base")
+    return LiveTuningRomMeta(
+        protocol=str(raw.get("protocol", "")),
+        pool_size=int(raw.get("pool_size", 0)),
+        max_slots=int(raw.get("max_slots", 0)),
+        max_slot_length=int(raw.get("max_slot_length", 0)),
+        staging_size=int(raw.get("staging_size", 0)),
+        allowed_windows=windows,
+        direct_scalars=tuple(scalars),
+        pool_base=int(pool_base_raw) if pool_base_raw is not None else 0,
+    )
+
+
 def _parse_axis_dict(raw: dict[str, Any] | None) -> AxisDef | None:
     if raw is None:
         return None
@@ -1283,6 +1409,7 @@ def _parse_axis_dict(raw: dict[str, Any] | None) -> AxisDef | None:
         description=str(raw.get("description") or ""),
         scalings=scalings,
         flip=bool(raw.get("flip", False)),
+        live_tuning=_parse_live_tuning_table_meta(raw.get("live_tuning")),
     )
 
 
@@ -1422,6 +1549,7 @@ def _parse_table_dict(raw: dict[str, Any]) -> TableDef:
         flip_y=bool(raw.get("flip_y", False)),
         userlevel=_clamp_userlevel(raw.get("userlevel")),
         scalings=scalings,
+        live_tuning=_parse_live_tuning_table_meta(raw.get("live_tuning")),
     )
 
 
@@ -1459,11 +1587,13 @@ def parse_rom_definition_dict(
     )
     checksum_layout = _parse_checksum_layout_dict(raw.get("checksum_layout"))
     tables = tuple(_parse_table_dict(item) for item in raw.get("tables", ()))
+    live_tuning = _parse_live_tuning_rom_meta(raw.get("live_tuning"))
     return RomDefinition(
         rom_id=rom_id,
         checksum_layout=checksum_layout,
         tables=tables,
         source_path=source_path,
+        live_tuning=live_tuning,
     )
 
 
