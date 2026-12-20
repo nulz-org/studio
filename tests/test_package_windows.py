@@ -1,5 +1,6 @@
 import ast
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest import mock
@@ -44,6 +45,13 @@ class WindowsPackageTest(unittest.TestCase):
             self.assertIn(source.name, spec)
         self.assertIn("plugin-catalog.json", spec)
         self.assertIn("SDK.md", spec)
+
+        spec_with_bridge = package_windows.render_spec(
+            j2534_bridge_path=Path(r"C:\build\nulz-j2534-x86.exe")
+        )
+        ast.parse(spec_with_bridge)
+        self.assertIn("nulz-j2534-x86.exe", spec_with_bridge)
+        self.assertIn("nulz/transport", spec_with_bridge)
 
     def test_inno_script_declares_x64_upgrade_identity_and_shortcuts(self):
         script = package_windows.render_inno_script(
@@ -100,9 +108,27 @@ class WindowsPackageTest(unittest.TestCase):
             libusb = internal / "libusb_package/libusb-1.0.dll"
             libusb.parent.mkdir(parents=True, exist_ok=True)
             libusb.write_bytes(b"dll")
+            bridge = internal / "nulz/transport" / package_windows.J2534_BRIDGE_EXE_NAME
+            bridge.parent.mkdir(parents=True, exist_ok=True)
+            pe32 = bytearray(0x90)
+            pe32[0:2] = b"MZ"
+            struct.pack_into("<I", pe32, 0x3C, 0x80)
+            pe32[0x80:0x84] = b"PE\x00\x00"
+            struct.pack_into("<H", pe32, 0x84, 0x014C)
+            bridge.write_bytes(bytes(pe32))
 
             exe = package_windows.validate_bundle(app_dir)
             self.assertEqual(exe, (app_dir / package_windows.APP_EXE_NAME).resolve())
+
+            bridge.unlink()
+            with self.assertRaisesRegex(RuntimeError, "missing bundled 32-bit J2534 bridge"):
+                package_windows.validate_bundle(app_dir)
+            pe64 = bytearray(pe32)
+            struct.pack_into("<H", pe64, 0x84, 0x8664)
+            bridge.write_bytes(bytes(pe64))
+            with self.assertRaisesRegex(RuntimeError, "must be 32-bit PE"):
+                package_windows.validate_bundle(app_dir)
+            bridge.write_bytes(bytes(pe32))
 
             libusb.unlink()
             with self.assertRaisesRegex(RuntimeError, "missing bundled libusb library"):

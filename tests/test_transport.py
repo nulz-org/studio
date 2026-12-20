@@ -7,10 +7,13 @@ import json
 from pathlib import Path
 import socket
 import struct
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from nulz import settings as dashboard_settings
 from nulz.controller import DashboardController
@@ -793,6 +796,307 @@ class J2534TransportTests(unittest.TestCase):
         with self.assertRaises(J2534Error) as ctx:
             prov_fail.open(TransportConfig(provider_id="j2534", interface="can", channel="mock.dll"))
         self.assertEqual(ctx.exception.code_name, "ERR_DEVICE_NOT_CONNECTED")
+
+    def test_j2534_32bit_discovery_routing_and_subprocess_rpc_roundtrip(self) -> None:
+        from nulz.transport.j2534 import (
+            _SubprocessJ2534Api,
+            _default_j2534_api_loader,
+        )
+
+        def _make_pe(path: Path, machine: int) -> None:
+            hdr = bytearray(0x90)
+            hdr[0:2] = b"MZ"
+            struct.pack_into("<I", hdr, 0x3C, 0x80)
+            hdr[0x80:0x84] = b"PE\x00\x00"
+            struct.pack_into("<H", hdr, 0x84, machine)
+            path.write_bytes(bytes(hdr))
+
+        with tempfile.TemporaryDirectory() as td:
+            dll32 = Path(td) / "smj2534.dll"
+            dll64 = Path(td) / "op20pt64.dll"
+            _make_pe(dll32, 0x014C)
+            _make_pe(dll64, 0x8664)
+
+            reg_entries = [
+                (
+                    r"SOFTWARE\PassThruSupport.04.04",
+                    "OpenPort64",
+                    {
+                        "Name": "OpenPort 2.0",
+                        "Vendor": "Tactrix",
+                        "FunctionLibrary": str(dll64),
+                        "CAN": 1,
+                        "ISO15765": 1,
+                    },
+                ),
+                (
+                    r"SOFTWARE\WOW6432Node\PassThruSupport.04.04",
+                    "SM2PRO",
+                    {
+                        "Name": "SM2 USB",
+                        "Vendor": "Scanmatik",
+                        "FunctionLibrary": str(dll32),
+                        "CAN": 1,
+                        "ISO15765": 1,
+                        "ISO14230": 1,
+                    },
+                ),
+            ]
+            # With 32-bit bridge enabled, both 64-bit and 32-bit drivers are discovered with bitness metadata.
+            both = discover_j2534_devices(
+                registry_reader=lambda: reg_entries,
+                allow_bridged_32bit=True,
+            )
+            self.assertEqual(len(both), 2)
+            self.assertEqual(both[0].bitness, 64)
+            self.assertEqual(both[1].bitness, 32)
+            prov = J2534Transport(registry_reader=lambda: reg_entries)
+            disc = prov.discover()
+            self.assertIn("[64-bit]", disc[0].label)
+            self.assertIn("[32-bit]", disc[1].label)
+            self.assertEqual(disc[1].details["bitness"], 32)
+
+            # Without 32-bit bridge available, 32-bit DLL is filtered out on 64-bit host.
+            native_only = discover_j2534_devices(
+                registry_reader=lambda: reg_entries,
+                allow_bridged_32bit=False,
+            )
+            self.assertEqual([d.name for d in native_only], ["OpenPort 2.0"])
+
+            # Missing bridge executable fails closed with an actionable TransportError.
+            with mock.patch("nulz.transport.j2534.find_j2534_bridge_x86", return_value=None):
+                with self.assertRaisesRegex(TransportError, "32-bit bridge helper"):
+                    _default_j2534_api_loader(str(dll32))
+
+            # Full binary RPC protocol roundtrip over real stdin/stdout pipes.
+            bridge_script = Path(td) / "mock_bridge.py"
+            bridge_script.write_text(
+                "\n".join(
+                    [
+                        "import struct, sys",
+                        "stdin = sys.stdin.buffer",
+                        "stdout = sys.stdout.buffer",
+                        "rx_queue = []",
+                        "baudrates = []",
+                        "def read_exact(n):",
+                        "    buf = bytearray()",
+                        "    while len(buf) < n:",
+                        "        chunk = stdin.read(n - len(buf))",
+                        "        if not chunk: return b''",
+                        "        buf.extend(chunk)",
+                        "    return bytes(buf)",
+                        "def send(status, body=b''):",
+                        "    payload = struct.pack('<i', status) + body",
+                        "    stdout.write(struct.pack('<I', len(payload)) + payload)",
+                        "    stdout.flush()",
+                        "def dec_msg(buf, off):",
+                        "    proto, rx, tx, ts, ex, sz = struct.unpack_from('<6I', buf, off)",
+                        "    off += 24",
+                        "    return (proto, rx, tx, ts, ex, buf[off:off+sz]), off + sz",
+                        "def enc_msg(proto, rx, tx, ts, ex, data):",
+                        "    return struct.pack('<6I', proto, rx, tx, ts, ex, len(data)) + data",
+                        "while True:",
+                        "    hdr = read_exact(4)",
+                        "    if not hdr: break",
+                        "    (plen,) = struct.unpack('<I', hdr)",
+                        "    req = read_exact(plen)",
+                        "    if not req: break",
+                        "    op, body = req[0], req[1:]",
+                        "    if op == 0x00:",
+                        "        send(0, struct.pack('<I', 32))",
+                        "    elif op == 0x01:",
+                        "        (n,) = struct.unpack_from('<I', body, 0)",
+                        "        dll = body[4:4+n].decode('utf-8')",
+                        "        if 'bad' in dll:",
+                        "            err = b'simulated load failure'",
+                        "            send(-2, struct.pack('<I', len(err)) + err)",
+                        "        else:",
+                        "            send(0)",
+                        "    elif op == 0x02:",
+                        "        send(0, struct.pack('<I', 101))",
+                        "    elif op == 0x03:",
+                        "        send(0)",
+                        "    elif op == 0x04:",
+                        "        send(0, struct.pack('<I', 202))",
+                        "    elif op == 0x05:",
+                        "        send(0)",
+                        "    elif op == 0x06:",
+                        "        if not rx_queue:",
+                        "            send(0x10, struct.pack('<I', 0))",
+                        "        else:",
+                        "            m = rx_queue.pop(0)",
+                        "            send(0, struct.pack('<I', 1) + enc_msg(*m))",
+                        "    elif op == 0x07:",
+                        "        ch, to, cnt = struct.unpack_from('<3I', body, 0)",
+                        "        m, _ = dec_msg(body, 12)",
+                        "        # Echo back a deterministic reply for K-Line / CAN / ISO15765",
+                        "        if m[0] == 4:",
+                        "            rx_queue.append((4, 0, 0, 1000, 0, b'\\x82\\xF1\\x18\\x7E\\x00\\x09'))",
+                        "        elif m[0] == 5:",
+                        "            rx_queue.append((5, 0, 0, 2000000, 0, struct.pack('>I', 0x7E8) + b'\\x02\\x50\\x01'))",
+                        "        send(0, struct.pack('<I', cnt))",
+                        "    elif op == 0x08:",
+                        "        send(0, struct.pack('<I', 303))",
+                        "    elif op == 0x09:",
+                        "        send(0)",
+                        "    elif op == 0x0A:",
+                        "        ch, iid = struct.unpack_from('<2I', body, 0)",
+                        "        if iid == 0x03:",
+                        "            send(0, struct.pack('<I', 12450))",
+                        "        elif iid == 0x02:",
+                        "            (n,) = struct.unpack_from('<I', body, 8)",
+                        "            off = 12",
+                        "            for _ in range(n):",
+                        "                p, v = struct.unpack_from('<2I', body, off)",
+                        "                off += 8",
+                        "                if p == 1: baudrates.append(v)",
+                        "            send(0)",
+                        "        elif iid == 0x04:",
+                        "            send(0, struct.pack('<I', 2) + b'\\xE9\\x8F')",
+                        "        elif iid == 0x05:",
+                        "            send(0, enc_msg(4, 0, 0, 0, 0, b'\\x83\\xF1\\x18\\xC1\\xEF\\x8F\\xC8'))",
+                        "        else:",
+                        "            send(0)",
+                        "    elif op == 0x0B:",
+                        "        msg = b'bridge mock ok'",
+                        "        send(0, struct.pack('<I', len(msg)) + msg)",
+                        "    elif op == 0x0F:",
+                        "        send(0)",
+                        "        break",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            # Bad DLL load fails cleanly and closes bridge subprocess.
+            with self.assertRaisesRegex(TransportError, "simulated load failure"):
+                _SubprocessJ2534Api(
+                    str(Path(td) / "bad.dll"),
+                    bridge_command=[sys.executable, str(bridge_script)],
+                )
+
+            # Full J2534Connection over RPC bridge for K-Line ISO14230 + CAN.
+            prov_rpc = J2534Transport(
+                dll_loader=lambda path: _SubprocessJ2534Api(
+                    path, bridge_command=[sys.executable, str(bridge_script)]
+                )
+            )
+            with prov_rpc.open(
+                TransportConfig(
+                    provider_id="j2534",
+                    interface="iso14230",
+                    channel=str(dll32),
+                    bitrate=10_400,
+                )
+            ) as conn:
+                self.assertAlmostEqual(conn.read_battery_voltage(), 12.45, places=3)
+                self.assertEqual(conn.fast_init(b"\x81\x18\xF1\x81"), b"\x83\xF1\x18\xC1\xEF\x8F\xC8")
+                self.assertEqual(conn.five_baud_init(0x18), b"\xE9\x8F")
+                conn.set_baudrate(57_600)
+                conn.set_kline_timings(p3_min=10, p4_min=2, loopback=0)
+                conn.write_bytes(b"\x81\x18\xF1\x3E")
+                self.assertEqual(conn.read_kline_message(timeout_s=1.0), b"\x82\xF1\x18\x7E\x00\x09")
+                conn.flush()
+
+            with prov_rpc.open(
+                TransportConfig(
+                    provider_id="j2534",
+                    interface="can",
+                    channel=str(dll32),
+                    bitrate=500_000,
+                )
+            ) as conn_can:
+                conn_can.send_frame(0x7E0, b"\x02\x10\x01")
+                frame = conn_can.recv_frame(timeout_s=1.0)
+                self.assertIsNotNone(frame)
+                assert frame is not None
+                self.assertEqual(frame.arbitration_id, 0x7E8)
+                self.assertEqual(frame.data, b"\x02\x50\x01")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows live 32-bit J2534 bridge ABI test")
+    def test_windows_compiled_32bit_bridge_against_real_x86_passthru_dll(self) -> None:
+        from nulz.transport.j2534 import find_j2534_bridge_x86
+        from nulz.transport.j2534_bridge.build import find_msvc_vcvars32
+
+        bridge = find_j2534_bridge_x86()
+        vc = find_msvc_vcvars32()
+        if bridge is None or vc is None:
+            self.skipTest("compiled nulz-j2534-x86.exe or MSVC x86 not available")
+        vcvars_path, vcvars_args = vc
+        with tempfile.TemporaryDirectory() as td:
+            dll_src = Path(td) / "mock_pt32.c"
+            dll_out = Path(td) / "mock_pt32.dll"
+            dll_src.write_text(
+                "\n".join(
+                    [
+                        "#include <stdint.h>",
+                        "#include <string.h>",
+                        "#define EXPORT __declspec(dllexport)",
+                        "typedef struct {",
+                        "    uint32_t ProtocolID, RxStatus, TxFlags, Timestamp, DataSize, ExtraDataIndex;",
+                        "    uint8_t Data[4128];",
+                        "} PT_MSG;",
+                        "typedef struct { uint32_t Parameter, Value; } PT_SCONFIG;",
+                        "typedef struct { uint32_t NumOfParams; PT_SCONFIG *ConfigPtr; } PT_SCONFIG_LIST;",
+                        "typedef struct { uint32_t NumOfBytes; uint8_t *BytePtr; } PT_SBYTE_ARRAY;",
+                        "static PT_MSG g_rx; static int g_has_rx = 0;",
+                        "EXPORT long __stdcall PassThruOpen(void *pName, uint32_t *pDev) { (void)pName; *pDev = 7; return 0; }",
+                        "EXPORT long __stdcall PassThruClose(uint32_t dev) { (void)dev; return 0; }",
+                        "EXPORT long __stdcall PassThruConnect(uint32_t dev, uint32_t p, uint32_t f, uint32_t b, uint32_t *ch) {",
+                        "    (void)dev; (void)p; (void)f; (void)b; *ch = 11; return 0;",
+                        "}",
+                        "EXPORT long __stdcall PassThruDisconnect(uint32_t ch) { (void)ch; return 0; }",
+                        "EXPORT long __stdcall PassThruStartMsgFilter(uint32_t ch, uint32_t ft, PT_MSG *m, PT_MSG *p, PT_MSG *fc, uint32_t *fid) {",
+                        "    (void)ch; (void)ft; (void)m; (void)p; (void)fc; *fid = 19; return 0;",
+                        "}",
+                        "EXPORT long __stdcall PassThruStopMsgFilter(uint32_t ch, uint32_t fid) { (void)ch; (void)fid; return 0; }",
+                        "EXPORT long __stdcall PassThruWriteMsgs(uint32_t ch, PT_MSG *msgs, uint32_t *cnt, uint32_t to) {",
+                        "    (void)ch; (void)to;",
+                        "    if (*cnt > 0) { g_rx = msgs[0]; g_rx.Data[0] ^= 0x40; g_has_rx = 1; }",
+                        "    return 0;",
+                        "}",
+                        "EXPORT long __stdcall PassThruReadMsgs(uint32_t ch, PT_MSG *msgs, uint32_t *cnt, uint32_t to) {",
+                        "    (void)ch; (void)to;",
+                        "    if (!g_has_rx) { *cnt = 0; return 0x10; }",
+                        "    msgs[0] = g_rx; g_has_rx = 0; *cnt = 1; return 0;",
+                        "}",
+                        "EXPORT long __stdcall PassThruIoctl(uint32_t ch, uint32_t iid, void *in_p, void *out_p) {",
+                        "    (void)ch;",
+                        "    if (iid == 0x03 && out_p) { *(uint32_t *)out_p = 13120; return 0; }",
+                        "    if (iid == 0x05 && in_p && out_p) {",
+                        "        PT_MSG *rx = (PT_MSG *)out_p;",
+                        "        const uint8_t rep[7] = {0x83, 0xF1, 0x18, 0xC1, 0xEF, 0x8F, 0xC8};",
+                        "        rx->ProtocolID = ((PT_MSG *)in_p)->ProtocolID;",
+                        "        rx->DataSize = 7; memcpy(rx->Data, rep, 7); return 0;",
+                        "    }",
+                        "    return 0;",
+                        "}",
+                        "EXPORT long __stdcall PassThruGetLastError(char *buf) { strcpy(buf, \"x86 ok\"); return 0; }",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            vcvars_call = f'call "{vcvars_path}"'
+            if vcvars_args:
+                vcvars_call += " " + " ".join(vcvars_args)
+            cmd = f'{vcvars_call} && cl.exe /nologo /LD /MT "{dll_src}" /Fe:"{dll_out}"'
+            res = subprocess.run(["cmd.exe", "/d", "/s", "/c", cmd], cwd=td, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertEqual(read_pe_bitness(str(dll_out)), 32)
+
+            prov = J2534Transport()
+            with prov.open(
+                TransportConfig(
+                    provider_id="j2534",
+                    interface="iso14230",
+                    channel=str(dll_out),
+                    bitrate=10_400,
+                )
+            ) as conn:
+                self.assertAlmostEqual(conn.read_battery_voltage(), 13.12, places=3)
+                self.assertEqual(conn.fast_init(b"\x81\x18\xF1\x81"), b"\x83\xF1\x18\xC1\xEF\x8F\xC8")
+                conn.write_bytes(b"\x81\x18\xF1\x3E")
+                self.assertEqual(conn.read_kline_message(timeout_s=1.0), b"\xC1\x18\xF1\x3E")
 
 
 class _MockSerialPort:

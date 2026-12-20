@@ -113,6 +113,8 @@ jobs:
           install_win=$(cygpath -w "${install_dir}")
           MSYS_NO_PATHCONV=1 "${installer}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER "/DIR=${install_win}"
           test -f "${install_dir}/${app_exe}"
+          test -f "${install_dir}/_internal/nulz/transport/nulz-j2534-x86.exe"
+          "${install_dir}/_internal/nulz/transport/nulz-j2534-x86.exe" --ping
           "${install_dir}/${app_exe}" --smoke-test --expect-qpa windows
           QT_QPA_PLATFORM=offscreen "${install_dir}/${app_exe}" --smoke-test --expect-qpa offscreen
           MSYS_NO_PATHCONV=1 "${install_dir}/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART

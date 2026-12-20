@@ -27,6 +27,8 @@ from nulz.package_locks import (
     python_version,
     requirement_pin,
 )
+from nulz.transport.j2534 import J2534_BRIDGE_EXE_NAME, read_pe_bitness
+from nulz.transport.j2534_bridge.build import build_bridge_x86
 
 
 APP_NAME = PRODUCT_NAME
@@ -110,9 +112,16 @@ def _version_quad(version: str = __version__) -> str:
     return ".".join(str(part) for part in parts[:4])
 
 
-def render_spec(*, icon_path: Path | None = None) -> str:
+def render_spec(
+    *,
+    icon_path: Path | None = None,
+    j2534_bridge_path: Path | None = None,
+) -> str:
     """Generate the PyInstaller onedir spec with an explicit Qt plugin allowlist."""
     datas = [(str(source), destination) for source, destination in DATA_FILES]
+    extra_binaries: list[tuple[str, str]] = []
+    if j2534_bridge_path is not None:
+        extra_binaries.append((str(j2534_bridge_path), "nulz/transport"))
     allowed = sorted(ALLOWED_QT_PLUGINS)
     excludes = list(EXCLUDED_MODULES)
     icon_literal = repr(str(icon_path)) if icon_path is not None else "None"
@@ -187,7 +196,7 @@ hiddenimports = [
     *collect_submodules("nulz.plugins.dbc_can"),
     *collect_submodules("nulz.plugins.flashers"),
 ]
-binaries = collect_dynamic_libs("libusb_package")
+binaries = collect_dynamic_libs("libusb_package") + {extra_binaries!r}
 datas = {datas!r} + collect_data_files("tzdata")
 
 a = Analysis(
@@ -463,13 +472,27 @@ def validate_bundle(app_dir: Path) -> Path:
     bundled_libusb = internal / "libusb_package/libusb-1.0.dll"
     if not bundled_libusb.is_file():
         raise RuntimeError(f"missing bundled libusb library: {bundled_libusb}")
+    bundled_bridge = internal / "nulz/transport" / J2534_BRIDGE_EXE_NAME
+    if not bundled_bridge.is_file():
+        raise RuntimeError(f"missing bundled 32-bit J2534 bridge: {bundled_bridge}")
+    bridge_bits = read_pe_bitness(str(bundled_bridge))
+    if bridge_bits != 32:
+        raise RuntimeError(
+            f"bundled J2534 bridge {bundled_bridge} must be 32-bit PE, got {bridge_bits}-bit"
+        )
     validate_qt_plugins(app_dir)
     return executable
 
 
 def smoke_test_executable(executable: Path) -> None:
-    """Run offscreen and native Windows QPA smoke tests on the packaged exe."""
+    """Run offscreen, native Windows QPA, and 32-bit J2534 bridge smoke tests."""
     executable = Path(executable).resolve()
+    bundled_bridge = executable.parent / "_internal/nulz/transport" / J2534_BRIDGE_EXE_NAME
+    _run(
+        (str(bundled_bridge), "--ping"),
+        cwd=executable.parent,
+        timeout=15,
+    )
     offscreen_env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
     _run(
         (str(executable), "--smoke-test", "--expect-qpa", "offscreen"),
@@ -557,8 +580,12 @@ def build_installer(
         )
         ico_path = icon_dir / f"{PRODUCT_SLUG}.ico"
         effective_ico = ico_path if ico_path.is_file() else None
+        bridge_exe = build_bridge_x86(staging / "j2534_bridge" / J2534_BRIDGE_EXE_NAME)
         spec_file = staging / f"{PRODUCT_SLUG}.spec"
-        spec_file.write_text(render_spec(icon_path=effective_ico), encoding="utf-8")
+        spec_file.write_text(
+            render_spec(icon_path=effective_ico, j2534_bridge_path=bridge_exe),
+            encoding="utf-8",
+        )
         dist_dir = staging / "dist"
         work_dir = staging / "work"
         _run(

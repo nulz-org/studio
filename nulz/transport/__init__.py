@@ -59,6 +59,7 @@ from nulz.transport.isotp import (
     segment_payload,
 )
 from nulz.transport.j2534 import (
+    J2534_BRIDGE_EXE_NAME,
     J2534_CAN_29BIT_ID,
     J2534_ERR_BUFFER_EMPTY,
     J2534_ERR_DEVICE_NOT_CONNECTED,
@@ -86,6 +87,7 @@ from nulz.transport.j2534 import (
     SCONFIG,
     SCONFIG_LIST,
     discover_j2534_devices,
+    find_j2534_bridge_x86,
     read_pe_bitness,
 )
 from nulz.transport.python_can import (
@@ -153,6 +155,7 @@ __all__ = [
     "J2534DeviceInfo",
     "J2534Error",
     "J2534Transport",
+    "J2534_BRIDGE_EXE_NAME",
     "J2534_CAN_29BIT_ID",
     "J2534_ERR_BUFFER_EMPTY",
     "J2534_ERR_DEVICE_NOT_CONNECTED",
@@ -195,6 +198,7 @@ __all__ = [
     "discover_j2534_devices",
     "encode_flow_control",
     "encode_single_frame",
+    "find_j2534_bridge_x86",
     "is_transient_pcan_error",
     "parse_flow_control",
     "parse_st_min",

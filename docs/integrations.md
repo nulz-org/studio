@@ -11,7 +11,7 @@ This guide covers hardware interfaces and drivers, diagnostic/logging protocols,
 | Adapter / Interface | Platforms | Notes & Driver Requirements |
 | --- | --- | --- |
 | **PEAK PCAN-USB** (`python-can` `pcan`) | Windows, macOS, Linux | **Windows**: Install official PEAK PCAN-Basic driver (`PCANBasic.dll`). **macOS**: Install MacCAN `PCBUSB` library (`libPCBUSB.dylib` in `/usr/local/lib`). **Linux**: Native kernel `peak_usb` SocketCAN or PCAN driver. Verify installation via `nulz --pcan-driver-check`. |
-| **J2534 PassThru** (`nulz/transport/j2534.py`) | Windows (32/64-bit DLL discovery via Registry) | Supports Tactrix OpenPort 2.0, Scanmatik SM2 Pro, DrewTech Mongoose, and other SAE J2534-1 PassThru interfaces for CAN, ISO 15765 (ISO-TP), and ISO 9141 / KWP2000 K-Line. |
+| **J2534 PassThru** (`nulz/transport/j2534.py`) | Windows (64-bit native + bundled 32-bit `nulz-j2534-x86.exe` bridge, dual registry discovery) | Supports Tactrix OpenPort 2.0, Scanmatik SM2 / SM2 Pro, DrewTech Mongoose, and other 32-bit and 64-bit SAE J2534-1 PassThru interfaces for CAN, ISO 15765 (ISO-TP), and ISO 9141 / KWP2000 K-Line. |
 | **`gs_usb` / candleLight** (`python-can` `gs_usb`) | Windows, macOS, Linux | Supports Geschwister Schneider / candleLight / CANable / Korlan USB-CAN adapters. Both Windows and macOS packaged builds bundle `libusb-1.0` (`libusb_package`) out of the box. On Windows, bind the device to WinUSB via Zadig if required by your firmware. |
 | **SocketCAN** (`python-can` `socketcan`) | Linux | Native Linux kernel CAN interfaces (`can0`, `vcan0`, `slcan0`) configured via `ip link set can0 type can bitrate 500000`. |
 | **SLCAN** (`python-can` `slcan`) | Windows, macOS, Linux | Serial-line CAN adapters (Lawicel protocol over USB CDC/UART). |
