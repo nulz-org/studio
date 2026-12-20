@@ -243,10 +243,11 @@ def _parse_registry_entry(
         except (TypeError, ValueError):
             pass
     inferred_bits = 32 if "wow6432node" in root.lower() else None
+    resolved_lib = _resolve_j2534_dll_path(lib)
     return J2534DeviceInfo(
         name=name,
         vendor=vendor,
-        function_library=lib,
+        function_library=resolved_lib,
         protocols=tuple(protocols),
         registry_key=f"{root}\\{subkey_name}",
         bitness=inferred_bits,
@@ -290,10 +291,37 @@ def find_j2534_bridge_x86() -> Path | None:
     return None
 
 
+def _wow64_syswow64_candidate(path: str) -> str | None:
+    lower = path.lower()
+    for sep in ("\\", "/"):
+        marker = f"{sep}system32{sep}"
+        pos = lower.find(marker)
+        if pos >= 0:
+            return f"{path[:pos]}{sep}SysWOW64{sep}{path[pos + len(marker) :]}"
+    return None
+
+
+def _resolve_j2534_dll_path(dll_path: str) -> str:
+    """Normalize a J2534 DLL path (Windows env vars, separators, WOW64 System32 -> SysWOW64)."""
+    raw = str(dll_path or "").strip()
+    if not raw:
+        return ""
+    expanded = os.path.expandvars(raw)
+    if sys.platform == "win32":
+        expanded = os.path.normpath(expanded)
+    if Path(expanded).is_file():
+        return expanded
+    if _process_bitness() == 64:
+        alt = _wow64_syswow64_candidate(expanded)
+        if alt and Path(alt).is_file():
+            return alt
+    return expanded
+
+
 def read_pe_bitness(dll_path: str) -> int | None:
     """Inspect a Windows PE header and return 32 or 64, or None if unavailable."""
     try:
-        path = Path(dll_path)
+        path = Path(_resolve_j2534_dll_path(dll_path))
         if not path.is_file():
             return None
         with path.open("rb") as fh:
@@ -396,7 +424,7 @@ def discover_j2534_devices(
     reader = registry_reader or _read_windows_passthru_registry
     proc_bits = _process_bitness()
     if allow_bridged_32bit is None:
-        can_bridge_32 = (registry_reader is not None) or (find_j2534_bridge_x86() is not None)
+        can_bridge_32 = find_j2534_bridge_x86() is not None
     else:
         can_bridge_32 = bool(allow_bridged_32bit)
     devices: list[J2534DeviceInfo] = []
@@ -431,24 +459,25 @@ class _CtypesJ2534Api:
     """Thin ctypes adapter around a loaded Windows PassThru DLL."""
 
     def __init__(self, dll_path: str) -> None:
-        dll_bits = read_pe_bitness(dll_path)
+        resolved_path = _resolve_j2534_dll_path(dll_path)
+        dll_bits = read_pe_bitness(resolved_path)
         proc_bits = _process_bitness()
         if dll_bits is not None and dll_bits != proc_bits:
             raise TransportError(
-                f"J2534 DLL {dll_path!r} is {dll_bits}-bit, incompatible with {proc_bits}-bit Python"
+                f"J2534 DLL {resolved_path!r} is {dll_bits}-bit, incompatible with {proc_bits}-bit Python"
             )
         self._dll_dir_handle: Any = None
         if sys.platform == "win32":
-            dll_dir = Path(dll_path).resolve().parent
+            dll_dir = Path(resolved_path).resolve().parent
             add_dll_dir = getattr(os, "add_dll_directory", None)
             if callable(add_dll_dir) and dll_dir.is_dir():
                 try:
                     self._dll_dir_handle = add_dll_dir(str(dll_dir))
                 except OSError:
                     self._dll_dir_handle = None
-            lib = ctypes.WinDLL(dll_path)  # type: ignore[attr-defined]
+            lib = ctypes.WinDLL(resolved_path)  # type: ignore[attr-defined]
         else:
-            lib = ctypes.CDLL(dll_path)
+            lib = ctypes.CDLL(resolved_path)
         self._lib = lib
 
     def close_api(self) -> None:
@@ -631,11 +660,12 @@ class _SubprocessJ2534Api:
         *,
         bridge_command: Sequence[str] | None = None,
     ) -> None:
+        resolved_dll = _resolve_j2534_dll_path(dll_path)
         if bridge_command is None:
             exe = find_j2534_bridge_x86()
             if exe is None:
                 raise TransportError(
-                    f"J2534 DLL {dll_path!r} is 32-bit, and the 32-bit bridge helper "
+                    f"J2534 DLL {resolved_dll!r} is 32-bit, and the 32-bit bridge helper "
                     f"({J2534_BRIDGE_EXE_NAME}) was not found"
                 )
             cmd = [str(exe)]
@@ -645,7 +675,7 @@ class _SubprocessJ2534Api:
         popen_kwargs: dict[str, Any] = {
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
+            "stderr": subprocess.DEVNULL,
             "bufsize": 0,
         }
         if sys.platform == "win32":
@@ -658,85 +688,87 @@ class _SubprocessJ2534Api:
             raise TransportError(f"failed to start 32-bit J2534 bridge {cmd!r}: {exc}") from exc
 
         try:
-            path_bytes = dll_path.encode("utf-8")
+            path_bytes = resolved_dll.encode("utf-8")
             st, body = self._rpc(_RPC_OP_LOAD_DLL, struct.pack("<I", len(path_bytes)) + path_bytes)
             if st != 0:
                 detail, _ = _decode_rpc_str(body, 0)
                 raise TransportError(
-                    f"failed to load 32-bit J2534 DLL {dll_path!r} via bridge: {detail or f'status={st}'}"
+                    f"failed to load 32-bit J2534 DLL {resolved_dll!r} via bridge: {detail or f'status={st}'}"
                 )
         except Exception:
             self.close_api()
             raise
 
-    def _read_exact(self, n: int) -> bytes:
-        proc = self._proc
-        if proc is None or proc.stdout is None:
+    def _read_exact(self, proc: subprocess.Popen[bytes], n: int) -> bytes:
+        if proc.stdout is None:
             raise TransportError("32-bit J2534 bridge process is closed")
         buf = bytearray()
         while len(buf) < n:
             chunk = proc.stdout.read(n - len(buf))
             if not chunk:
-                err_tail = ""
-                if proc.stderr is not None:
-                    try:
-                        err_tail = proc.stderr.read().decode("utf-8", errors="replace").strip()
-                    except Exception:
-                        err_tail = ""
-                suffix = f": {err_tail}" if err_tail else ""
+                rc = proc.poll()
+                suffix = f" (exit code {rc})" if rc is not None else ""
                 raise TransportError(f"32-bit J2534 bridge terminated unexpectedly{suffix}")
             buf.extend(chunk)
         return bytes(buf)
 
+    def _rpc_locked(self, proc: subprocess.Popen[bytes], opcode: int, payload: bytes = b"") -> tuple[int, bytes]:
+        if proc.stdin is None or proc.stdout is None:
+            raise TransportError("32-bit J2534 bridge process is closed")
+        req = bytes((opcode & 0xFF,)) + payload
+        if len(req) > _RPC_MAX_FRAME_LEN:
+            raise TransportError(f"J2534 bridge request exceeds {_RPC_MAX_FRAME_LEN} bytes")
+        try:
+            proc.stdin.write(struct.pack("<I", len(req)) + req)
+            proc.stdin.flush()
+        except OSError as exc:
+            raise TransportError(f"32-bit J2534 bridge write failed: {exc}") from exc
+        (resp_len,) = struct.unpack("<I", self._read_exact(proc, 4))
+        if resp_len < 4 or resp_len > _RPC_MAX_FRAME_LEN:
+            raise TransportError(f"invalid J2534 bridge response length: {resp_len}")
+        resp = self._read_exact(proc, resp_len)
+        (status,) = struct.unpack_from("<i", resp, 0)
+        return int(status), resp[4:]
+
     def _rpc(self, opcode: int, payload: bytes = b"") -> tuple[int, bytes]:
         with self._lock:
             proc = self._proc
-            if proc is None or proc.stdin is None or proc.stdout is None:
+            if proc is None:
                 raise TransportError("32-bit J2534 bridge process is closed")
-            req = bytes((opcode & 0xFF,)) + payload
-            if len(req) > _RPC_MAX_FRAME_LEN:
-                raise TransportError(f"J2534 bridge request exceeds {_RPC_MAX_FRAME_LEN} bytes")
-            try:
-                proc.stdin.write(struct.pack("<I", len(req)) + req)
-                proc.stdin.flush()
-            except OSError as exc:
-                raise TransportError(f"32-bit J2534 bridge write failed: {exc}") from exc
-            (resp_len,) = struct.unpack("<I", self._read_exact(4))
-            if resp_len < 4 or resp_len > _RPC_MAX_FRAME_LEN:
-                raise TransportError(f"invalid J2534 bridge response length: {resp_len}")
-            resp = self._read_exact(resp_len)
-            (status,) = struct.unpack_from("<i", resp, 0)
-            return int(status), resp[4:]
+            return self._rpc_locked(proc, opcode, payload)
 
     def close_api(self) -> None:
-        proc = self._proc
-        if proc is None:
-            return
+        acquired = self._lock.acquire(timeout=0.5)
         try:
-            if proc.poll() is None:
+            proc = self._proc
+            self._proc = None
+            if proc is None:
+                return
+            if acquired and proc.poll() is None:
                 try:
-                    self._rpc(_RPC_OP_SHUTDOWN)
+                    self._rpc_locked(proc, _RPC_OP_SHUTDOWN)
                 except Exception:
                     pass
         finally:
-            self._proc = None
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
+            if acquired:
+                self._lock.release()
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
             try:
+                proc.terminate()
                 proc.wait(timeout=1.0)
             except Exception:
                 try:
-                    proc.terminate()
-                    proc.wait(timeout=1.0)
+                    proc.kill()
                 except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+                    pass
 
     def _require_j2534_status(self, call_name: str, status: int, body: bytes) -> int:
         if status < 0:
@@ -899,7 +931,8 @@ class _SubprocessJ2534Api:
         if iid == J2534_IOCTL_FIVE_BAUD_INIT:
             in_len = int(in_obj.NumOfBytes) if in_obj is not None else 0
             in_bytes = bytes(in_obj.BytePtr[i] for i in range(in_len)) if in_len > 0 else b""
-            parts.append(struct.pack("<I", in_len) + in_bytes)
+            out_cap = int(out_obj.NumOfBytes) if (out_obj is not None and int(out_obj.NumOfBytes) > 0) else 2
+            parts.append(struct.pack("<I", in_len) + in_bytes + struct.pack("<I", out_cap))
             st, body = self._rpc(_RPC_OP_IOCTL, b"".join(parts))
             st = self._require_j2534_status("PassThruIoctl", st, body)
             if out_obj is not None and len(body) >= 4:
@@ -941,11 +974,12 @@ class _SubprocessJ2534Api:
 
 def _default_j2534_api_loader(dll_path: str) -> Any:
     """Load a PassThru DLL in-process when bitness matches, or via 32-bit bridge on Win64."""
-    dll_bits = read_pe_bitness(dll_path)
+    resolved = _resolve_j2534_dll_path(dll_path)
+    dll_bits = read_pe_bitness(resolved)
     proc_bits = _process_bitness()
     if dll_bits == 32 and proc_bits == 64:
-        return _SubprocessJ2534Api(dll_path)
-    return _CtypesJ2534Api(dll_path)
+        return _SubprocessJ2534Api(resolved)
+    return _CtypesJ2534Api(resolved)
 
 
 def _make_passthru_msg(
@@ -1627,9 +1661,11 @@ class J2534Transport(TransportProvider):
         *,
         registry_reader: Callable[[], list[tuple[str, str, Mapping[str, Any]]]] | None = None,
         dll_loader: Callable[[str], Any] | None = None,
+        allow_bridged_32bit: bool | None = None,
     ) -> None:
         self._registry_reader = registry_reader
         self._dll_loader = dll_loader
+        self._allow_bridged_32bit = allow_bridged_32bit
 
     def supported_interfaces(self) -> tuple[str, ...]:
         return ("can", "iso15765", "iso9141", "iso14230")
@@ -1696,7 +1732,10 @@ class J2534Transport(TransportProvider):
         return True, f"Windows J2534 PassThru ({proc_bits}-bit)"
 
     def discover(self) -> list[DiscoveredDevice]:
-        devices = discover_j2534_devices(registry_reader=self._registry_reader)
+        devices = discover_j2534_devices(
+            registry_reader=self._registry_reader,
+            allow_bridged_32bit=self._allow_bridged_32bit,
+        )
         proc_bits = _process_bitness()
         out: list[DiscoveredDevice] = []
         for dev in devices:

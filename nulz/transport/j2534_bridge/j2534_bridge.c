@@ -15,6 +15,10 @@
 #include <windows.h>
 #include <fcntl.h>
 #include <io.h>
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #include <stdint.h>
@@ -24,7 +28,8 @@
 
 #define MAX_RPC_FRAME_LEN (64u * 1024u)
 #define MAX_J2534_DATA_LEN 4128u
-#define MAX_BATCH_MSGS 16u
+/* 8 * (24 + 4128) + 8 = 33224 bytes, strictly below MAX_RPC_FRAME_LEN. */
+#define MAX_BATCH_MSGS 8u
 #define MAX_SCONFIG_PARAMS 64u
 #define MAX_SBYTE_ARRAY_LEN 256u
 
@@ -136,9 +141,12 @@ typedef struct {
     PFN_PassThruGetLastError   PassThruGetLastError;
 } J2534Api;
 
-static J2534Api g_api;
-static uint8_t  g_req_buf[MAX_RPC_FRAME_LEN];
-static uint8_t  g_resp_buf[MAX_RPC_FRAME_LEN + 4u];
+static J2534Api  g_api;
+static int       g_rpc_in_fd = -1;
+static int       g_rpc_out_fd = -1;
+static uint8_t   g_req_buf[MAX_RPC_FRAME_LEN];
+static uint8_t   g_resp_frame[4u + MAX_RPC_FRAME_LEN];
+static J2534_MSG g_msg_buf[MAX_BATCH_MSGS];
 
 /* --- Little-endian cursor helpers --- */
 
@@ -156,13 +164,13 @@ typedef struct {
 } Writer;
 
 static int rd_u8(Reader *r, uint8_t *out) {
-    if (r->pos + 1u > r->len) return 0;
+    if (r->len - r->pos < 1u) return 0;
     *out = r->data[r->pos++];
     return 1;
 }
 
 static int rd_u32(Reader *r, uint32_t *out) {
-    if (r->pos + 4u > r->len) return 0;
+    if (r->len - r->pos < 4u) return 0;
     const uint8_t *p = r->data + r->pos;
     *out = (uint32_t)p[0]
          | ((uint32_t)p[1] << 8)
@@ -173,7 +181,7 @@ static int rd_u32(Reader *r, uint32_t *out) {
 }
 
 static int rd_bytes(Reader *r, void *dst, size_t n) {
-    if (r->pos + n > r->len) return 0;
+    if (n > r->len - r->pos) return 0;
     if (n > 0u) memcpy(dst, r->data + r->pos, n);
     r->pos += n;
     return 1;
@@ -199,7 +207,7 @@ static void wr_init(Writer *w, uint8_t *buf, size_t cap) {
 }
 
 static void wr_u32(Writer *w, uint32_t v) {
-    if (w->overflow || w->pos + 4u > w->cap) {
+    if (w->overflow || w->cap - w->pos < 4u) {
         w->overflow = 1;
         return;
     }
@@ -214,7 +222,7 @@ static void wr_i32(Writer *w, int32_t v) {
 }
 
 static void wr_bytes(Writer *w, const void *src, size_t n) {
-    if (w->overflow || w->pos + n > w->cap) {
+    if (w->overflow || n > w->cap - w->pos) {
         w->overflow = 1;
         return;
     }
@@ -239,15 +247,25 @@ static void wr_msg(Writer *w, const J2534_MSG *m) {
     wr_bytes(w, m->Data, sz);
 }
 
-/* --- Reliable binary stdio I/O --- */
+/* --- Reliable binary pipe I/O on isolated FDs --- */
 
 static int read_exact(void *buf, size_t n) {
     uint8_t *p = (uint8_t *)buf;
     size_t done = 0u;
     while (done < n) {
-        size_t got = fread(p + done, 1u, n - done, stdin);
-        if (got == 0u) return 0;
-        done += got;
+#ifdef _WIN32
+        int got = _read(g_rpc_in_fd, p + done, (unsigned int)(n - done));
+        if (got <= 0) return 0;
+        done += (size_t)got;
+#else
+        ssize_t got = read(g_rpc_in_fd, p + done, n - done);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (got == 0) return 0;
+        done += (size_t)got;
+#endif
     }
     return 1;
 }
@@ -256,37 +274,100 @@ static int write_exact(const void *buf, size_t n) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t done = 0u;
     while (done < n) {
-        size_t put = fwrite(p + done, 1u, n - done, stdout);
-        if (put == 0u) return 0;
-        done += put;
+#ifdef _WIN32
+        int put = _write(g_rpc_out_fd, p + done, (unsigned int)(n - done));
+        if (put <= 0) return 0;
+        done += (size_t)put;
+#else
+        ssize_t put = write(g_rpc_out_fd, p + done, n - done);
+        if (put < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (put == 0) return 0;
+        done += (size_t)put;
+#endif
     }
-    fflush(stdout);
     return 1;
+}
+
+static int setup_isolated_rpc_fds(void) {
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    g_rpc_in_fd = _dup(_fileno(stdin));
+    g_rpc_out_fd = _dup(_fileno(stdout));
+    if (g_rpc_in_fd < 0 || g_rpc_out_fd < 0) {
+        return 0;
+    }
+    _setmode(g_rpc_in_fd, _O_BINARY);
+    _setmode(g_rpc_out_fd, _O_BINARY);
+    /* Redirect fd 1 (stdout) to NUL so stray printf() calls inside vendor DLLs
+     * can never corrupt the binary RPC stream. */
+    int nul_fd = _open("NUL", _O_WRONLY);
+    if (nul_fd >= 0) {
+        (void)_dup2(nul_fd, _fileno(stdout));
+        _close(nul_fd);
+    }
+    return 1;
+#else
+    g_rpc_in_fd = dup(STDIN_FILENO);
+    g_rpc_out_fd = dup(STDOUT_FILENO);
+    if (g_rpc_in_fd < 0 || g_rpc_out_fd < 0) {
+        return 0;
+    }
+    int nul_fd = open("/dev/null", O_WRONLY);
+    if (nul_fd >= 0) {
+        (void)dup2(nul_fd, STDOUT_FILENO);
+        close(nul_fd);
+    }
+    return 1;
+#endif
+}
+
+static void close_rpc_fds(void) {
+#ifdef _WIN32
+    if (g_rpc_in_fd >= 0) {
+        _close(g_rpc_in_fd);
+        g_rpc_in_fd = -1;
+    }
+    if (g_rpc_out_fd >= 0) {
+        _close(g_rpc_out_fd);
+        g_rpc_out_fd = -1;
+    }
+#else
+    if (g_rpc_in_fd >= 0) {
+        close(g_rpc_in_fd);
+        g_rpc_in_fd = -1;
+    }
+    if (g_rpc_out_fd >= 0) {
+        close(g_rpc_out_fd);
+        g_rpc_out_fd = -1;
+    }
+#endif
 }
 
 static int send_response(const Writer *w) {
     if (w->overflow || w->pos > MAX_RPC_FRAME_LEN) {
         uint8_t err_frame[8];
         uint32_t plen = 4u;
-        int32_t st = BRIDGE_ERR_PROTOCOL;
+        uint32_t st = (uint32_t)(int32_t)BRIDGE_ERR_PROTOCOL;
         err_frame[0] = (uint8_t)(plen & 0xFFu);
         err_frame[1] = (uint8_t)((plen >> 8) & 0xFFu);
         err_frame[2] = (uint8_t)((plen >> 16) & 0xFFu);
         err_frame[3] = (uint8_t)((plen >> 24) & 0xFFu);
-        err_frame[4] = (uint8_t)((uint32_t)st & 0xFFu);
-        err_frame[5] = (uint8_t)(((uint32_t)st >> 8) & 0xFFu);
-        err_frame[6] = (uint8_t)(((uint32_t)st >> 16) & 0xFFu);
-        err_frame[7] = (uint8_t)(((uint32_t)st >> 24) & 0xFFu);
+        err_frame[4] = (uint8_t)(st & 0xFFu);
+        err_frame[5] = (uint8_t)((st >> 8) & 0xFFu);
+        err_frame[6] = (uint8_t)((st >> 16) & 0xFFu);
+        err_frame[7] = (uint8_t)((st >> 24) & 0xFFu);
         return write_exact(err_frame, sizeof(err_frame));
     }
     uint32_t plen = (uint32_t)w->pos;
-    uint8_t hdr[4];
-    hdr[0] = (uint8_t)(plen & 0xFFu);
-    hdr[1] = (uint8_t)((plen >> 8) & 0xFFu);
-    hdr[2] = (uint8_t)((plen >> 16) & 0xFFu);
-    hdr[3] = (uint8_t)((plen >> 24) & 0xFFu);
-    if (!write_exact(hdr, 4u)) return 0;
-    return write_exact(w->data, w->pos);
+    g_resp_frame[0] = (uint8_t)(plen & 0xFFu);
+    g_resp_frame[1] = (uint8_t)((plen >> 8) & 0xFFu);
+    g_resp_frame[2] = (uint8_t)((plen >> 16) & 0xFFu);
+    g_resp_frame[3] = (uint8_t)((plen >> 24) & 0xFFu);
+    return write_exact(g_resp_frame, 4u + w->pos);
 }
 
 /* --- DLL loader --- */
@@ -319,10 +400,17 @@ static int load_dll_utf8(const char *path_utf8, char *err_out, size_t err_cap) {
     }
     MultiByteToWideChar(CP_UTF8, 0, path_utf8, -1, wpath, wlen);
 
-    /* Use LOAD_WITH_ALTERED_SEARCH_PATH so vendor DLLs can resolve sibling DLLs. */
-    HMODULE mod = LoadLibraryExW(wpath, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    /* Normalize to an absolute backslash path so LOAD_WITH_ALTERED_SEARCH_PATH
+     * reliably resolves sibling DLLs even when the caller passes forward slashes. */
+    wchar_t full_path[4096];
+    DWORD full_len = GetFullPathNameW(wpath, (DWORD)(sizeof(full_path) / sizeof(full_path[0])), full_path, NULL);
+    const wchar_t *load_target = (full_len > 0u && full_len < (DWORD)(sizeof(full_path) / sizeof(full_path[0])))
+        ? full_path
+        : wpath;
+
+    HMODULE mod = LoadLibraryExW(load_target, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (mod == NULL) {
-        mod = LoadLibraryW(wpath);
+        mod = LoadLibraryW(load_target);
     }
     free(wpath);
 
@@ -484,20 +572,15 @@ static void handle_request(const uint8_t *req, size_t req_len, Writer *w, int *s
                 wr_i32(w, BRIDGE_ERR_PROTOCOL);
                 return;
             }
-            J2534_MSG *msgs = (J2534_MSG *)calloc(max_msgs, sizeof(J2534_MSG));
-            if (!msgs) {
-                wr_i32(w, BRIDGE_ERR_PROTOCOL);
-                return;
-            }
+            memset(g_msg_buf, 0, (size_t)max_msgs * sizeof(J2534_MSG));
             uint32_t count = max_msgs;
-            long st = g_api.PassThruReadMsgs(ch_id, msgs, &count, timeout_ms);
+            long st = g_api.PassThruReadMsgs(ch_id, g_msg_buf, &count, timeout_ms);
             if (count > max_msgs) count = max_msgs;
             wr_i32(w, (int32_t)st);
             wr_u32(w, count);
             for (uint32_t i = 0u; i < count; ++i) {
-                wr_msg(w, &msgs[i]);
+                wr_msg(w, &g_msg_buf[i]);
             }
-            free(msgs);
             return;
         }
 
@@ -511,21 +594,14 @@ static void handle_request(const uint8_t *req, size_t req_len, Writer *w, int *s
                 wr_i32(w, BRIDGE_ERR_PROTOCOL);
                 return;
             }
-            J2534_MSG *msgs = (J2534_MSG *)calloc(num_msgs, sizeof(J2534_MSG));
-            if (!msgs) {
-                wr_i32(w, BRIDGE_ERR_PROTOCOL);
-                return;
-            }
             for (uint32_t i = 0u; i < num_msgs; ++i) {
-                if (!rd_msg(&r, &msgs[i])) {
-                    free(msgs);
+                if (!rd_msg(&r, &g_msg_buf[i])) {
                     wr_i32(w, BRIDGE_ERR_PROTOCOL);
                     return;
                 }
             }
             uint32_t count = num_msgs;
-            long st = g_api.PassThruWriteMsgs(ch_id, msgs, &count, timeout_ms);
-            free(msgs);
+            long st = g_api.PassThruWriteMsgs(ch_id, g_msg_buf, &count, timeout_ms);
             wr_i32(w, (int32_t)st);
             wr_u32(w, count);
             return;
@@ -616,6 +692,7 @@ static void handle_request(const uint8_t *req, size_t req_len, Writer *w, int *s
             }
             if (ioctl_id == J2534_IOCTL_FIVE_BAUD_INIT) {
                 uint32_t in_len = 0u;
+                uint32_t out_cap = 2u;
                 uint8_t in_bytes[MAX_SBYTE_ARRAY_LEN];
                 uint8_t out_bytes[MAX_SBYTE_ARRAY_LEN];
                 memset(out_bytes, 0, sizeof(out_bytes));
@@ -624,16 +701,22 @@ static void handle_request(const uint8_t *req, size_t req_len, Writer *w, int *s
                     wr_i32(w, BRIDGE_ERR_PROTOCOL);
                     return;
                 }
+                if (r.len - r.pos >= 4u) {
+                    (void)rd_u32(&r, &out_cap);
+                    if (out_cap == 0u || out_cap > MAX_SBYTE_ARRAY_LEN) {
+                        out_cap = MAX_SBYTE_ARRAY_LEN;
+                    }
+                }
                 J2534_SBYTE_ARRAY in_arr;
                 in_arr.NumOfBytes = in_len;
                 in_arr.BytePtr = in_len > 0u ? in_bytes : NULL;
                 J2534_SBYTE_ARRAY out_arr;
-                out_arr.NumOfBytes = 2u;
+                out_arr.NumOfBytes = out_cap;
                 out_arr.BytePtr = out_bytes;
                 long st = g_api.PassThruIoctl(ch_id, ioctl_id, &in_arr, &out_arr);
-                uint32_t out_len = out_arr.NumOfBytes <= MAX_SBYTE_ARRAY_LEN
+                uint32_t out_len = out_arr.NumOfBytes <= out_cap
                     ? out_arr.NumOfBytes
-                    : MAX_SBYTE_ARRAY_LEN;
+                    : out_cap;
                 wr_i32(w, (int32_t)st);
                 wr_u32(w, out_len);
                 wr_bytes(w, out_bytes, out_len);
@@ -694,10 +777,9 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-#ifdef _WIN32
-    _setmode(_fileno(stdin), _O_BINARY);
-    _setmode(_fileno(stdout), _O_BINARY);
-#endif
+    if (!setup_isolated_rpc_fds()) {
+        return 1;
+    }
 
     memset(&g_api, 0, sizeof(g_api));
 
@@ -717,7 +799,7 @@ int main(int argc, char **argv) {
             break;
         }
         Writer w;
-        wr_init(&w, g_resp_buf, sizeof(g_resp_buf));
+        wr_init(&w, g_resp_frame + 4u, MAX_RPC_FRAME_LEN);
         int should_exit = 0;
         handle_request(g_req_buf, req_len, &w, &should_exit);
         if (!send_response(&w)) {
@@ -729,5 +811,6 @@ int main(int argc, char **argv) {
     }
 
     unload_dll();
+    close_rpc_fds();
     return 0;
 }

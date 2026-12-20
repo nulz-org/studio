@@ -642,14 +642,20 @@ class J2534TransportTests(unittest.TestCase):
                 {"Name": "No DLL"},
             ),
         ]
-        devs = discover_j2534_devices(registry_reader=lambda: fake_reg)
+        devs = discover_j2534_devices(
+            registry_reader=lambda: fake_reg,
+            allow_bridged_32bit=True,
+        )
         self.assertEqual(len(devs), 2)
         self.assertEqual(devs[0].name, "Tactrix OpenPort 2.0 J2534")
         self.assertIn("iso15765", devs[0].protocols)
         self.assertIn("iso9141", devs[0].protocols)
         self.assertEqual(devs[1].vendor, "Scanmatik")
 
-        prov = J2534Transport(registry_reader=lambda: fake_reg)
+        prov = J2534Transport(
+            registry_reader=lambda: fake_reg,
+            allow_bridged_32bit=True,
+        )
         discovered = prov.discover()
         self.assertEqual(len(discovered), 2)
         self.assertEqual(discovered[0].provider_id, "j2534")
@@ -850,18 +856,29 @@ class J2534TransportTests(unittest.TestCase):
             self.assertEqual(len(both), 2)
             self.assertEqual(both[0].bitness, 64)
             self.assertEqual(both[1].bitness, 32)
-            prov = J2534Transport(registry_reader=lambda: reg_entries)
+            prov = J2534Transport(registry_reader=lambda: reg_entries, allow_bridged_32bit=True)
             disc = prov.discover()
             self.assertIn("[64-bit]", disc[0].label)
             self.assertIn("[32-bit]", disc[1].label)
             self.assertEqual(disc[1].details["bitness"], 32)
 
-            # Without 32-bit bridge available, 32-bit DLL is filtered out on 64-bit host.
+            # Without 32-bit bridge available (explicit or auto-detected), 32-bit DLL is filtered out on 64-bit host.
             native_only = discover_j2534_devices(
                 registry_reader=lambda: reg_entries,
                 allow_bridged_32bit=False,
             )
             self.assertEqual([d.name for d in native_only], ["OpenPort 2.0"])
+            with mock.patch("nulz.transport.j2534.find_j2534_bridge_x86", return_value=None):
+                auto_no_bridge = discover_j2534_devices(registry_reader=lambda: reg_entries)
+            self.assertEqual([d.name for d in auto_no_bridge], ["OpenPort 2.0"])
+
+            # WOW64 System32 -> SysWOW64 fallback resolves 32-bit DLLs registered under System32.
+            syswow_dir = Path(td) / "Windows" / "SysWOW64"
+            syswow_dir.mkdir(parents=True)
+            op_dll = syswow_dir / "op20pt32.dll"
+            _make_pe(op_dll, 0x014C)
+            sys32_alias = str(Path(td) / "Windows" / "System32" / "op20pt32.dll")
+            self.assertEqual(read_pe_bitness(sys32_alias), 32)
 
             # Missing bridge executable fails closed with an actionable TransportError.
             with mock.patch("nulz.transport.j2534.find_j2534_bridge_x86", return_value=None):
@@ -1025,13 +1042,15 @@ class J2534TransportTests(unittest.TestCase):
         vcvars_path, vcvars_args = vc
         with tempfile.TemporaryDirectory() as td:
             dll_src = Path(td) / "mock_pt32.c"
+            dll_def = Path(td) / "mock_pt32.def"
             dll_out = Path(td) / "mock_pt32.dll"
+            bat_path = Path(td) / "build_mock_pt32.cmd"
             dll_src.write_text(
                 "\n".join(
                     [
                         "#include <stdint.h>",
+                        "#include <stdio.h>",
                         "#include <string.h>",
-                        "#define EXPORT __declspec(dllexport)",
                         "typedef struct {",
                         "    uint32_t ProtocolID, RxStatus, TxFlags, Timestamp, DataSize, ExtraDataIndex;",
                         "    uint8_t Data[4128];",
@@ -1040,29 +1059,41 @@ class J2534TransportTests(unittest.TestCase):
                         "typedef struct { uint32_t NumOfParams; PT_SCONFIG *ConfigPtr; } PT_SCONFIG_LIST;",
                         "typedef struct { uint32_t NumOfBytes; uint8_t *BytePtr; } PT_SBYTE_ARRAY;",
                         "static PT_MSG g_rx; static int g_has_rx = 0;",
-                        "EXPORT long __stdcall PassThruOpen(void *pName, uint32_t *pDev) { (void)pName; *pDev = 7; return 0; }",
-                        "EXPORT long __stdcall PassThruClose(uint32_t dev) { (void)dev; return 0; }",
-                        "EXPORT long __stdcall PassThruConnect(uint32_t dev, uint32_t p, uint32_t f, uint32_t b, uint32_t *ch) {",
+                        "long __stdcall PassThruOpen(void *pName, uint32_t *pDev) {",
+                        "    (void)pName;",
+                        "    printf(\"noisy vendor stdout\\n\"); fflush(stdout);",
+                        "    *pDev = 7; return 0;",
+                        "}",
+                        "long __stdcall PassThruClose(uint32_t dev) { (void)dev; return 0; }",
+                        "long __stdcall PassThruConnect(uint32_t dev, uint32_t p, uint32_t f, uint32_t b, uint32_t *ch) {",
                         "    (void)dev; (void)p; (void)f; (void)b; *ch = 11; return 0;",
                         "}",
-                        "EXPORT long __stdcall PassThruDisconnect(uint32_t ch) { (void)ch; return 0; }",
-                        "EXPORT long __stdcall PassThruStartMsgFilter(uint32_t ch, uint32_t ft, PT_MSG *m, PT_MSG *p, PT_MSG *fc, uint32_t *fid) {",
+                        "long __stdcall PassThruDisconnect(uint32_t ch) { (void)ch; return 0; }",
+                        "long __stdcall PassThruStartMsgFilter(uint32_t ch, uint32_t ft, PT_MSG *m, PT_MSG *p, PT_MSG *fc, uint32_t *fid) {",
                         "    (void)ch; (void)ft; (void)m; (void)p; (void)fc; *fid = 19; return 0;",
                         "}",
-                        "EXPORT long __stdcall PassThruStopMsgFilter(uint32_t ch, uint32_t fid) { (void)ch; (void)fid; return 0; }",
-                        "EXPORT long __stdcall PassThruWriteMsgs(uint32_t ch, PT_MSG *msgs, uint32_t *cnt, uint32_t to) {",
+                        "long __stdcall PassThruStopMsgFilter(uint32_t ch, uint32_t fid) { (void)ch; (void)fid; return 0; }",
+                        "long __stdcall PassThruWriteMsgs(uint32_t ch, PT_MSG *msgs, uint32_t *cnt, uint32_t to) {",
                         "    (void)ch; (void)to;",
+                        "    printf(\"tx debug\\n\"); fflush(stdout);",
                         "    if (*cnt > 0) { g_rx = msgs[0]; g_rx.Data[0] ^= 0x40; g_has_rx = 1; }",
                         "    return 0;",
                         "}",
-                        "EXPORT long __stdcall PassThruReadMsgs(uint32_t ch, PT_MSG *msgs, uint32_t *cnt, uint32_t to) {",
+                        "long __stdcall PassThruReadMsgs(uint32_t ch, PT_MSG *msgs, uint32_t *cnt, uint32_t to) {",
                         "    (void)ch; (void)to;",
                         "    if (!g_has_rx) { *cnt = 0; return 0x10; }",
                         "    msgs[0] = g_rx; g_has_rx = 0; *cnt = 1; return 0;",
                         "}",
-                        "EXPORT long __stdcall PassThruIoctl(uint32_t ch, uint32_t iid, void *in_p, void *out_p) {",
+                        "long __stdcall PassThruIoctl(uint32_t ch, uint32_t iid, void *in_p, void *out_p) {",
                         "    (void)ch;",
                         "    if (iid == 0x03 && out_p) { *(uint32_t *)out_p = 13120; return 0; }",
+                        "    if (iid == 0x04 && in_p && out_p) {",
+                        "        PT_SBYTE_ARRAY *out_a = (PT_SBYTE_ARRAY *)out_p;",
+                        "        if (out_a->NumOfBytes >= 2 && out_a->BytePtr) {",
+                        "            out_a->BytePtr[0] = 0xE9; out_a->BytePtr[1] = 0x8F; out_a->NumOfBytes = 2;",
+                        "        }",
+                        "        return 0;",
+                        "    }",
                         "    if (iid == 0x05 && in_p && out_p) {",
                         "        PT_MSG *rx = (PT_MSG *)out_p;",
                         "        const uint8_t rep[7] = {0x83, 0xF1, 0x18, 0xC1, 0xEF, 0x8F, 0xC8};",
@@ -1071,30 +1102,62 @@ class J2534TransportTests(unittest.TestCase):
                         "    }",
                         "    return 0;",
                         "}",
-                        "EXPORT long __stdcall PassThruGetLastError(char *buf) { strcpy(buf, \"x86 ok\"); return 0; }",
+                        "long __stdcall PassThruGetLastError(char *buf) { strcpy(buf, \"x86 ok\"); return 0; }",
                     ]
                 ),
+                encoding="utf-8",
+            )
+            dll_def.write_text(
+                "\n".join(
+                    [
+                        "EXPORTS",
+                        "    PassThruOpen",
+                        "    PassThruClose",
+                        "    PassThruConnect",
+                        "    PassThruDisconnect",
+                        "    PassThruReadMsgs",
+                        "    PassThruWriteMsgs",
+                        "    PassThruStartMsgFilter",
+                        "    PassThruStopMsgFilter",
+                        "    PassThruIoctl",
+                        "    PassThruGetLastError",
+                    ]
+                )
+                + "\n",
                 encoding="utf-8",
             )
             vcvars_call = f'call "{vcvars_path}"'
             if vcvars_args:
                 vcvars_call += " " + " ".join(vcvars_args)
-            cmd = f'{vcvars_call} && cl.exe /nologo /LD /MT "{dll_src}" /Fe:"{dll_out}"'
-            res = subprocess.run(["cmd.exe", "/d", "/s", "/c", cmd], cwd=td, capture_output=True, text=True)
+            bat_path.write_text(
+                "\r\n".join(
+                    (
+                        "@echo off",
+                        f"{vcvars_call} || exit /b 1",
+                        f'cl.exe /nologo /LD /MT "{dll_src}" /Fe:"{dll_out}" /link /DEF:"{dll_def}"',
+                    )
+                )
+                + "\r\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run(["cmd.exe", "/d", "/c", str(bat_path)], cwd=td, capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             self.assertEqual(read_pe_bitness(str(dll_out)), 32)
 
             prov = J2534Transport()
+            # Also pass forward-slash path (as Qt QFileDialog returns on Windows).
             with prov.open(
                 TransportConfig(
                     provider_id="j2534",
                     interface="iso14230",
-                    channel=str(dll_out),
+                    channel=str(dll_out).replace("\\", "/"),
                     bitrate=10_400,
                 )
             ) as conn:
                 self.assertAlmostEqual(conn.read_battery_voltage(), 13.12, places=3)
                 self.assertEqual(conn.fast_init(b"\x81\x18\xF1\x81"), b"\x83\xF1\x18\xC1\xEF\x8F\xC8")
+                self.assertEqual(conn.five_baud_init(0x18), b"\xE9\x8F")
+                conn.set_baudrate(57_600)
                 conn.write_bytes(b"\x81\x18\xF1\x3E")
                 self.assertEqual(conn.read_kline_message(timeout_s=1.0), b"\xC1\x18\xF1\x3E")
 

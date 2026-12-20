@@ -119,9 +119,10 @@ def render_spec(
 ) -> str:
     """Generate the PyInstaller onedir spec with an explicit Qt plugin allowlist."""
     datas = [(str(source), destination) for source, destination in DATA_FILES]
-    extra_binaries: list[tuple[str, str]] = []
     if j2534_bridge_path is not None:
-        extra_binaries.append((str(j2534_bridge_path), "nulz/transport"))
+        # Bundle the 32-bit helper executable as verbatim data so PyInstaller's
+        # x64 binary dependency analyzer never scans or rejects the x86 PE image.
+        datas.append((str(j2534_bridge_path), "nulz/transport"))
     allowed = sorted(ALLOWED_QT_PLUGINS)
     excludes = list(EXCLUDED_MODULES)
     icon_literal = repr(str(icon_path)) if icon_path is not None else "None"
@@ -196,7 +197,7 @@ hiddenimports = [
     *collect_submodules("nulz.plugins.dbc_can"),
     *collect_submodules("nulz.plugins.flashers"),
 ]
-binaries = collect_dynamic_libs("libusb_package") + {extra_binaries!r}
+binaries = collect_dynamic_libs("libusb_package")
 datas = {datas!r} + collect_data_files("tzdata")
 
 a = Analysis(

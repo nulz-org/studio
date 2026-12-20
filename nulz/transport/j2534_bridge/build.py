@@ -121,23 +121,34 @@ def build_bridge_x86(
         if vc is not None:
             vcvars_path, vcvars_args = vc
             obj_path = out.with_name(f".{out.stem}.obj")
+            bat_path = out.with_name(f".{out.stem}.build.cmd")
             vcvars_call = f'call "{vcvars_path}"'
             if vcvars_args:
                 vcvars_call += " " + " ".join(vcvars_args)
-            cmd_line = (
-                f'{vcvars_call} && '
-                f'cl.exe /nologo /O2 /W4 /WX /MT /D_CRT_SECURE_NO_WARNINGS '
-                f'/Fo:"{obj_path}" /Fe:"{tmp_out}" "{src}" kernel32.lib'
+            bat_path.write_text(
+                "\r\n".join(
+                    (
+                        "@echo off",
+                        f"{vcvars_call} || exit /b 1",
+                        (
+                            "cl.exe /nologo /O2 /W4 /WX /MT /D_CRT_SECURE_NO_WARNINGS "
+                            f'/Fo:"{obj_path}" /Fe:"{tmp_out}" "{src}" kernel32.lib'
+                        ),
+                    )
+                )
+                + "\r\n",
+                encoding="utf-8",
             )
             try:
-                _run_checked(["cmd.exe", "/d", "/s", "/c", cmd_line], cwd=out.parent)
+                _run_checked(["cmd.exe", "/d", "/c", str(bat_path)], cwd=out.parent)
                 built = True
             finally:
-                if obj_path.exists():
-                    try:
-                        obj_path.unlink()
-                    except OSError:
-                        pass
+                for artifact in (obj_path, bat_path):
+                    if artifact.exists():
+                        try:
+                            artifact.unlink()
+                        except OSError:
+                            pass
         elif mode == "msvc":
             raise RuntimeError("MSVC x86 toolchain (vcvars32.bat / vcvarsall.bat) was not found")
 
