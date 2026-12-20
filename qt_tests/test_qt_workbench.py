@@ -181,14 +181,12 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 switched = next(w for w in win.workspace.active_tab.widgets if w.id == added.id)
                 self.assertEqual(switched.type, "scale")
 
-                # Menubar interface radio items and dynamic sync.
-                self.assertIn("conn.iface.usbbus1", win._menu_actions)
-                self.assertIn("conn.iface.usbbus2", win._menu_actions)
+                # Menubar connection settings action and session export/import actions.
+                self.assertIn("conn.settings", win._menu_actions)
+                self.assertNotIn("conn.iface.usbbus1", win._menu_actions)
+                self.assertNotIn("conn.iface.usbbus2", win._menu_actions)
                 self.assertIn("file.export_session", win._menu_actions)
                 self.assertIn("file.import_session", win._menu_actions)
-                win.set_interface_channel("PCAN_USBBUS2")
-                self.assertTrue(win._menu_actions["conn.iface.usbbus2"].isChecked())
-                self.assertFalse(win._menu_actions["conn.iface.usbbus1"].isChecked())
 
                 # Tab reorder and duplicate.
                 first_id = win.workspace.tabs[0].id
@@ -990,7 +988,19 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         "CAN": 1,
                         "ISO15765": 1,
                     },
-                )
+                ),
+                (
+                    r"SOFTWARE\WOW6432Node\PassThruSupport.04.04",
+                    "SM2PRO",
+                    {
+                        "Name": "SM2 USB",
+                        "Vendor": "Scanmatik",
+                        "FunctionLibrary": r"C:\Program Files (x86)\Scanmatik\smj2534.dll",
+                        "CAN": 1,
+                        "ISO15765": 1,
+                        "ISO14230": 1,
+                    },
+                ),
             ]
         )
         fake_serial = SerialKlineTransport(
@@ -1012,29 +1022,43 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     interface="pcan",
                     bitrate=500_000,
                     transport_registry=reg,
+                    initial_section="connection",
                     parent=win,
                 )
-                # Non-CAN provider (serial-kline) is excluded from live CAN dialog.
-                self.assertEqual(dlg.provider_combo.findData("serial-kline"), -1)
-                # Switch to J2534 provider: stale PCAN channel is cleared and only live CAN interface is listed.
+                # Direct navigation to Connection section via initial_section="connection".
+                self.assertEqual(dlg.nav_list.currentRow(), dlg._conn_tab_index)
+                # Unified Connection dialog includes ALL ECU/bus adapters (including serial-kline).
+                self.assertGreaterEqual(dlg.provider_combo.findData("serial-kline"), 0)
+                self.assertTrue(dlg.browse_dll_btn.isHidden())
+                # Switch to J2534 provider: stale PCAN channel is cleared, Browse... is shown,
+                # and all J2534 protocols (CAN, ISO15765, ISO9141, ISO14230) are selectable.
                 j_idx = dlg.provider_combo.findData("j2534")
                 self.assertGreaterEqual(j_idx, 0)
                 dlg.provider_combo.setCurrentIndex(j_idx)
                 self.assertEqual(dlg.channel_combo.currentText(), "")
-                self.assertEqual(dlg.interface_combo.count(), 1)
+                self.assertFalse(dlg.browse_dll_btn.isHidden())
                 self.assertEqual(dlg.interface_combo.currentText(), "can")
+                self.assertGreaterEqual(dlg.interface_combo.findText("iso14230"), 0)
                 self.assertFalse(dlg.interface_combo.isEditable())
                 # Empty J2534 channel is rejected cleanly without silently substituting PCAN_USBBUS1.
                 dlg._on_apply()
                 self.assertIsNone(dlg.result_value)
                 self.assertFalse(dlg.error_label.isHidden())
 
-                # scan_adapters() auto-selects the discovered DLL (no manual setCurrentIndex workaround).
+                # scan_adapters() discovers both 64-bit and 32-bit WOW6432Node DLLs with friendly labels.
                 found = dlg.scan_adapters()
-                self.assertEqual(len(found), 1)
-                self.assertEqual(dlg.channel_combo.currentText(), r"C:\Windows\System32\op20pt64.dll")
+                self.assertEqual(len(found), 2)
+                self.assertEqual(dlg.channel_combo.currentText(), "Tactrix OpenPort 2.0 (Tactrix)")
+                self.assertIn("[32-bit]", dlg.channel_combo.itemText(1))
 
-                # Switching back j2534 -> python-can must NOT carry over "can" or the J2534 DLL path.
+                # Switch to serial-kline: scan discovers serial port and switches default baud to 10400.
+                sk_idx = dlg.provider_combo.findData("serial-kline")
+                dlg.provider_combo.setCurrentIndex(sk_idx)
+                self.assertTrue(dlg.browse_dll_btn.isHidden())
+                self.assertEqual(dlg.scan_adapters()[0].channel, "/dev/ttyUSB0")
+                self.assertEqual(dlg.channel_combo.currentText(), "/dev/ttyUSB0")
+
+                # Switching back to python-can must NOT carry over K-Line or J2534 channel.
                 py_idx = dlg.provider_combo.findData("python-can")
                 self.assertGreaterEqual(py_idx, 0)
                 dlg.provider_combo.setCurrentIndex(py_idx)
@@ -1080,16 +1104,22 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 dlg.interface_combo.setCurrentText("pcan")
                 self.assertEqual(dlg.channel_combo.currentText(), "PCAN_USBBUS1")
 
-                # Switch back to J2534, scan, and apply cleanly.
+                # Switch back to J2534, scan, select 32-bit driver, and apply cleanly.
                 dlg.provider_combo.setCurrentIndex(j_idx)
                 dlg.scan_adapters()
+                dlg.channel_combo.setCurrentIndex(1)
                 dlg.bitrate_combo.setCurrentText("250000")
                 dlg._on_apply()
                 self.assertIsNotNone(dlg.result_value)
                 assert dlg.result_value is not None
                 self.assertEqual(dlg.result_value.provider_id, "j2534")
                 self.assertEqual(dlg.result_value.interface, "can")
-                self.assertEqual(dlg.result_value.channel, r"C:\Windows\System32\op20pt64.dll")
+                self.assertEqual(
+                    dlg.result_value.channel,
+                    r"C:\Program Files (x86)\Scanmatik\smj2534.dll",
+                )
+                self.assertIn("SM2 USB", dlg.result_value.channel_label)
+                self.assertIn("[32-bit]", dlg.result_value.channel_label)
                 self.assertEqual(dlg.result_value.bitrate, 250_000)
 
                 # QtWorkbenchBridge.sync_source_mode updates window transport fields and stop_source revokes TX grants.
@@ -3356,17 +3386,22 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win.plugin_host.flash_providers.register(sim)
 
                 bus_conflict = {"reason": ""}
+                settings_opened: list[bool] = []
                 resolver = lambda data: rom_def if rom_def.match_image(data) else None
                 dlg = FlashDialog(
                     win.plugin_host.flash_providers,
                     checksum_registry=win.plugin_host.checksums,
                     transport_registry=win.plugin_host.transports,
+                    default_transport_provider="python-can",
+                    default_channel="PCAN_USBBUS1",
+                    default_interface="pcan",
                     active_rom_bytes=tuned_bytes,
                     active_rom_definition=rom_def,
                     active_rom_label="SYN01 tuned.bin",
                     rom_definition_resolver=resolver,
                     live_bus_conflict_provider=lambda: bus_conflict["reason"],
                     on_disconnect_live_bus=lambda: bus_conflict.__setitem__("reason", ""),
+                    on_open_connection_settings=lambda: settings_opened.append(True),
                     on_flashing_active_changed=win._set_flashing_active,
                     parent=win,
                 )
@@ -3374,14 +3409,15 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     dlg.set_checksum_verifier(valid_cs)
                     self.assertTrue(dlg.select_provider("sim.qt"))
                     self.assertTrue(dlg.current_policy().verify_after_write)
-                    # Compact PCMflash UX: autoDefault=False on buttons, minimal modal Settings dialog.
+                    # Unified adapter architecture: no separate FlashDialog.settings_dialog;
+                    # Connection Settings... routes directly to the shared Settings -> Connection dialog.
                     self.assertFalse(dlg.write_btn.autoDefault())
                     self.assertFalse(dlg.close_btn.autoDefault())
-                    self.assertTrue(dlg.settings_dialog.isHidden())
+                    self.assertFalse(hasattr(dlg, "settings_dialog"))
+                    self.assertFalse(hasattr(dlg, "transport_combo"))
+                    self.assertFalse(hasattr(dlg, "channel_edit"))
                     dlg.settings_btn.click()
-                    self.assertFalse(dlg.settings_dialog.isHidden())
-                    dlg.settings_dialog.close()
-                    self.assertTrue(dlg.settings_dialog.isHidden())
+                    self.assertEqual(settings_opened, [True])
                     self.assertIn("4 KB", dlg.check_size_badge.text())
                     self.assertIn("OK", dlg.check_checksum_badge.text())
                     self.assertTrue(dlg.read_eeprom_btn.isHidden())
@@ -3688,9 +3724,34 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertIn("unable to verify", dlg._bus_conflict_reason())
                     self.assertFalse(dlg.read_btn.isEnabled())
 
-                    # Cleared channel_edit must NOT fall back to _default_channel.
-                    dlg.channel_edit.setText("")
+                    # Clearing channel via sync_connection_settings must NOT fall back to previous channel
+                    # and must block live ops with an actionable incompatibility hint.
+                    dlg.sync_connection_settings(
+                        provider_id="python-can",
+                        interface="pcan",
+                        channel="",
+                    )
                     self.assertEqual(dlg._snapshot_transport_selection()[1], "")
+                    self.assertFalse(dlg.read_btn.isEnabled())
+                    self.assertIn("Connection Settings", dlg.connection_summary_label.text())
+
+                    # Switching synced adapter to an unsupported transport disables actions cleanly.
+                    dlg.sync_connection_settings(
+                        provider_id="serial-kline",
+                        interface="kline",
+                        channel="COM4",
+                    )
+                    self.assertFalse(dlg.read_btn.isEnabled())
+                    self.assertIn("not supported", dlg.connection_summary_label.text())
+
+                    # Restoring compatible J2534 adapter updates summary with friendly label.
+                    dlg.sync_connection_settings(
+                        provider_id="j2534",
+                        interface="can",
+                        channel=r"C:\Program Files (x86)\Scanmatik\smj2534.dll",
+                        channel_label="SM2 USB (Scanmatik) [32-bit]",
+                    )
+                    self.assertIn("SM2 USB (Scanmatik) [32-bit]", dlg.connection_summary_label.text())
 
                     # CAN bitrate guard (10400 -> 500000), socketcan inference for can0, reset_channel propagation.
                     prov = dlg.selected_provider()

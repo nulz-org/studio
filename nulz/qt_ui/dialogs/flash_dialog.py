@@ -23,7 +23,6 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QGroupBox,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -469,6 +468,7 @@ class FlashDialog(QDialog):
         supersessions: Mapping[str, RomSupersession] | None = None,
         live_bus_conflict_provider: Callable[[], str] | None = None,
         on_disconnect_live_bus: Callable[[], None] | None = None,
+        on_open_connection_settings: Callable[[], None] | None = None,
         on_flashing_active_changed: Callable[[bool], None] | None = None,
         on_rom_read: Callable[[bytes, Path | None], None] | None = None,
         get_dir: Callable[[str], str] | None = None,
@@ -480,14 +480,14 @@ class FlashDialog(QDialog):
         self._checksum_registry = checksum_registry
         self._transport_registry = transport_registry
         self._connection_factory = connection_factory
-        self._default_transport_provider = default_transport_provider.strip()
-        self._default_channel = default_channel.strip()
-        self._default_interface = default_interface.strip()
-        self._default_bitrate = int(default_bitrate) if default_bitrate else 500_000
-        self._default_reset_channel = bool(default_reset_channel)
+        self._transport_provider: str = default_transport_provider.strip()
+        self._channel: str = default_channel.strip()
+        self._transport_interface: str = default_interface.strip()
+        self._bitrate: int = int(default_bitrate) if default_bitrate else 500_000
+        self._reset_channel: bool = bool(default_reset_channel)
         self._channel_labels: dict[str, str] = {}
-        if self._default_channel and default_channel_label.strip():
-            self._channel_labels[self._default_channel] = default_channel_label.strip()
+        if self._channel and default_channel_label.strip():
+            self._channel_labels[self._channel] = default_channel_label.strip()
         self._rom_definition_resolver = rom_definition_resolver
         self._supersessions: dict[str, RomSupersession] = (
             dict(supersessions) if supersessions else {}
@@ -500,6 +500,7 @@ class FlashDialog(QDialog):
         self._on_active_rom_changed = on_active_rom_changed
         self._live_bus_conflict_provider = live_bus_conflict_provider
         self._on_disconnect_live_bus = on_disconnect_live_bus
+        self._on_open_connection_settings = on_open_connection_settings
         self._on_flashing_active_changed = on_flashing_active_changed
         self._on_rom_read = on_rom_read
         self._get_dir = get_dir
@@ -558,11 +559,6 @@ class FlashDialog(QDialog):
         self._pending_result: Any = None
         self._pending_done = False
         self._last_start_error = ""
-        self._channel_by_transport: dict[str, str] = {}
-        if self._default_transport_provider and self._default_channel:
-            self._channel_by_transport[self._default_transport_provider] = self._default_channel
-        self._active_transport_id: str = self._default_transport_provider
-        self._j2534_autofill_attempted: bool = False
 
         self._signals = _FlashWorkerSignals()
         self._signals.state_changed.connect(
@@ -640,9 +636,11 @@ class FlashDialog(QDialog):
         self.ecu_vbat_badge = QLabel("VBAT: --", self.ecu_status_frame)
         self.ecu_vbat_badge.setStyleSheet(f"font-family: {MONO_CSS};")
 
-        self.settings_btn = QPushButton("Settings...", self.ecu_status_frame)
-        self.settings_btn.setMinimumWidth(96)
-        self.settings_btn.setToolTip("Configure flasher backend, transport, and channel.")
+        self.settings_btn = QPushButton("Connection Settings...", self.ecu_status_frame)
+        self.settings_btn.setMinimumWidth(136)
+        self.settings_btn.setToolTip(
+            "Open Settings -> Connection to configure the active adapter and channel."
+        )
         self.settings_btn.clicked.connect(self.open_settings_dialog)
 
         ecu_row.addWidget(self.ecu_id_badge)
@@ -652,70 +650,34 @@ class FlashDialog(QDialog):
         ecu_row.addWidget(self.settings_btn)
         ecu_outer.addLayout(ecu_row)
 
-        self.connection_summary_label = QLabel("", self.ecu_status_frame)
-        self.connection_summary_label.setProperty("role", "muted")
-        self.connection_summary_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
-        ecu_outer.addWidget(self.connection_summary_label)
-        root.addWidget(self.ecu_status_frame)
-
-        # 1b. Dedicated minimal modal Settings dialog (Flasher / Transport / Channel)
-        self.settings_dialog = QDialog(self)
-        self.settings_dialog.setWindowTitle("ECU Flasher Settings")
-        self.settings_dialog.setModal(True)
-        self.settings_dialog.resize(620, 175)
-        self.settings_dialog.setMinimumWidth(540)
-        sd_layout = QVBoxLayout(self.settings_dialog)
-        sd_layout.setContentsMargins(14, 12, 14, 12)
-        sd_layout.setSpacing(10)
-
-        settings_form = QFormLayout()
-        configure_form_layout(settings_form)
-        settings_form.setVerticalSpacing(8)
-
-        self.provider_combo = QComboBox(self.settings_dialog)
+        # Target ECU / Flasher backend row (flasher-specific; adapter lives in Connection Settings)
+        target_row = QHBoxLayout()
+        target_row.setSpacing(8)
+        target_lbl = QLabel("Target:", self.ecu_status_frame)
+        target_lbl.setProperty("role", "muted")
+        self.provider_combo = QComboBox(self.ecu_status_frame)
         self.provider_combo.setMinimumHeight(24)
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
-        settings_form.addRow("Flasher:", self.provider_combo)
+        target_row.addWidget(target_lbl)
+        target_row.addWidget(self.provider_combo, 1)
 
-        self.transport_combo = QComboBox(self.settings_dialog)
-        self.transport_combo.setMinimumHeight(24)
-        self.transport_combo.currentIndexChanged.connect(self._on_transport_changed)
-        settings_form.addRow("Transport:", self.transport_combo)
-
-        ch_row = QHBoxLayout()
-        ch_row.setSpacing(6)
-        self.channel_edit = QLineEdit(self.settings_dialog)
-        self.channel_edit.setMinimumHeight(24)
-        self.channel_edit.setText(self._default_channel)
-        self.channel_edit.setPlaceholderText("e.g. PCAN_USBBUS1")
-        self.channel_edit.textChanged.connect(self._on_config_changed)
-        self.detect_channel_btn = QPushButton("Detect...", self.settings_dialog)
-        self.detect_channel_btn.setAutoDefault(False)
-        self.detect_channel_btn.setDefault(False)
-        self.detect_channel_btn.setToolTip(
-            "Discover connected adapters or registered J2534 PassThru DLLs."
-        )
-        self.detect_channel_btn.clicked.connect(self._on_detect_channel_clicked)
-        ch_row.addWidget(self.channel_edit, 1)
-        ch_row.addWidget(self.detect_channel_btn)
-        settings_form.addRow("Channel:", ch_row)
-
-        self.kline_baud_label = QLabel("K-Line Read Baud:", self.settings_dialog)
-        self.kline_baud_combo = QComboBox(self.settings_dialog)
+        self.kline_baud_label = QLabel("Read Baud:", self.ecu_status_frame)
+        self.kline_baud_label.setProperty("role", "muted")
+        self.kline_baud_combo = QComboBox(self.ecu_status_frame)
         self.kline_baud_combo.setMinimumHeight(24)
         self.kline_baud_combo.currentIndexChanged.connect(self._on_kline_baud_changed)
         self.kline_baud_label.setVisible(False)
         self.kline_baud_combo.setVisible(False)
-        settings_form.addRow(self.kline_baud_label, self.kline_baud_combo)
+        target_row.addWidget(self.kline_baud_label)
+        target_row.addWidget(self.kline_baud_combo)
+        ecu_outer.addLayout(target_row)
 
-        sd_layout.addLayout(settings_form)
-        sd_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self.settings_dialog)
-        self.settings_close_btn = sd_buttons.button(QDialogButtonBox.StandardButton.Close)
-        assert self.settings_close_btn is not None
-        self.settings_close_btn.setAutoDefault(False)
-        self.settings_close_btn.setDefault(False)
-        self.settings_close_btn.clicked.connect(self.settings_dialog.accept)
-        sd_layout.addWidget(sd_buttons)
+        self.connection_summary_label = QLabel("", self.ecu_status_frame)
+        self.connection_summary_label.setProperty("role", "muted")
+        self.connection_summary_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
+        self.connection_summary_label.setWordWrap(True)
+        ecu_outer.addWidget(self.connection_summary_label)
+        root.addWidget(self.ecu_status_frame)
 
         # 2. Target ROM image card with automatic offline verification
         rom_box = QGroupBox("ROM Image", self)
@@ -945,98 +907,86 @@ class FlashDialog(QDialog):
         self._checksum_verifier = verifier
         self._run_local_image_audit()
 
-    def open_settings_dialog(self) -> None:
-        self.settings_dialog.open()
-        self.settings_dialog.raise_()
-        self.settings_dialog.activateWindow()
-
-    def _on_config_changed(self, *_args: Any) -> None:
-        tid = str(self.transport_combo.currentData() or "").strip()
-        if tid:
-            self._active_transport_id = tid
-            self._channel_by_transport[tid] = self.channel_edit.text().strip()
+    def sync_connection_settings(
+        self,
+        *,
+        provider_id: str,
+        interface: str,
+        channel: str,
+        bitrate: int | None = None,
+        channel_label: str = "",
+    ) -> None:
+        """Apply updated adapter settings from the unified Settings -> Connection dialog."""
+        self._transport_provider = provider_id.strip()
+        self._transport_interface = interface.strip()
+        self._channel = channel.strip()
+        if bitrate is not None and int(bitrate) > 0:
+            self._bitrate = int(bitrate)
+        if self._channel and channel_label.strip():
+            self._channel_labels[self._channel] = channel_label.strip()
+        self._refresh_bus_conflict_banner()
         self._refresh_connection_summary()
         self._run_local_image_audit()
         self._sync_controls()
 
-    def _on_transport_changed(self, *_args: Any) -> None:
-        self._sync_channel_for_transport()
-        self._on_config_changed()
+    def open_settings_dialog(self) -> None:
+        """Open the application's single Settings -> Connection dialog."""
+        if self._on_open_connection_settings is not None:
+            self._on_open_connection_settings()
+            return
+        from nulz.qt_ui.dialogs.settings_dialog import SettingsDialog
 
-    def _sync_channel_for_transport(self) -> None:
-        prev_tid = self._active_transport_id
-        new_tid = str(self.transport_combo.currentData() or "").strip()
-        if prev_tid and prev_tid != new_tid:
-            self._channel_by_transport[prev_tid] = self.channel_edit.text().strip()
-
-        if new_tid == "j2534":
-            self.channel_edit.setPlaceholderText(
-                r"e.g. C:\Program Files\Scanmatik\smj2534.dll"
-            )
-        elif new_tid == "serial-kline":
-            self.channel_edit.setPlaceholderText("e.g. COM4 or /dev/ttyUSB0")
-        else:
-            self.channel_edit.setPlaceholderText("e.g. PCAN_USBBUS1")
-
-        if new_tid != prev_tid:
-            restored = self._channel_by_transport.get(new_tid, "")
-            if not restored and new_tid == "j2534" and not self._j2534_autofill_attempted:
-                self._j2534_autofill_attempted = True
-                if self._transport_registry is not None:
-                    tp = self._transport_registry.get("j2534")
-                    if tp is not None and callable(getattr(tp, "discover", None)):
-                        try:
-                            devices = tp.discover()
-                        except Exception:
-                            devices = []
-                        if devices:
-                            restored = devices[0].channel
-                            self._channel_by_transport[new_tid] = restored
-            if restored or new_tid in ("j2534", "serial-kline"):
-                self.channel_edit.blockSignals(True)
-                self.channel_edit.setText(restored)
-                self.channel_edit.blockSignals(False)
-            self._active_transport_id = new_tid
-
-    def _on_detect_channel_clicked(self) -> None:
-        tid = str(self.transport_combo.currentData() or "").strip()
-        if not tid or self._transport_registry is None:
-            self._append_log("No transport plugin available for adapter discovery.")
-            return
-        tp = self._transport_registry.get(tid)
-        if tp is None or not callable(getattr(tp, "discover", None)):
-            self._append_log(f"Transport {tid!r} does not support automatic discovery.")
-            return
-        try:
-            devices = list(tp.discover())
-        except Exception as exc:
-            self._append_log(f"Adapter discovery failed ({tid}): {exc}")
-            return
-        if not devices:
-            self._append_log(f"No adapters discovered for transport {tid!r}.")
-            return
-        if len(devices) == 1:
-            dev = devices[0]
-            if dev.label:
-                self._channel_labels[dev.channel] = dev.label
-            self.channel_edit.setText(dev.channel)
-            self._append_log(f"Detected adapter: {dev.label} ({dev.channel})")
-            return
-        labels = [f"{d.label}  [{d.channel}]" for d in devices]
-        picked, ok = QInputDialog.getItem(
-            self.settings_dialog,
-            "Select Adapter",
-            "Discovered adapters:",
-            labels,
-            0,
-            False,
+        dlg = SettingsDialog(
+            theme="dark",
+            channel=self._channel,
+            channel_label=self._channel_labels.get(self._channel, ""),
+            ack=True,
+            demo=False,
+            record_trc=False,
+            provider_id=self._transport_provider or "python-can",
+            interface=self._transport_interface or "pcan",
+            bitrate=self._bitrate,
+            transport_registry=self._transport_registry,
+            initial_section="connection",
+            parent=self,
         )
-        if ok and picked in labels:
-            dev = devices[labels.index(picked)]
-            if dev.label:
-                self._channel_labels[dev.channel] = dev.label
-            self.channel_edit.setText(dev.channel)
-            self._append_log(f"Selected adapter: {dev.label} ({dev.channel})")
+        if dlg.exec() == dlg.DialogCode.Accepted and dlg.result_value is not None:
+            res = dlg.result_value
+            self.sync_connection_settings(
+                provider_id=res.provider_id,
+                interface=res.interface,
+                channel=res.channel,
+                bitrate=res.bitrate,
+                channel_label=res.channel_label,
+            )
+
+    def _transport_compatibility_error(self, prov: FlashProvider | None = None) -> str:
+        eff_prov = prov if prov is not None else self.selected_provider()
+        if eff_prov is None:
+            return ""
+        if self._connection_factory is not None:
+            return ""
+        caps = provider_capabilities(eff_prov)
+        if caps.supported_transports == ("simulated",):
+            return ""
+        if self._transport_registry is None:
+            return "No transport registry configured."
+        tid = self._transport_provider.strip()
+        if not tid:
+            return "No adapter configured -- open Connection Settings."
+        allowed = tuple(caps.supported_transports)
+        if allowed and tid not in allowed:
+            req = ", ".join(allowed)
+            return f"Adapter {tid!r} is not supported by this flasher (requires: {req}) -- open Connection Settings."
+        try:
+            tp = self._transport_registry.get(tid)
+        except KeyError:
+            tp = None
+        if tp is None:
+            return f"Transport plugin {tid!r} is not registered -- open Connection Settings."
+        if not self._channel.strip():
+            return f"No channel or DLL configured for {tid} -- open Connection Settings."
+        return ""
 
     def _refresh_kline_baud_controls(self, prov: FlashProvider | None) -> None:
         options_fn = getattr(prov, "read_baud_options", None) if prov is not None else None
@@ -1074,27 +1024,45 @@ class FlashDialog(QDialog):
         prov = self.selected_provider()
         if prov is None:
             self.connection_summary_label.setText("No backend selected")
+            self.connection_summary_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
             return
+        compat_err = self._transport_compatibility_error(prov)
+        if compat_err:
+            self.connection_summary_label.setText(compat_err)
+            self.connection_summary_label.setStyleSheet(
+                f"font-family: {MONO_CSS}; font-size: 11px; color: #F59E0B;"
+            )
+            return
+        caps = provider_capabilities(prov)
+        if self._connection_factory is not None:
+            adapter_desc = self._channel_labels.get(self._channel, "") or self._channel or "Custom connection"
+        elif caps.supported_transports == ("simulated",):
+            adapter_desc = "In-memory simulator"
+        else:
+            tid = self._transport_provider or "unconfigured"
+            ch = self._channel.strip()
+            if ch:
+                friendly = self._channel_labels.get(ch, "").strip()
+                if friendly and ch not in friendly and not ch.lower().endswith(".dll"):
+                    ch_txt = f"{friendly} ({ch})"
+                elif friendly:
+                    ch_txt = friendly
+                elif ch.lower().endswith(".dll"):
+                    ch_txt = ch.replace("\\", "/").rsplit("/", 1)[-1]
+                else:
+                    ch_txt = ch
+                adapter_desc = f"{tid} · {ch_txt}"
+            else:
+                adapter_desc = tid
         short_name = {
             "j2534.uds": "UDS CAN",
         }.get(prov.provider_id, prov.display_name)
-        parts = [short_name]
+        parts = [f"Adapter: {adapter_desc}", short_name]
         if callable(getattr(prov, "read_baud_options", None)):
             baud = int(getattr(prov, "read_baudrate", 10_400))
             parts.append(f"{baud} bps")
-        ch = self.channel_edit.text().strip()
-        if ch:
-            if ch.lower().endswith(".dll"):
-                parts.append(ch.replace("\\", "/").rsplit("/", 1)[-1])
-            else:
-                friendly = self._channel_labels.get(ch, "").strip()
-                if friendly and ch not in friendly:
-                    parts.append(f"{friendly} ({ch})")
-                elif friendly:
-                    parts.append(friendly)
-                else:
-                    parts.append(ch)
         self.connection_summary_label.setText(" · ".join(parts))
+        self.connection_summary_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
 
     def _refresh_ecu_status_badges(
         self,
@@ -1514,46 +1482,6 @@ class FlashDialog(QDialog):
         self._refresh_bus_conflict_banner()
         self._sync_controls()
 
-    def _refresh_transport_combo(self, prov: FlashProvider | None) -> None:
-        prev_tid = str(self.transport_combo.currentData() or "")
-        self.transport_combo.blockSignals(True)
-        self.transport_combo.clear()
-        if prov is None:
-            self.transport_combo.addItem("(No provider)", "")
-        elif self._connection_factory is not None:
-            self.transport_combo.addItem("Custom connection factory", "__custom__")
-        else:
-            caps = provider_capabilities(prov)
-            if caps.supported_transports == ("simulated",):
-                self.transport_combo.addItem("In-memory simulator", "simulated")
-            elif self._transport_registry is not None:
-                allowed = set(caps.supported_transports)
-                for tp in self._transport_registry.providers():
-                    if allowed and tp.provider_id not in allowed:
-                        continue
-                    label = (
-                        tp.display_name
-                        if tp.provider_id.lower() in tp.display_name.lower()
-                        else f"{tp.display_name} ({tp.provider_id})"
-                    )
-                    self.transport_combo.addItem(label, tp.provider_id)
-                if self.transport_combo.count() == 0:
-                    self.transport_combo.addItem("(No compatible transport plugin)", "")
-            else:
-                self.transport_combo.addItem("(No transport configured)", "")
-        for candidate in (prev_tid, self._default_transport_provider):
-            if not candidate:
-                continue
-            matched = False
-            for idx in range(self.transport_combo.count()):
-                if str(self.transport_combo.itemData(idx) or "") == candidate:
-                    self.transport_combo.setCurrentIndex(idx)
-                    matched = True
-                    break
-            if matched:
-                break
-        self.transport_combo.blockSignals(False)
-
     def _best_matching_provider_id(self) -> str:
         """Return the highest-scoring registered FlashProvider for the active ROM, if any."""
         providers = self._registry.providers()
@@ -1663,8 +1591,6 @@ class FlashDialog(QDialog):
 
     def _on_provider_changed(self) -> None:
         prov = self.selected_provider()
-        self._refresh_transport_combo(prov)
-        self._sync_channel_for_transport()
         self._refresh_kline_baud_controls(prov)
         self._refresh_bus_conflict_banner()
         self._refresh_connection_summary()
@@ -1814,13 +1740,16 @@ class FlashDialog(QDialog):
         conflict_reason = self._bus_conflict_reason(prov)
         self._refresh_bus_conflict_banner(reason=conflict_reason)
         has_conflict = bool(conflict_reason)
-        can_run = (not active) and (prov is not None) and (not has_conflict)
+        compat_error = self._transport_compatibility_error(prov)
+        can_run = (
+            (not active)
+            and (prov is not None)
+            and (not has_conflict)
+            and (not compat_error)
+        )
 
         for widget in (
             self.provider_combo,
-            self.transport_combo,
-            self.channel_edit,
-            self.detect_channel_btn,
             self.kline_baud_combo,
             self.browse_image_btn,
             self.fix_checksums_btn,
@@ -1984,9 +1913,7 @@ class FlashDialog(QDialog):
         self._sync_controls()
 
     def _snapshot_transport_selection(self) -> tuple[str, str]:
-        tid = str(self.transport_combo.currentData() or "").strip()
-        channel = self.channel_edit.text().strip()
-        return tid, channel
+        return self._transport_provider.strip(), self._channel.strip()
 
     def _open_connection(
         self,
@@ -2004,10 +1931,15 @@ class FlashDialog(QDialog):
             raise RuntimeError(
                 f"No transport registry configured for provider {prov.provider_id!r}."
             )
-        tid = str(self.transport_combo.currentData() or "").strip() if transport_id is None else transport_id.strip()
+        tid = self._transport_provider.strip() if transport_id is None else transport_id.strip()
         if not tid:
             raise RuntimeError(
-                f"No compatible transport selected for provider {prov.provider_id!r}."
+                f"No adapter configured for provider {prov.provider_id!r} (configure in Settings -> Connection)."
+            )
+        if caps.supported_transports and tid not in caps.supported_transports:
+            allowed = ", ".join(caps.supported_transports)
+            raise RuntimeError(
+                f"Adapter {tid!r} is not supported by provider {prov.provider_id!r} (requires: {allowed})."
             )
         try:
             tp = self._transport_registry.get(tid)
@@ -2015,8 +1947,8 @@ class FlashDialog(QDialog):
             raise RuntimeError(f"Transport plugin {tid!r} is not registered.") from exc
         if tp is None:
             raise RuntimeError(f"Transport plugin {tid!r} is not registered.")
-        ch = self.channel_edit.text().strip() if channel is None else channel.strip()
-        can_bitrate = self._default_bitrate if self._default_bitrate >= 50_000 else 500_000
+        ch = self._channel.strip() if channel is None else channel.strip()
+        can_bitrate = self._bitrate if self._bitrate >= 50_000 else 500_000
         pref_fn = getattr(prov, "preferred_transport_config", None)
         pref_cfg = pref_fn(tid, ch) if callable(pref_fn) else None
         if isinstance(pref_cfg, TransportConfig):
@@ -2040,13 +1972,13 @@ class FlashDialog(QDialog):
                 listen_only=False,
             )
         else:
-            iface = self._default_interface if tid == self._default_transport_provider else ""
+            iface = self._transport_interface if tid == self._transport_provider else ""
             if tid == "python-can":
                 ch_u = ch.upper()
                 if ch_u.startswith("PCAN_"):
                     iface = "pcan"
                 elif ch.startswith("vcan"):
-                    iface = "virtual" if self._default_interface.lower() == "virtual" else "socketcan"
+                    iface = "virtual" if self._transport_interface.lower() == "virtual" else "socketcan"
                 elif ch.startswith(("can", "slcan")):
                     iface = "socketcan"
             cfg = TransportConfig(
@@ -2056,7 +1988,7 @@ class FlashDialog(QDialog):
                 protocol="can",
                 bitrate=can_bitrate,
                 listen_only=False,
-                reset_channel=self._default_reset_channel if tid == "python-can" else False,
+                reset_channel=self._reset_channel if tid == "python-can" else False,
             )
         conn = tp.open(cfg)
         return conn, True
@@ -2267,6 +2199,12 @@ class FlashDialog(QDialog):
         conflict = self._bus_conflict_reason(prov)
         if conflict:
             msg = f"{operation.upper()} blocked by live bus conflict: {conflict}"
+            self._last_start_error = msg
+            self._append_log(msg)
+            return None, msg
+        compat = self._transport_compatibility_error(prov)
+        if compat:
+            msg = f"{operation.upper()} blocked: {compat}"
             self._last_start_error = msg
             self._append_log(msg)
             return None, msg
@@ -3540,11 +3478,6 @@ class FlashDialog(QDialog):
 
     def cleanup_signals(self) -> None:
         """Idempotently disconnect and safely schedule deletion of the unparented worker signal bridge."""
-        try:
-            if self.settings_dialog.isVisible():
-                self.settings_dialog.close()
-        except RuntimeError:
-            pass
         with self._signal_lock:
             self._closed = True
             if self._signals_cleaned:

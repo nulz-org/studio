@@ -124,11 +124,19 @@ class SettingsDialogResult:
 
 def _display_label_for_device(dev: DiscoveredDevice) -> str:
     """Return the user-facing combo label for a discovered adapter."""
-    if (dev.interface or "").strip().lower() == "gs_usb":
+    iface = (dev.interface or "").strip().lower()
+    pid = (dev.provider_id or "").strip().lower()
+    if iface == "gs_usb":
         raw = str(dev.label or "").strip()
         prefix = f"{dev.interface}: "
         if raw.lower().startswith(prefix.lower()):
             raw = raw[len(prefix) :].strip()
+        if raw:
+            return raw
+    if pid == "j2534":
+        raw = str(dev.label or "").strip()
+        if raw.lower().startswith("j2534: "):
+            raw = raw[7:].strip()
         if raw:
             return raw
     return dev.channel
@@ -276,6 +284,7 @@ class SettingsDialog(QDialog):
         on_preview_theme: Callable[[str], None] | None = None,
         on_preview_appearance: Callable[[str, float], None] | None = None,
         plugin_sections: Sequence[Any] = (),
+        initial_section: str | int | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -319,10 +328,14 @@ class SettingsDialog(QDialog):
             lbl.setStyleSheet("font-size: 14px; font-weight: 600; padding-bottom: 2px;")
             return lbl
 
-        def _add_page(widget: QWidget, title: str) -> int:
+        def _add_page(widget: QWidget, title: str, key: str = "") -> int:
             idx = self.pages_stack.addWidget(widget)
             self.nav_list.addItem(QListWidgetItem(title))
+            if key:
+                self._section_indices[key.strip().lower()] = idx
             return idx
+
+        self._section_indices: dict[str, int] = {}
 
         # Page 0: Appearance & Audio
         appearance_tab = QWidget(self.pages_stack)
@@ -422,15 +435,16 @@ class SettingsDialog(QDialog):
         app_layout.addLayout(app_form)
         self._sync_sound_controls()
         app_layout.addStretch(1)
-        _add_page(appearance_tab, "Appearance")
+        _add_page(appearance_tab, "Appearance", "appearance")
 
         # Page 1: Connection & Protocol (memory-only for CAN/transport params)
         conn_tab = QWidget(self.pages_stack)
         conn_outer = QVBoxLayout(conn_tab)
         conn_outer.setContentsMargins(6, 4, 6, 4)
         conn_outer.setSpacing(10)
-        conn_outer.addWidget(_make_section_header("Connection & Protocol", conn_tab))
+        conn_outer.addWidget(_make_section_header("Connection & Adapter", conn_tab))
         conn_hint = QLabel(
+            "Single adapter configuration shared by live telemetry, diagnostics, and ECU Flasher. "
             "Transport parameters are session-only and are not persisted to disk; "
             "auto-connect on startup is saved.",
             conn_tab,
@@ -449,7 +463,14 @@ class SettingsDialog(QDialog):
         init_prov = (provider_id or "python-can").strip().lower()
         matched_prov_idx = 0
         for prov in self._transport_registry.providers():
-            if not prov.capabilities.can_frames or not prov.live_can_interfaces():
+            if str(getattr(prov, "kind", "") or "").strip().lower() == "external":
+                continue
+            caps = getattr(prov, "capabilities", None)
+            if not (
+                getattr(caps, "can_frames", False)
+                or getattr(caps, "kline_bytes", False)
+                or getattr(caps, "isotp_native", False)
+            ):
                 continue
             avail, _detail = prov.is_available()
             lbl = prov.display_name if avail else f"{prov.display_name} [unavailable]"
@@ -473,28 +494,42 @@ class SettingsDialog(QDialog):
             for ch in ("PCAN_USBBUS1", "PCAN_USBBUS2", "PCAN_USBBUS3", "PCAN_USBBUS4"):
                 self.channel_combo.addItem(ch)
         init_iface = (interface or "").strip().lower()
-        friendly_ch = channel_label.strip() if init_iface == "gs_usb" else ""
+        friendly_ch = (
+            channel_label.strip()
+            if (init_iface == "gs_usb" or init_prov == "j2534")
+            else ""
+        )
         if channel and friendly_ch and friendly_ch != channel:
             init_dev = DiscoveredDevice(
                 provider_id=init_prov,
-                interface="gs_usb",
+                interface=init_iface or ("gs_usb" if init_iface == "gs_usb" else "can"),
                 channel=channel,
-                label=f"gs_usb: {friendly_ch}",
-                protocol_hint="can",
+                label=(
+                    f"J2534: {friendly_ch}"
+                    if init_prov == "j2534"
+                    else f"gs_usb: {friendly_ch}"
+                ),
+                protocol_hint=init_iface or "can",
             )
             self.channel_combo.addItem(friendly_ch, init_dev)
-            self.channel_combo.setCurrentIndex(self.channel_combo.count() - 1)
+            idx_init = self.channel_combo.count() - 1
+            self.channel_combo.setItemData(idx_init, channel, role=3)
+            self.channel_combo.setCurrentIndex(idx_init)
         else:
             if channel and self.channel_combo.findText(channel) < 0:
                 self.channel_combo.addItem(channel)
             self.channel_combo.setCurrentText(channel)
         self.channel_combo.currentIndexChanged.connect(self._on_discovered_channel_selected)
         self.scan_adapters_btn = QPushButton("Scan...", conn_tab)
-        self.scan_adapters_btn.setToolTip("Discover connected adapters, J2534 PassThru DLLs, and serial ports")
+        self.scan_adapters_btn.setToolTip("Discover connected adapters, J2534 PassThru DLLs (32/64-bit), and serial ports")
         self.scan_adapters_btn.clicked.connect(self.scan_adapters)
+        self.browse_dll_btn = QPushButton("Browse...", conn_tab)
+        self.browse_dll_btn.setToolTip("Select a J2534 PassThru DLL file manually")
+        self.browse_dll_btn.clicked.connect(self._browse_j2534_dll)
         ch_row.addWidget(self.channel_combo, 1)
         ch_row.addWidget(self.scan_adapters_btn)
-        form.addRow("CAN interface:", ch_row)
+        ch_row.addWidget(self.browse_dll_btn)
+        form.addRow("Adapter / channel:", ch_row)
 
         self.scan_status_label = QLabel("", conn_tab)
         self.scan_status_label.setProperty("role", "muted")
@@ -515,6 +550,12 @@ class SettingsDialog(QDialog):
             self.bitrate_combo.setCurrentText(str(init_bitrate))
         form.addRow("Bitrate / baud:", self.bitrate_combo)
 
+        self.conn_capability_label = QLabel("", conn_tab)
+        self.conn_capability_label.setProperty("role", "muted")
+        self.conn_capability_label.setWordWrap(True)
+        self.conn_capability_label.hide()
+        form.addRow("", self.conn_capability_label)
+
         self._populate_interfaces_for_provider(preferred_interface=interface)
         self.interface_combo.currentTextChanged.connect(self._on_interface_changed)
 
@@ -534,7 +575,8 @@ class SettingsDialog(QDialog):
         form.addRow("", self.auto_connect_check)
         conn_outer.addLayout(form)
         conn_outer.addStretch(1)
-        self._conn_tab_index = _add_page(conn_tab, "Connection")
+        self._conn_tab_index = _add_page(conn_tab, "Connection", "connection")
+        self._sync_connection_mode_ui()
 
         # Page 2: Recording & Logs (persisted)
         rec_tab = QWidget(self.pages_stack)
@@ -560,7 +602,7 @@ class SettingsDialog(QDialog):
         rec_form.addRow("", self.trc_check)
         rec_outer.addLayout(rec_form)
         rec_outer.addStretch(1)
-        _add_page(rec_tab, "Recording")
+        _add_page(rec_tab, "Recording", "recording")
 
         # Page 3: Updates (persisted)
         upd_tab = QWidget(self.pages_stack)
@@ -610,7 +652,7 @@ class SettingsDialog(QDialog):
         self._sync_skipped_version_ui()
         upd_layout.addLayout(upd_form)
         upd_layout.addStretch(1)
-        _add_page(upd_tab, "Updates")
+        _add_page(upd_tab, "Updates", "updates")
 
         self.plugin_section_widgets: dict[str, QWidget] = {}
         self._plugin_sections_bound: list[tuple[Any, QWidget, int]] = []
@@ -624,12 +666,20 @@ class SettingsDialog(QDialog):
                 continue
             if isinstance(widget, QWidget):
                 tab_idx = _add_page(
-                    widget, str(getattr(section, "title", section.section_id))
+                    widget,
+                    str(getattr(section, "title", section.section_id)),
+                    str(section.section_id),
                 )
                 self.plugin_section_widgets[str(section.section_id)] = widget
                 self._plugin_sections_bound.append((section, widget, tab_idx))
 
-        self.nav_list.setCurrentRow(0)
+        if isinstance(initial_section, int):
+            self.select_section(initial_section)
+        elif isinstance(initial_section, str) and initial_section.strip():
+            if not self.select_section_by_key(initial_section):
+                self.nav_list.setCurrentRow(0)
+        else:
+            self.nav_list.setCurrentRow(0)
 
         self.error_label = QLabel("")
         self.error_label.setProperty("role", "error")
@@ -730,6 +780,54 @@ class SettingsDialog(QDialog):
         val = self.provider_combo.currentData()
         return str(val).strip().lower() if val else "python-can"
 
+    def _browse_j2534_dll(self) -> None:
+        cur_idx = self.channel_combo.currentIndex()
+        cur_data = (
+            self.channel_combo.itemData(cur_idx)
+            if cur_idx >= 0 and self.channel_combo.itemText(cur_idx) == self.channel_combo.currentText()
+            else None
+        )
+        start = cur_data.channel if isinstance(cur_data, DiscoveredDevice) else self.channel_combo.currentText().strip()
+        chosen, _flt = QFileDialog.getOpenFileName(
+            self,
+            "Select J2534 PassThru DLL",
+            start,
+            "J2534 PassThru DLL (*.dll);;All Files (*)",
+        )
+        if chosen:
+            self.channel_combo.setCurrentText(chosen)
+
+    def _sync_connection_mode_ui(self) -> None:
+        pid = self._selected_provider_id()
+        iface = self.interface_combo.currentText().strip().lower()
+        self.browse_dll_btn.setVisible(pid == "j2534")
+        le = self.channel_combo.lineEdit()
+        if le is not None:
+            if pid == "j2534":
+                le.setPlaceholderText(r"e.g. C:\Program Files (x86)\Scanmatik\smj2534.dll")
+            elif pid == "serial-kline":
+                le.setPlaceholderText("e.g. COM4 or /dev/ttyUSB0")
+            else:
+                le.setPlaceholderText("e.g. PCAN_USBBUS1")
+        live_can = False
+        try:
+            prov = self._transport_registry.get(pid)
+            live_ifaces = prov.live_can_interfaces()
+            live_can = bool(prov.capabilities.can_frames) and (
+                pid == "python-can" or (bool(live_ifaces) and iface in live_ifaces)
+            )
+        except KeyError:
+            live_can = pid == "python-can"
+        self.ack_check.setEnabled(live_can)
+        if not live_can:
+            self.conn_capability_label.setText(
+                "Note: this adapter/protocol is used by ECU Flasher and K-Line/ISO-TP tools "
+                "(live CAN telemetry requires a CAN interface)."
+            )
+            self.conn_capability_label.show()
+        else:
+            self.conn_capability_label.hide()
+
     def _populate_interfaces_for_provider(self, *, preferred_interface: str = "") -> None:
         pid = self._selected_provider_id()
         pref = preferred_interface.strip().lower()
@@ -739,7 +837,7 @@ class SettingsDialog(QDialog):
         self.interface_combo.clear()
         try:
             prov = self._transport_registry.get(pid)
-            ifaces = prov.live_can_interfaces() or prov.supported_interfaces()
+            ifaces = prov.supported_interfaces() or prov.live_can_interfaces()
         except KeyError:
             ifaces = ("pcan",)
         for name in ifaces:
@@ -756,6 +854,7 @@ class SettingsDialog(QDialog):
         self.interface_combo.blockSignals(False)
 
     def _on_interface_changed(self, text: str) -> None:
+        self._sync_connection_mode_ui()
         if self._selected_provider_id() != "python-can":
             return
         from nulz.transport.python_can import _INTERFACE_DEFAULT_CHANNELS
@@ -803,7 +902,21 @@ class SettingsDialog(QDialog):
         else:
             self.channel_combo.setCurrentText("")
         self.channel_combo.blockSignals(False)
+        if pid == "serial-kline":
+            idx_10400 = self.bitrate_combo.findData(10_400)
+            if idx_10400 >= 0:
+                self.bitrate_combo.setCurrentIndex(idx_10400)
+        elif pid in ("python-can", "j2534"):
+            try:
+                cur_br = self._parse_bitrate()
+            except ValueError:
+                cur_br = DEFAULT_BITRATE
+            if cur_br < 50_000:
+                idx_500k = self.bitrate_combo.findData(DEFAULT_BITRATE)
+                if idx_500k >= 0:
+                    self.bitrate_combo.setCurrentIndex(idx_500k)
         self.scan_status_label.hide()
+        self._sync_connection_mode_ui()
 
     def scan_adapters(self) -> list[DiscoveredDevice]:
         """Discover adapters for the currently selected TransportProvider and populate channels."""
@@ -843,7 +956,8 @@ class SettingsDialog(QDialog):
             disp = _display_label_for_device(dev)
             self.channel_combo.addItem(disp, dev)
             idx = self.channel_combo.count() - 1
-            self.channel_combo.setItemData(idx, dev.label, role=3)  # Qt.ItemDataRole.ToolTipRole
+            tip = f"{dev.label}\n{dev.channel}" if dev.channel and dev.channel not in dev.label else dev.label
+            self.channel_combo.setItemData(idx, tip, role=3)  # Qt.ItemDataRole.ToolTipRole
         matched_idx = next((i for i, d in enumerate(found) if d.channel == cur_channel), -1)
         if matched_idx >= 0:
             self.channel_combo.setCurrentIndex(matched_idx)
@@ -874,15 +988,16 @@ class SettingsDialog(QDialog):
                 return
             try:
                 prov = self._transport_registry.get(pid)
-                live_ifaces = prov.live_can_interfaces()
+                supported = prov.supported_interfaces()
             except KeyError:
-                live_ifaces = ()
-            if not live_ifaces or dev.interface in live_ifaces or pid == "python-can":
+                supported = ()
+            if not supported or dev.interface in supported or pid == "python-can":
                 self.interface_combo.blockSignals(True)
                 try:
                     self.interface_combo.setCurrentText(dev.interface)
                 finally:
                     self.interface_combo.blockSignals(False)
+                self._sync_connection_mode_ui()
 
     def _parse_bitrate(self) -> int:
         idx = self.bitrate_combo.currentIndex()
@@ -903,6 +1018,13 @@ class SettingsDialog(QDialog):
         if 0 <= index < self.nav_list.count():
             self.nav_list.setCurrentRow(index)
 
+    def select_section_by_key(self, key: str) -> bool:
+        idx = self._section_indices.get(key.strip().lower())
+        if idx is None:
+            return False
+        self.select_section(idx)
+        return True
+
     def _on_apply(self) -> None:
         try:
             bitrate = self._parse_bitrate()
@@ -914,19 +1036,21 @@ class SettingsDialog(QDialog):
             return
         provider_id = self._selected_provider_id()
         interface = self.interface_combo.currentText().strip().lower() or (
-            "pcan" if provider_id == "python-can" else "can"
+            "pcan"
+            if provider_id == "python-can"
+            else ("kline" if provider_id == "serial-kline" else "can")
         )
         if provider_id != "python-can":
             try:
                 prov = self._transport_registry.get(provider_id)
-                live_ifaces = prov.live_can_interfaces()
+                supported = prov.supported_interfaces()
             except KeyError:
-                live_ifaces = ()
-            if live_ifaces and interface not in live_ifaces:
-                allowed = ", ".join(live_ifaces)
+                supported = ()
+            if supported and interface not in supported:
+                allowed = ", ".join(supported)
                 self.select_section(self._conn_tab_index)
                 self.error_label.setText(
-                    f"Interface {interface!r} is not supported for live CAN on {provider_id} (supported: {allowed})"
+                    f"Interface {interface!r} is not supported on {provider_id} (supported: {allowed})"
                 )
                 self.error_label.show()
                 self.interface_combo.setFocus()
@@ -1010,7 +1134,7 @@ class SettingsDialog(QDialog):
                 self.toolbar_style_combo.currentData()
             ),
             dock_hover_open=self.dock_hover_check.isChecked(),
-            channel_label=channel_label if interface == "gs_usb" else "",
+            channel_label=channel_label if (interface == "gs_usb" or provider_id == "j2534") else "",
         )
         self._committed = True
         self.accept()

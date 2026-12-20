@@ -202,17 +202,9 @@ def build_menubar(window: DashboardMainWindow) -> None:
     adapter_menu = ecu_menu.addMenu("Adapter && Mode")
     _act(
         adapter_menu,
-        "conn.iface.usbbus1",
-        "Interface: PCAN_USBBUS1",
-        lambda: window.set_interface_channel("PCAN_USBBUS1"),
-        checkable=True,
-    )
-    _act(
-        adapter_menu,
-        "conn.iface.usbbus2",
-        "Interface: PCAN_USBBUS2",
-        lambda: window.set_interface_channel("PCAN_USBBUS2"),
-        checkable=True,
+        "conn.settings",
+        "Connection Settings...",
+        lambda: window.open_settings_dialog(section="connection"),
     )
     adapter_menu.addSeparator()
     _act(adapter_menu, "conn.ack", "ACK \u00b7 Active Acknowledgement", window.toggle_ack, checkable=True)
@@ -437,10 +429,7 @@ def sync_menu_states(window: DashboardMainWindow, *, force: bool = False) -> Non
 
     _set_txt("conn.connect", "Disconnect" if connected else "Connect")
     _set_en("conn.connect", not in_replay and not flashing)
-    _set_chk("conn.iface.usbbus1", window._channel == "PCAN_USBBUS1")
-    _set_en("conn.iface.usbbus1", not in_replay and not flashing and not window._demo)
-    _set_chk("conn.iface.usbbus2", window._channel == "PCAN_USBBUS2")
-    _set_en("conn.iface.usbbus2", not in_replay and not flashing and not window._demo)
+    _set_en("conn.settings", not flashing)
     _set_chk("conn.ack", window._ack)
     _set_en("conn.ack", not in_replay and not flashing and not window._demo)
     _set_chk("conn.demo", window._demo)

@@ -396,8 +396,18 @@ class DashboardMainWindow(QMainWindow):
 
     def _format_channel_display(self) -> str:
         ch = (self._channel or "").strip()
+        if not ch:
+            return ch
+        pid = (self._transport_provider or "").strip().lower()
         iface = (self._transport_interface or "").strip().lower()
-        if not ch or iface != "gs_usb":
+        if pid == "j2534":
+            cached = self._channel_display_labels.get((pid, ch)) or self._channel_display_labels.get((iface, ch))
+            if cached:
+                return cached
+            if ch.lower().endswith(".dll"):
+                return ch.replace("\\", "/").rsplit("/", 1)[-1]
+            return ch
+        if iface != "gs_usb":
             return ch
         key = (iface, ch)
         cached = self._channel_display_labels.get(key)
@@ -3229,9 +3239,14 @@ class DashboardMainWindow(QMainWindow):
             QTimer.singleShot(0, self._quit_for_update)
         return (prefs_modified, quit_requested)
 
-    def open_settings_dialog(self) -> None:
+    def open_settings_dialog(
+        self,
+        *,
+        section: str | int | None = None,
+        parent: QWidget | None = None,
+    ) -> bool:
         if self._flashing_active:
-            return
+            return False
         prev_ui_scale = self.controller.settings.ui_scale
         dlg_ref: list[SettingsDialog] = []
 
@@ -3283,7 +3298,8 @@ class DashboardMainWindow(QMainWindow):
             on_check_updates=_check_updates_from_settings,
             on_preview_appearance=lambda th, sc: self.apply_theme_name(th, ui_scale=sc),
             plugin_sections=self.settings_section_registry.all(),
-            parent=self,
+            initial_section=section,
+            parent=parent or self,
         )
         prev_demo = self._demo
         prev_conn = (
@@ -3295,16 +3311,30 @@ class DashboardMainWindow(QMainWindow):
         )
         dlg_ref.append(dlg)
         if dlg.exec() != dlg.DialogCode.Accepted or dlg.result_value is None or self.closed:
-            return
+            return False
         res = dlg.result_value
         self._transport_provider = res.provider_id
         self._transport_interface = res.interface
         self._channel = res.channel
         if res.channel_label:
+            if res.provider_id == "j2534":
+                self._set_channel_display_label(res.provider_id, res.channel, res.channel_label)
             self._set_channel_display_label(res.interface, res.channel, res.channel_label)
         self._bitrate = res.bitrate
         self._ack = res.ack
         self._demo = res.demo
+
+        if self._active_flash_dialog is not None:
+            try:
+                self._active_flash_dialog.sync_connection_settings(
+                    provider_id=self._transport_provider,
+                    interface=self._transport_interface,
+                    channel=self._channel,
+                    bitrate=self._bitrate,
+                    channel_label=self._format_channel_display(),
+                )
+            except RuntimeError:
+                self._active_flash_dialog = None
 
         # Persist ONLY display / recording preferences (never CAN flags).
         self.controller.store_settings(
@@ -3361,8 +3391,9 @@ class DashboardMainWindow(QMainWindow):
         ):
             self._start_live_transport()
         self.toasts.push(
-            f"Settings updated \u00b7 {res.theme.title()} {int(round(res.ui_scale * 100))}% \u00b7 {res.channel}"
+            f"Settings updated \u00b7 {res.theme.title()} {int(round(res.ui_scale * 100))}% \u00b7 {self._format_channel_display()}"
         )
+        return True
 
     def open_dtc_manager_dialog(self) -> None:
         if self._flashing_active:
@@ -3395,7 +3426,7 @@ class DashboardMainWindow(QMainWindow):
             self.controller,
             channel=self._channel,
             ack=self._ack,
-            on_open_settings=self.open_settings_dialog,
+            on_open_settings=lambda: self.open_settings_dialog(section="connection"),
             plugin_contributors=tuple(self._protocol_info_contributors),
             parent=self,
         )
@@ -3616,6 +3647,7 @@ class DashboardMainWindow(QMainWindow):
             )
 
         rom_pack = getattr(rom_plugin, "pack", None)
+        flash_dlg_ref: list[FlashDialog] = []
         dlg = FlashDialog(
             self.plugin_host.flash_providers,
             checksum_registry=self.plugin_host.checksums,
@@ -3638,12 +3670,17 @@ class DashboardMainWindow(QMainWindow):
             supersessions=rom_pack.supersessions if rom_pack is not None else None,
             live_bus_conflict_provider=self._flash_bus_conflict_reason,
             on_disconnect_live_bus=self._disconnect_live_bus_for_flashing,
+            on_open_connection_settings=lambda: self.open_settings_dialog(
+                section="connection",
+                parent=flash_dlg_ref[0] if flash_dlg_ref else self,
+            ),
             on_flashing_active_changed=self._set_flashing_active,
             on_rom_read=_on_rom_read,
             get_dir=self.dialog_dir,
             remember_dir=self.remember_dialog_dir,
             parent=self,
         )
+        flash_dlg_ref.append(dlg)
         self._active_flash_dialog = dlg
         try:
             dlg.exec()
