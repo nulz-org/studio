@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
+import sys
 from typing import Any, Callable, Sequence
 
 from PySide6.QtCore import QSize, Qt
@@ -795,7 +797,11 @@ class SettingsDialog(QDialog):
             "J2534 PassThru DLL (*.dll);;All Files (*)",
         )
         if chosen:
-            self.channel_combo.setCurrentText(chosen)
+            norm = os.path.normpath(chosen) if sys.platform == "win32" else chosen
+            self.channel_combo.blockSignals(True)
+            self.channel_combo.setCurrentIndex(-1)
+            self.channel_combo.setCurrentText(norm)
+            self.channel_combo.blockSignals(False)
 
     def _sync_connection_mode_ui(self) -> None:
         pid = self._selected_provider_id()

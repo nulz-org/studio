@@ -35,6 +35,12 @@ def _find_vswhere() -> Path | None:
     return None
 
 
+def _no_window_kwargs() -> dict[str, int]:
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
 def find_msvc_vcvars32() -> tuple[Path, tuple[str, ...]] | None:
     """Locate Visual Studio's x86 build environment script on Windows."""
     vswhere = _find_vswhere()
@@ -54,6 +60,7 @@ def find_msvc_vcvars32() -> tuple[Path, tuple[str, ...]] | None:
             capture_output=True,
             text=True,
             check=False,
+            **_no_window_kwargs(),
         )
         if proc.returncode == 0:
             for line in proc.stdout.splitlines():
@@ -89,7 +96,14 @@ def find_mingw32_gcc() -> Path | None:
 
 
 def _run_checked(cmd: list[str] | str, *, cwd: Path, shell: bool = False) -> None:
-    res = subprocess.run(cmd, cwd=str(cwd), shell=shell, capture_output=True, text=True)
+    res = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        shell=shell,
+        capture_output=True,
+        text=True,
+        **_no_window_kwargs(),
+    )
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or "").strip()
         raise RuntimeError(f"J2534 bridge compilation failed (rc={res.returncode}): {detail}")
@@ -194,6 +208,7 @@ def build_bridge_x86(
             text=True,
             timeout=10,
             check=False,
+            **_no_window_kwargs(),
         )
         if ping.returncode != 0 or "32-bit" not in (ping.stdout or ""):
             tmp_out.unlink(missing_ok=True)
