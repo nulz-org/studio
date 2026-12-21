@@ -452,3 +452,139 @@ def test_flash_dialog_post_write_baseline_labels_settings_gs_usb_and_flasher_log
             flog.removeHandler(handler)
             handler.close()
         flog.addHandler(logging.NullHandler())
+
+
+def test_flash_dialog_updates_vbat_and_block_progress_live() -> None:
+    """FlashDialog updates ecu_vbat_badge and block progress bar/log from FlashProgress."""
+    from nulz.flashing.types import FlashProgress
+
+    _ensure_qapp()
+    rom = _build_synthetic_rom()
+    prov = _CapabilityDrivenFlashProvider(rom, initial_eeprom=bytes([0xFF] * EEP_TOTAL_SIZE))
+    freg = FlashRegistry()
+    freg.register(prov)
+    dlg = FlashDialog(
+        freg,
+        connection_factory=lambda _prov: object(),
+        default_channel="sim0",
+    )
+    dlg.select_provider(CAPABLE_PROVIDER_ID)
+    try:
+        dlg._handle_progress(
+            FlashProgress(
+                state="writing",
+                bytes_done=4096,
+                bytes_total=1015296,
+                block_index=1,
+                block_total=256,
+                message="Programming ECU flash (4.0 KB / 991.5 KB)...",
+                battery_voltage=11.68,
+            )
+        )
+        assert dlg.ecu_vbat_badge.text() == "VBAT: 11.68 V"
+        assert "blk 1/256" in dlg.progress_bar.format()
+        assert "[blk 1/256]" in dlg.log_box.toPlainText()
+
+        dlg._handle_progress(
+            FlashProgress(
+                state="writing",
+                bytes_done=524288,
+                bytes_total=1015296,
+                block_index=128,
+                block_total=256,
+                message="Programming ECU flash (512.0 KB / 991.5 KB)...",
+                battery_voltage=10.85,
+            )
+        )
+        assert dlg.ecu_vbat_badge.text() == "VBAT: 10.85 V"
+        assert "#F87171" in dlg.ecu_vbat_badge.styleSheet()
+        assert "blk 128/256" in dlg.progress_bar.format()
+        assert "[blk 128/256]" in dlg.log_box.toPlainText()
+    finally:
+        dlg.cleanup_signals()
+        dlg.close()
+
+
+def test_flash_dialog_logs_consistent_sampled_blocks_for_read_compare_verify() -> None:
+    """Read ROM, Compare ECU, and Verify ECU all emit clean sampled [blk X/Y] log lines."""
+    from nulz.flashing.engine import _format_progress_size
+    from nulz.flashing.types import FlashProgress
+
+    _ensure_qapp()
+    rom = _build_synthetic_rom()
+    prov = _CapabilityDrivenFlashProvider(rom, initial_eeprom=bytes([0xFF] * EEP_TOTAL_SIZE))
+    freg = FlashRegistry()
+    freg.register(prov)
+    dlg = FlashDialog(
+        freg,
+        connection_factory=lambda _prov: object(),
+        default_channel="sim0",
+    )
+    dlg.select_provider(CAPABLE_PROVIDER_ID)
+    try:
+        total = 1024 * 1024
+        blk_sz = 4096
+        blk_total = 256
+        for state, label in (
+            ("reading", "Reading ECU ROM"),
+            ("verifying", "Reading ECU for compare"),
+        ):
+            dlg.log_box.clear()
+            dlg._last_progress_state = None
+            dlg._last_progress_block = None
+            dlg._last_logged_progress_block = None
+            dlg._last_progress_log_line = ""
+
+            dlg._handle_progress(
+                FlashProgress(
+                    state=state,  # type: ignore[arg-type]
+                    bytes_done=0,
+                    bytes_total=total,
+                    block_index=0,
+                    block_total=blk_total,
+                    message=f"{label} (0 B / 1.0 MB)...",
+                    battery_voltage=11.44,
+                )
+            )
+            done = 0
+            while done < total:
+                done = min(total, done + 496)
+                blk_idx = min(blk_total, (done + blk_sz - 1) // blk_sz)
+                dlg._handle_progress(
+                    FlashProgress(
+                        state=state,  # type: ignore[arg-type]
+                        bytes_done=done,
+                        bytes_total=total,
+                        block_index=blk_idx,
+                        block_total=blk_total,
+                        message=f"{label} ({_format_progress_size(done)} / {_format_progress_size(total)})...",
+                        battery_voltage=11.44,
+                    )
+                )
+            # Duplicate terminal event must be deduplicated.
+            dlg._handle_progress(
+                FlashProgress(
+                    state=state,  # type: ignore[arg-type]
+                    bytes_done=total,
+                    bytes_total=total,
+                    block_index=blk_total,
+                    block_total=blk_total,
+                    message=f"{label} (1.0 MB / 1.0 MB)...",
+                    battery_voltage=11.44,
+                )
+            )
+            lines = [ln for ln in dlg.log_box.toPlainText().splitlines() if ln.strip()]
+            # 1 start + 15 sampled intermediate blocks (16..240) + 1 final (256/256) = 17 lines.
+            assert len(lines) == 17, f"{state}: expected 17 lines, got {len(lines)}: {lines}"
+            assert "[blk 0/256]" not in lines[0]
+            assert "[blk 16/256]" in lines[1]
+            assert "60.1 KB / 1.0 MB" in lines[1] or "60.5 KB / 1.0 MB" in lines[1]
+            assert "[blk 240/256]" in lines[-2]
+            assert "[blk 256/256]" in lines[-1]
+            assert lines[-1].count("1.0 MB / 1.0 MB") == 1
+            assert sum("[blk 256/256]" in ln for ln in lines) == 1
+            assert not any("496 B /" in ln for ln in lines)
+            assert not any("61504 B" in ln for ln in lines)
+    finally:
+        dlg.cleanup_signals()
+        dlg.close()

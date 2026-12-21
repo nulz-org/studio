@@ -545,9 +545,11 @@ class FlashDialog(QDialog):
         self._worker_running = False
         self._signal_lock = threading.Lock()
         self._last_emitted_state: tuple[FlashState, bool] | None = None
-        self._last_progress_emit: tuple[FlashState, float, int | None] | None = None
+        self._last_progress_emit: tuple[FlashState, float, int | None, float | None] | None = None
         self._last_progress_state: FlashState | None = None
         self._last_progress_block: int | None = None
+        self._last_logged_progress_block: int | None = None
+        self._last_progress_log_line: str = ""
         self._operation_active = False
         self._current_state: FlashState = "idle"
         self._op_seq = 0
@@ -1061,6 +1063,21 @@ class FlashDialog(QDialog):
         self.connection_summary_label.setText(" · ".join(parts))
         self.connection_summary_label.setStyleSheet(f"font-family: {MONO_CSS}; font-size: 11px;")
 
+    def _update_vbat_badge(self, eff_v: float | None) -> None:
+        if eff_v is not None:
+            self._last_voltage = eff_v
+        if eff_v is None:
+            self.ecu_vbat_badge.setText("VBAT: --")
+            self.ecu_vbat_badge.setStyleSheet(f"font-family: {MONO_CSS};")
+        else:
+            self.ecu_vbat_badge.setText(f"VBAT: {eff_v:.2f} V")
+            if eff_v < 11.0:
+                self.ecu_vbat_badge.setStyleSheet(
+                    f"font-family: {MONO_CSS}; font-weight: 600; color: #F87171;"
+                )
+            else:
+                self.ecu_vbat_badge.setStyleSheet(f"font-family: {MONO_CSS};")
+
     def _refresh_ecu_status_badges(
         self,
         ident: FlashEcuIdentity | None,
@@ -1072,8 +1089,6 @@ class FlashDialog(QDialog):
             if voltage is not None
             else (ident.battery_voltage if ident is not None else None)
         )
-        if eff_v is not None:
-            self._last_voltage = eff_v
         if ident is None:
             self.ecu_id_badge.setText("ECU: Not probed")
             self.ecu_id_badge.setToolTip("")
@@ -1089,17 +1104,7 @@ class FlashDialog(QDialog):
                 tip_parts.append(f"{k}: {v}")
             self.ecu_id_badge.setToolTip("\n".join(tip_parts))
             self.ecu_boot_badge.setVisible(bool(ident.in_bootloader))
-        if eff_v is None:
-            self.ecu_vbat_badge.setText("VBAT: --")
-            self.ecu_vbat_badge.setStyleSheet(f"font-family: {MONO_CSS};")
-        else:
-            self.ecu_vbat_badge.setText(f"VBAT: {eff_v:.2f} V")
-            if eff_v < 11.0:
-                self.ecu_vbat_badge.setStyleSheet(
-                    f"font-family: {MONO_CSS}; font-weight: 600; color: #F87171;"
-                )
-            else:
-                self.ecu_vbat_badge.setStyleSheet(f"font-family: {MONO_CSS};")
+        self._update_vbat_badge(eff_v)
 
     def _refresh_target_display(self) -> None:
         if not self._target_image:
@@ -1853,15 +1858,24 @@ class FlashDialog(QDialog):
                 prog.block_index is not None
                 and (last is None or last[2] != prog.block_index)
             )
+            vbat_changed = (
+                prog.battery_voltage is not None
+                and (
+                    last is None
+                    or last[3] is None
+                    or abs(prog.battery_voltage - last[3]) >= 0.01
+                )
+            )
             if (
                 last is not None
                 and last[0] == prog.state
                 and not is_boundary
                 and not block_changed
+                and not vbat_changed
                 and (now - last[1]) < 0.04
             ):
                 return
-            self._last_progress_emit = (prog.state, now, prog.block_index)
+            self._last_progress_emit = (prog.state, now, prog.block_index, prog.battery_voltage)
         self._emit_safe(self._signals.progress, prog)
 
     def _handle_state_changed(self, state: str, _active: bool) -> None:
@@ -1876,6 +1890,8 @@ class FlashDialog(QDialog):
             return
         self._current_state = prog.state
         self.state_label.setText(f"State: {prog.state.upper()}")
+        if prog.battery_voltage is not None:
+            self._update_vbat_badge(prog.battery_voltage)
         if prog.bytes_total > 0:
             pct = max(0, min(100, int(round(100.0 * prog.bytes_done / prog.bytes_total))))
             self.progress_bar.setValue(pct)
@@ -1897,14 +1913,43 @@ class FlashDialog(QDialog):
                 self.progress_bar.setFormat(f"%p%{blk_suffix}")
         if prog.message:
             state_changed = prog.state != self._last_progress_state
+            if state_changed:
+                self._last_logged_progress_block = None
             block_changed = (
                 prog.block_index is not None and prog.block_index != self._last_progress_block
             )
             is_final = prog.bytes_total > 0 and prog.bytes_done >= prog.bytes_total
-            # During ROM read, show per-block progress in the progress bar without spamming the session log.
-            log_block_change = block_changed and prog.state != "reading"
+            log_block_change = False
+            if block_changed and prog.block_total is not None and prog.block_total > 0:
+                blk_total = prog.block_total
+                blk_idx = prog.block_index or 0
+                if 0 < blk_idx < blk_total:
+                    if blk_total <= 32:
+                        log_block_change = blk_idx != self._last_logged_progress_block
+                    else:
+                        log_step = max(1, blk_total // 16)
+                        prev_bucket = (
+                            (self._last_logged_progress_block or 0) // log_step
+                            if self._last_logged_progress_block is not None
+                            else 0
+                        )
+                        log_block_change = (blk_idx // log_step) > prev_bucket
             if state_changed or log_block_change or is_final or prog.bytes_total == 0:
-                self._append_log(f"[{prog.state.upper()}] {prog.message}")
+                blk_note = (
+                    f" [blk {prog.block_index}/{prog.block_total}]"
+                    if prog.block_index is not None
+                    and prog.block_index > 0
+                    and prog.block_total is not None
+                    and prog.block_total > 0
+                    and prog.state in ("backup", "reading", "verifying", "writing", "recovering")
+                    else ""
+                )
+                line = f"[{prog.state.upper()}] {prog.message}{blk_note}"
+                if line != self._last_progress_log_line:
+                    self._append_log(line)
+                    self._last_progress_log_line = line
+                    if prog.block_index is not None:
+                        self._last_logged_progress_block = prog.block_index
             self._last_progress_state = prog.state
             self._last_progress_block = prog.block_index
         self._sync_controls()
@@ -2067,6 +2112,8 @@ class FlashDialog(QDialog):
             self._worker_running = True
         self._last_progress_state = None
         self._last_progress_block = None
+        self._last_logged_progress_block = None
+        self._last_progress_log_line = ""
 
         def _runner() -> None:
             try:
@@ -3000,6 +3047,8 @@ class FlashDialog(QDialog):
             self._worker_running = True
         self._last_progress_state = None
         self._last_progress_block = None
+        self._last_logged_progress_block = None
+        self._last_progress_log_line = ""
 
         def _runner() -> None:
             conn = None
@@ -3125,6 +3174,8 @@ class FlashDialog(QDialog):
             self._worker_running = True
         self._last_progress_state = None
         self._last_progress_block = None
+        self._last_logged_progress_block = None
+        self._last_progress_log_line = ""
 
         def _runner() -> None:
             conn = None

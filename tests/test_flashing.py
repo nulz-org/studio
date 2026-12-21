@@ -1171,6 +1171,101 @@ class FlashingSubsystemTests(unittest.TestCase):
                 _call_tool("control_replay", {"action": "open", "path": str(dummy_log)})
         bridge.close()
 
+    def test_write_rom_emits_block_progress_and_live_vbat(self) -> None:
+        from nulz.flashing.engine import FlashStateMachine, expected_confirmation_token
+        from nulz.flashing.simulator import SimulatedFlashProvider
+        from nulz.flashing.types import FlashPolicy, FlashProgress
+
+        orig = bytearray(b"\xAA" * 0x10000)
+        mod = bytearray(orig)
+        mod[0x4000:0x8000] = b"\xBB" * 0x4000
+        mod[0x8000:0xC000] = b"\xCC" * 0x4000
+        prov = SimulatedFlashProvider(
+            orig,
+            block_size=0x4000,
+            chunk_size=0x1000,
+            battery_voltage=12.40,
+            write_hardware_qualified=True,
+        )
+        prov.last_battery_voltage = 12.15  # type: ignore[attr-defined]
+        sm = FlashStateMachine()
+        events: list[FlashProgress] = []
+        with tempfile.TemporaryDirectory() as td:
+            policy = FlashPolicy(
+                read_only=False,
+                dry_run=False,
+                require_checksum=False,
+                require_rom_id_match=False,
+                verify_after_write=False,
+                backup_dir=Path(td),
+                min_battery_voltage=11.0,
+            )
+            token = expected_confirmation_token(
+                prov.ecu_id, hashlib.sha256(mod).hexdigest(), operation="write"
+            )
+            out = sm.write_rom(
+                prov,
+                None,
+                bytes(mod),
+                policy=policy,
+                confirmed=True,
+                confirm_token=token,
+                mode="block",
+                on_progress=events.append,
+            )
+        self.assertTrue(out.ok, out.error)
+        writing = [e for e in events if e.state == "writing"]
+        self.assertTrue(writing)
+        self.assertTrue(all(e.block_index is not None and e.block_total == 2 for e in writing))
+        self.assertEqual(writing[-1].block_index, 2)
+        self.assertTrue(any(e.battery_voltage == 12.15 for e in writing))
+        complete = [e for e in events if e.state == "complete"]
+        self.assertTrue(complete and complete[-1].battery_voltage == 12.15)
+
+    def test_format_progress_size_and_compare_progress_fields(self) -> None:
+        from nulz.flashing.engine import _format_progress_size, _format_size
+
+        self.assertEqual(_format_progress_size(0), "0 B")
+        self.assertEqual(_format_progress_size(496), "496 B")
+        self.assertEqual(_format_progress_size(4096), "4 KB")
+        self.assertEqual(_format_progress_size(61504), "60.1 KB")
+        self.assertEqual(_format_progress_size(97792), "95.5 KB")
+        self.assertEqual(_format_progress_size(1048576), "1.0 MB")
+        self.assertEqual(_format_progress_size(1310720), "1.25 MB")
+        self.assertEqual(_format_progress_size(1572864), "1.5 MB")
+        # Exact size formatter keeps raw bytes for non-KiB-aligned values (e.g. size-mismatch errors).
+        self.assertEqual(_format_size(61504), "61504 B")
+
+        rom = bytes(range(256)) * 256  # 64 KiB
+        prov = SimulatedFlashProvider(
+            rom,
+            ecu_id="SIM02",
+            rom_id="CAL02A",
+            block_size=0x1000,
+            chunk_size=496,
+            battery_voltage=11.44,
+        )
+        prov.last_battery_voltage = 11.44  # type: ignore[attr-defined]
+        sm = FlashStateMachine()
+
+        cmp_events: list[FlashProgress] = []
+        cmp_out = sm.compare_rom(prov, None, rom, on_progress=cmp_events.append)
+        self.assertTrue(cmp_out.ok, cmp_out.error)
+        verifying = [e for e in cmp_events if e.state == "verifying"]
+        self.assertTrue(verifying)
+        self.assertTrue(all(e.block_index is not None and e.block_total == 16 for e in verifying))
+        self.assertEqual(verifying[-1].block_index, 16)
+        self.assertTrue(any(e.battery_voltage == 11.44 for e in verifying))
+        self.assertTrue(any("KB / 64 KB" in e.message for e in verifying))
+        self.assertFalse(any("61504 B" in e.message for e in verifying))
+        cmp_complete = [e for e in cmp_events if e.state == "complete"]
+        self.assertTrue(
+            cmp_complete
+            and cmp_complete[-1].block_index == 16
+            and cmp_complete[-1].block_total == 16
+            and cmp_complete[-1].battery_voltage == 11.44
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

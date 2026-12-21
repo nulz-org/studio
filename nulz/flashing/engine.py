@@ -58,7 +58,7 @@ def _sha256_hex(data: bytes | bytearray) -> str:
 
 
 def _format_size(num_bytes: int) -> str:
-    """Format byte sizes cleanly for humans (e.g. '1.5 MB', '1.0 MB', '4 KB')."""
+    """Format exact byte sizes cleanly for humans (e.g. '1.5 MB', '1.0 MB', '4 KB')."""
     if num_bytes <= 0:
         return "0 B"
     if num_bytes >= 1024 * 1024 and (num_bytes % (1024 * 64) == 0):
@@ -66,6 +66,20 @@ def _format_size(num_bytes: int) -> str:
         return f"{mb:.1f} MB" if abs(mb * 10 - round(mb * 10)) < 1e-6 else f"{mb:.2f} MB"
     if num_bytes >= 1024 and (num_bytes % 1024 == 0):
         return f"{num_bytes // 1024} KB"
+    return f"{num_bytes} B"
+
+
+def _format_progress_size(num_bytes: int) -> str:
+    """Format transfer progress byte counts cleanly (e.g. '60.1 KB', '95.5 KB', '1.0 MB')."""
+    if num_bytes <= 0:
+        return "0 B"
+    if num_bytes >= 1024 * 1024:
+        mb = num_bytes / (1024 * 1024)
+        return f"{mb:.1f} MB" if abs(mb * 10 - round(mb * 10)) < 1e-6 else f"{mb:.2f} MB"
+    if num_bytes >= 1024:
+        if num_bytes % 1024 == 0:
+            return f"{num_bytes // 1024} KB"
+        return f"{num_bytes / 1024.0:.1f} KB"
     return f"{num_bytes} B"
 
 
@@ -557,6 +571,91 @@ def _probe_battery_voltage(
     return None, last_err
 
 
+def _compute_block_progress(
+    done: int,
+    total: int,
+    blocks: Sequence[int] | None,
+    caps: FlashCapabilities,
+) -> tuple[int | None, int | None]:
+    """Derive 1-based (block_index, block_total) from byte progress and block geometry."""
+    if total <= 0:
+        return None, None
+    if blocks:
+        blk_total = len(blocks)
+        if done <= 0:
+            return 0, blk_total
+        if done >= total:
+            return blk_total, blk_total
+        if caps.erase_blocks:
+            # Map byte offset within the planned block sequence onto exact erase-block boundaries.
+            accum = 0
+            for idx, blk in enumerate(blocks, start=1):
+                if 0 <= blk < len(caps.erase_blocks):
+                    b_start, b_end = caps.erase_blocks[blk]
+                    accum += max(1, b_end - b_start)
+                else:
+                    accum += max(1, int(caps.block_size or 0x1000))
+                if done <= accum:
+                    return idx, blk_total
+        blk_idx = min(blk_total, max(1, (done * blk_total + total - 1) // total))
+        return blk_idx, blk_total
+    if caps.erase_blocks:
+        blk_total = len(caps.erase_blocks)
+        if done <= 0:
+            return 0, blk_total
+        for idx, (_s, end) in enumerate(caps.erase_blocks, start=1):
+            if done <= end:
+                return idx, blk_total
+        return blk_total, blk_total
+    blk_sz = max(1, int(caps.block_size or 0x1000))
+    blk_total = max(1, (total + blk_sz - 1) // blk_sz)
+    blk_idx = min(blk_total, max(0, (done + blk_sz - 1) // blk_sz))
+    return blk_idx, blk_total
+
+
+def _probe_live_vbat(
+    provider: Any,
+    connection: Any,
+    *,
+    last_hw_probe: list[float],
+    min_interval_s: float = 0.5,
+) -> float | None:
+    """Read live battery voltage without injecting bus traffic on CAN adapters.
+
+    J2534 adapters expose a non-intrusive hardware OBD pin-16 voltmeter
+    (``READ_VBATT``) that is safe to poll at any time, including mid-write.
+    Other providers expose their latest observed ECU voltage via
+    ``provider.last_battery_voltage``.
+    """
+    for obj in (
+        connection,
+        getattr(connection, "connection", None),
+        getattr(connection, "_connection", None),
+    ):
+        if obj is None:
+            continue
+        cfg = getattr(obj, "config", None)
+        if getattr(cfg, "provider_id", "") == "j2534":
+            fn = getattr(obj, "read_battery_voltage", None)
+            if callable(fn):
+                now = time.monotonic()
+                if not last_hw_probe or (now - last_hw_probe[0]) >= min_interval_s:
+                    last_hw_probe[:] = [now]
+                    try:
+                        v, _ = _parse_finite_voltage(fn())
+                        if v is not None:
+                            return v
+                    except Exception:
+                        pass
+            break
+    raw_v = getattr(provider, "last_battery_voltage", None)
+    if raw_v is not None:
+        v, _ = _parse_finite_voltage(raw_v)
+        if v is not None:
+            return v
+    return None
+
+
 def _normalize_id_token(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "", (value or "").strip().upper())
 
@@ -844,6 +943,7 @@ class FlashStateMachine:
         block_index: int | None = None,
         block_total: int | None = None,
         message: str = "",
+        battery_voltage: float | None = None,
     ) -> None:
         with self._state_lock:
             self._state = new_state
@@ -862,6 +962,7 @@ class FlashStateMachine:
                         block_index=block_index,
                         block_total=block_total,
                         message=message,
+                        battery_voltage=battery_voltage,
                     )
                 )
             except Exception:
@@ -1840,25 +1941,11 @@ class FlashStateMachine:
             self._set_state("preflight", on_progress=on_progress, message="Preparing ROM read...")
             self._check_cancelled()
 
+            vbat_probe_ts: list[float] = []
+
             def _prog(done: int, total: int) -> None:
                 self._check_cancelled()
-                blk_idx: int | None = None
-                blk_total: int | None = None
-                if total > 0:
-                    if caps.erase_blocks:
-                        blk_total = len(caps.erase_blocks)
-                        if done <= 0:
-                            blk_idx = 0
-                        else:
-                            blk_idx = blk_total
-                            for idx, (_s, end) in enumerate(caps.erase_blocks, start=1):
-                                if done <= end:
-                                    blk_idx = idx
-                                    break
-                    else:
-                        blk_sz = max(1, int(caps.block_size or 0x1000))
-                        blk_total = max(1, (total + blk_sz - 1) // blk_sz)
-                        blk_idx = min(blk_total, max(0, (done + blk_sz - 1) // blk_sz))
+                blk_idx, blk_total = _compute_block_progress(done, total, None, caps)
                 self._set_state(
                     "reading",
                     on_progress=on_progress,
@@ -1866,7 +1953,8 @@ class FlashStateMachine:
                     bytes_total=total,
                     block_index=blk_idx,
                     block_total=blk_total,
-                    message=f"Reading ECU ROM ({_format_size(done)} / {_format_size(total)})...",
+                    message=f"Reading ECU ROM ({_format_progress_size(done)} / {_format_progress_size(total)})...",
+                    battery_voltage=_probe_live_vbat(provider, connection, last_hw_probe=vbat_probe_ts),
                 )
 
             data = bytes(provider.read_rom(connection, on_progress=_prog))
@@ -1882,12 +1970,16 @@ class FlashStateMachine:
                     saved_path.unlink(missing_ok=True)
                     raise OSError(f"saved ROM file failed SHA-256 verification: {saved_path}")
             saved_note = f", saved to {saved_path}" if saved_path is not None else ""
+            final_blk_idx, final_blk_total = _compute_block_progress(len(data), len(data), None, caps)
             self._set_state(
                 "complete",
                 on_progress=on_progress,
                 bytes_done=len(data),
                 bytes_total=len(data),
+                block_index=final_blk_idx,
+                block_total=final_blk_total,
                 message=f"ROM read complete ({_format_size(len(data))}, SHA-256: {digest[:12]}{saved_note}).",
+                battery_voltage=_probe_live_vbat(provider, connection, last_hw_probe=[]),
             )
             return FlashSessionOutcome(
                 ok=True,
@@ -1958,26 +2050,36 @@ class FlashStateMachine:
             )
             self._check_cancelled()
 
+            vbat_probe_ts: list[float] = []
+
             def _ver_prog(done: int, total: int) -> None:
                 self._check_cancelled()
+                blk_idx, blk_total = _compute_block_progress(done, total, None, caps)
                 self._set_state(
                     "verifying",
                     on_progress=on_progress,
                     bytes_done=done,
                     bytes_total=total,
-                    message=f"Verifying ECU flash ({_format_size(done)} / {_format_size(total)})...",
+                    block_index=blk_idx,
+                    block_total=blk_total,
+                    message=f"Verifying ECU flash ({_format_progress_size(done)} / {_format_progress_size(total)})...",
+                    battery_voltage=_probe_live_vbat(provider, connection, last_hw_probe=vbat_probe_ts),
                 )
 
             res: FlashResult = _call_verify_rom(provider, connection, img, _ver_prog)
             self._check_cancelled()
             digest = res.sha256 or _sha256_hex(img)
             if res.ok:
+                final_blk_idx, final_blk_total = _compute_block_progress(len(img), len(img), None, caps)
                 self._set_state(
                     "complete",
                     on_progress=on_progress,
                     bytes_done=res.bytes_transferred or len(img),
                     bytes_total=len(img),
+                    block_index=final_blk_idx,
+                    block_total=final_blk_total,
                     message=res.detail or "ECU flash matches target image.",
+                    battery_voltage=_probe_live_vbat(provider, connection, last_hw_probe=[]),
                 )
                 return FlashSessionOutcome(
                     ok=True,
@@ -2057,17 +2159,28 @@ class FlashStateMachine:
                 _validate_erase_blocks(use_erase_blocks)
             elif eff_block_size <= 0:
                 raise ValueError(f"block_size must be positive, got {eff_block_size}")
+            prog_caps = (
+                caps
+                if block_size is None
+                else replace(caps, erase_blocks=(), block_size=eff_block_size)
+            )
             self._set_state("preflight", on_progress=on_progress, message="Reading ECU for compare...")
             self._check_cancelled()
 
+            vbat_probe_ts: list[float] = []
+
             def _prog(done: int, total: int) -> None:
                 self._check_cancelled()
+                blk_idx, blk_total = _compute_block_progress(done, total, None, prog_caps)
                 self._set_state(
                     "verifying",
                     on_progress=on_progress,
                     bytes_done=done,
                     bytes_total=total,
-                    message=f"Reading ECU for compare ({_format_size(done)} / {_format_size(total)})...",
+                    block_index=blk_idx,
+                    block_total=blk_total,
+                    message=f"Reading ECU for compare ({_format_progress_size(done)} / {_format_progress_size(total)})...",
+                    battery_voltage=_probe_live_vbat(provider, connection, last_hw_probe=vbat_probe_ts),
                 )
 
             ecu_bytes = bytes(provider.read_rom(connection, on_progress=_prog))
@@ -2089,12 +2202,18 @@ class FlashStateMachine:
                     + ", ".join(str(b) for b in report.differing_blocks)
                 )
             )
+            final_blk_idx, final_blk_total = _compute_block_progress(
+                len(ecu_bytes), len(ecu_bytes), None, prog_caps
+            )
             self._set_state(
                 "complete",
                 on_progress=on_progress,
                 bytes_done=len(ecu_bytes),
                 bytes_total=len(ecu_bytes),
+                block_index=final_blk_idx,
+                block_total=final_blk_total,
                 message=summary,
+                battery_voltage=_probe_live_vbat(provider, connection, last_hw_probe=[]),
             )
             return FlashSessionOutcome(
                 ok=True,
@@ -2244,17 +2363,25 @@ class FlashStateMachine:
                 )
                 self._check_cancelled()
 
+                backup_vbat_ts: list[float] = []
+
                 def _backup_prog(done: int, total: int) -> None:
                     self._check_cancelled()
+                    blk_idx, blk_total = _compute_block_progress(done, total, None, caps)
                     self._set_state(
                         "backup",
                         on_progress=on_progress,
                         bytes_done=done,
                         bytes_total=total,
+                        block_index=blk_idx,
+                        block_total=blk_total,
                         message=(
-                            f"Reading ECU ROM ({done}/{total} bytes)..."
+                            f"Reading ECU ROM ({_format_progress_size(done)} / {_format_progress_size(total)})..."
                             if eff_policy.dry_run
-                            else f"Backing up ECU ROM ({done}/{total} bytes)..."
+                            else f"Backing up ECU ROM ({_format_progress_size(done)} / {_format_progress_size(total)})..."
+                        ),
+                        battery_voltage=_probe_live_vbat(
+                            provider, connection, last_hw_probe=backup_vbat_ts
                         ),
                     )
 
@@ -2543,13 +2670,19 @@ class FlashStateMachine:
                 message=f"Erasing and programming {len(actual_blocks)} block(s) (do not interrupt)...",
             )
 
+            vbat_probe_ts: list[float] = []
+
             def _write_prog(done: int, total: int) -> None:
+                blk_idx, blk_total = _compute_block_progress(done, total, actual_blocks, caps)
                 self._set_state(
                     "writing",
                     on_progress=on_progress,
                     bytes_done=done,
                     bytes_total=total,
-                    message=f"Programming ECU flash ({_format_size(done)} / {_format_size(total)})...",
+                    block_index=blk_idx,
+                    block_total=blk_total,
+                    message=f"Programming ECU flash ({_format_progress_size(done)} / {_format_progress_size(total)})...",
+                    battery_voltage=_probe_live_vbat(provider, connection, last_hw_probe=vbat_probe_ts),
                 )
 
             if use_block_write:
@@ -2605,17 +2738,26 @@ class FlashStateMachine:
                     bytes_total=len(effective_img),
                     message="Verifying programmed ECU flash...",
                 )
-                vres = _call_verify_rom(
-                    provider,
-                    connection,
-                    effective_img,
-                    lambda d, t: self._set_state(
+                def _post_write_ver_prog(d: int, t: int) -> None:
+                    blk_idx, blk_total = _compute_block_progress(d, t, None, caps)
+                    self._set_state(
                         "verifying",
                         on_progress=on_progress,
                         bytes_done=d,
                         bytes_total=t,
-                        message=f"Verifying programmed ECU flash ({d}/{t} bytes)...",
-                    ),
+                        block_index=blk_idx,
+                        block_total=blk_total,
+                        message=f"Verifying programmed ECU flash ({_format_progress_size(d)} / {_format_progress_size(t)})...",
+                        battery_voltage=_probe_live_vbat(
+                            provider, connection, last_hw_probe=vbat_probe_ts
+                        ),
+                    )
+
+                vres = _call_verify_rom(
+                    provider,
+                    connection,
+                    effective_img,
+                    _post_write_ver_prog,
                 )
                 if not vres.ok:
                     self._set_state(
@@ -2659,6 +2801,7 @@ class FlashStateMachine:
                 block_index=len(actual_blocks),
                 block_total=len(actual_blocks),
                 message=complete_msg,
+                battery_voltage=_probe_live_vbat(provider, connection, last_hw_probe=[]),
             )
             return FlashSessionOutcome(
                 ok=True,
@@ -2826,13 +2969,19 @@ class FlashStateMachine:
                 message="Restoring backup image to ECU (do not interrupt)...",
             )
 
+            vbat_probe_ts: list[float] = []
+
             def _rec_prog(done: int, total: int) -> None:
+                blk_idx, blk_total = _compute_block_progress(done, total, all_blocks, caps)
                 self._set_state(
                     "recovering",
                     on_progress=on_progress,
                     bytes_done=done,
                     bytes_total=total,
-                    message=f"Recovering ECU flash ({_format_size(done)} / {_format_size(total)})...",
+                    block_index=blk_idx,
+                    block_total=blk_total,
+                    message=f"Recovering ECU flash ({_format_progress_size(done)} / {_format_progress_size(total)})...",
+                    battery_voltage=_probe_live_vbat(provider, connection, last_hw_probe=vbat_probe_ts),
                 )
 
             recover_fn = getattr(provider, "recover_ecu", None)
@@ -2883,17 +3032,26 @@ class FlashStateMachine:
                     bytes_total=len(img),
                     message="Verifying recovered ECU flash...",
                 )
-                vres = _call_verify_rom(
-                    provider,
-                    connection,
-                    img,
-                    lambda d, t: self._set_state(
+                def _post_rec_ver_prog(d: int, t: int) -> None:
+                    blk_idx, blk_total = _compute_block_progress(d, t, None, caps)
+                    self._set_state(
                         "verifying",
                         on_progress=on_progress,
                         bytes_done=d,
                         bytes_total=t,
-                        message=f"Verifying recovered ECU flash ({d}/{t} bytes)...",
-                    ),
+                        block_index=blk_idx,
+                        block_total=blk_total,
+                        message=f"Verifying recovered ECU flash ({_format_progress_size(d)} / {_format_progress_size(t)})...",
+                        battery_voltage=_probe_live_vbat(
+                            provider, connection, last_hw_probe=vbat_probe_ts
+                        ),
+                    )
+
+                vres = _call_verify_rom(
+                    provider,
+                    connection,
+                    img,
+                    _post_rec_ver_prog,
                 )
                 if not vres.ok:
                     self._set_state(
@@ -2929,7 +3087,10 @@ class FlashStateMachine:
                 on_progress=on_progress,
                 bytes_done=len(img),
                 bytes_total=len(img),
+                block_index=len(all_blocks) if all_blocks else None,
+                block_total=len(all_blocks) if all_blocks else None,
                 message=rec_msg,
+                battery_voltage=_probe_live_vbat(provider, connection, last_hw_probe=[]),
             )
             return FlashSessionOutcome(
                 ok=True,

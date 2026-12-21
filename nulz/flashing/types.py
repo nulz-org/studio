@@ -158,6 +158,7 @@ class FlashProgress:
     block_index: int | None = None
     block_total: int | None = None
     message: str = ""
+    battery_voltage: float | None = None
 
     @property
     def fraction(self) -> float:

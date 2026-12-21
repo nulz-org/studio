@@ -3901,6 +3901,9 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 try:
                     self.assertTrue(win3.controller.settings.auto_connect)
                     mock_start.assert_not_called()
+                    # TRC indicator must live inside the status-bar recording clock group, not top-left of MainWindow.
+                    self.assertIs(win3.trc_badge.parentWidget(), win3._clock_group)
+                    self.assertTrue(win3.footer.isAncestorOf(win3.trc_badge))
                 finally:
                     win3.shutdown()
                     win3.deleteLater()

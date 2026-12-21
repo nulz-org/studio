@@ -539,10 +539,7 @@ class DashboardMainWindow(QMainWindow):
         self.schema_warn_badge.setTextFormat(Qt.TextFormat.RichText)
         self.schema_warn_badge.hide()
 
-        self.trc_badge = QLabel("TRC", self)
-        self.trc_badge.hide()
-
-        # Recording timer mounted inside QStatusBar (ProtocolFooter) while recording is active.
+        # Recording timer and TRC indicator mounted inside QStatusBar (ProtocolFooter) while recording is active.
         self._clock_group = QWidget(self)
         clock_lay = QHBoxLayout(self._clock_group)
         clock_lay.setContentsMargins(4, 0, 4, 0)
@@ -554,6 +551,9 @@ class DashboardMainWindow(QMainWindow):
         clock_lay.addWidget(self.clock_title_label)
         self.clock_label = QLabel("00:00", self._clock_group)
         clock_lay.addWidget(self.clock_label)
+        self.trc_badge = QLabel("TRC", self._clock_group)
+        self.trc_badge.hide()
+        clock_lay.addWidget(self.trc_badge)
         self._clock_group.hide()
 
         # Secondary movable toolbar on the same top row for extension status controls.
@@ -1492,10 +1492,10 @@ class DashboardMainWindow(QMainWindow):
         self.brand_label.setStyleSheet(
             f"color: {t.muted}; font-family: {MONO_CSS}; font-size: {fs}px;"
         )
-        self.trc_badge.setStyleSheet(
-            f"color: {t.amber}; font-family: {MONO_CSS}; font-size: {fs}px; font-weight: 700;"
-        )
         clk_fs = scaled_px(10)
+        self.trc_badge.setStyleSheet(
+            f"color: {t.amber}; font-family: {MONO_CSS}; font-size: {clk_fs}px; font-weight: 700;"
+        )
         self.clock_title_label.setStyleSheet(
             f"color: {t.soft}; font-family: {MONO_CSS}; font-size: {clk_fs}px; font-weight: 600;"
         )
