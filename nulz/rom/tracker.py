@@ -5,12 +5,13 @@ from __future__ import annotations
 import ast
 from collections import deque
 from dataclasses import dataclass, field
+from functools import lru_cache
 import math
-from typing import Literal, Mapping, Sequence
+import operator
+from typing import Callable, Literal, Mapping, Sequence
 
 from nulz.rom.engine import RomSession
 from nulz import units as dashboard_units
-from nulz_telemetry.scale_expr import evaluate_scale_expression
 
 TRAIL_LENGTH_CHOICES: tuple[int, ...] = (12, 24, 48)
 DEFAULT_TRAIL_LENGTH = 24
@@ -150,6 +151,18 @@ def convert_axis_live_value(
     return value, base_u
 
 
+_SCALE_BINOPS: dict[type[ast.operator], Callable[[float, float], float]] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+}
+_SCALE_UNARYOPS: dict[type[ast.unaryop], Callable[[float], float]] = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
 def _scale_expr_uses_x(expr: str) -> bool:
     try:
         tree = ast.parse(expr.strip(), mode="eval")
@@ -158,43 +171,187 @@ def _scale_expr_uses_x(expr: str) -> bool:
     return any(isinstance(n, ast.Name) and n.id == "x" for n in ast.walk(tree))
 
 
-def _axis_scale_expr(axis) -> str | None:
-    expr = getattr(axis, "scale_expr", None)
-    if not expr or not str(expr).strip():
-        return None
-    text = str(expr).strip()
-    if not _scale_expr_uses_x(text):
-        return None
+@lru_cache(maxsize=256)
+def _compile_scale_expr(expr: str) -> Callable[[float], float]:
+    """Compile a safe arithmetic scale expression over ``x`` once for hot-path evaluation."""
+    text = expr.strip()
+    if not text or len(text) > 256:
+        raise ValueError(f"invalid scale expression {expr!r}")
     try:
-        evaluate_scale_expression(text, 1.0)
-    except ValueError:
+        tree = ast.parse(text, mode="eval")
+    except (SyntaxError, RecursionError) as exc:
+        raise ValueError(f"invalid scale expression {expr!r}: {exc}") from exc
+
+    def _build(node: ast.AST) -> Callable[[float], float]:
+        if isinstance(node, ast.Expression):
+            return _build(node.body)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+                raise ValueError(f"unsupported constant {node.value!r}")
+            cval = float(node.value)
+            if not math.isfinite(cval):
+                raise ValueError("non-finite constant")
+            return lambda _x, _c=cval: _c
+        if isinstance(node, ast.Name):
+            if node.id == "x":
+                return lambda x: x
+            raise ValueError(f"unknown identifier {node.id!r}")
+        if isinstance(node, ast.UnaryOp):
+            op = _SCALE_UNARYOPS.get(type(node.op))
+            if op is None:
+                raise ValueError(f"unsupported unary op in {expr!r}")
+            sub = _build(node.operand)
+            return lambda x, _op=op, _s=sub: _op(_s(x))
+        if isinstance(node, ast.BinOp):
+            op = _SCALE_BINOPS.get(type(node.op))
+            if op is None:
+                raise ValueError(f"unsupported binary op in {expr!r}")
+            left = _build(node.left)
+            right = _build(node.right)
+            if isinstance(node.op, ast.Div):
+                def _div(x: float, _l=left, _r=right) -> float:
+                    rv = _r(x)
+                    if rv == 0.0:
+                        raise ValueError("division by zero")
+                    val = _l(x) / rv
+                    if not math.isfinite(val):
+                        raise ValueError("non-finite result")
+                    return val
+                return _div
+            def _bin(x: float, _op=op, _l=left, _r=right) -> float:
+                val = _op(_l(x), _r(x))
+                if not math.isfinite(val):
+                    raise ValueError("non-finite result")
+                return val
+            return _bin
+        raise ValueError(f"unsupported syntax {type(node).__name__}")
+
+    return _build(tree)
+
+
+def _scale_expr_is_linear_in_x(expr: str) -> bool:
+    """Return True when ``x`` never appears inside a divisor or product with itself."""
+    try:
+        tree = ast.parse(expr.strip(), mode="eval")
+    except (SyntaxError, RecursionError):
+        return False
+
+    def _deg(node: ast.AST) -> int | None:
+        if isinstance(node, ast.Expression):
+            return _deg(node.body)
+        if isinstance(node, ast.Constant):
+            return 0
+        if isinstance(node, ast.Name):
+            return 1 if node.id == "x" else None
+        if isinstance(node, ast.UnaryOp):
+            return _deg(node.operand)
+        if isinstance(node, ast.BinOp):
+            ld = _deg(node.left)
+            rd = _deg(node.right)
+            if ld is None or rd is None:
+                return None
+            if isinstance(node.op, (ast.Add, ast.Sub)):
+                return max(ld, rd)
+            if isinstance(node.op, ast.Mult):
+                return ld + rd if (ld + rd) <= 1 else None
+            if isinstance(node.op, ast.Div):
+                return ld if rd == 0 else None
         return None
-    return text
+
+    return _deg(tree) == 1
+
+
+def _normalize_scale_expr(expr: str | None) -> tuple[float, str | None]:
+    """Normalize a raw ``scale_expr`` into ``(linear_scale, affine_or_nonlinear_expr)``.
+
+    Pure identity expressions (``x``, ``x * 1.0``, ``x / 1``) collapse to ``(1.0, None)``
+    so automatic unit conversion remains active and no AST evaluation runs on hot paths.
+    Pure homogeneous linear expressions (``x * 0.5``) collapse to ``(0.5, None)``.
+    Affine or non-linear expressions (``x * 0.5 + 10``) return ``(1.0, expr)``.
+    """
+    if not expr or not str(expr).strip():
+        return 1.0, None
+    text = str(expr).strip()
+    try:
+        fn = _compile_scale_expr(text)
+    except ValueError:
+        return 1.0, None
+    if not _scale_expr_uses_x(text):
+        try:
+            val = fn(1.0)
+        except ValueError:
+            return 1.0, None
+        return (val if math.isfinite(val) and val != 0.0 else 1.0), None
+    if _scale_expr_is_linear_in_x(text):
+        try:
+            z0 = fn(0.0)
+            z1 = fn(1.0)
+        except ValueError:
+            return 1.0, text
+        if abs(z0) <= 1e-12:
+            if math.isfinite(z1) and z1 != 0.0:
+                if abs(z1 - 1.0) <= 1e-12:
+                    return 1.0, None
+                return z1, None
+    return 1.0, text
+
+
+def _axis_scale_expr(axis) -> str | None:
+    _scale, expr = _normalize_scale_expr(getattr(axis, "scale_expr", None))
+    return expr
 
 
 def _axis_scale_factor(axis) -> float:
-    expr = getattr(axis, "scale_expr", None)
-    if not expr:
-        return 1.0
-    text = str(expr).strip()
-    try:
-        if _scale_expr_uses_x(text):
-            zero_val = evaluate_scale_expression(text, 0.0)
-            if abs(zero_val) > 1e-12:
-                return 1.0
-        val = evaluate_scale_expression(text, 1.0)
-        return val if math.isfinite(val) and val != 0.0 else 1.0
-    except ValueError:
-        return 1.0
+    scale, _expr = _normalize_scale_expr(getattr(axis, "scale_expr", None))
+    return scale
 
 
 def _apply_axis_scale(raw_value: float, scale: float, scale_expr: str | None) -> float:
     if scale_expr:
         try:
-            return evaluate_scale_expression(scale_expr, raw_value)
+            fn = _compile_scale_expr(scale_expr)
+            return fn(float(raw_value))
         except ValueError:
             return float("nan")
     return raw_value * scale
+
+
+def _infer_axis_binding_with_expr(
+    axis,
+    scaling=None,
+    *,
+    axis_bindings=None,
+    catalog=None,
+) -> tuple[str | None, float, str | None]:
+    """Resolve an axis's telemetry channel, linear scale, and optional non-linear/affine expr."""
+    if axis is None:
+        return None, 1.0, None
+    scale, scale_expr = _normalize_scale_expr(getattr(axis, "scale_expr", None))
+    if axis.channel_key:
+        return axis.channel_key, scale, scale_expr
+    semantics = getattr(axis, "semantics", ()) or ()
+    if semantics and catalog is not None and hasattr(catalog, "find_by_semantic"):
+        for tag in semantics:
+            spec = catalog.find_by_semantic(tag)
+            if spec is not None:
+                return spec.key, scale, scale_expr
+    logparam = getattr(axis, "logparam", None)
+    if logparam and str(logparam).strip():
+        return str(logparam).strip(), scale, scale_expr
+    registry = axis_bindings
+    if registry is None:
+        from nulz.plugins import default_plugin_host
+
+        registry = default_plugin_host().axis_bindings
+    resolve_rule = getattr(registry, "resolve_rule", None)
+    if callable(resolve_rule):
+        rule = resolve_rule(axis, scaling)
+        if rule is None:
+            return None, 1.0, None
+        r_scale, r_expr = _normalize_scale_expr(getattr(rule, "scale_expr", None))
+        return rule.channel_key, r_scale, r_expr
+    ch, r_scale = registry.resolve(axis, scaling)
+    return ch, r_scale, None
 
 
 def _infer_axis_binding(
@@ -211,25 +368,13 @@ def _infer_axis_binding(
     2. Explicit ``axis.semantics`` tag lookup in the active ``ChannelCatalog``.
     3. ``axis.logparam`` or plugin ``AxisBindingRegistry`` rules.
     """
-    if axis is None:
-        return None, 1.0
-    if axis.channel_key:
-        return axis.channel_key, _axis_scale_factor(axis)
-    semantics = getattr(axis, "semantics", ()) or ()
-    if semantics and catalog is not None and hasattr(catalog, "find_by_semantic"):
-        for tag in semantics:
-            spec = catalog.find_by_semantic(tag)
-            if spec is not None:
-                return spec.key, _axis_scale_factor(axis)
-    logparam = getattr(axis, "logparam", None)
-    if logparam and str(logparam).strip():
-        return str(logparam).strip(), _axis_scale_factor(axis)
-    registry = axis_bindings
-    if registry is None:
-        from nulz.plugins import default_plugin_host
-
-        registry = default_plugin_host().axis_bindings
-    return registry.resolve(axis, scaling)
+    ch, scale, _expr = _infer_axis_binding_with_expr(
+        axis,
+        scaling,
+        axis_bindings=axis_bindings,
+        catalog=catalog,
+    )
+    return ch, scale
 
 
 @dataclass
@@ -357,27 +502,21 @@ class RomLiveTracker:
         for tbl in session.definition.tables:
             if not (tbl.is_3d or tbl.is_2d):
                 continue
-            x_ch, x_scale = _infer_axis_binding(
+            x_ch, x_scale, x_expr = _infer_axis_binding_with_expr(
                 tbl.x_axis,
                 session.active_axis_scaling(tbl.id, "x"),
                 axis_bindings=self._axis_bindings,
                 catalog=cat,
             )
-            x_expr = _axis_scale_expr(tbl.x_axis) if x_ch is not None else None
-            y_ch, y_scale = (
-                _infer_axis_binding(
+            y_ch, y_scale, y_expr = (
+                _infer_axis_binding_with_expr(
                     tbl.y_axis,
                     session.active_axis_scaling(tbl.id, "y"),
                     axis_bindings=self._axis_bindings,
                     catalog=cat,
                 )
                 if tbl.is_3d
-                else (None, 1.0)
-            )
-            y_expr = (
-                _axis_scale_expr(tbl.y_axis)
-                if (tbl.is_3d and y_ch is not None)
-                else None
+                else (None, 1.0, None)
             )
             self._bindings[tbl.id] = MapAxisBinding(
                 x_channel=x_ch,
@@ -421,31 +560,37 @@ class RomLiveTracker:
             self._bindings[table_id] = binding
         return binding
 
-    def _auto_axis_binding(
+    def _auto_axis_binding_with_expr(
         self, table_id: str, axis: str
-    ) -> tuple[str | None, float]:
+    ) -> tuple[str | None, float, str | None]:
         if self._session is None:
-            return None, 1.0
+            return None, 1.0, None
         try:
             tbl = self._session.table(table_id)
         except KeyError:
-            return None, 1.0
+            return None, 1.0, None
         cat = self._active_catalog()
         if axis == "x":
-            return _infer_axis_binding(
+            return _infer_axis_binding_with_expr(
                 tbl.x_axis,
                 self._session.active_axis_scaling(tbl.id, "x"),
                 axis_bindings=self._axis_bindings,
                 catalog=cat,
             )
         if tbl.is_3d:
-            return _infer_axis_binding(
+            return _infer_axis_binding_with_expr(
                 tbl.y_axis,
                 self._session.active_axis_scaling(tbl.id, "y"),
                 axis_bindings=self._axis_bindings,
                 catalog=cat,
             )
-        return None, 1.0
+        return None, 1.0, None
+
+    def _auto_axis_binding(
+        self, table_id: str, axis: str
+    ) -> tuple[str | None, float]:
+        ch, scale, _expr = self._auto_axis_binding_with_expr(table_id, axis)
+        return ch, scale
 
     def set_binding(
         self,
@@ -457,8 +602,12 @@ class RomLiveTracker:
         keep_unset: bool = False,
     ) -> MapAxisBinding:
         cur = self.binding_for(table_id)
-        auto_x_ch, auto_x_scale = self._auto_axis_binding(table_id, "x")
-        auto_y_ch, auto_y_scale = self._auto_axis_binding(table_id, "y")
+        auto_x_ch, auto_x_scale, auto_x_expr = self._auto_axis_binding_with_expr(
+            table_id, "x"
+        )
+        auto_y_ch, auto_y_scale, auto_y_expr = self._auto_axis_binding_with_expr(
+            table_id, "y"
+        )
 
         new_x = cur.x_channel if (keep_unset and x_channel is None) else x_channel
         new_y = cur.y_channel if (keep_unset and y_channel is None) else y_channel
@@ -473,8 +622,7 @@ class RomLiveTracker:
             new_x_expr = cur.x_scale_expr
         elif new_x == auto_x_ch:
             new_x_scale = auto_x_scale
-            tbl_obj = self._session.table(table_id) if self._session is not None else None
-            new_x_expr = _axis_scale_expr(tbl_obj.x_axis) if (tbl_obj is not None and new_x is not None) else None
+            new_x_expr = auto_x_expr if new_x is not None else None
             self._custom_x_bindings.discard(table_id)
         else:
             new_x_scale = 1.0
@@ -486,8 +634,7 @@ class RomLiveTracker:
             new_y_expr = cur.y_scale_expr
         elif new_y == auto_y_ch:
             new_y_scale = auto_y_scale
-            tbl_obj = self._session.table(table_id) if self._session is not None else None
-            new_y_expr = _axis_scale_expr(tbl_obj.y_axis) if (tbl_obj is not None and tbl_obj.is_3d and new_y is not None) else None
+            new_y_expr = auto_y_expr if new_y is not None else None
             self._custom_y_bindings.discard(table_id)
         else:
             new_y_scale = 1.0
@@ -578,23 +725,21 @@ class RomLiveTracker:
             if tbl.id in self._custom_x_bindings and cur is not None:
                 x_ch, x_scale, x_expr = cur.x_channel, cur.x_scale, cur.x_scale_expr
             else:
-                x_ch, x_scale = _infer_axis_binding(
+                x_ch, x_scale, x_expr = _infer_axis_binding_with_expr(
                     tbl.x_axis,
                     self._session.active_axis_scaling(tbl.id, "x"),
                     axis_bindings=self._axis_bindings,
                     catalog=cat,
                 )
-                x_expr = _axis_scale_expr(tbl.x_axis) if x_ch is not None else None
             if tbl.id in self._custom_y_bindings and cur is not None:
                 y_ch, y_scale, y_expr = cur.y_channel, cur.y_scale, cur.y_scale_expr
             elif tbl.is_3d:
-                y_ch, y_scale = _infer_axis_binding(
+                y_ch, y_scale, y_expr = _infer_axis_binding_with_expr(
                     tbl.y_axis,
                     self._session.active_axis_scaling(tbl.id, "y"),
                     axis_bindings=self._axis_bindings,
                     catalog=cat,
                 )
-                y_expr = _axis_scale_expr(tbl.y_axis) if y_ch is not None else None
             else:
                 y_ch, y_scale, y_expr = None, 1.0, None
             overlay = cur.overlay_channel if cur is not None else self._default_overlay_channel
@@ -607,6 +752,20 @@ class RomLiveTracker:
                 x_scale_expr=x_expr,
                 y_scale_expr=y_expr,
             )
+            if (
+                cur is not None
+                and tbl.id in self._states
+                and (x_ch != cur.x_channel or y_ch != cur.y_channel)
+            ):
+                st = self._states[tbl.id]
+                st.reset_trail()
+                st.fx = None
+                st.fy = None
+                st.x_val = None
+                st.y_val = None
+                st.active_r = None
+                st.active_c = None
+                st.interpolated_output = None
 
     def _numeric_breakpoints(
         self, table_id: str, axis: Literal["x", "y"]

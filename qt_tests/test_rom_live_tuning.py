@@ -2205,6 +2205,35 @@ def test_live_tuning_receives_live_telemetry_context_updates_and_reset(
         window.controller.model.values.pop("active_map_index", None)
         window.controller._notify_snapshot_listeners({}, 3.0, is_seek=False)
         assert mgr.telemetry_context == {"active_map_slot": None}
+
+        # Replay snapshots must NOT contaminate live tuning context.
+        window.controller.model.values["active_map_index"] = 3.0
+        window.controller._notify_snapshot_listeners(
+            {"active_map_index": 3.0}, 4.0, is_seek=False
+        )
+        assert mgr.telemetry_context == {"active_map_slot": 3.0}
+        window.controller.player = object()
+        try:
+            window.controller.model.values["active_map_index"] = 1.0
+            window.controller._notify_snapshot_listeners(
+                {"active_map_index": 1.0}, 5.0, is_seek=True
+            )
+            assert mgr.telemetry_context == {"active_map_slot": 3.0}
+        finally:
+            window.controller.player = None
+
+        # Bus disconnect clears live telemetry context so stale slots do not survive.
+        plugin._handle_bus_lifecycle_event("disconnected")
+        assert mgr.telemetry_context == {"active_map_slot": None}
+
+        # live_reconnect_sync forces fresh telemetry context sync before reconnect_sync().
+        window.controller.model.values["active_map_index"] = 2.0
+        plugin.live_reconnect_sync()
+        assert mgr.telemetry_context == {"active_map_slot": 2.0}
+
+        # Live plugin reload tears down old manager cleanly and re-binds if still available.
+        plugin.on_plugins_reloaded()
+        assert plugin._live_tuning is not None
     finally:
         window.shutdown()
         window.close()

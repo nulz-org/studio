@@ -461,14 +461,22 @@ class ChannelCatalog:
             if key in base_idx_by_key:
                 idx = base_idx_by_key[key]
                 existing = base[idx]
-                merged_sem = tuple(
-                    dict.fromkeys((*existing.semantics, *spec.semantics))
-                )
-                merged_prio = (
-                    min(existing.semantic_priority, spec.semantic_priority)
-                    if spec.semantics
-                    else existing.semantic_priority
-                )
+                merged_sem_list: list[str] = []
+                seen_sem_low: set[str] = set()
+                for raw_tag in (*existing.semantics, *spec.semantics):
+                    tag = str(raw_tag).strip()
+                    low = tag.lower()
+                    if not tag or low in seen_sem_low:
+                        continue
+                    seen_sem_low.add(low)
+                    merged_sem_list.append(tag)
+                merged_sem = tuple(merged_sem_list)
+                if existing.semantics and spec.semantics:
+                    merged_prio = min(existing.semantic_priority, spec.semantic_priority)
+                elif spec.semantics:
+                    merged_prio = spec.semantic_priority
+                else:
+                    merged_prio = existing.semantic_priority
                 if (
                     merged_sem != existing.semantics
                     or merged_prio != existing.semantic_priority
