@@ -6,7 +6,7 @@ This document describes the internal architecture, concurrency guarantees, exten
 
 ## 1. Layered Module Architecture
 
-`nulz` strictly separates its headless core engine from its desktop presentation layer. Every module outside `nulz/qt_ui/` is toolkit-free and uses only the Python standard library plus optional hardware I/O drivers (`python-can`, `pyserial`, `gs_usb`, `libusb-package`).
+`nulz` strictly separates its headless core engine from its desktop presentation layer. Every module outside `nulz/qt_ui/` is toolkit-free and uses only the Python standard library plus optional hardware I/O drivers (`python-can`, `pyserial`, `pyusb`, `libusb-package`).
 
 ```
 +-----------------------------------------------------------------------+

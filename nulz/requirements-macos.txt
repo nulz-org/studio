@@ -1,6 +1,5 @@
 PySide6-Essentials==6.11.2
 PySide6-QtAds==5.1.1
-gs-usb==0.3.0
 libusb-package==1.0.26.3
 pyserial==3.5
 python-can[pcan]==4.6.1
