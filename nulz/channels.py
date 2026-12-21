@@ -10,12 +10,16 @@ deterministically without importing any GUI toolkit.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-import math
 import re
 from typing import Any, Iterable, Mapping
 
 from nulz import descriptions
 from nulz import units as dashboard_units
+from nulz_telemetry.codecs import (
+    RESERVED_FORMULA_IDENTIFIERS,
+    parse_numeric,
+    sanitize_alias,
+)
 
 
 AUTO_TRACE_PALETTE: tuple[str, ...] = (
@@ -44,24 +48,6 @@ HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 ALERT_OPS: tuple[str, ...] = ("<", "<=", ">", ">=", "==", "!=")
 NUMERIC_ALERT_OPS: frozenset[str] = frozenset({"<", "<=", ">", ">="})
-
-RESERVED_FORMULA_IDENTIFIERS: frozenset[str] = frozenset({
-    "abs",
-    "min",
-    "max",
-    "avg",
-    "clamp",
-    "sqrt",
-    "pow",
-    "round",
-    "if",
-    "and",
-    "or",
-    "not",
-    "null",
-    "deriv",
-    "ema",
-})
 
 SIGNIFICANT_UNITS: frozenset[str] = frozenset({
     "RPM",
@@ -165,16 +151,6 @@ class ColorAssignment:
         return self.auto.get(key, "neutral")
 
 
-def sanitize_alias(name: str) -> str:
-    """Convert any channel key or name into a deterministic identifier alias."""
-    base = re.sub(r"[^a-z0-9]+", "_", str(name or "").lower()).strip("_")
-    if not base or base[0].isdigit():
-        base = f"ch_{base}" if base else "ch"
-    if base in RESERVED_FORMULA_IDENTIFIERS:
-        base = f"{base}_ch"
-    return base[:28]
-
-
 def is_valid_color_spec(spec: Any) -> bool:
     """Return True if spec is a palette token or 6-digit hex color."""
     if not isinstance(spec, str):
@@ -193,25 +169,6 @@ def normalize_color_spec(spec: Any) -> str | None:
         return stripped
     if HEX_COLOR_RE.fullmatch(stripped):
         return stripped.lower()
-    return None
-
-
-def parse_numeric(value: Any) -> float | None:
-    """Convert a value to a finite float, rejecting booleans and blank text."""
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        result = float(value)
-        return result if math.isfinite(result) else None
-    if isinstance(value, str):
-        text = value.strip()
-        if not text:
-            return None
-        try:
-            result = float(text)
-        except ValueError:
-            return None
-        return result if math.isfinite(result) else None
     return None
 
 

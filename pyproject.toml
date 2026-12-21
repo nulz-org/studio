@@ -5,7 +5,9 @@ description = "Universal multi-ECU telemetry, ROM calibration, flashing, log ana
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11,<3.12"
-dependencies = []
+dependencies = [
+  "nulz-telemetry @ https://github.com/nulz-org/telemetry/releases/download/v0.1.1/nulz_telemetry-0.1.1-py3-none-any.whl",
+]
 
 [project.scripts]
 nulz = "nulz.app:main"

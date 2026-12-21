@@ -33,6 +33,9 @@ wheels = [
 name = "nulz"
 version = "1.0.0rc2"
 source = { editable = "." }
+dependencies = [
+    { name = "nulz-telemetry" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -42,6 +45,7 @@ dev = [
 ]
 
 [package.metadata]
+requires-dist = [{ name = "nulz-telemetry", url = "https://github.com/nulz-org/telemetry/releases/download/v0.1.1/nulz_telemetry-0.1.1-py3-none-any.whl" }]
 
 [package.metadata.requires-dev]
 dev = [
@@ -68,6 +72,18 @@ requires-dist = [
     { name = "pyusb", specifier = ">=1.2.1" },
 ]
 provides-extras = ["libusb", "dev"]
+
+[[package]]
+name = "nulz-telemetry"
+version = "0.1.1"
+source = { url = "https://github.com/nulz-org/telemetry/releases/download/v0.1.1/nulz_telemetry-0.1.1-py3-none-any.whl" }
+wheels = [
+    { url = "https://github.com/nulz-org/telemetry/releases/download/v0.1.1/nulz_telemetry-0.1.1-py3-none-any.whl", hash = "sha256:db7842b7316339065363447d1c78474f15c736865705cf08f6054d864e4e0a7f" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3" }]
+provides-extras = ["dev"]
 
 [[package]]
 name = "packaging"

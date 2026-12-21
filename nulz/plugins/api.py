@@ -11,8 +11,6 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import ast
 from dataclasses import dataclass, field
-import math
-import operator
 import re
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
@@ -26,22 +24,12 @@ from nulz.rom.providers import RomFormatProvider, RomFormatRegistry
 from nulz.transport.base import TransportProvider, TransportRegistry
 from nulz.virtuals import VirtualParam
 from nulz.workspace import SessionPreset
+from nulz_telemetry.codecs import evaluate_scale_expression
 
 PLUGIN_API_VERSION = "1.0"
 
 _API_VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 _PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-
-_SAFE_BINOPS: dict[type[ast.operator], Callable[[float, float], float]] = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
-}
-_SAFE_UNARYOPS: dict[type[ast.unaryop], Callable[[float], float]] = {
-    ast.UAdd: operator.pos,
-    ast.USub: operator.neg,
-}
 
 
 def parse_api_version(raw: str) -> tuple[int, int]:
@@ -113,71 +101,8 @@ class PluginManifest:
 
 
 # ---------------------------------------------------------------------------
-# Safe arithmetic expression evaluator for declarative scaled-axis rules
+# Safe arithmetic expression helpers for declarative scaled-axis rules
 # ---------------------------------------------------------------------------
-
-
-def evaluate_scale_expression(expr: str, x: float = 1.0) -> float:
-    """Safely evaluate a linear/affine arithmetic expression over optional ``x``.
-
-    Supports numeric constants, ``x``, parentheses, unary ``+/-``, and binary
-    ``+``, ``-``, ``*``, ``/``. Rejects attribute access, calls, and non-finite
-    results.
-    """
-    if not isinstance(expr, str) or not expr.strip():
-        raise ValueError("scale expression must be a non-empty string")
-    if len(expr) > 256:
-        raise ValueError("scale expression exceeds maximum length (256)")
-    x_val = float(x)
-    if not math.isfinite(x_val):
-        raise ValueError("scale expression input x must be finite")
-    try:
-        tree = ast.parse(expr.strip(), mode="eval")
-    except (SyntaxError, RecursionError) as exc:
-        raise ValueError(f"invalid scale expression {expr!r}: {exc}") from exc
-
-    def _eval(node: ast.AST) -> float:
-        if isinstance(node, ast.Expression):
-            return _eval(node.body)
-        if isinstance(node, ast.Constant):
-            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
-                raise ValueError(f"unsupported constant {node.value!r} in scale expression")
-            val = float(node.value)
-            if not math.isfinite(val):
-                raise ValueError("non-finite constant in scale expression")
-            return val
-        if isinstance(node, ast.Name):
-            if node.id == "x":
-                return x_val
-            raise ValueError(f"unknown identifier {node.id!r} in scale expression")
-        if isinstance(node, ast.UnaryOp):
-            op = _SAFE_UNARYOPS.get(type(node.op))
-            if op is None:
-                raise ValueError(f"unsupported unary operator in scale expression {expr!r}")
-            return op(_eval(node.operand))
-        if isinstance(node, ast.BinOp):
-            op = _SAFE_BINOPS.get(type(node.op))
-            if op is None:
-                raise ValueError(f"unsupported operator in scale expression {expr!r}")
-            left = _eval(node.left)
-            right = _eval(node.right)
-            if isinstance(node.op, ast.Div) and right == 0.0:
-                raise ValueError(f"division by zero in scale expression {expr!r}")
-            val = op(left, right)
-            if not math.isfinite(val):
-                raise ValueError(f"non-finite result in scale expression {expr!r}")
-            return val
-        raise ValueError(
-            f"unsupported syntax {type(node).__name__} in scale expression {expr!r}"
-        )
-
-    try:
-        result = _eval(tree)
-    except RecursionError as exc:
-        raise ValueError(f"scale expression {expr!r} is too deeply nested") from exc
-    if not math.isfinite(result):
-        raise ValueError(f"non-finite result in scale expression {expr!r}")
-    return result
 
 
 def _expr_uses_x(expr: str) -> bool:

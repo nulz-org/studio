@@ -196,6 +196,7 @@ from nulz.telemetry import (
     VariantRule,
     WireIdentitySpec,
     channel_def_from_dict,
+    channel_def_to_spec,
     codec_from_dict,
     codec_to_dict,
     compute_wire_crc16,
@@ -206,6 +207,7 @@ from nulz.telemetry import (
     load_telemetry_def,
     pack_dynamic_groups,
     resolve_variant,
+    telemetry_def_channel_specs,
 )
 from nulz.virtuals import DerivedEngine, StatefulEvalContext, VirtualParam
 from nulz.workspace import SessionPreset, neutral_default_workspace
@@ -359,6 +361,7 @@ __all__ = [
     "VariantRule",
     "WireIdentitySpec",
     "channel_def_from_dict",
+    "channel_def_to_spec",
     "codec_from_dict",
     "codec_to_dict",
     "compute_wire_crc16",
@@ -387,6 +390,7 @@ __all__ = [
     "recalculate_rom_definition_checksums",
     "resolve_checksum_provider",
     "resolve_variant",
+    "telemetry_def_channel_specs",
     "tire_diameter_mm_from_size",
     "uninstall_plugin_package",
     "validate_plugin_id",
