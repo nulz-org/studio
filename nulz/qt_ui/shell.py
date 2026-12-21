@@ -3572,6 +3572,9 @@ class DashboardMainWindow(QMainWindow):
         if callable(refresh_defs):
             refresh_defs()
         self.controller.sync_workspace_runtime()
+        on_reloaded = getattr(rom_plugin, "on_plugins_reloaded", None)
+        if callable(on_reloaded):
+            on_reloaded()
         self._sync_workspace_ui()
 
     def _set_flashing_active(self, active: bool) -> None:

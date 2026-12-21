@@ -1099,6 +1099,187 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         self.assertAlmostEqual(st.x_val or 0.0, 110.0, places=6)
         self.assertAlmostEqual(st.fx or 0.0, 0.5, places=6)
 
+    def test_catalog_semantic_priority_and_plugin_logparams_for_can_decoders(
+        self,
+    ) -> None:
+        from nulz.channels import ChannelCatalog, ChannelSpec
+        from nulz.controller import DashboardController
+        from nulz_telemetry import ChannelDef
+
+        # Merging a semantic with priority > 100 onto a universal channel without
+        # semantics must keep the incoming priority rather than clamping to 100.
+        cat = ChannelCatalog.default().with_channels(
+            (
+                ChannelSpec(
+                    key="vehicle_speed_kmh",
+                    label="Fallback VSS",
+                    group="Stock",
+                    unit="km/h",
+                    semantics=("vehicle_speed", "VEHICLE_SPEED"),
+                    semantic_priority=200,
+                ),
+                ChannelSpec(
+                    key="ecu_vss",
+                    label="Primary ECU VSS",
+                    group="ECU",
+                    unit="km/h",
+                    semantics=("vehicle_speed",),
+                    semantic_priority=150,
+                ),
+            )
+        )
+        winner = cat.find_by_semantic("vehicle_speed")
+        self.assertIsNotNone(winner)
+        assert winner is not None
+        self.assertEqual(winner.key, "ecu_vss")
+        vss_spec = cat.get("vehicle_speed_kmh")
+        self.assertIsNotNone(vss_spec)
+        assert vss_spec is not None
+        self.assertEqual(vss_spec.semantic_priority, 200)
+        self.assertEqual(vss_spec.semantics, ("vehicle_speed",))
+
+        # Controller base_catalog preserves plugin_host.logparam_aliases pointing to
+        # CAN decoder channels and converts ChannelDef(kind="enum") as non-numeric.
+        ctrl = DashboardController()
+
+        class _EnumChannelDefDecoder:
+            decoder_id = "test.enum_channel_def"
+            priority = 40
+
+            def channel_defs(self):
+                return (
+                    ChannelDef(
+                        key="ecu_mode_state",
+                        label="ECU Mode",
+                        unit="",
+                        group="Context",
+                        digits=0,
+                        kind="enum",
+                    ),
+                )
+
+            def decode_frame(self, *_a, **_kw):
+                return None
+
+        ctrl.plugin_host.can_decoders.register(_EnumChannelDefDecoder())
+        ctrl.plugin_host.logparam_aliases.register("P999", "ecu_mode_state")
+        ctrl.sync_workspace_runtime()
+
+        enum_spec = ctrl.catalog.get("ecu_mode_state")
+        self.assertIsNotNone(enum_spec)
+        assert enum_spec is not None
+        self.assertFalse(enum_spec.numeric)
+        self.assertEqual(ctrl.catalog.resolve_logparam("P999"), "ecu_mode_state")
+
+    def test_tracker_identity_scale_expr_unit_conversion_rule_precedence_and_missing_table(
+        self,
+    ) -> None:
+        from nulz.channels import ChannelCatalog, ChannelSpec
+        from nulz.plugins.api import AxisBindingRegistry, AxisBindingRule
+        from nulz.rom.tracker import RomLiveTracker
+
+        # 1. Identity scale_expr ("x * 1.0") must not disable degC -> degF conversion.
+        doc = _sample_pack_dict(include_rom_defaults_only=True)
+        tbl_doc = doc["roms"][0]["tables"][0]
+        tbl_doc["type"] = "2D"
+        tbl_doc["size_x"] = 2
+        tbl_doc["size_y"] = 1
+        tbl_doc["y_axis"] = None
+        tbl_doc["x_axis"]["kind"] = "static"
+        tbl_doc["x_axis"]["elements"] = 2
+        tbl_doc["x_axis"]["static_values"] = [32.0, 212.0]
+        tbl_doc["x_axis"]["scaling"] = {"units": "degF", "to_expr": "x", "from_expr": "x"}
+        tbl_doc["x_axis"]["semantics"] = ["coolant_temp"]
+        tbl_doc["x_axis"]["scale_expr"] = "x * 1.0"
+        pack = parse_definition_pack_document(doc)
+        sess = RomSession(pack.roms[0], bytes(0x400))
+
+        class _FakeCtrl:
+            def __init__(self, cat: ChannelCatalog) -> None:
+                self.catalog = cat
+                self._listeners: list = []
+
+            def add_snapshot_listener(self, cb) -> None:
+                self._listeners.append(cb)
+
+            def remove_snapshot_listener(self, cb) -> None:
+                self._listeners.remove(cb)
+
+        cat = ChannelCatalog.default().with_channels(
+            (
+                ChannelSpec(
+                    key="ect_c",
+                    label="Coolant",
+                    group="Temp",
+                    unit="degC",
+                    base_unit="degC",
+                    semantics=("coolant_temp",),
+                ),
+            )
+        )
+        tracker = RomLiveTracker(sess)
+        tracker.attach_controller(_FakeCtrl(cat))
+        binding = tracker.binding_for("fuel_map")
+        self.assertEqual(binding.x_channel, "ect_c")
+        self.assertIsNone(binding.x_scale_expr)
+        tracker.watch_table("fuel_map")
+        # 50 degC == 122 degF == midpoint of [32.0, 212.0] -> fx == 0.5.
+        tracker.observe({"ect_c": 50.0}, timestamp=1.0)
+        st = tracker.state_for("fuel_map")
+        self.assertAlmostEqual(st.x_val or 0.0, 122.0, places=5)
+        self.assertAlmostEqual(st.fx or 0.0, 0.5, places=5)
+
+        # 2. Fallback to AxisBindingRule must not be clobbered by unmatched axis.scale_expr.
+        doc2 = _sample_pack_dict(include_rom_defaults_only=True)
+        tbl2 = doc2["roms"][0]["tables"][0]
+        tbl2["type"] = "2D"
+        tbl2["size_x"] = 2
+        tbl2["size_y"] = 1
+        tbl2["y_axis"] = None
+        tbl2["x_axis"]["kind"] = "static"
+        tbl2["x_axis"]["elements"] = 2
+        tbl2["x_axis"]["static_values"] = [0.0, 100.0]
+        tbl2["x_axis"]["scaling"] = {"units": "custom_flow", "to_expr": "x", "from_expr": "x"}
+        tbl2["x_axis"]["semantics"] = ["nonexistent_semantic"]
+        tbl2["x_axis"]["scale_expr"] = "x * 99 + 50"
+        pack2 = parse_definition_pack_document(doc2)
+        sess2 = RomSession(pack2.roms[0], bytes(0x400))
+        reg = AxisBindingRegistry(
+            (
+                AxisBindingRule(
+                    rule_id="test.custom_flow",
+                    channel_key="flow_raw",
+                    units_all=("custom_flow",),
+                    scale_expr="2.0",
+                ),
+            )
+        )
+        tracker2 = RomLiveTracker(sess2, axis_bindings=reg)
+        b2 = tracker2.binding_for("fuel_map")
+        self.assertEqual(b2.x_channel, "flow_raw")
+        self.assertAlmostEqual(b2.x_scale, 2.0, places=6)
+        self.assertIsNone(b2.x_scale_expr)
+
+        # 3. set_binding on an unknown table_id must not raise KeyError.
+        missing_b = tracker2.set_binding("unknown_table_id", x_channel=None)
+        self.assertIsNone(missing_b.x_channel)
+
+    def test_live_tuning_table_meta_honors_explicit_false_and_sdk_dynamic_watch(
+        self,
+    ) -> None:
+        from nulz.plugins.sdk import _CAPABILITY_OWNED_KEYS
+
+        self.assertFalse(
+            LiveTuningTableMeta(live_tunable=False, mode="ram_overlay").is_live_tunable
+        )
+        self.assertFalse(
+            LiveTuningTableMeta(live_tunable=True, mode="flash_only").is_live_tunable
+        )
+        self.assertTrue(
+            LiveTuningTableMeta(live_tunable=True, mode="ram_overlay").is_live_tunable
+        )
+        self.assertIn("dynamic_watch", _CAPABILITY_OWNED_KEYS)
+
 
 if __name__ == "__main__":
     unittest.main()

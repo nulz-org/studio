@@ -456,7 +456,7 @@ class DashboardController(
         if units_changed:
             self.hero_history.clear()
             self.data_epoch += 1
-        if "workspace" in changes or units_changed:
+        if "workspace" in changes or "plugin_settings" in changes or units_changed:
             self.sync_workspace_runtime()
         if self.settings_path is None:
             return None
@@ -472,7 +472,11 @@ class DashboardController(
 
     def _can_decoder_channels(self) -> tuple[dashboard_channels.ChannelSpec, ...]:
         """Collect ``ChannelSpec`` descriptors from registered CAN frame decoders."""
-        from nulz.telemetry import telemetry_def_channel_specs
+        from nulz.telemetry import (
+            ChannelDef,
+            channel_def_to_spec,
+            telemetry_def_channel_specs,
+        )
 
         extra_desc = self._plugin_channel_descriptions()
         extra_aliases = self._plugin_channel_aliases()
@@ -493,9 +497,12 @@ class DashboardController(
                     )
                     continue
                 for spec in decoder_specs:
-                    if spec.key not in seen:
-                        seen.add(spec.key)
-                        specs.append(spec)
+                    if spec.key in seen:
+                        continue
+                    if not spec.description and extra_desc.get(spec.key):
+                        spec = replace(spec, description=extra_desc[spec.key])
+                    seen.add(spec.key)
+                    specs.append(spec)
                 continue
 
             raw_items: Sequence[Any] = ()
@@ -515,6 +522,10 @@ class DashboardController(
             for item in raw_items:
                 if isinstance(item, dashboard_channels.ChannelSpec):
                     spec = item
+                elif isinstance(item, ChannelDef):
+                    spec = channel_def_to_spec(item, source="telemetry")
+                    if not spec.description and extra_desc.get(spec.key):
+                        spec = replace(spec, description=extra_desc[spec.key])
                 else:
                     key = str(getattr(item, "key", "") or "").strip()
                     if not key:
@@ -590,6 +601,8 @@ class DashboardController(
             base_cat = base_cat.with_external_channels(ext_channels)
         if proto_channels:
             base_cat = base_cat.with_protocol_channels(proto_channels)
+        if plugin_lps:
+            base_cat = base_cat.with_logparam_aliases(plugin_lps)
         if include_replay and self._replay_logparam_aliases:
             base_cat = base_cat.with_logparam_aliases(self._replay_logparam_aliases)
         return base_cat
@@ -611,6 +624,8 @@ class DashboardController(
         channel_units_sig = tuple(sorted(channel_units.items()))
         replay_lp_sig = tuple(sorted(self._replay_logparam_aliases.items()))
         plugin_lp_sig = tuple(sorted(self.plugin_host.logparam_aliases.all().items()))
+        plugin_desc_sig = tuple(sorted(self._plugin_channel_descriptions().items()))
+        plugin_alias_sig = tuple(sorted(self._plugin_channel_aliases().items()))
         catalog_sig = (
             virtuals,
             decoder_channels,
@@ -618,6 +633,8 @@ class DashboardController(
             proto_channels,
             replay_lp_sig,
             plugin_lp_sig,
+            plugin_desc_sig,
+            plugin_alias_sig,
             unit_system,
             channel_units_sig,
         )

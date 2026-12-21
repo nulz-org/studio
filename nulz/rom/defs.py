@@ -840,7 +840,7 @@ class LiveTuningTableMeta:
 
     @property
     def is_live_tunable(self) -> bool:
-        return bool(self.live_tunable or self.mode != "flash_only")
+        return bool(self.live_tunable and self.mode != "flash_only")
 
 
 @dataclass(frozen=True)

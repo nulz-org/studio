@@ -912,13 +912,17 @@ class RomWorkbenchPlugin:
             self._attach_live_tuning_listener(manager)
         self._refresh_live_tuning_ui()
 
+    def _is_live_telemetry_active(self) -> bool:
+        controller = self.window.controller
+        return getattr(controller, "player", None) is None
+
     def _collect_telemetry_context(
         self,
         semantics: frozenset[str],
         *,
         snapshot_values: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        if not semantics:
+        if not semantics or not self._is_live_telemetry_active():
             return {}
         controller = self.window.controller
         model = getattr(controller, "model", None)
@@ -948,14 +952,32 @@ class RomWorkbenchPlugin:
                 if val is None and isinstance(raw_map, dict):
                     val = raw_map.get(key)
                 if val is None and model is not None:
-                    val = getattr(model, key, None)
-                if val is None or isinstance(val, bool):
+                    attr_val = getattr(model, key, None)
+                    if isinstance(attr_val, (int, float, str, bool)):
+                        val = attr_val
+                if val is None:
                     continue
+                if isinstance(val, bool):
+                    out[tag] = bool(val)
+                    break
                 if isinstance(val, float) and not math.isfinite(val):
                     continue
                 out[tag] = val
                 break
         return out
+
+    def _clear_telemetry_context(self, mgr: LiveTuningManagerProtocol) -> None:
+        prev = self._last_telemetry_ctx
+        self._last_telemetry_ctx = None
+        if prev is None or all(v is None for v in prev.values()):
+            return
+        req_fn = getattr(mgr, "required_telemetry_semantics", None)
+        if not callable(req_fn):
+            return
+        semantics = sorted(str(s) for s in (req_fn() or ()) if str(s))
+        if not semantics:
+            return
+        mgr.on_telemetry_context({tag: None for tag in semantics})
 
     def _sync_telemetry_context(
         self,
@@ -964,6 +986,8 @@ class RomWorkbenchPlugin:
         snapshot_values: Mapping[str, Any] | None = None,
         force: bool = True,
     ) -> None:
+        if not self._is_live_telemetry_active():
+            return
         req_fn = getattr(mgr, "required_telemetry_semantics", None)
         if not callable(req_fn):
             return
@@ -974,17 +998,13 @@ class RomWorkbenchPlugin:
             semantics, snapshot_values=snapshot_values
         )
         prev = self._last_telemetry_ctx
+        sorted_tags = sorted(semantics)
         if not found:
             if prev is None or all(v is None for v in prev.values()):
                 return
-            eff: dict[str, Any] = {tag: None for tag in sorted(semantics)}
+            eff: dict[str, Any] = {tag: None for tag in sorted_tags}
         else:
-            eff = {}
-            for tag in sorted(semantics):
-                if tag in found:
-                    eff[tag] = found[tag]
-                elif prev is not None and prev.get(tag) is not None:
-                    eff[tag] = None
+            eff = {tag: found.get(tag) for tag in sorted_tags}
         if not force and prev == eff:
             return
         self._last_telemetry_ctx = dict(eff)
@@ -994,6 +1014,8 @@ class RomWorkbenchPlugin:
         self, values: dict[str, float], _timestamp: float, _is_seek: bool
     ) -> None:
         if getattr(self.window, "closed", False):
+            return
+        if not self._is_live_telemetry_active():
             return
         mgr = self._live_tuning
         if mgr is None:
@@ -1178,8 +1200,10 @@ class RomWorkbenchPlugin:
         if mgr is None:
             return
         if event_name == "disconnected":
+            self._clear_telemetry_context(mgr)
             mgr.on_bus_disconnect()
         elif event_name == "ecu_reset":
+            self._clear_telemetry_context(mgr)
             mgr.on_ecu_reset()
         elif event_name in ("telemetry_context_changed", "map_slot_changed"):
             self._sync_telemetry_context(mgr)
@@ -1452,6 +1476,7 @@ class RomWorkbenchPlugin:
                 return ()
             raise LiveTuningError("Live Edit is unavailable for the active ROM.")
         self._last_live_error_toasted = ""
+        self._sync_telemetry_context(mgr, force=True)
         try:
             raw_res = mgr.reconnect_sync()
         except Exception as exc:
@@ -1850,6 +1875,12 @@ class RomWorkbenchPlugin:
         if self.pack is not None and not self._using_autoloaded_defs:
             return
         self._autoload_default_definitions()
+
+    def on_plugins_reloaded(self) -> None:
+        """Re-bind Live Tuning manager after live plugin load/unload/toggle."""
+        self._teardown_live_tuning()
+        self._sync_live_tuning_for_active_session()
+        self._refresh_live_tuning_ui()
 
     def apply_definition_sources(
         self,
