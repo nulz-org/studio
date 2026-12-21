@@ -323,7 +323,12 @@ class DtcManagerDialog(QDialog):
             for tgt in targets:
                 reason = self._target_compatibility_reason(tgt)
                 if reason:
-                    hint_tag = (tgt.transport_hint or "").upper() or "UNAVAILABLE"
+                    hint_low = (tgt.transport_hint or "").strip().lower()
+                    hint_tag = (
+                        "K-Line"
+                        if hint_low == "kline"
+                        else (hint_low.upper() or "UNAVAILABLE")
+                    )
                     lbl = f"{tgt.name} [requires {hint_tag}]"
                 else:
                     lbl = tgt.name
