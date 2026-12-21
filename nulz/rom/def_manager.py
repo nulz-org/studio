@@ -14,12 +14,14 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from nulz.rom.defs import (
+    DEFAULT_INDEX_NAME,
     DEFAULT_PACK_NAME,
     SCHEMA_VERSION,
     RomDefinition,
     RomDefinitionPack,
     RomSupersession,
     _normalize_rom_id_token,
+    is_sharded_index_file,
     merge_supersessions,
 )
 from nulz.rom.providers import (
@@ -181,7 +183,10 @@ class DefinitionManager:
             if not entry.enabled:
                 continue
             src = Path(entry.path).expanduser()
-            if src.is_dir() and (src / DEFAULT_PACK_NAME).is_file():
+            if src.is_dir() and (
+                (src / DEFAULT_PACK_NAME).is_file()
+                or is_sharded_index_file(src / DEFAULT_INDEX_NAME)
+            ):
                 continue
             if not xml_provider.can_load(src):
                 continue
@@ -304,7 +309,10 @@ class DefinitionManager:
                 fmt_ids: list[str] = []
                 if src.is_file() and src.suffix.lower() != ".zip":
                     matching_providers = matching_providers[:1]
-                elif src.is_dir() and (src / DEFAULT_PACK_NAME).is_file():
+                elif src.is_dir() and (
+                    (src / DEFAULT_PACK_NAME).is_file()
+                    or is_sharded_index_file(src / DEFAULT_INDEX_NAME)
+                ):
                     matching_providers = matching_providers[:1]
                 for provider in matching_providers:
                     if isinstance(provider, RomRaiderXmlProvider):

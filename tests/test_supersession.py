@@ -1310,5 +1310,218 @@ class FlashSupersessionStateMachineTests(unittest.TestCase):
             self.assertEqual(out.rom_bytes, self.v2_img[:0x1000] + self.v3_img[0x1000:])
 
 
+class ShardedDefinitionPackTests(unittest.TestCase):
+    """Tests for sharded-v1 manifest (index.json + per-layout *.romdef.json) packs."""
+
+    def _write_sharded_pack(self, pack_dir: Path) -> None:
+        pack_dir.mkdir(parents=True, exist_ok=True)
+        (pack_dir / "layout_a.romdef.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "generated_by": "test-generator",
+                    "roms": [
+                        _rom_entry("ECU_V2", tables=[_sample_table("t1", 0x200)]),
+                        _rom_entry("ECU_V2B", inherits_tables_from="ECU_V2"),
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (pack_dir / "layout_b.romdef.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "generated_by": "test-generator",
+                    "roms": [
+                        _rom_entry("ECU_V3", tables=[_sample_table("t2", 0x300)]),
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (pack_dir / "supersessions.romdef.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "generated_by": "test-generator",
+                    "supersessions": {
+                        "ECU_V2": _sample_supersession_dict("ECU_V2", "ECU_V3"),
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (pack_dir / "index.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "pack_format": "sharded-v1",
+                    "generated_by": "test-generator",
+                    "shards": [
+                        {"file": "layout_a.romdef.json", "roms": ["ECU_V2", "ECU_V2B"]},
+                        {"file": "layout_b.romdef.json", "roms": ["ECU_V3"]},
+                    ],
+                    "supersessions_file": "supersessions.romdef.json",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def test_sharded_dir_index_zip_and_def_manager(self) -> None:
+        from nulz.rom.defs import (
+            default_definition_pack_path,
+            is_sharded_index_file,
+            load_sharded_rom_definition,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pack_dir = root / "rom-defs"
+            self._write_sharded_pack(pack_dir)
+            # Stray unindexed shard must be ignored when index.json is authoritative.
+            (pack_dir / "stray.romdef.json").write_text("{broken json", encoding="utf-8")
+
+            self.assertTrue(is_sharded_index_file(pack_dir / "index.json"))
+            self.assertEqual(default_definition_pack_path([root]), pack_dir)
+            self.assertEqual(default_definition_pack_path([pack_dir]), pack_dir)
+
+            for source in (pack_dir, pack_dir / "index.json"):
+                pack = load_json_definition_pack(source)
+                self.assertEqual(pack.rom_ids(), ("ECU_V2", "ECU_V2B", "ECU_V3"))
+                v2 = pack.by_id("ECU_V2")
+                v2b = pack.by_id("ECU_V2B")
+                assert v2 is not None and v2b is not None
+                self.assertEqual(v2b.tables, v2.tables)
+                sup = pack.find_supersession("ECU_V2", "ECU_V3")
+                self.assertIsNotNone(sup)
+
+            # DefinitionManager & load_definition_pack
+            mixed = load_definition_pack(pack_dir)
+            self.assertEqual(mixed.rom_ids(), ("ECU_V2", "ECU_V2B", "ECU_V3"))
+            mgr = DefinitionManager([DefinitionSourceEntry(path=str(pack_dir))])
+            mgr_pack, statuses = mgr.load_all()
+            self.assertTrue(statuses[0].loaded)
+            self.assertEqual(statuses[0].rom_count, 3)
+            self.assertEqual(mgr_pack.rom_ids(), ("ECU_V2", "ECU_V2B", "ECU_V3"))
+
+            # ZIP archive containing sharded pack under nested prefix
+            zip_path = root / "sharded.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                for name in (
+                    "index.json",
+                    "layout_a.romdef.json",
+                    "layout_b.romdef.json",
+                    "supersessions.romdef.json",
+                ):
+                    zf.write(pack_dir / name, arcname=f"data/rom-defs/{name}")
+            zip_pack = load_json_definition_pack(zip_path)
+            self.assertEqual(zip_pack.rom_ids(), ("ECU_V2", "ECU_V2B", "ECU_V3"))
+            self.assertIsNotNone(zip_pack.find_supersession("ECU_V2", "ECU_V3"))
+
+            # Lazy single-ROM load does not touch unrelated shards.
+            (pack_dir / "layout_b.romdef.json").write_text("{corrupt", encoding="utf-8")
+            lazy_v2b = load_sharded_rom_definition(pack_dir, "ECU_V2B")
+            assert lazy_v2b is not None
+            self.assertEqual(lazy_v2b.rom_id.xmlid, "ECU_V2B")
+            self.assertEqual(len(lazy_v2b.tables), 1)
+            self.assertIsNone(load_sharded_rom_definition(pack_dir, "NONEXISTENT"))
+
+    def test_sharded_lazy_load_ignores_unrelated_cross_shard_siblings(self) -> None:
+        from nulz.rom.defs import load_sharded_rom_definition
+
+        with tempfile.TemporaryDirectory() as td:
+            pack_dir = Path(td) / "rom-defs"
+            pack_dir.mkdir()
+            (pack_dir / "shard_a.romdef.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "roms": [
+                            _rom_entry("BASE_A", tables=[_sample_table("t1", 0x100)]),
+                            _rom_entry("UNRELATED_SIB", inherits_tables_from="BASE_C"),
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (pack_dir / "shard_b.romdef.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "roms": [_rom_entry("CHILD_B", inherits_tables_from="BASE_A")],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (pack_dir / "index.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "pack_format": "sharded-v1",
+                        "shards": [
+                            {"file": "shard_a.romdef.json", "roms": ["BASE_A", "UNRELATED_SIB"]},
+                            {"file": "shard_b.romdef.json", "roms": ["CHILD_B"]},
+                            {"file": "shard_c.romdef.json", "roms": ["BASE_C"]},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # shard_c.romdef.json does not even exist on disk; loading CHILD_B must succeed.
+            child = load_sharded_rom_definition(pack_dir, "CHILD_B")
+            assert child is not None
+            self.assertEqual(child.rom_id.xmlid, "CHILD_B")
+            self.assertEqual(len(child.tables), 1)
+
+    def test_sharded_pack_fail_closed_rejections(self) -> None:
+        from nulz.rom.providers import NativeJsonProvider
+
+        with tempfile.TemporaryDirectory() as td:
+            pack_dir = Path(td) / "rom-defs"
+            self._write_sharded_pack(pack_dir)
+
+            # Missing shard
+            (pack_dir / "layout_b.romdef.json").unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "missing shard"):
+                load_json_definition_pack(pack_dir)
+
+            # Bool schema_version must be rejected (True == 1 in Python)
+            self._write_sharded_pack(pack_dir)
+            idx = json.loads((pack_dir / "index.json").read_text(encoding="utf-8"))
+            idx["schema_version"] = True
+            (pack_dir / "index.json").write_text(json.dumps(idx), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unsupported definition pack schema_version"):
+                load_json_definition_pack(pack_dir)
+
+            # Path traversal in shard filename
+            self._write_sharded_pack(pack_dir)
+            idx = json.loads((pack_dir / "index.json").read_text(encoding="utf-8"))
+            idx["shards"][0]["file"] = "../escape.romdef.json"
+            (pack_dir / "index.json").write_text(json.dumps(idx), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "path traversal"):
+                load_json_definition_pack(pack_dir)
+
+            # Unrelated index.json inside a ZIP must not be claimed by NativeJsonProvider
+            non_sharded_zip = Path(td) / "unrelated.zip"
+            with zipfile.ZipFile(non_sharded_zip, "w") as zf:
+                zf.writestr("index.json", json.dumps({"unrelated": True}))
+            self.assertFalse(NativeJsonProvider().can_load(non_sharded_zip))
+
+            # Mismatched ROM list between index.json and shard contents
+            self._write_sharded_pack(pack_dir)
+            (pack_dir / "layout_b.romdef.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "roms": [_rom_entry("ECU_WRONG", tables=[_sample_table()])],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "differs from index declaration"):
+                load_json_definition_pack(pack_dir)
+
+
 if __name__ == "__main__":
     unittest.main()

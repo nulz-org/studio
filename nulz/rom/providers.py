@@ -13,11 +13,14 @@ from typing import Protocol, runtime_checkable
 import zipfile
 
 from nulz.rom.defs import (
+    DEFAULT_INDEX_NAME,
     DEFAULT_PACK_NAME,
     SCHEMA_VERSION,
     RomDefinition,
     RomDefinitionPack,
     RomSupersession,
+    is_sharded_index_file,
+    is_sharded_index_zip_member,
     load_json_definition_pack,
     merge_supersessions,
 )
@@ -53,6 +56,8 @@ class NativeJsonProvider:
         if path.is_dir():
             if (path / DEFAULT_PACK_NAME).is_file():
                 return True
+            if is_sharded_index_file(path / DEFAULT_INDEX_NAME):
+                return True
             return any(p.is_file() for p in path.glob("*.romdef.json"))
         if not path.is_file():
             return False
@@ -76,6 +81,11 @@ class NativeJsonProvider:
                             or norm.endswith(f"/{DEFAULT_PACK_NAME}")
                             or norm.endswith(".romdef.json")
                         ):
+                            return True
+                        if (
+                            norm == DEFAULT_INDEX_NAME
+                            or norm.endswith(f"/{DEFAULT_INDEX_NAME}")
+                        ) and is_sharded_index_zip_member(archive, name):
                             return True
             except (OSError, zipfile.BadZipFile):
                 return False
@@ -144,7 +154,10 @@ class RomFormatRegistry:
             raise FileNotFoundError(f"definition pack not found: {source}")
         if source.is_file() and source.suffix.lower() != ".zip":
             return self.load(source)
-        if source.is_dir() and (source / DEFAULT_PACK_NAME).is_file():
+        if source.is_dir() and (
+            (source / DEFAULT_PACK_NAME).is_file()
+            or is_sharded_index_file(source / DEFAULT_INDEX_NAME)
+        ):
             return self.load(source)
         merged: list[RomDefinition] = []
         seen_ids: set[str] = set()
