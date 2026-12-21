@@ -93,8 +93,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
             settings_path = Path(directory) / "settings.json"
             win = DashboardMainWindow(_make_plan(settings_path))
             try:
-                # Neutral nulz branding + built-in Starter Telemetry workspace load on first start.
-                self.assertEqual(PRODUCT_NAME, "nulz")
+                # Neutral nulz studio branding + built-in Starter Telemetry workspace load on first start.
+                self.assertEqual(PRODUCT_NAME, "nulz studio")
                 self.assertRegex(
                     __version__,
                     r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$",
@@ -4043,11 +4043,12 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     ),
                     DiagnosticTargetSpec(
                         target_id="mock.absent",
-                        name="Mock Absent Module (0x745/0x765)",
-                        protocol_id="obd2",
+                        name="Mock Absent Module",
+                        protocol_id="uds",
                         transport_hint="can",
                         protocol_options={"tx_id": 0x745, "rx_id": 0x765},
                         supports_clear=True,
+                        supports_freeze_frame=False,
                         order=30,
                     ),
                     DiagnosticTargetSpec(
@@ -4170,8 +4171,37 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         _time.sleep(0.01)
                     self.app.processEvents()
                     self.assertFalse(dlg._worker_busy)
+                    self.assertEqual(dlg.dtc_table.columnCount(), 4)
                     self.assertEqual(dlg.dtc_table.rowCount(), 1)
                     self.assertEqual(dlg.dtc_table.item(0, 1).text(), "P1089")
+                    self.assertIn("0x1089", dlg.dtc_table.item(0, 1).toolTip())
+
+                    # Select a non-OBD target (mock.absent, uds): Pending/Permanent checkboxes are hidden,
+                    # while Read Freeze Frame stays visible but disabled with an explanatory tooltip.
+                    abs_idx = next(
+                        i
+                        for i in range(dlg.session_combo.count())
+                        if isinstance(dlg.session_combo.itemData(i), DiagnosticTargetSpec)
+                        and dlg.session_combo.itemData(i).target_id == "mock.absent"
+                    )
+                    dlg.session_combo.setCurrentIndex(abs_idx)
+                    self.assertTrue(dlg.pending_cb.isHidden())
+                    self.assertTrue(dlg.permanent_cb.isHidden())
+                    self.assertFalse(dlg.freeze_btn.isHidden())
+                    self.assertFalse(dlg.freeze_btn.isEnabled())
+                    self.assertTrue(bool(dlg.freeze_btn.toolTip()))
+
+                    # Switching to OBD-II reveals Pending/Permanent checkboxes and enables Read Freeze Frame.
+                    obd_idx = next(
+                        i
+                        for i in range(dlg.session_combo.count())
+                        if isinstance(dlg.session_combo.itemData(i), DiagnosticTargetSpec)
+                        and dlg.session_combo.itemData(i).target_id == "core.obd2.standard"
+                    )
+                    dlg.session_combo.setCurrentIndex(obd_idx)
+                    self.assertFalse(dlg.pending_cb.isHidden())
+                    self.assertFalse(dlg.permanent_cb.isHidden())
+                    self.assertTrue(dlg.freeze_btn.isEnabled())
 
                     # Select the single ECM target, verify sync_connection_settings preserves selection, and Clear DTCs.
                     ecm_idx = next(

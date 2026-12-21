@@ -24,6 +24,7 @@ from nulz.mcp.protocol import (
 from nulz.mcp.read_result import ReadResults
 from nulz.mcp.tools_can import register_can_tools
 from nulz.mcp.tools_correlate import register_correlate_tools
+from nulz.mcp.tools_diagnostics import register_diagnostics_tools
 from nulz.mcp.tools_read import register_read_tools
 from nulz.mcp.tools_write import register_write_tools
 from nulz.settings import DEFAULT_MCP_PORT
@@ -255,6 +256,7 @@ class DashboardMcpServer:
         self.registry = ToolRegistry()
         register_read_tools(self.registry, self.bridge, self.read_results)
         register_can_tools(self.registry, self.bridge)
+        register_diagnostics_tools(self.registry, self.bridge)
         register_write_tools(self.registry, self.bridge)
         register_correlate_tools(self.registry, self.bridge, self.read_results)
         if mcp_extensions is None:

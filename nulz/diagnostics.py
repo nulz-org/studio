@@ -48,15 +48,78 @@ class DiagnosticTargetSpec:
 
 BUILTIN_OBD2_TARGET = DiagnosticTargetSpec(
     target_id="core.obd2.standard",
-    name="OBD-II Standard (ECM · 0x7E0/0x7E8)",
+    name="OBD-II Standard (Engine)",
     protocol_id="obd2",
     transport_hint="can",
     protocol_options={"tx_id": 0x7E0, "rx_id": 0x7E8},
     supports_clear=True,
     supports_freeze_frame=True,
-    description="Generic SAE J1979 OBD-II (Modes 03 / 07 / 0A / 02 / 04) over ISO-TP CAN",
+    description="Generic SAE J1979 OBD-II engine diagnostics",
     order=10,
 )
+
+
+_NRC_USER_REASONS: Mapping[int, str] = {
+    0x11: "operation is not supported by this module",
+    0x12: "option is not supported by this module",
+    0x13: "request was rejected (invalid format or length)",
+    0x21: "module is busy – wait a moment and try again",
+    0x22: "conditions not met (check ignition ON, engine OFF, immobilizer/session state)",
+    0x24: "request sequence error",
+    0x31: "requested parameter or group is out of range",
+    0x33: "security access required",
+    0x78: "module timed out while processing the request",
+    0x7E: "operation is not allowed in the current diagnostic session",
+    0x7F: "service is not allowed in the current diagnostic session",
+}
+
+
+def format_target_tooltip(target: DiagnosticTargetSpec) -> str:
+    """Build a technical hover tooltip for a ``DiagnosticTargetSpec``."""
+    parts: list[str] = []
+    if target.description:
+        parts.append(target.description)
+    proto = (target.protocol_id or "").strip()
+    bus = (target.transport_hint or "").strip().upper()
+    opts = target.protocol_options or {}
+    addr_bits: list[str] = []
+    if "tx_id" in opts and "rx_id" in opts:
+        try:
+            tx = int(opts["tx_id"], 0) if isinstance(opts["tx_id"], str) else int(opts["tx_id"])
+            rx = int(opts["rx_id"], 0) if isinstance(opts["rx_id"], str) else int(opts["rx_id"])
+            addr_bits.append(f"0x{tx:X}/0x{rx:X}")
+        except (TypeError, ValueError):
+            pass
+    elif "target_addr" in opts:
+        try:
+            ta = int(opts["target_addr"], 0) if isinstance(opts["target_addr"], str) else int(opts["target_addr"])
+            addr_bits.append(f"target 0x{ta:02X}")
+        except (TypeError, ValueError):
+            pass
+    tech = " · ".join(p for p in (proto, bus, " ".join(addr_bits)) if p)
+    if tech:
+        parts.append(f"Protocol: {tech}")
+    return "\n".join(parts)
+
+
+def format_diagnostic_error(
+    exc: Exception,
+    *,
+    action: str,
+    target_name: str = "",
+) -> tuple[str, str]:
+    """Return ``(user_message, technical_detail)`` without raw protocol noise in the primary text."""
+    scope = f" ({target_name})" if target_name else ""
+    tech = str(exc).strip()
+    if isinstance(exc, NegativeResponseError):
+        reason = _NRC_USER_REASONS.get(int(exc.nrc), "rejected by module")
+        return f"{action} failed{scope}: {reason}.", tech
+    if isinstance(exc, (IsoTpTimeoutError, TimeoutError)):
+        return (
+            f"{action} failed{scope}: no response from module (check ignition, wiring, and adapter).",
+            tech,
+        )
+    return f"{action} failed{scope}: {tech}", tech
 
 
 class ConfirmationRequiredError(ProtocolError):
