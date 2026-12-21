@@ -462,12 +462,94 @@ def validate_qt_plugins(app_dir: Path) -> None:
             raise RuntimeError(f"unexpected Qt translations directory: {trans}")
 
 
+RT_ICON = 3
+RT_GROUP_ICON = 14
+
+
+def pe_has_icon_resource(path: Path) -> bool:
+    """Return True if a Windows PE executable contains an RT_GROUP_ICON resource entry."""
+    raw = Path(path).read_bytes()
+    if len(raw) < 0x40 or raw[:2] != b"MZ":
+        return False
+    pe_offset = struct.unpack_from("<I", raw, 0x3C)[0]
+    if pe_offset + 24 > len(raw) or raw[pe_offset : pe_offset + 4] != b"PE\x00\x00":
+        return False
+    num_sections = struct.unpack_from("<H", raw, pe_offset + 6)[0]
+    opt_header_size = struct.unpack_from("<H", raw, pe_offset + 20)[0]
+    opt_offset = pe_offset + 24
+    if opt_offset + opt_header_size > len(raw) or opt_header_size < 112:
+        return False
+    magic = struct.unpack_from("<H", raw, opt_offset)[0]
+    if magic == 0x20B:  # PE32+
+        data_dir_offset = opt_offset + 112
+    elif magic == 0x10B:  # PE32
+        data_dir_offset = opt_offset + 96
+    else:
+        return False
+    # Resource table is DataDirectory[2] (each entry is 8 bytes: RVA, Size).
+    rsrc_dir_entry = data_dir_offset + 2 * 8
+    if rsrc_dir_entry + 8 > len(raw):
+        return False
+    rsrc_rva, rsrc_size = struct.unpack_from("<II", raw, rsrc_dir_entry)
+    if rsrc_rva == 0 or rsrc_size < 16:
+        return False
+    sections_offset = opt_offset + opt_header_size
+    rsrc_file_offset: int | None = None
+    for idx in range(num_sections):
+        sec_off = sections_offset + idx * 40
+        if sec_off + 40 > len(raw):
+            break
+        vsize, vaddr, raw_size, raw_ptr = struct.unpack_from("<IIII", raw, sec_off + 8)
+        span = max(vsize, raw_size)
+        if vaddr <= rsrc_rva < vaddr + span:
+            rsrc_file_offset = raw_ptr + (rsrc_rva - vaddr)
+            break
+    if rsrc_file_offset is None or rsrc_file_offset + 16 > len(raw):
+        return False
+    num_named, num_id = struct.unpack_from("<HH", raw, rsrc_file_offset + 12)
+    entries_start = rsrc_file_offset + 16 + num_named * 8
+    found_ids: set[int] = set()
+    for idx in range(num_id):
+        entry_off = entries_start + idx * 8
+        if entry_off + 8 > len(raw):
+            break
+        res_id = struct.unpack_from("<I", raw, entry_off)[0]
+        found_ids.add(res_id)
+    return RT_GROUP_ICON in found_ids and RT_ICON in found_ids
+
+
+def _is_full_pe_image(path: Path) -> bool:
+    raw = Path(path).read_bytes()
+    if len(raw) < 0x40 or raw[:2] != b"MZ":
+        return False
+    pe_offset = struct.unpack_from("<I", raw, 0x3C)[0]
+    return pe_offset + 4 <= len(raw) and raw[pe_offset : pe_offset + 4] == b"PE\x00\x00"
+
+
+def validate_ico_file(path: Path) -> None:
+    """Require a valid multi-size PNG ICO file."""
+    if not path.is_file():
+        raise RuntimeError(f"failed to generate Windows application icon: {path}")
+    raw = path.read_bytes()
+    if len(raw) < 22:
+        raise RuntimeError(f"Windows application icon is too small: {path}")
+    reserved, icon_type, count = struct.unpack_from("<HHH", raw, 0)
+    if reserved != 0 or icon_type != 1 or count < 6:
+        raise RuntimeError(
+            f"invalid Windows ICO header in {path} (reserved={reserved}, type={icon_type}, count={count})"
+        )
+
+
 def validate_bundle(app_dir: Path) -> Path:
-    """Validate executable, bundled data schemas, and Qt plugin allowlist."""
+    """Validate executable, bundled data schemas, icon resources, and Qt plugin allowlist."""
     app_dir = Path(app_dir).resolve()
     executable = app_dir / APP_EXE_NAME
     if not executable.is_file():
         raise RuntimeError(f"PyInstaller did not produce {executable}")
+    if _is_full_pe_image(executable) and not pe_has_icon_resource(executable):
+        raise RuntimeError(
+            f"Windows executable is missing embedded icon resources: {executable}"
+        )
     internal = app_dir / "_internal"
     for source, destination in DATA_FILES:
         expected = internal / destination / source.name
@@ -583,7 +665,8 @@ def build_installer(
             env=icon_env,
         )
         ico_path = icon_dir / f"{PRODUCT_SLUG}.ico"
-        effective_ico = ico_path if ico_path.is_file() else None
+        validate_ico_file(ico_path)
+        effective_ico = ico_path
         bridge_exe = build_bridge_x86(staging / "j2534_bridge" / J2534_BRIDGE_EXE_NAME)
         spec_file = staging / f"{PRODUCT_SLUG}.spec"
         spec_file.write_text(
@@ -622,6 +705,10 @@ def build_installer(
         built_installer = installer_dir / f"{output.stem}.exe"
         if not built_installer.is_file():
             raise RuntimeError(f"Inno Setup did not produce {built_installer}")
+        if not pe_has_icon_resource(built_installer):
+            raise RuntimeError(
+                f"Windows installer is missing embedded icon resources: {built_installer}"
+            )
 
         if app_output is not None:
             if app_output.exists():

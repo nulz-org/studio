@@ -35,10 +35,20 @@ class MacosPackageTest(unittest.TestCase):
         libusb.write_bytes(b"stub")
         (resources / "schema.json").write_text("{}\n", encoding="ascii")
         (frameworks / "schema.json").symlink_to("../Resources/schema.json")
+        icns_chunks = bytearray()
+        for tag in package_macos.REQUIRED_ICNS_OSTYPES:
+            payload = b"\x89PNG\r\n\x1a\n"
+            icns_chunks.extend(tag)
+            icns_chunks.extend((8 + len(payload)).to_bytes(4, "big"))
+            icns_chunks.extend(payload)
+        (resources / f"{package_macos.PRODUCT_SLUG}.icns").write_bytes(
+            b"icns" + (8 + len(icns_chunks)).to_bytes(4, "big") + bytes(icns_chunks)
+        )
         with (app / "Contents/Info.plist").open("wb") as destination:
             plistlib.dump({
                 "CFBundleDisplayName": package_macos.APP_NAME,
                 "CFBundleExecutable": package_macos.APP_NAME,
+                "CFBundleIconFile": f"{package_macos.PRODUCT_SLUG}.icns",
                 "CFBundleIdentifier": package_macos.BUNDLE_IDENTIFIER,
                 "CFBundleName": package_macos.APP_NAME,
                 "CFBundleShortVersionString": __version__,
@@ -351,6 +361,40 @@ class MacosPackageTest(unittest.TestCase):
                     f"{destination.stem}.staging{destination.suffix}"
                 ).exists()
             )
+
+    def test_bundle_icon_validation_rejects_missing_stock_and_legacy_icons(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = self.create_app(Path(directory))
+            with (app / "Contents/Info.plist").open("rb") as source:
+                info = plistlib.load(source)
+            package_macos.validate_bundle_icon(app, info)
+
+            # Reject stock PyInstaller icon left in Resources even if Info.plist points elsewhere.
+            stock = app / "Contents/Resources/icon-windowed.icns"
+            stock.write_bytes(b"icns")
+            with self.assertRaisesRegex(RuntimeError, "forbidden stock PyInstaller icon"):
+                package_macos.validate_bundle_icon(app, info)
+            stock.unlink()
+
+            # Reject missing CFBundleIconFile.
+            no_icon_info = {k: v for k, v in info.items() if k != "CFBundleIconFile"}
+            with self.assertRaisesRegex(RuntimeError, "missing CFBundleIconFile"):
+                package_macos.validate_bundle_icon(app, no_icon_info)
+
+            # Reject legacy icp4 chunk in ICNS.
+            bad_icns = bytearray(b"icns")
+            chunks = bytearray()
+            for tag in (*package_macos.REQUIRED_ICNS_OSTYPES, b"icp4"):
+                chunks.extend(tag)
+                chunks.extend((12).to_bytes(4, "big"))
+                chunks.extend(b"1234")
+            bad_icns.extend((8 + len(chunks)).to_bytes(4, "big"))
+            bad_icns.extend(chunks)
+            (app / "Contents/Resources" / f"{package_macos.PRODUCT_SLUG}.icns").write_bytes(
+                bytes(bad_icns)
+            )
+            with self.assertRaisesRegex(RuntimeError, "legacy OSTypes"):
+                package_macos.validate_bundle_icon(app, info)
 
     def test_archive_and_application_outputs_must_differ(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -1,7 +1,7 @@
-# nulz - Contributor and Agent Rules
+# nulz studio - Contributor and Agent Rules
 
 Repository: `nulz-org/studio`
-Product: **`nulz`** (universal multi-ECU telemetry, ROM calibration, fail-closed flashing, log analysis, and AI/MCP desktop workbench).
+Product: **`nulz studio`** (universal multi-ECU telemetry, ROM calibration, fail-closed flashing, log analysis, and AI/MCP desktop workbench).
 
 ---
 

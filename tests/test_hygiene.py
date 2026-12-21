@@ -25,7 +25,7 @@ class HygieneChecksTest(unittest.TestCase):
 
     def test_brand_ownership_single_source_and_reexports(self) -> None:
         self.assertEqual(check_hygiene.check_brand_ownership(), [])
-        self.assertEqual(brand.PRODUCT_NAME, "nulz")
+        self.assertEqual(brand.PRODUCT_NAME, "nulz studio")
         self.assertEqual(brand.PRODUCT_SLUG, "nulz")
         self.assertEqual(brand.GITHUB_REPO, "nulz-org/studio")
         self.assertEqual(brand.BUNDLE_IDENTIFIER, "org.nulz.app")

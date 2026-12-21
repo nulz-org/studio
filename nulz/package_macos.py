@@ -404,6 +404,62 @@ def discover_qt_plugins(app_bundle: Path) -> set[str]:
     return found
 
 
+REQUIRED_ICNS_OSTYPES = (
+    b"ic11",
+    b"ic12",
+    b"ic07",
+    b"ic13",
+    b"ic08",
+    b"ic14",
+    b"ic09",
+    b"ic10",
+)
+FORBIDDEN_ICNS_OSTYPES = (b"icp4", b"icp5", b"icp6")
+FORBIDDEN_STOCK_ICON_NAMES = frozenset({"icon-windowed.icns", "icon-console.icns"})
+
+
+def validate_bundle_icon(app_bundle: Path, info: dict[str, object]) -> None:
+    """Require a valid PNG-native custom .icns icon and reject PyInstaller stock fallback icons."""
+    resources_dir = Path(app_bundle).resolve() / "Contents/Resources"
+    for stock_name in sorted(FORBIDDEN_STOCK_ICON_NAMES):
+        if (resources_dir / stock_name).exists():
+            raise RuntimeError(f"forbidden stock PyInstaller icon present in bundle: {stock_name}")
+
+    icon_name = info.get("CFBundleIconFile")
+    if not isinstance(icon_name, str) or not icon_name.strip():
+        raise RuntimeError("Info.plist is missing CFBundleIconFile")
+    normalized = icon_name.strip()
+    if not normalized.lower().endswith(".icns"):
+        normalized = f"{normalized}.icns"
+    if normalized.lower() in FORBIDDEN_STOCK_ICON_NAMES:
+        raise RuntimeError(f"Info.plist references stock PyInstaller icon: {normalized!r}")
+    icon_file = resources_dir / normalized
+    if not icon_file.is_file():
+        raise RuntimeError(f"missing bundled macOS icon file: {icon_file}")
+    raw = icon_file.read_bytes()
+    if len(raw) < 16 or not raw.startswith(b"icns"):
+        raise RuntimeError(f"invalid ICNS header in bundled icon: {icon_file}")
+    found_tags: set[bytes] = set()
+    offset = 8
+    while offset + 8 <= len(raw):
+        tag = raw[offset : offset + 4]
+        chunk_len = int.from_bytes(raw[offset + 4 : offset + 8], "big")
+        if chunk_len < 8 or offset + chunk_len > len(raw):
+            raise RuntimeError(f"corrupt ICNS chunk in bundled icon: {icon_file}")
+        found_tags.add(tag)
+        offset += chunk_len
+    missing_tags = [tag.decode("ascii") for tag in REQUIRED_ICNS_OSTYPES if tag not in found_tags]
+    if missing_tags:
+        raise RuntimeError(
+            f"bundled ICNS is missing required PNG-native OSTypes: {', '.join(missing_tags)}"
+        )
+    forbidden_tags = [tag.decode("ascii") for tag in FORBIDDEN_ICNS_OSTYPES if tag in found_tags]
+    if forbidden_tags:
+        raise RuntimeError(
+            f"bundled ICNS contains legacy OSTypes: {', '.join(forbidden_tags)}"
+        )
+
+
 def validate_qt_plugins(app_bundle: Path) -> None:
     """Require the bundle to carry the exact allowed Qt plugin set."""
     found = discover_qt_plugins(app_bundle)
@@ -621,6 +677,7 @@ def _validate_app(
             f"application architecture differs: {architecture!r}"
         )
     validate_qt_plugins(app_bundle)
+    validate_bundle_icon(app_bundle, info)
     bundled_libusb = app_bundle / "Contents/Frameworks/libusb_package/libusb-1.0.dylib"
     if not bundled_libusb.is_file():
         raise RuntimeError(f"missing bundled libusb library: {bundled_libusb}")
@@ -664,9 +721,11 @@ def _build_app(build_root, *, run_smoke_test=True, run_native_smoke=False):
         env=icon_env,
     )
     icns_path = icon_dir / f"{PRODUCT_SLUG}.icns"
+    if not icns_path.is_file() or icns_path.stat().st_size == 0:
+        raise RuntimeError(f"failed to generate macOS application icon: {icns_path}")
     spec_file = spec_path / f"{PRODUCT_SLUG}.spec"
     spec_file.write_text(
-        render_spec(icon_path=icns_path if icns_path.is_file() else None),
+        render_spec(icon_path=icns_path),
         encoding="utf-8",
     )
     build_env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": MACOSX_DEPLOYMENT_TARGET}

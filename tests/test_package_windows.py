@@ -83,6 +83,53 @@ class WindowsPackageTest(unittest.TestCase):
         self.assertIn("{{uninstallexe}}", script.replace("{uninstallexe}", "{{uninstallexe}}"))
         self.assertIn("{uninstallexe}", script)
 
+        script_with_icon = package_windows.render_inno_script(
+            Path(r"C:\build\dist\nulz studio"),
+            Path(r"C:\build\out"),
+            package_windows.INSTALLER_BASENAME,
+            icon_path=Path(r"C:\build\icons\nulz.ico"),
+        )
+        self.assertIn(r"SetupIconFile=C:\build\icons\nulz.ico", script_with_icon)
+        self.assertIn(f"UninstallDisplayIcon={{app}}\\{PRODUCT_NAME}.exe", script_with_icon)
+
+    def test_pe_icon_resource_detection_and_ico_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Minimal PE32+ image with a .rsrc section containing RT_ICON (3) and RT_GROUP_ICON (14).
+            def _make_pe(resource_ids: tuple[int, ...]) -> bytes:
+                buf = bytearray(0x400)
+                buf[0:2] = b"MZ"
+                struct.pack_into("<I", buf, 0x3C, 0x80)
+                buf[0x80:0x84] = b"PE\x00\x00"
+                struct.pack_into("<H", buf, 0x84, 0x8664)  # AMD64
+                struct.pack_into("<H", buf, 0x86, 1)  # NumberOfSections
+                struct.pack_into("<H", buf, 0x94, 0xF0)  # SizeOfOptionalHeader
+                opt = 0x98
+                struct.pack_into("<H", buf, opt, 0x20B)  # PE32+
+                # DataDirectory[2] (Resource Table) at opt + 112 + 16
+                struct.pack_into("<II", buf, opt + 128, 0x2000, 0x100)
+                sec = opt + 0xF0
+                buf[sec : sec + 5] = b".rsrc"
+                struct.pack_into("<IIII", buf, sec + 8, 0x100, 0x2000, 0x100, 0x200)
+                rsrc = 0x200
+                struct.pack_into("<HH", buf, rsrc + 12, 0, len(resource_ids))
+                for idx, res_id in enumerate(resource_ids):
+                    struct.pack_into("<II", buf, rsrc + 16 + idx * 8, res_id, 0x80000000)
+                return bytes(buf)
+
+            with_icon = root / "with_icon.exe"
+            with_icon.write_bytes(_make_pe((3, 14)))
+            self.assertTrue(package_windows.pe_has_icon_resource(with_icon))
+
+            without_icon = root / "without_icon.exe"
+            without_icon.write_bytes(_make_pe((16,)))
+            self.assertFalse(package_windows.pe_has_icon_resource(without_icon))
+
+            bad_ico = root / "bad.ico"
+            bad_ico.write_bytes(b"\x00\x00\x01\x00\x01\x00" + b"\x00" * 16)
+            with self.assertRaisesRegex(RuntimeError, "invalid Windows ICO header"):
+                package_windows.validate_ico_file(bad_ico)
+
     def test_install_commands_enforce_hashes_and_no_deps(self):
         commands = package_windows.install_commands(
             Path("env/Scripts/python.exe"),

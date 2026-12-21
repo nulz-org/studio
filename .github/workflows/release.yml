@@ -32,6 +32,7 @@ jobs:
       sha: ${{ steps.meta.outputs.sha }}
       version: ${{ steps.meta.outputs.version }}
       slug: ${{ steps.meta.outputs.slug }}
+      product_name: ${{ steps.meta.outputs.product_name }}
       tag: ${{ steps.meta.outputs.tag }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
@@ -52,6 +53,7 @@ jobs:
         run: |
           version=$(uv run --no-project python -c 'from nulz import __version__; print(__version__)')
           slug=$(uv run --no-project python -c 'from nulz import PRODUCT_SLUG; print(PRODUCT_SLUG)')
+          product_name=$(uv run --no-project python -c 'from nulz import PRODUCT_NAME; print(PRODUCT_NAME)')
           expected_tag="v${version}"
 
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
@@ -78,6 +80,7 @@ jobs:
           echo "sha=${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
           echo "slug=${slug}" >> "${GITHUB_OUTPUT}"
+          echo "product_name=${product_name}" >> "${GITHUB_OUTPUT}"
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
           echo "prerelease=${prerelease}" >> "${GITHUB_OUTPUT}"
 
@@ -108,7 +111,7 @@ jobs:
       - name: Install, smoke-test installed executable, and uninstall
         run: |
           installer="tmp/${{ needs.preflight.outputs.slug }}-v${{ needs.preflight.outputs.version }}-windows-x64-setup.exe"
-          app_exe="nulz.exe"
+          app_exe="${{ needs.preflight.outputs.product_name }}.exe"
           install_dir="${RUNNER_TEMP}/nulz-install"
           install_win=$(cygpath -w "${install_dir}")
           MSYS_NO_PATHCONV=1 "${installer}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER "/DIR=${install_win}"
@@ -182,6 +185,7 @@ jobs:
     env:
       SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
       VERSION: ${{ needs.preflight.outputs.version }}
+      PRODUCT_NAME: ${{ needs.preflight.outputs.product_name }}
       TAG: ${{ needs.preflight.outputs.tag }}
       PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
     steps:
@@ -234,7 +238,7 @@ jobs:
           assets=(tmp/release/*.exe tmp/release/*.zip tmp/release/SHA256SUMS.txt)
           if [[ "${draft}" != "true" ]]; then
             gh release create "${TAG}" --draft --target "${SOURCE_SHA}" \
-              --title "nulz ${TAG}" "${prerelease_flag[@]}" \
+              --title "${PRODUCT_NAME} ${TAG}" "${prerelease_flag[@]}" \
               --notes-file tmp/release-notes.md
           fi
           gh release upload "${TAG}" "${assets[@]}" --clobber

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import importlib
 import os
 import signal
@@ -10,7 +11,7 @@ import sys
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication
 
-from nulz import PRODUCT_NAME, __version__
+from nulz import BUNDLE_IDENTIFIER, PRODUCT_NAME, __version__
 from nulz import cli as dashboard_cli
 from nulz import logfile as dashboard_log
 from nulz.qt_ui.agent import install_agent_plugin
@@ -46,8 +47,21 @@ def _install_close_signals(app: QApplication, window: DashboardMainWindow) -> QT
     return poll
 
 
+def _set_windows_app_user_model_id() -> None:
+    """Bind the Windows taskbar identity so Windows never falls back to the stock Python icon."""
+    if sys.platform != "win32":
+        return
+    try:
+        shell32 = getattr(getattr(ctypes, "windll", None), "shell32", None)
+        if shell32 is not None:
+            shell32.SetCurrentProcessExplicitAppUserModelID(BUNDLE_IDENTIFIER)
+    except Exception:
+        pass
+
+
 def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
     """Start the PySide6 workbench window for ``plan`` and return its exit code."""
+    _set_windows_app_user_model_id()
     app = QApplication.instance()
     owns_app = app is None
     if app is None:
@@ -59,6 +73,7 @@ def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
             pass
         app = QApplication([sys.argv[0]])
     app.setApplicationName(PRODUCT_NAME)
+    app.setApplicationDisplayName(PRODUCT_NAME)
     app.setApplicationVersion(__version__)
     try:
         app.setWindowIcon(render_app_icon())

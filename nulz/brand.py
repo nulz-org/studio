@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-PRODUCT_NAME = "nulz"
+PRODUCT_NAME = "nulz studio"
 PRODUCT_SHORT_NAME = "nulz"
 PRODUCT_SLUG = "nulz"
 GITHUB_REPO = "nulz-org/studio"

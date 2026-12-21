@@ -14,91 +14,107 @@ from PySide6.QtSvg import QSvgRenderer
 from nulz import PRODUCT_SLUG
 
 APP_ICON_SVG = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">'
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">'
     "<defs>"
-    '<linearGradient id="shellBg" x1="0" y1="0" x2="0" y2="1">'
-    '<stop offset="0%" stop-color="#222a36"/>'
-    '<stop offset="48%" stop-color="#121720"/>'
-    '<stop offset="100%" stop-color="#090c11"/>'
+    '<linearGradient id="bg" x1="0%" y1="0%" x2="22%" y2="100%">'
+    '<stop offset="0%" stop-color="#272727"/>'
+    '<stop offset="39%" stop-color="#101010"/>'
+    '<stop offset="74%" stop-color="#050505"/>'
+    '<stop offset="100%" stop-color="#030303"/>'
     "</linearGradient>"
-    '<linearGradient id="bezelGrad" x1="0" y1="0" x2="0" y2="1">'
-    '<stop offset="0%" stop-color="#52627a" stop-opacity="0.85"/>'
-    '<stop offset="50%" stop-color="#273244" stop-opacity="0.65"/>'
-    '<stop offset="100%" stop-color="#111722" stop-opacity="0.9"/>'
+    '<linearGradient id="rim" x1="50%" y1="0%" x2="50%" y2="100%">'
+    '<stop offset="0%" stop-color="#8A8A8A" stop-opacity="0.72"/>'
+    '<stop offset="30%" stop-color="#3A3A3A" stop-opacity="0.45"/>'
+    '<stop offset="75%" stop-color="#222222" stop-opacity="0.55"/>'
+    '<stop offset="100%" stop-color="#585858" stop-opacity="0.62"/>'
     "</linearGradient>"
-    '<radialGradient id="dialFace" cx="50%" cy="42%" r="58%">'
-    '<stop offset="0%" stop-color="#17202d"/>'
-    '<stop offset="72%" stop-color="#0d121a"/>'
-    '<stop offset="100%" stop-color="#070a0f"/>'
-    "</radialGradient>"
-    '<linearGradient id="tachArc" x1="0" y1="1" x2="1" y2="0">'
-    '<stop offset="0%" stop-color="#0284c7"/>'
-    '<stop offset="55%" stop-color="#38bdf8"/>'
-    '<stop offset="100%" stop-color="#7dd3fc"/>'
-    "</linearGradient>"
-    '<linearGradient id="redArc" x1="0" y1="0" x2="0" y2="1">'
-    '<stop offset="0%" stop-color="#fb923c"/>'
-    '<stop offset="100%" stop-color="#ef4444"/>'
-    "</linearGradient>"
-    '<linearGradient id="hubCap" x1="0" y1="0" x2="0" y2="1">'
-    '<stop offset="0%" stop-color="#f1f5f9"/>'
-    '<stop offset="100%" stop-color="#94a3b8"/>'
-    "</linearGradient>"
-    '<linearGradient id="needleGrad" x1="0" y1="1" x2="1" y2="0">'
-    '<stop offset="0%" stop-color="#cbd5e1"/>'
-    '<stop offset="100%" stop-color="#ffffff"/>'
+    '<linearGradient id="innerRim" x1="50%" y1="0%" x2="50%" y2="100%">'
+    '<stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>'
+    '<stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.02"/>'
+    '<stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.08"/>'
     "</linearGradient>"
     "</defs>"
     # Apple HIG macOS squircle shell (824x824 inset inside 1024x1024)
-    '<rect x="100" y="100" width="824" height="824" rx="186" fill="url(#shellBg)" '
-    'stroke="url(#bezelGrad)" stroke-width="14"/>'
-    # Recessed precision instrument dial
-    '<circle cx="512" cy="516" r="322" fill="url(#dialFace)" stroke="#233044" stroke-width="10"/>'
-    '<circle cx="512" cy="516" r="306" fill="none" stroke="#0c1018" stroke-width="8"/>'
-    # Full 270-degree dark recessed tachometer track
-    '<path d="M 336.6 691.4 A 248 248 0 1 1 687.4 691.4" fill="none" '
-    'stroke="#1b2534" stroke-width="46" stroke-linecap="round"/>'
-    # Luminous cyan-to-sky active sweep (135 deg -> 344 deg)
-    '<path d="M 336.6 691.4 A 248 248 0 1 1 750.4 447.6" fill="none" '
-    'stroke="url(#tachArc)" stroke-width="44" stroke-linecap="round"/>'
-    # Redline zone (364 deg -> 405 deg) with crisp break
-    '<path d="M 759.4 533.3 A 248 248 0 0 1 687.4 691.4" fill="none" '
-    'stroke="url(#redArc)" stroke-width="44" stroke-linecap="round"/>'
-    # Precision radial tick marks inside dial
-    '<g stroke="#64748b" stroke-width="10" stroke-linecap="round">'
-    '<line x1="376.2" y1="651.8" x2="393.2" y2="634.8"/>'
-    '<line x1="323.7" y1="553.5" x2="347.2" y2="548.8"/>'
-    '<line x1="334.6" y1="442.5" x2="356.8" y2="451.7"/>'
-    '<line x1="405.3" y1="356.4" x2="418.7" y2="376.3"/>'
-    '<line x1="512.0" y1="324.0" x2="512.0" y2="348.0"/>'
-    '<line x1="618.7" y1="356.4" x2="605.3" y2="376.3"/>'
-    '<line x1="689.4" y1="442.5" x2="667.2" y2="451.7"/>'
+    '<rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)" '
+    'stroke="url(#rim)" stroke-width="10"/>'
+    '<rect x="109" y="109" width="806" height="806" rx="177" fill="none" '
+    'stroke="url(#innerRim)" stroke-width="4"/>'
+    # nulz studio wave hedgehog mark centered inside squircle
+    '<g transform="translate(237.68 379.18) scale(1.894)">'
+    '<path fill="#FCFCFC" fill-rule="evenodd" d="'
+    "M3.62 135.23C0.58 133.8 -0 133.03 0 130.44C0.01 128.17 0.01 128.17 3.33 124.75"
+    "C10.14 117.73 15.23 109.43 23.27 92.17C24.73 89.05 27.33 83.58 29.07 80.00"
+    "C30.8 76.42 32.49 72.9 32.83 72.17C41.98 51.94 48.82 42.42 58.22 36.80"
+    "C68.72 30.53 84.8 29.97 97.08 35.44C99.22 36.4 99.33 36.66 98.23 38.14"
+    "C95.02 42.41 91.5 48.78 85.22 61.67C66.9 99.27 65.95 101.1 60.7 108.95"
+    "C50.7 123.91 41.62 130.86 25.81 135.69C23.46 136.4 5.31 136.03 3.62 135.23Z"
+    "M56.17 135.67C55.8 135.51 55.11 135.37 54.62 135.36C52.82 135.31 52.85 134.54 54.73 132.79"
+    "C55.68 131.9 57.43 130.27 58.61 129.17C67.34 121.03 74.93 110.27 83.18 94.35"
+    "C87.25 86.49 100 61.34 105.16 51.00C106.67 47.98 108.7 44.07 109.67 42.33"
+    "C110.64 40.59 111.76 38.57 112.16 37.83C124.54 15.06 134.03 4.76 145.67 1.48"
+    "C147.41 0.99 148.98 0.45 149.15 0.29C149.57 -0.1 163.44 -0.09 163.85 0.30"
+    "C164.02 0.47 165.37 0.93 166.83 1.34C172.73 2.97 178.18 5.9 183.34 10.19"
+    "C187.9 13.99 188.59 15.22 186.58 16.01C168.84 22.99 160.21 33.68 141.1 72.33"
+    "C126.1 102.7 121.99 109.76 114.38 118.30C111.87 121.12 105.94 126.16 102.5 128.40"
+    "C96.97 132 93.01 133.59 84.58 135.62C82.69 136.07 57.21 136.12 56.17 135.67Z"
+    "M118.33 135.67C117.88 135.52 116.95 135.38 116.27 135.37C114.12 135.31 114.42 134.74 118.79 130.60"
+    "C127.09 122.73 131.61 116.52 140.64 100.54C143.36 95.73 145.19 92.21 151.85 79.00"
+    "C154.4 73.96 157.06 68.78 157.77 67.50C158.49 66.22 159.68 64.04 160.43 62.67"
+    "C174.9 35.96 186.2 26.4 203.5 26.21C217.2 26.07 230.1 33.44 237.97 45.92"
+    "C239.41 48.21 239.22 48.66 236.76 48.68C224.06 48.75 213.12 55.48 204.53 68.50"
+    "C201.03 73.81 200.31 75.12 191.91 91.33C186.16 102.44 182.57 108.73 180.03 112.17"
+    "C175.97 117.67 174.78 119.1 172.28 121.56C164.65 129.04 156.8 133.38 147.25 135.41"
+    "C145.18 135.85 119.6 136.08 118.33 135.67Z"
+    "M178 135.70C175.57 135.43 175.63 135.28 179.49 131.65C184.36 127.05 187.8 123.09 190.89 118.50"
+    "C192.95 115.44 198.41 105.83 199.98 102.50C209.73 81.84 212.89 76.12 217.75 70.36"
+    "C224.15 62.75 233.89 59.17 242.35 61.29C248.37 62.81 251.42 64.96 261.85 75.05"
+    "C272.61 85.46 279.84 89.75 288.78 91.02C294.32 91.8 296.34 93.17 297.47 96.89"
+    "C298.88 101.56 296.33 105.25 286.27 113.09C274.91 121.93 258.42 130.19 247.67 132.44"
+    "C247.21 132.54 246.23 132.77 245.5 132.95C241.13 134.03 235.58 135.03 231.83 135.42"
+    "C228.48 135.77 180.87 136.02 178 135.70Z"
+    "M253.86 100.17C258.46 97.47 259.45 90.83 255.8 87.22C250 81.48 240.48 86.25 241.45 94.40"
+    'C242.11 99.99 248.83 103.11 253.86 100.17Z"/>'
     "</g>"
-    '<g stroke="#f87171" stroke-width="10" stroke-linecap="round">'
-    '<line x1="700.3" y1="553.5" x2="676.8" y2="548.8"/>'
-    '<line x1="647.8" y1="651.8" x2="630.8" y2="634.8"/>'
-    "</g>"
-    # Tapered motorsport needle pointing toward high RPM (324 deg)
-    '<polygon points="706,375 524,533 458,555 500,499" fill="url(#needleGrad)"/>'
-    # Precision machined center hub + cyan jewel
-    '<circle cx="512" cy="516" r="44" fill="#1e293b" stroke="#475569" stroke-width="8"/>'
-    '<circle cx="512" cy="516" r="28" fill="url(#hubCap)"/>'
-    '<circle cx="512" cy="516" r="12" fill="#38bdf8"/>'
-    # Neutral geometric lower accent arc
-    '<path d="M 444 714 A 196 196 0 0 0 580 714" fill="none" stroke="#475569" '
-    'stroke-width="16" stroke-linecap="round"/>'
-    '<circle cx="512" cy="722" r="14" fill="#38bdf8"/>'
     "</svg>"
 )
 
 TRAY_ICON_SVG = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
-    'fill="none" stroke="#000000" stroke-width="2.1" '
-    'stroke-linecap="round" stroke-linejoin="round">'
-    '<path d="M 4.6 17.4 A 9.2 9.2 0 1 1 19.4 17.4"/>'
-    '<path d="M 12 13 L 17.2 8.2"/>'
-    '<circle cx="12" cy="13" r="1.8" fill="#000000" stroke="none"/>'
-    '<path d="M 7.5 19.5 L 16.5 19.5" stroke-width="1.8"/>'
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+    '<g transform="translate(2.0 7.43) scale(0.06692)">'
+    '<path fill="#000000" fill-rule="evenodd" d="'
+    "M3.62 135.23C0.58 133.8 -0 133.03 0 130.44C0.01 128.17 0.01 128.17 3.33 124.75"
+    "C10.14 117.73 15.23 109.43 23.27 92.17C24.73 89.05 27.33 83.58 29.07 80.00"
+    "C30.8 76.42 32.49 72.9 32.83 72.17C41.98 51.94 48.82 42.42 58.22 36.80"
+    "C68.72 30.53 84.8 29.97 97.08 35.44C99.22 36.4 99.33 36.66 98.23 38.14"
+    "C95.02 42.41 91.5 48.78 85.22 61.67C66.9 99.27 65.95 101.1 60.7 108.95"
+    "C50.7 123.91 41.62 130.86 25.81 135.69C23.46 136.4 5.31 136.03 3.62 135.23Z"
+    "M56.17 135.67C55.8 135.51 55.11 135.37 54.62 135.36C52.82 135.31 52.85 134.54 54.73 132.79"
+    "C55.68 131.9 57.43 130.27 58.61 129.17C67.34 121.03 74.93 110.27 83.18 94.35"
+    "C87.25 86.49 100 61.34 105.16 51.00C106.67 47.98 108.7 44.07 109.67 42.33"
+    "C110.64 40.59 111.76 38.57 112.16 37.83C124.54 15.06 134.03 4.76 145.67 1.48"
+    "C147.41 0.99 148.98 0.45 149.15 0.29C149.57 -0.1 163.44 -0.09 163.85 0.30"
+    "C164.02 0.47 165.37 0.93 166.83 1.34C172.73 2.97 178.18 5.9 183.34 10.19"
+    "C187.9 13.99 188.59 15.22 186.58 16.01C168.84 22.99 160.21 33.68 141.1 72.33"
+    "C126.1 102.7 121.99 109.76 114.38 118.30C111.87 121.12 105.94 126.16 102.5 128.40"
+    "C96.97 132 93.01 133.59 84.58 135.62C82.69 136.07 57.21 136.12 56.17 135.67Z"
+    "M118.33 135.67C117.88 135.52 116.95 135.38 116.27 135.37C114.12 135.31 114.42 134.74 118.79 130.60"
+    "C127.09 122.73 131.61 116.52 140.64 100.54C143.36 95.73 145.19 92.21 151.85 79.00"
+    "C154.4 73.96 157.06 68.78 157.77 67.50C158.49 66.22 159.68 64.04 160.43 62.67"
+    "C174.9 35.96 186.2 26.4 203.5 26.21C217.2 26.07 230.1 33.44 237.97 45.92"
+    "C239.41 48.21 239.22 48.66 236.76 48.68C224.06 48.75 213.12 55.48 204.53 68.50"
+    "C201.03 73.81 200.31 75.12 191.91 91.33C186.16 102.44 182.57 108.73 180.03 112.17"
+    "C175.97 117.67 174.78 119.1 172.28 121.56C164.65 129.04 156.8 133.38 147.25 135.41"
+    "C145.18 135.85 119.6 136.08 118.33 135.67Z"
+    "M178 135.70C175.57 135.43 175.63 135.28 179.49 131.65C184.36 127.05 187.8 123.09 190.89 118.50"
+    "C192.95 115.44 198.41 105.83 199.98 102.50C209.73 81.84 212.89 76.12 217.75 70.36"
+    "C224.15 62.75 233.89 59.17 242.35 61.29C248.37 62.81 251.42 64.96 261.85 75.05"
+    "C272.61 85.46 279.84 89.75 288.78 91.02C294.32 91.8 296.34 93.17 297.47 96.89"
+    "C298.88 101.56 296.33 105.25 286.27 113.09C274.91 121.93 258.42 130.19 247.67 132.44"
+    "C247.21 132.54 246.23 132.77 245.5 132.95C241.13 134.03 235.58 135.03 231.83 135.42"
+    "C228.48 135.77 180.87 136.02 178 135.70Z"
+    "M253.86 100.17C258.46 97.47 259.45 90.83 255.8 87.22C250 81.48 240.48 86.25 241.45 94.40"
+    'C242.11 99.99 248.83 103.11 253.86 100.17Z"/>'
+    "</g>"
     "</svg>"
 )
 
@@ -317,7 +333,10 @@ def export_app_icon_files(dest_dir: Path, *, basename: str = PRODUCT_SLUG) -> tu
     """Render and write ``<basename>.icns`` and ``<basename>.ico`` into ``dest_dir``."""
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    pngs = {sz: render_app_icon_png(sz) for sz in (16, 32, 48, 64, 128, 256, 512, 1024)}
+    pngs = {
+        sz: render_app_icon_png(sz)
+        for sz in (16, 20, 24, 32, 40, 48, 64, 96, 128, 256, 512, 1024)
+    }
     icns_path = dest_dir / f"{basename}.icns"
     ico_path = dest_dir / f"{basename}.ico"
     icns_path.write_bytes(build_icns_bytes(pngs))
