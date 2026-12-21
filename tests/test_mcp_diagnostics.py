@@ -9,6 +9,7 @@ from nulz.controller import DashboardController
 from nulz.diagnostics import (
     BUILTIN_OBD2_TARGET,
     DiagnosticTargetSpec,
+    DiagnosticsProvider,
     FreezeFrameField,
     FreezeFrameSnapshot,
     format_diagnostic_error,
@@ -25,9 +26,13 @@ from nulz.protocols.base import (
     DtcEntry,
     NegativeResponseError,
     ProtocolCapabilities,
+    ProtocolError,
     ProtocolSession,
+    decode_j2012_dtc,
+    encode_j2012_dtc,
 )
 from nulz.protocols.obd2 import Obd2Session
+from nulz.protocols.uds import UdsSession
 from nulz.transport.base import TransportCapabilities, TransportConfig, TransportConnection
 from nulz.transport.isotp import IsoTpTimeoutError
 
@@ -107,16 +112,6 @@ class _MockDiagSession(ProtocolSession):
         self._entries.clear()
         return True
 
-    def read_dtc_freeze_frame(self, *, dtc_entry=None, frame_number: int = 0, timeout_s: float = 1.0):
-        del dtc_entry, frame_number, timeout_s
-        if self._ff_snap is not None:
-            return self._ff_snap
-        return FreezeFrameSnapshot(
-            protocol_id=self.protocol_id,
-            dtc_code="P0300",
-            fields=(FreezeFrameField("Engine Speed", 1250.0, "RPM"),),
-        )
-
 
 class _MockObd2Session(Obd2Session):
     def __init__(self, connection: TransportConnection, *, entries: list[DtcEntry], cleared_log: list[str]) -> None:
@@ -152,8 +147,48 @@ class _MockObd2Session(Obd2Session):
         return "P0300", {"Engine Speed": (1250.0, "RPM")}
 
 
+class _MockUdsFreezeSession(UdsSession):
+    def __init__(self, connection: TransportConnection) -> None:
+        super().__init__(connection)
+        self.ff_calls: list[tuple[int, int, bool]] = []
+
+    def open(self) -> None:
+        self._open = True
+
+    def close(self) -> None:
+        self._open = False
+
+    def read_dtc_freeze_frame(
+        self,
+        dtc_raw: int,
+        *,
+        record_number: int = 0xFF,
+        is_16bit_dtc: bool = False,
+        timeout_s: float = 1.0,
+    ) -> bytes:
+        del timeout_s
+        self.ff_calls.append((int(dtc_raw), int(record_number), bool(is_16bit_dtc)))
+        return b"\x01\x02\x03"
+
+
+class _AliveWorkerStub:
+    name = "can-live-worker"
+
+    def is_alive(self) -> bool:
+        return True
+
+
 class DiagnosticFormattingAndMcpTest(unittest.TestCase):
-    def test_format_diagnostic_error_and_target_tooltip(self):
+    def test_encode_j2012_dtc_and_wrapped_error_formatting(self):
+        self.assertEqual(encode_j2012_dtc("P0300"), (0x0300, True))
+        self.assertEqual(decode_j2012_dtc(0x0300), "P0300")
+        self.assertEqual(encode_j2012_dtc("P0300-12"), (0x030012, False))
+        self.assertEqual(encode_j2012_dtc("U0100"), (0xC100, True))
+        self.assertEqual(decode_j2012_dtc(0xC100), "U0100")
+        self.assertIsNone(encode_j2012_dtc("P0000"))
+        self.assertIsNone(encode_j2012_dtc("INVALID"))
+        self.assertIsNone(encode_j2012_dtc("P4300"))
+
         msg, tech = format_diagnostic_error(
             NegativeResponseError(0x14, 0x22),
             action="Clear DTCs",
@@ -165,12 +200,21 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
         self.assertIn("0x14", tech)
         self.assertIn("0x22", tech)
 
-        msg_to, _ = format_diagnostic_error(
-            IsoTpTimeoutError("timeout"),
-            action="Read DTCs",
-            target_name="Engine Module",
-        )
-        self.assertIn("no response", msg_to)
+        # Wrapped ProtocolError -> IsoTpTimeoutError (as raised by IsoTpRequestClient.request)
+        try:
+            try:
+                raise IsoTpTimeoutError("ISO-TP hardware response timeout after 1.000s on 0x7E8")
+            except IsoTpTimeoutError as inner:
+                raise ProtocolError(str(inner)) from inner
+        except ProtocolError as wrapped:
+            msg_to, tech_to = format_diagnostic_error(
+                wrapped,
+                action="Read DTCs",
+                target_name="Engine Module",
+            )
+            self.assertIn("no response from module", msg_to)
+            self.assertNotIn("0x7E8", msg_to)
+            self.assertIn("0x7E8", tech_to)
 
         tip = format_target_tooltip(BUILTIN_OBD2_TARGET)
         self.assertIn("0x7E0/0x7E8", tip)
@@ -286,16 +330,18 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
         assert resp is not None
         return resp
 
-    def test_mcp_diagnostics_list_read_scan_freeze_and_confirmed_clear(self):
+    def test_mcp_diagnostics_gating_read_scan_freeze_and_confirmed_clear(self):
         seen_requests: list[CanTxConfirmationRequest] = []
 
-        def _approve_once(req: CanTxConfirmationRequest) -> CanTxApprovalDecision:
+        def _approve_session_or_once(req: CanTxConfirmationRequest) -> CanTxApprovalDecision:
             seen_requests.append(req)
-            return CanTxApprovalDecision("approve_once", "Operator approved")
+            if req.allow_session_grant:
+                return CanTxApprovalDecision("approve_session_ids", "Session grant for diagnostic reads")
+            return CanTxApprovalDecision("approve_once", "Operator approved once")
 
-        server, bridge, ctrl, cleared = self._build_server(confirmer=_approve_once)
+        server, bridge, ctrl, cleared = self._build_server(confirmer=_approve_session_or_once)
 
-        # 1) list_diagnostic_targets
+        # 1) list_diagnostic_targets is pure read_only; active bus TX tools are blocked in read_only mode.
         r_list = self._call(server, "list_diagnostic_targets", read_only=True)
         data_list = json.loads(r_list["result"]["content"][0]["text"])
         tids = [t["target_id"] for t in data_list["targets"]]
@@ -303,34 +349,90 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
         self.assertIn("mock.ecm", tids)
         self.assertIn("mock.abs", tids)
 
-        # 2) read_dtcs (single module with plugin description lookup)
-        r_one = self._call(server, "read_dtcs", {"target_id": "mock.ecm"}, read_only=True)
+        r_read_ro = self._call(server, "read_dtcs", {"target_id": "mock.ecm"}, read_only=True)
+        self.assertTrue(r_read_ro["result"]["isError"])
+        r_ff_ro = self._call(server, "read_freeze_frame", {"target_id": "core.obd2.standard"}, read_only=True)
+        self.assertTrue(r_ff_ro["result"]["isError"])
+
+        # 2) read_dtcs (single module) prompts once with session grant enabled, then reuses grant for 0x7E0.
+        r_one = self._call(server, "read_dtcs", {"target_id": "mock.ecm"}, read_only=False)
         data_one = json.loads(r_one["result"]["content"][0]["text"])
+        self.assertTrue(data_one["approved"])
         self.assertEqual(data_one["count"], 1)
         self.assertEqual(data_one["dtcs"][0]["code"], "P1089")
         self.assertEqual(
             data_one["dtcs"][0]["description"],
             "Valve Lift Position Sensor Circuit Bank 1",
         )
+        self.assertEqual(len(seen_requests), 1)
+        self.assertTrue(seen_requests[0].allow_session_grant)
+        self.assertEqual(seen_requests[0].tx_ids, (0x7E0,))
 
-        # 3) read_dtcs (scan_all=true skips duplicate OBD-II 0x7E0 when native ECM exists)
-        r_all = self._call(server, "read_dtcs", {"scan_all": True}, read_only=True)
+        # Second read on same 0x7E0 target reuses session TX ID grant without re-prompting.
+        r_one_again = self._call(server, "read_dtcs", {"target_id": "mock.ecm"}, read_only=False)
+        self.assertEqual(json.loads(r_one_again["result"]["content"][0]["text"])["count"], 1)
+        self.assertEqual(len(seen_requests), 1)
+
+        # scan_all + target_id together is rejected cleanly.
+        r_both = self._call(
+            server, "read_dtcs", {"scan_all": True, "target_id": "mock.ecm"}, read_only=False
+        )
+        self.assertTrue(r_both["result"]["isError"])
+
+        # 3) read_dtcs (scan_all=true) prompts because 0x740 is not yet granted, skips duplicate OBD-II 0x7E0.
+        r_all = self._call(server, "read_dtcs", {"scan_all": True}, read_only=False)
         data_all = json.loads(r_all["result"]["content"][0]["text"])
+        self.assertTrue(data_all["approved"])
         self.assertEqual(data_all["modules_scanned"], ["mock.ecm", "mock.abs"])
         self.assertEqual(data_all["modules_responded"], ["mock.ecm"])
         self.assertEqual(data_all["no_response"], ["mock.abs"])
         self.assertEqual(data_all["count"], 1)
+        self.assertEqual(len(seen_requests), 2)
 
-        # 4) read_freeze_frame on OBD-II succeeds; on mock.ecm (unsupported) fails cleanly
-        r_ff = self._call(server, "read_freeze_frame", {"target_id": "core.obd2.standard"}, read_only=True)
+        # 4) read_freeze_frame on OBD-II reuses 0x7E0 session grant; unsupported target fails preflight.
+        r_ff = self._call(server, "read_freeze_frame", {"target_id": "core.obd2.standard"}, read_only=False)
         data_ff = json.loads(r_ff["result"]["content"][0]["text"])
+        self.assertTrue(data_ff["approved"])
         self.assertEqual(data_ff["dtc_code"], "P0300")
         self.assertEqual(data_ff["fields"][0]["value"], 1250.0)
+        self.assertEqual(len(seen_requests), 2)
 
-        r_ff_bad = self._call(server, "read_freeze_frame", {"target_id": "mock.ecm"}, read_only=True)
+        r_ff_bad = self._call(server, "read_freeze_frame", {"target_id": "mock.ecm"}, read_only=False)
         self.assertTrue(r_ff_bad["result"]["isError"])
 
-        # 5) clear_dtcs is blocked in read_only mode, requires operator confirmation, and never auto-grants
+        # Invalid dtc_code is rejected before any bus TX.
+        r_ff_bad_dtc = self._call(
+            server,
+            "read_freeze_frame",
+            {"target_id": "core.obd2.standard", "dtc_code": "BOGUS"},
+            read_only=False,
+        )
+        self.assertTrue(r_ff_bad_dtc["result"]["isError"])
+
+        # UDS active session receives properly encoded J2012 raw_code (not 0).
+        uds_conn = _DummyConn(
+            TransportConfig(provider_id="mock-can", interface="can", channel="can0", listen_only=False)
+        )
+        uds_conn.open()
+        uds_sess = _MockUdsFreezeSession(uds_conn)
+        uds_sess.open()
+        ctrl._protocol_sessions["uds_live"] = (uds_sess, None)
+        try:
+            r_uds_ff = self._call(
+                server,
+                "read_freeze_frame",
+                {"target_id": "uds_live", "dtc_code": "P0300", "frame_number": 2},
+                read_only=False,
+            )
+            data_uds_ff = json.loads(r_uds_ff["result"]["content"][0]["text"])
+            self.assertTrue(data_uds_ff["approved"])
+            self.assertEqual(uds_sess.ff_calls, [(0x0300, 2, True)])
+        finally:
+            ctrl._protocol_sessions.pop("uds_live", None)
+            uds_sess.close()
+            uds_conn.close()
+
+        # 5) clear_dtcs is blocked in read_only mode, ALWAYS prompts even after 0x7E0 read grant, and never auto-grants.
         r_ro = self._call(
             server,
             "clear_dtcs",
@@ -340,6 +442,7 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
         self.assertTrue(r_ro["result"]["isError"])
         self.assertEqual(cleared, [])
 
+        pre_clear_prompts = len(seen_requests)
         r_clr = self._call(
             server,
             "clear_dtcs",
@@ -350,11 +453,17 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
         self.assertTrue(data_clr["approved"])
         self.assertTrue(data_clr["cleared"])
         self.assertEqual(cleared, ["ecm"])
-        self.assertEqual(len(seen_requests), 1)
-        self.assertFalse(seen_requests[0].allow_session_grant)
+        self.assertEqual(len(seen_requests), pre_clear_prompts + 1)
+        self.assertFalse(seen_requests[-1].allow_session_grant)
 
-        # 6) Fail-closed when no confirmer is attached
+        # 6) Fail-closed when no confirmer is attached (both read_dtcs on new grant and clear_dtcs).
+        bridge.can_tx_gate().revoke_session_grants()
         bridge.set_can_tx_confirmer(None)
+        r_read_deny = self._call(server, "read_dtcs", {"target_id": "mock.ecm"}, read_only=False)
+        data_read_deny = json.loads(r_read_deny["result"]["content"][0]["text"])
+        self.assertFalse(data_read_deny["approved"])
+        self.assertEqual(data_read_deny["dtcs"], [])
+
         r_deny = self._call(
             server,
             "clear_dtcs",
@@ -368,15 +477,33 @@ class DiagnosticFormattingAndMcpTest(unittest.TestCase):
 
         # 7) Blocked while flashing is active
         bridge.set_flashing_active(True)
-        r_flash = self._call(server, "read_dtcs", {"target_id": "mock.ecm"}, read_only=True)
+        r_flash = self._call(server, "read_dtcs", {"target_id": "mock.ecm"}, read_only=False)
         self.assertTrue(r_flash["result"]["isError"])
         bridge.set_flashing_active(False)
 
-        # 8) Blocked while live CAN stream is active
-        ctrl.source_mode = "pcan"
-        ctrl.source_state = "LIVE"
-        r_busy = self._call(server, "read_dtcs", {"target_id": "mock.ecm"}, read_only=True)
-        self.assertTrue(r_busy["result"]["isError"])
+        # 8) Blocked while real live CAN worker is active (and clear_dtcs fails preflight BEFORE prompting!)
+        bridge.set_can_tx_confirmer(_approve_session_or_once)
+        prompts_before_busy = len(seen_requests)
+        ctrl.worker = _AliveWorkerStub()
+        ctrl.player = None
+        ctrl.demo_source = False
+        try:
+            r_busy_list = self._call(server, "list_diagnostic_targets", read_only=True)
+            self.assertTrue(
+                json.loads(r_busy_list["result"]["content"][0]["text"])["adapter"]["live_bus_busy"]
+            )
+            r_busy = self._call(server, "read_dtcs", {"target_id": "mock.ecm"}, read_only=False)
+            self.assertTrue(r_busy["result"]["isError"])
+            r_busy_clr = self._call(
+                server,
+                "clear_dtcs",
+                {"target_id": "mock.ecm", "rationale": "Should block before prompt"},
+                read_only=False,
+            )
+            self.assertTrue(r_busy_clr["result"]["isError"])
+            self.assertEqual(len(seen_requests), prompts_before_busy)
+        finally:
+            ctrl.worker = None
 
 
 if __name__ == "__main__":

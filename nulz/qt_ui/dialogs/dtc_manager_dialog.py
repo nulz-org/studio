@@ -384,7 +384,7 @@ class DtcManagerDialog(QDialog):
         self._close_after_worker = True
         self._cancel_event.set()
         self.read_btn.setEnabled(False)
-        self.status_label.setText(
+        self._set_status(
             "Waiting for active diagnostic operation to finish before closing (click Close again to force)..."
         )
         return False
@@ -619,6 +619,7 @@ class DtcManagerDialog(QDialog):
             self.permanent_cb.setVisible(is_obd)
             self.pending_cb.setEnabled(is_obd)
             self.permanent_cb.setEnabled(is_obd)
+            self.session_combo.setToolTip(f"Active diagnostic session ({sess.protocol_id}).")
             if not is_open:
                 self._set_status("Selected diagnostic session is closed.")
             elif listen_only:
@@ -641,6 +642,11 @@ class DtcManagerDialog(QDialog):
             self.permanent_cb.setVisible(has_obd)
             self.pending_cb.setEnabled(has_obd)
             self.permanent_cb.setEnabled(has_obd)
+            self.session_combo.setToolTip(
+                f"Scan {len(compat)} compatible vehicle module(s) on the current bus."
+                if can_scan
+                else "No compatible modules available for the current adapter."
+            )
             if can_scan:
                 self._set_status(
                     f"Ready to scan {len(compat)} compatible module(s). Select a single module to clear DTCs."
@@ -672,6 +678,7 @@ class DtcManagerDialog(QDialog):
             self.pending_cb.setEnabled(is_obd)
             self.permanent_cb.setEnabled(is_obd)
             tip = format_target_tooltip(tgt)
+            self.session_combo.setToolTip(tip)
             if reason:
                 self._set_status(f"{tgt.name}: {reason}", tip)
             else:
@@ -687,6 +694,7 @@ class DtcManagerDialog(QDialog):
         self.permanent_cb.setVisible(False)
         self.pending_cb.setEnabled(False)
         self.permanent_cb.setEnabled(False)
+        self.session_combo.setToolTip("")
         self._set_status(
             "No diagnostic protocol session attached (OBD-II / UDS / plugin diagnostic protocol)."
         )
@@ -710,7 +718,7 @@ class DtcManagerDialog(QDialog):
         if not reason:
             return True
         if not callable(self._on_disconnect_live_bus):
-            self.status_label.setText(f"Adapter is busy ({reason}). Stop live capture first.")
+            self._set_status(f"Adapter is busy ({reason}). Stop live capture first.")
             return False
         ok = self._ask_confirmation(
             "Disconnect Live Stream",
@@ -718,7 +726,7 @@ class DtcManagerDialog(QDialog):
             "Disconnect the live telemetry stream so DTC Manager can query the vehicle?",
         )
         if not ok:
-            self.status_label.setText("Operation cancelled while live telemetry stream is active.")
+            self._set_status("Operation cancelled while live telemetry stream is active.")
             return False
         self._on_disconnect_live_bus()
         return True
@@ -969,14 +977,14 @@ class DtcManagerDialog(QDialog):
 
     def _apply_read_result(self, rows: list[tuple[str, str, DtcEntry]], status: str) -> None:
         self._populate_dtc_table(rows)
-        self.status_label.setText(status)
+        self._set_status(status)
 
     def _apply_clear_result(self, status: str) -> None:
         self._entries.clear()
         self.dtc_table.setRowCount(0)
         self.ff_table.setRowCount(0)
         self.ff_header_label.setText("Freeze frame cleared.")
-        self.status_label.setText(status)
+        self._set_status(status)
 
     def _finish_worker_op(self, op_id: int) -> bool:
         if self._closed or op_id != self._worker_op_id:
@@ -1003,7 +1011,7 @@ class DtcManagerDialog(QDialog):
         cancel_ev = self._cancel_event
         self._set_busy_ui(True, cancellable=cancellable)
         if initial_status:
-            self.status_label.setText(initial_status)
+            self._set_status(initial_status)
         th = threading.Thread(
             target=fn,
             args=(op_id, cancel_ev),
@@ -1016,7 +1024,7 @@ class DtcManagerDialog(QDialog):
     def _on_worker_progress(self, op_id: int, text: str) -> None:
         if self._closed or op_id != self._worker_op_id or self._close_after_worker:
             return
-        self.status_label.setText(text)
+        self._set_status(text)
 
     def _on_worker_read_finished(
         self, op_id: int, rows: Any, status: str, err: str, err_tip: str
@@ -1061,7 +1069,7 @@ class DtcManagerDialog(QDialog):
             "This mutates module diagnostic state and may also reset learned fuel trims and readiness monitors.",
         )
         if not ok:
-            self.status_label.setText("Clear DTCs cancelled by operator.")
+            self._set_status("Clear DTCs cancelled by operator.")
         return ok
 
     def _on_read_clicked(self) -> None:
@@ -1069,7 +1077,7 @@ class DtcManagerDialog(QDialog):
             if self._worker_cancellable:
                 self._cancel_event.set()
                 self.read_btn.setEnabled(False)
-                self.status_label.setText("Cancelling scan...")
+                self._set_status("Cancelling scan...")
             return
         include_pending = self.pending_cb.isChecked()
         include_permanent = self.permanent_cb.isChecked()
@@ -1275,7 +1283,7 @@ class DtcManagerDialog(QDialog):
 
         tgt = self.current_target()
         if tgt is None:
-            self.status_label.setText("No active diagnostic session or module selected.")
+            self._set_status("No active diagnostic session or module selected.")
             return []
         if not self._ensure_bus_available():
             return []
@@ -1300,7 +1308,7 @@ class DtcManagerDialog(QDialog):
     def _scan_all_targets(self) -> list[DtcEntry]:
         targets = self._compatible_targets_for_scan()
         if not targets:
-            self.status_label.setText("No compatible modules available to scan.")
+            self._set_status("No compatible modules available to scan.")
             return []
         if not self._ensure_bus_available():
             return []
@@ -1342,7 +1350,7 @@ class DtcManagerDialog(QDialog):
 
         tgt = self.current_target()
         if tgt is None:
-            self.status_label.setText("Select a specific module to read Freeze Frame.")
+            self._set_status("Select a specific module to read Freeze Frame.")
             return
         if not self._ensure_bus_available():
             return
@@ -1374,7 +1382,7 @@ class DtcManagerDialog(QDialog):
             self.ff_table.setItem(idx, 0, QTableWidgetItem(f.name))
             self.ff_table.setItem(idx, 1, QTableWidgetItem(val_txt))
             self.ff_table.setItem(idx, 2, QTableWidgetItem(f.unit))
-        self.status_label.setText(header)
+        self._set_status(header)
 
     def clear_dtcs(self) -> bool:
         """Synchronously clear DTCs after explicit operator confirmation."""
@@ -1396,10 +1404,10 @@ class DtcManagerDialog(QDialog):
 
         tgt = self.current_target()
         if tgt is None:
-            self.status_label.setText("Select a specific module to clear DTCs.")
+            self._set_status("Select a specific module to clear DTCs.")
             return False
         if not tgt.supports_clear:
-            self.status_label.setText(f"{tgt.name} does not support clearing DTCs.")
+            self._set_status(f"{tgt.name} does not support clearing DTCs.")
             return False
         if not self._confirm_clear_prompt(tgt.name):
             return False

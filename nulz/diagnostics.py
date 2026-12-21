@@ -111,14 +111,19 @@ def format_diagnostic_error(
     """Return ``(user_message, technical_detail)`` without raw protocol noise in the primary text."""
     scope = f" ({target_name})" if target_name else ""
     tech = str(exc).strip()
-    if isinstance(exc, NegativeResponseError):
-        reason = _NRC_USER_REASONS.get(int(exc.nrc), "rejected by module")
-        return f"{action} failed{scope}: {reason}.", tech
-    if isinstance(exc, (IsoTpTimeoutError, TimeoutError)):
-        return (
-            f"{action} failed{scope}: no response from module (check ignition, wiring, and adapter).",
-            tech,
-        )
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, NegativeResponseError):
+            reason = _NRC_USER_REASONS.get(int(cur.nrc), "rejected by module")
+            return f"{action} failed{scope}: {reason}.", str(cur).strip() or tech
+        if isinstance(cur, (IsoTpTimeoutError, TimeoutError)):
+            return (
+                f"{action} failed{scope}: no response from module (check ignition, wiring, and adapter).",
+                tech or str(cur).strip(),
+            )
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
     return f"{action} failed{scope}: {tech}", tech
 
 
@@ -479,10 +484,11 @@ class DiagnosticsProvider:
                     timeout_s=timeout_s,
                 )
             except NegativeResponseError as exc:
+                reason = _NRC_USER_REASONS.get(int(exc.nrc), "rejected by module")
                 return FreezeFrameSnapshot(
                     protocol_id=self.protocol_id,
                     dtc_code=dtc_entry.code,
-                    note=f"ECU returned NRC 0x{exc.nrc:02X} ({exc.nrc_name}) for freeze frame",
+                    note=f"Freeze frame unavailable: {reason}",
                 )
             return FreezeFrameSnapshot(
                 protocol_id=self.protocol_id,

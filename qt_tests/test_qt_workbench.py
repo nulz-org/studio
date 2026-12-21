@@ -4190,6 +4190,13 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertFalse(dlg.freeze_btn.isHidden())
                     self.assertFalse(dlg.freeze_btn.isEnabled())
                     self.assertTrue(bool(dlg.freeze_btn.toolTip()))
+                    self.assertIn("0x745/0x765", dlg.session_combo.toolTip())
+
+                    # Stale error tooltip on status_label must clear after a successful read.
+                    dlg._set_status("Clear failed", "Negative response for SID 0x14: NRC 0x22")
+                    self.assertIn("0x14", dlg.status_label.toolTip())
+                    dlg._apply_read_result([], "No DTCs stored.")
+                    self.assertEqual(dlg.status_label.toolTip(), "")
 
                     # Switching to OBD-II reveals Pending/Permanent checkboxes and enables Read Freeze Frame.
                     obd_idx = next(

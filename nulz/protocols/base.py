@@ -194,6 +194,39 @@ def decode_j2012_dtc(raw_u16: int) -> str | None:
     return f"{prefix}{d1:X}{d2:X}{d3:X}{d4:X}"
 
 
+def encode_j2012_dtc(code: str) -> tuple[int, bool] | None:
+    """Encode an SAE J2012 (``'P0300'``) or UDS 3-byte (``'P0300-12'``) DTC string.
+
+    Returns ``(raw_int, is_16bit)`` or ``None`` if ``code`` is malformed.
+    """
+    text = str(code or "").strip().upper()
+    if not text:
+        return None
+    base, sep, ftb_str = text.partition("-")
+    if len(base) != 5 or base[0] not in ("P", "C", "B", "U") or base[1] not in "0123":
+        return None
+    try:
+        prefix_bits = ("P", "C", "B", "U").index(base[0])
+        d1 = int(base[1], 16)
+        d2 = int(base[2], 16)
+        d3 = int(base[3], 16)
+        d4 = int(base[4], 16)
+    except ValueError:
+        return None
+    raw16 = (prefix_bits << 14) | (d1 << 12) | (d2 << 8) | (d3 << 4) | d4
+    if raw16 == 0:
+        return None
+    if sep:
+        if len(ftb_str) != 2:
+            return None
+        try:
+            ftb = int(ftb_str, 16)
+        except ValueError:
+            return None
+        return ((raw16 << 8) | ftb), False
+    return raw16, True
+
+
 def decode_uds_dtc(b0: int, b1: int, b2: int) -> tuple[str, int]:
     """Decode a 3-byte ISO 14229 DTC into ``(code_str, raw_24bit)``."""
     raw24 = ((int(b0) & 0xFF) << 16) | ((int(b1) & 0xFF) << 8) | (int(b2) & 0xFF)
