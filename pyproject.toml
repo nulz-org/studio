@@ -1,6 +1,6 @@
 [project]
 name = "nulz"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 description = "Universal multi-ECU telemetry, ROM calibration, flashing, log analysis, and AI/MCP workbench"
 readme = "README.md"
 license = { file = "LICENSE" }
