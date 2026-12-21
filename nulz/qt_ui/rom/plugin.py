@@ -66,7 +66,8 @@ from nulz.rom.defs import (
 )
 from nulz.rom.engine import RomSession
 from nulz.rom.live_tuning import (
-    LiveSlotAllocation,
+    LiveAllocationItem,
+    LiveResourceUsage,
     LiveTuningError,
     LiveTuningManagerProtocol,
     LiveTuningStatus,
@@ -149,8 +150,41 @@ def _is_flash_only_notice(text: str) -> bool:
     return bool(low and ("flash_only" in low or "flash-only" in low))
 
 
+def _format_resource_summary(
+    status: LiveTuningStatus, *, sep: str = "  \u00b7  "
+) -> str:
+    parts: list[str] = []
+    for res in status.resources:
+        text = res.format_short()
+        if res.total > 0 and res.unit:
+            text = f"{text} ({res.pct}%)"
+        parts.append(text)
+    if parts:
+        return sep.join(parts)
+    return f"Active: {status.active_allocation_count}"
+
+
+def _primary_resource_meter(status: LiveTuningStatus) -> LiveResourceUsage | None:
+    metered = [r for r in status.resources if r.total > 0]
+    if not metered:
+        return None
+    for res in metered:
+        if res.unit:
+            return res
+    return metered[0]
+
+
+def _pill_resource_badge(status: LiveTuningStatus) -> str:
+    if status.resources:
+        first = status.resources[0]
+        if first.total > 0:
+            return f"{first.used}/{first.total}"
+        return str(first.used)
+    return str(status.active_allocation_count)
+
+
 class _LiveTuningPopover(QFrame):
-    """Compact popup panel for Live Edit status, pool usage, mapped slots, and actions."""
+    """Compact popup panel for Live Edit status, resource usage, active allocations, and actions."""
 
     def __init__(
         self,
@@ -163,7 +197,7 @@ class _LiveTuningPopover(QFrame):
         )
         self.setObjectName("LiveTuningPopover")
         self._plugin = plugin
-        self._slot_unmap_buttons: dict[int, QPushButton] = {}
+        self._item_unmap_buttons: dict[str, QPushButton] = {}
         self.action_buttons: dict[str, QPushButton] = {}
         self.header_label: QLabel | None = None
         self.pool_bar: QProgressBar | None = None
@@ -198,7 +232,7 @@ class _LiveTuningPopover(QFrame):
     def rebuild(self) -> None:
         self._rebuild_gen += 1
         self._clear_layout(self._root)
-        self._slot_unmap_buttons.clear()
+        self._item_unmap_buttons.clear()
         self.action_buttons.clear()
         self.pool_bar = None
         self.pool_summary_label = None
@@ -212,13 +246,6 @@ class _LiveTuningPopover(QFrame):
             else None
         )
         st = plugin._live_status(mgr)
-        rom_meta = session.definition.live_tuning if session is not None else None
-        max_slots = plugin._max_slots_for(mgr, session, st)
-        pool_size = (
-            st.pool_size
-            if st.pool_size > 0
-            else (rom_meta.pool_size if rom_meta is not None else 0)
-        )
         lt_avail = (
             session is not None
             and (mgr is not None or plugin._find_live_tuning_provider(session) is not None)
@@ -272,36 +299,33 @@ class _LiveTuningPopover(QFrame):
             hdr_row.addWidget(rom_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
         self._root.addLayout(hdr_row)
 
-        # 2. Pool usage section when enabled, RAM active, or slots are allocated.
-        if st.armed or st.locked_keep_ram or st.active_slot_count > 0:
-            pct = int(round((100.0 * st.pool_used) / pool_size)) if pool_size > 0 else 0
-            pct = max(0, min(100, pct))
-            pool_txt = (
-                f"Slots: {st.active_slot_count}/{max_slots}  \u00b7  "
-                f"RAM Pool: {st.pool_used} / {pool_size} B ({pct}%)"
-            )
-            self.pool_summary_label = QLabel(pool_txt, self)
+        # 2. Resource usage section when enabled, RAM active, or allocations are present.
+        if st.armed or st.locked_keep_ram or st.active_allocation_count > 0:
+            self.pool_summary_label = QLabel(_format_resource_summary(st), self)
             self.pool_summary_label.setStyleSheet(
                 f"color: {t.soft}; font-family: {MONO_CSS}; font-size: {scaled_px(10)}px; "
                 "border: none; background: transparent;"
             )
             self._root.addWidget(self.pool_summary_label)
 
-            self.pool_bar = QProgressBar(self)
-            self.pool_bar.setTextVisible(False)
-            self.pool_bar.setFixedHeight(6)
-            self.pool_bar.setRange(0, max(1, pool_size))
-            self.pool_bar.setValue(min(max(1, pool_size), max(0, st.pool_used)))
-            bar_col = "#ef4444" if pct >= 95 else ("#f59e0b" if pct >= 80 else "#22c55e")
-            self.pool_bar.setStyleSheet(
-                f"QProgressBar {{ background-color: {t.bg}; border: 1px solid {t.thin}; "
-                f"border-radius: 3px; }} "
-                f"QProgressBar::chunk {{ background-color: {bar_col}; border-radius: 2px; }}"
-            )
-            self._root.addWidget(self.pool_bar)
+            primary = _primary_resource_meter(st)
+            if primary is not None:
+                pct = primary.pct
+                self.pool_bar = QProgressBar(self)
+                self.pool_bar.setTextVisible(False)
+                self.pool_bar.setFixedHeight(6)
+                self.pool_bar.setRange(0, max(1, primary.total))
+                self.pool_bar.setValue(min(max(1, primary.total), max(0, primary.used)))
+                bar_col = "#ef4444" if pct >= 95 else ("#f59e0b" if pct >= 80 else "#22c55e")
+                self.pool_bar.setStyleSheet(
+                    f"QProgressBar {{ background-color: {t.bg}; border: 1px solid {t.thin}; "
+                    f"border-radius: 3px; }} "
+                    f"QProgressBar::chunk {{ background-color: {bar_col}; border-radius: 2px; }}"
+                )
+                self._root.addWidget(self.pool_bar)
 
-        # 3. Active mapped tables list with per-slot Unmap button.
-        if st.active_slots:
+        # 3. Active mapped tables list with per-item Unmap button.
+        if st.allocations:
             sep1 = QFrame(self)
             sep1.setFrameShape(QFrame.Shape.HLine)
             sep1.setStyleSheet(f"color: {t.thin};")
@@ -319,18 +343,20 @@ class _LiveTuningPopover(QFrame):
             list_v = QVBoxLayout(list_host)
             list_v.setContentsMargins(0, 0, 0, 0)
             list_v.setSpacing(4)
-            for alloc in st.active_slots:
+            for alloc in st.allocations:
                 row_w = QWidget(list_host)
                 row_w.setStyleSheet("background: transparent; border: none;")
                 row_l = QHBoxLayout(row_w)
                 row_l.setContentsMargins(0, 0, 0, 0)
                 row_l.setSpacing(6)
 
-                name_lbl = QLabel(alloc.table_name or f"Slot #{alloc.slot}", row_w)
+                name_lbl = QLabel(alloc.table_name or alloc.item_id, row_w)
                 name_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-                name_lbl.setToolTip(
-                    f"{alloc.table_name} (slot #{alloc.slot}, ROM 0x{alloc.rom_addr:06X}, {alloc.length} B)"
-                )
+                tip_parts = [alloc.table_name or alloc.item_id]
+                if alloc.detail:
+                    tip_parts.append(alloc.detail)
+                tip_parts.append(f"ROM 0x{alloc.rom_addr:06X}, {alloc.length} B")
+                name_lbl.setToolTip(" | ".join(tip_parts))
                 name_lbl.setStyleSheet(
                     f"color: {t.text}; font-size: {scaled_px(11)}px; border: none; background: transparent;"
                 )
@@ -352,16 +378,16 @@ class _LiveTuningPopover(QFrame):
                 unmap_btn.setEnabled(mgr is not None and st.armed)
                 if not st.armed:
                     unmap_btn.setToolTip(
-                        "Enable Live Edit to unmap individual RAM slots"
+                        "Enable Live Edit to unmap individual RAM allocations"
                     )
                 unmap_btn.clicked.connect(
-                    lambda _c=False, slot_idx=alloc.slot: self._on_unmap_slot(slot_idx)
+                    lambda _c=False, item_id=alloc.item_id: self._on_unmap_item(item_id)
                 )
-                self._slot_unmap_buttons[alloc.slot] = unmap_btn
+                self._item_unmap_buttons[alloc.item_id] = unmap_btn
                 row_l.addWidget(unmap_btn, 0)
                 list_v.addWidget(row_w)
 
-            if len(st.active_slots) > 4:
+            if len(st.allocations) > 4:
                 scroll = QScrollArea(self)
                 scroll.setWidgetResizable(True)
                 scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -425,7 +451,7 @@ class _LiveTuningPopover(QFrame):
             and (
                 session.total_modified_cells() > 0
                 or session.modified_byte_count() > 0
-                or st.active_slot_count > 0
+                or st.active_allocation_count > 0
                 or st.locked_keep_ram
             )
         )
@@ -464,7 +490,7 @@ class _LiveTuningPopover(QFrame):
                 lambda: plugin.live_reconnect_sync(interactive=True),
                 enabled=lt_avail,
             )
-            if st.locked_keep_ram or st.ram_diverged or st.active_slot_count > 0:
+            if st.locked_keep_ram or st.ram_diverged or st.active_allocation_count > 0:
                 _add_action(
                     "revert",
                     "Revert RAM to Flash",
@@ -484,9 +510,9 @@ class _LiveTuningPopover(QFrame):
         if self.isVisible():
             self._plugin._reposition_live_popover(self)
 
-    def _on_unmap_slot(self, slot: int) -> None:
+    def _on_unmap_item(self, item_id: str) -> None:
         gen_before = self._rebuild_gen
-        self._plugin.live_unmap_slot(slot, interactive=True)
+        self._plugin.live_unmap_item(item_id, interactive=True)
         if self.isVisible() and self._rebuild_gen == gen_before:
             self.rebuild()
 
@@ -879,63 +905,58 @@ class RomWorkbenchPlugin:
         self._teardown_live_tuning()
         if manager is not None:
             self._live_tuning = manager
-            self._sync_initial_map_slot(manager)
+            self._sync_telemetry_context(manager)
             self._attach_live_tuning_listener(manager)
         self._refresh_live_tuning_ui()
 
-    def _current_telemetry_map_slot(self) -> int | None:
-        model = getattr(self.window.controller, "model", None)
+    def _collect_telemetry_context(
+        self, semantics: frozenset[str]
+    ) -> dict[str, Any]:
+        if not semantics:
+            return {}
+        controller = self.window.controller
+        model = getattr(controller, "model", None)
         if model is None:
-            return None
-        # ``selected_map`` / ``telemetry_map`` use 1-based human map numbers (1..5),
-        # whereas Live Tuning ``map_slot`` and raw ``active_map_index`` are 0-based (0..4).
-        candidates: list[Any] = [
-            getattr(model, "telemetry_map", None),
-            getattr(model, "selected_map", None),
-        ]
+            return {}
+        catalog = getattr(controller, "catalog", None)
         val_fn = getattr(model, "value", None)
-        if callable(val_fn):
-            for key in ("telemetry_map", "selected_map"):
-                try:
-                    candidates.append(val_fn(key))
-                except Exception:
-                    pass
-        for raw in candidates:
-            if raw is None or isinstance(raw, bool):
-                continue
-            if isinstance(raw, float) and not math.isfinite(raw):
-                continue
-            try:
-                map_num = int(raw)
-            except (TypeError, ValueError):
-                continue
-            if map_num >= 1:
-                return map_num - 1
-        raw_idx = getattr(model, "active_map_index", None)
-        if raw_idx is None and callable(val_fn):
-            try:
-                raw_idx = val_fn("active_map_index")
-            except Exception:
-                raw_idx = None
-        if raw_idx is None:
-            raw_map = getattr(model, "raw", None)
-            if isinstance(raw_map, dict):
-                raw_idx = raw_map.get("active_map_index")
-        if raw_idx is not None and not isinstance(raw_idx, bool):
-            if isinstance(raw_idx, float) and not math.isfinite(raw_idx):
-                return None
-            try:
-                slot = int(raw_idx)
-            except (TypeError, ValueError):
-                return None
-            if 0 <= slot < 5:
-                return slot
-        return None
+        raw_map = getattr(model, "raw", None)
+        out: dict[str, Any] = {}
+        for tag in sorted(semantics):
+            keys_to_try: list[str] = []
+            if catalog is not None and hasattr(catalog, "by_semantic"):
+                for spec in catalog.by_semantic(tag):
+                    if spec.key not in keys_to_try:
+                        keys_to_try.append(spec.key)
+            if tag not in keys_to_try:
+                keys_to_try.append(tag)
+            for key in keys_to_try:
+                val: Any = None
+                if callable(val_fn):
+                    try:
+                        val = val_fn(key)
+                    except Exception:
+                        val = None
+                if val is None and isinstance(raw_map, dict):
+                    val = raw_map.get(key)
+                if val is None:
+                    val = getattr(model, key, None)
+                if val is None or isinstance(val, bool):
+                    continue
+                if isinstance(val, float) and not math.isfinite(val):
+                    continue
+                out[tag] = val
+                break
+        return out
 
-    def _sync_initial_map_slot(self, mgr: LiveTuningManagerProtocol) -> None:
-        slot = self._current_telemetry_map_slot()
-        if slot is not None:
-            mgr.on_active_map_slot_changed(slot)
+    def _sync_telemetry_context(self, mgr: LiveTuningManagerProtocol) -> None:
+        req_fn = getattr(mgr, "required_telemetry_semantics", None)
+        if not callable(req_fn):
+            return
+        semantics = frozenset(str(s) for s in (req_fn() or ()) if str(s))
+        ctx = self._collect_telemetry_context(semantics)
+        if ctx:
+            mgr.on_telemetry_context(ctx)
 
     def _on_live_session_transaction(self, _tx: Any, _kind: str) -> None:
         self._last_live_error_toasted = ""
@@ -980,22 +1001,6 @@ class RomWorkbenchPlugin:
             return str(cls._live_status(mgr).last_error or "")
         except Exception:
             return ""
-
-    @classmethod
-    def _max_slots_for(
-        cls,
-        mgr: LiveTuningManagerProtocol | None,
-        session: RomSession | None,
-        status: LiveTuningStatus | None = None,
-    ) -> int:
-        if status is not None and getattr(status, "max_slots", 0):
-            return int(getattr(status, "max_slots"))
-        if mgr is not None and getattr(mgr, "max_slots", 0):
-            return int(getattr(mgr, "max_slots"))
-        rom_meta = session.definition.live_tuning if session is not None else None
-        if rom_meta is not None and getattr(rom_meta, "max_slots", 0):
-            return int(rom_meta.max_slots)
-        return 16
 
     @staticmethod
     def _call_manager_disarm(
@@ -1095,7 +1100,7 @@ class RomWorkbenchPlugin:
         if mgr is None:
             return None
         try:
-            self._sync_initial_map_slot(mgr)
+            self._sync_telemetry_context(mgr)
             self._attach_live_tuning_listener(mgr)
         except Exception:
             if hasattr(mgr, "close"):
@@ -1133,10 +1138,8 @@ class RomWorkbenchPlugin:
             mgr.on_bus_disconnect()
         elif event_name == "ecu_reset":
             mgr.on_ecu_reset()
-        elif event_name == "map_slot_changed":
-            slot = self._current_telemetry_map_slot()
-            if slot is not None:
-                mgr.on_active_map_slot_changed(slot)
+        elif event_name in ("telemetry_context_changed", "map_slot_changed"):
+            self._sync_telemetry_context(mgr)
 
     def _on_live_tuning_state_changed(
         self, mgr: LiveTuningManagerProtocol, status: LiveTuningStatus
@@ -1193,7 +1196,7 @@ class RomWorkbenchPlugin:
                 self.window.toasts.push(f"Live Edit: {msg}")
                 return None
             raise LiveTuningError(msg)
-        self._sync_initial_map_slot(mgr)
+        self._sync_telemetry_context(mgr)
         self._last_live_error_toasted = ""
         arm_kwargs: dict[str, Any] = {}
         if session_key is not None:
@@ -1209,10 +1212,8 @@ class RomWorkbenchPlugin:
                 self._push_live_error_toast(err_text, prefix="Live Edit enable failed")
                 return self._live_status(mgr)
             raise
-        max_slots = self._max_slots_for(mgr, self.session, status)
         self.window.toasts.push(
-            f"Live Edit enabled ({status.active_slot_count}/{max_slots} slots, "
-            f"{status.pool_used}/{status.pool_size} B)"
+            f"Live Edit enabled ({_format_resource_summary(status, sep=', ')})"
         )
         return status
 
@@ -1318,8 +1319,8 @@ class RomWorkbenchPlugin:
             return self.disarm_live_tuning(revert=False, interactive=False)
         return self.arm_live_tuning(interactive=interactive)
 
-    def live_unmap_slot(
-        self, slot: int, *, interactive: bool = False
+    def live_unmap_item(
+        self, item_id: str, *, interactive: bool = False
     ) -> LiveTuningStatus | None:
         mgr = self._live_tuning
         if mgr is None:
@@ -1329,21 +1330,21 @@ class RomWorkbenchPlugin:
             raise LiveTuningError("Live Edit is unavailable for the active ROM.")
         self._last_live_error_toasted = ""
         try:
-            status = mgr.unmap_slot(int(slot))
+            status = mgr.unmap_item(str(item_id))
         except Exception as exc:
             if interactive:
                 err_text = str(exc) or self._live_error_text(mgr)
-                self._push_live_error_toast(err_text, prefix="Unmap RAM slot failed")
+                self._push_live_error_toast(err_text, prefix="Unmap RAM allocation failed")
                 return self._live_status(mgr)
             raise
         self._refresh_live_tuning_ui()
         if status.last_error and not _is_flash_only_notice(status.last_error):
             if interactive:
                 self._push_live_error_toast(
-                    status.last_error, prefix="Unmap RAM slot failed"
+                    status.last_error, prefix="Unmap RAM allocation failed"
                 )
             return status
-        self.window.toasts.push(f"Unmapped ECU RAM slot #{slot}")
+        self.window.toasts.push(f"Unmapped ECU RAM allocation {item_id}")
         return status
 
     def live_revert_all(self, *, interactive: bool = False) -> LiveTuningStatus | None:
@@ -1400,7 +1401,7 @@ class RomWorkbenchPlugin:
 
     def live_reconnect_sync(
         self, *, interactive: bool = False
-    ) -> tuple[LiveSlotAllocation, ...]:
+    ) -> tuple[LiveAllocationItem, ...]:
         mgr = self._ensure_live_tuning_manager()
         if mgr is None:
             if interactive:
@@ -1413,19 +1414,19 @@ class RomWorkbenchPlugin:
         except Exception as exc:
             if interactive:
                 err_text = str(exc) or self._live_error_text(mgr)
-                self._push_live_error_toast(err_text, prefix="RAM slot discovery failed")
+                self._push_live_error_toast(err_text, prefix="RAM allocation discovery failed")
                 return ()
             raise
         if isinstance(raw_res, LiveTuningStatus):
             st = raw_res
-            slots = tuple(st.active_slots)
+            allocs = tuple(st.allocations)
         else:
-            slots = tuple(raw_res)
+            allocs = tuple(raw_res)
             st = self._live_status(mgr)
         self.window.toasts.push(
-            f"Discovered {len(slots)} active ECU RAM slot(s) ({st.pool_used}/{st.pool_size} B)"
+            f"Discovered {len(allocs)} active ECU RAM allocation(s) ({_format_resource_summary(st, sep=', ')})"
         )
-        return slots
+        return allocs
 
     def commit_live_to_rom_flash(self) -> None:
         if self.session is None:
@@ -1499,20 +1500,14 @@ class RomWorkbenchPlugin:
 
         t = self.window.theme
         st = self._live_status(mgr)
-        max_slots = self._max_slots_for(mgr, session, st)
-        pool_size = (
-            st.pool_size
-            if st.pool_size > 0
-            else (rom_meta.pool_size if rom_meta is not None else 0)
-        )
         if st.ram_diverged:
             text = "Live \u00b7 Diverged"
             dot_col = "#ef4444" if t.is_dark else "#dc2626"
             status_desc = "Diverged"
         elif st.armed:
-            text = f"Live \u00b7 {st.active_slot_count}/{max_slots}"
+            text = f"Live \u00b7 {_pill_resource_badge(st)}"
             dot_col = "#22c55e" if t.is_dark else "#16a34a"
-            status_desc = f"Enabled ({st.active_slot_count}/{max_slots} slots, {st.pool_used}/{pool_size} B)"
+            status_desc = f"Enabled ({_format_resource_summary(st, sep=', ')})"
         elif st.locked_keep_ram:
             text = "Live \u00b7 RAM active"
             dot_col = "#f59e0b" if t.is_dark else "#d97706"
@@ -1531,13 +1526,13 @@ class RomWorkbenchPlugin:
         tip_lines = [f"Live Edit: {status_desc}"]
         if st.fingerprint_hex:
             tip_lines.append(f"ECU Fingerprint: {st.fingerprint_hex}")
-        if st.active_slots:
-            slot_names = ", ".join(
-                f"#{s.slot} {s.table_name} ({s.length} B)" for s in st.active_slots[:6]
+        if st.allocations:
+            alloc_names = ", ".join(
+                f"{a.item_id} {a.table_name} ({a.length} B)" for a in st.allocations[:6]
             )
-            if len(st.active_slots) > 6:
-                slot_names += f", +{len(st.active_slots) - 6} more"
-            tip_lines.append(f"Active RAM slots: {slot_names}")
+            if len(st.allocations) > 6:
+                alloc_names += f", +{len(st.allocations) - 6} more"
+            tip_lines.append(f"Active RAM allocations: {alloc_names}")
         if st.last_error and not _is_flash_only_notice(st.last_error):
             tip_lines.append(f"Last error: {st.last_error}")
         self.live_status_pill.setToolTip("\n".join(tip_lines))
@@ -1617,7 +1612,7 @@ class RomWorkbenchPlugin:
                     lt_status.armed
                     or lt_status.locked_keep_ram
                     or lt_status.ram_diverged
-                    or lt_status.active_slot_count > 0
+                    or lt_status.active_allocation_count > 0
                     or lt_status.connected
                 )
             )

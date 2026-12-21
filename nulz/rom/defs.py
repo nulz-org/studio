@@ -818,56 +818,44 @@ class ScalingDef:
         return coarse if math.isfinite(coarse) and coarse > 0 else fine
 
 
+def _freeze_meta(raw: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    if not raw:
+        return MappingProxyType({})
+    return MappingProxyType(dict(raw))
+
+
 @dataclass(frozen=True)
 class LiveTuningTableMeta:
-    """Live-tuning capability and binding metadata for one table, parameter, or axis."""
+    """Vendor-neutral live-tuning capability and binding metadata for one table or axis."""
 
-    capability: str = "flash_only"
-    scalar_id: int | None = None
-    sub_off: int | None = None
-    linked_addresses: tuple[int, ...] = ()
+    live_tunable: bool = False
+    mode: str = "flash_only"
     axis_mono: str | None = None
-    map_slot: int | None = None
+    context_selector: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    protocol_meta: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "context_selector", _freeze_meta(self.context_selector))
+        object.__setattr__(self, "protocol_meta", _freeze_meta(self.protocol_meta))
 
     @property
     def is_live_tunable(self) -> bool:
-        return self.capability != "flash_only"
-
-
-@dataclass(frozen=True)
-class LiveTuningDirectScalarMeta:
-    """Direct scalar or map-switching limiter shadow descriptor in ROM metadata."""
-
-    scalar_id: int
-    name: str
-    rom_addr: int | None
-    shadow_off: int
-    width: int
-    total_bytes: int
-    allowed_sub_offs: tuple[int, ...] = (0,)
-    reject_zero: bool = False
-    requires_mscf: bool = False
+        return bool(self.live_tunable or self.mode != "flash_only")
 
 
 @dataclass(frozen=True)
 class LiveTuningRomMeta:
-    """ROM-level live-tuning capabilities, pool bounds, and allowed calibration windows."""
+    """Vendor-neutral ROM-level live-tuning capabilities, windows, and protocol metadata."""
 
     protocol: str = ""
-    pool_size: int = 0
-    max_slots: int = 0
-    max_slot_length: int = 0
-    staging_size: int = 0
     allowed_windows: tuple[tuple[int, int], ...] = ()
-    direct_scalars: tuple[LiveTuningDirectScalarMeta, ...] = ()
-    pool_base: int = 0
-    config_addr: int | None = None
+    capabilities: frozenset[str] = field(default_factory=frozenset)
+    bus_coexistence: str = "shared_can_control"
+    safety_semantics: tuple[str, ...] = ()
+    protocol_meta: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
 
-    def scalar_by_id(self, scalar_id: int) -> LiveTuningDirectScalarMeta | None:
-        for spec in self.direct_scalars:
-            if spec.scalar_id == scalar_id:
-                return spec
-        return None
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "protocol_meta", _freeze_meta(self.protocol_meta))
 
     def contains_rom_range(self, address: int, length: int) -> bool:
         return length > 0 and any(
@@ -888,6 +876,8 @@ class AxisDef:
     static_values: tuple[float | str, ...] | None
     logparam: str | None = None
     channel_key: str | None = None
+    semantics: tuple[str, ...] = ()
+    scale_expr: str | None = None
     mirrors: tuple[int, ...] = ()
     description: str = ""
     scalings: tuple[ScalingDef, ...] = ()
@@ -1626,19 +1616,26 @@ def _parse_live_tuning_table_meta(
 ) -> LiveTuningTableMeta | None:
     if raw is None or not isinstance(raw, dict):
         return None
-    linked_raw = raw.get("linked_addresses") or ()
-    linked = tuple(int(addr) for addr in linked_raw)
-    scalar_id_raw = raw.get("scalar_id")
-    sub_off_raw = raw.get("sub_off")
+    mode = str(raw.get("mode", "flash_only")).strip() or "flash_only"
+    live_tunable_raw = raw.get("live_tunable")
+    live_tunable = (
+        bool(live_tunable_raw)
+        if live_tunable_raw is not None
+        else mode != "flash_only"
+    )
     axis_mono_raw = raw.get("axis_mono")
-    map_slot_raw = raw.get("map_slot")
+    ctx_sel = raw.get("context_selector")
+    if ctx_sel is not None and not isinstance(ctx_sel, Mapping):
+        raise ValueError("live_tuning.context_selector must be a mapping")
+    proto_meta = raw.get("protocol_meta")
+    if proto_meta is not None and not isinstance(proto_meta, Mapping):
+        raise ValueError("live_tuning.protocol_meta must be a mapping")
     return LiveTuningTableMeta(
-        capability=str(raw.get("capability", "flash_only")),
-        scalar_id=int(scalar_id_raw) if scalar_id_raw is not None else None,
-        sub_off=int(sub_off_raw) if sub_off_raw is not None else None,
-        linked_addresses=linked,
+        live_tunable=live_tunable,
+        mode=mode,
         axis_mono=str(axis_mono_raw) if axis_mono_raw is not None else None,
-        map_slot=int(map_slot_raw) if map_slot_raw is not None else None,
+        context_selector=dict(ctx_sel or {}),
+        protocol_meta=dict(proto_meta or {}),
     )
 
 
@@ -1649,57 +1646,21 @@ def _parse_live_tuning_rom_meta(
         return None
     windows_raw = raw.get("allowed_windows") or ()
     windows = tuple((int(pair[0]), int(pair[1])) for pair in windows_raw)
-    scalars: list[LiveTuningDirectScalarMeta] = []
-    for item in raw.get("direct_scalars") or ():
-        if not isinstance(item, dict):
-            continue
-        rom_addr_raw = item.get("rom_addr")
-        width = int(item.get("width", 1))
-        total_raw = item.get("total_bytes")
-        allowed_raw = item.get("allowed_sub_offs")
-        scalars.append(
-            LiveTuningDirectScalarMeta(
-                scalar_id=int(item["scalar_id"]),
-                name=str(item.get("name", "")),
-                rom_addr=int(rom_addr_raw) if rom_addr_raw is not None else None,
-                shadow_off=int(item.get("shadow_off", 0)),
-                width=width,
-                total_bytes=int(total_raw) if total_raw is not None else width,
-                allowed_sub_offs=(
-                    tuple(int(off) for off in allowed_raw)
-                    if allowed_raw is not None
-                    else (0,)
-                ),
-                reject_zero=bool(item.get("reject_zero", False)),
-                requires_mscf=bool(item.get("requires_mscf", False)),
-            )
-        )
-    pool_base_raw = raw.get("pool_base")
-    config_addr_raw = raw.get("config_addr")
-    if config_addr_raw is None:
-        config_addr: int | None = None
-    elif isinstance(config_addr_raw, bool):
-        raise ValueError(
-            f"live_tuning.config_addr must be an integer, got {config_addr_raw!r}"
-        )
-    elif isinstance(config_addr_raw, str):
-        config_addr = int(config_addr_raw.strip(), 0)
-    else:
-        config_addr = int(config_addr_raw)
-    if config_addr is not None and config_addr < 0:
-        raise ValueError(
-            f"live_tuning.config_addr must be non-negative, got {config_addr!r}"
-        )
+    caps_raw = raw.get("capabilities") or ()
+    capabilities = frozenset(str(c).strip() for c in caps_raw if str(c).strip())
+    bus_coex = str(raw.get("bus_coexistence", "shared_can_control")).strip() or "shared_can_control"
+    safety_raw = raw.get("safety_semantics") or ()
+    safety_semantics = tuple(str(s).strip() for s in safety_raw if str(s).strip())
+    proto_meta = raw.get("protocol_meta")
+    if proto_meta is not None and not isinstance(proto_meta, Mapping):
+        raise ValueError("live_tuning.protocol_meta must be a mapping")
     return LiveTuningRomMeta(
-        protocol=str(raw.get("protocol", "")),
-        pool_size=int(raw.get("pool_size", 0)),
-        max_slots=int(raw.get("max_slots", 0)),
-        max_slot_length=int(raw.get("max_slot_length", 0)),
-        staging_size=int(raw.get("staging_size", 0)),
+        protocol=str(raw.get("protocol", "")).strip(),
         allowed_windows=windows,
-        direct_scalars=tuple(scalars),
-        pool_base=int(pool_base_raw) if pool_base_raw is not None else 0,
-        config_addr=config_addr,
+        capabilities=capabilities,
+        bus_coexistence=bus_coex,
+        safety_semantics=safety_semantics,
+        protocol_meta=dict(proto_meta or {}),
     )
 
 
@@ -1734,6 +1695,17 @@ def _parse_axis_dict(raw: dict[str, Any] | None) -> AxisDef | None:
         )
     endian = normalize_endian(raw.get("endian"), default="big")
     mirrors = _parse_mirrors(raw.get("mirrors"), address) if kind == "rom" else ()
+    raw_sem = raw.get("semantics") or ()
+    if isinstance(raw_sem, str):
+        semantics = (raw_sem.strip(),) if raw_sem.strip() else ()
+    else:
+        semantics = tuple(str(s).strip() for s in raw_sem if str(s).strip())
+    scale_expr_raw = raw.get("scale_expr")
+    scale_expr = (
+        str(scale_expr_raw).strip()
+        if scale_expr_raw is not None and str(scale_expr_raw).strip()
+        else None
+    )
     return AxisDef(
         kind=kind,
         name=str(raw.get("name", "Axis")),
@@ -1745,6 +1717,8 @@ def _parse_axis_dict(raw: dict[str, Any] | None) -> AxisDef | None:
         static_values=static_values,
         logparam=raw.get("logparam"),
         channel_key=raw.get("channel_key"),
+        semantics=semantics,
+        scale_expr=scale_expr,
         mirrors=mirrors,
         description=str(raw.get("description") or ""),
         scalings=scalings,

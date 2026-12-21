@@ -114,7 +114,7 @@ def _tree_item_tooltip(
                 else ""
             )
             tip_parts.append(
-                f"Live Tuning: LIVE ({tbl.live_tuning.capability}){st_sfx}"
+                f"Live Tuning: LIVE ({tbl.live_tuning.mode}){st_sfx}"
             )
         else:
             st_sfx = (

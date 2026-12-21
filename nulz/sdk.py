@@ -131,7 +131,6 @@ from nulz.rom.checksums import (
     verify_rom_definition_checksums,
 )
 from nulz.rom.defs import (
-    LiveTuningDirectScalarMeta,
     LiveTuningRomMeta,
     LiveTuningTableMeta,
     RomSupersession,
@@ -139,7 +138,8 @@ from nulz.rom.defs import (
 )
 from nulz.rom.engine import TransactionListener
 from nulz.rom.live_tuning import (
-    LiveSlotAllocation,
+    LiveAllocationItem,
+    LiveResourceUsage,
     LiveSyncState,
     LiveTuningError,
     LiveTuningManagerProtocol,
@@ -261,9 +261,9 @@ __all__ = [
     "FlashState",
     "FlashWriteMode",
     "IsoTpRequestClient",
-    "LiveSlotAllocation",
+    "LiveAllocationItem",
+    "LiveResourceUsage",
     "LiveSyncState",
-    "LiveTuningDirectScalarMeta",
     "LiveTuningError",
     "LiveTuningManagerProtocol",
     "LiveTuningProvider",

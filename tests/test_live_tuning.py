@@ -23,9 +23,9 @@ from nulz.plugins import (
     verify_plugin_contract,
 )
 from nulz.rom import (
-    LiveSlotAllocation,
+    LiveAllocationItem,
+    LiveResourceUsage,
     LiveSyncState,
-    LiveTuningDirectScalarMeta,
     LiveTuningError,
     LiveTuningManagerProtocol,
     LiveTuningRomMeta,
@@ -34,6 +34,7 @@ from nulz.rom import (
     LiveTuningStatus,
     LiveTuningTableMeta,
     RomDefinition,
+    RomLiveTracker,
     RomSession,
     Transaction,
     TransactionListener,
@@ -77,45 +78,36 @@ def _sample_pack_dict(*, include_rom_defaults_only: bool = False) -> dict:
     rom_lt: dict
     if include_rom_defaults_only:
         rom_lt = {
-            "pool_size": 1024,
-            "max_slots": 8,
-            "max_slot_length": 256,
-            "staging_size": 64,
             "allowed_windows": [[0x0100, 0x0300]],
         }
     else:
         rom_lt = {
             "protocol": "generic_ramtune_v1",
-            "pool_size": 2048,
-            "max_slots": 16,
-            "max_slot_length": 512,
-            "staging_size": 128,
-            "pool_base": 0x20001000,
             "allowed_windows": [[0x0100, 0x0200], [0x0240, 0x02C0]],
-            "direct_scalars": [
-                {
-                    "scalar_id": 0,
-                    "name": "fuel_k_factor",
-                    "rom_addr": 0x0110,
-                    "shadow_off": 0x00,
-                    "width": 2,
-                    "total_bytes": 2,
-                    "allowed_sub_offs": [0],
-                    "reject_zero": True,
-                    "requires_mscf": False,
-                },
-                {
-                    "scalar_id": 7,
-                    "name": "rev_limit_cut",
-                    "rom_addr": None,
-                    "shadow_off": 0x10,
-                    "width": 2,
-                    "total_bytes": 8,
-                    "allowed_sub_offs": [0, 2, 4, 6],
-                    "reject_zero": False,
-                    "requires_mscf": True,
-                },
-            ],
+            "capabilities": ["ram_overlay", "direct_scalar"],
+            "bus_coexistence": "shared_can_control",
+            "safety_semantics": ["engine_speed", "knock_retard", "afr_b1"],
+            "protocol_meta": {
+                "pool_size": 2048,
+                "max_slots": 16,
+                "max_slot_length": 512,
+                "staging_size": 128,
+                "pool_base": 0x20001000,
+                "direct_scalars": [
+                    {
+                        "scalar_id": 0,
+                        "name": "fuel_k_factor",
+                        "rom_addr": 0x0110,
+                        "width": 2,
+                    },
+                    {
+                        "scalar_id": 7,
+                        "name": "rev_limit_cut",
+                        "rom_addr": None,
+                        "width": 2,
+                    },
+                ],
+            },
         }
 
     return {
@@ -174,9 +166,13 @@ def _sample_pack_dict(*, include_rom_defaults_only: bool = False) -> dict:
                             "format": "0",
                         },
                         "live_tuning": {
-                            "capability": "2d_finisher",
-                            "linked_addresses": [0x0130, 0x0140],
-                            "map_slot": 1,
+                            "live_tunable": True,
+                            "mode": "ram_overlay",
+                            "context_selector": {"active_map_slot": 1},
+                            "protocol_meta": {
+                                "capability": "2d_finisher",
+                                "linked_addresses": [0x0130, 0x0140],
+                            },
                         },
                         "x_axis": {
                             "kind": "rom",
@@ -185,6 +181,8 @@ def _sample_pack_dict(*, include_rom_defaults_only: bool = False) -> dict:
                             "storage_type": "uint8",
                             "endian": "big",
                             "length": 4,
+                            "semantics": ["engine_speed"],
+                            "scale_expr": "x * 1.0",
                             "scaling": {
                                 "units": "RPM",
                                 "expression": "x * 50",
@@ -192,8 +190,10 @@ def _sample_pack_dict(*, include_rom_defaults_only: bool = False) -> dict:
                                 "format": "0",
                             },
                             "live_tuning": {
-                                "capability": "explicit_axis",
+                                "live_tunable": True,
+                                "mode": "ram_overlay",
                                 "axis_mono": "u8",
+                                "protocol_meta": {"capability": "explicit_axis"},
                             },
                         },
                         "y_axis": {
@@ -220,10 +220,14 @@ def _sample_pack_dict(*, include_rom_defaults_only: bool = False) -> dict:
                             "format": "0",
                         },
                         "live_tuning": {
-                            "capability": "ms_limiter_shadow",
-                            "scalar_id": 7,
-                            "sub_off": 2,
-                            "map_slot": 1,
+                            "live_tunable": True,
+                            "mode": "direct_scalar",
+                            "context_selector": {"active_map_slot": 1},
+                            "protocol_meta": {
+                                "capability": "ms_limiter_shadow",
+                                "scalar_id": 7,
+                                "sub_off": 2,
+                            },
                         },
                     },
                     {
@@ -243,7 +247,8 @@ def _sample_pack_dict(*, include_rom_defaults_only: bool = False) -> dict:
                             "format": "0",
                         },
                         "live_tuning": {
-                            "capability": "flash_only",
+                            "live_tunable": False,
+                            "mode": "flash_only",
                         },
                     },
                 ],
@@ -267,8 +272,10 @@ class _StubLiveManager:
 
     def __init__(self, session: RomSession) -> None:
         self._session = session
-        self._status = LiveTuningStatus(pool_size=2048)
+        self._res = (LiveResourceUsage("RAM Pool", 0, 2048, "B"),)
+        self._status = LiveTuningStatus(resources=self._res)
         self._listeners: list[LiveTuningStateListener] = []
+        self.telemetry_context: dict = {}
 
     @property
     def armed(self) -> bool:
@@ -292,7 +299,7 @@ class _StubLiveManager:
 
     def arm(self, session_key: int | None = None) -> LiveTuningStatus:
         del session_key
-        self._status = LiveTuningStatus(armed=True, connected=True, pool_size=2048)
+        self._status = LiveTuningStatus(armed=True, connected=True, resources=self._res)
         return self._status
 
     def disarm(
@@ -304,12 +311,12 @@ class _StubLiveManager:
     ) -> LiveTuningStatus:
         del revert, session_key
         self._status = LiveTuningStatus(
-            armed=False, locked_keep_ram=lock_keep_ram, connected=True, pool_size=2048
+            armed=False, locked_keep_ram=lock_keep_ram, connected=True, resources=self._res
         )
         return self._status
 
     def revert_all(self) -> LiveTuningStatus:
-        self._status = LiveTuningStatus(armed=self._status.armed, connected=True, pool_size=2048)
+        self._status = LiveTuningStatus(armed=self._status.armed, connected=True, resources=self._res)
         return self._status
 
     def readback_verify_all(self) -> tuple[bool, list[str]]:
@@ -318,8 +325,8 @@ class _StubLiveManager:
     def reconnect_sync(self) -> LiveTuningStatus:
         return self._status
 
-    def unmap_slot(self, slot: int) -> LiveTuningStatus:
-        del slot
+    def unmap_item(self, item_id: str) -> LiveTuningStatus:
+        del item_id
         return self._status
 
     def cell_state(self, rom_addr: int) -> LiveSyncState:
@@ -331,13 +338,16 @@ class _StubLiveManager:
         return LiveSyncState.IDLE
 
     def on_bus_disconnect(self) -> None:
-        self._status = LiveTuningStatus(armed=False, connected=False, pool_size=2048)
+        self._status = LiveTuningStatus(armed=False, connected=False, resources=self._res)
 
     def on_ecu_reset(self) -> None:
-        self._status = LiveTuningStatus(armed=False, connected=False, pool_size=2048)
+        self._status = LiveTuningStatus(armed=False, connected=False, resources=self._res)
 
-    def on_active_map_slot_changed(self, map_slot: int | None) -> None:
-        del map_slot
+    def required_telemetry_semantics(self) -> frozenset[str]:
+        return frozenset({"active_map_slot"})
+
+    def on_telemetry_context(self, values) -> None:
+        self.telemetry_context = dict(values)
 
     def close(self) -> None:
         self._listeners.clear()
@@ -412,12 +422,14 @@ class LiveTuningMetadataAndContractsTest(unittest.TestCase):
         self.assertIsInstance(lt, LiveTuningRomMeta)
         assert lt is not None
         self.assertEqual(lt.protocol, "generic_ramtune_v1")
-        self.assertEqual(lt.pool_size, 2048)
-        self.assertEqual(lt.max_slots, 16)
-        self.assertEqual(lt.max_slot_length, 512)
-        self.assertEqual(lt.staging_size, 128)
-        self.assertEqual(lt.pool_base, 0x20001000)
         self.assertEqual(lt.allowed_windows, ((0x0100, 0x0200), (0x0240, 0x02C0)))
+        self.assertEqual(lt.capabilities, frozenset({"ram_overlay", "direct_scalar"}))
+        self.assertEqual(lt.bus_coexistence, "shared_can_control")
+        self.assertEqual(lt.safety_semantics, ("engine_speed", "knock_retard", "afr_b1"))
+        self.assertEqual(lt.protocol_meta["pool_size"], 2048)
+        self.assertEqual(lt.protocol_meta["max_slots"], 16)
+        self.assertEqual(lt.protocol_meta["pool_base"], 0x20001000)
+        self.assertEqual(len(lt.protocol_meta["direct_scalars"]), 2)
 
         self.assertTrue(lt.contains_rom_range(0x0100, 0x100))
         self.assertTrue(lt.contains_rom_range(0x0240, 0x80))
@@ -426,38 +438,21 @@ class LiveTuningMetadataAndContractsTest(unittest.TestCase):
         self.assertFalse(lt.contains_rom_range(0x0120, 0))
         self.assertFalse(lt.contains_rom_range(0x0120, -4))
 
-        s0 = lt.scalar_by_id(0)
-        self.assertIsInstance(s0, LiveTuningDirectScalarMeta)
-        assert s0 is not None
-        self.assertEqual(s0.name, "fuel_k_factor")
-        self.assertEqual(s0.rom_addr, 0x0110)
-        self.assertEqual(s0.width, 2)
-        self.assertEqual(s0.total_bytes, 2)
-        self.assertEqual(s0.allowed_sub_offs, (0,))
-        self.assertTrue(s0.reject_zero)
-        self.assertFalse(s0.requires_mscf)
-
-        s7 = lt.scalar_by_id(7)
-        assert s7 is not None
-        self.assertIsNone(s7.rom_addr)
-        self.assertEqual(s7.shadow_off, 0x10)
-        self.assertEqual(s7.total_bytes, 8)
-        self.assertEqual(s7.allowed_sub_offs, (0, 2, 4, 6))
-        self.assertTrue(s7.requires_mscf)
-        self.assertIsNone(lt.scalar_by_id(99))
-
         fuel = rom.table_by_id("fuel_map")
         assert fuel is not None
         self.assertIsInstance(fuel.live_tuning, LiveTuningTableMeta)
         assert fuel.live_tuning is not None
         self.assertTrue(fuel.live_tuning.is_live_tunable)
-        self.assertEqual(fuel.live_tuning.capability, "2d_finisher")
-        self.assertEqual(fuel.live_tuning.linked_addresses, (0x0130, 0x0140))
-        self.assertEqual(fuel.live_tuning.map_slot, 1)
+        self.assertEqual(fuel.live_tuning.mode, "ram_overlay")
+        self.assertEqual(fuel.live_tuning.context_selector, {"active_map_slot": 1})
+        self.assertEqual(fuel.live_tuning.protocol_meta["capability"], "2d_finisher")
+        self.assertEqual(fuel.live_tuning.protocol_meta["linked_addresses"], [0x0130, 0x0140])
 
         assert fuel.x_axis is not None and fuel.x_axis.live_tuning is not None
+        self.assertEqual(fuel.x_axis.semantics, ("engine_speed",))
+        self.assertEqual(fuel.x_axis.scale_expr, "x * 1.0")
         self.assertTrue(fuel.x_axis.live_tuning.is_live_tunable)
-        self.assertEqual(fuel.x_axis.live_tuning.capability, "explicit_axis")
+        self.assertEqual(fuel.x_axis.live_tuning.mode, "ram_overlay")
         self.assertEqual(fuel.x_axis.live_tuning.axis_mono, "u8")
 
         assert fuel.y_axis is not None
@@ -466,24 +461,24 @@ class LiveTuningMetadataAndContractsTest(unittest.TestCase):
         rev = rom.table_by_id("rev_limit_map1")
         assert rev is not None and rev.live_tuning is not None
         self.assertTrue(rev.live_tuning.is_live_tunable)
-        self.assertEqual(rev.live_tuning.scalar_id, 7)
-        self.assertEqual(rev.live_tuning.sub_off, 2)
-        self.assertEqual(rev.live_tuning.map_slot, 1)
+        self.assertEqual(rev.live_tuning.mode, "direct_scalar")
+        self.assertEqual(rev.live_tuning.context_selector, {"active_map_slot": 1})
+        self.assertEqual(rev.live_tuning.protocol_meta["scalar_id"], 7)
 
         flash_only = rom.table_by_id("flash_only_tbl")
         assert flash_only is not None and flash_only.live_tuning is not None
         self.assertFalse(flash_only.live_tuning.is_live_tunable)
 
-    def test_neutral_defaults_for_live_tuning_rom_and_table_meta(self) -> None:
+    def test_neutral_defaults_and_semantic_axis_tracker_binding(self) -> None:
         default_rom_meta = LiveTuningRomMeta()
         self.assertEqual(default_rom_meta.protocol, "")
-        self.assertEqual(default_rom_meta.pool_base, 0)
-        self.assertEqual(default_rom_meta.pool_size, 0)
         self.assertEqual(default_rom_meta.allowed_windows, ())
-        self.assertEqual(default_rom_meta.direct_scalars, ())
+        self.assertEqual(default_rom_meta.capabilities, frozenset())
+        self.assertEqual(default_rom_meta.safety_semantics, ())
+        self.assertEqual(dict(default_rom_meta.protocol_meta), {})
 
         default_tbl_meta = LiveTuningTableMeta()
-        self.assertEqual(default_tbl_meta.capability, "flash_only")
+        self.assertEqual(default_tbl_meta.mode, "flash_only")
         self.assertFalse(default_tbl_meta.is_live_tunable)
 
         pack = parse_definition_pack_document(
@@ -492,49 +487,56 @@ class LiveTuningMetadataAndContractsTest(unittest.TestCase):
         rom = pack.by_id("SYNTH_LT01")
         assert rom is not None and rom.live_tuning is not None
         self.assertEqual(rom.live_tuning.protocol, "")
-        self.assertEqual(rom.live_tuning.pool_base, 0)
-        self.assertIsNone(rom.live_tuning.config_addr)
+        self.assertEqual(dict(rom.live_tuning.protocol_meta), {})
 
-    def test_live_tuning_rom_meta_config_addr_parsing_and_validation(self) -> None:
-        self.assertIsNone(LiveTuningRomMeta().config_addr)
+        # Verify declarative AxisDef.semantics resolves through attached controller catalog
+        from nulz.channels import ChannelCatalog, ChannelSpec
 
-        doc_int = _sample_pack_dict()
-        doc_int["roms"][0]["live_tuning"]["config_addr"] = 0x00142300
-        rom_int = parse_definition_pack_document(doc_int).by_id("SYNTH_LT01")
-        assert rom_int is not None and rom_int.live_tuning is not None
-        self.assertEqual(rom_int.live_tuning.config_addr, 0x00142300)
+        session = RomSession(rom, bytes(_make_sample_image()))
+        tracker = RomLiveTracker(session)
+        fake_ctrl = mock.MagicMock()
+        fake_ctrl.catalog = ChannelCatalog(
+            (
+                ChannelSpec(
+                    key="custom_ecu_rpm",
+                    label="Custom ECU RPM",
+                    group="Engine",
+                    unit="RPM",
+                    semantics=("engine_speed",),
+                    semantic_priority=10,
+                ),
+            )
+        )
+        tracker.attach_controller(fake_ctrl)
+        self.assertEqual(tracker.binding_for("fuel_map").x_channel, "custom_ecu_rpm")
 
-        doc_hex = _sample_pack_dict()
-        doc_hex["roms"][0]["live_tuning"]["config_addr"] = "0x000DBF00"
-        rom_hex = parse_definition_pack_document(doc_hex).by_id("SYNTH_LT01")
-        assert rom_hex is not None and rom_hex.live_tuning is not None
-        self.assertEqual(rom_hex.live_tuning.config_addr, 0x000DBF00)
-
-        for bad_val in (True, -1):
-            doc_bad = _sample_pack_dict()
-            doc_bad["roms"][0]["live_tuning"]["config_addr"] = bad_val
-            with self.assertRaises(ValueError):
-                parse_definition_pack_document(doc_bad)
+    def test_live_tuning_invalid_protocol_meta_rejected(self) -> None:
+        doc_bad = _sample_pack_dict()
+        doc_bad["roms"][0]["live_tuning"]["protocol_meta"] = ["not-a-dict"]
+        with self.assertRaises(ValueError):
+            parse_definition_pack_document(doc_bad)
 
     def test_live_tuning_status_error_and_protocol_exports(self) -> None:
-        slot = LiveSlotAllocation(
-            slot=0,
-            rom_addr=0x0120,
-            pool_off=0x00,
-            length=8,
-            flags=1,
-            gen=2,
+        alloc = LiveAllocationItem(
+            item_id="slot:0",
             table_name="Base Fuel Map",
+            rom_addr=0x0120,
+            length=8,
+            state="active",
+            detail="slot #0",
+            protocol_meta={"slot": 0, "pool_off": 0},
         )
+        res_slots = LiveResourceUsage("Slots", 1, 16)
+        res_pool = LiveResourceUsage("RAM Pool", 8, 2048, "B")
         status = LiveTuningStatus(
             armed=True,
             connected=True,
-            active_slots=(slot,),
-            pool_used=8,
-            pool_size=2048,
+            allocations=(alloc,),
+            resources=(res_slots, res_pool),
             fingerprint_hex="DEADBEEF",
         )
-        self.assertEqual(status.active_slot_count, 1)
+        self.assertEqual(status.active_allocation_count, 1)
+        self.assertEqual(res_pool.format_short(), "RAM Pool: 8/2048 B")
         self.assertEqual(LiveSyncState.SYNCED.value, "synced")
 
         err = LiveTuningError("gate rejected", status="ERR_LOCKED")
@@ -556,16 +558,18 @@ class LiveTuningMetadataAndContractsTest(unittest.TestCase):
             "LiveTuningSession",
             "LiveSyncState",
             "LiveTuningError",
-            "LiveSlotAllocation",
+            "LiveAllocationItem",
+            "LiveResourceUsage",
             "LiveTuningStatus",
             "LiveTuningStateListener",
             "LiveTuningTableMeta",
-            "LiveTuningDirectScalarMeta",
             "LiveTuningRomMeta",
             "TransactionListener",
         ):
             self.assertTrue(hasattr(sdk, name), f"nulz.sdk missing {name}")
             self.assertIn(name, sdk.__all__)
+        self.assertFalse(hasattr(sdk, "LiveTuningDirectScalarMeta"))
+        self.assertFalse(hasattr(sdk, "LiveSlotAllocation"))
 
 
 class RomSessionLiveHooksTest(unittest.TestCase):

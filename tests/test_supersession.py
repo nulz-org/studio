@@ -313,8 +313,8 @@ class TableInheritanceAndSplitPackTests(unittest.TestCase):
     """Tests for inherits_tables_from, multi-file *.romdef.json packs, and RomSupersession."""
 
     def test_inherits_tables_from_single_file_preserves_sibling_metadata(self) -> None:
-        base_lt = {"protocol": "test-lt", "pool_size": 256, "max_slots": 4}
-        sib_lt = {"protocol": "test-lt", "pool_size": 512, "max_slots": 8}
+        base_lt = {"protocol": "test-lt", "protocol_meta": {"pool_size": 256, "max_slots": 4}}
+        sib_lt = {"protocol": "test-lt", "protocol_meta": {"pool_size": 512, "max_slots": 8}}
         doc = {
             "schema_version": 1,
             "roms": [
@@ -339,7 +339,7 @@ class TableInheritanceAndSplitPackTests(unittest.TestCase):
         self.assertEqual(sib.rom_id.xmlid, "CAL_SIB")
         self.assertEqual(sib.rom_id.internal_id_string, "CAL_SIB")
         assert sib.live_tuning is not None
-        self.assertEqual(sib.live_tuning.pool_size, 512)
+        self.assertEqual(sib.live_tuning.protocol_meta["pool_size"], 512)
         self.assertEqual(sib.source_path, Path("single.json"))
 
     def test_inherits_tables_from_rejections(self) -> None:

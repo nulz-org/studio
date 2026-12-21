@@ -66,7 +66,7 @@ def live_badge_presentation(
     """Return ``(label, accent_hex, tooltip)`` for a table/param live-tuning badge."""
     meta = tbl.live_tuning
     is_live = bool(meta is not None and meta.is_live_tunable)
-    cap = meta.capability if meta is not None else "flash_only"
+    cap = meta.mode if meta is not None else "flash_only"
     if not is_live:
         if (is_modified and live_armed) or sync_state == LiveSyncState.FAILED:
             return (

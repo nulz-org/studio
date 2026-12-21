@@ -1066,7 +1066,7 @@ class DashboardController(
         self,
         cb: Callable[[str], None],
     ) -> None:
-        """Subscribe to bus lifecycle events ('disconnected', 'ecu_reset', 'map_slot_changed')."""
+        """Subscribe to bus lifecycle events ('disconnected', 'ecu_reset', 'telemetry_context_changed')."""
         with self._bus_lifecycle_lock:
             if cb not in self._bus_lifecycle_listeners:
                 self._bus_lifecycle_listeners.append(cb)
