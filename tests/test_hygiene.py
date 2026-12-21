@@ -16,10 +16,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class HygieneChecksTest(unittest.TestCase):
-    def test_version_is_1_0_0_and_matches_pyproject(self) -> None:
+    def test_version_is_valid_semver_and_matches_pyproject(self) -> None:
         pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         pyproject_version = pyproject["project"]["version"]
-        self.assertEqual(nulz.__version__, "1.0.0")
+        self.assertIsNotNone(check_hygiene.SEMVER_RE.fullmatch(nulz.__version__))
         self.assertEqual(pyproject_version, nulz.__version__)
         self.assertEqual(check_hygiene.check_version_parity(), [])
 

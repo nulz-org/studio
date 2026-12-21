@@ -2360,6 +2360,196 @@ class ExternalSensorsAndTimelineMergeTests(unittest.TestCase):
             finally:
                 ctrl.close(timeout=2.0)
 
+    def test_j2534_overflow_partial_timeout_and_batched_bridge_reads(self) -> None:
+        from nulz.transport.j2534 import (
+            J2534_ERR_BUFFER_FULL,
+            J2534_ERR_BUFFER_OVERFLOW,
+            J2534_ERR_FAILED,
+            J2534_ERR_INVALID_CHANNEL_ID,
+            J2534_ERR_TIMEOUT,
+            _SubprocessJ2534Api,
+        )
+
+        # 1. Single-msg DLL returning ERR_BUFFER_OVERFLOW (with and without frames)
+        #    and ERR_TIMEOUT with a returned message must stay connected and preserve frames.
+        class _OverflowDll(_MockJ2534Dll):
+            def __init__(self) -> None:
+                super().__init__()
+                self.scripted: list[tuple[int, PASSTHRU_MSG | None]] = []
+
+            def PassThruReadMsgs(self, _ch: int, msg_ptr, num_ptr, _to_ms: int) -> int:
+                if not self.scripted:
+                    num_ptr._obj.value = 0
+                    return J2534_ERR_BUFFER_EMPTY
+                st, src = self.scripted.pop(0)
+                if src is None:
+                    num_ptr._obj.value = 0
+                    return st
+                dst = msg_ptr._obj
+                dst.ProtocolID = src.ProtocolID
+                dst.RxStatus = src.RxStatus
+                dst.TxFlags = src.TxFlags
+                dst.Timestamp = src.Timestamp
+                dst.DataSize = src.DataSize
+                for idx in range(src.DataSize):
+                    dst.Data[idx] = src.Data[idx]
+                num_ptr._obj.value = 1
+                return st
+
+        def _can_msg(arb_id: int, payload: bytes, ts: int = 1_000_000) -> PASSTHRU_MSG:
+            m = PASSTHRU_MSG()
+            m.ProtocolID = J2534_PROTOCOL_CAN
+            m.Timestamp = ts
+            raw = struct.pack(">I", arb_id) + payload
+            m.DataSize = len(raw)
+            for idx, b in enumerate(raw):
+                m.Data[idx] = b
+            return m
+
+        dll = _OverflowDll()
+        dll.scripted = [
+            (J2534_ERR_BUFFER_OVERFLOW, _can_msg(0x180, b"\x15\xE0\x00\x00\x00\x00\x00\x00", 1000)),
+            (J2534_ERR_BUFFER_OVERFLOW, None),
+            (J2534_ERR_TIMEOUT, _can_msg(0x551, b"\x78\x00\x00\x00\x00\x00\x00\x00", 2000)),
+            (J2534_ERR_TIMEOUT, None),
+        ]
+        prov = J2534Transport(dll_loader=lambda _p: dll)
+        with prov.open(
+            TransportConfig(provider_id="j2534", interface="can", channel="smj2534.dll", bitrate=500_000)
+        ) as conn:
+            self.assertTrue(conn.is_transient_error(J2534Error("PassThruReadMsgs", J2534_ERR_BUFFER_OVERFLOW)))
+            self.assertTrue(conn.is_transient_error(J2534Error("PassThruReadMsgs", J2534_ERR_BUFFER_EMPTY)))
+            self.assertTrue(conn.is_transient_error(J2534Error("PassThruReadMsgs", J2534_ERR_TIMEOUT)))
+            self.assertTrue(conn.is_transient_error(J2534Error("PassThruReadMsgs", J2534_ERR_BUFFER_FULL)))
+            self.assertFalse(conn.is_transient_error(J2534Error("PassThruReadMsgs", J2534_ERR_DEVICE_NOT_CONNECTED)))
+            self.assertFalse(conn.is_transient_error(J2534Error("PassThruReadMsgs", J2534_ERR_INVALID_CHANNEL_ID)))
+            self.assertFalse(conn.is_transient_error(J2534Error("PassThruReadMsgs", J2534_ERR_FAILED)))
+
+            f1 = conn.recv_frame(timeout_s=0.05)
+            self.assertIsNotNone(f1)
+            assert f1 is not None
+            self.assertEqual(f1.arbitration_id, 0x180)
+            self.assertEqual(conn.rx_overflow_count, 1)
+
+            # Empty overflow on non-blocking poll returns None without raising.
+            self.assertIsNone(conn.recv_frame(timeout_s=0.0))
+            self.assertEqual(conn.rx_overflow_count, 2)
+
+            # Partial timeout still returns the received message.
+            f2 = conn.recv_frame(timeout_s=0.05)
+            self.assertIsNotNone(f2)
+            assert f2 is not None
+            self.assertEqual(f2.arbitration_id, 0x551)
+
+            # Empty timeout returns None.
+            self.assertIsNone(conn.recv_frame(timeout_s=0.05))
+
+        # 1b. Buggy DLL returning ERR_BUFFER_EMPTY without zeroing *pNumMsgs must NOT emit garbage.
+        class _DirtyEmptyDll(_MockJ2534Dll):
+            def PassThruReadMsgs(self, _ch: int, _msg_ptr, _num_ptr, _to_ms: int) -> int:
+                return J2534_ERR_BUFFER_EMPTY
+
+        prov_dirty = J2534Transport(dll_loader=lambda _p: _DirtyEmptyDll())
+        with prov_dirty.open(
+            TransportConfig(provider_id="j2534", interface="can", channel="dirty.dll", bitrate=500_000)
+        ) as conn_dirty:
+            self.assertIsNone(conn_dirty.recv_frame(timeout_s=0.0))
+
+        # 2. Subprocess RPC bridge drains multi-frame batches in a single RPC round-trip
+        #    and flush() discards queued local batch frames.
+        with tempfile.TemporaryDirectory() as td:
+            bridge_script = Path(td) / "batch_bridge.py"
+            bridge_script.write_text(
+                "\n".join(
+                    [
+                        "import struct, sys",
+                        "stdin = sys.stdin.buffer",
+                        "stdout = sys.stdout.buffer",
+                        "def read_exact(n):",
+                        "    b = bytearray()",
+                        "    while len(b) < n:",
+                        "        c = stdin.read(n - len(b))",
+                        "        if not c: return b''",
+                        "        b.extend(c)",
+                        "    return bytes(b)",
+                        "def send(st, body=b''):",
+                        "    p = struct.pack('<i', st) + body",
+                        "    stdout.write(struct.pack('<I', len(p)) + p)",
+                        "    stdout.flush()",
+                        "def enc(proto, rx, tx, ts, ex, data):",
+                        "    return struct.pack('<6I', proto, rx, tx, ts, ex, len(data)) + data",
+                        "rx_queue = [",
+                        "    (5, 0, 0, 1000, 0, struct.pack('>I', 0x180) + bytes([1, 2, 3, 4, 5, 6, 7, 8])),",
+                        "    (5, 0x08, 0, 1100, 0, struct.pack('>I', 0x7E0) + bytes([0]*8)),",
+                        "    (5, 0, 0, 1200, 0, struct.pack('>I', 0x551) + bytes([9, 8, 7, 6, 5, 4, 3, 2])),",
+                        "    (5, 0, 0, 1300, 0, struct.pack('>I', 0x280) + bytes([4, 4, 4, 4, 4, 4, 4, 4])),",
+                        "]",
+                        "read_calls = 0",
+                        "while True:",
+                        "    hdr = read_exact(4)",
+                        "    if not hdr: break",
+                        "    (plen,) = struct.unpack('<I', hdr)",
+                        "    req = read_exact(plen)",
+                        "    if not req: break",
+                        "    op, body = req[0], req[1:]",
+                        "    if op == 0x01:",
+                        "        send(0)",
+                        "    elif op == 0x02:",
+                        "        send(0, struct.pack('<I', 1))",
+                        "    elif op == 0x04:",
+                        "        send(0, struct.pack('<I', 2))",
+                        "    elif op == 0x08:",
+                        "        send(0, struct.pack('<I', 3))",
+                        "    elif op == 0x06:",
+                        "        read_calls += 1",
+                        "        _ch, max_msgs, _to_ms = struct.unpack_from('<3I', body, 0)",
+                        "        if not rx_queue:",
+                        "            send(0x10, struct.pack('<I', 0))",
+                        "        else:",
+                        "            taken = rx_queue[:max_msgs]",
+                        "            del rx_queue[:max_msgs]",
+                        "            # Return ERR_BUFFER_OVERFLOW on the first batch to verify non-fatal batch drain.",
+                        "            st = 0x12 if read_calls == 1 else 0",
+                        "            send(st, struct.pack('<I', len(taken)) + b''.join(enc(*m) for m in taken))",
+                        "    elif op == 0x0A:",
+                        "        _ch, iid = struct.unpack_from('<2I', body, 0)",
+                        "        if iid == 0x03:",
+                        "            send(0, struct.pack('<I', read_calls * 1000))",
+                        "        else:",
+                        "            send(0)",
+                        "    elif op in (0x03, 0x05, 0x09):",
+                        "        send(0)",
+                        "    elif op == 0x0F:",
+                        "        send(0)",
+                        "        break",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            prov_rpc = J2534Transport(
+                dll_loader=lambda path: _SubprocessJ2534Api(
+                    path, bridge_command=[sys.executable, str(bridge_script)]
+                )
+            )
+            with prov_rpc.open(
+                TransportConfig(provider_id="j2534", interface="can", channel="smj2534.dll", bitrate=500_000)
+            ) as conn_rpc:
+                f_a = conn_rpc.recv_frame(timeout_s=0.1)
+                self.assertIsNotNone(f_a)
+                assert f_a is not None
+                self.assertEqual(f_a.arbitration_id, 0x180)
+                self.assertEqual(conn_rpc.rx_overflow_count, 1)
+                # Second frame comes directly from local batch queue (still 1 RPC total!).
+                f_b = conn_rpc.recv_frame(timeout_s=0.0)
+                self.assertIsNotNone(f_b)
+                assert f_b is not None
+                self.assertEqual(f_b.arbitration_id, 0x551)
+                # Expose read_calls via mocked READ_VBATT (1.0 V == 1 RPC).
+                self.assertAlmostEqual(conn_rpc.read_battery_voltage(), 1.0, places=3)
+                # flush() discards the remaining locally queued frame (0x280).
+                conn_rpc.flush()
+                self.assertIsNone(conn_rpc.recv_frame(timeout_s=0.0))
+
 
 if __name__ == "__main__":
     unittest.main()

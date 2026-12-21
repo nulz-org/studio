@@ -8,6 +8,7 @@ injection for deterministic cross-platform unit testing.
 
 from __future__ import annotations
 
+from collections import deque
 import ctypes
 from dataclasses import dataclass, field
 import os
@@ -79,6 +80,9 @@ J2534_IOCTL_READ_PROG_VOLTAGE = 0x0E
 # Out-of-process 32-bit bridge binary RPC opcodes (matches j2534_bridge.c)
 J2534_BRIDGE_EXE_NAME = "nulz-j2534-x86.exe"
 _RPC_MAX_FRAME_LEN = 64 * 1024
+# Matches MAX_BATCH_MSGS in j2534_bridge.c so batched reads stay wire-compatible
+# with both current and rc.1 compiled 32-bit bridge binaries.
+_J2534_CAN_BATCH_SIZE = 8
 _RPC_OP_PING = 0x00
 _RPC_OP_LOAD_DLL = 0x01
 _RPC_OP_OPEN = 0x02
@@ -479,6 +483,8 @@ class _CtypesJ2534Api:
         else:
             lib = ctypes.CDLL(resolved_path)
         self._lib = lib
+        self._batch_lock = threading.Lock()
+        self._batch_buf: Any = None
 
     def close_api(self) -> None:
         handle = self._dll_dir_handle
@@ -527,6 +533,38 @@ class _CtypesJ2534Api:
                 ctypes.c_uint32(timeout_ms),
             )
         )
+
+    def read_msgs_batch(
+        self, channel_id: int, max_msgs: int, timeout_ms: int
+    ) -> tuple[int, list[tuple[int, int, bytes]]]:
+        """Read up to ``max_msgs`` messages into a reused ctypes buffer."""
+        n = max(1, min(int(max_msgs), _J2534_CAN_BATCH_SIZE))
+        with self._batch_lock:
+            buf = self._batch_buf
+            if buf is None:
+                buf = (PASSTHRU_MSG * _J2534_CAN_BATCH_SIZE)()
+                self._batch_buf = buf
+            for idx in range(n):
+                buf[idx].DataSize = 0
+                buf[idx].RxStatus = 0
+            num = ctypes.c_uint32(n)
+            status = int(
+                self._lib.PassThruReadMsgs(
+                    ctypes.c_uint32(channel_id),
+                    buf,
+                    ctypes.byref(num),
+                    ctypes.c_uint32(timeout_ms),
+                )
+            )
+            if status == J2534_ERR_BUFFER_EMPTY:
+                return status, []
+            count = min(int(num.value), n)
+            items = [
+                (int(buf[idx].RxStatus), int(buf[idx].Timestamp), _extract_msg_bytes(buf[idx]))
+                for idx in range(count)
+                if int(buf[idx].DataSize) > 0
+            ]
+        return status, items
 
     def PassThruWriteMsgs(
         self, channel_id: int, msgs_ptr: Any, num_msgs_ptr: Any, timeout_ms: int
@@ -626,8 +664,8 @@ def _decode_rpc_msg(buf: bytes, offset: int) -> tuple[PASSTHRU_MSG, int]:
     msg.Timestamp = ts
     msg.ExtraDataIndex = extra_idx
     msg.DataSize = size
-    for i, b in enumerate(buf[offset : offset + size]):
-        msg.Data[i] = b
+    if size:
+        ctypes.memmove(msg.Data, buf[offset : offset + size], size)
     return msg, offset + size
 
 
@@ -847,6 +885,32 @@ class _SubprocessJ2534Api:
             num_obj.value = written
         return st
 
+    def read_msgs_batch(
+        self, channel_id: int, max_msgs: int, timeout_ms: int
+    ) -> tuple[int, list[tuple[int, int, bytes]]]:
+        """Read up to ``max_msgs`` messages in one RPC without PASSTHRU_MSG allocations."""
+        n = max(1, min(int(max_msgs), _J2534_CAN_BATCH_SIZE))
+        req = struct.pack("<3I", int(channel_id), n, int(timeout_ms))
+        st, body = self._rpc(_RPC_OP_READ_MSGS, req)
+        st = self._require_j2534_status("PassThruReadMsgs", st, body)
+        if st == J2534_ERR_BUFFER_EMPTY or len(body) < 4:
+            return st, []
+        (count,) = struct.unpack_from("<I", body, 0)
+        offset = 4
+        items: list[tuple[int, int, bytes]] = []
+        limit = min(int(count), n)
+        for _ in range(limit):
+            if offset + 24 > len(body):
+                raise TransportError("J2534 bridge returned truncated PASSTHRU_MSG header")
+            _proto, rx_st, _tx_fl, ts, _extra_idx, size = struct.unpack_from("<6I", body, offset)
+            offset += 24
+            if size > 4128 or offset + size > len(body):
+                raise TransportError("J2534 bridge returned truncated PASSTHRU_MSG payload")
+            raw = body[offset : offset + size]
+            offset += size
+            items.append((int(rx_st), int(ts), raw))
+        return st, items
+
     def PassThruWriteMsgs(
         self, channel_id: int, msgs_ptr: Any, num_msgs_ptr: Any, timeout_ms: int
     ) -> int:
@@ -997,8 +1061,8 @@ def _make_passthru_msg(
     msg.TxFlags = int(tx_flags)
     msg.DataSize = len(data)
     msg.ExtraDataIndex = 0
-    for idx, b in enumerate(data):
-        msg.Data[idx] = b
+    if data:
+        ctypes.memmove(msg.Data, data, len(data))
     return msg
 
 
@@ -1024,7 +1088,22 @@ class J2534Connection(TransportConnection):
         self._protocol_id: int = J2534_PROTOCOL_CAN
         self._filter_ids: list[int] = []
         self._isotp_fc_pairs: set[tuple[int, int, bool]] = set()
+        self._can_rx_queue: deque[FrameRecord] = deque()
+        self._rx_overflow_count: int = 0
         self._kline_rx_buf = bytearray()
+
+    @property
+    def rx_overflow_count(self) -> int:
+        return self._rx_overflow_count
+
+    def is_transient_error(self, error: Exception) -> bool:
+        """Treat J2534 RX/TX queue overflow, empty, timeout, and full statuses as recoverable."""
+        return isinstance(error, J2534Error) and error.status in (
+            J2534_ERR_BUFFER_OVERFLOW,
+            J2534_ERR_BUFFER_EMPTY,
+            J2534_ERR_TIMEOUT,
+            J2534_ERR_BUFFER_FULL,
+        )
 
     @property
     def protocol_id(self) -> int:
@@ -1224,7 +1303,8 @@ class J2534Connection(TransportConnection):
         )
 
     def flush(self) -> None:
-        """Clear local K-Line buffer and hardware J2534 RX/TX queues."""
+        """Clear local RX buffers and hardware J2534 RX/TX queues."""
+        self._can_rx_queue.clear()
         self._kline_rx_buf.clear()
         api = self._api
         ch_id = self._channel_id
@@ -1257,6 +1337,7 @@ class J2534Connection(TransportConnection):
         self._device_id = None
         self._filter_ids.clear()
         self._isotp_fc_pairs.clear()
+        self._can_rx_queue.clear()
         self._kline_rx_buf.clear()
         self._open = False
         if api is None:
@@ -1281,6 +1362,43 @@ class J2534Connection(TransportConnection):
                     pass
             self._api = None
 
+    def _enqueue_can_items(
+        self,
+        items: Sequence[tuple[int, int, bytes]],
+    ) -> int:
+        """Decode raw J2534 CAN tuples into ``_can_rx_queue``; return skipped count."""
+        skipped = 0
+        now_mono = time.monotonic()
+        for rx_status, ts_us, raw in items:
+            if (rx_status & J2534_RX_IGNORE_MASK) or len(raw) < 4:
+                skipped += 1
+                continue
+            arb_id = struct.unpack(">I", raw[:4])[0]
+            payload = raw[4:]
+            is_ext = bool(rx_status & J2534_CAN_29BIT_ID) or arb_id > 0x7FF
+            self._can_rx_queue.append(
+                FrameRecord(
+                    arbitration_id=arb_id,
+                    data=payload,
+                    timestamp=ts_us / 1_000_000.0,
+                    received_monotonic=now_mono,
+                    is_extended_id=is_ext,
+                    is_remote_frame=False,
+                    is_error_frame=False,
+                    dlc=len(payload),
+                )
+            )
+        return skipped
+
+    def _validate_read_status(self, call_name: str, status: int) -> None:
+        """Handle SAE J2534-1 PassThruReadMsgs statuses; overflow is non-fatal."""
+        if status == J2534_ERR_BUFFER_OVERFLOW:
+            self._rx_overflow_count += 1
+            return
+        if status in (J2534_STATUS_NOERROR, J2534_ERR_BUFFER_EMPTY, J2534_ERR_TIMEOUT):
+            return
+        self._check(call_name, status)
+
     def recv_frame(self, timeout_s: float = 0.1) -> FrameRecord | None:
         api = self._api
         ch_id = self._channel_id
@@ -1288,9 +1406,53 @@ class J2534Connection(TransportConnection):
             raise TransportError("J2534 channel is not open")
         if self._protocol_id != J2534_PROTOCOL_CAN:
             raise TransportError("recv_frame requires J2534 CAN protocol")
+        if self._can_rx_queue:
+            return self._can_rx_queue.popleft()
         timeout_val = max(0.0, float(timeout_s))
         deadline = time.monotonic() + timeout_val
         skipped = 0
+        read_batch = getattr(api, "read_msgs_batch", None)
+        if callable(read_batch):
+            tried_nonblocking = False
+            while True:
+                if timeout_val == 0.0 or not tried_nonblocking:
+                    tried_nonblocking = True
+                    status, batch = read_batch(ch_id, _J2534_CAN_BATCH_SIZE, 0)
+                    self._validate_read_status("PassThruReadMsgs", status)
+                    if batch:
+                        skipped += self._enqueue_can_items(batch)
+                        if self._can_rx_queue:
+                            return self._can_rx_queue.popleft()
+                        if timeout_val > 0.0:
+                            if time.monotonic() >= deadline:
+                                return None
+                            tried_nonblocking = False
+                        elif skipped >= 64:
+                            return None
+                        continue
+                    if timeout_val == 0.0:
+                        return None
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return None
+                rem_ms = max(1, int(round(rem * 1000.0)))
+                status, batch = read_batch(ch_id, 1, rem_ms)
+                self._validate_read_status("PassThruReadMsgs", status)
+                if batch:
+                    skipped += self._enqueue_can_items(batch)
+                    if self._can_rx_queue:
+                        return self._can_rx_queue.popleft()
+                    if time.monotonic() >= deadline:
+                        return None
+                    tried_nonblocking = False
+                    continue
+                if status == J2534_ERR_TIMEOUT:
+                    return None
+                rem_after = deadline - time.monotonic()
+                if rem_after <= 0.0:
+                    return None
+                time.sleep(min(0.005, rem_after))
+
         while True:
             rem_ms = (
                 0
@@ -1302,48 +1464,25 @@ class J2534Connection(TransportConnection):
             status = api.PassThruReadMsgs(
                 ch_id, ctypes.byref(msg), ctypes.byref(num), rem_ms
             )
-            if status == J2534_ERR_TIMEOUT:
-                return None
-            if status != J2534_ERR_BUFFER_EMPTY:
-                self._check("PassThruReadMsgs", status)
+            self._validate_read_status("PassThruReadMsgs", status)
             if status == J2534_ERR_BUFFER_EMPTY or num.value == 0:
-                if timeout_val == 0.0:
+                if status == J2534_ERR_TIMEOUT or timeout_val == 0.0:
                     return None
                 rem_after = deadline - time.monotonic()
                 if rem_after <= 0.0:
                     return None
                 time.sleep(min(0.005, rem_after))
                 continue
-            if msg.RxStatus & J2534_RX_IGNORE_MASK:
-                skipped += 1
-                if timeout_val > 0.0:
-                    if time.monotonic() >= deadline:
-                        return None
-                elif skipped >= 64:
-                    return None
-                continue
-            raw = _extract_msg_bytes(msg)
-            if len(raw) < 4:
-                skipped += 1
-                if timeout_val > 0.0:
-                    if time.monotonic() >= deadline:
-                        return None
-                elif skipped >= 64:
-                    return None
-                continue
-            arb_id = struct.unpack(">I", raw[:4])[0]
-            payload = raw[4:]
-            is_ext = bool(msg.RxStatus & J2534_CAN_29BIT_ID) or arb_id > 0x7FF
-            return FrameRecord(
-                arbitration_id=arb_id,
-                data=payload,
-                timestamp=msg.Timestamp / 1_000_000.0,
-                received_monotonic=time.monotonic(),
-                is_extended_id=is_ext,
-                is_remote_frame=False,
-                is_error_frame=False,
-                dlc=len(payload),
+            skipped += self._enqueue_can_items(
+                ((int(msg.RxStatus), int(msg.Timestamp), _extract_msg_bytes(msg)),)
             )
+            if self._can_rx_queue:
+                return self._can_rx_queue.popleft()
+            if timeout_val > 0.0:
+                if time.monotonic() >= deadline:
+                    return None
+            elif skipped >= 64:
+                return None
 
     def send_frame(
         self,
@@ -1427,11 +1566,10 @@ class J2534Connection(TransportConnection):
             status = api.PassThruReadMsgs(
                 ch_id, ctypes.byref(msg), ctypes.byref(num), rem_ms
             )
-            if status == J2534_ERR_TIMEOUT:
-                return None
-            if status != J2534_ERR_BUFFER_EMPTY:
-                self._check("PassThruReadMsgs(ISO15765)", status)
+            self._validate_read_status("PassThruReadMsgs(ISO15765)", status)
             if status == J2534_ERR_BUFFER_EMPTY or num.value == 0:
+                if status == J2534_ERR_TIMEOUT:
+                    return None
                 rem_after = deadline - time.monotonic()
                 if rem_after <= 0.0:
                     return None
@@ -1489,11 +1627,10 @@ class J2534Connection(TransportConnection):
             status = api.PassThruReadMsgs(
                 ch_id, ctypes.byref(msg), ctypes.byref(num), rem_ms
             )
-            if status == J2534_ERR_TIMEOUT:
-                break
-            if status != J2534_ERR_BUFFER_EMPTY:
-                self._check("PassThruReadMsgs(K-Line)", status)
+            self._validate_read_status("PassThruReadMsgs(K-Line)", status)
             if status == J2534_ERR_BUFFER_EMPTY or num.value == 0:
+                if status == J2534_ERR_TIMEOUT:
+                    break
                 rem_after = deadline - time.monotonic()
                 if rem_after <= 0.0:
                     break
@@ -1533,11 +1670,10 @@ class J2534Connection(TransportConnection):
             status = api.PassThruReadMsgs(
                 ch_id, ctypes.byref(msg), ctypes.byref(num), rem_ms
             )
-            if status == J2534_ERR_TIMEOUT:
-                return None
-            if status != J2534_ERR_BUFFER_EMPTY:
-                self._check("PassThruReadMsgs(K-Line)", status)
+            self._validate_read_status("PassThruReadMsgs(K-Line)", status)
             if status == J2534_ERR_BUFFER_EMPTY or num.value == 0:
+                if status == J2534_ERR_TIMEOUT:
+                    return None
                 rem_after = deadline - time.monotonic()
                 if rem_after <= 0.0:
                     return None

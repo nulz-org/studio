@@ -93,9 +93,12 @@ class QtWorkbenchShellTest(unittest.TestCase):
             settings_path = Path(directory) / "settings.json"
             win = DashboardMainWindow(_make_plan(settings_path))
             try:
-                # Neutral nulz v1.0.0 branding + built-in Starter Telemetry workspace load on first start.
+                # Neutral nulz branding + built-in Starter Telemetry workspace load on first start.
                 self.assertEqual(PRODUCT_NAME, "nulz")
-                self.assertEqual(__version__, "1.0.0")
+                self.assertRegex(
+                    __version__,
+                    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$",
+                )
                 self.assertIn(PRODUCT_NAME, win.windowTitle())
                 self.assertEqual([t.name for t in win.workspace.tabs], ["Overview", "Performance"])
 
