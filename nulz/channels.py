@@ -448,13 +448,42 @@ class ChannelCatalog:
             and (replace_source is None or spec.source != replace_source)
         ]
         virtuals = [spec for spec in self._ordered if spec.is_virtual]
-        seen = {spec.key for spec in base} | {spec.key for spec in virtuals}
+        base_idx_by_key = {spec.key: i for i, spec in enumerate(base)}
+        virtual_keys = {spec.key for spec in virtuals}
+        seen = set(base_idx_by_key) | virtual_keys
         added: list[ChannelSpec] = []
         for spec in extra_channels:
             if not isinstance(spec, ChannelSpec):
                 continue
             key = spec.key.strip()
-            if not key or key in seen:
+            if not key or key in virtual_keys:
+                continue
+            if key in base_idx_by_key:
+                idx = base_idx_by_key[key]
+                existing = base[idx]
+                merged_sem = tuple(
+                    dict.fromkeys((*existing.semantics, *spec.semantics))
+                )
+                merged_prio = (
+                    min(existing.semantic_priority, spec.semantic_priority)
+                    if spec.semantics
+                    else existing.semantic_priority
+                )
+                if (
+                    merged_sem != existing.semantics
+                    or merged_prio != existing.semantic_priority
+                    or (not existing.description and spec.description)
+                    or (not existing.logparam and spec.logparam)
+                ):
+                    base[idx] = replace(
+                        existing,
+                        semantics=merged_sem,
+                        semantic_priority=merged_prio,
+                        description=existing.description or spec.description,
+                        logparam=existing.logparam or spec.logparam,
+                    )
+                continue
+            if key in seen:
                 continue
             seen.add(key)
             added.append(spec)

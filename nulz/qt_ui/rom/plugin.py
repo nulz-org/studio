@@ -7,7 +7,7 @@ import math
 import os
 from pathlib import Path
 import time
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 import uuid
 
 from PySide6.QtCore import QObject, QPoint, QSize, Qt, Signal
@@ -535,11 +535,14 @@ class RomWorkbenchPlugin:
         self._live_tuning_tx_session: RomSession | None = None
         self._live_popover: _LiveTuningPopover | None = None
         self._last_live_error_toasted: str = ""
+        self._last_telemetry_ctx: dict[str, Any] | None = None
         self._lt_bridge = _LiveTuningSignalBridge(window)
         self._lt_bridge.bus_event.connect(self._handle_bus_lifecycle_event)
         self._lt_bridge.status_changed.connect(self._apply_live_tuning_status)
         if hasattr(window.controller, "add_bus_lifecycle_listener"):
             window.controller.add_bus_lifecycle_listener(self._on_bus_lifecycle_event)
+        if hasattr(window.controller, "add_snapshot_listener"):
+            window.controller.add_snapshot_listener(self._on_telemetry_snapshot)
 
         # Register calibration widget specs and Qt factories.
         for spec in ROM_WIDGET_SPECS:
@@ -910,17 +913,20 @@ class RomWorkbenchPlugin:
         self._refresh_live_tuning_ui()
 
     def _collect_telemetry_context(
-        self, semantics: frozenset[str]
+        self,
+        semantics: frozenset[str],
+        *,
+        snapshot_values: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not semantics:
             return {}
         controller = self.window.controller
         model = getattr(controller, "model", None)
-        if model is None:
+        if model is None and snapshot_values is None:
             return {}
         catalog = getattr(controller, "catalog", None)
-        val_fn = getattr(model, "value", None)
-        raw_map = getattr(model, "raw", None)
+        val_fn = getattr(model, "value", None) if model is not None else None
+        raw_map = getattr(model, "raw", None) if model is not None else None
         out: dict[str, Any] = {}
         for tag in sorted(semantics):
             keys_to_try: list[str] = []
@@ -932,14 +938,16 @@ class RomWorkbenchPlugin:
                 keys_to_try.append(tag)
             for key in keys_to_try:
                 val: Any = None
-                if callable(val_fn):
+                if snapshot_values is not None and key in snapshot_values:
+                    val = snapshot_values.get(key)
+                if val is None and callable(val_fn):
                     try:
                         val = val_fn(key)
                     except Exception:
                         val = None
                 if val is None and isinstance(raw_map, dict):
                     val = raw_map.get(key)
-                if val is None:
+                if val is None and model is not None:
                     val = getattr(model, key, None)
                 if val is None or isinstance(val, bool):
                     continue
@@ -949,14 +957,48 @@ class RomWorkbenchPlugin:
                 break
         return out
 
-    def _sync_telemetry_context(self, mgr: LiveTuningManagerProtocol) -> None:
+    def _sync_telemetry_context(
+        self,
+        mgr: LiveTuningManagerProtocol,
+        *,
+        snapshot_values: Mapping[str, Any] | None = None,
+        force: bool = True,
+    ) -> None:
         req_fn = getattr(mgr, "required_telemetry_semantics", None)
         if not callable(req_fn):
             return
         semantics = frozenset(str(s) for s in (req_fn() or ()) if str(s))
-        ctx = self._collect_telemetry_context(semantics)
-        if ctx:
-            mgr.on_telemetry_context(ctx)
+        if not semantics:
+            return
+        found = self._collect_telemetry_context(
+            semantics, snapshot_values=snapshot_values
+        )
+        prev = self._last_telemetry_ctx
+        if not found:
+            if prev is None or all(v is None for v in prev.values()):
+                return
+            eff: dict[str, Any] = {tag: None for tag in sorted(semantics)}
+        else:
+            eff = {}
+            for tag in sorted(semantics):
+                if tag in found:
+                    eff[tag] = found[tag]
+                elif prev is not None and prev.get(tag) is not None:
+                    eff[tag] = None
+        if not force and prev == eff:
+            return
+        self._last_telemetry_ctx = dict(eff)
+        mgr.on_telemetry_context(eff)
+
+    def _on_telemetry_snapshot(
+        self, values: dict[str, float], _timestamp: float, _is_seek: bool
+    ) -> None:
+        if getattr(self.window, "closed", False):
+            return
+        mgr = self._live_tuning
+        if mgr is None:
+            return
+        self._sync_telemetry_context(mgr, snapshot_values=values, force=False)
 
     def _on_live_session_transaction(self, _tx: Any, _kind: str) -> None:
         self._last_live_error_toasted = ""
@@ -1063,6 +1105,7 @@ class RomWorkbenchPlugin:
         self._live_tuning_listener = None
         self._live_tuning_tx_session = None
         self._last_live_error_toasted = ""
+        self._last_telemetry_ctx = None
         if tx_session is not None and hasattr(tx_session, "remove_transaction_listener"):
             tx_session.remove_transaction_listener(self._on_live_session_transaction)
         if mgr is not None:
@@ -1672,6 +1715,10 @@ class RomWorkbenchPlugin:
         if hasattr(self.window.controller, "remove_bus_lifecycle_listener"):
             self.window.controller.remove_bus_lifecycle_listener(
                 self._on_bus_lifecycle_event
+            )
+        if hasattr(self.window.controller, "remove_snapshot_listener"):
+            self.window.controller.remove_snapshot_listener(
+                self._on_telemetry_snapshot
             )
         for sig, slot in (
             (self._lt_bridge.bus_event, self._handle_bus_lifecycle_event),

@@ -743,6 +743,9 @@ class CanFrameDecoderProvider(Protocol):
 
     Optional attributes/methods recognized by workbench consumers:
     - ``priority: int`` (ascending evaluation order; default ``100``)
+    - ``telemetry_def: TelemetryDef | None`` (declarative ``nulz.telemetry.v1`` definition)
+    - ``channel_defs() -> Sequence[ChannelSpec | ProtocolParameter]``
+    - ``supported_parameters() -> Sequence[ProtocolParameter]``
     - ``supported_can_ids() -> frozenset[int]``
     - ``can_handle_frame(can_id, *, is_extended_id=False) -> bool``
     - ``reset() -> None`` (reset stateful decoder buffers for a new session/replay)

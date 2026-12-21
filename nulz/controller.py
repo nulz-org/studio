@@ -470,6 +470,89 @@ class DashboardController(
             return True
         return writer.wait_idle(timeout=timeout)
 
+    def _can_decoder_channels(self) -> tuple[dashboard_channels.ChannelSpec, ...]:
+        """Collect ``ChannelSpec`` descriptors from registered CAN frame decoders."""
+        from nulz.telemetry import telemetry_def_channel_specs
+
+        extra_desc = self._plugin_channel_descriptions()
+        extra_aliases = self._plugin_channel_aliases()
+        specs: list[dashboard_channels.ChannelSpec] = []
+        seen: set[str] = set()
+        for decoder in self.plugin_host.can_decoders.providers():
+            did = getattr(decoder, "decoder_id", type(decoder).__name__)
+            tdef = getattr(decoder, "telemetry_def", None)
+            if tdef is not None and hasattr(tdef, "all_channel_defs"):
+                try:
+                    decoder_specs = telemetry_def_channel_specs(
+                        tdef, source="telemetry"
+                    )
+                except Exception:
+                    self.log.exception(
+                        "failed to project TelemetryDef channels from decoder %s",
+                        did,
+                    )
+                    continue
+                for spec in decoder_specs:
+                    if spec.key not in seen:
+                        seen.add(spec.key)
+                        specs.append(spec)
+                continue
+
+            raw_items: Sequence[Any] = ()
+            for attr_name in ("channel_defs", "supported_parameters"):
+                hook = getattr(decoder, attr_name, None)
+                if callable(hook):
+                    try:
+                        raw_items = tuple(hook() or ())
+                    except Exception:
+                        self.log.exception(
+                            "failed to query %s() from decoder %s",
+                            attr_name,
+                            did,
+                        )
+                        raw_items = ()
+                    break
+            for item in raw_items:
+                if isinstance(item, dashboard_channels.ChannelSpec):
+                    spec = item
+                else:
+                    key = str(getattr(item, "key", "") or "").strip()
+                    if not key:
+                        continue
+                    base_u = str(getattr(item, "unit", "") or "")
+                    extra_u = (
+                        item.extra_units()
+                        if hasattr(item, "extra_units") and callable(item.extra_units)
+                        else ()
+                    )
+                    lp = getattr(item, "logparam", None)
+                    raw_sem = getattr(item, "semantics", ()) or ()
+                    semantics = tuple(str(s).strip() for s in raw_sem if str(s).strip())
+                    spec = dashboard_channels.ChannelSpec(
+                        key=key,
+                        label=str(getattr(item, "label", key) or key),
+                        group=str(getattr(item, "group", "Telemetry") or "Telemetry"),
+                        unit=base_u,
+                        base_unit=base_u,
+                        digits=int(getattr(item, "digits", 2)),
+                        alias=str(getattr(item, "alias", "") or extra_aliases.get(key, "")),
+                        numeric=bool(getattr(item, "numeric", True)),
+                        hexadecimal=bool(getattr(item, "hexadecimal", False)),
+                        description=str(
+                            getattr(item, "description", "") or extra_desc.get(key, "")
+                        ),
+                        source="telemetry",
+                        raw_name=str(getattr(item, "param_id", key) or key),
+                        semantics=semantics,
+                        semantic_priority=int(getattr(item, "semantic_priority", 100)),
+                        logparam=str(lp).strip() if lp else None,
+                        unit_choices=dashboard_units.unit_choices_for(base_u, extra_u),
+                    )
+                if spec.key and spec.key not in seen:
+                    seen.add(spec.key)
+                    specs.append(spec)
+        return tuple(specs)
+
     def base_catalog(
         self,
         *,
@@ -483,6 +566,9 @@ class DashboardController(
             extra_aliases=self._plugin_channel_aliases(),
             extra_logparams=plugin_lps,
         )
+        decoder_channels = self._can_decoder_channels()
+        if decoder_channels:
+            base_cat = base_cat.with_channels(decoder_channels)
         ext_channels = tuple(self._external_channel_defs.values())
         if include_replay and include_live_sessions:
             proto_channels = tuple(self._protocol_channel_defs.values())
@@ -515,6 +601,7 @@ class DashboardController(
             preset_registry=self.plugin_host.presets,
         )
         virtuals = workspace.virtuals if workspace is not None else ()
+        decoder_channels = self._can_decoder_channels()
         ext_channels = tuple(self._external_channel_defs.values())
         proto_channels = tuple(self._protocol_channel_defs.values())
         unit_system = dashboard_units.normalize_unit_system(
@@ -526,6 +613,7 @@ class DashboardController(
         plugin_lp_sig = tuple(sorted(self.plugin_host.logparam_aliases.all().items()))
         catalog_sig = (
             virtuals,
+            decoder_channels,
             ext_channels,
             proto_channels,
             replay_lp_sig,

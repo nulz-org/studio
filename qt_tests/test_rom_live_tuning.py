@@ -2161,3 +2161,51 @@ def test_multi_segment_table_properties_diff_jump_provider_tokens_and_2d_key_gua
         window.shutdown()
         window.close()
         qt_app.processEvents()
+
+
+def test_live_tuning_receives_live_telemetry_context_updates_and_reset(
+    qt_app, tmp_path
+) -> None:
+    from nulz.channels import ChannelSpec
+
+    window, plugin, _session, _provider, mgr, _rom2 = _make_window_with_syn_live(
+        tmp_path
+    )
+    try:
+        # Register a channel tagged with active_map_slot semantic on controller catalog.
+        window.controller.catalog = window.controller.catalog.with_channels(
+            (
+                ChannelSpec(
+                    key="active_map_index",
+                    label="Active map slot",
+                    group="Context",
+                    unit="idx",
+                    semantics=("active_map_slot",),
+                    semantic_priority=10,
+                ),
+            )
+        )
+        assert mgr.telemetry_context == {}
+
+        # Live snapshot arrives with active_map_index = 2 -> forwarded via semantic tag.
+        window.controller.model.values["active_map_index"] = 2.0
+        window.controller._notify_snapshot_listeners(
+            {"active_map_index": 2.0}, 1.0, is_seek=False
+        )
+        assert mgr.telemetry_context == {"active_map_slot": 2.0}
+
+        # Map switch to slot 4 arrives -> forwarded immediately.
+        window.controller.model.values["active_map_index"] = 4.0
+        window.controller._notify_snapshot_listeners(
+            {"active_map_index": 4.0}, 2.0, is_seek=False
+        )
+        assert mgr.telemetry_context == {"active_map_slot": 4.0}
+
+        # Telemetry reset clears active_map_index -> manager notified with None (no stale slot).
+        window.controller.model.values.pop("active_map_index", None)
+        window.controller._notify_snapshot_listeners({}, 3.0, is_seek=False)
+        assert mgr.telemetry_context == {"active_map_slot": None}
+    finally:
+        window.shutdown()
+        window.close()
+        qt_app.processEvents()
