@@ -575,10 +575,7 @@ class PythonCanTransport(TransportProvider):
                     if name.startswith(("can", "vcan", "slcan")):
                         _add("socketcan", name, f"socketcan: {name}")
 
-        # Always expose standard PCAN USB channels as selectable presets and virtual bus for testing.
-        for idx in range(1, 5):
-            ch = f"PCAN_USBBUS{idx}"
-            _add("pcan", ch, f"pcan: {ch}")
+        # Expose virtual loopback bus for offline testing without fabricating absent PCAN channels.
         _add("virtual", "vcan0", "virtual: vcan0 (loopback)")
         return found
 

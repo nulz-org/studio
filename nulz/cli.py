@@ -83,6 +83,9 @@ class LaunchDashboard:
     plugin_dirs: tuple[Path, ...] = ()
     enabled_plugins: tuple[str, ...] = ()
     disabled_plugins: tuple[str, ...] = ()
+    channel_explicit: bool = False
+    transport_explicit: bool = False
+    bitrate_explicit: bool = False
 
     def to_namespace(self) -> argparse.Namespace:
         return argparse.Namespace(
@@ -164,7 +167,7 @@ def build_parser(
     )
     parser.add_argument(
         "--transport",
-        default="python-can",
+        default=None,
         help="transport provider ID (e.g. python-can, j2534, serial-kline)",
     )
     parser.add_argument(
@@ -172,8 +175,8 @@ def build_parser(
         default="",
         help="optional diagnostic protocol ID (e.g. obd2, uds, dbc_can)",
     )
-    parser.add_argument("--channel", default="PCAN_USBBUS1")
-    parser.add_argument("--bitrate", type=int, default=DEFAULT_BITRATE)
+    parser.add_argument("--channel", default=None)
+    parser.add_argument("--bitrate", type=int, default=None)
     parser.add_argument(
         "--listen-only",
         action="store_true",
@@ -315,7 +318,8 @@ def parse_cli(
         parser.error(
             "recording recovery cannot be combined with live, replay or diagnostic modes"
         )
-    if args.bitrate <= 0:
+    bitrate = DEFAULT_BITRATE if args.bitrate is None else args.bitrate
+    if bitrate <= 0:
         raise SystemExit("bitrate must be positive")
     if not math.isfinite(args.replay_speed) or args.replay_speed <= 0:
         raise SystemExit("replay speed must be positive")
@@ -354,10 +358,13 @@ def parse_cli(
             log_file=log_file,
         )
 
+    channel_explicit = args.channel is not None
+    transport_explicit = args.transport is not None
+    bitrate_explicit = args.bitrate is not None
     return LaunchDashboard(
-        channel=args.channel,
-        bitrate=args.bitrate,
-        transport=str(args.transport or "python-can").strip().lower(),
+        channel=args.channel if channel_explicit else "PCAN_USBBUS1",
+        bitrate=bitrate,
+        transport=str(args.transport if transport_explicit else "python-can").strip().lower(),
         protocol=str(args.protocol or "").strip().lower(),
         listen_only=args.listen_only,
         reset_channel=args.reset_channel,
@@ -383,6 +390,9 @@ def parse_cli(
             for pid in (args.disable_plugin or ())
             if str(pid).strip()
         ),
+        channel_explicit=channel_explicit,
+        transport_explicit=transport_explicit,
+        bitrate_explicit=bitrate_explicit,
     )
 
 

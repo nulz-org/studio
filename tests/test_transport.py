@@ -396,7 +396,9 @@ class PythonCanTransportTests(unittest.TestCase):
         self.assertIn("vector", prov.supported_interfaces())
         self.assertIn("virtual", prov.supported_interfaces())
         discovered = prov.discover()
-        self.assertTrue(any(d.interface == "pcan" and d.channel == "PCAN_USBBUS1" for d in discovered))
+        # Absent PCAN adapters must not be fabricated when detect_available_configs returns none.
+        self.assertFalse(any(d.interface == "pcan" for d in discovered))
+        self.assertTrue(any(d.interface == "virtual" and d.channel == "vcan0" for d in discovered))
 
         # Verify listen_only & backend kwargs across PCAN, Kvaser, slcan, Vector, gs_usb, socketcan.
         self.assertTrue(prov.supports_hardware_listen_only("pcan"))

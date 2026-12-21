@@ -213,6 +213,42 @@ class NormalizeTest(unittest.TestCase):
         for forbidden in settings.FORBIDDEN_PERSISTED_KEYS:
             self.assertNotIn(forbidden, doc)
 
+    def test_connection_address_round_trips_without_tx_flags(self):
+        parsed = settings.normalize(
+            {
+                "version": 2,
+                "connection": {
+                    "provider_id": "python-can",
+                    "interface": "gs_usb",
+                    "channel": "128:3",
+                    "channel_label": "canable (128:3)",
+                    "bitrate": 500000,
+                    "ack": True,
+                    "listen_only": False,
+                    "demo": True,
+                },
+            }
+        )
+        self.assertEqual(parsed.connection.provider_id, "python-can")
+        self.assertEqual(parsed.connection.interface, "gs_usb")
+        self.assertEqual(parsed.connection.channel, "128:3")
+        self.assertEqual(parsed.connection.channel_label, "canable (128:3)")
+        self.assertEqual(parsed.connection.bitrate, 500000)
+        doc = settings.to_document(parsed)
+        self.assertEqual(
+            doc["connection"],
+            {
+                "provider_id": "python-can",
+                "interface": "gs_usb",
+                "channel": "128:3",
+                "channel_label": "canable (128:3)",
+                "bitrate": 500000,
+            },
+        )
+        self.assertNotIn("ack", doc["connection"])
+        self.assertNotIn("listen_only", doc["connection"])
+        self.assertNotIn("demo", doc["connection"])
+
     def test_effective_workspace_uses_builtin_preset_only_when_none(self):
         default_ws = settings.effective_workspace(settings.Settings())
         self.assertEqual(len(default_ws.tabs), len(presets.default_workspace().tabs))

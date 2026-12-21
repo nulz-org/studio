@@ -163,6 +163,7 @@ class DashboardMainWindow(QMainWindow):
         self._channel = plan.channel
         self._ack = not plan.listen_only
         self._demo = plan.demo
+        self._channel_display_labels: dict[tuple[str, str], str] = {}
         self._session_started_mono: float | None = None
         self._record_started_mono: float | None = None
 
@@ -171,6 +172,27 @@ class DashboardMainWindow(QMainWindow):
         else:
             self._plugins_dir = dashboard_settings.default_plugins_dir()
         preloaded_settings = dashboard_settings.load(plan.settings)
+        saved_conn = preloaded_settings.connection
+        if not getattr(plan, "transport_explicit", False) and saved_conn.provider_id:
+            self._transport_provider = saved_conn.provider_id
+            if saved_conn.interface:
+                self._transport_interface = saved_conn.interface
+        elif saved_conn.interface and (
+            not saved_conn.provider_id or saved_conn.provider_id == self._transport_provider
+        ):
+            self._transport_interface = saved_conn.interface
+        if not getattr(plan, "channel_explicit", False) and saved_conn.channel:
+            self._channel = saved_conn.channel
+            if saved_conn.channel_label:
+                if self._transport_provider == "j2534":
+                    self._set_channel_display_label(
+                        self._transport_provider, self._channel, saved_conn.channel_label
+                    )
+                self._set_channel_display_label(
+                    self._transport_interface, self._channel, saved_conn.channel_label
+                )
+        if not getattr(plan, "bitrate_explicit", False) and saved_conn.bitrate > 0:
+            self._bitrate = int(saved_conn.bitrate)
         merged_disabled = tuple(
             dict.fromkeys(
                 pid
@@ -225,7 +247,7 @@ class DashboardMainWindow(QMainWindow):
                     enabled_ids=merged_enabled,
                 )
             self.controller = DashboardController(
-                bitrate=plan.bitrate,
+                bitrate=self._bitrate,
                 reset_channel=plan.reset_channel,
                 replay_speed=plan.replay_speed,
                 replay_loop=plan.replay_loop,
@@ -268,7 +290,6 @@ class DashboardMainWindow(QMainWindow):
         self._mounted_plugin_widget_factories: set[str] = set()
         self._mounted_plugin_widget_factory_refs: dict[str, Any] = {}
         self._last_plugin_menu_sig: tuple | None = None
-        self._channel_display_labels: dict[tuple[str, str], str] = {}
         self._workspace: Workspace = dashboard_settings.effective_workspace(
             self.controller.settings,
             preset_registry=self.plugin_host.presets,
@@ -3335,7 +3356,7 @@ class DashboardMainWindow(QMainWindow):
             except RuntimeError:
                 self._active_flash_dialog = None
 
-        # Persist ONLY display / recording preferences (never CAN flags).
+        # Persist display/recording preferences and last adapter address (never TX/ACK/demo flags).
         self.controller.store_settings(
             theme=res.theme,
             logs_dir=res.logs_dir,
@@ -3353,6 +3374,13 @@ class DashboardMainWindow(QMainWindow):
             skipped_version=res.skipped_version,
             toolbar_button_style=res.toolbar_button_style,
             dock_hover_open=res.dock_hover_open,
+            connection=dashboard_settings.ConnectionSettings(
+                provider_id=res.provider_id,
+                interface=res.interface,
+                channel=res.channel,
+                channel_label=res.channel_label,
+                bitrate=res.bitrate,
+            ),
         )
         self._apply_toolbar_button_style(res.toolbar_button_style)
         self.dock_host.set_hover_open(res.dock_hover_open)

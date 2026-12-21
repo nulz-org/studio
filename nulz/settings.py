@@ -163,6 +163,17 @@ class HeroSelection:
 
 
 @dataclass(frozen=True)
+class ConnectionSettings:
+    """Last selected adapter/address preferences (never stores TX/ACK/demo flags)."""
+
+    provider_id: str = ""
+    interface: str = ""
+    channel: str = ""
+    channel_label: str = ""
+    bitrate: int = 0
+
+
+@dataclass(frozen=True)
 class AgentSettings:
     """Persistent non-secret MCP server and embedded agent preferences."""
 
@@ -241,6 +252,8 @@ class Settings:
     channel_units: dict[str, str] = field(default_factory=dict)
     # Local MCP server and embedded chat-agent configuration (never holds auth tokens).
     agent: AgentSettings = field(default_factory=AgentSettings)
+    # Last selected adapter/device address preferences (never stores TX/ACK/demo flags).
+    connection: ConnectionSettings = field(default_factory=ConnectionSettings)
     # Automatically connect to the CAN adapter on startup (disabled by default).
     auto_connect: bool = False
     # GitHub Releases auto-update preferences.
@@ -685,6 +698,44 @@ def normalize_hero(keys, catalog, *, limit=HERO_LIMIT):
     return tuple(result)
 
 
+def normalize_connection(document: Any) -> ConnectionSettings:
+    """Build ConnectionSettings from a decoded JSON value (ignoring any TX/ACK/demo flags)."""
+    if not isinstance(document, Mapping):
+        return ConnectionSettings()
+    raw_pid = document.get("provider_id")
+    provider_id = (
+        raw_pid.strip().lower()[:64]
+        if isinstance(raw_pid, str) and "\x00" not in raw_pid
+        else ""
+    )
+    raw_iface = document.get("interface")
+    interface = (
+        raw_iface.strip().lower()[:64]
+        if isinstance(raw_iface, str) and "\x00" not in raw_iface
+        else ""
+    )
+    channel = normalize_path_str(document.get("channel"))[:512]
+    raw_label = document.get("channel_label")
+    channel_label = (
+        raw_label.strip()[:256]
+        if isinstance(raw_label, str) and "\x00" not in raw_label
+        else ""
+    )
+    raw_br = document.get("bitrate")
+    bitrate = (
+        raw_br
+        if type(raw_br) is int and 1_200 <= raw_br <= 8_000_000
+        else 0
+    )
+    return ConnectionSettings(
+        provider_id=provider_id,
+        interface=interface,
+        channel=channel,
+        channel_label=channel_label,
+        bitrate=bitrate,
+    )
+
+
 def normalize_agent(document: Any) -> AgentSettings:
     """Build non-secret AgentSettings from a decoded JSON value of any shape."""
     defaults = AgentSettings()
@@ -880,6 +931,7 @@ def normalize(
         unit_system=dashboard_units.normalize_unit_system(document.get("unit_system")),
         channel_units=dashboard_units.sanitize_channel_units(document.get("channel_units")),
         agent=normalize_agent(document.get("agent")),
+        connection=normalize_connection(document.get("connection")),
         auto_connect=document.get("auto_connect") is True,
         auto_check_updates=document.get("auto_check_updates") is not False,
         update_channel=normalize_update_channel(document.get("update_channel")),
@@ -987,6 +1039,13 @@ def to_document(settings: Settings) -> dict[str, Any]:
                 for k, v in settings.agent.engine_profiles.items()
                 if k in AGENT_ENGINES and isinstance(v, Mapping)
             },
+        },
+        "connection": {
+            "provider_id": settings.connection.provider_id,
+            "interface": settings.connection.interface,
+            "channel": settings.connection.channel,
+            "channel_label": settings.connection.channel_label,
+            "bitrate": int(settings.connection.bitrate),
         },
         "auto_connect": bool(settings.auto_connect),
         "auto_check_updates": bool(settings.auto_check_updates),

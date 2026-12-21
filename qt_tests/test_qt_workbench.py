@@ -1059,13 +1059,15 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertEqual(dlg.scan_adapters()[0].channel, "/dev/ttyUSB0")
                 self.assertEqual(dlg.channel_combo.currentText(), "/dev/ttyUSB0")
 
-                # Switching back to python-can must NOT carry over K-Line or J2534 channel.
+                # Switching back to python-can must NOT carry over K-Line or J2534 channel
+                # and must NOT inject nonexistent PCAN_USBBUS1..4 presets into the dropdown.
                 py_idx = dlg.provider_combo.findData("python-can")
                 self.assertGreaterEqual(py_idx, 0)
                 dlg.provider_combo.setCurrentIndex(py_idx)
                 self.assertTrue(dlg.interface_combo.isEditable())
                 self.assertEqual(dlg.interface_combo.currentText(), "pcan")
-                self.assertEqual(dlg.channel_combo.currentText(), "PCAN_USBBUS1")
+                self.assertEqual(dlg.channel_combo.currentText(), "")
+                self.assertEqual(dlg.channel_combo.count(), 0)
 
                 # Regression: selecting a discovered PCAN_USBBUS2 while on gs_usb must NOT clobber
                 # the channel back to PCAN_USBBUS1 via _on_interface_changed(), and switching
@@ -3908,6 +3910,63 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     win3.shutdown()
                     win3.deleteLater()
                     self.app.processEvents()
+
+    def test_persisted_connection_address_restored_on_restart_with_cli_override(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            settings_path = Path(directory) / "settings.json"
+            settings.save(
+                settings_path,
+                settings.Settings(
+                    connection=settings.ConnectionSettings(
+                        provider_id="python-can",
+                        interface="gs_usb",
+                        channel="128:3",
+                        channel_label="canable (128:3)",
+                        bitrate=500000,
+                    )
+                ),
+            )
+
+            plan_default = cli.parse_cli(
+                ["--no-auto-connect", "--no-log-file", "--settings", str(settings_path)]
+            )
+            assert isinstance(plan_default, cli.LaunchDashboard)
+            self.assertFalse(plan_default.channel_explicit)
+            win = DashboardMainWindow(plan_default)
+            try:
+                self.assertEqual(win._transport_provider, "python-can")
+                self.assertEqual(win._transport_interface, "gs_usb")
+                self.assertEqual(win._channel, "128:3")
+                self.assertEqual(win._cached_channel_display_label(), "canable (128:3)")
+                self.assertEqual(win._bitrate, 500000)
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
+            plan_cli = cli.parse_cli(
+                [
+                    "--no-auto-connect",
+                    "--no-log-file",
+                    "--settings",
+                    str(settings_path),
+                    "--channel",
+                    "can0",
+                    "--bitrate",
+                    "250000",
+                ]
+            )
+            assert isinstance(plan_cli, cli.LaunchDashboard)
+            self.assertTrue(plan_cli.channel_explicit)
+            self.assertTrue(plan_cli.bitrate_explicit)
+            win2 = DashboardMainWindow(plan_cli)
+            try:
+                self.assertEqual(win2._channel, "can0")
+                self.assertEqual(win2._bitrate, 250000)
+            finally:
+                win2.shutdown()
+                win2.deleteLater()
+                self.app.processEvents()
 
 
 if __name__ == "__main__":

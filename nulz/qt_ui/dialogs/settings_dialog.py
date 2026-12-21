@@ -492,9 +492,6 @@ class SettingsDialog(QDialog):
         ch_row.setSpacing(6)
         self.channel_combo = QComboBox(conn_tab)
         self.channel_combo.setEditable(True)
-        if init_prov == "python-can":
-            for ch in ("PCAN_USBBUS1", "PCAN_USBBUS2", "PCAN_USBBUS3", "PCAN_USBBUS4"):
-                self.channel_combo.addItem(ch)
         init_iface = (interface or "").strip().lower()
         friendly_ch = (
             channel_label.strip()
@@ -905,8 +902,7 @@ class SettingsDialog(QDialog):
         }
         if not cur or cur in known_defaults or stale_discovered:
             self.channel_combo.blockSignals(True)
-            if self.channel_combo.findText(default_ch) < 0:
-                self.channel_combo.addItem(default_ch)
+            self.channel_combo.setCurrentIndex(-1)
             self.channel_combo.setCurrentText(default_ch)
             self.channel_combo.blockSignals(False)
 
@@ -916,12 +912,7 @@ class SettingsDialog(QDialog):
         self._populate_interfaces_for_provider()
         self.channel_combo.blockSignals(True)
         self.channel_combo.clear()
-        if pid == "python-can":
-            for ch in ("PCAN_USBBUS1", "PCAN_USBBUS2", "PCAN_USBBUS3", "PCAN_USBBUS4"):
-                self.channel_combo.addItem(ch)
-            self.channel_combo.setCurrentIndex(0)
-        else:
-            self.channel_combo.setCurrentText("")
+        self.channel_combo.setCurrentText("")
         self.channel_combo.blockSignals(False)
         if pid == "serial-kline":
             idx_10400 = self.bitrate_combo.findData(10_400)
