@@ -12,7 +12,7 @@ Provides:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Any, Mapping, Sequence
 
@@ -29,6 +29,34 @@ from nulz.protocols.logger_xml import LoggerXmlDefinition
 from nulz.protocols.obd2 import Obd2Session
 from nulz.protocols.ssm import SsmSession
 from nulz.protocols.uds import UdsSession
+
+
+@dataclass(frozen=True)
+class DiagnosticTargetSpec:
+    """One addressable vehicle control module / diagnostic target for the generic DTC Manager."""
+
+    target_id: str
+    name: str
+    protocol_id: str
+    transport_hint: str = "can"  # "can" | "kline" | ""
+    protocol_options: Mapping[str, Any] = field(default_factory=dict)
+    supports_clear: bool = True
+    supports_freeze_frame: bool = False
+    description: str = ""
+    order: int = 100
+
+
+BUILTIN_OBD2_TARGET = DiagnosticTargetSpec(
+    target_id="core.obd2.standard",
+    name="OBD-II Standard (All ECUs · 0x7DF)",
+    protocol_id="obd2",
+    transport_hint="can",
+    protocol_options={},
+    supports_clear=True,
+    supports_freeze_frame=True,
+    description="Generic SAE J1979 OBD-II (Modes 03 / 07 / 0A / 02 / 04) over ISO-TP CAN",
+    order=10,
+)
 
 
 class ConfirmationRequiredError(ProtocolError):

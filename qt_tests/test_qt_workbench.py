@@ -3968,6 +3968,161 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win2.deleteLater()
                 self.app.processEvents()
 
+    def test_dtc_manager_autonomous_plugin_targets_scan_and_descriptions(self) -> None:
+        from nulz.diagnostics import DiagnosticTargetSpec
+        from nulz.plugins.api import DiagnosticsExtensionProvider
+        from nulz.protocols.obd2 import Obd2Protocol
+        from nulz.qt_ui.dialogs.dtc_manager_dialog import DtcManagerDialog
+
+        class _MockVendorDiag(DiagnosticsExtensionProvider):
+            provider_id = "mock.vendor.diag"
+            display_name = "Mock Vendor Diagnostics"
+
+            def dtc_descriptions(self) -> dict[str, str]:
+                return {"P1089": "VVEL Control Module Power Supply Circuit"}
+
+            def diagnostic_targets(self) -> tuple[DiagnosticTargetSpec, ...]:
+                return (
+                    DiagnosticTargetSpec(
+                        target_id="mock.ecm",
+                        name="Mock ECM (0x7E0/0x7E8)",
+                        protocol_id="obd2",
+                        transport_hint="can",
+                        protocol_options={"tx_id": 0x7E0, "rx_id": 0x7E8},
+                        supports_clear=True,
+                        supports_freeze_frame=True,
+                        order=20,
+                    ),
+                    DiagnosticTargetSpec(
+                        target_id="mock.absent",
+                        name="Mock Absent Module (0x745/0x765)",
+                        protocol_id="obd2",
+                        transport_hint="can",
+                        protocol_options={"tx_id": 0x745, "rx_id": 0x765},
+                        supports_clear=True,
+                        order=30,
+                    ),
+                    DiagnosticTargetSpec(
+                        target_id="mock.tcm_kline",
+                        name="Mock TCM (K-Line 0x18)",
+                        protocol_id="obd2",
+                        transport_hint="kline",
+                        supports_clear=True,
+                        order=40,
+                    ),
+                )
+
+        from collections import deque
+        from nulz.sources import FrameRecord
+        from nulz.transport.base import TransportCapabilities, TransportConfig, TransportConnection
+        from nulz.transport.isotp import IsoTpReceiver, IsoTpSender
+        import time as _time
+
+        class _LoopConn(TransportConnection):
+            def __init__(self, responder, *, rx_id: int = 0x7E8):
+                super().__init__(
+                    TransportConfig(provider_id="mock", channel="loop0", listen_only=False)
+                )
+                self._responder = responder
+                self._rx_id = rx_id
+                self._open = True
+                self._rx_q: deque[FrameRecord] = deque()
+                self._ecu_rx = IsoTpReceiver()
+                self.capabilities = TransportCapabilities(can_frames=True)
+
+            def open(self) -> None:
+                self._open = True
+
+            def close(self) -> None:
+                self._open = False
+
+            def send_frame(self, can_id: int, data: bytes, **kwargs) -> None:
+                del kwargs
+                res = self._ecu_rx.feed(bytes(data), arbitration_id=can_id)
+                if res.complete and res.payload is not None:
+                    req = bytes(res.payload)
+                    self._ecu_rx.reset()
+                    resp = self._responder(req)
+                    if resp is not None:
+                        sender = IsoTpSender(bytes(resp))
+                        fr = sender.next_frame()
+                        if fr is not None:
+                            self._rx_q.append(FrameRecord(self._rx_id, fr, 0.0, _time.monotonic(), dlc=len(fr)))
+
+            def recv_frame(self, timeout_s: float = 0.05) -> FrameRecord | None:
+                del timeout_s
+                return self._rx_q.popleft() if self._rx_q else None
+
+        cleared = [False]
+
+        def _make_conn(target: DiagnosticTargetSpec):
+            if target.target_id == "mock.absent":
+                return _LoopConn(lambda _req: None, rx_id=0x765)
+
+            def _handler(req: bytes):
+                if req == b"\x03":
+                    return bytes([0x43, 0x01, 0x10, 0x89]) if target.target_id == "mock.ecm" else bytes([0x43, 0x00])
+                if req == b"\x07":
+                    return bytes([0x47, 0x00])
+                if req == b"\x04":
+                    cleared[0] = True
+                    return bytes([0x44])
+                return None
+
+            return _LoopConn(_handler, rx_id=int(target.protocol_options.get("rx_id", 0x7E8)))
+
+        with tempfile.TemporaryDirectory() as directory:
+            settings_path = Path(directory) / "settings.json"
+            win = DashboardMainWindow(_make_plan(settings_path))
+            try:
+                win.plugin_host.diagnostics.register(_MockVendorDiag())
+                dlg = DtcManagerDialog(
+                    win.controller,
+                    transport_registry=win.plugin_host.transports,
+                    protocol_registry=win.plugin_host.protocols,
+                    diagnostics_registry=win.plugin_host.diagnostics,
+                    default_transport_provider="python-can",
+                    default_interface="gs_usb",
+                    default_channel="128:3",
+                    default_bitrate=500000,
+                    connection_factory=_make_conn,
+                    confirm_fn=lambda _t, _m: True,
+                    parent=win,
+                )
+                try:
+                    # Scan All is available and Clear DTCs is disabled while scanning all modules.
+                    self.assertTrue(dlg.is_scan_all_selected())
+                    self.assertTrue(dlg.read_btn.isEnabled())
+                    self.assertFalse(dlg.clear_btn.isEnabled())
+
+                    entries = dlg.read_dtcs()
+                    self.assertEqual([e.code for e in entries], ["P1089"])
+                    self.assertEqual(
+                        entries[0].description,
+                        "VVEL Control Module Power Supply Circuit",
+                    )
+                    self.assertEqual(dlg.dtc_table.rowCount(), 1)
+                    self.assertIn("Mock ECM", dlg.dtc_table.item(0, 0).text())
+                    self.assertIn("1 no response", dlg.status_label.text())
+
+                    # Select the single ECM target and verify Clear DTCs works.
+                    ecm_idx = next(
+                        i
+                        for i in range(dlg.session_combo.count())
+                        if isinstance(dlg.session_combo.itemData(i), DiagnosticTargetSpec)
+                        and dlg.session_combo.itemData(i).target_id == "mock.ecm"
+                    )
+                    dlg.session_combo.setCurrentIndex(ecm_idx)
+                    self.assertTrue(dlg.clear_btn.isEnabled())
+                    self.assertTrue(dlg.clear_dtcs())
+                    self.assertTrue(cleared[0])
+                finally:
+                    dlg.deleteLater()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

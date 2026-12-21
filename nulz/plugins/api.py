@@ -17,7 +17,7 @@ import re
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
 from nulz.csv_log import LogFormatProvider, LogFormatRegistry
-from nulz.diagnostics import DiagnosticsProvider
+from nulz.diagnostics import DiagnosticsProvider, DiagnosticTargetSpec
 from nulz.events import EventRecord
 from nulz.protocols.base import ProtocolProvider, ProtocolRegistry
 from nulz.road_dyno import VehicleDynoProfile
@@ -502,13 +502,16 @@ class PresetRegistry:
 
 
 class DiagnosticsExtensionProvider(ABC):
-    """Contributes protocol-specific DTC descriptions and diagnostic extensions."""
+    """Contributes protocol-specific DTC descriptions, module targets, and diagnostic extensions."""
 
     provider_id: str = ""
     display_name: str = ""
 
     def dtc_descriptions(self) -> Mapping[str, str]:
         return {}
+
+    def diagnostic_targets(self) -> Sequence[DiagnosticTargetSpec]:
+        return ()
 
     def create_provider(self, session: Any) -> DiagnosticsProvider | None:
         del session
@@ -552,6 +555,27 @@ class DiagnosticsRegistry:
                 if code and text:
                     merged[str(code).strip().upper()] = str(text).strip()
         return merged
+
+    def diagnostic_targets(self) -> tuple[DiagnosticTargetSpec, ...]:
+        """Return ordered unique diagnostic targets contributed by plugins."""
+        by_id: dict[str, DiagnosticTargetSpec] = {}
+        for provider in self.providers():
+            targets_fn = getattr(provider, "diagnostic_targets", None)
+            if not callable(targets_fn):
+                continue
+            for target in targets_fn() or ():
+                if not isinstance(target, DiagnosticTargetSpec):
+                    continue
+                tid = target.target_id.strip().lower()
+                if not tid or not target.protocol_id.strip():
+                    continue
+                by_id[tid] = target
+        return tuple(
+            sorted(
+                by_id.values(),
+                key=lambda t: (int(t.order), t.name.lower(), t.target_id.lower()),
+            )
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1070,6 +1094,7 @@ __all__ = [
     "DiagnosticsExtensionProvider",
     "DiagnosticsProvider",
     "DiagnosticsRegistry",
+    "DiagnosticTargetSpec",
     "DynoPresetRegistry",
     "EventRule",
     "EventRuleProvider",

@@ -3434,11 +3434,41 @@ class DashboardMainWindow(QMainWindow):
             return
         rom_plugin = getattr(self, "rom_plugin", None)
         rom_session = getattr(rom_plugin, "session", None)
+        dlg_ref: list[DtcManagerDialog] = []
+
+        def _open_conn_settings() -> bool:
+            changed = self.open_settings_dialog(
+                section="connection",
+                parent=dlg_ref[0] if dlg_ref else self,
+            )
+            if changed and dlg_ref:
+                dlg_ref[0].sync_connection_settings(
+                    provider_id=self._transport_provider,
+                    interface=self._transport_interface,
+                    channel=self._channel,
+                    bitrate=self._bitrate,
+                    channel_label=self._cached_channel_display_label(),
+                )
+            return changed
+
         dlg = DtcManagerDialog(
             self.controller,
             rom_session=rom_session,
+            transport_registry=self.plugin_host.transports,
+            protocol_registry=self.plugin_host.protocols,
+            diagnostics_registry=self.plugin_host.diagnostics,
+            default_transport_provider=self._transport_provider,
+            default_interface=self._transport_interface,
+            default_channel=self._channel,
+            default_channel_label=self._cached_channel_display_label(),
+            default_bitrate=self._bitrate,
+            default_reset_channel=bool(getattr(self.controller, "reset_channel", False)),
+            live_bus_conflict_provider=self._flash_bus_conflict_reason,
+            on_disconnect_live_bus=self._disconnect_live_bus_for_flashing,
+            on_open_connection_settings=_open_conn_settings,
             parent=self,
         )
+        dlg_ref.append(dlg)
         try:
             dlg.exec()
         finally:
