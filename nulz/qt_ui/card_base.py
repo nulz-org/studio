@@ -115,7 +115,6 @@ class WidgetRenderContext:
     catalog: ChannelCatalog | None
     theme: ThemeTokens
     colors: dict[str, str]
-    active_page_id: int | None
     replay_active: bool
 
 

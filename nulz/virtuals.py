@@ -61,7 +61,11 @@ class StatefulEvalContext:
         window_s: float,
         timestamp: float | None,
     ) -> float | None:
-        if timestamp is None or not math.isfinite(timestamp) or window_s <= 0.0:
+        if (
+            timestamp is None
+            or not (math.isfinite(timestamp) and math.isfinite(value) and math.isfinite(window_s))
+            or window_s <= 0.0
+        ):
             return None
         hist = self._deriv_hist.get(slot_id)
         if hist is None:
@@ -90,10 +94,11 @@ class StatefulEvalContext:
         tau_s: float,
         timestamp: float | None,
     ) -> float | None:
-        if not math.isfinite(value) or tau_s < 0.0:
+        if not (math.isfinite(value) and math.isfinite(tau_s)) or tau_s < 0.0:
             return None
         if tau_s == 0.0 or timestamp is None or not math.isfinite(timestamp):
-            self._ema_state[slot_id] = (timestamp if timestamp is not None else 0.0, value)
+            if timestamp is not None and math.isfinite(timestamp):
+                self._ema_state[slot_id] = (timestamp, value)
             return value
         prev = self._ema_state.get(slot_id)
         if prev is None or timestamp < prev[0]:
@@ -420,6 +425,8 @@ def _check_ast_and_bind(
     tree: ast.Expression,
     placeholders: Mapping[str, tuple[str, bool]],
     resolver: Callable[[str, bool], str | None],
+    *,
+    allow_stateful: bool = False,
 ) -> tuple[dict[str, str], tuple[str, ...], bool]:
     """Validate AST against the strict whitelist and bind all channel names."""
     bindings: dict[str, str] = {}
@@ -519,6 +526,10 @@ def _check_ast_and_bind(
             else:
                 fn_name = raw_fn.lower()
                 if fn_name in _STATEFUL_FUNCTIONS:
+                    if not allow_stateful:
+                        raise FormulaError(
+                            f'"{fn_name}()" is only supported in stateful derived channels.'
+                        )
                     is_stateful = True
                     min_args, max_args = _STATEFUL_FUNCTIONS[fn_name]
                 elif fn_name in _ALLOWED_FUNCTIONS:
@@ -714,6 +725,8 @@ def _eval_vec_ast(
             return None
         return array("f", repeat(cval, length))
     if isinstance(node, ast.Name):
+        if node.id == _NULL_PLACEHOLDER:
+            return array("f", repeat(math.nan, length))
         channel_key = bindings.get(node.id)
         if channel_key is None:
             return array("f", repeat(math.nan, length))
@@ -960,6 +973,8 @@ def _build_fast_evaluator(
 def compile_formula(
     source: str,
     catalog: ChannelCatalog,
+    *,
+    allow_stateful: bool = False,
 ) -> CompiledFormula:
     """Parse, validate, and bind one formula against ``catalog``."""
     expr_text, placeholders = _preprocess_formula(source)
@@ -974,7 +989,12 @@ def compile_formula(
     def resolver(token: str, bracketed: bool) -> str | None:
         return catalog.resolve_key(token, prefer_exact=bracketed)
 
-    bindings, deps, is_stateful = _check_ast_and_bind(tree, placeholders, resolver)
+    bindings, deps, is_stateful = _check_ast_and_bind(
+        tree,
+        placeholders,
+        resolver,
+        allow_stateful=allow_stateful,
+    )
     col_index = {dep: idx for idx, dep in enumerate(deps)}
     fast_eval = None if is_stateful else _build_fast_evaluator(tree, bindings)
     col_eval = None if is_stateful else _build_fast_evaluator(tree, bindings, col_index=col_index)
@@ -1454,7 +1474,7 @@ class DerivedEngine:
         dep_graph: dict[str, tuple[str, ...]] = {}
         for key, formula in formulas.items():
             try:
-                comp = compile_formula(formula, full_catalog)
+                comp = compile_formula(formula, full_catalog, allow_stateful=True)
             except FormulaError as exc:
                 self._errors[key] = exc.message
                 dep_graph[key] = ()
@@ -1514,8 +1534,13 @@ class DerivedEngine:
         *,
         timestamp: float | None = None,
         changed_keys: Iterable[str] | None = None,
-    ) -> dict[str, float]:
-        """Evaluate derived channels affected by ``changed_keys`` (or all if ``None``)."""
+    ) -> dict[str, float | None]:
+        """Evaluate derived channels affected by ``changed_keys`` (or all if ``None``).
+
+        Returns a mapping for every evaluated channel, including ``None`` when
+        a formula evaluates to ``null`` or lacks valid inputs, so downstream
+        derived channels and callers never read stale cached values.
+        """
         if not self._topo_order:
             return {}
         if changed_keys is not None:
@@ -1529,23 +1554,21 @@ class DerivedEngine:
         else:
             active = set(self._topo_order)
 
-        computed: dict[str, float] = {}
+        evaluated: dict[str, float | None] = {}
 
         def _reader(k: str) -> Any:
-            if k in computed:
-                return computed[k]
+            if k in evaluated:
+                return evaluated[k]
             return values.get(k)
 
         for key in self._topo_order:
             if key not in active:
                 continue
             comp = self._compiled[key]
-            val = evaluate_compiled(
+            evaluated[key] = evaluate_compiled(
                 comp,
                 _reader,
                 timestamp=timestamp,
                 state=self._state,
             )
-            if val is not None:
-                computed[key] = val
-        return computed
+        return evaluated

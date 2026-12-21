@@ -1504,7 +1504,6 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     catalog=win.controller.catalog,
                     theme=win._theme,
                     colors={},
-                    active_page_id=None,
                     replay_active=False,
                 )
                 card.refresh(ctx)
@@ -1741,7 +1740,6 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     catalog=win.controller.catalog,
                     theme=win._theme,
                     colors={},
-                    active_page_id=None,
                     replay_active=True,
                 )
                 volt_card.refresh(volt_ctx)

@@ -572,7 +572,6 @@ class ChannelTableWidgetCard(WidgetCardBase):
             show_minmax,
             show_mean,
             show_spark,
-            ctx.active_page_id,
             ctx.theme.name,
             round(current_ui_scale(), 2),
             data_epoch,
@@ -680,12 +679,10 @@ class ChannelTableWidgetCard(WidgetCardBase):
                 spec1 = ctx.catalog.get(k1) if ctx.catalog is not None else None
                 d1 = spec1.digits if spec1 is not None else 2
                 u1 = spec1.unit if spec1 is not None else ""
-                inact1 = None
                 v1 = ctx.controller.metric_value(k1)
                 v1_base = base_metric_value(ctx.controller, k1)
                 row_alert = self._row_alert(k1, v1_base)
 
-                inact2 = None
                 v2 = None
                 if k2 is not None:
                     v2 = ctx.controller.metric_value(k2)
@@ -705,28 +702,17 @@ class ChannelTableWidgetCard(WidgetCardBase):
                 )
 
                 col = 1
-                if inact1 is not None:
-                    self._update_cell(
-                        r_idx, col, f"N/A \u00b7 {inact1}", amber_fg,
-                        font=self._val_font, align=right_align,
-                    )
-                else:
-                    self._update_cell(
-                        r_idx, col, _fmt(v1, d1, spec1.hexadecimal if spec1 else False),
-                        red_fg if row_alert else c1,
-                        font=self._val_font, align=right_align,
-                    )
+                self._update_cell(
+                    r_idx, col, _fmt(v1, d1, spec1.hexadecimal if spec1 else False),
+                    red_fg if row_alert else c1,
+                    font=self._val_font, align=right_align,
+                )
                 col += 1
 
                 if paired:
                     if k2 is None:
                         self._update_cell(
                             r_idx, col, "", muted_fg, font=self._val_font, align=right_align
-                        )
-                    elif inact2 is not None:
-                        self._update_cell(
-                            r_idx, col, f"N/A \u00b7 {inact2}", amber_fg,
-                            font=self._val_font, align=right_align,
                         )
                     else:
                         spec2 = ctx.catalog.get(k2) if ctx.catalog is not None else None
@@ -757,7 +743,7 @@ class ChannelTableWidgetCard(WidgetCardBase):
                     col += 1
 
                 if show_spark:
-                    series = spark_series_map.get(k1, ()) if inact1 is None else ()
+                    series = spark_series_map.get(k1, ())
                     if isinstance(series, SparklineData):
                         sp_sig = ("spark", round(series.t_start, 3), round(series.t_end, 3), len(series.values), c1.rgba())
                     else:

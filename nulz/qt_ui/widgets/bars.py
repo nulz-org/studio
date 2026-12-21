@@ -496,7 +496,6 @@ class CombinedBarsWidgetCard(WidgetCardBase):
         data_epoch = getattr(ctx.controller, "data_epoch", 0)
         cfg_sig = (
             self.spec.ids,
-            ctx.active_page_id,
             ctx.theme.name,
             round(current_ui_scale(), 2),
             alert,
@@ -523,7 +522,6 @@ class CombinedBarsWidgetCard(WidgetCardBase):
             unit = spec.unit if spec is not None else ""
             if not first_unit and unit:
                 first_unit = unit
-            inactive = None
             val = ctx.controller.metric_value(key)
             val_base = base_metric_value(ctx.controller, key)
             numeric = (
@@ -536,12 +534,9 @@ class CombinedBarsWidgetCard(WidgetCardBase):
                 for rule in alerts
                 if rule.channel in ("*", key) and (num := parse_numeric(rule.value)) is not None
             )
-            item_alerted = (
-                inactive is None
-                and any(
-                    rule.channel in ("*", key) and eval_alert_rule(rule, val_base)
-                    for rule in alerts
-                )
+            item_alerted = any(
+                rule.channel in ("*", key) and eval_alert_rule(rule, val_base)
+                for rule in alerts
             )
             any_alerted = any_alerted or item_alerted
             items.append(
@@ -552,7 +547,7 @@ class CombinedBarsWidgetCard(WidgetCardBase):
                     digits=spec.digits if spec is not None else 2,
                     value=numeric,
                     color=ctx.theme.trace_color(ctx.colors.get(key)),
-                    inactive_page=inactive,
+                    inactive_page=None,
                     alert_thresholds=thresholds,
                     alerted=item_alerted,
                 )

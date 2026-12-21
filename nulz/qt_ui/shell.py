@@ -1875,7 +1875,6 @@ class DashboardMainWindow(QMainWindow):
             catalog=self.controller.catalog,
             theme=self._theme,
             colors=self._effective_colors(),
-            active_page_id=None,
             replay_active=self.controller.player is not None,
         )
         self.workspace_area.canvas.refresh_all(ctx)

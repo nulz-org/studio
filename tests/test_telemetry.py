@@ -515,6 +515,225 @@ class DynamicWatchLayer2Test(unittest.TestCase):
         host.unload_plugin("test.watch_plugin")
         self.assertIsNone(host.dynamic_watch.get("test.watch"))
 
+    def test_dynamic_identity_address_end_and_binding_offset(self):
+        # Catalog scoped to specific ROM must NOT match another ROM of the same family
+        cat = load_dynamic_catalog(
+            {
+                "catalog_id": "rom_specific",
+                "ecu_families": ["family_a"],
+                "rom_ids": ["ECU_A"],
+                "signals": [
+                    {
+                        "channel": {"key": "did_val", "label": "DID Val"},
+                        "codec": {"kind": "linear", "factor": 0.5, "offset": 0.0},
+                        "binding": {"kind": "did", "address": "0x2201", "offset": 2, "width": 2},
+                    }
+                ],
+            }
+        )
+        self.assertTrue(cat.matches_identity({"ecu_family": "family_a", "rom_id": "ECU_A"}))
+        self.assertFalse(cat.matches_identity({"ecu_family": "family_a", "rom_id": "ECU_B"}))
+        self.assertFalse(cat.matches_identity({"ecu_family": "family_a"}))
+        self.assertFalse(cat.matches_identity(None))
+
+        # decode_bytes honors binding.offset inside a DID payload
+        sig = cat.get("did_val")
+        assert sig is not None
+        self.assertAlmostEqual(sig.decode_bytes(bytes([0xAA, 0xBB, 0x00, 0x14])), 10.0)
+
+        # pack_dynamic_groups checks end address (address + width - 1 <= hi)
+        caps = DynamicWatchCapabilities(
+            supported_binding_kinds=frozenset({"ram"}),
+            address_alignment_required=False,
+            address_range=(0xFFFF0000, 0xFFFFBFFF),
+        )
+        edge_ok = DynamicSignalDef(
+            channel=ChannelDef(key="edge_ok", label="Edge OK"),
+            codec=LinearCodec(),
+            binding=DynamicBinding(kind="ram", address=0xFFFFBFFC, width=4),
+        )
+        edge_over = DynamicSignalDef(
+            channel=ChannelDef(key="edge_over", label="Edge Over"),
+            codec=LinearCodec(),
+            binding=DynamicBinding(kind="ram", address=0xFFFFBFFE, width=4),
+        )
+        self.assertEqual(len(pack_dynamic_groups([edge_ok], caps).groups), 1)
+        with self.assertRaises(ValueError):
+            pack_dynamic_groups([edge_over], caps)
+
+
+class AdversarialRegressionTest(unittest.TestCase):
+    def test_timestamp_zero_and_stale_cache_clearing_on_null_and_invalid_raw(self):
+        doc = {
+            "schema": TELEMETRY_DEF_SCHEMA,
+            "id": "regression.stale_and_t0",
+            "frames": [
+                {
+                    "id": "f0",
+                    "can_id": "0x100",
+                    "signals": [
+                        {
+                            "key": "af_state",
+                            "offset": 0,
+                            "width": 2,
+                            "codec": {"kind": "linear", "factor": 0.01, "offset": 0.0, "invalid_raw": [65535]},
+                            "channel": {"label": "AF State"},
+                        },
+                        {
+                            "key": "afr",
+                            "offset": 2,
+                            "width": 2,
+                            "codec": {"kind": "linear", "factor": 0.01, "offset": 0.0},
+                            "channel": {"label": "AFR"},
+                        },
+                        {
+                            "key": "vss",
+                            "offset": 4,
+                            "width": 2,
+                            "codec": {"kind": "linear", "factor": 0.1, "offset": 0.0},
+                            "channel": {"label": "VSS"},
+                        },
+                    ],
+                }
+            ],
+            "derived": [
+                {
+                    "key": "target_afr",
+                    "formula": "if(af_state > 0.1, 14.7 / af_state, null)",
+                    "channel": {"label": "Target AFR"},
+                },
+                {
+                    "key": "lambda_err",
+                    "formula": "if(target_afr > 1.0, (afr - target_afr) / target_afr * 100.0, null)",
+                    "channel": {"label": "Lambda Err"},
+                },
+                {
+                    "key": "dvss",
+                    "formula": "deriv(vss, 0.2)",
+                    "channel": {"label": "dVSS"},
+                },
+            ],
+        }
+        tdef = load_telemetry_def(doc)
+        dec = TelemetryFrameDecoder(tdef)
+
+        # Sample at t=0.0 MUST seed deriv() history (not treated as falsy!)
+        p0 = (100).to_bytes(2, "big") + (1470).to_bytes(2, "big") + (0).to_bytes(2, "big")
+        out0 = dec.decode_frame(0x100, p0, timestamp=0.0)
+        self.assertAlmostEqual(out0["target_afr"], 14.7, places=4)
+        self.assertAlmostEqual(out0["lambda_err"], 0.0, places=4)
+
+        # Sample at t=0.1 computes deriv from t=0.0 -> 10.0 km/h / 0.1 s = 100.0
+        p1 = (100).to_bytes(2, "big") + (1470).to_bytes(2, "big") + (100).to_bytes(2, "big")
+        out1 = dec.decode_frame(0x100, p1, timestamp=0.1)
+        self.assertAlmostEqual(out1["dvss"], 100.0, places=3)
+
+        # Transition af_state -> 0.0 must clear target_afr AND downstream lambda_err (no stale 14.7!)
+        p2 = (0).to_bytes(2, "big") + (1470).to_bytes(2, "big") + (100).to_bytes(2, "big")
+        out2 = dec.decode_frame(0x100, p2, timestamp=0.2)
+        self.assertIn("target_afr", out2)
+        self.assertIsNone(out2["target_afr"])
+        self.assertIn("lambda_err", out2)
+        self.assertIsNone(out2["lambda_err"])
+
+        # Re-establish valid values, then send invalid_raw (0xFFFF) on af_state
+        dec.decode_frame(0x100, p1, timestamp=0.3)
+        p3 = (0xFFFF).to_bytes(2, "big") + (1470).to_bytes(2, "big") + (100).to_bytes(2, "big")
+        out3 = dec.decode_frame(0x100, p3, timestamp=0.4)
+        self.assertIsNone(out3["af_state"])
+        self.assertIsNone(out3["target_afr"])
+        self.assertIsNone(out3["lambda_err"])
+
+    def test_validation_guards_semantics_priority_and_variant_deep_merge(self):
+        # Semantic priority sorting in ChannelCatalog
+        ch_stock = ChannelDef(
+            key="stock_rpm", label="Stock RPM", semantics=("engine_speed",), semantic_priority=100
+        ).to_channel_spec()
+        ch_ecu = ChannelDef(
+            key="ecu_rpm", label="ECU RPM", semantics=("engine_speed",), semantic_priority=10
+        ).to_channel_spec()
+        cat = ChannelCatalog((ch_stock, ch_ecu))
+        self.assertEqual(cat.find_by_semantic("engine_speed").key, "ecu_rpm")
+        self.assertEqual([c.key for c in cat.by_semantic("engine_speed")], ["ecu_rpm", "stock_rpm"])
+
+        # VirtualEngine rejects stateful deriv()/ema() (no timestamp axis), while DerivedEngine allows them
+        from nulz.virtuals import FormulaError, VirtualEngine, VirtualParam, compile_formula
+        with self.assertRaises(FormulaError):
+            compile_formula("deriv(ecu_rpm, 0.2)", cat)
+        ve = VirtualEngine(cat, [VirtualParam(id="vp-1", name="Bad", formula="ema(ecu_rpm, 0.2)")])
+        self.assertIsNotNone(ve.error_for("fx:bad"))
+
+        # extract_bits rejects contradictory bit_numbering / byte_order and mixed byte+bit args
+        with self.assertRaises(ValueError):
+            extract_bits(b"\x01\x02", bit_offset=0, bit_length=16, byte_order="little", bit_numbering="msb0")
+        with self.assertRaises(ValueError):
+            extract_bits(b"\x01\x02", offset=0, width=2, bit_offset=0, bit_length=16)
+
+        # PackedCodec returns None when field is invalid_raw and no flags are set; rejects out-of-range bits
+        packed = PackedCodec(
+            low=0, high=3,
+            field_codec=LinearCodec(invalid_raw=frozenset({0xF})),
+            bits=((7, "READY"),),
+        )
+        self.assertIsNone(packed.decode(0x0F))
+        self.assertEqual(packed.decode(0x8F), "READY")
+        with self.assertRaises(ValueError):
+            BitmaskCodec(bits=((-1, "BAD"),))
+
+        # load_telemetry_def rejects broken derived formula eagerly
+        bad_derived = {
+            "schema": TELEMETRY_DEF_SCHEMA,
+            "id": "bad.derived",
+            "frames": [
+                {
+                    "id": "f0",
+                    "can_id": "0x100",
+                    "signals": [{"key": "a", "offset": 0, "width": 1}],
+                }
+            ],
+            "derived": [{"key": "b", "formula": "a + nonexistent_chan"}],
+        }
+        with self.assertRaises(TelemetryDefError):
+            load_telemetry_def(bad_derived)
+
+        # Multi-variant deep-merge preserves channel attributes across matched rules
+        multi_var = load_telemetry_def(
+            {
+                "schema": TELEMETRY_DEF_SCHEMA,
+                "id": "multi.var",
+                "frames": [
+                    {
+                        "id": "f0",
+                        "can_id": "0x100",
+                        "signals": [
+                            {
+                                "key": "boost",
+                                "offset": 0,
+                                "width": 2,
+                                "channel": {"label": "Boost", "unit": "kPa", "digits": 1},
+                            }
+                        ],
+                    }
+                ],
+                "variants": [
+                    {
+                        "id": "v1",
+                        "match": {"region": ["eu"]},
+                        "overrides": {"signals": {"boost": {"channel": {"unit": "bar"}}}},
+                    },
+                    {
+                        "id": "v2",
+                        "match": {"trim": ["sport"]},
+                        "overrides": {"signals": {"boost": {"channel": {"digits": 3}}}},
+                    },
+                ],
+            }
+        )
+        resolved = resolve_variant(multi_var, {"region": "eu", "trim": "sport"})
+        ch = resolved.frames[0].signals[0].channel
+        self.assertEqual(ch.unit, "bar")
+        self.assertEqual(ch.digits, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -101,7 +101,15 @@ def extract_bits(
       ``bit_offset`` is the MSB position in ``byte*8 + bit_in_byte`` form.
     """
     nbytes = len(data)
-    if offset is not None and width is not None:
+    if byte_order not in ("big", "little"):
+        raise ValueError(f"unsupported byte_order: {byte_order!r}")
+    has_byte = offset is not None or width is not None
+    has_bit = bit_offset is not None or bit_length is not None
+    if has_byte and has_bit:
+        raise ValueError("specify either (offset, width) or (bit_offset, bit_length), not both")
+    if has_byte:
+        if offset is None or width is None:
+            raise ValueError("both offset and width are required for byte-aligned extraction")
         if offset < 0 or width <= 0 or offset + width > nbytes:
             return None
         return int.from_bytes(
@@ -112,6 +120,12 @@ def extract_bits(
 
     if bit_offset is None or bit_length is None:
         raise ValueError("either (offset, width) or (bit_offset, bit_length) is required")
+    if bit_numbering == "msb0" and byte_order != "big":
+        raise ValueError("bit_numbering='msb0' requires byte_order='big'")
+    if bit_numbering == "lsb0" and byte_order != "little":
+        raise ValueError("bit_numbering='lsb0' requires byte_order='little'")
+    if bit_numbering == "dbc_motorola" and byte_order != "big":
+        raise ValueError("bit_numbering='dbc_motorola' requires byte_order='big'")
     if bit_length <= 0 or bit_length > 64 or bit_offset < 0:
         return None
 
@@ -228,6 +242,7 @@ class ChannelDef:
             source=source,
             raw_name=raw_name or self.key,
             semantics=self.semantics,
+            semantic_priority=self.semantic_priority,
             base_unit=self.unit,
             logparam=self.logparam,
             unit_choices=self.unit_choices,
@@ -324,13 +339,15 @@ def _compile_raw_expr(expr: str) -> Callable[[float], float | None]:
 
     node_count = 0
 
-    def _compile(node: ast.AST) -> Callable[[float], float | None]:
+    def _compile(node: ast.AST, depth: int = 0) -> Callable[[float], float | None]:
         nonlocal node_count
         node_count += 1
         if node_count > 128:
             raise ValueError(f"codec expression {expr!r} exceeds AST node limit")
+        if depth > 32:
+            raise ValueError(f"codec expression {expr!r} exceeds AST depth limit")
         if isinstance(node, ast.Expression):
-            return _compile(node.body)
+            return _compile(node.body, depth + 1)
         if isinstance(node, ast.Constant):
             if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
                 raise ValueError(f"unsupported constant {node.value!r} in codec expression")
@@ -346,12 +363,12 @@ def _compile_raw_expr(expr: str) -> Callable[[float], float | None]:
             op = _EXPR_UNARYOPS.get(type(node.op))
             if op is None:
                 raise ValueError(f"unsupported unary op in codec expression {expr!r}")
-            sub = _compile(node.operand)
+            sub = _compile(node.operand, depth + 1)
             return lambda r, _s=sub, _op=op: None if (v := _s(r)) is None else _op(v)
         if isinstance(node, ast.BinOp):
             if isinstance(node.op, ast.Pow):
-                lf = _compile(node.left)
-                rf = _compile(node.right)
+                lf = _compile(node.left, depth + 1)
+                rf = _compile(node.right, depth + 1)
                 def _pow(r: float, _l=lf, _r=rf) -> float | None:
                     a = _l(r)
                     b = _r(r)
@@ -370,8 +387,8 @@ def _compile_raw_expr(expr: str) -> Callable[[float], float | None]:
             op = _EXPR_BINOPS.get(type(node.op))
             if op is None:
                 raise ValueError(f"unsupported binary op in codec expression {expr!r}")
-            lf = _compile(node.left)
-            rf = _compile(node.right)
+            lf = _compile(node.left, depth + 1)
+            rf = _compile(node.right, depth + 1)
             is_div_mod = isinstance(node.op, (ast.Div, ast.Mod))
             def _bin(r: float, _l=lf, _r=rf, _op=op, _dm=is_div_mod) -> float | None:
                 a = _l(r)
@@ -390,7 +407,7 @@ def _compile_raw_expr(expr: str) -> Callable[[float], float | None]:
             min_a, max_a, impl = spec
             if not (min_a <= len(node.args) <= max_a):
                 raise ValueError(f"function {node.func.id!r} arity mismatch in codec expression")
-            arg_fns = tuple(_compile(a) for a in node.args)
+            arg_fns = tuple(_compile(a, depth + 1) for a in node.args)
             def _call(r: float, _af=arg_fns, _impl=impl) -> float | None:
                 vals: list[float] = []
                 for fn in _af:
@@ -555,6 +572,9 @@ class BitmaskCodec:
 
     def __post_init__(self) -> None:
         ordered = tuple(sorted(((int(b), str(lbl)) for b, lbl in self.bits), key=lambda kv: kv[0]))
+        for bit, _ in ordered:
+            if not (0 <= bit < 64):
+                raise ValueError(f"BitmaskCodec bit index {bit} out of range 0..63")
         object.__setattr__(self, "bits", ordered)
 
     def decode(self, raw: int) -> str | None:
@@ -585,6 +605,8 @@ class PackedCodec:
             raise ValueError(f"PackedCodec invalid bit range {self.low}..{self.high}")
         ordered = tuple(sorted(((int(b), str(lbl)) for b, lbl in self.bits), key=lambda kv: kv[0]))
         for bit, _ in ordered:
+            if not (0 <= bit < 64):
+                raise ValueError(f"PackedCodec bit index {bit} out of range 0..63")
             if self.low <= bit <= self.high:
                 raise ValueError(f"PackedCodec bit {bit} overlaps field {self.low}..{self.high}")
         object.__setattr__(self, "bits", ordered)
@@ -603,7 +625,7 @@ class PackedCodec:
             head = str(sub_val)
         flags = [label for bit, label in self.bits if raw & (1 << bit)]
         parts = [p for p in (head, *flags) if p]
-        return self.separator.join(parts) if parts else "0"
+        return self.separator.join(parts) if parts else None
 
 
 ValueCodec = LinearCodec | ExprCodec | Lut1DCodec | EnumCodec | BitmaskCodec | PackedCodec

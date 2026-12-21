@@ -87,6 +87,12 @@ class DynamicSignalDef:
     read_safety: ReadSafety = "safe"
     origin: str = "ecu_ram"
 
+    def __post_init__(self) -> None:
+        if self.read_safety not in ("safe", "candidate", "restricted"):
+            raise ValueError(
+                f"DynamicSignalDef({self.channel.key!r}): invalid read_safety {self.read_safety!r}"
+            )
+
     @property
     def key(self) -> str:
         return self.channel.key
@@ -95,9 +101,12 @@ class DynamicSignalDef:
         return self.codec.decode(raw)
 
     def decode_bytes(self, payload: bytes | bytearray | memoryview, *, offset: int = 0) -> Any:
+        eff_offset = int(offset) + self.binding.offset
+        if eff_offset < 0 or eff_offset > len(payload):
+            return None
         if self.binding.bit_offset is not None and self.binding.bit_length is not None:
             raw = extract_bits(
-                payload[offset:],
+                payload[eff_offset:],
                 bit_offset=self.binding.bit_offset,
                 bit_length=self.binding.bit_length,
                 byte_order=self.binding.byte_order,
@@ -107,7 +116,7 @@ class DynamicSignalDef:
         else:
             raw = extract_bits(
                 payload,
-                offset=offset,
+                offset=eff_offset,
                 width=self.binding.width,
                 byte_order=self.binding.byte_order,
                 signed=self.binding.signed,
@@ -160,19 +169,19 @@ class DynamicSignalCatalog:
         return self._by_key.get(key)
 
     def matches_identity(self, ecu_identity: Mapping[str, Any] | None) -> bool:
-        if not ecu_identity:
+        if not self.rom_ids and not self.ecu_families:
             return True
+        if not ecu_identity:
+            return False
         if self.rom_ids:
             rom_id = str(ecu_identity.get("rom_id") or "").strip().lower()
-            if rom_id and rom_id in {r.lower() for r in self.rom_ids}:
-                return True
-        if self.ecu_families:
-            fam = str(
-                ecu_identity.get("ecu_family") or ecu_identity.get("layout") or ""
-            ).strip().lower()
-            if fam and fam in {f.lower() for f in self.ecu_families}:
-                return True
-        return not self.rom_ids and not self.ecu_families
+            if not rom_id or rom_id not in {r.lower() for r in self.rom_ids}:
+                return False
+            return True
+        fam = str(
+            ecu_identity.get("ecu_family") or ecu_identity.get("layout") or ""
+        ).strip().lower()
+        return bool(fam and fam in {f.lower() for f in self.ecu_families})
 
 
 @dataclass(frozen=True)
@@ -270,9 +279,11 @@ def pack_dynamic_groups(
                 )
             if capabilities.address_range is not None:
                 lo, hi = capabilities.address_range
-                if not (lo <= b.address <= hi):
+                end_addr = b.address + b.width - 1
+                if not (lo <= b.address and end_addr <= hi):
                     raise ValueError(
-                        f"{sig.key}: address 0x{b.address:08X} outside 0x{lo:08X}..0x{hi:08X}"
+                        f"{sig.key}: address range 0x{b.address:08X}..0x{end_addr:08X} "
+                        f"outside 0x{lo:08X}..0x{hi:08X}"
                     )
 
     ordered = sorted(items, key=lambda item: (-item.binding.width, item.key))
@@ -359,7 +370,7 @@ def load_dynamic_catalog(source: Mapping[str, Any] | Path | str) -> DynamicSigna
     signals: list[DynamicSignalDef] = []
     for entry in doc.get("signals", ()):
         if not isinstance(entry, Mapping):
-            continue
+            raise ValueError("each dynamic catalog signal entry must be a mapping")
         ch = channel_def_from_dict(entry["channel"])
         codec = codec_from_dict(entry.get("codec"))
         b_raw = entry["binding"]
@@ -388,7 +399,7 @@ def load_dynamic_catalog(source: Mapping[str, Any] | Path | str) -> DynamicSigna
     presets: list[DynamicWatchPreset] = []
     for p_raw in doc.get("presets", ()):
         if not isinstance(p_raw, Mapping):
-            continue
+            raise ValueError("each dynamic catalog preset entry must be a mapping")
         presets.append(
             DynamicWatchPreset(
                 preset_id=str(p_raw["preset_id"]).strip(),

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 import json
+import math
 from pathlib import Path
 import tomllib
 from typing import Any, Mapping, Sequence
@@ -68,22 +69,38 @@ class SignalPlacement:
     signed: bool = False
 
     def __post_init__(self) -> None:
-        has_byte = self.offset is not None and self.width is not None
-        has_bit = self.bit_offset is not None and self.bit_length is not None
-        if not has_byte and not has_bit:
+        if self.byte_order not in ("big", "little"):
+            raise TelemetryDefError(f"invalid byte_order: {self.byte_order!r}")
+        has_any_byte = self.offset is not None or self.width is not None
+        has_any_bit = self.bit_offset is not None or self.bit_length is not None
+        if has_any_byte and has_any_bit:
             raise TelemetryDefError(
-                "SignalPlacement requires either (offset, width) or (bit_offset, bit_length)"
+                "SignalPlacement must specify either (offset, width) or (bit_offset, bit_length), not both"
             )
-        if has_byte:
-            if self.offset < 0 or self.width <= 0 or self.width > 8:  # type: ignore[operator]
+        if has_any_byte:
+            if self.offset is None or self.width is None:
+                raise TelemetryDefError("SignalPlacement requires both offset and width")
+            if self.offset < 0 or self.width <= 0 or self.width > 8:
                 raise TelemetryDefError(
                     f"invalid byte placement offset={self.offset} width={self.width}"
                 )
-        if has_bit:
-            if self.bit_offset < 0 or self.bit_length <= 0 or self.bit_length > 64:  # type: ignore[operator]
+        elif has_any_bit:
+            if self.bit_offset is None or self.bit_length is None:
+                raise TelemetryDefError("SignalPlacement requires both bit_offset and bit_length")
+            if self.bit_offset < 0 or self.bit_length <= 0 or self.bit_length > 64:
                 raise TelemetryDefError(
                     f"invalid bit placement bit_offset={self.bit_offset} bit_length={self.bit_length}"
                 )
+            if self.bit_numbering == "msb0" and self.byte_order != "big":
+                raise TelemetryDefError("SignalPlacement bit_numbering='msb0' requires byte_order='big'")
+            if self.bit_numbering == "lsb0" and self.byte_order != "little":
+                raise TelemetryDefError("SignalPlacement bit_numbering='lsb0' requires byte_order='little'")
+            if self.bit_numbering == "dbc_motorola" and self.byte_order != "big":
+                raise TelemetryDefError("SignalPlacement bit_numbering='dbc_motorola' requires byte_order='big'")
+        else:
+            raise TelemetryDefError(
+                "SignalPlacement requires either (offset, width) or (bit_offset, bit_length)"
+            )
 
     def extract(self, data: bytes | bytearray | memoryview) -> int | None:
         return extract_bits(
@@ -150,6 +167,12 @@ class FrameDef:
             raise TelemetryDefError(
                 f"FrameDef({self.frame_id!r}) requires either can_id or can_id_offset"
             )
+        if self.can_id is not None:
+            max_id = 0x1FFFFFFF if self.is_extended_id else 0x7FF
+            if not (0 <= self.can_id <= max_id):
+                raise TelemetryDefError(
+                    f"FrameDef({self.frame_id!r}) can_id 0x{self.can_id:X} out of range 0..0x{max_id:X}"
+                )
 
     def resolved_can_id(self, base_can_id: int) -> int:
         if self.can_id is not None:
@@ -324,6 +347,58 @@ def compute_wire_crc16(tdef: TelemetryDef) -> int:
     return crc16_ccitt_false(encoded)
 
 
+def _merge_override(target: dict[str, Any], incoming: Mapping[str, Any]) -> None:
+    for k, v in incoming.items():
+        if k == "channel" and isinstance(v, Mapping) and isinstance(target.get("channel"), Mapping):
+            merged_ch = dict(target["channel"])
+            merged_ch.update(v)
+            target["channel"] = merged_ch
+        else:
+            target[k] = v
+
+
+def _validate_telemetry_def(tdef: TelemetryDef) -> None:
+    if tdef.wire_identity is not None and tdef.wire_identity.expected_crc16 is not None:
+        actual_crc = compute_wire_crc16(tdef)
+        if actual_crc != tdef.wire_identity.expected_crc16:
+            raise TelemetryDefError(
+                f"wire_identity CRC mismatch for {tdef.def_id!r}: "
+                f"computed 0x{actual_crc:04X}, expected 0x{tdef.wire_identity.expected_crc16:04X}"
+            )
+    base_keys: set[str] = set()
+    base_specs: list[ChannelSpec] = []
+    for frame in tdef.frames:
+        for sig in frame.signals:
+            if sig.key not in base_keys:
+                base_keys.add(sig.key)
+                base_specs.append(sig.channel.to_channel_spec(source="telemetry", raw_name=sig.raw_name))
+    for poll in tdef.poll_signals:
+        if poll.key not in base_keys:
+            base_keys.add(poll.key)
+            base_specs.append(poll.channel.to_channel_spec(source="poll"))
+    seen_derived: set[str] = set()
+    for drv in tdef.derived:
+        if drv.key in base_keys:
+            raise TelemetryDefError(
+                f"derived channel {drv.key!r} collides with a wire/poll signal key in {tdef.def_id!r}"
+            )
+        if drv.key in seen_derived:
+            raise TelemetryDefError(
+                f"duplicate derived channel key {drv.key!r} in {tdef.def_id!r}"
+            )
+        seen_derived.add(drv.key)
+    if tdef.derived:
+        engine = DerivedEngine(
+            ChannelCatalog(base_specs),
+            [(d.channel.to_channel_spec(source="derived"), d.formula) for d in tdef.derived],
+        )
+        if engine.errors:
+            details = "; ".join(f"{k}: {msg}" for k, msg in sorted(engine.errors.items()))
+            raise TelemetryDefError(
+                f"invalid derived channel formula(s) in {tdef.def_id!r}: {details}"
+            )
+
+
 def _apply_signal_override(sig: SignalDef, override: Mapping[str, Any]) -> SignalDef:
     codec = codec_from_dict(override["codec"]) if "codec" in override else sig.codec
     channel = sig.channel
@@ -333,11 +408,13 @@ def _apply_signal_override(sig: SignalDef, override: Mapping[str, Any]) -> Signa
         channel = channel_def_from_dict(merged, key=sig.key)
     placement = sig.placement
     if any(k in override for k in ("offset", "width", "bit_offset", "bit_length", "byte_order", "bit_numbering", "signed")):
+        use_byte = "offset" in override or "width" in override
+        use_bit = "bit_offset" in override or "bit_length" in override
         placement = SignalPlacement(
-            offset=override.get("offset", placement.offset),
-            width=override.get("width", placement.width),
-            bit_offset=override.get("bit_offset", placement.bit_offset),
-            bit_length=override.get("bit_length", placement.bit_length),
+            offset=override.get("offset", None if use_bit else placement.offset),
+            width=override.get("width", None if use_bit else placement.width),
+            bit_offset=override.get("bit_offset", None if use_byte else placement.bit_offset),
+            bit_length=override.get("bit_length", None if use_byte else placement.bit_length),
             byte_order=override.get("byte_order", placement.byte_order),
             bit_numbering=override.get("bit_numbering", placement.bit_numbering),
             signed=bool(override.get("signed", placement.signed)),
@@ -360,9 +437,9 @@ def resolve_variant(
     drv_overrides: dict[str, dict[str, Any]] = {}
     for rule in matched:
         for key, ov in rule.signal_overrides.items():
-            sig_overrides.setdefault(key, {}).update(ov)
+            _merge_override(sig_overrides.setdefault(key, {}), ov)
         for key, ov in rule.derived_overrides.items():
-            drv_overrides.setdefault(key, {}).update(ov)
+            _merge_override(drv_overrides.setdefault(key, {}), ov)
 
     new_frames: list[FrameDef] = []
     for frame in tdef.frames:
@@ -388,7 +465,9 @@ def resolve_variant(
         else:
             new_derived.append(drv)
 
-    return replace(tdef, frames=tuple(new_frames), derived=tuple(new_derived))
+    resolved = replace(tdef, frames=tuple(new_frames), derived=tuple(new_derived))
+    _validate_telemetry_def(resolved)
+    return resolved
 
 
 def _parse_placement(raw: Mapping[str, Any], default_order: ByteOrder) -> SignalPlacement:
@@ -465,7 +544,9 @@ def load_telemetry_def(source: Mapping[str, Any] | Path | str) -> TelemetryDef:
     frames: list[FrameDef] = []
     for f_raw in doc.get("frames", ()):
         if not isinstance(f_raw, Mapping):
-            continue
+            raise TelemetryDefError("each entry in 'frames' must be a mapping")
+        if "id" not in f_raw:
+            raise TelemetryDefError("frame entry is missing required field 'id'")
         f_order: ByteOrder = str(f_raw.get("byte_order", default_order)).strip().lower()  # type: ignore[assignment]
         mux_sel: MuxSelectorDef | None = None
         if isinstance(f_raw.get("mux"), Mapping):
@@ -473,17 +554,25 @@ def load_telemetry_def(source: Mapping[str, Any] | Path | str) -> TelemetryDef:
         sigs: list[SignalDef] = []
         for s_raw in f_raw.get("signals", ()):
             if not isinstance(s_raw, Mapping):
-                continue
+                raise TelemetryDefError(f"frame {f_raw['id']!r}: each signal entry must be a mapping")
+            if "key" not in s_raw:
+                raise TelemetryDefError(f"frame {f_raw['id']!r}: signal entry is missing required field 'key'")
             key = str(s_raw["key"]).strip()
             placement = _parse_placement(s_raw, f_order)
-            codec = codec_from_dict(s_raw.get("codec"))
+            try:
+                codec = codec_from_dict(s_raw.get("codec"))
+            except (KeyError, ValueError, TypeError) as exc:
+                raise TelemetryDefError(f"signal {key!r}: invalid codec: {exc}") from exc
             ch_raw = dict(s_raw.get("channel") or {})
             if "kind" not in ch_raw:
                 if codec.kind in ("enum", "bitmask", "packed"):
                     ch_raw["kind"] = codec.kind
                 else:
                     ch_raw["kind"] = "numeric"
-            channel = channel_def_from_dict(ch_raw, key=key)
+            try:
+                channel = channel_def_from_dict(ch_raw, key=key)
+            except (KeyError, ValueError, TypeError) as exc:
+                raise TelemetryDefError(f"signal {key!r}: invalid channel: {exc}") from exc
             sigs.append(
                 SignalDef(
                     key=key,
@@ -514,22 +603,27 @@ def load_telemetry_def(source: Mapping[str, Any] | Path | str) -> TelemetryDef:
     poll_signals: list[PollSignalDef] = []
     for p_raw in doc.get("poll_signals", ()):
         if not isinstance(p_raw, Mapping):
-            continue
+            raise TelemetryDefError("each entry in 'poll_signals' must be a mapping")
+        if "key" not in p_raw or "binding" not in p_raw:
+            raise TelemetryDefError("poll_signal entry requires 'key' and 'binding'")
         key = str(p_raw["key"]).strip()
         b_raw = p_raw["binding"]
-        binding = DynamicBinding(
-            kind=str(b_raw["kind"]).strip().lower(),  # type: ignore[arg-type]
-            address=_parse_int(b_raw["address"]),
-            width=int(b_raw.get("width", 1)),
-            offset=int(b_raw.get("offset", 0)),
-            signed=bool(b_raw.get("signed", False)),
-            byte_order=str(b_raw.get("byte_order", default_order)).strip().lower(),  # type: ignore[arg-type]
-            bit_offset=None if b_raw.get("bit_offset") is None else int(b_raw["bit_offset"]),
-            bit_length=None if b_raw.get("bit_length") is None else int(b_raw["bit_length"]),
-            bit_numbering=str(b_raw.get("bit_numbering", "msb0")).strip().lower(),  # type: ignore[arg-type]
-        )
-        codec = codec_from_dict(p_raw.get("codec"))
-        channel = channel_def_from_dict(p_raw.get("channel") or {}, key=key)
+        try:
+            binding = DynamicBinding(
+                kind=str(b_raw["kind"]).strip().lower(),  # type: ignore[arg-type]
+                address=_parse_int(b_raw["address"]),
+                width=int(b_raw.get("width", 1)),
+                offset=int(b_raw.get("offset", 0)),
+                signed=bool(b_raw.get("signed", False)),
+                byte_order=str(b_raw.get("byte_order", default_order)).strip().lower(),  # type: ignore[arg-type]
+                bit_offset=None if b_raw.get("bit_offset") is None else int(b_raw["bit_offset"]),
+                bit_length=None if b_raw.get("bit_length") is None else int(b_raw["bit_length"]),
+                bit_numbering=str(b_raw.get("bit_numbering", "msb0")).strip().lower(),  # type: ignore[arg-type]
+            )
+            codec = codec_from_dict(p_raw.get("codec"))
+            channel = channel_def_from_dict(p_raw.get("channel") or {}, key=key)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise TelemetryDefError(f"poll_signal {key!r}: {exc}") from exc
         poll_signals.append(
             PollSignalDef(
                 key=key,
@@ -543,7 +637,9 @@ def load_telemetry_def(source: Mapping[str, Any] | Path | str) -> TelemetryDef:
     variants: list[VariantRule] = []
     for v_raw in doc.get("variants", ()):
         if not isinstance(v_raw, Mapping):
-            continue
+            raise TelemetryDefError("each entry in 'variants' must be a mapping")
+        if "id" not in v_raw:
+            raise TelemetryDefError("variant entry is missing required field 'id'")
         match_raw = v_raw.get("match") or {}
         match_norm: dict[str, tuple[str, ...]] = {}
         for k, vals in match_raw.items():
@@ -564,9 +660,14 @@ def load_telemetry_def(source: Mapping[str, Any] | Path | str) -> TelemetryDef:
     derived: list[DerivedChannelDef] = []
     for d_raw in doc.get("derived", ()):
         if not isinstance(d_raw, Mapping):
-            continue
+            raise TelemetryDefError("each entry in 'derived' must be a mapping")
+        if "key" not in d_raw or "formula" not in d_raw:
+            raise TelemetryDefError("derived entry requires 'key' and 'formula'")
         key = str(d_raw["key"]).strip()
-        channel = channel_def_from_dict(d_raw.get("channel") or {}, key=key)
+        try:
+            channel = channel_def_from_dict(d_raw.get("channel") or {}, key=key)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise TelemetryDefError(f"derived channel {key!r}: invalid channel: {exc}") from exc
         derived.append(
             DerivedChannelDef(
                 key=key,
@@ -590,13 +691,7 @@ def load_telemetry_def(source: Mapping[str, Any] | Path | str) -> TelemetryDef:
         derived=tuple(derived),
     )
 
-    if wire_identity is not None and wire_identity.expected_crc16 is not None:
-        actual_crc = compute_wire_crc16(tdef)
-        if actual_crc != wire_identity.expected_crc16:
-            raise TelemetryDefError(
-                f"wire_identity CRC mismatch for {def_id!r}: "
-                f"computed 0x{actual_crc:04X}, expected 0x{wire_identity.expected_crc16:04X}"
-            )
+    _validate_telemetry_def(tdef)
     return tdef
 
 
@@ -634,9 +729,12 @@ class TelemetryFrameDecoder:
 
         # Compile declarative derived channels over a shared DerivedEngine.
         base_specs = tuple(
-            sig.channel.to_channel_spec(source="telemetry", raw_name=sig.raw_name)
-            for f in resolved.frames
-            for sig in f.signals
+            [
+                sig.channel.to_channel_spec(source="telemetry", raw_name=sig.raw_name)
+                for f in resolved.frames
+                for sig in f.signals
+            ]
+            + [poll.channel.to_channel_spec(source="poll") for poll in resolved.poll_signals]
         )
         base_catalog = ChannelCatalog(base_specs)
         self._derived_engine = DerivedEngine(
@@ -740,22 +838,30 @@ class TelemetryFrameDecoder:
                     (self._reported_version, self._reported_crc16) == self._expected_identity
                 )
 
-        # Update latest snapshot cache (do not overwrite valid cache with None? Store exact value)
+        # Update latest snapshot cache; clear stale values when a wire signal becomes invalid (None).
         for k, v in decoded.items():
-            if v is not None:
+            if v is None:
+                self._latest_values.pop(k, None)
+            else:
                 self._latest_values[k] = v
 
         # Evaluate declarative derived channels in topological DAG order.
         if self.telemetry_def.derived:
-            ts = float(timestamp) if timestamp else None
+            ts_raw = float(timestamp) if timestamp is not None else None
+            ts = ts_raw if (ts_raw is not None and math.isfinite(ts_raw)) else None
             derived_vals = self._derived_engine.evaluate_all(
                 self._latest_values,
                 timestamp=ts,
                 changed_keys=decoded.keys(),
             )
             for k, v in derived_vals.items():
-                decoded[k] = v
-                self._latest_values[k] = v
+                if v is None:
+                    if k in self._latest_values:
+                        self._latest_values.pop(k, None)
+                        decoded[k] = None
+                else:
+                    decoded[k] = v
+                    self._latest_values[k] = v
 
         return decoded
 

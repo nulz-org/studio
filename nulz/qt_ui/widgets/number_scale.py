@@ -459,7 +459,6 @@ class NumberWidgetCard(WidgetCardBase):
         data_epoch = getattr(ctx.controller, "data_epoch", 0)
         cfg_sig = (
             key,
-            ctx.active_page_id,
             ctx.theme.name,
             round(current_ui_scale(), 2),
             alert,
@@ -476,7 +475,6 @@ class NumberWidgetCard(WidgetCardBase):
         self._last_refresh_bucket = bucket
 
         spec = ctx.catalog.get(key) if ctx.catalog is not None else None
-        inactive = None
         val = ctx.controller.metric_value(key) if key else None
         digits = spec.digits if spec is not None else 2
         hex_flag = spec.hexadecimal if spec is not None else False
@@ -490,7 +488,7 @@ class NumberWidgetCard(WidgetCardBase):
             and self.spec.options.get("sparkline", True)
         )
         series: SparklineData | tuple[float | None, ...] = ()
-        if show_spark and key and inactive is None:
+        if show_spark and key:
             hist_ver = getattr(ctx.controller.history, "version", None)
             replay_pos = player.position if (ctx.replay_active and player is not None) else None
             unit_sig = (
@@ -514,7 +512,7 @@ class NumberWidgetCard(WidgetCardBase):
             color=color,
             series=series,
             show_sparkline=bool(show_spark),
-            inactive_page=inactive,
+            inactive_page=None,
             alert_active=alert,
         )
 
@@ -563,7 +561,6 @@ class ScaleWidgetCard(WidgetCardBase):
         data_epoch = getattr(ctx.controller, "data_epoch", 0)
         cfg_sig = (
             key,
-            ctx.active_page_id,
             ctx.theme.name,
             round(current_ui_scale(), 2),
             alert,
@@ -578,7 +575,6 @@ class ScaleWidgetCard(WidgetCardBase):
         self._last_cfg_sig = cfg_sig
         self._last_refresh_bucket = bucket
         spec = ctx.catalog.get(key) if ctx.catalog is not None else None
-        inactive = None
         val = ctx.controller.metric_value(key) if key else None
         digits = spec.digits if spec is not None else 2
         hex_flag = spec.hexadecimal if spec is not None else False
@@ -607,7 +603,7 @@ class ScaleWidgetCard(WidgetCardBase):
             color=color,
             series=(),
             show_sparkline=False,
-            inactive_page=inactive,
+            inactive_page=None,
             alert_active=alert,
             min_val=min_v,
             max_val=max_v,

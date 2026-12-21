@@ -130,6 +130,7 @@ class ChannelSpec:
     source: str = "telemetry"
     raw_name: str = ""
     semantics: tuple[str, ...] = ()
+    semantic_priority: int = 100
     is_virtual: bool = False
     formula: str = ""
     depends_on: tuple[str, ...] = ()
@@ -448,14 +449,17 @@ class ChannelCatalog:
                     self._extra_logparams[lp_low] = tk
                     by_logparam[lp_low] = tk
         self._by_logparam: dict[str, str] = by_logparam
-        by_semantic: dict[str, list[ChannelSpec]] = {}
-        for spec in assigned:
+        by_semantic: dict[str, list[tuple[int, int, ChannelSpec]]] = {}
+        for idx, spec in enumerate(assigned):
             for tag in spec.semantics:
                 norm_tag = str(tag).strip().lower()
                 if norm_tag:
-                    by_semantic.setdefault(norm_tag, []).append(spec)
+                    by_semantic.setdefault(norm_tag, []).append(
+                        (int(spec.semantic_priority), idx, spec)
+                    )
         self._by_semantic: dict[str, tuple[ChannelSpec, ...]] = {
-            tag: tuple(specs) for tag, specs in by_semantic.items()
+            tag: tuple(item[2] for item in sorted(entries, key=lambda e: (e[0], e[1])))
+            for tag, entries in by_semantic.items()
         }
 
     @classmethod
