@@ -9,7 +9,7 @@ from unittest import mock
 import pytest
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QImage, QKeyEvent, QPainter
-from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QLabel, QMessageBox
 
 from nulz import cli
 from nulz.flashing import FlashCapabilities, SimulatedFlashProvider
@@ -1824,6 +1824,10 @@ def test_live_popover_ram_active_unmap_disabled_autohide_toggle_and_cancel_menu_
         qt_app.processEvents()
         pop = plugin._live_popover
         assert pop is not None and pop.isVisible()
+        assert plugin.live_status_pill.iconSize() == window.rec_btn.iconSize()
+        pop_texts = [lbl.text() for lbl in pop.findChildren(QLabel)]
+        assert session.definition.rom_id.xmlid in pop_texts
+        assert not any(txt.startswith("FP ") for txt in pop_texts)
         assert 0 in pop._slot_unmap_buttons
         assert not pop._slot_unmap_buttons[0].isEnabled()
 

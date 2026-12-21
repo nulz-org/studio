@@ -9,8 +9,7 @@ import time
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 import uuid
 
-from PySide6.QtCore import QObject, QPoint, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QObject, QPoint, QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -36,7 +35,7 @@ from nulz.extensions import (
     MenuItemSpec,
     WidgetTypeSpec,
 )
-from nulz.qt_ui.icons import render_icon
+from nulz.qt_ui.icons import render_icon, render_pixmap
 from nulz.qt_ui.rom.dialogs import (
     DefinitionManagerDialog,
     RomDiffSummaryDialog,
@@ -149,27 +148,6 @@ def _is_flash_only_notice(text: str) -> bool:
     return bool(low and ("flash_only" in low or "flash-only" in low))
 
 
-def _render_live_dot_icon(color_hex: str, size: int = 10) -> QIcon:
-    """Render a crisp HiDPI status dot QIcon for the topbar Live button."""
-    icon = QIcon()
-    col = QColor(color_hex)
-    for dpr in (1, 2):
-        px = max(8, int(size)) * dpr
-        pm = QPixmap(px, px)
-        pm.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(pm)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        diameter = float(px) * 0.68
-        margin = (float(px) - diameter) * 0.5
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(col)
-        painter.drawEllipse(QRectF(margin, margin, diameter, diameter))
-        painter.end()
-        pm.setDevicePixelRatio(float(dpr))
-        icon.addPixmap(pm)
-    return icon
-
-
 class _LiveTuningPopover(QFrame):
     """Compact popup panel for Live Edit status, pool usage, mapped slots, and actions."""
 
@@ -269,8 +247,8 @@ class _LiveTuningPopover(QFrame):
         hdr_row.setSpacing(6)
 
         dot_lbl = QLabel(self)
-        dot_sz = scaled_px(10)
-        dot_lbl.setPixmap(_render_live_dot_icon(dot_col, dot_sz).pixmap(dot_sz, dot_sz))
+        dot_sz = scaled_px(12)
+        dot_lbl.setPixmap(render_pixmap("rec", dot_col, dot_sz))
         dot_lbl.setFixedSize(dot_sz, dot_sz)
         hdr_row.addWidget(dot_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -281,13 +259,16 @@ class _LiveTuningPopover(QFrame):
         )
         hdr_row.addWidget(self.header_label, 1)
 
-        if st.fingerprint_hex:
-            fp_lbl = QLabel(f"FP {st.fingerprint_hex}", self)
-            fp_lbl.setStyleSheet(
+        rom_id_txt = session.definition.rom_id.xmlid if session is not None else ""
+        if rom_id_txt:
+            rom_lbl = QLabel(rom_id_txt, self)
+            rom_lbl.setStyleSheet(
                 f"color: {t.muted}; font-family: {MONO_CSS}; font-size: {scaled_px(10)}px; "
                 "border: none; background: transparent;"
             )
-            hdr_row.addWidget(fp_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+            if st.fingerprint_hex:
+                rom_lbl.setToolTip(f"ECU build fingerprint: {st.fingerprint_hex}")
+            hdr_row.addWidget(rom_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
         self._root.addLayout(hdr_row)
 
         # 2. Pool usage section when enabled, RAM active, or slots are allocated.
@@ -561,7 +542,7 @@ class RomWorkbenchPlugin:
         self.live_status_pill.setAutoRaise(False)
         self.live_status_pill.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.live_status_pill.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.live_status_pill.setIconSize(QSize(scaled_px(10), scaled_px(10)))
+        self.live_status_pill.setIconSize(QSize(scaled_px(14), scaled_px(14)))
         self.live_status_pill.setText("Live")
         self.live_status_pill.setToolTip("ECU Live Edit status")
         self.live_status_pill.clicked.connect(self._on_live_pill_clicked)
@@ -1532,11 +1513,12 @@ class RomWorkbenchPlugin:
             dot_col = "#6b7280" if t.is_dark else "#9ca3af"
             status_desc = "Off"
 
-        dot_sz = scaled_px(10)
-        self.live_status_pill.setIconSize(QSize(dot_sz, dot_sz))
-        self.live_status_pill.setIcon(_render_live_dot_icon(dot_col, dot_sz))
+        ico_s = scaled_px(14)
+        self.live_status_pill.setIconSize(QSize(ico_s, ico_s))
+        self.live_status_pill.setIcon(render_icon("rec", dot_col, ico_s))
         self.live_status_pill.setText(text)
         self.live_status_pill.setStyleSheet("")
+        self.live_status_pill.updateGeometry()
         tip_lines = [f"Live Edit: {status_desc}"]
         if st.fingerprint_hex:
             tip_lines.append(f"ECU Fingerprint: {st.fingerprint_hex}")
@@ -2882,7 +2864,9 @@ class RomWorkbenchPlugin:
         t = self.window.theme
         rom_open = self.window.dock_host.is_dock_visible(ROM_DOCK_ID)
         ico_s = scaled_px(14)
-        self.status_pill.setMaximumWidth(scaled_px(260))
+        max_pill_w = scaled_px(320)
+        self.status_pill.setMaximumWidth(max_pill_w)
+        self.status_pill.setIconSize(QSize(ico_s, ico_s))
         self.rom_toggle_btn.setFixedHeight(scaled_px(24))
         self.rom_toggle_btn.setIconSize(QSize(ico_s, ico_s))
         rom_icon = render_icon("chip", t.text if rom_open else t.soft, ico_s)
@@ -2911,20 +2895,42 @@ class RomWorkbenchPlugin:
         dock_label = f"ROM *{mod_n}" if mod_n > 0 else ("ROM *" if mod_bytes > 0 else "ROM")
         self.rom_toggle_btn.setText(dock_label)
         self.window.dock_host.set_dock_title(ROM_DOCK_ID, dock_label)
-        parts = [f"ROM {rid}"]
+        prefix_parts = [f"ROM {rid}"]
         if open_n > 1:
-            parts.append(f"[{open_n}]")
-        if short_fname:
-            parts.append(short_fname)
+            prefix_parts.append(f"[{open_n}]")
+        suffix_parts: list[str] = []
         if mod_n > 0:
-            parts.append(f"*{mod_n}")
+            suffix_parts.append(f"*{mod_n}")
         elif mod_bytes > 0:
-            parts.append(f"*{mod_bytes}B")
+            suffix_parts.append(f"*{mod_bytes}B")
         if self.session.has_compare:
-            parts.append("CMP")
+            suffix_parts.append("CMP")
         if self.session.warnings:
-            parts.append("WARN")
-        self.status_pill.setText(" · ".join(parts))
+            suffix_parts.append("WARN")
+        fm = self.status_pill.fontMetrics()
+        max_text_w = max(scaled_px(120), max_pill_w - scaled_px(26))
+        sep = " \u00b7 "
+        if short_fname:
+            fixed_parts = [*prefix_parts, *suffix_parts]
+            fixed_w = fm.horizontalAdvance(sep.join(fixed_parts) + sep)
+            avail_fname_w = max_text_w - fixed_w
+            if avail_fname_w >= scaled_px(48):
+                elided_fname = fm.elidedText(
+                    fname, Qt.TextElideMode.ElideMiddle, avail_fname_w
+                )
+                pill_text = sep.join([*prefix_parts, elided_fname, *suffix_parts])
+            else:
+                pill_text = fm.elidedText(
+                    sep.join(fixed_parts), Qt.TextElideMode.ElideRight, max_text_w
+                )
+        else:
+            pill_text = fm.elidedText(
+                sep.join([*prefix_parts, *suffix_parts]),
+                Qt.TextElideMode.ElideRight,
+                max_text_w,
+            )
+        self.status_pill.setText(pill_text)
+        self.status_pill.updateGeometry()
         tip_lines = [f"ROM: {rid}"]
         if open_n > 1:
             tip_lines.append(f"Open ROMs: {open_n}")
