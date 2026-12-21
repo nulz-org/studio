@@ -158,9 +158,17 @@ class DashboardMainWindow(QMainWindow):
         self.plan = plan
         self.closed = False
         self._transport_provider: str = getattr(plan, "transport", "python-can") or "python-can"
-        self._transport_interface: str = "pcan"
+        self._transport_interface: str = (
+            "can"
+            if self._transport_provider == "j2534"
+            else ("kline" if self._transport_provider == "serial-kline" else "pcan")
+        )
         self._bitrate: int = int(plan.bitrate)
-        self._channel = plan.channel
+        self._channel = (
+            plan.channel
+            if (getattr(plan, "channel_explicit", False) or self._transport_provider == "python-can")
+            else ""
+        )
         self._ack = not plan.listen_only
         self._demo = plan.demo
         self._channel_display_labels: dict[tuple[str, str], str] = {}
@@ -175,24 +183,30 @@ class DashboardMainWindow(QMainWindow):
         saved_conn = preloaded_settings.connection
         if not getattr(plan, "transport_explicit", False) and saved_conn.provider_id:
             self._transport_provider = saved_conn.provider_id
+            if self._transport_provider == "j2534":
+                self._transport_interface = "can"
+            elif self._transport_provider == "serial-kline":
+                self._transport_interface = "kline"
+            else:
+                self._transport_interface = "pcan"
+        same_saved_provider = (
+            not saved_conn.provider_id or saved_conn.provider_id == self._transport_provider
+        )
+        if same_saved_provider:
             if saved_conn.interface:
                 self._transport_interface = saved_conn.interface
-        elif saved_conn.interface and (
-            not saved_conn.provider_id or saved_conn.provider_id == self._transport_provider
-        ):
-            self._transport_interface = saved_conn.interface
-        if not getattr(plan, "channel_explicit", False) and saved_conn.channel:
-            self._channel = saved_conn.channel
-            if saved_conn.channel_label:
-                if self._transport_provider == "j2534":
+            if not getattr(plan, "channel_explicit", False) and saved_conn.channel:
+                self._channel = saved_conn.channel
+                if saved_conn.channel_label:
+                    if self._transport_provider == "j2534":
+                        self._set_channel_display_label(
+                            self._transport_provider, self._channel, saved_conn.channel_label
+                        )
                     self._set_channel_display_label(
-                        self._transport_provider, self._channel, saved_conn.channel_label
+                        self._transport_interface, self._channel, saved_conn.channel_label
                     )
-                self._set_channel_display_label(
-                    self._transport_interface, self._channel, saved_conn.channel_label
-                )
-        if not getattr(plan, "bitrate_explicit", False) and saved_conn.bitrate > 0:
-            self._bitrate = int(saved_conn.bitrate)
+            if not getattr(plan, "bitrate_explicit", False) and saved_conn.bitrate > 0:
+                self._bitrate = int(saved_conn.bitrate)
         merged_disabled = tuple(
             dict.fromkeys(
                 pid

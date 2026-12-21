@@ -3968,6 +3968,29 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win2.deleteLater()
                 self.app.processEvents()
 
+            # Explicit --transport for a different provider must NOT inherit saved python-can channel/interface.
+            plan_other = cli.parse_cli(
+                [
+                    "--no-auto-connect",
+                    "--no-log-file",
+                    "--settings",
+                    str(settings_path),
+                    "--transport",
+                    "j2534",
+                ]
+            )
+            assert isinstance(plan_other, cli.LaunchDashboard)
+            self.assertTrue(plan_other.transport_explicit)
+            win3 = DashboardMainWindow(plan_other)
+            try:
+                self.assertEqual(win3._transport_provider, "j2534")
+                self.assertEqual(win3._transport_interface, "can")
+                self.assertEqual(win3._channel, "")
+            finally:
+                win3.shutdown()
+                win3.deleteLater()
+                self.app.processEvents()
+
     def test_dtc_manager_autonomous_plugin_targets_scan_and_descriptions(self) -> None:
         from nulz.diagnostics import DiagnosticTargetSpec
         from nulz.plugins.api import DiagnosticsExtensionProvider
@@ -3979,7 +4002,7 @@ class QtWorkbenchShellTest(unittest.TestCase):
             display_name = "Mock Vendor Diagnostics"
 
             def dtc_descriptions(self) -> dict[str, str]:
-                return {"P1089": "VVEL Control Module Power Supply Circuit"}
+                return {"P1089": "VVEL Position Sensor Circuit Bank 1"}
 
             def diagnostic_targets(self) -> tuple[DiagnosticTargetSpec, ...]:
                 return (
@@ -4090,22 +4113,42 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     parent=win,
                 )
                 try:
-                    # Scan All is available and Clear DTCs is disabled while scanning all modules.
+                    # Scan All deduplicates core.obd2.standard when a native 0x7E0/0x7E8 ECM is present,
+                    # while OBD-II Standard remains selectable individually in the dropdown.
                     self.assertTrue(dlg.is_scan_all_selected())
                     self.assertTrue(dlg.read_btn.isEnabled())
                     self.assertFalse(dlg.clear_btn.isEnabled())
+                    self.assertTrue(
+                        any(
+                            isinstance(dlg.session_combo.itemData(i), DiagnosticTargetSpec)
+                            and dlg.session_combo.itemData(i).target_id == "core.obd2.standard"
+                            for i in range(dlg.session_combo.count())
+                        )
+                    )
 
                     entries = dlg.read_dtcs()
                     self.assertEqual([e.code for e in entries], ["P1089"])
                     self.assertEqual(
                         entries[0].description,
-                        "VVEL Control Module Power Supply Circuit",
+                        "VVEL Position Sensor Circuit Bank 1",
                     )
                     self.assertEqual(dlg.dtc_table.rowCount(), 1)
                     self.assertIn("Mock ECM", dlg.dtc_table.item(0, 0).text())
                     self.assertIn("1 no response", dlg.status_label.text())
 
-                    # Select the single ECM target and verify Clear DTCs works.
+                    # Interactive button click runs Scan All on background worker thread and delivers via Qt signals.
+                    dlg.dtc_table.setRowCount(0)
+                    dlg.read_btn.click()
+                    deadline = _time.monotonic() + 3.0
+                    while dlg._worker_busy and _time.monotonic() < deadline:
+                        self.app.processEvents()
+                        _time.sleep(0.01)
+                    self.app.processEvents()
+                    self.assertFalse(dlg._worker_busy)
+                    self.assertEqual(dlg.dtc_table.rowCount(), 1)
+                    self.assertEqual(dlg.dtc_table.item(0, 1).text(), "P1089")
+
+                    # Select the single ECM target, verify sync_connection_settings preserves selection, and Clear DTCs.
                     ecm_idx = next(
                         i
                         for i in range(dlg.session_combo.count())
@@ -4113,9 +4156,58 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         and dlg.session_combo.itemData(i).target_id == "mock.ecm"
                     )
                     dlg.session_combo.setCurrentIndex(ecm_idx)
+                    dlg.sync_connection_settings(
+                        provider_id="python-can",
+                        interface="gs_usb",
+                        channel="128:4",
+                        bitrate=500000,
+                    )
+                    self.assertIsNotNone(dlg.current_target())
+                    self.assertEqual(dlg.current_target().target_id, "mock.ecm")
                     self.assertTrue(dlg.clear_btn.isEnabled())
                     self.assertTrue(dlg.clear_dtcs())
                     self.assertTrue(cleared[0])
+
+                    # J2534 hardware ISO15765 must NOT share one channel across targets (avoids filter exhaustion).
+                    dlg_iso = DtcManagerDialog(
+                        win.controller,
+                        transport_registry=win.plugin_host.transports,
+                        protocol_registry=win.plugin_host.protocols,
+                        diagnostics_registry=win.plugin_host.diagnostics,
+                        default_transport_provider="j2534",
+                        default_interface="iso15765",
+                        default_channel="C:\\fake.dll",
+                        default_bitrate=500000,
+                        parent=win,
+                    )
+                    try:
+                        self.assertFalse(
+                            dlg_iso._can_share_scan_connection(dlg_iso._compatible_targets_for_scan())
+                        )
+                    finally:
+                        dlg_iso.deleteLater()
+
+                    # With empty channel on python-can, CAN targets must NOT show a misleading [requires CAN] tag.
+                    dlg_empty = DtcManagerDialog(
+                        win.controller,
+                        transport_registry=win.plugin_host.transports,
+                        protocol_registry=win.plugin_host.protocols,
+                        diagnostics_registry=win.plugin_host.diagnostics,
+                        default_transport_provider="python-can",
+                        default_interface="gs_usb",
+                        default_channel="",
+                        default_bitrate=500000,
+                        parent=win,
+                    )
+                    try:
+                        labels = [
+                            dlg_empty.session_combo.itemText(i)
+                            for i in range(dlg_empty.session_combo.count())
+                        ]
+                        self.assertFalse(any("[requires CAN]" in lb for lb in labels))
+                        self.assertTrue(any("Mock TCM" in lb and "[requires K-Line]" in lb for lb in labels))
+                    finally:
+                        dlg_empty.deleteLater()
                 finally:
                     dlg.deleteLater()
             finally:

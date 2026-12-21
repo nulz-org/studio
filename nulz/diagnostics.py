@@ -48,10 +48,10 @@ class DiagnosticTargetSpec:
 
 BUILTIN_OBD2_TARGET = DiagnosticTargetSpec(
     target_id="core.obd2.standard",
-    name="OBD-II Standard (All ECUs · 0x7DF)",
+    name="OBD-II Standard (ECM · 0x7E0/0x7E8)",
     protocol_id="obd2",
     transport_hint="can",
-    protocol_options={},
+    protocol_options={"tx_id": 0x7E0, "rx_id": 0x7E8},
     supports_clear=True,
     supports_freeze_frame=True,
     description="Generic SAE J1979 OBD-II (Modes 03 / 07 / 0A / 02 / 04) over ISO-TP CAN",
