@@ -389,15 +389,31 @@ class _LiveTuningPopover(QFrame):
         sep2.setStyleSheet(f"color: {t.thin};")
         self._root.addWidget(sep2)
 
-        def _add_action(key: str, text: str, cb: Callable[[], Any], *, enabled: bool = True) -> QPushButton:
+        def _add_action(
+            key: str,
+            text: str,
+            cb: Callable[[], Any],
+            *,
+            enabled: bool = True,
+            close_on_click: bool = False,
+        ) -> QPushButton:
             btn = QPushButton(text, self)
             btn.setEnabled(enabled)
             btn.setMinimumHeight(scaled_px(26))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
             def _run() -> None:
-                self._plugin._close_live_popover()
+                if close_on_click:
+                    self._plugin._close_live_popover()
+                    cb()
+                    return
+                gen_before = self._rebuild_gen
                 cb()
+                try:
+                    if self.isVisible() and self._rebuild_gen == gen_before:
+                        self.rebuild()
+                except RuntimeError:
+                    pass
 
             btn.clicked.connect(_run)
             self.action_buttons[key] = btn
@@ -420,6 +436,7 @@ class _LiveTuningPopover(QFrame):
                 "Disable Live Edit...",
                 plugin.prompt_disable_live_tuning,
                 enabled=True,
+                close_on_click=True,
             )
             _add_action(
                 "verify",
@@ -432,6 +449,7 @@ class _LiveTuningPopover(QFrame):
                 "Commit Changes to Flash...",
                 plugin.commit_live_to_rom_flash,
                 enabled=session is not None,
+                close_on_click=True,
             )
         else:
             _add_action(
@@ -459,9 +477,12 @@ class _LiveTuningPopover(QFrame):
                     "Commit Changes to Flash...",
                     plugin.commit_live_to_rom_flash,
                     enabled=session is not None,
+                    close_on_click=True,
                 )
 
         self.adjustSize()
+        if self.isVisible():
+            self._plugin._reposition_live_popover(self)
 
     def _on_unmap_slot(self, slot: int) -> None:
         gen_before = self._rebuild_gen
@@ -1423,22 +1444,7 @@ class RomWorkbenchPlugin:
                 )
         self.window.open_flash_dialog()
 
-    def _on_live_pill_clicked(self) -> None:
-        if self.session is None:
-            return
-        if self._live_popover is not None:
-            try:
-                was_visible = self._live_popover.isVisible()
-                hidden_at = self._live_popover._last_hidden_at
-                recently_hidden = hidden_at > 0.0 and (time.monotonic() - hidden_at) < 0.2
-            except RuntimeError:
-                was_visible = False
-                recently_hidden = False
-            self._close_live_popover()
-            if was_visible or recently_hidden:
-                return
-        popover = _LiveTuningPopover(self, self.window)
-        self._live_popover = popover
+    def _reposition_live_popover(self, popover: _LiveTuningPopover) -> None:
         anchor = self.live_status_pill.mapToGlobal(
             self.live_status_pill.rect().bottomLeft()
         )
@@ -1458,6 +1464,24 @@ class RomWorkbenchPlugin:
                     )
                 )
         popover.move(pos)
+
+    def _on_live_pill_clicked(self) -> None:
+        if self.session is None:
+            return
+        if self._live_popover is not None:
+            try:
+                was_visible = self._live_popover.isVisible()
+                hidden_at = self._live_popover._last_hidden_at
+                recently_hidden = hidden_at > 0.0 and (time.monotonic() - hidden_at) < 0.2
+            except RuntimeError:
+                was_visible = False
+                recently_hidden = False
+            self._close_live_popover()
+            if was_visible or recently_hidden:
+                return
+        popover = _LiveTuningPopover(self, self.window)
+        self._live_popover = popover
+        self._reposition_live_popover(popover)
         popover.show()
 
     def _update_live_status_pill(self) -> None:

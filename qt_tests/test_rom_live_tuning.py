@@ -1842,7 +1842,41 @@ def test_live_popover_ram_active_unmap_disabled_autohide_toggle_and_cancel_menu_
         plugin._on_live_pill_clicked()
         qt_app.processEvents()
         assert plugin._live_popover is not None and plugin._live_popover.isVisible()
-        plugin._close_live_popover()
+
+        # Clicking inline actions (Enable Live Edit) keeps popover open and updates status/error in place.
+        pop = plugin._live_popover
+        assert "enable" in pop.action_buttons
+        def _fail_arm(*_a, **_kw):
+            mgr._last_error = "CAN bus offline"
+            raise LiveTuningError("CAN bus offline")
+
+        with mock.patch.object(mgr, "arm", side_effect=_fail_arm):
+            pop.action_buttons["enable"].click()
+        qt_app.processEvents()
+        assert plugin._live_popover is pop and pop.isVisible()
+        assert any("CAN bus offline" in lbl.text() for lbl in pop.findChildren(QLabel))
+
+        # Successful Enable Live Edit from popover keeps it open and transitions header to Enabled.
+        pop.action_buttons["enable"].click()
+        qt_app.processEvents()
+        assert plugin._live_popover is pop and pop.isVisible()
+        assert pop.header_label is not None and "Enabled" in pop.header_label.text()
+        assert "verify" in pop.action_buttons and "disable" in pop.action_buttons
+
+        # Verify RAM Readback also keeps popover open; Disable Live Edit... closes it before modal prompt.
+        pop.action_buttons["verify"].click()
+        qt_app.processEvents()
+        assert plugin._live_popover is pop and pop.isVisible()
+
+        with (
+            mock.patch.object(QMessageBox, "exec", return_value=int(QMessageBox.StandardButton.Cancel)),
+            mock.patch.object(QMessageBox, "clickedButton", return_value=None),
+        ):
+            pop.action_buttons["disable"].click()
+        qt_app.processEvents()
+        assert plugin._live_popover is None
+        plugin.disarm_live_tuning(revert=False)
+        qt_app.processEvents()
 
         # Simulate arm failure after checkable menu item toggled True -> checkmark restored to False.
         arm_action.setChecked(True)
