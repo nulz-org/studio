@@ -105,6 +105,7 @@ class PluginManagerDialog(QDialog):
         on_reload_plugins: Callable[..., None] | None = None,
         safety_check: Callable[[], Sequence[str] | str | bool | None] | None = None,
         catalog_entries: Sequence[CatalogEntry] | None = None,
+        include_prereleases: bool = False,
         get_dir: Callable[[str], str] | None = None,
         remember_dir: Callable[[str, str | Path], None] | None = None,
         parent: QWidget | None = None,
@@ -113,6 +114,7 @@ class PluginManagerDialog(QDialog):
         self._host = plugin_host
         self._plugins_dir = Path(plugins_dir).resolve()
         self._plugin_dirs = tuple(Path(p).resolve() for p in plugin_dirs)
+        self._include_prereleases = bool(include_prereleases)
         self._disabled: set[str] = {
             str(pid).strip().lower()
             for pid in disabled_plugins
@@ -807,6 +809,7 @@ class PluginManagerDialog(QDialog):
         signals = self._signals
         plugins_dir = self._plugins_dir
         host_api = self._host.api_version
+        include_pre = self._include_prereleases
         self._set_busy(True, message=f"Resolving latest release for {entry.name}...")
 
         def _progress(stage: str, done: int, total: int) -> None:
@@ -819,6 +822,7 @@ class PluginManagerDialog(QDialog):
                     plugins_dir,
                     verify_contract=True,
                     progress_cb=_progress,
+                    include_prereleases=include_pre,
                     host_api_version=host_api,
                 )
             except PluginCatalogError as exc:
@@ -888,6 +892,7 @@ class PluginManagerDialog(QDialog):
         plugins_dir = self._plugins_dir
         catalog = self._catalog
         host_api = self._host.api_version
+        include_pre = self._include_prereleases
         self._set_busy(True, message="Checking installed plugins for updates...")
 
         def _worker() -> None:
@@ -895,6 +900,7 @@ class PluginManagerDialog(QDialog):
                 infos = check_plugin_updates(
                     plugins_dir,
                     catalog,
+                    include_prereleases=include_pre,
                     host_api_version=host_api,
                 )
             except Exception as exc:
@@ -994,6 +1000,7 @@ class PluginManagerDialog(QDialog):
         plugins_dir = self._plugins_dir
         catalog = self._catalog
         host_api = self._host.api_version
+        include_pre = self._include_prereleases
         safety_fn = self._safety_check
         self._set_busy(
             True,
@@ -1015,6 +1022,7 @@ class PluginManagerDialog(QDialog):
                         safety_check=safety_fn,
                         verify_contract=True,
                         progress_cb=_progress,
+                        include_prereleases=include_pre,
                         host_api_version=host_api,
                     )
                     updated.append(res)

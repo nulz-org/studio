@@ -620,3 +620,102 @@ def test_check_plugin_updates_detects_rolling_release_tag_and_sha256_at_same_sem
     updates_sha = check_plugin_updates(plugins_root, (entry,), urlopen_fn=urlopen_reupload)
     assert len(updates_sha) == 1
     assert updates_sha[0].status == "update_available"
+
+
+def test_check_and_update_prerelease_plugins_with_channel_and_auto_opt_in(
+    tmp_path: Path,
+) -> None:
+    entry = CatalogEntry(
+        plugin_id="acme.pre",
+        name="Acme Pre",
+        github_repo="acme-org/acme-pre",
+        asset_prefix="acme-pre-",
+        asset_suffix=".zip",
+    )
+    plugins_root = tmp_path / "plugins"
+
+    zip_v1 = _build_valid_plugin_zip_bytes(
+        plugin_id="acme.pre", name="Acme Pre", version="1.0.0", marker_value="v1"
+    )
+    rel_v1, umap_v1 = _make_release_payload(
+        repo=entry.github_repo,
+        tag="v1.0.0",
+        asset_name="acme-pre-v1.0.0.zip",
+        asset_bytes=zip_v1,
+    )
+    zip_rc1 = _build_valid_plugin_zip_bytes(
+        plugin_id="acme.pre", name="Acme Pre", version="1.1.0-rc.1", marker_value="rc1"
+    )
+    rel_rc1, umap_rc1 = _make_release_payload(
+        repo=entry.github_repo,
+        tag="v1.1.0-rc.1",
+        asset_name="acme-pre-v1.1.0-rc.1.zip",
+        asset_bytes=zip_rc1,
+        prerelease=True,
+    )
+    zip_rc2 = _build_valid_plugin_zip_bytes(
+        plugin_id="acme.pre", name="Acme Pre", version="1.1.0-rc.2", marker_value="rc2"
+    )
+    rel_rc2, umap_rc2 = _make_release_payload(
+        repo=entry.github_repo,
+        tag="v1.1.0-rc.2",
+        asset_name="acme-pre-v1.1.0-rc.2.zip",
+        asset_bytes=zip_rc2,
+        prerelease=True,
+    )
+
+    # Install stable v1.0.0 first.
+    umap_init = dict(umap_v1)
+    umap_init[f"https://api.github.com/repos/{entry.github_repo}/releases?per_page=30"] = (
+        json.dumps([rel_rc1, rel_v1]).encode("utf-8")
+    )
+    urlopen_init, _ = _make_router_urlopen(umap_init)
+    res_v1 = install_from_catalog(entry, plugins_root, urlopen_fn=urlopen_init)
+    assert res_v1.version == "1.0.0"
+
+    # 1. Stable plugin + include_prereleases=False -> skips rc.1, reports up_to_date.
+    upd_stable = check_plugin_updates(
+        plugins_root, (entry,), urlopen_fn=urlopen_init, include_prereleases=False
+    )
+    assert upd_stable[0].status == "up_to_date"
+
+    # 2. Stable plugin + include_prereleases=True -> sees rc.1 and upgrades to rc.1.
+    umap_pre = {**umap_v1, **umap_rc1}
+    umap_pre[f"https://api.github.com/repos/{entry.github_repo}/releases?per_page=30"] = (
+        json.dumps([rel_rc1, rel_v1]).encode("utf-8")
+    )
+    urlopen_pre, _ = _make_router_urlopen(umap_pre)
+    upd_pre = check_plugin_updates(
+        plugins_root, (entry,), urlopen_fn=urlopen_pre, include_prereleases=True
+    )
+    assert upd_pre[0].status == "update_available"
+    assert upd_pre[0].latest_version == "1.1.0-rc.1"
+    res_rc1 = update_installed_plugin(
+        "acme.pre",
+        plugins_root,
+        (entry,),
+        urlopen_fn=urlopen_pre,
+        include_prereleases=True,
+    )
+    assert res_rc1.version == "1.1.0-rc.1"
+
+    # 3. Once installed on prerelease 1.1.0-rc.1, even include_prereleases=False
+    # automatically tracks newer 1.1.0-rc.2 and upgrades cleanly without downgrading.
+    umap_rc2_all = {**umap_v1, **umap_rc1, **umap_rc2}
+    umap_rc2_all[f"https://api.github.com/repos/{entry.github_repo}/releases?per_page=30"] = (
+        json.dumps([rel_rc2, rel_rc1, rel_v1]).encode("utf-8")
+    )
+    urlopen_rc2, _ = _make_router_urlopen(umap_rc2_all)
+    upd_auto = check_plugin_updates(
+        plugins_root, (entry,), urlopen_fn=urlopen_rc2, include_prereleases=False
+    )
+    assert upd_auto[0].status == "update_available"
+    assert upd_auto[0].latest_version == "1.1.0-rc.2"
+    res_rc2 = update_installed_plugin(
+        "acme.pre",
+        plugins_root,
+        (entry,),
+        urlopen_fn=urlopen_rc2,
+        include_prereleases=False,
+    )
+    assert res_rc2.version == "1.1.0-rc.2"
