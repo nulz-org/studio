@@ -90,6 +90,23 @@ class LockTest(unittest.TestCase):
             locks.parse_lock(f"wrapt>=1.17 --hash={HASH_A}\n")
         with self.assertRaisesRegex(ValueError, "not an exact pin"):
             locks.declared_pins("wrapt>=1.17\n")
+        with self.assertRaisesRegex(ValueError, "not an exact pin"):
+            locks.declared_pins("nulz-gsusb @ http://example.com/nulz_gsusb-0.1.0-py3-none-any.whl\n")
+        with self.assertRaisesRegex(ValueError, "not an exact pin"):
+            locks.declared_pins("nulz-gsusb @ https://example.com/nulz_gsusb-0.1.0.tar.gz\n")
+
+    def test_direct_https_wheel_pin_is_checked_with_hash(self):
+        url = "https://github.com/nulz-org/gs-usb/releases/download/v0.1.0/nulz_gsusb-0.1.0-py3-none-any.whl"
+        reqs = REQUIREMENTS + f"nulz-gsusb @ {url}\n"
+        lock = lock_text(reqs) + f"nulz-gsusb @ {url} \\\n    --hash={HASH_A}\n"
+        self.assertEqual(locks.check_lock(TARGET, reqs, lock, "3.11"), [])
+        entries = locks.parse_lock(lock)
+        self.assertEqual(entries["nulz-gsusb"].version, f"@ {url}")
+        self.assertEqual(entries["nulz-gsusb"].hashes, (HASH_A,))
+        drifted = lock.replace("v0.1.0", "v0.1.1")
+        problems = locks.check_lock(TARGET, reqs, drifted, "3.11")
+        self.assertEqual(len(problems), 1)
+        self.assertIn("nulz-gsusb", problems[0])
 
     def test_bootstrap_text_is_the_lock_entry_of_each_bootstrap_name(self):
         self.assertEqual(

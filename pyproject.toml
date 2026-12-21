@@ -17,6 +17,7 @@ Issues = "https://github.com/nulz-org/studio/issues"
 
 [dependency-groups]
 dev = [
+  "nulz-gsusb @ https://github.com/nulz-org/gs-usb/releases/download/v0.1.0/nulz_gsusb-0.1.0-py3-none-any.whl",
   "pytest>=8.3,<9",
   "pytest-xdist>=3.6,<4",
 ]

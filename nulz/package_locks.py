@@ -115,6 +115,9 @@ TARGET_BY_NAME = {target.name: target for target in TARGETS}
 _PIN_RE = re.compile(
     r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?==(?P<version>[^\s;]+)$"
 )
+_DIRECT_WHEEL_RE = re.compile(
+    r"^(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*@\s*(?P<url>https://\S+\.whl)$"
+)
 _HASH_RE = re.compile(r"^--hash=sha256:[0-9a-f]{64}$")
 _COMMENT_RE = re.compile(r"(?:^|\s)#.*$")
 
@@ -148,17 +151,27 @@ def _logical_lines(text: str):
         yield " ".join(pending)
 
 
+def _match_pin(requirement: str) -> tuple[str, str] | None:
+    match = _PIN_RE.match(requirement)
+    if match is not None:
+        return normalize(match["name"]), match["version"]
+    wheel_match = _DIRECT_WHEEL_RE.match(requirement)
+    if wheel_match is not None:
+        return normalize(wheel_match["name"]), f"@ {wheel_match['url']}"
+    return None
+
+
 def declared_pins(text: str) -> dict[str, str]:
-    """Return the `name==version` pins of a requirement file by normalized name."""
+    """Return exact `name==version` or `name @ https://...whl` pins by normalized name."""
     pins = {}
     for line in _logical_lines(text):
-        match = _PIN_RE.match(line)
-        if match is None:
+        parsed = _match_pin(line)
+        if parsed is None:
             raise ValueError(f"requirement is not an exact pin: {line!r}")
-        name = normalize(match["name"])
+        name, version = parsed
         if name in pins:
             raise ValueError(f"requirement {name} is declared twice")
-        pins[name] = match["version"]
+        pins[name] = version
     return pins
 
 
@@ -166,19 +179,22 @@ def parse_lock(text: str) -> dict[str, LockEntry]:
     """Return the entries of a lock by normalized name."""
     entries = {}
     for line in _logical_lines(text):
-        requirement, *options = line.split()
-        match = _PIN_RE.match(requirement)
-        if match is None:
+        tokens = line.split()
+        first_opt = next((i for i, tok in enumerate(tokens) if tok.startswith("--")), len(tokens))
+        requirement = " ".join(tokens[:first_opt])
+        options = tokens[first_opt:]
+        parsed = _match_pin(requirement)
+        if parsed is None:
             raise ValueError(f"lock entry is not an exact pin: {requirement!r}")
         if not options or not all(_HASH_RE.match(option) for option in options):
             raise ValueError(f"lock entry {requirement} lacks sha256 hashes")
-        name = normalize(match["name"])
+        name, version = parsed
         if name in entries:
             raise ValueError(f"lock entry {name} appears twice")
         hashes = tuple(option.removeprefix("--hash=") for option in options)
         entries[name] = LockEntry(
             name,
-            match["version"],
+            version,
             hashes,
             " \\\n    ".join((requirement, *options)) + "\n",
         )
