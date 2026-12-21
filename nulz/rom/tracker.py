@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from collections import deque
 from dataclasses import dataclass, field
 import math
@@ -127,6 +128,8 @@ class MapAxisBinding:
     overlay_channel: str | None = None
     x_scale: float = 1.0
     y_scale: float = 1.0
+    x_scale_expr: str | None = None
+    y_scale_expr: str | None = None
 
 
 def convert_axis_live_value(
@@ -147,15 +150,51 @@ def convert_axis_live_value(
     return value, base_u
 
 
+def _scale_expr_uses_x(expr: str) -> bool:
+    try:
+        tree = ast.parse(expr.strip(), mode="eval")
+    except (SyntaxError, RecursionError):
+        return False
+    return any(isinstance(n, ast.Name) and n.id == "x" for n in ast.walk(tree))
+
+
+def _axis_scale_expr(axis) -> str | None:
+    expr = getattr(axis, "scale_expr", None)
+    if not expr or not str(expr).strip():
+        return None
+    text = str(expr).strip()
+    if not _scale_expr_uses_x(text):
+        return None
+    try:
+        evaluate_scale_expression(text, 1.0)
+    except ValueError:
+        return None
+    return text
+
+
 def _axis_scale_factor(axis) -> float:
     expr = getattr(axis, "scale_expr", None)
     if not expr:
         return 1.0
+    text = str(expr).strip()
     try:
-        val = evaluate_scale_expression(str(expr), 1.0)
+        if _scale_expr_uses_x(text):
+            zero_val = evaluate_scale_expression(text, 0.0)
+            if abs(zero_val) > 1e-12:
+                return 1.0
+        val = evaluate_scale_expression(text, 1.0)
         return val if math.isfinite(val) and val != 0.0 else 1.0
     except ValueError:
         return 1.0
+
+
+def _apply_axis_scale(raw_value: float, scale: float, scale_expr: str | None) -> float:
+    if scale_expr:
+        try:
+            return evaluate_scale_expression(scale_expr, raw_value)
+        except ValueError:
+            return float("nan")
+    return raw_value * scale
 
 
 def _infer_axis_binding(
@@ -281,6 +320,7 @@ class RomLiveTracker:
         self._states: dict[str, MapTrackingState] = {}
         self._tracked_tables: set[str] = set()
         self._controller = None
+        self._catalog_ref = None
         self._bp_cache_rev: int = -1
         self._bp_cache: dict[tuple[str, str], tuple[float, ...] | None] = {}
         if session is not None:
@@ -313,6 +353,7 @@ class RomLiveTracker:
         if session is None:
             return
         cat = self._active_catalog()
+        self._catalog_ref = cat
         for tbl in session.definition.tables:
             if not (tbl.is_3d or tbl.is_2d):
                 continue
@@ -322,6 +363,7 @@ class RomLiveTracker:
                 axis_bindings=self._axis_bindings,
                 catalog=cat,
             )
+            x_expr = _axis_scale_expr(tbl.x_axis) if x_ch is not None else None
             y_ch, y_scale = (
                 _infer_axis_binding(
                     tbl.y_axis,
@@ -332,12 +374,19 @@ class RomLiveTracker:
                 if tbl.is_3d
                 else (None, 1.0)
             )
+            y_expr = (
+                _axis_scale_expr(tbl.y_axis)
+                if (tbl.is_3d and y_ch is not None)
+                else None
+            )
             self._bindings[tbl.id] = MapAxisBinding(
                 x_channel=x_ch,
                 y_channel=y_ch,
                 overlay_channel=self._default_overlay_channel,
                 x_scale=x_scale,
                 y_scale=y_scale,
+                x_scale_expr=x_expr,
+                y_scale_expr=y_expr,
             )
 
     def watch_table(self, table_id: str) -> MapTrackingState:
@@ -356,9 +405,12 @@ class RomLiveTracker:
         if self._session is None:
             return
         rev = self._session.revision
-        if rev != self._bp_cache_rev:
-            self._bp_cache.clear()
-            self._bp_cache_rev = rev
+        cat = self._active_catalog()
+        if rev != self._bp_cache_rev or cat is not self._catalog_ref:
+            if rev != self._bp_cache_rev:
+                self._bp_cache.clear()
+                self._bp_cache_rev = rev
+            self._catalog_ref = cat
             self._refresh_auto_bindings()
 
     def binding_for(self, table_id: str) -> MapAxisBinding:
@@ -418,20 +470,28 @@ class RomLiveTracker:
 
         if keep_unset and x_channel is None:
             new_x_scale = cur.x_scale
+            new_x_expr = cur.x_scale_expr
         elif new_x == auto_x_ch:
             new_x_scale = auto_x_scale
+            tbl_obj = self._session.table(table_id) if self._session is not None else None
+            new_x_expr = _axis_scale_expr(tbl_obj.x_axis) if (tbl_obj is not None and new_x is not None) else None
             self._custom_x_bindings.discard(table_id)
         else:
             new_x_scale = 1.0
+            new_x_expr = None
             self._custom_x_bindings.add(table_id)
 
         if keep_unset and y_channel is None:
             new_y_scale = cur.y_scale
+            new_y_expr = cur.y_scale_expr
         elif new_y == auto_y_ch:
             new_y_scale = auto_y_scale
+            tbl_obj = self._session.table(table_id) if self._session is not None else None
+            new_y_expr = _axis_scale_expr(tbl_obj.y_axis) if (tbl_obj is not None and tbl_obj.is_3d and new_y is not None) else None
             self._custom_y_bindings.discard(table_id)
         else:
             new_y_scale = 1.0
+            new_y_expr = None
             self._custom_y_bindings.add(table_id)
 
         updated = MapAxisBinding(
@@ -440,6 +500,8 @@ class RomLiveTracker:
             overlay_channel=new_ov,
             x_scale=new_x_scale,
             y_scale=new_y_scale,
+            x_scale_expr=new_x_expr,
+            y_scale_expr=new_y_expr,
         )
         self._bindings[table_id] = updated
         if table_id in self._states:
@@ -508,12 +570,13 @@ class RomLiveTracker:
         if self._session is None:
             return
         cat = self._active_catalog()
+        self._catalog_ref = cat
         for tbl in self._session.definition.tables:
             if not (tbl.is_3d or tbl.is_2d):
                 continue
             cur = self._bindings.get(tbl.id)
             if tbl.id in self._custom_x_bindings and cur is not None:
-                x_ch, x_scale = cur.x_channel, cur.x_scale
+                x_ch, x_scale, x_expr = cur.x_channel, cur.x_scale, cur.x_scale_expr
             else:
                 x_ch, x_scale = _infer_axis_binding(
                     tbl.x_axis,
@@ -521,8 +584,9 @@ class RomLiveTracker:
                     axis_bindings=self._axis_bindings,
                     catalog=cat,
                 )
+                x_expr = _axis_scale_expr(tbl.x_axis) if x_ch is not None else None
             if tbl.id in self._custom_y_bindings and cur is not None:
-                y_ch, y_scale = cur.y_channel, cur.y_scale
+                y_ch, y_scale, y_expr = cur.y_channel, cur.y_scale, cur.y_scale_expr
             elif tbl.is_3d:
                 y_ch, y_scale = _infer_axis_binding(
                     tbl.y_axis,
@@ -530,8 +594,9 @@ class RomLiveTracker:
                     axis_bindings=self._axis_bindings,
                     catalog=cat,
                 )
+                y_expr = _axis_scale_expr(tbl.y_axis) if y_ch is not None else None
             else:
-                y_ch, y_scale = None, 1.0
+                y_ch, y_scale, y_expr = None, 1.0, None
             overlay = cur.overlay_channel if cur is not None else self._default_overlay_channel
             self._bindings[tbl.id] = MapAxisBinding(
                 x_channel=x_ch,
@@ -539,6 +604,8 @@ class RomLiveTracker:
                 overlay_channel=overlay,
                 x_scale=x_scale,
                 y_scale=y_scale,
+                x_scale_expr=x_expr,
+                y_scale_expr=y_expr,
             )
 
     def _numeric_breakpoints(
@@ -636,7 +703,12 @@ class RomLiveTracker:
             binding = self.binding_for(table_id)
             x_target_u = (
                 (tbl.x_axis.scaling.units or "")
-                if (tbl.x_axis is not None and tbl.x_axis.scaling is not None and binding.x_scale == 1.0)
+                if (
+                    tbl.x_axis is not None
+                    and tbl.x_axis.scaling is not None
+                    and binding.x_scale == 1.0
+                    and not binding.x_scale_expr
+                )
                 else ""
             )
             x_raw = self._resolve_live_value(
@@ -647,7 +719,7 @@ class RomLiveTracker:
             )
             if x_raw is None:
                 continue
-            x_val = x_raw * binding.x_scale
+            x_val = _apply_axis_scale(x_raw, binding.x_scale, binding.x_scale_expr)
             if not math.isfinite(x_val):
                 continue
             x_bp = self._numeric_breakpoints(table_id, "x")
@@ -660,7 +732,12 @@ class RomLiveTracker:
             if tbl.is_3d:
                 y_target_u = (
                     (tbl.y_axis.scaling.units or "")
-                    if (tbl.y_axis is not None and tbl.y_axis.scaling is not None and binding.y_scale == 1.0)
+                    if (
+                        tbl.y_axis is not None
+                        and tbl.y_axis.scaling is not None
+                        and binding.y_scale == 1.0
+                        and not binding.y_scale_expr
+                    )
                     else ""
                 )
                 y_raw = self._resolve_live_value(
@@ -671,7 +748,7 @@ class RomLiveTracker:
                 )
                 if y_raw is None:
                     continue
-                y_val = y_raw * binding.y_scale
+                y_val = _apply_axis_scale(y_raw, binding.y_scale, binding.y_scale_expr)
                 if not math.isfinite(y_val):
                     continue
                 y_bp = self._numeric_breakpoints(table_id, "y")

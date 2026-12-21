@@ -904,6 +904,201 @@ class ControllerLiveTuningHooksTest(unittest.TestCase):
         ctrl.emit_bus_lifecycle("ecu_reset")
         self.assertEqual(events, ["disconnected", "ecu_reset", "map_slot_changed"])
 
+    def test_controller_base_catalog_merges_can_decoder_telemetry_def_semantics(
+        self,
+    ) -> None:
+        from nulz.telemetry import TelemetryFrameDecoder, load_telemetry_def
+
+        tdef = load_telemetry_def(
+            {
+                "schema": "nulz.telemetry.v1",
+                "id": "test.semantic.can",
+                "display_name": "Test Semantic CAN",
+                "transport": "can",
+                "byte_order": "big",
+                "base_can_id": "0x6F0",
+                "frames": [
+                    {
+                        "id": "ecu_0",
+                        "group": "ecu_stream",
+                        "can_id_offset": 0,
+                        "dlc_exact": 8,
+                        "signals": [
+                            {
+                                "key": "active_map_index",
+                                "offset": 0,
+                                "width": 1,
+                                "codec": {"kind": "linear", "factor": 1.0, "offset": 0.0},
+                                "channel": {
+                                    "label": "Active Map Slot",
+                                    "unit": "idx",
+                                    "group": "Context",
+                                    "digits": 0,
+                                    "semantics": ["active_map_slot"],
+                                    "semantic_priority": 10,
+                                },
+                            },
+                            {
+                                "key": "vehicle_speed_kmh",
+                                "offset": 1,
+                                "width": 2,
+                                "codec": {"kind": "linear", "factor": 0.01},
+                                "channel": {
+                                    "label": "Vehicle speed",
+                                    "unit": "km/h",
+                                    "group": "Vehicle",
+                                    "digits": 1,
+                                    "semantics": ["vehicle_speed"],
+                                    "semantic_priority": 10,
+                                },
+                            },
+                        ],
+                    }
+                ],
+            }
+        )
+        decoder = TelemetryFrameDecoder(tdef)
+        ctrl, _clock, _statuses = self._make_controller()
+        ctrl.plugin_host.can_decoders.register(decoder)
+        ctrl.sync_workspace_runtime()
+
+        slot_spec = ctrl.catalog.find_by_semantic("active_map_slot")
+        self.assertIsNotNone(slot_spec)
+        assert slot_spec is not None
+        self.assertEqual(slot_spec.key, "active_map_index")
+
+        # Existing universal key vehicle_speed_kmh must inherit semantics from TelemetryDef.
+        vss_spec = ctrl.catalog.find_by_semantic("vehicle_speed")
+        self.assertIsNotNone(vss_spec)
+        assert vss_spec is not None
+        self.assertEqual(vss_spec.key, "vehicle_speed_kmh")
+
+        # Also verify non-TelemetryDef CanFrameDecoderProvider using channel_defs()
+        # publishes into ChannelCatalog, feeds VirtualEngine (fx:), and removes cleanly on unregister.
+        from dataclasses import replace as dc_replace
+        from nulz.protocols.base import ProtocolParameter
+        from nulz.virtuals import VirtualParam
+        from nulz.workspace import Workspace
+
+        class _HookDecoder:
+            decoder_id = "test.hook_decoder"
+            display_name = "Hook Decoder"
+
+            def channel_defs(self):
+                return (
+                    ProtocolParameter(
+                        key="custom_maf_a",
+                        param_id="custom_maf_a",
+                        label="Custom MAF A",
+                        group="Airflow",
+                        unit="V",
+                        digits=2,
+                        numeric=True,
+                    ),
+                    ProtocolParameter(
+                        key="custom_maf_b",
+                        param_id="custom_maf_b",
+                        label="Custom MAF B",
+                        group="Airflow",
+                        unit="V",
+                        digits=2,
+                        numeric=True,
+                    ),
+                )
+
+            def decode_frame(self, can_id, data, *, is_extended_id=False, timestamp=0.0):
+                return None
+
+        ctrl.plugin_host.can_decoders.register(_HookDecoder())
+        ws = Workspace(
+            virtuals=(
+                VirtualParam(
+                    id="vp-custom-avg",
+                    name="Custom MAF Avg",
+                    alias="custom_maf_avg",
+                    formula="(custom_maf_a + custom_maf_b) / 2",
+                    unit="V",
+                    digits=2,
+                ),
+            )
+        )
+        ctrl.settings = dc_replace(ctrl.settings, workspace=ws)
+        ctrl.sync_workspace_runtime()
+
+        ch_a = ctrl.catalog.get("custom_maf_a")
+        self.assertIsNotNone(ch_a)
+        assert ch_a is not None
+        self.assertEqual(ch_a.label, "Custom MAF A")
+        self.assertEqual(ch_a.unit, "V")
+        self.assertIsNone(ctrl.virtual_engine.error_for("fx:custom_maf_avg"))
+        sample = {"custom_maf_a": 2.0, "custom_maf_b": 3.0}
+        evaluated = ctrl.virtual_engine.evaluate_all(sample.get)
+        self.assertAlmostEqual(evaluated["fx:custom_maf_avg"] or 0.0, 2.5, places=6)
+
+        ctrl.plugin_host.can_decoders.unregister("test.hook_decoder")
+        ctrl.sync_workspace_runtime()
+        self.assertIsNone(ctrl.catalog.get("custom_maf_a"))
+
+    def test_tracker_refreshes_on_catalog_update_and_applies_affine_scale_expr(
+        self,
+    ) -> None:
+        from nulz.channels import ChannelCatalog, ChannelSpec
+        from nulz.rom.tracker import RomLiveTracker
+
+        doc = _sample_pack_dict(include_rom_defaults_only=True)
+        # Use an affine scale_expr (x * 2 + 10) and semantic binding on X axis.
+        tbl_doc = doc["roms"][0]["tables"][0]
+        tbl_doc["x_axis"]["scale_expr"] = "x * 2 + 10"
+        tbl_doc["x_axis"]["static_values"] = [10.0, 210.0]
+        tbl_doc["x_axis"]["kind"] = "static"
+        tbl_doc["x_axis"]["elements"] = 2
+        tbl_doc["size_x"] = 2
+        tbl_doc["size_y"] = 1
+        tbl_doc["type"] = "2D"
+        tbl_doc["y_axis"] = None
+        pack = parse_definition_pack_document(doc)
+        sess = RomSession(pack.roms[0], bytes(0x400))
+
+        class _FakeCtrl:
+            def __init__(self, cat: ChannelCatalog) -> None:
+                self.catalog = cat
+                self._listeners: list = []
+
+            def add_snapshot_listener(self, cb) -> None:
+                self._listeners.append(cb)
+
+            def remove_snapshot_listener(self, cb) -> None:
+                self._listeners.remove(cb)
+
+        fake_ctrl = _FakeCtrl(ChannelCatalog.default())
+        tracker = RomLiveTracker(sess)
+        tracker.attach_controller(fake_ctrl)
+        # Initially no channel carries engine_speed semantic.
+        self.assertIsNone(tracker.binding_for("fuel_map").x_channel)
+
+        # Updating controller.catalog must auto-refresh semantic axis bindings.
+        fake_ctrl.catalog = fake_ctrl.catalog.with_channels(
+            (
+                ChannelSpec(
+                    key="my_rpm",
+                    label="RPM",
+                    group="Engine",
+                    unit="RPM",
+                    semantics=("engine_speed",),
+                ),
+            )
+        )
+        binding = tracker.binding_for("fuel_map")
+        self.assertEqual(binding.x_channel, "my_rpm")
+        self.assertEqual(binding.x_scale_expr, "x * 2 + 10")
+
+        tracker.watch_table("fuel_map")
+        tracker.observe({"my_rpm": 50.0}, timestamp=1.0)
+        st = tracker.state_for("fuel_map")
+        # Affine expression: 50 * 2 + 10 = 110 -> midpoint of [10.0, 210.0] => fx == 0.5.
+        self.assertAlmostEqual(st.x_val or 0.0, 110.0, places=6)
+        self.assertAlmostEqual(st.fx or 0.0, 0.5, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()
