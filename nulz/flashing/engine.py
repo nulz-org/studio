@@ -13,7 +13,8 @@ from pathlib import Path
 import re
 import tempfile
 import threading
-from typing import Any, Callable, Mapping
+import time
+from typing import Any, Callable, Mapping, Sequence
 
 from nulz.flashing.types import (
     FlashAbortedError,

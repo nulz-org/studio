@@ -1266,6 +1266,56 @@ class FlashingSubsystemTests(unittest.TestCase):
             and cmp_complete[-1].battery_voltage == 11.44
         )
 
+    def test_read_rom_probes_j2534_live_vbat_with_rate_limiting(self) -> None:
+        from types import SimpleNamespace
+
+        from nulz.flashing.engine import FlashStateMachine
+        from nulz.flashing.simulator import SimulatedFlashProvider
+        from nulz.flashing.types import FlashProgress
+
+        rom = bytes(range(256)) * 64  # 16 KiB
+        prov = SimulatedFlashProvider(
+            rom,
+            ecu_id="SIMJ2",
+            rom_id="CALJ2A",
+            block_size=0x1000,
+            chunk_size=0x0400,  # 16 chunks -> many rapid progress callbacks
+            battery_voltage=12.0,
+        )
+
+        class _FakeJ2534Conn:
+            def __init__(self, voltage: float | Exception) -> None:
+                self.config = SimpleNamespace(provider_id="j2534")
+                self._voltage = voltage
+                self.calls = 0
+
+            def read_battery_voltage(self) -> float:
+                self.calls += 1
+                if isinstance(self._voltage, Exception):
+                    raise self._voltage
+                return self._voltage
+
+        conn = _FakeJ2534Conn(12.35)
+        sm = FlashStateMachine()
+        events: list[FlashProgress] = []
+        out = sm.read_rom(prov, conn, on_progress=events.append)
+        self.assertTrue(out.ok, out.error)
+        self.assertEqual(out.rom_bytes, rom)
+        reading = [e for e in events if e.state == "reading"]
+        self.assertTrue(reading)
+        self.assertEqual(reading[0].battery_voltage, 12.35)
+        complete = [e for e in events if e.state == "complete"]
+        self.assertTrue(complete and complete[-1].battery_voltage == 12.35)
+        # First reading progress callback + final completion probe (throttled across rapid chunks).
+        self.assertGreaterEqual(conn.calls, 2)
+        self.assertLess(conn.calls, len(reading))
+
+        # A transient READ_VBATT failure must never abort ROM read.
+        failing_conn = _FakeJ2534Conn(RuntimeError("READ_VBATT unsupported"))
+        out_err = sm.read_rom(prov, failing_conn)
+        self.assertTrue(out_err.ok, out_err.error)
+        self.assertEqual(out_err.rom_bytes, rom)
+
 
 if __name__ == "__main__":
     unittest.main()
