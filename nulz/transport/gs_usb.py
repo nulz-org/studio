@@ -53,16 +53,12 @@ GS_USB_BREQ_HOST_FORMAT = 0x00
 GS_USB_BREQ_BITTIMING = 0x01
 GS_USB_BREQ_MODE = 0x02
 GS_USB_BREQ_BT_CONST = 0x04
-GS_USB_BREQ_DEVICE_CONFIG = 0x05
 
 GS_CAN_MODE_RESET = 0
 GS_CAN_MODE_START = 1
 
 GS_CAN_MODE_NORMAL = 0
-GS_CAN_MODE_LISTEN_ONLY = 1 << 0
 GS_CAN_MODE_LOOP_BACK = 1 << 1
-GS_CAN_MODE_TRIPLE_SAMPLE = 1 << 2
-GS_CAN_MODE_ONE_SHOT = 1 << 3
 GS_CAN_MODE_HW_TIMESTAMP = 1 << 4
 GS_CAN_FEATURE_PAD_PKTS_TO_MAX_PKT_SIZE = 1 << 7
 GS_CAN_FEATURE_BATCH_RX = 1 << 24
@@ -116,8 +112,6 @@ class GsUsbFrame:
     is_error_frame: bool = False
     dlc: int = 0
     is_rx: bool = True
-    flags: int = 0
-    echo_id: int = GS_USB_NONE_ECHO_ID
 
 
 def ensure_pyusb_libusb_backend() -> bool:
@@ -498,10 +492,10 @@ def _claim_usb_interface(dev: Any) -> Callable[[], None]:
 
 def _unpack_gs_frame(data: bytes, offset: int, *, hw_timestamps: bool) -> GsUsbFrame:
     if hw_timestamps:
-        echo_id, raw_id, dlc, _ch, flags, _res, raw_data, ts_us = _FRAME_TS_STRUCT.unpack_from(data, offset)
+        echo_id, raw_id, dlc, _ch, _flags, _res, raw_data, ts_us = _FRAME_TS_STRUCT.unpack_from(data, offset)
         ts_s = ts_us / 1_000_000.0
     else:
-        echo_id, raw_id, dlc, _ch, flags, _res, raw_data = _FRAME_NO_TS_STRUCT.unpack_from(data, offset)
+        echo_id, raw_id, dlc, _ch, _flags, _res, raw_data = _FRAME_NO_TS_STRUCT.unpack_from(data, offset)
         ts_s = time.time()
     is_ext = bool(raw_id & CAN_EFF_FLAG)
     is_rtr = bool(raw_id & CAN_RTR_FLAG)
@@ -517,8 +511,6 @@ def _unpack_gs_frame(data: bytes, offset: int, *, hw_timestamps: bool) -> GsUsbF
         is_error_frame=is_err,
         dlc=eff_dlc,
         is_rx=(echo_id == GS_USB_NONE_ECHO_ID),
-        flags=int(flags),
-        echo_id=int(echo_id),
     )
 
 
@@ -542,22 +534,36 @@ class NativeGsUsbBus:
         claim_fn: Callable[[Any], Callable[[], None]] | None = None,
         ep0_hard_timeout_s: float | None = None,
     ) -> None:
-        self._channel_spec = channel
         self._bitrate = int(bitrate)
         self._receive_own_messages = bool(receive_own_messages)
         self._enable_batch_rx = bool(enable_batch_rx)
         self._macos_ep1_recover = (sys.platform == "darwin") if macos_ep1_recover is None else bool(macos_ep1_recover)
         self._ep0_hard_timeout_s = ep0_hard_timeout_s
         self._ctrl_lock = threading.Lock()
+        self._tx_lock = threading.Lock()
         self._tx_seq = 0
         self._rx_queue: deque[GsUsbFrame] = deque()
         self._closed = False
+        self._ep0_hung = False
         self.channel: int = 0
 
         if device is not None:
             dev = device
             rel = release_fn
-            cap = self._probe_and_reset_channel(dev)
+            try:
+                cap = self._read_bt_const(dev)
+            except UsbControlTransferHungError as exc:
+                self._closed = True
+                self._ep0_hung = True
+                raise TransportError(str(exc)) from exc
+            except Exception:
+                self._closed = True
+                if rel is not None:
+                    try:
+                        rel()
+                    except Exception:
+                        pass
+                raise
         else:
             dev, rel, cap = self._select_and_claim(
                 channel=channel,
@@ -577,9 +583,16 @@ class NativeGsUsbBus:
 
         try:
             self._configure_and_start(flags=flags)
+        except UsbControlTransferHungError as exc:
+            # Never call release_fn()/dispose_resources() while a daemon thread is
+            # still blocked inside libusb_control_transfer on this handle.
+            self._closed = True
+            self._ep0_hung = True
+            self._release_fn = None
+            raise TransportError(str(exc)) from exc
         except Exception:
             self._closed = True
-            if self._release_fn is not None:
+            if self._release_fn is not None and not self._ep0_hung:
                 try:
                     self._release_fn()
                 except Exception:
@@ -650,11 +663,8 @@ class NativeGsUsbBus:
                 )
             )
 
-    def _probe_and_reset_channel(self, dev: Any) -> GsUsbCapability:
-        # Host byte-order marker (0x0000BEEF, wValue=1 per Linux gs_usb).
-        self._ctrl_out(dev, GS_USB_BREQ_HOST_FORMAT, _HOST_FORMAT_STRUCT.pack(0x0000BEEF), w_value=1)
-        # Clean CAN reset without calling libusb_reset_device().
-        self._ctrl_out(dev, GS_USB_BREQ_MODE, _MODE_STRUCT.pack(GS_CAN_MODE_RESET, 0))
+    def _read_bt_const(self, dev: Any) -> GsUsbCapability:
+        """Read-only liveness and capability probe (never disturbs non-target adapters)."""
         bt_raw = self._ctrl_in(dev, GS_USB_BREQ_BT_CONST, _BT_CONST_STRUCT.size)
         if len(bt_raw) != _BT_CONST_STRUCT.size:
             raise TransportError(f"unexpected GS_USB_BREQ_BT_CONST length {len(bt_raw)}")
@@ -697,7 +707,7 @@ class NativeGsUsbBus:
                 continue
 
             try:
-                cap = self._probe_and_reset_channel(dev)
+                cap = self._read_bt_const(dev)
             except UsbControlTransferHungError as exc:
                 # Do not call release()/dispose_resources() while the daemon probe thread
                 # is still blocked inside libusb_control_transfer on this handle.
@@ -733,6 +743,10 @@ class NativeGsUsbBus:
         raise TransportError(f"no active gs_usb/candleLight USB device found for channel {channel!r}")
 
     def _configure_and_start(self, *, flags: int | None) -> None:
+        # Host byte-order marker (0x0000BEEF, wValue=1 per Linux gs_usb) and clean
+        # CAN reset (never libusb_reset_device()) on the selected target device only.
+        self._ctrl_out(self._dev, GS_USB_BREQ_HOST_FORMAT, _HOST_FORMAT_STRUCT.pack(0x0000BEEF), w_value=1)
+        self._ctrl_out(self._dev, GS_USB_BREQ_MODE, _MODE_STRUCT.pack(GS_CAN_MODE_RESET, 0))
         cap = self.capability
         prop_seg, phase_seg1, phase_seg2, sjw, brp = compute_gs_usb_bittiming(
             cap.fclk_can,
@@ -767,17 +781,18 @@ class NativeGsUsbBus:
         self._frame_size = _FRAME_TS_STRUCT.size if self._hw_timestamps else _FRAME_NO_TS_STRUCT.size
 
     def _recover_ep1_after_timeout(self) -> None:
-        """Reset interface 0 alternate setting after idle ``EP1 IN`` timeout on macOS.
+        """Reset interface 0 alternate setting on macOS startup or after idle ``EP1 IN`` timeout.
 
         On macOS ``AppleUSBUserHCI`` (VirtualHere), an idle Bulk IN timeout
         leaves ``pipe 1`` wedged so the next ``read(0x81, ...)`` blocks forever.
-        Issuing ``SET_INTERFACE(0, 0)`` resets both host virtual pipes and STM32
-        endpoint data toggles without stopping CAN or losing bit timing.
+        Issuing ``SET_INTERFACE(0, 0)`` under ``_tx_lock`` resets host virtual
+        pipes and STM32 endpoint data toggles without overlapping ``EP2 OUT`` TX
+        and without stopping CAN or losing bit timing.
         """
         set_alt = getattr(self._dev, "set_interface_altsetting", None)
         if not callable(set_alt):
             return
-        with self._ctrl_lock:
+        with self._tx_lock, self._ctrl_lock:
             if self._closed:
                 return
             try:
@@ -790,6 +805,9 @@ class NativeGsUsbBus:
                     )
                 else:
                     set_alt(0, 0)
+            except UsbControlTransferHungError as exc:
+                self._ep0_hung = True
+                raise TransportError(str(exc)) from exc
             except Exception as exc:
                 logger.debug("gs_usb EP1 IN SET_INTERFACE(0,0) recovery failed: %s", exc)
 
@@ -817,19 +835,21 @@ class NativeGsUsbBus:
         payload = bytes(data)
         dlc = min(len(payload), 8)
         padded = payload[:8].ljust(8, b"\x00")
-        echo_id = self._tx_seq & 0x7FFFFFFF
-        self._tx_seq = (self._tx_seq + 1) & 0x7FFFFFFF
-
-        if self._hw_timestamps:
-            wire = _FRAME_TS_STRUCT.pack(echo_id, raw_id, dlc, self.channel, 0, 0, padded, 0)
-        else:
-            wire = _FRAME_NO_TS_STRUCT.pack(echo_id, raw_id, dlc, self.channel, 0, 0, padded)
-
         timeout_ms = 1000 if timeout_s is None else max(1, round(float(timeout_s) * 1000.0))
-        try:
-            self._dev.write(GS_USB_ENDPOINT_OUT, wire, timeout=timeout_ms)
-        except Exception as exc:
-            raise TransportError(f"gs_usb send failed: {exc}") from exc
+
+        with self._tx_lock:
+            if self._closed:
+                raise TransportError("gs_usb bus is closed")
+            echo_id = self._tx_seq & 0x7FFFFFFF
+            self._tx_seq = (self._tx_seq + 1) & 0x7FFFFFFF
+            if self._hw_timestamps:
+                wire = _FRAME_TS_STRUCT.pack(echo_id, raw_id, dlc, self.channel, 0, 0, padded, 0)
+            else:
+                wire = _FRAME_NO_TS_STRUCT.pack(echo_id, raw_id, dlc, self.channel, 0, 0, padded)
+            try:
+                self._dev.write(GS_USB_ENDPOINT_OUT, wire, timeout=timeout_ms)
+            except Exception as exc:
+                raise TransportError(f"gs_usb send failed: {exc}") from exc
 
     def send(self, msg: Any, timeout: float | None = None) -> None:
         """``python-can``-compatible ``send(msg, timeout=...)`` entrypoint."""
@@ -913,6 +933,11 @@ class NativeGsUsbBus:
             return
         self._closed = True
         self._rx_queue.clear()
+        if self._ep0_hung:
+            # Skip EP0 RESET and release_fn()/dispose_resources() while a hung
+            # EP0 watchdog thread is still blocked in libusb on this handle.
+            self._release_fn = None
+            return
         try:
             with self._ctrl_lock:
                 ctrl_transfer_bounded(
@@ -928,6 +953,7 @@ class NativeGsUsbBus:
         except UsbControlTransferHungError as exc:
             # Skip release()/dispose_resources() if EP0 is hung to avoid concurrent libusb_close UAF.
             logger.warning("%s", exc)
+            self._ep0_hung = True
             self._release_fn = None
             return
         except Exception:
@@ -953,17 +979,13 @@ __all__ = [
     "GS_CAN_FEATURE_BATCH_RX",
     "GS_CAN_FEATURE_PAD_PKTS_TO_MAX_PKT_SIZE",
     "GS_CAN_MODE_HW_TIMESTAMP",
-    "GS_CAN_MODE_LISTEN_ONLY",
     "GS_CAN_MODE_LOOP_BACK",
     "GS_CAN_MODE_NORMAL",
-    "GS_CAN_MODE_ONE_SHOT",
     "GS_CAN_MODE_RESET",
     "GS_CAN_MODE_START",
-    "GS_CAN_MODE_TRIPLE_SAMPLE",
     "GS_USB_BATCH_RX_READ_SIZE",
     "GS_USB_BREQ_BITTIMING",
     "GS_USB_BREQ_BT_CONST",
-    "GS_USB_BREQ_DEVICE_CONFIG",
     "GS_USB_BREQ_HOST_FORMAT",
     "GS_USB_BREQ_MODE",
     "GS_USB_ENDPOINT_IN",

@@ -1899,19 +1899,58 @@ class ExternalSensorsAndTimelineMergeTests(unittest.TestCase):
                 hung_release_gate.wait(timeout=2.0)
                 return b""
 
-        live_dev = _FakeUsbDev(GS_CAN_MODE_HW_TIMESTAMP | GS_CAN_FEATURE_BATCH_RX, [], bus=128, address=1)
+        live_dev0 = _FakeUsbDev(GS_CAN_MODE_HW_TIMESTAMP | GS_CAN_FEATURE_BATCH_RX, [], bus=128, address=1)
+        live_dev1 = _FakeUsbDev(GS_CAN_MODE_HW_TIMESTAMP | GS_CAN_FEATURE_BATCH_RX, [], bus=128, address=3)
         try:
             bus_live = NativeGsUsbBus(
-                channel="0",
+                channel="1",
                 bitrate=500_000,
-                find_fn=lambda **_kw: [_HungUsbDev(), live_dev],
+                find_fn=lambda **_kw: [_HungUsbDev(), live_dev0, live_dev1],
                 claim_fn=lambda d: (lambda addr=d.address: release_calls.append(addr)),
                 ep0_hard_timeout_s=0.1,
                 macos_ep1_recover=False,
             )
-            self.assertIs(bus_live.usb_dev, live_dev)
+            self.assertIs(bus_live.usb_dev, live_dev1)
+            # Non-target live_dev0 must only receive read-only BT_CONST (zero OUT writes / no MODE(RESET)).
+            self.assertEqual(live_dev0.ctrl_log, [])
             bus_live.shutdown()
-            self.assertEqual(release_calls, [1])  # ghost handle (addr=2) was NOT released while blocked
+            self.assertEqual(release_calls, [1, 3])  # ghost handle (addr=2) was NOT released while blocked
+
+            # 4. Hung SET_INTERFACE(0, 0) during EP1 IN timeout recovery raises TransportError and skips release on shutdown.
+            hung_alt_released: list[bool] = []
+            dev_hung_alt = _FakeUsbDev(GS_CAN_MODE_HW_TIMESTAMP, [_FakeUsbTimeout("timed out")])
+            bus_hung_alt = NativeGsUsbBus(
+                bitrate=500_000,
+                device=dev_hung_alt,
+                release_fn=lambda: hung_alt_released.append(True),
+                ep0_hard_timeout_s=0.08,
+                macos_ep1_recover=False,
+            )
+            bus_hung_alt._macos_ep1_recover = True
+            dev_hung_alt.set_interface_altsetting = lambda _i, _a: hung_release_gate.wait(timeout=2.0)  # type: ignore[method-assign]
+            with self.assertRaises(TransportError):
+                bus_hung_alt.recv(timeout=0.05)
+            bus_hung_alt.shutdown()
+            self.assertEqual(hung_alt_released, [])
+
+            # 5. Hung MODE(START) inside __init__ raises TransportError without calling release_fn().
+            hung_start_released: list[bool] = []
+
+            class _HungStartDev(_FakeUsbDev):
+                def ctrl_transfer(self, bm: int, breq: int, wval: int, widx: int, data_or_len, timeout=None):
+                    if bm == 0x41 and breq == GS_USB_BREQ_MODE and struct.unpack("<II", bytes(data_or_len))[0] == GS_CAN_MODE_START:
+                        hung_release_gate.wait(timeout=2.0)
+                    return super().ctrl_transfer(bm, breq, wval, widx, data_or_len, timeout=timeout)
+
+            with self.assertRaises(TransportError):
+                NativeGsUsbBus(
+                    bitrate=500_000,
+                    device=_HungStartDev(GS_CAN_MODE_HW_TIMESTAMP, []),
+                    release_fn=lambda: hung_start_released.append(True),
+                    ep0_hard_timeout_s=0.08,
+                    macos_ep1_recover=False,
+                )
+            self.assertEqual(hung_start_released, [])
         finally:
             hung_release_gate.set()
 
