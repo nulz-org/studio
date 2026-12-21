@@ -680,18 +680,17 @@ class ChannelTableWidgetCard(WidgetCardBase):
                 spec1 = ctx.catalog.get(k1) if ctx.catalog is not None else None
                 d1 = spec1.digits if spec1 is not None else 2
                 u1 = spec1.unit if spec1 is not None else ""
-                inact1 = ctx.catalog.inactive_dynamic_page(k1, ctx.active_page_id) if ctx.catalog else None
-                v1 = None if inact1 else ctx.controller.metric_value(k1)
-                v1_base = None if inact1 else base_metric_value(ctx.controller, k1)
-                row_alert = inact1 is None and self._row_alert(k1, v1_base)
+                inact1 = None
+                v1 = ctx.controller.metric_value(k1)
+                v1_base = base_metric_value(ctx.controller, k1)
+                row_alert = self._row_alert(k1, v1_base)
 
                 inact2 = None
                 v2 = None
                 if k2 is not None:
-                    inact2 = ctx.catalog.inactive_dynamic_page(k2, ctx.active_page_id) if ctx.catalog else None
-                    v2 = None if inact2 else ctx.controller.metric_value(k2)
-                    v2_base = None if inact2 else base_metric_value(ctx.controller, k2)
-                    row_alert = row_alert or (inact2 is None and self._row_alert(k2, v2_base))
+                    v2 = ctx.controller.metric_value(k2)
+                    v2_base = base_metric_value(ctx.controller, k2)
+                    row_alert = row_alert or self._row_alert(k2, v2_base)
 
                 c1_spec = ctx.colors.get(k1)
                 has_color1 = bool(c1_spec and c1_spec not in ("neutral", "white"))

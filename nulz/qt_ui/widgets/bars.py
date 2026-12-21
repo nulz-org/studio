@@ -523,13 +523,9 @@ class CombinedBarsWidgetCard(WidgetCardBase):
             unit = spec.unit if spec is not None else ""
             if not first_unit and unit:
                 first_unit = unit
-            inactive = (
-                ctx.catalog.inactive_dynamic_page(key, ctx.active_page_id)
-                if ctx.catalog is not None
-                else None
-            )
-            val = None if inactive else ctx.controller.metric_value(key)
-            val_base = None if inactive else base_metric_value(ctx.controller, key)
+            inactive = None
+            val = ctx.controller.metric_value(key)
+            val_base = base_metric_value(ctx.controller, key)
             numeric = (
                 float(val)
                 if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)

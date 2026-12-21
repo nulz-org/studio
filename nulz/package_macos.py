@@ -184,6 +184,7 @@ hiddenimports = [
     *collect_submodules("nulz.agent"),
     *collect_submodules("nulz.qt_ui.agent"),
     "nulz.sdk",
+    *collect_submodules("nulz.telemetry"),
     *collect_submodules("nulz.protocols"),
     *collect_submodules("nulz.transport", filter=lambda name: "j2534_bridge" not in name),
     *collect_submodules("nulz.rom"),

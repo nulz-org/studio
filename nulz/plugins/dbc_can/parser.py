@@ -163,41 +163,30 @@ def extract_dbc_signal_raw(
 ) -> int | None:
     """Extract raw integer bits of a DBC signal from CAN payload ``data``.
 
-    Returns ``None`` if the signal extends beyond ``len(data)`` bytes.
+    Delegates to ``nulz.telemetry.codecs.extract_bits`` so DBC and declarative
+    ``TelemetryDef`` v1 share one verified bit-extraction implementation.
     """
-    if bit_length <= 0 or bit_length > 64 or start_bit < 0:
-        return None
-    nbytes = len(data)
-    raw = 0
-    if byte_order == "intel":
-        last_byte = (start_bit + bit_length - 1) // 8
-        if last_byte >= nbytes:
-            return None
-        for i in range(bit_length):
-            gbit = start_bit + i
-            byte_idx = gbit >> 3
-            bit_in_byte = gbit & 7
-            if (data[byte_idx] >> bit_in_byte) & 1:
-                raw |= 1 << i
-    elif byte_order == "motorola":
-        byte_idx = start_bit >> 3
-        bit_in_byte = start_bit & 7
-        for _ in range(bit_length):
-            if byte_idx >= nbytes:
-                return None
-            bit_val = (data[byte_idx] >> bit_in_byte) & 1
-            raw = (raw << 1) | bit_val
-            if bit_in_byte == 0:
-                byte_idx += 1
-                bit_in_byte = 7
-            else:
-                bit_in_byte -= 1
-    else:
-        raise ValueError(f"unsupported DBC byte_order: {byte_order!r}")
+    from nulz.telemetry.codecs import extract_bits
 
-    if is_signed and (raw & (1 << (bit_length - 1))):
-        raw -= 1 << bit_length
-    return raw
+    if byte_order == "intel":
+        return extract_bits(
+            data,
+            bit_offset=start_bit,
+            bit_length=bit_length,
+            byte_order="little",
+            bit_numbering="lsb0",
+            signed=is_signed,
+        )
+    if byte_order == "motorola":
+        return extract_bits(
+            data,
+            bit_offset=start_bit,
+            bit_length=bit_length,
+            byte_order="big",
+            bit_numbering="dbc_motorola",
+            signed=is_signed,
+        )
+    raise ValueError(f"unsupported DBC byte_order: {byte_order!r}")
 
 
 class DbcDatabase:
@@ -250,6 +239,87 @@ class DbcDatabase:
     ) -> DbcMessage | None:
         with self._lock:
             return self._messages.get((int(can_id), bool(is_extended_id)))
+
+    def to_telemetry_def(self, *, def_id: str | None = None):
+        """Compile this DBC database into a canonical ``TelemetryDef`` v1."""
+        from nulz.telemetry.codecs import ChannelDef, LinearCodec
+        from nulz.telemetry.schema import (
+            FrameDef,
+            MuxSelectorDef,
+            SignalDef,
+            SignalPlacement,
+            TelemetryDef,
+        )
+
+        frames: list[FrameDef] = []
+        for msg in self.messages():
+            sig_keys = self.signal_keys_for(msg)
+            mux_sig = next(
+                (s for s in msg.signals if s.is_multiplexer and s.multiplexer_id is None),
+                None,
+            )
+            if mux_sig is None:
+                mux_sig = next((s for s in msg.signals if s.is_multiplexer), None)
+            mux_sel: MuxSelectorDef | None = None
+            if mux_sig is not None:
+                mux_sel = MuxSelectorDef(
+                    placement=SignalPlacement(
+                        bit_offset=mux_sig.start_bit,
+                        bit_length=mux_sig.bit_length,
+                        byte_order="little" if mux_sig.byte_order == "intel" else "big",
+                        bit_numbering="lsb0" if mux_sig.byte_order == "intel" else "dbc_motorola",
+                        signed=mux_sig.is_signed,
+                    )
+                )
+            compiled_sigs: list[SignalDef] = []
+            for sig in msg.signals:
+                ch_key, logparam = sig_keys.get(sig.name, (msg.channel_key(sig.name), sig.name))
+                placement = SignalPlacement(
+                    bit_offset=sig.start_bit,
+                    bit_length=sig.bit_length,
+                    byte_order="little" if sig.byte_order == "intel" else "big",
+                    bit_numbering="lsb0" if sig.byte_order == "intel" else "dbc_motorola",
+                    signed=sig.is_signed,
+                )
+                codec = LinearCodec(factor=sig.scale, offset=sig.offset)
+                ch = ChannelDef(
+                    key=ch_key,
+                    label=sig.name.replace("_", " "),
+                    group=f"DBC · {msg.name}",
+                    unit=sig.unit,
+                    digits=sig.digits,
+                    kind="numeric",
+                    description=sig.comment,
+                    logparam=logparam,
+                )
+                compiled_sigs.append(
+                    SignalDef(
+                        key=ch_key,
+                        placement=placement,
+                        codec=codec,
+                        channel=ch,
+                        mux_value=sig.multiplexer_id,
+                        raw_name=sig.name,
+                    )
+                )
+            frames.append(
+                FrameDef(
+                    frame_id=msg.name,
+                    group="dbc",
+                    can_id=msg.can_id,
+                    is_extended_id=msg.is_extended_id,
+                    dlc_min=0,
+                    mux_selector=mux_sel,
+                    signals=tuple(compiled_sigs),
+                )
+            )
+        resolved_id = def_id or (f"dbc.{_slug(self.source_name)}" if self.source_name else "dbc.custom")
+        return TelemetryDef(
+            def_id=resolved_id,
+            display_name=self.source_name or "DBC CAN Database",
+            transport="can",
+            frames=tuple(frames),
+        )
 
     def _ensure_key_cache_locked(self) -> dict[tuple[int, bool], dict[str, tuple[str, str]]]:
         if self._key_cache is not None:

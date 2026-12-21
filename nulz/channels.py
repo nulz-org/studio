@@ -58,6 +58,9 @@ RESERVED_FORMULA_IDENTIFIERS: frozenset[str] = frozenset({
     "and",
     "or",
     "not",
+    "null",
+    "deriv",
+    "ema",
 })
 
 SIGNIFICANT_UNITS: frozenset[str] = frozenset({
@@ -126,8 +129,7 @@ class ChannelSpec:
     description: str = ""
     source: str = "telemetry"
     raw_name: str = ""
-    dynamic_config_ids: tuple[int, ...] = ()
-    dynamic_page_labels: tuple[str, ...] = ()
+    semantics: tuple[str, ...] = ()
     is_virtual: bool = False
     formula: str = ""
     depends_on: tuple[str, ...] = ()
@@ -446,6 +448,15 @@ class ChannelCatalog:
                     self._extra_logparams[lp_low] = tk
                     by_logparam[lp_low] = tk
         self._by_logparam: dict[str, str] = by_logparam
+        by_semantic: dict[str, list[ChannelSpec]] = {}
+        for spec in assigned:
+            for tag in spec.semantics:
+                norm_tag = str(tag).strip().lower()
+                if norm_tag:
+                    by_semantic.setdefault(norm_tag, []).append(spec)
+        self._by_semantic: dict[str, tuple[ChannelSpec, ...]] = {
+            tag: tuple(specs) for tag, specs in by_semantic.items()
+        }
 
     @classmethod
     def default(
@@ -751,6 +762,15 @@ class ChannelCatalog:
                 return key
         return self._by_label.get(low)
 
+    def by_semantic(self, tag: str) -> tuple[ChannelSpec, ...]:
+        """Return all channels carrying semantic tag ``tag``."""
+        return self._by_semantic.get(str(tag or "").strip().lower(), ())
+
+    def find_by_semantic(self, tag: str) -> ChannelSpec | None:
+        """Return the primary channel carrying semantic tag ``tag``, or ``None``."""
+        matches = self.by_semantic(tag)
+        return matches[0] if matches else None
+
     def is_significant(self, key: str) -> bool:
         """Return True if the channel gets automatic color in 'significant' mode."""
         spec = self._by_key.get(key)
@@ -763,24 +783,6 @@ class ChannelCatalog:
         if spec.unit in SIGNIFICANT_UNITS:
             return True
         return 0 < spec.digits <= 3
-
-    def inactive_dynamic_page(
-        self,
-        key: str,
-        active_config_id: int | None,
-        *,
-        _seen: set[str] | None = None,
-    ) -> str | None:
-        del key, active_config_id, _seen
-        return None
-
-    def dynamic_groups(self) -> dict[int, tuple[str, ...]]:
-        """Group dynamic channel keys by configuration ID."""
-        grouped: dict[int, list[str]] = {}
-        for spec in self._ordered:
-            for cfg_id in spec.dynamic_config_ids:
-                grouped.setdefault(cfg_id, []).append(spec.key)
-        return {cfg_id: tuple(keys) for cfg_id, keys in grouped.items()}
 
 
 def assign_workspace_colors(
@@ -868,11 +870,6 @@ def assign_workspace_colors(
                         ]
                         sequence(bank_ids)
 
-    for keys in catalog.dynamic_groups().values():
-        for key in keys:
-            enqueue(key)
-        sequence(keys)
-        connect_banks(keys)
     for key in catalog.keys():
         enqueue(key)
     connect_banks(ordered_ids)

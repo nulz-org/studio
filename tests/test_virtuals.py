@@ -132,7 +132,7 @@ class VirtualEngineTest(unittest.TestCase):
             self.assertIsNotNone(cyc_engine.error_for(key))
             self.assertIsNone(cyc_engine.evaluate(key, values.get))
 
-    def test_dynamic_page_inactivity_remains_none_for_universal_virtuals(self):
+    def test_chained_virtual_parameters_evaluate_cleanly(self):
         params = (
             VirtualParam(
                 "vp-trim-sum",
@@ -148,12 +148,9 @@ class VirtualEngineTest(unittest.TestCase):
             ),
         )
         engine = VirtualEngine(self.catalog, params)
-        self.assertIsNone(engine.inactive_dynamic_page("fx:trim_margin", 0))
         row = {"stft_pct": 5.0, "ltft_pct": 10.0}
         self.assertAlmostEqual(
-            engine.evaluate(
-                "fx:trim_margin", row.get, active_config_id=0, check_dynamic_page=True
-            ),
+            engine.evaluate("fx:trim_margin", row.get),
             85.0,
             places=6,
         )

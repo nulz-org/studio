@@ -537,7 +537,6 @@ class _ControllerRecordingMixin:
             numeric = dict(base)
             evaluated = self.virtual_engine.evaluate_all(
                 base.get,
-                check_dynamic_page=False,
             )
             for vkey, val in evaluated.items():
                 if val is not None and math.isfinite(val):

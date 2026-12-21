@@ -439,10 +439,6 @@ class WidgetCardBase(QFrame):
         for rule in alerts:
             targets = self.spec.ids if rule.channel == "*" else (rule.channel,)
             for key in targets:
-                if ctx.catalog is not None and ctx.catalog.inactive_dynamic_page(
-                    key, ctx.active_page_id
-                ):
-                    continue
                 val = base_metric_value(ctx.controller, key)
                 if eval_alert_rule(rule, val):
                     return True
@@ -636,14 +632,6 @@ class PlaceholderWidgetCard(WidgetCardBase):
         for key in self.spec.ids[:6]:
             spec = ctx.catalog.get(key) if ctx.catalog is not None else None
             label = spec.label if spec is not None else key
-            inactive = (
-                ctx.catalog.inactive_dynamic_page(key, ctx.active_page_id)
-                if ctx.catalog is not None
-                else None
-            )
-            if inactive is not None:
-                lines.append(f"{label}: N/A ({inactive})")
-                continue
             val = ctx.controller.metric_value(key)
             if val is None:
                 text = "--"

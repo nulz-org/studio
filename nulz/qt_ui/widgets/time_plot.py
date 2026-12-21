@@ -1400,13 +1400,9 @@ class TimePlotWidgetCard(WidgetCardBase):
             units[key] = spec.unit if spec is not None else ""
             d = spec.digits if spec is not None else 2
             digits[key] = d
-            inact = ctx.catalog.inactive_dynamic_page(key, ctx.active_page_id) if ctx.catalog else None
-            if inact is not None:
-                inactive[key] = inact
-            else:
-                val = ctx.controller.metric_value(key)
-                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
-                    latest[key] = f"{val:.0f}" if d <= 0 else f"{val:.{d}f}"
+            val = ctx.controller.metric_value(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                latest[key] = f"{val:.0f}" if d <= 0 else f"{val:.{d}f}"
             thresholds[key] = tuple(
                 display_threshold_value(ctx.controller, key, num)
                 for rule in alerts

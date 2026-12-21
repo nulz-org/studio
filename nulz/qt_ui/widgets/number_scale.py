@@ -476,12 +476,8 @@ class NumberWidgetCard(WidgetCardBase):
         self._last_refresh_bucket = bucket
 
         spec = ctx.catalog.get(key) if ctx.catalog is not None else None
-        inactive = (
-            ctx.catalog.inactive_dynamic_page(key, ctx.active_page_id)
-            if ctx.catalog is not None and key
-            else None
-        )
-        val = None if inactive else (ctx.controller.metric_value(key) if key else None)
+        inactive = None
+        val = ctx.controller.metric_value(key) if key else None
         digits = spec.digits if spec is not None else 2
         hex_flag = spec.hexadecimal if spec is not None else False
         numeric = (
@@ -582,12 +578,8 @@ class ScaleWidgetCard(WidgetCardBase):
         self._last_cfg_sig = cfg_sig
         self._last_refresh_bucket = bucket
         spec = ctx.catalog.get(key) if ctx.catalog is not None else None
-        inactive = (
-            ctx.catalog.inactive_dynamic_page(key, ctx.active_page_id)
-            if ctx.catalog is not None and key
-            else None
-        )
-        val = None if inactive else (ctx.controller.metric_value(key) if key else None)
+        inactive = None
+        val = ctx.controller.metric_value(key) if key else None
         digits = spec.digits if spec is not None else 2
         hex_flag = spec.hexadecimal if spec is not None else False
         numeric = (

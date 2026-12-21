@@ -1960,7 +1960,6 @@ class DashboardController(
             val = self.virtual_engine.evaluate(
                 key,
                 numeric.get,
-                check_dynamic_page=False,
             )
         elif key in RUN_METRICS:
             run = self.model.drive.acceleration.run(RUN_METRICS[key])

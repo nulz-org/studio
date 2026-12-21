@@ -75,10 +75,16 @@ class ChannelCatalogTest(unittest.TestCase):
         self.assertEqual(sanitize_alias("  A/F Sensor #1  "), "a_f_sensor_1")
         self.assertEqual(sanitize_alias(""), "ch")
 
-    def test_dynamic_page_inactivity_returns_none_for_universal_channels(self):
-        for key in ("engine_rpm", "coolant_temp_c", "afr", "manifold_kpa"):
-            for active_id in (None, 0, 1, 3):
-                self.assertIsNone(self.catalog.inactive_dynamic_page(key, active_id))
+    def test_semantic_lookup_indexes_channel_tags(self):
+        cat = ChannelCatalog(
+            (
+                ChannelSpec("rpm", "Engine speed", "Engine", "RPM", 0, semantics=("engine_speed",)),
+                ChannelSpec("vss", "Vehicle speed", "Vehicle", "km/h", 1, semantics=("vehicle_speed",)),
+            )
+        )
+        self.assertEqual(cat.find_by_semantic("engine_speed").key, "rpm")
+        self.assertEqual(cat.find_by_semantic("VEHICLE_SPEED").key, "vss")
+        self.assertIsNone(cat.find_by_semantic("unknown_tag"))
 
     def test_bank_part_pairs_canonical_keys_and_labels(self):
         self.assertEqual(bank_part("maf_b1"), ("maf", 1))

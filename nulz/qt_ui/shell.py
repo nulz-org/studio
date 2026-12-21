@@ -1803,7 +1803,6 @@ class DashboardMainWindow(QMainWindow):
                 self._clock_group.hide()
             self._last_clock_text = ("", "")
 
-        self.channel_dock.set_active_page(None)
         if self.dock_host.is_dock_visible("channels") and (
             now - self._last_dock_refresh_mono >= 0.25
         ):
@@ -1892,10 +1891,7 @@ class DashboardMainWindow(QMainWindow):
         )
         if cat_sig != getattr(self, "_last_dock_catalog_sig", None):
             self._last_dock_catalog_sig = cat_sig
-            self.channel_dock.set_catalog(
-                cat,
-                active_page_id=None,
-            )
+            self.channel_dock.set_catalog(cat)
 
     def _find_preset_by_id(self, preset_id: str) -> SessionPreset | None:
         if not preset_id:

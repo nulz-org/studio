@@ -36,6 +36,7 @@ from nulz.extensions import (
     default_dock_registry,
     default_widget_registry,
 )
+from nulz.telemetry.dynamic import DynamicWatchProvider, DynamicWatchRegistry
 from nulz.plugins.api import (
     PLUGIN_API_VERSION,
     AxisBindingRegistry,
@@ -317,6 +318,15 @@ class PluginContext:
         self._host.can_decoders.register(provider, replace=False)
         self._own.track(
             "can_decoder", did, lambda d=did: self._host.can_decoders.unregister(d)
+        )
+
+    def register_dynamic_watch(self, provider: DynamicWatchProvider) -> None:
+        pid = str(getattr(provider, "provider_id", "") or "").strip().lower()
+        if not pid:
+            raise ValueError("DynamicWatchProvider.provider_id cannot be empty")
+        self._host.dynamic_watch.register(provider, replace=False)
+        self._own.track(
+            "dynamic_watch", pid, lambda p=pid: self._host.dynamic_watch.unregister(p)
         )
 
     def register_logparam_aliases(self, aliases: Mapping[str, str]) -> None:
@@ -891,6 +901,7 @@ class PluginHost:
         flash_providers: FlashRegistry | None = None,
         live_tuning_providers: LiveTuningRegistry | None = None,
         can_decoders: CanFrameDecoderRegistry | None = None,
+        dynamic_watch: DynamicWatchRegistry | None = None,
         logparam_aliases: LogParamAliasRegistry | None = None,
         dyno_presets: DynoPresetRegistry | None = None,
         widgets: WidgetRegistry | None = None,
@@ -929,6 +940,9 @@ class PluginHost:
         )
         self.can_decoders = (
             can_decoders if can_decoders is not None else CanFrameDecoderRegistry()
+        )
+        self.dynamic_watch = (
+            dynamic_watch if dynamic_watch is not None else DynamicWatchRegistry()
         )
         self.logparam_aliases = (
             logparam_aliases

@@ -65,14 +65,12 @@ from nulz.qt_ui.theme import DARK_THEME, ThemeTokens, scaled_px
 
 CHANNEL_MIME_TYPE = "application/x-nulz-channel-key"
 DOCK_MIME_TYPE = "application/x-nulz-dock-id"
-PAGE_HEADER_ROLE = Qt.ItemDataRole.UserRole + 1
 
 
 class _DraggableChannelTree(QTreeWidget):
     """QTreeWidget that starts a QDrag carrying ``CHANNEL_MIME_TYPE`` for channel rows."""
 
     channel_activated = Signal(str)
-    page_header_clicked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -89,11 +87,6 @@ class _DraggableChannelTree(QTreeWidget):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._press_pos: QPoint | None = None
         self.itemDoubleClicked.connect(self._on_double_click)
-        self.itemClicked.connect(self._on_item_clicked)
-
-    def _on_item_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
-        if item.data(0, PAGE_HEADER_ROLE):
-            self.page_header_clicked.emit()
 
     def _on_double_click(self, item: QTreeWidgetItem, _col: int) -> None:
         key = item.data(0, Qt.ItemDataRole.UserRole)
@@ -107,8 +100,6 @@ class _DraggableChannelTree(QTreeWidget):
                 key = item.data(0, Qt.ItemDataRole.UserRole)
                 if isinstance(key, str) and key:
                     self.channel_activated.emit(key)
-                elif item.data(0, PAGE_HEADER_ROLE):
-                    self.page_header_clicked.emit()
                 elif item.childCount() > 0:
                     item.setExpanded(not item.isExpanded())
                 event.accept()
@@ -146,7 +137,6 @@ class ChannelCatalogDock(QFrame):
 
     channel_add_requested = Signal(str)
     virtuals_requested = Signal()
-    dynamic_page_requested = Signal()
     close_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -154,7 +144,6 @@ class ChannelCatalogDock(QFrame):
         self.setObjectName("ChannelCatalogDock")
         self._theme: ThemeTokens = DARK_THEME
         self._catalog: ChannelCatalog | None = None
-        self._active_page_id: int | None = 0
         self._channel_items: dict[str, tuple[QTreeWidgetItem, ChannelSpec]] = {}
 
         layout = QVBoxLayout(self)
@@ -194,7 +183,6 @@ class ChannelCatalogDock(QFrame):
 
         self.tree = _DraggableChannelTree(self)
         self.tree.channel_activated.connect(self.channel_add_requested.emit)
-        self.tree.page_header_clicked.connect(self.dynamic_page_requested.emit)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._open_channel_context_menu)
         inner.addWidget(self.tree, 1)
@@ -243,17 +231,9 @@ class ChannelCatalogDock(QFrame):
     def set_catalog(
         self,
         catalog: ChannelCatalog | None,
-        *,
-        active_page_id: int | None = 0,
     ) -> None:
         self._catalog = catalog
-        self._active_page_id = active_page_id
         self._rebuild_tree()
-
-    def set_active_page(self, active_page_id: int | None) -> None:
-        if active_page_id != self._active_page_id:
-            self._active_page_id = active_page_id
-            self._rebuild_tree()
 
     def _matches(self, spec: ChannelSpec, needle: str) -> bool:
         if not needle:
@@ -274,23 +254,12 @@ class ChannelCatalogDock(QFrame):
         needle = self.search_input.text().strip().lower()
         groups: dict[str, list[ChannelSpec]] = {}
         virtual_specs: list[ChannelSpec] = []
-        dynamic_by_page: dict[str, tuple[bool, list[ChannelSpec]]] = {}
 
         for spec in self._catalog:
             if not self._matches(spec, needle):
                 continue
             if spec.is_virtual:
                 virtual_specs.append(spec)
-                continue
-            if spec.dynamic_config_ids and spec.dynamic_config_ids != (0,):
-                page_label = spec.dynamic_page_labels[0] if spec.dynamic_page_labels else "Dynamic"
-                is_active = (
-                    self._active_page_id is not None
-                    and self._active_page_id in spec.dynamic_config_ids
-                )
-                entry = dynamic_by_page.setdefault(page_label, (is_active, []))
-                dynamic_by_page[page_label] = (entry[0] or is_active, entry[1])
-                entry[1].append(spec)
                 continue
             groups.setdefault(spec.group, []).append(spec)
 
@@ -299,16 +268,11 @@ class ChannelCatalogDock(QFrame):
             specs: list[ChannelSpec],
             *,
             expanded: bool = False,
-            is_page_group: bool = False,
         ) -> None:
             if not specs:
                 return
             parent = QTreeWidgetItem([f"{title} ({len(specs)})", ""])
             parent.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            if is_page_group:
-                parent.setData(0, PAGE_HEADER_ROLE, True)
-                parent.setToolTip(0, "Dynamic parameter page group")
-                parent.setForeground(0, QColor(t.cyan if "[ON]" in title else t.amber))
             for spec in specs:
                 child = QTreeWidgetItem([spec.label, ""])
                 child.setData(0, Qt.ItemDataRole.UserRole, spec.key)
@@ -329,50 +293,34 @@ class ChannelCatalogDock(QFrame):
             parent.setExpanded(expanded or bool(needle))
 
         _add_group("Virtual (fx)", virtual_specs, expanded=True)
-        for page_label, (is_active, specs) in sorted(dynamic_by_page.items()):
-            badge = "ON" if is_active else "OFF"
-            _add_group(
-                f"Pg · {page_label} [{badge}]",
-                specs,
-                expanded=is_active,
-                is_page_group=True,
-            )
         for group_name, specs in groups.items():
             _add_group(group_name, specs, expanded=(group_name in {"Engine", "Fuel", "Airflow"}))
 
     def refresh_values(self, controller) -> None:
         """Update live value column for visible catalog rows without rebuilding the tree."""
         if controller.catalog is not self._catalog:
-            self.set_catalog(controller.catalog, active_page_id=self._active_page_id)
+            self.set_catalog(controller.catalog)
         if not self._channel_items:
             return
         for key, (item, spec) in self._channel_items.items():
-            inactive = (
-                self._catalog.inactive_dynamic_page(key, self._active_page_id)
-                if self._catalog is not None
-                else None
-            )
-            if inactive:
-                txt = "N/A"
-            else:
-                val = controller.metric_value(key)
-                if val is None:
+            val = controller.metric_value(key)
+            if val is None:
+                txt = "--"
+            elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                if not math.isfinite(val):
                     txt = "--"
-                elif isinstance(val, (int, float)) and not isinstance(val, bool):
-                    if not math.isfinite(val):
-                        txt = "--"
-                    elif spec.hexadecimal:
-                        txt = f"0x{int(val):02X}"
-                    elif spec.digits <= 0:
-                        txt = f"{val:.0f}"
-                    else:
-                        txt = f"{val:.{spec.digits}f}"
-                    if spec.unit:
-                        txt = f"{txt} {spec.unit}"
+                elif spec.hexadecimal:
+                    txt = f"0x{int(val):02X}"
+                elif spec.digits <= 0:
+                    txt = f"{val:.0f}"
                 else:
-                    txt = str(val)
-                if len(txt) > 10:
-                    txt = txt[:9] + "\u2026"
+                    txt = f"{val:.{spec.digits}f}"
+                if spec.unit:
+                    txt = f"{txt} {spec.unit}"
+            else:
+                txt = str(val)
+            if len(txt) > 10:
+                txt = txt[:9] + "\u2026"
             if item.text(1) != txt:
                 item.setText(1, txt)
 

@@ -101,7 +101,12 @@ def launch_qt(plan: dashboard_cli.LaunchDashboard) -> int:
         if plan.smoke_test:
             # Verify dynamically so frozen PyInstaller bundles fail smoke test
             # if plugin-facing SDK modules are omitted from hiddenimports.
-            for mod_name in ("nulz.sdk", "nulz.protocols.uds", "nulz.transport.isotp"):
+            for mod_name in (
+                "nulz.sdk",
+                "nulz.telemetry",
+                "nulz.protocols.uds",
+                "nulz.transport.isotp",
+            ):
                 importlib.import_module(mod_name)
             window.hide()
             QTimer.singleShot(1500, app.quit)
