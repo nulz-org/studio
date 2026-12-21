@@ -26,6 +26,7 @@ from nulz.package_locks import (
     MACOSX_DEPLOYMENT_TARGET,
     TARGET_BY_NAME,
     bootstrap_text,
+    expected_installed_version,
     normalize,
     parse_lock,
     python_version,
@@ -169,12 +170,14 @@ hiddenimports = [
     "can.interfaces.virtual",
     "usb",
     "libusb_package",
+    "nulz_gsusb",
     "serial",
     "sqlite3",
     "tomllib",
     *collect_submodules("can.interfaces.pcan"),
     *collect_submodules("usb"),
     *collect_submodules("libusb_package", filter=lambda name: "__pyinstaller" not in name),
+    *collect_submodules("nulz_gsusb"),
     *collect_submodules("serial"),
     *collect_submodules("nulz.mcp"),
     *collect_submodules("nulz.agent"),
@@ -318,7 +321,8 @@ def prepare_environment(path):
 def environment_differences(installed, lock_text):
     """Describe how installed distributions differ from the lock entries."""
     locked = {
-        name: entry.version for name, entry in parse_lock(lock_text).items()
+        name: expected_installed_version(entry)
+        for name, entry in parse_lock(lock_text).items()
     }
     differences = []
     for name in sorted(set(locked) | set(installed)):

@@ -22,6 +22,7 @@ import re
 import subprocess
 import sys
 import tomllib
+import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -199,6 +200,34 @@ def parse_lock(text: str) -> dict[str, LockEntry]:
             " \\\n    ".join((requirement, *options)) + "\n",
         )
     return entries
+
+
+def expected_installed_version(entry: LockEntry) -> str:
+    """Return the distribution version installed by ``entry``.
+
+    For standard ``name==version`` pins this is ``entry.version``. For direct
+    HTTPS wheel pins (``@ https://.../<dist>-<version>-<tags>.whl``), extracts
+    and validates ``<version>`` from the PEP 427 wheel filename.
+    """
+    if not entry.version.startswith("@ "):
+        return entry.version
+    url = entry.version[2:].strip()
+    filename = urllib.parse.unquote(Path(urllib.parse.urlsplit(url).path).name)
+    if not filename.endswith(".whl"):
+        raise ValueError(
+            f"direct lock entry for {entry.name} does not end with .whl: {url!r}"
+        )
+    parts = filename[:-4].split("-")
+    if len(parts) not in (5, 6):
+        raise ValueError(
+            f"invalid PEP 427 wheel filename for {entry.name}: {filename!r}"
+        )
+    dist_name, wheel_version = parts[0], parts[1]
+    if normalize(dist_name) != entry.name or not wheel_version:
+        raise ValueError(
+            f"wheel filename {filename!r} does not match package {entry.name!r}"
+        )
+    return wheel_version
 
 
 def header(target: LockTarget, requirements_text: str, python: str) -> str:

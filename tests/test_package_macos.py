@@ -196,18 +196,31 @@ class MacosPackageTest(unittest.TestCase):
 
     def test_the_build_environment_must_match_the_lock(self):
         hash_ = "--hash=sha256:" + "a" * 64
+        wheel_url = "https://github.com/nulz-org/gs-usb/releases/download/v0.1.0/nulz_gsusb-0.1.0-py3-none-any.whl"
         lock = (
             f"altgraph==0.17.5 {hash_}\n"
+            f"nulz-gsusb @ {wheel_url} {hash_}\n"
             f"pyinstaller==6.21.0 {hash_}\n"
             f"uptime==3.0.1 {hash_}\n"
         )
-        installed = {"altgraph": "0.17.5", "pyinstaller": "6.21.0", "uptime": "3.0.1"}
+        installed = {
+            "altgraph": "0.17.5",
+            "nulz-gsusb": "0.1.0",
+            "pyinstaller": "6.21.0",
+            "uptime": "3.0.1",
+        }
         self.assertEqual(package_macos.environment_differences(installed, lock), [])
-        installed = {"pyinstaller": "6.20.0", "uptime": "3.0.1", "pip": "26.2.2"}
+        installed = {
+            "nulz-gsusb": "0.2.0",
+            "pyinstaller": "6.20.0",
+            "uptime": "3.0.1",
+            "pip": "26.2.2",
+        }
         self.assertEqual(
             package_macos.environment_differences(installed, lock),
             [
                 "missing altgraph 0.17.5",
+                "nulz-gsusb 0.2.0 instead of 0.1.0",
                 "unlocked pip 26.2.2",
                 "pyinstaller 6.20.0 instead of 6.21.0",
             ],

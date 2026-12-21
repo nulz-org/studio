@@ -102,7 +102,17 @@ class LockTest(unittest.TestCase):
         self.assertEqual(locks.check_lock(TARGET, reqs, lock, "3.11"), [])
         entries = locks.parse_lock(lock)
         self.assertEqual(entries["nulz-gsusb"].version, f"@ {url}")
+        self.assertEqual(locks.expected_installed_version(entries["nulz-gsusb"]), "0.1.0")
+        self.assertEqual(locks.expected_installed_version(entries["python-can"]), "4.6.1")
         self.assertEqual(entries["nulz-gsusb"].hashes, (HASH_A,))
+        bad_entry = locks.LockEntry(
+            "nulz-gsusb",
+            "@ https://example.com/other_pkg-0.1.0-py3-none-any.whl",
+            (HASH_A,),
+            "",
+        )
+        with self.assertRaisesRegex(ValueError, "does not match package"):
+            locks.expected_installed_version(bad_entry)
         drifted = lock.replace("v0.1.0", "v0.1.1")
         problems = locks.check_lock(TARGET, reqs, drifted, "3.11")
         self.assertEqual(len(problems), 1)
