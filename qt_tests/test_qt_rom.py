@@ -1554,3 +1554,142 @@ def test_qt_step0a2_multi_rom_ux_parity(qt_app, tmp_path, monkeypatch):
         assert bin_b.read_bytes()[0x40] == 26
     finally:
         window.shutdown()
+
+
+def test_rom_plugin_autoloads_plugin_bundled_defs_and_respects_user_clear(
+    qt_app, tmp_path, monkeypatch
+):
+    """Fresh profiles auto-load bundled plugin ROM defs, live-refresh on plugin install,
+    and respect an explicit user clear in Definition Manager."""
+    import json
+    from nulz.qt_ui.rom.dialogs import DefinitionManagerDialog
+
+    monkeypatch.delenv("NULZ_ROM_DEFS_PATH", raising=False)
+    plugins_dir = tmp_path / "plugins"
+    plugins_dir.mkdir()
+    settings_path = tmp_path / "settings.json"
+
+    def _create_bundled_plugin(target_dir: Path) -> Path:
+        defs_dir = target_dir / "data" / "rom-defs"
+        defs_dir.mkdir(parents=True)
+        (target_dir / "plugin.toml").write_text(
+            '[plugin]\nid = "acme.bundled"\nname = "Acme Bundled"\nversion = "1.0.0"\n'
+            'api_version = "1.0"\nentrypoint = "entry:create_plugin"\n',
+            encoding="utf-8",
+        )
+        (target_dir / "entry.py").write_text(
+            "from nulz.sdk import PluginManifest\n"
+            "class _P:\n"
+            "    manifest = PluginManifest(plugin_id='acme.bundled', name='Acme Bundled', version='1.0.0')\n"
+            "    def register_core(self, ctx):\n"
+            "        pass\n"
+            "def create_plugin():\n"
+            "    return _P()\n",
+            encoding="utf-8",
+        )
+        (target_dir / "data" / "pack.toml").write_text(
+            '[pack]\nid = "acme.bundled"\nrom_defs = "rom-defs"\n',
+            encoding="utf-8",
+        )
+        (defs_dir / "bnd1.romdef.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "roms": [
+                        {
+                            "rom_id": {
+                                "xmlid": "BND1",
+                                "internal_id_address": 0,
+                                "internal_id_string": "BND1_MARK",
+                                "ecu_id": "BND1",
+                                "file_size": 64,
+                            },
+                            "tables": [],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return defs_dir
+
+    rom_bin = tmp_path / "bnd1.bin"
+    raw = bytearray(64)
+    raw[0 : len(b"BND1_MARK")] = b"BND1_MARK"
+    rom_bin.write_bytes(bytes(raw))
+
+    # 1) Start with empty plugins_dir -> no definitions loaded yet.
+    plan = cli.parse_cli(
+        [
+            "--demo",
+            "--no-auto-connect",
+            "--no-log-file",
+            "--settings",
+            str(settings_path),
+            "--plugin-dir",
+            str(plugins_dir),
+        ]
+    )
+    assert isinstance(plan, cli.LaunchDashboard)
+    window = DashboardMainWindow(plan)
+    try:
+        plugin = install_rom_plugin(window)
+        assert plugin.pack is None
+        assert not window.controller.settings.definition_sources_configured
+
+        # 2) Install plugin into plugins_dir and trigger live reload -> auto-loads bundled defs.
+        defs_dir = _create_bundled_plugin(plugins_dir / "acme_bundled")
+        window._reload_plugins_live((), ())
+        assert plugin.pack is not None
+        assert any(r.rom_id.xmlid == "BND1" for r in plugin.pack.roms)
+        assert not window.controller.settings.definition_sources_configured
+        sess = plugin.open_rom(rom_bin, persist=False, interactive=False)
+        assert sess.definition.rom_id.xmlid == "BND1"
+
+        # 3) User explicitly clears Definition Manager -> persisted empty & respected across reloads.
+        plugin.apply_definition_sources((), persist=True)
+        assert plugin.pack is None
+        assert window.controller.settings.definition_sources_configured is True
+        window._reload_plugins_live((), ())
+        assert plugin.pack is None
+
+        # 4) DefinitionManagerDialog's Add Default Pack button can re-add bundled plugin defs.
+        dlg = DefinitionManagerDialog(
+            plugin.def_manager,
+            default_packs_provider=plugin._default_definition_candidates,
+            parent=window,
+        )
+        try:
+            assert dlg.add_default_btn.isEnabled()
+            dlg._add_default_pack()
+            assert len(dlg.result_entries()) == 1
+            assert Path(dlg.result_entries()[0].path).resolve() == defs_dir.resolve()
+            assert not dlg.add_default_btn.isEnabled()
+        finally:
+            dlg.close()
+    finally:
+        window.shutdown()
+
+    # 5) Fresh clean profile with plugin already installed -> auto-loads at startup.
+    fresh_settings = tmp_path / "fresh-settings.json"
+    plan2 = cli.parse_cli(
+        [
+            "--demo",
+            "--no-auto-connect",
+            "--no-log-file",
+            "--settings",
+            str(fresh_settings),
+            "--plugin-dir",
+            str(plugins_dir),
+        ]
+    )
+    assert isinstance(plan2, cli.LaunchDashboard)
+    window2 = DashboardMainWindow(plan2)
+    try:
+        plugin2 = install_rom_plugin(window2)
+        assert plugin2.pack is not None
+        assert any(r.rom_id.xmlid == "BND1" for r in plugin2.pack.roms)
+        sess2 = plugin2.open_rom(rom_bin, persist=False, interactive=False)
+        assert sess2.definition.rom_id.xmlid == "BND1"
+    finally:
+        window2.shutdown()

@@ -2478,6 +2478,177 @@ VAL_ 384 IgnTiming 0 "TDC" ;
             finally:
                 ctrl.close(timeout=2.0)
 
+    def test_plugin_bundled_rom_definition_discovery_and_explicit_registration(self):
+        import json
+        import zipfile
+        from nulz.controller import DashboardController
+        from nulz.mcp.bridge import HeadlessWorkbenchBridge
+        from nulz.plugins import create_plugin_host, verify_plugin_contract
+
+        def _minimal_romdef_doc(xmlid: str, marker: str) -> dict:
+            return {
+                "schema_version": 1,
+                "roms": [
+                    {
+                        "rom_id": {
+                            "xmlid": xmlid,
+                            "internal_id_address": 0,
+                            "internal_id_string": marker,
+                            "ecu_id": xmlid,
+                            "file_size": 64,
+                        },
+                        "tables": [],
+                    }
+                ],
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plugins_dir = root / "plugins"
+            plugins_dir.mkdir()
+
+            # 1) Directory plugin with data/pack.toml pointing to custom split dir.
+            dir_pl = plugins_dir / "acme_pack"
+            (dir_pl / "data" / "custom-defs").mkdir(parents=True)
+            (dir_pl / "plugin.toml").write_text(
+                '[plugin]\nid = "acme.pack"\nname = "Acme Pack"\nversion = "1.0.0"\n'
+                'api_version = "1.0"\nentrypoint = "entry:create_plugin"\n',
+                encoding="utf-8",
+            )
+            (dir_pl / "entry.py").write_text(
+                "from nulz.sdk import PluginManifest\n"
+                "class _P:\n"
+                "    manifest = PluginManifest(plugin_id='acme.pack', name='Acme Pack', version='1.0.0')\n"
+                "    def register_core(self, ctx):\n"
+                "        pass\n"
+                "def create_plugin():\n"
+                "    return _P()\n",
+                encoding="utf-8",
+            )
+            (dir_pl / "data" / "pack.toml").write_text(
+                '[pack]\nid = "acme.pack"\nrom_defs = "custom-defs"\n',
+                encoding="utf-8",
+            )
+            (dir_pl / "data" / "custom-defs" / "syn1.romdef.json").write_text(
+                json.dumps(_minimal_romdef_doc("SYN1", "SYN1_MARK")),
+                encoding="utf-8",
+            )
+
+            # 2) Malicious pack.toml path traversal is ignored safely.
+            outside_defs = root / "outside-defs"
+            outside_defs.mkdir()
+            (outside_defs / "esc.romdef.json").write_text(
+                json.dumps(_minimal_romdef_doc("ESC1", "ESC1_MARK")),
+                encoding="utf-8",
+            )
+            bad_pl = plugins_dir / "acme_escape"
+            (bad_pl / "data").mkdir(parents=True)
+            (bad_pl / "plugin.toml").write_text(
+                '[plugin]\nid = "acme.escape"\nname = "Acme Escape"\nversion = "1.0.0"\n'
+                'api_version = "1.0"\nentrypoint = "entry:create_plugin"\n',
+                encoding="utf-8",
+            )
+            (bad_pl / "entry.py").write_text(
+                "from nulz.sdk import PluginManifest\n"
+                "class _P:\n"
+                "    manifest = PluginManifest(plugin_id='acme.escape', name='Acme Escape', version='1.0.0')\n"
+                "    def register_core(self, ctx):\n"
+                "        pass\n"
+                "def create_plugin():\n"
+                "    return _P()\n",
+                encoding="utf-8",
+            )
+            (bad_pl / "data" / "pack.toml").write_text(
+                '[pack]\nid = "acme.escape"\nrom_defs = "../../../outside-defs"\n',
+                encoding="utf-8",
+            )
+
+            # 3) ZIP plugin with split *.romdef.json under data/rom-defs/.
+            zip_pl = plugins_dir / "acme_zip.zip"
+            with zipfile.ZipFile(zip_pl, "w") as zf:
+                zf.writestr(
+                    "plugin.toml",
+                    '[plugin]\nid = "acme.zip"\nname = "Acme Zip"\nversion = "1.0.0"\n'
+                    'api_version = "1.0"\nentrypoint = "entry:create_plugin"\n',
+                )
+                zf.writestr(
+                    "entry.py",
+                    "from nulz.sdk import PluginManifest\n"
+                    "class _P:\n"
+                    "    manifest = PluginManifest(plugin_id='acme.zip', name='Acme Zip', version='1.0.0')\n"
+                    "    def register_core(self, ctx):\n"
+                    "        pass\n"
+                    "def create_plugin():\n"
+                    "    return _P()\n",
+                )
+                zf.writestr(
+                    "data/rom-defs/syn2.romdef.json",
+                    json.dumps(_minimal_romdef_doc("SYN2", "SYN2_MARK")),
+                )
+
+            # 4) Explicit register_rom_definition_source plugin (overrides convention & rolls back on unload).
+            exp_pl = plugins_dir / "acme_explicit"
+            (exp_pl / "extra").mkdir(parents=True)
+            (exp_pl / "data" / "rom-defs").mkdir(parents=True)
+            (exp_pl / "extra" / "syn3.romdef.json").write_text(
+                json.dumps(_minimal_romdef_doc("SYN3", "SYN3_MARK")),
+                encoding="utf-8",
+            )
+            (exp_pl / "data" / "rom-defs" / "ignored.romdef.json").write_text(
+                json.dumps(_minimal_romdef_doc("IGN0", "IGN0_MARK")),
+                encoding="utf-8",
+            )
+            (exp_pl / "plugin.toml").write_text(
+                '[plugin]\nid = "acme.explicit"\nname = "Acme Explicit"\nversion = "1.0.0"\n'
+                'api_version = "1.0"\nentrypoint = "entry:create_plugin"\n'
+                'capabilities = ["rom_definition_source"]\n',
+                encoding="utf-8",
+            )
+            (exp_pl / "entry.py").write_text(
+                "from pathlib import Path\n"
+                "from nulz.sdk import PluginManifest\n"
+                "class _P:\n"
+                "    manifest = PluginManifest(\n"
+                "        plugin_id='acme.explicit',\n"
+                "        name='Acme Explicit',\n"
+                "        version='1.0.0',\n"
+                "        capabilities=('rom_definition_source',),\n"
+                "    )\n"
+                "    def register_core(self, ctx):\n"
+                "        ctx.register_rom_definition_source(Path(__file__).resolve().parent / 'extra')\n"
+                "def create_plugin():\n"
+                "    return _P()\n",
+                encoding="utf-8",
+            )
+
+            report = verify_plugin_contract(exp_pl)
+            self.assertTrue(report.passed, f"contract issues: {report.issues}")
+
+            host = create_plugin_host(include_entry_points=False, plugin_dirs=(plugins_dir,))
+            bundled = host.bundled_rom_definition_paths()
+            self.assertIn((dir_pl / "data" / "custom-defs").resolve(), bundled)
+            self.assertIn(zip_pl.resolve(), bundled)
+            self.assertIn((exp_pl / "extra").resolve(), bundled)
+            self.assertNotIn(outside_defs.resolve(), bundled)
+            self.assertNotIn((exp_pl / "data" / "rom-defs").resolve(), bundled)
+
+            # HeadlessMcpBridge auto-discovers bundled defs from plugin_host without defs_path.
+            rom_bin = root / "syn2.bin"
+            raw = bytearray(64)
+            raw[0 : len(b"SYN2_MARK")] = b"SYN2_MARK"
+            rom_bin.write_bytes(bytes(raw))
+            ctrl = DashboardController(plugin_host=host)
+            try:
+                bridge = HeadlessWorkbenchBridge(ctrl)
+                sess = bridge.open_rom(rom_bin)
+                self.assertEqual(sess.definition.rom_id.xmlid, "SYN2")
+            finally:
+                ctrl.close(timeout=2.0)
+
+            # Unloading plugin removes its bundled definition path cleanly.
+            self.assertTrue(host.unload_plugin("acme.explicit"))
+            self.assertNotIn((exp_pl / "extra").resolve(), host.bundled_rom_definition_paths())
+
 
 if __name__ == "__main__":
     unittest.main()

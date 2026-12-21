@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import math
+import os
 from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Any, Callable, Sequence
@@ -574,8 +575,9 @@ class RomWorkbenchPlugin:
         self._init_starter_workspace()
 
         # Auto-load persisted Definition Manager sources first, falling back to
-        # last_defs_path and finally the repository default JSON pack unless the
-        # user explicitly cleared all sources in Definition Manager.
+        # last_defs_path, NULZ_ROM_DEFS_PATH, and loaded plugins' bundled ROM
+        # definitions unless the user explicitly cleared all sources.
+        self._using_autoloaded_defs = False
         saved_sources = window.controller.settings.definition_sources
         sources_configured = bool(
             getattr(window.controller.settings, "definition_sources_configured", False)
@@ -592,24 +594,7 @@ class RomWorkbenchPlugin:
             except Exception:
                 pass
         elif not sources_configured:
-            saved_defs = window.controller.settings.last_defs_path.strip()
-            candidates: list[Path] = []
-            if saved_defs and "\x00" not in saved_defs:
-                try:
-                    saved_defs_p = Path(saved_defs).expanduser()
-                    if saved_defs_p.exists():
-                        candidates.append(saved_defs_p)
-                except (OSError, ValueError):
-                    pass
-            default_pack = default_definition_pack_path()
-            if default_pack is not None and default_pack not in candidates:
-                candidates.append(default_pack)
-            for candidate_defs in candidates:
-                try:
-                    self.load_definition_pack(candidate_defs, persist=False)
-                    break
-                except Exception:
-                    continue
+            self._autoload_default_definitions()
         # Auto-load the last opened ROM image on startup when definitions are ready.
         smoke = bool(getattr(window.plan, "smoke_test", False))
         saved_rom = window.controller.settings.last_rom_path.strip()
@@ -1695,6 +1680,111 @@ class RomWorkbenchPlugin:
         src_name = self.pack.source_path.name if self.pack.source_path is not None else "pack"
         return f"Defs loaded: {len(self.pack.roms)} ROMs ({src_name})"
 
+    def _default_definition_candidates(self) -> list[Path]:
+        """Return deduplicated default + plugin-bundled ROM definition paths."""
+        candidates: list[Path] = []
+        seen: set[str] = set()
+
+        def _append(path: Path | None) -> None:
+            if path is None:
+                return
+            try:
+                resolved = path.expanduser().resolve()
+                if not resolved.exists():
+                    return
+                key = os.path.normcase(str(resolved))
+            except (OSError, ValueError):
+                return
+            if key not in seen:
+                seen.add(key)
+                candidates.append(resolved)
+
+        _append(default_definition_pack_path())
+        host = getattr(self.window, "plugin_host", None)
+        bundled_fn = getattr(host, "bundled_rom_definition_paths", None)
+        if callable(bundled_fn):
+            try:
+                for p in bundled_fn():
+                    _append(p)
+            except Exception:
+                pass
+        return candidates
+
+    def _autoload_default_definitions(self) -> None:
+        """Auto-load unpersisted default / plugin-bundled ROM definitions."""
+        candidates: list[Path] = []
+        seen: set[str] = set()
+
+        def _append(path: Path | None) -> None:
+            if path is None:
+                return
+            try:
+                resolved = path.expanduser().resolve()
+                if not resolved.exists():
+                    return
+                key = os.path.normcase(str(resolved))
+            except (OSError, ValueError):
+                return
+            if key not in seen:
+                seen.add(key)
+                candidates.append(resolved)
+
+        saved_defs = self.window.controller.settings.last_defs_path.strip()
+        if saved_defs and "\x00" not in saved_defs:
+            try:
+                _append(Path(saved_defs))
+            except (OSError, ValueError):
+                pass
+        for cand in self._default_definition_candidates():
+            _append(cand)
+
+        if not candidates:
+            self.def_manager.replace_entries(())
+            self.pack = None
+            self._using_autoloaded_defs = True
+            self.tree_dock.set_pack_summary(self._format_pack_summary())
+            self._refresh_chrome()
+            self.window.update_ecu_identity_label()
+            return
+
+        entries = [
+            DefinitionSourceEntry(path=str(cand), enabled=True) for cand in candidates
+        ]
+        probe = DefinitionManager(entries, registry=self.def_manager.registry)
+        pack, statuses = probe.load_all()
+        loaded_entries = [st.entry for st in statuses if st.loaded]
+        if len(loaded_entries) == len(entries):
+            self.def_manager = probe
+            self.pack = pack if pack.roms else None
+            self._using_autoloaded_defs = True
+            self.tree_dock.set_pack_summary(self._format_pack_summary())
+            self._refresh_chrome()
+            self.window.update_ecu_identity_label()
+        elif loaded_entries:
+            self.apply_definition_sources(loaded_entries, persist=False)
+            self._using_autoloaded_defs = True
+        else:
+            self.def_manager.replace_entries(())
+            self.pack = None
+            self._using_autoloaded_defs = True
+            self.tree_dock.set_pack_summary(self._format_pack_summary())
+            self._refresh_chrome()
+            self.window.update_ecu_identity_label()
+
+    def refresh_plugin_definitions(self) -> None:
+        """Re-sync auto-loaded plugin definitions after live plugin install/toggle."""
+        saved_sources = self.window.controller.settings.definition_sources
+        sources_configured = bool(
+            getattr(
+                self.window.controller.settings, "definition_sources_configured", False
+            )
+        )
+        if saved_sources or sources_configured:
+            return
+        if self.pack is not None and not self._using_autoloaded_defs:
+            return
+        self._autoload_default_definitions()
+
     def apply_definition_sources(
         self,
         entries: Sequence[DefinitionSourceEntry],
@@ -1705,6 +1795,7 @@ class RomWorkbenchPlugin:
         pack, _statuses = self.def_manager.load_all()
         self.pack = pack if pack.roms else None
         if persist:
+            self._using_autoloaded_defs = False
             settings_sources = tuple(
                 dashboard_settings.DefinitionSourceSetting(
                     path=e.path, enabled=e.enabled
@@ -1755,6 +1846,7 @@ class RomWorkbenchPlugin:
 
         self.def_manager = probe
         self.pack = pack if pack.roms else None
+        self._using_autoloaded_defs = False
         if persist:
             settings_sources = tuple(
                 dashboard_settings.DefinitionSourceSetting(
@@ -1778,6 +1870,7 @@ class RomWorkbenchPlugin:
             self.def_manager,
             default_dir_provider=lambda: self.window.dialog_dir("defs"),
             on_remember_dir=lambda p: self.window.remember_dialog_dir("defs", p),
+            default_packs_provider=self._default_definition_candidates,
             parent=self.window,
         )
         if dlg.exec() == DefinitionManagerDialog.DialogCode.Accepted:

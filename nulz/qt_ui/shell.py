@@ -3572,6 +3572,10 @@ class DashboardMainWindow(QMainWindow):
         )
         self.plugin_host.load_ui(self)
         self.mount_plugin_ui_contributions()
+        rom_plugin = getattr(self, "rom_plugin", None)
+        refresh_defs = getattr(rom_plugin, "refresh_plugin_definitions", None)
+        if callable(refresh_defs):
+            refresh_defs()
         self._sync_workspace_ui()
 
     def _set_flashing_active(self, active: bool) -> None:

@@ -238,6 +238,21 @@ class PluginContext:
             lambda: self._host.rom_formats.unregister(provider.format_id),
         )
 
+    def register_rom_definition_source(self, path: Path | str) -> None:
+        """Register a bundled ROM definition file, directory, or ``.zip`` archive."""
+        raw = str(path or "").strip()
+        if not raw or "\x00" in raw:
+            raise ValueError("ROM definition source path must be a non-empty path without NUL")
+        resolved = Path(raw).expanduser().resolve()
+        if not resolved.exists():
+            raise ValueError(f"ROM definition source does not exist: {resolved}")
+        entry_id = self._host._register_rom_definition_source(self.plugin_id, resolved)
+        self._own.track(
+            "rom_definition_source",
+            str(resolved),
+            lambda eid=entry_id: self._host._unregister_rom_definition_source(eid),
+        )
+
     def register_checksum(self, provider: ChecksumProvider) -> None:
         pid = str(getattr(provider, "provider_id", "") or "").strip()
         if not pid:
@@ -954,6 +969,8 @@ class PluginHost:
         self._loaded_zip_paths: dict[str, set[str]] = {}
         self._core_ownership: dict[str, _ScopedOwnership] = {}
         self._ui_ownership: dict[str, _ScopedOwnership] = {}
+        self._rom_definition_sources: list[tuple[int, str, Path]] = []
+        self._rom_def_source_seq: int = 0
 
     def set_plugin_settings_store(
         self,
@@ -1703,6 +1720,125 @@ class PluginHost:
 
     def get_plugin(self, plugin_id: str) -> Any | None:
         return self._loaded_instances.get(plugin_id.strip().lower())
+
+    def _register_rom_definition_source(self, plugin_id: str, path: Path) -> int:
+        pid = _record_key(plugin_id)
+        norm = os.path.normcase(str(path))
+        for _eid, existing_pid, existing_path in self._rom_definition_sources:
+            if existing_pid == pid and os.path.normcase(str(existing_path)) == norm:
+                raise ValueError(
+                    f"ROM definition source {str(path)!r} is already registered by {pid!r}"
+                )
+        self._rom_def_source_seq += 1
+        eid = self._rom_def_source_seq
+        self._rom_definition_sources.append((eid, pid, path))
+        return eid
+
+    def _unregister_rom_definition_source(self, entry_id: int) -> None:
+        self._rom_definition_sources = [
+            item for item in self._rom_definition_sources if item[0] != entry_id
+        ]
+
+    def _safe_plugin_rel_path(self, root_resolved: Path, base: Path, raw_rel: str) -> Path | None:
+        rel = raw_rel.strip().replace("\\", "/")
+        if not rel or "\x00" in rel or rel.startswith("/"):
+            return None
+        if len(rel) >= 2 and rel[1] == ":":
+            return None
+        parts = [seg for seg in rel.split("/") if seg and seg != "."]
+        if not parts or any(seg == ".." for seg in parts):
+            return None
+        cur = base
+        for seg in parts:
+            cur = cur / seg
+            if cur.is_symlink():
+                return None
+        try:
+            resolved = cur.resolve()
+        except OSError:
+            return None
+        if not resolved.is_relative_to(root_resolved) or not resolved.exists():
+            return None
+        return resolved
+
+    def _discover_plugin_bundled_rom_defs(self, source_path: Path) -> tuple[Path, ...]:
+        """Discover bundled ROM definition packs inside a loaded plugin directory or ``.zip``."""
+        try:
+            if source_path.is_symlink() or not source_path.exists():
+                return ()
+            if source_path.is_file():
+                if (
+                    source_path.suffix.lower() == ".zip"
+                    and self.rom_formats.provider_for(source_path) is not None
+                ):
+                    return (source_path.resolve(),)
+                return ()
+            if not source_path.is_dir():
+                return ()
+            root_resolved = source_path.resolve()
+        except OSError:
+            return ()
+
+        # 1. Explicit data/pack.toml [pack].rom_defs declaration (relative within plugin dir).
+        pack_toml = root_resolved / "data" / "pack.toml"
+        try:
+            if (
+                pack_toml.is_file()
+                and not pack_toml.is_symlink()
+                and not (root_resolved / "data").is_symlink()
+                and pack_toml.stat().st_size <= _MAX_MANIFEST_BYTES
+            ):
+                raw_doc = tomllib.loads(pack_toml.read_text(encoding="utf-8"))
+                pack_tbl = raw_doc.get("pack", raw_doc) if isinstance(raw_doc, dict) else {}
+                rom_defs_raw = pack_tbl.get("rom_defs") if isinstance(pack_tbl, dict) else None
+                if isinstance(rom_defs_raw, str) and rom_defs_raw.strip():
+                    cand = self._safe_plugin_rel_path(
+                        root_resolved, pack_toml.parent, rom_defs_raw
+                    )
+                    if cand is not None and self.rom_formats.provider_for(cand) is not None:
+                        return (cand,)
+        except Exception:
+            pass
+
+        # 2. Conventional bundled directories / pack files within the plugin directory.
+        for rel in ("data/rom-defs", "data/rom-defs.json", "rom-defs", "rom-defs.json"):
+            cand = self._safe_plugin_rel_path(root_resolved, root_resolved, rel)
+            if cand is not None and self.rom_formats.provider_for(cand) is not None:
+                return (cand,)
+        return ()
+
+    def bundled_rom_definition_paths(self) -> tuple[Path, ...]:
+        """Return ordered, deduplicated ROM definition paths bundled by loaded plugins."""
+        explicit_by_plugin: dict[str, list[Path]] = {}
+        for _eid, pid, path in self._rom_definition_sources:
+            explicit_by_plugin.setdefault(pid, []).append(path)
+
+        found: list[Path] = []
+        seen: set[str] = set()
+
+        def _append(path: Path) -> None:
+            try:
+                resolved = path.expanduser().resolve()
+                if not resolved.exists() or self.rom_formats.provider_for(resolved) is None:
+                    return
+                key = os.path.normcase(str(resolved))
+            except OSError:
+                return
+            if key not in seen:
+                seen.add(key)
+                found.append(resolved)
+
+        for pid in self._record_order:
+            rec = self._records.get(pid)
+            if rec is None or rec.state != "loaded" or pid not in self._loaded_instances:
+                continue
+            if pid in explicit_by_plugin:
+                for path in explicit_by_plugin[pid]:
+                    _append(path)
+            elif rec.source_path:
+                for path in self._discover_plugin_bundled_rom_defs(Path(rec.source_path)):
+                    _append(path)
+        return tuple(found)
 
 
 __all__ = [

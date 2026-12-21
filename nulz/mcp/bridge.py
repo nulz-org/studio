@@ -569,10 +569,31 @@ class HeadlessWorkbenchBridge:
         if defs_path is not None:
             self.load_definition_pack(defs_path)
         elif self._rom_pack is None:
+            candidates: list[Path] = []
             default_pack = default_definition_pack_path()
-            if default_pack is None:
+            if default_pack is not None:
+                candidates.append(default_pack)
+            host = getattr(self._controller, "plugin_host", None)
+            bundled_fn = getattr(host, "bundled_rom_definition_paths", None)
+            if callable(bundled_fn):
+                for p in bundled_fn():
+                    if p not in candidates:
+                        candidates.append(p)
+            if not candidates:
                 raise McpToolError("No ROM definition pack loaded; pass defs_path.")
-            self.load_definition_pack(default_pack)
+            if len(candidates) == 1:
+                self.load_definition_pack(candidates[0])
+            else:
+                from nulz.rom.def_manager import DefinitionManager, DefinitionSourceEntry
+
+                dm = DefinitionManager(
+                    [DefinitionSourceEntry(path=str(p), enabled=True) for p in candidates],
+                    registry=host.rom_formats if host is not None else None,
+                )
+                pack, _statuses = dm.load_all()
+                if not pack.roms:
+                    raise McpToolError("No ROM definition pack loaded; pass defs_path.")
+                self._rom_pack = pack
         assert self._rom_pack is not None
         session = RomSession.open_image(Path(rom_path).resolve(), self._rom_pack)
         self._rom_session = session

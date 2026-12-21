@@ -109,6 +109,7 @@ class MyPlugin:
 | `register_protocol(provider)` | `protocol` | Live polling, DTC, ECU ID, or DBC decoding protocol |
 | `register_can_decoder(provider)` | `can_decoder` | Live/replay CAN frame decoder and stream control |
 | `register_rom_format(provider)` | `rom_format` | ROM definition loader (JSON, XML, custom) |
+| `register_rom_definition_source(path)` | `rom_definition_source` | Bundled ROM definition pack (`.json`, `.xml`, `.zip`, or split folder) |
 | `register_checksum(provider)` | `checksum` | ECU checksum verification and recalculation |
 | `register_log_format(provider)` | `log_format` | Replay/export log reader/writer |
 | `register_logparam_aliases(mapping)` | `logparam_alias` | External logger parameter ID -> canonical channel key map |

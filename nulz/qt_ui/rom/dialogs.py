@@ -1020,6 +1020,7 @@ class DefinitionManagerDialog(QDialog):
         *,
         default_dir_provider: Callable[[], str] | None = None,
         on_remember_dir: Callable[[str], None] | None = None,
+        default_packs_provider: Callable[[], Sequence[Path]] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -1028,6 +1029,7 @@ class DefinitionManagerDialog(QDialog):
         )
         self._default_dir_provider = default_dir_provider
         self._on_remember_dir = on_remember_dir
+        self._default_packs_provider = default_packs_provider
         self._updating_table = False
 
         self.setWindowTitle("ROM Definition Manager")
@@ -1185,10 +1187,19 @@ class DefinitionManagerDialog(QDialog):
             self._on_remember_dir(chosen)
         self.add_paths([chosen])
 
-    def _add_default_pack(self) -> None:
+    def _default_pack_paths(self) -> list[Path]:
+        if self._default_packs_provider is not None:
+            try:
+                return [Path(p) for p in self._default_packs_provider() if p is not None]
+            except Exception:
+                return []
         default_pack = default_definition_pack_path()
-        if default_pack is not None:
-            self.add_paths([default_pack])
+        return [default_pack] if default_pack is not None else []
+
+    def _add_default_pack(self) -> None:
+        defaults = self._default_pack_paths()
+        if defaults:
+            self.add_paths(defaults)
 
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
         if self._updating_table or item.column() != 0:
@@ -1262,24 +1273,30 @@ class DefinitionManagerDialog(QDialog):
         self.move_up_btn.setEnabled(row > 0)
         self.move_down_btn.setEnabled(0 <= row < count - 1)
         self.remove_btn.setEnabled(0 <= row < count)
-        default_pack = default_definition_pack_path()
-        if default_pack is None:
+        default_packs = self._default_pack_paths()
+        if not default_packs:
             self.add_default_btn.setEnabled(False)
         else:
             import os
 
-            default_resolved = os.path.normcase(str(default_pack.expanduser().resolve()))
-            present = False
+            existing_keys: set[str] = set()
             for e in self._working_manager.entries():
                 try:
-                    if os.path.normcase(str(Path(e.path).expanduser().resolve())) == default_resolved:
-                        present = True
-                        break
+                    existing_keys.add(
+                        os.path.normcase(str(Path(e.path).expanduser().resolve()))
+                    )
                 except OSError:
-                    if os.path.normcase(e.path) == default_resolved:
-                        present = True
-                        break
-            self.add_default_btn.setEnabled(not present)
+                    existing_keys.add(os.path.normcase(e.path))
+            has_missing = False
+            for dp in default_packs:
+                try:
+                    key = os.path.normcase(str(dp.expanduser().resolve()))
+                except OSError:
+                    key = os.path.normcase(str(dp))
+                if key not in existing_keys:
+                    has_missing = True
+                    break
+            self.add_default_btn.setEnabled(has_missing)
 
 
 def format_hex_dump(

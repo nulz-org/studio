@@ -287,12 +287,27 @@ class QtWorkbenchBridge(QObject):
             plugin.load_definition_pack(defs_path, persist=False, replace_sources=False)
             loaded_defs = True
         elif plugin.pack is None:
-            default_pack = default_definition_pack_path()
-            if default_pack is None:
-                raise McpToolError("No ROM definition pack loaded; pass defs_path.")
-            plugin.load_definition_pack(
-                default_pack, persist=False, replace_sources=False
+            cand_fn = getattr(plugin, "_default_definition_candidates", None)
+            default_packs = (
+                list(cand_fn())
+                if callable(cand_fn)
+                else (
+                    [p] if (p := default_definition_pack_path()) is not None else []
+                )
             )
+            if not default_packs:
+                raise McpToolError("No ROM definition pack loaded; pass defs_path.")
+            loaded_any = False
+            for cand in reversed(default_packs):
+                try:
+                    plugin.load_definition_pack(
+                        cand, persist=False, replace_sources=False
+                    )
+                    loaded_any = True
+                except Exception:
+                    continue
+            if not loaded_any or plugin.pack is None:
+                raise McpToolError("No ROM definition pack loaded; pass defs_path.")
             loaded_defs = True
         existing = plugin.session_manager.find_by_path(rom_path)
         reuse_existing = existing is not None and defs_path is None
