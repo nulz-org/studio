@@ -157,18 +157,7 @@ class DashboardMainWindow(QMainWindow):
         ensure_fusion_style()
         self.plan = plan
         self.closed = False
-        self._transport_provider: str = getattr(plan, "transport", "python-can") or "python-can"
-        self._transport_interface: str = (
-            "can"
-            if self._transport_provider == "j2534"
-            else ("kline" if self._transport_provider == "serial-kline" else "pcan")
-        )
         self._bitrate: int = int(plan.bitrate)
-        self._channel = (
-            plan.channel
-            if (getattr(plan, "channel_explicit", False) or self._transport_provider == "python-can")
-            else ""
-        )
         self._ack = not plan.listen_only
         self._demo = plan.demo
         self._channel_display_labels: dict[tuple[str, str], str] = {}
@@ -181,21 +170,30 @@ class DashboardMainWindow(QMainWindow):
             self._plugins_dir = dashboard_settings.default_plugins_dir()
         preloaded_settings = dashboard_settings.load(plan.settings)
         saved_conn = preloaded_settings.connection
-        if not getattr(plan, "transport_explicit", False) and saved_conn.provider_id:
-            self._transport_provider = saved_conn.provider_id
-            if self._transport_provider == "j2534":
-                self._transport_interface = "can"
-            elif self._transport_provider == "serial-kline":
-                self._transport_interface = "kline"
-            else:
-                self._transport_interface = "pcan"
+        transport_explicit = bool(getattr(plan, "transport_explicit", False))
+        channel_explicit = bool(getattr(plan, "channel_explicit", False))
+        bitrate_explicit = bool(getattr(plan, "bitrate_explicit", False))
+        if not transport_explicit and saved_conn.provider_id:
+            self._transport_provider: str = saved_conn.provider_id
+        else:
+            self._transport_provider = getattr(plan, "transport", "python-can") or "python-can"
+        self._transport_interface: str = (
+            "can"
+            if self._transport_provider == "j2534"
+            else ("kline" if self._transport_provider == "serial-kline" else "pcan")
+        )
+        self._channel: str = (
+            plan.channel
+            if (channel_explicit or self._transport_provider == "python-can")
+            else ""
+        )
         same_saved_provider = (
             not saved_conn.provider_id or saved_conn.provider_id == self._transport_provider
         )
         if same_saved_provider:
             if saved_conn.interface:
                 self._transport_interface = saved_conn.interface
-            if not getattr(plan, "channel_explicit", False) and saved_conn.channel:
+            if not channel_explicit and saved_conn.channel:
                 self._channel = saved_conn.channel
                 if saved_conn.channel_label:
                     if self._transport_provider == "j2534":
@@ -205,7 +203,7 @@ class DashboardMainWindow(QMainWindow):
                     self._set_channel_display_label(
                         self._transport_interface, self._channel, saved_conn.channel_label
                     )
-            if not getattr(plan, "bitrate_explicit", False) and saved_conn.bitrate > 0:
+            if not bitrate_explicit and saved_conn.bitrate > 0:
                 self._bitrate = int(saved_conn.bitrate)
         merged_disabled = tuple(
             dict.fromkeys(

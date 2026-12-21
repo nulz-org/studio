@@ -3991,6 +3991,32 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 win3.deleteLater()
                 self.app.processEvents()
 
+            # Saved j2534 provider with empty channel must NOT inherit PCAN_USBBUS1 default.
+            settings.save(
+                settings_path,
+                settings.Settings(
+                    connection=settings.ConnectionSettings(
+                        provider_id="j2534",
+                        interface="can",
+                        channel="",
+                        bitrate=500000,
+                    )
+                ),
+            )
+            plan_j2534_saved = cli.parse_cli(
+                ["--no-auto-connect", "--no-log-file", "--settings", str(settings_path)]
+            )
+            assert isinstance(plan_j2534_saved, cli.LaunchDashboard)
+            win4 = DashboardMainWindow(plan_j2534_saved)
+            try:
+                self.assertEqual(win4._transport_provider, "j2534")
+                self.assertEqual(win4._transport_interface, "can")
+                self.assertEqual(win4._channel, "")
+            finally:
+                win4.shutdown()
+                win4.deleteLater()
+                self.app.processEvents()
+
     def test_dtc_manager_autonomous_plugin_targets_scan_and_descriptions(self) -> None:
         from nulz.diagnostics import DiagnosticTargetSpec
         from nulz.plugins.api import DiagnosticsExtensionProvider
@@ -4168,10 +4194,22 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     self.assertTrue(dlg.clear_dtcs())
                     self.assertTrue(cleared[0])
 
-                    # J2534 hardware ISO15765 must NOT share one channel across targets (avoids filter exhaustion).
+                    # J2534 hardware ISO15765 must NOT share one channel across targets (avoids filter exhaustion)
+                    # and must pass the target's exact isotp_tx_id / isotp_rx_id to TransportConfig.options.
+                    opened_cfgs: list[TransportConfig] = []
+
+                    class _CapturingProv:
+                        def open(self, cfg: TransportConfig):
+                            opened_cfgs.append(cfg)
+                            return _LoopConn(lambda _req: None, rx_id=0x765)
+
+                    class _CapturingReg:
+                        def get(self, _pid: str):
+                            return _CapturingProv()
+
                     dlg_iso = DtcManagerDialog(
                         win.controller,
-                        transport_registry=win.plugin_host.transports,
+                        transport_registry=_CapturingReg(),  # type: ignore[arg-type]
                         protocol_registry=win.plugin_host.protocols,
                         diagnostics_registry=win.plugin_host.diagnostics,
                         default_transport_provider="j2534",
@@ -4184,8 +4222,94 @@ class QtWorkbenchShellTest(unittest.TestCase):
                         self.assertFalse(
                             dlg_iso._can_share_scan_connection(dlg_iso._compatible_targets_for_scan())
                         )
+                        absent_tgt = next(
+                            t for t in dlg_iso._available_targets() if t.target_id == "mock.absent"
+                        )
+                        conn_iso, _owns = dlg_iso._open_target_connection(absent_tgt)
+                        conn_iso.close()
+                        self.assertEqual(opened_cfgs[-1].protocol, "iso15765")
+                        self.assertEqual(opened_cfgs[-1].options.get("isotp_tx_id"), 0x745)
+                        self.assertEqual(opened_cfgs[-1].options.get("isotp_rx_id"), 0x765)
                     finally:
                         dlg_iso.deleteLater()
+
+                    # Adapter-open TransportError during Scan All must surface as failure, not "No modules responded".
+                    from nulz.transport.base import TransportError
+
+                    dlg_err = DtcManagerDialog(
+                        win.controller,
+                        transport_registry=win.plugin_host.transports,
+                        protocol_registry=win.plugin_host.protocols,
+                        diagnostics_registry=win.plugin_host.diagnostics,
+                        default_transport_provider="python-can",
+                        default_interface="gs_usb",
+                        default_channel="128:3",
+                        default_bitrate=500000,
+                        connection_factory=lambda _t: (_ for _ in ()).throw(
+                            TransportError("adapter unplugged")
+                        ),
+                        parent=win,
+                    )
+                    try:
+                        self.assertEqual(dlg_err.read_dtcs(), [])
+                        self.assertIn("adapter unplugged", dlg_err.status_label.text())
+                    finally:
+                        dlg_err.deleteLater()
+
+                    # Closing dialog while worker is running must defer close until worker finishes cleanly.
+                    import threading
+
+                    gate = threading.Event()
+                    worker_closed_conn = [False]
+
+                    def _blocking_conn(target: DiagnosticTargetSpec):
+                        conn = _make_conn(target)
+                        conn._open = False
+                        orig_close = conn.close
+
+                        def _tracked_close() -> None:
+                            worker_closed_conn[0] = True
+                            orig_close()
+
+                        conn.close = _tracked_close  # type: ignore[method-assign]
+                        orig_send = conn.send_frame
+
+                        def _gated_send(can_id: int, data: bytes, **kwargs) -> None:
+                            gate.wait(timeout=2.0)
+                            orig_send(can_id, data, **kwargs)
+
+                        conn.send_frame = _gated_send  # type: ignore[method-assign]
+                        return conn
+
+                    dlg_defer = DtcManagerDialog(
+                        win.controller,
+                        transport_registry=win.plugin_host.transports,
+                        protocol_registry=win.plugin_host.protocols,
+                        diagnostics_registry=win.plugin_host.diagnostics,
+                        default_transport_provider="python-can",
+                        default_interface="gs_usb",
+                        default_channel="128:3",
+                        default_bitrate=500000,
+                        connection_factory=_blocking_conn,
+                        parent=win,
+                    )
+                    try:
+                        dlg_defer.read_btn.click()
+                        self.assertTrue(dlg_defer._worker_busy)
+                        dlg_defer.reject()
+                        self.assertTrue(dlg_defer._close_after_worker)
+                        self.assertFalse(dlg_defer._closed)
+                        gate.set()
+                        deadline = _time.monotonic() + 3.0
+                        while not dlg_defer._closed and _time.monotonic() < deadline:
+                            self.app.processEvents()
+                            _time.sleep(0.01)
+                        self.assertTrue(dlg_defer._closed)
+                        self.assertFalse(dlg_defer._worker_busy)
+                        self.assertTrue(worker_closed_conn[0])
+                    finally:
+                        gate.set()
+                        dlg_defer.deleteLater()
 
                     # With empty channel on python-can, CAN targets must NOT show a misleading [requires CAN] tag.
                     dlg_empty = DtcManagerDialog(

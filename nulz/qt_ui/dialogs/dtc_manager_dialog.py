@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 import threading
 from typing import Any, Callable
 
@@ -71,6 +72,17 @@ def _transport_kind_for(provider_id: str, interface: str) -> str:
     return ""
 
 
+@dataclass(frozen=True)
+class _AdapterSnapshot:
+    """Immutable adapter configuration passed to background DTC worker threads."""
+
+    provider_id: str
+    interface: str
+    channel: str
+    bitrate: int
+    reset_channel: bool
+
+
 class _DtcWorkerSignals(QObject):
     """Unparented signal bridge carrying background DTC worker updates to the Qt GUI thread."""
 
@@ -134,6 +146,7 @@ class DtcManagerDialog(QDialog):
         self._confirm_fn = confirm_fn
         self._entries: list[tuple[str, DtcEntry]] = []
         self._closed = False
+        self._close_after_worker = False
         self._worker_busy = False
         self._worker_cancellable = False
         self._worker_op_id = 0
@@ -347,19 +360,57 @@ class DtcManagerDialog(QDialog):
         targets.sort(key=lambda t: (int(t.order), t.name.lower(), t.target_id.lower()))
         return targets
 
+    def _adapter_snapshot(self) -> _AdapterSnapshot:
+        return _AdapterSnapshot(
+            provider_id=self._transport_provider,
+            interface=self._transport_interface,
+            channel=self._channel,
+            bitrate=self._bitrate,
+            reset_channel=self._reset_channel,
+        )
+
+    def _request_close_or_defer(self) -> bool:
+        """Defer closing until an in-flight hardware operation exits cleanly (2nd close forces)."""
+        if not self._worker_busy or self._close_after_worker:
+            return True
+        self._close_after_worker = True
+        self._cancel_event.set()
+        self.read_btn.setEnabled(False)
+        self.status_label.setText(
+            "Waiting for active diagnostic operation to finish before closing (click Close again to force)..."
+        )
+        return False
+
     def _teardown_on_close(self) -> None:
+        if self._closed:
+            return
         self._closed = True
         self._cancel_event.set()
+        for sig, slot in (
+            (self._signals.progress, self._on_worker_progress),
+            (self._signals.read_finished, self._on_worker_read_finished),
+            (self._signals.freeze_finished, self._on_worker_freeze_finished),
+            (self._signals.clear_finished, self._on_worker_clear_finished),
+        ):
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
         if self._cursor_active:
             self._cursor_active = False
             if QApplication.instance() is not None:
                 QApplication.restoreOverrideCursor()
 
     def reject(self) -> None:
+        if not self._closed and not self._request_close_or_defer():
+            return
         self._teardown_on_close()
         super().reject()
 
     def closeEvent(self, event) -> None:
+        if not self._closed and not self._request_close_or_defer():
+            event.ignore()
+            return
         self._teardown_on_close()
         super().closeEvent(event)
 
@@ -625,7 +676,9 @@ class DtcManagerDialog(QDialog):
         return True
 
     def _open_target_connection(
-        self, target: DiagnosticTargetSpec
+        self,
+        target: DiagnosticTargetSpec,
+        adapter: _AdapterSnapshot | None = None,
     ) -> tuple[TransportConnection, bool]:
         if self._connection_factory is not None:
             conn = self._connection_factory(target)
@@ -636,48 +689,62 @@ class DtcManagerDialog(QDialog):
             return conn, opened_here
         if self._transport_registry is None:
             raise ProtocolError("No transport registry configured.")
-        prov = self._transport_registry.get(self._transport_provider)
+        snap = adapter if adapter is not None else self._adapter_snapshot()
+        prov = self._transport_registry.get(snap.provider_id)
         hint = (target.transport_hint or "").strip().lower()
-        iface = self._transport_interface
-        bitrate = self._bitrate
+        iface = snap.interface
+        bitrate = snap.bitrate
+        options: dict[str, Any] = {}
         if hint == "kline":
-            if self._transport_provider == "j2534" and iface not in ("iso14230", "iso9141"):
+            if snap.provider_id == "j2534" and iface not in ("iso14230", "iso9141"):
                 iface = "iso14230"
-            elif self._transport_provider == "serial-kline" and not iface:
+            elif snap.provider_id == "serial-kline" and not iface:
                 iface = "kline"
             if bitrate >= 50_000 or bitrate <= 0:
                 bitrate = 10_400
             protocol = iface if iface in ("iso14230", "iso9141") else "kline"
         elif hint == "can":
-            if self._transport_provider == "j2534" and iface in ("iso14230", "iso9141"):
+            if snap.provider_id == "j2534" and iface in ("iso14230", "iso9141"):
                 iface = "can"
             if bitrate < 50_000:
                 bitrate = 500_000
-            protocol = "iso15765" if (self._transport_provider == "j2534" and iface == "iso15765") else "can"
+            protocol = "iso15765" if (snap.provider_id == "j2534" and iface == "iso15765") else "can"
+            if protocol == "iso15765":
+                tx_id = _opt_int(target.protocol_options, "tx_id")
+                rx_id = _opt_int(target.protocol_options, "rx_id")
+                if tx_id >= 0 and rx_id >= 0:
+                    options["isotp_tx_id"] = tx_id
+                    options["isotp_rx_id"] = rx_id
         else:
             protocol = iface or "can"
         cfg = TransportConfig(
-            provider_id=self._transport_provider,
+            provider_id=snap.provider_id,
             interface=iface,
-            channel=self._channel,
+            channel=snap.channel,
             bitrate=bitrate,
             listen_only=False,
-            reset_channel=self._reset_channel,
+            reset_channel=snap.reset_channel,
             protocol=protocol,
+            options=options,
         )
         conn = prov.open(cfg)
         return conn, True
 
-    def _can_share_scan_connection(self, targets: list[DiagnosticTargetSpec]) -> bool:
+    def _can_share_scan_connection(
+        self,
+        targets: list[DiagnosticTargetSpec],
+        adapter: _AdapterSnapshot | None = None,
+    ) -> bool:
         """Share one open connection across raw-CAN targets only (never J2534 ISO15765 or K-Line)."""
         if self._connection_factory is not None or not targets:
             return False
         hints = {(t.transport_hint or "").strip().lower() for t in targets}
         if hints != {"can"}:
             return False
+        snap = adapter if adapter is not None else self._adapter_snapshot()
         # J2534 hardware ISO15765 accumulates per-(tx,rx) FLOW_CONTROL_FILTER slots on the channel
         # without releasing them; opening per target avoids ERR_EXCEEDED_LIMIT on PassThru DLLs.
-        if self._transport_provider == "j2534" and self._transport_interface == "iso15765":
+        if snap.provider_id == "j2534" and snap.interface == "iso15765":
             return False
         return True
 
@@ -688,6 +755,26 @@ class DtcManagerDialog(QDialog):
             raise ProtocolError("No protocol registry configured.")
         proto_prov = self._protocol_registry.get(target.protocol_id)
         return proto_prov.create_session(conn, **dict(target.protocol_options or {}))
+
+    def _run_on_target(
+        self,
+        tgt: DiagnosticTargetSpec,
+        adapter: _AdapterSnapshot,
+        catalog: DtcDescriptionCatalog,
+        fn: Callable[[DiagnosticsProvider], Any],
+    ) -> Any:
+        conn, owns = self._open_target_connection(tgt, adapter)
+        try:
+            sess = self._create_target_session(tgt, conn)
+            with sess:
+                dprov = DiagnosticsProvider(sess, catalog=catalog)
+                return fn(dprov)
+        finally:
+            if owns:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def _populate_dtc_table(
         self,
@@ -737,25 +824,21 @@ class DtcManagerDialog(QDialog):
     def _run_read_single_target(
         self,
         tgt: DiagnosticTargetSpec,
+        adapter: _AdapterSnapshot,
+        catalog: DtcDescriptionCatalog,
         *,
         include_pending: bool,
         include_permanent: bool,
     ) -> tuple[list[tuple[str, str, DtcEntry]], str]:
-        conn, owns = self._open_target_connection(tgt)
-        try:
-            sess = self._create_target_session(tgt, conn)
-            with sess:
-                dprov = DiagnosticsProvider(sess, catalog=self._build_catalog(sess))
-                entries = dprov.read_dtcs(
-                    include_pending=include_pending,
-                    include_permanent=include_permanent,
-                )
-        finally:
-            if owns:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+        entries = self._run_on_target(
+            tgt,
+            adapter,
+            catalog,
+            lambda dprov: dprov.read_dtcs(
+                include_pending=include_pending,
+                include_permanent=include_permanent,
+            ),
+        )
         rows = [(tgt.name, tgt.protocol_id, e) for e in entries]
         msg = (
             f"Read {len(entries)} DTC(s) from {tgt.name}."
@@ -767,6 +850,8 @@ class DtcManagerDialog(QDialog):
     def _run_scan_all_targets(
         self,
         targets: list[DiagnosticTargetSpec],
+        adapter: _AdapterSnapshot,
+        catalog: DtcDescriptionCatalog,
         *,
         include_pending: bool,
         include_permanent: bool,
@@ -780,8 +865,8 @@ class DtcManagerDialog(QDialog):
         shared_conn: TransportConnection | None = None
         shared_owns = False
         try:
-            if self._can_share_scan_connection(targets):
-                shared_conn, shared_owns = self._open_target_connection(targets[0])
+            if self._can_share_scan_connection(targets, adapter):
+                shared_conn, shared_owns = self._open_target_connection(targets[0], adapter)
             for idx, tgt in enumerate(targets, start=1):
                 if cancel_event is not None and cancel_event.is_set():
                     cancelled = True
@@ -790,12 +875,13 @@ class DtcManagerDialog(QDialog):
                     on_progress(f"Scanning {idx}/{len(targets)}: {tgt.name}...")
                 conn = shared_conn
                 owns = False
+                # Adapter/driver open errors abort immediately rather than repeating per module.
+                if conn is None:
+                    conn, owns = self._open_target_connection(tgt, adapter)
                 try:
-                    if conn is None:
-                        conn, owns = self._open_target_connection(tgt)
                     sess = self._create_target_session(tgt, conn)
                     with sess:
-                        dprov = DiagnosticsProvider(sess, catalog=self._build_catalog(sess))
+                        dprov = DiagnosticsProvider(sess, catalog=catalog)
                         entries = dprov.read_dtcs(
                             include_pending=include_pending,
                             include_permanent=include_permanent,
@@ -805,6 +891,8 @@ class DtcManagerDialog(QDialog):
                     for entry in entries:
                         rows.append((tgt.name, tgt.protocol_id, entry))
                 except (ProtocolError, TransportError, TimeoutError, OSError):
+                    if shared_conn is not None and not getattr(shared_conn, "is_open", True):
+                        raise
                     no_response.append(tgt.name)
                 finally:
                     if owns and conn is not None:
@@ -830,6 +918,27 @@ class DtcManagerDialog(QDialog):
         else:
             msg = f"No modules responded ({len(targets)} scanned). Check ignition and adapter connection."
         return rows, msg
+
+    def _apply_read_result(self, rows: list[tuple[str, str, DtcEntry]], status: str) -> None:
+        self._populate_dtc_table(rows)
+        self.status_label.setText(status)
+
+    def _apply_clear_result(self, status: str) -> None:
+        self._entries.clear()
+        self.dtc_table.setRowCount(0)
+        self.ff_table.setRowCount(0)
+        self.ff_header_label.setText("Freeze frame cleared.")
+        self.status_label.setText(status)
+
+    def _finish_worker_op(self, op_id: int) -> bool:
+        if self._closed or op_id != self._worker_op_id:
+            return False
+        self._set_busy_ui(False)
+        if self._close_after_worker:
+            self._teardown_on_close()
+            super().reject()
+            return False
+        return True
 
     def _start_worker(
         self,
@@ -857,41 +966,49 @@ class DtcManagerDialog(QDialog):
         th.start()
 
     def _on_worker_progress(self, op_id: int, text: str) -> None:
-        if self._closed or op_id != self._worker_op_id:
+        if self._closed or op_id != self._worker_op_id or self._close_after_worker:
             return
         self.status_label.setText(text)
 
     def _on_worker_read_finished(self, op_id: int, rows: Any, status: str, err: str) -> None:
-        if self._closed or op_id != self._worker_op_id:
+        if not self._finish_worker_op(op_id):
             return
-        self._set_busy_ui(False)
         if err:
             self.status_label.setText(err)
             return
-        self._populate_dtc_table(list(rows or ()))
-        self.status_label.setText(status)
+        self._apply_read_result(list(rows or ()), status)
 
     def _on_worker_freeze_finished(self, op_id: int, snap: Any, err: str) -> None:
-        if self._closed or op_id != self._worker_op_id:
+        if not self._finish_worker_op(op_id):
             return
-        self._set_busy_ui(False)
         if err:
             self.status_label.setText(err)
             return
         self._render_freeze_frame(snap)
 
     def _on_worker_clear_finished(self, op_id: int, ok: bool, status: str, err: str) -> None:
-        if self._closed or op_id != self._worker_op_id:
+        if not self._finish_worker_op(op_id):
             return
-        self._set_busy_ui(False)
         if err or not ok:
             self.status_label.setText(err or status)
             return
-        self._entries.clear()
-        self.dtc_table.setRowCount(0)
-        self.ff_table.setRowCount(0)
-        self.ff_header_label.setText("Freeze frame cleared.")
-        self.status_label.setText(status)
+        self._apply_clear_result(status)
+
+    def _selected_dtc_entry(self) -> DtcEntry | None:
+        row = self.dtc_table.currentRow()
+        if 0 <= row < len(self._entries):
+            return self._entries[row][1]
+        return None
+
+    def _confirm_clear_prompt(self, target_desc: str) -> bool:
+        ok = self._ask_confirmation(
+            "Confirm Clear DTCs",
+            f"Clear all stored/pending DTCs and freeze frames on {target_desc}?\n\n"
+            "This mutates module diagnostic state and may also reset learned fuel trims and readiness monitors.",
+        )
+        if not ok:
+            self.status_label.setText("Clear DTCs cancelled by operator.")
+        return ok
 
     def _on_read_clicked(self) -> None:
         if self._worker_busy:
@@ -931,11 +1048,15 @@ class DtcManagerDialog(QDialog):
                 return
             if not self._ensure_bus_available():
                 return
+            adapter = self._adapter_snapshot()
+            catalog = self._build_catalog()
 
             def _run_scan(op_id: int, cancel_ev: threading.Event) -> None:
                 try:
                     rows, msg = self._run_scan_all_targets(
                         targets,
+                        adapter,
+                        catalog,
                         include_pending=include_pending,
                         include_permanent=include_permanent,
                         cancel_event=cancel_ev,
@@ -958,11 +1079,15 @@ class DtcManagerDialog(QDialog):
             return
         if not self._ensure_bus_available():
             return
+        adapter = self._adapter_snapshot()
+        catalog = self._build_catalog()
 
         def _run_tgt(op_id: int, _cancel: threading.Event) -> None:
             try:
                 rows, msg = self._run_read_single_target(
                     tgt,
+                    adapter,
+                    catalog,
                     include_pending=include_pending,
                     include_permanent=include_permanent,
                 )
@@ -975,10 +1100,7 @@ class DtcManagerDialog(QDialog):
     def _on_freeze_clicked(self) -> None:
         if self._worker_busy:
             return
-        selected: DtcEntry | None = None
-        row = self.dtc_table.currentRow()
-        if 0 <= row < len(self._entries):
-            selected = self._entries[row][1]
+        selected = self._selected_dtc_entry()
 
         prov = self._provider()
         if prov is not None:
@@ -998,21 +1120,14 @@ class DtcManagerDialog(QDialog):
             return
         if not self._ensure_bus_available():
             return
+        adapter = self._adapter_snapshot()
+        catalog = self._build_catalog()
 
         def _run_tgt_ff(op_id: int, _cancel: threading.Event) -> None:
             try:
-                conn, owns = self._open_target_connection(tgt)
-                try:
-                    sess = self._create_target_session(tgt, conn)
-                    with sess:
-                        dprov = DiagnosticsProvider(sess, catalog=self._build_catalog(sess))
-                        snap = dprov.read_freeze_frame(dtc_entry=selected)
-                finally:
-                    if owns:
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
+                snap = self._run_on_target(
+                    tgt, adapter, catalog, lambda dprov: dprov.read_freeze_frame(dtc_entry=selected)
+                )
                 self._signals.freeze_finished.emit(op_id, snap, "")
             except Exception as exc:
                 self._signals.freeze_finished.emit(
@@ -1026,13 +1141,7 @@ class DtcManagerDialog(QDialog):
             return
         prov = self._provider()
         if prov is not None:
-            ok = self._ask_confirmation(
-                "Confirm Clear DTCs",
-                f"Clear all stored/pending DTCs and freeze frames on ECU ({prov.protocol_id})?\n\n"
-                "This mutates ECU diagnostic state and may also reset learned fuel trims and readiness monitors.",
-            )
-            if not ok:
-                self.status_label.setText("Clear DTCs cancelled by operator.")
+            if not self._confirm_clear_prompt(f"ECU ({prov.protocol_id})"):
                 return
 
             def _run_sess_clr(op_id: int, _cancel: threading.Event) -> None:
@@ -1054,31 +1163,16 @@ class DtcManagerDialog(QDialog):
         if not tgt.supports_clear:
             self.status_label.setText(f"{tgt.name} does not support clearing DTCs.")
             return
-        ok = self._ask_confirmation(
-            "Confirm Clear DTCs",
-            f"Clear all stored/pending DTCs and freeze frames on {tgt.name} ({tgt.protocol_id})?\n\n"
-            "This mutates module diagnostic state and may also reset learned fuel trims and readiness monitors.",
-        )
-        if not ok:
-            self.status_label.setText("Clear DTCs cancelled by operator.")
+        if not self._confirm_clear_prompt(f"{tgt.name} ({tgt.protocol_id})"):
             return
         if not self._ensure_bus_available():
             return
+        adapter = self._adapter_snapshot()
+        catalog = self._build_catalog()
 
         def _run_tgt_clr(op_id: int, _cancel: threading.Event) -> None:
             try:
-                conn, owns = self._open_target_connection(tgt)
-                try:
-                    sess = self._create_target_session(tgt, conn)
-                    with sess:
-                        dprov = DiagnosticsProvider(sess, catalog=self._build_catalog(sess))
-                        dprov.clear_dtcs(confirmed=True)
-                finally:
-                    if owns:
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
+                self._run_on_target(tgt, adapter, catalog, lambda dprov: dprov.clear_dtcs(confirmed=True))
                 self._signals.clear_finished.emit(op_id, True, f"DTCs cleared on {tgt.name}.", "")
             except Exception as exc:
                 self._signals.clear_finished.emit(
@@ -1089,22 +1183,27 @@ class DtcManagerDialog(QDialog):
 
     def read_dtcs(self) -> list[DtcEntry]:
         """Synchronously read DTCs from the selected session, module, or all compatible modules."""
+        if self._worker_busy:
+            return []
+        include_pending = self.pending_cb.isChecked()
+        include_permanent = self.permanent_cb.isChecked()
         prov = self._provider()
         if prov is not None:
             try:
                 with self._busy():
                     entries = prov.read_dtcs(
-                        include_pending=self.pending_cb.isChecked(),
-                        include_permanent=self.permanent_cb.isChecked(),
+                        include_pending=include_pending,
+                        include_permanent=include_permanent,
                     )
             except Exception as exc:
                 self.status_label.setText(f"Read DTCs failed: {exc}")
                 return []
-            self._populate_dtc_table([(prov.protocol_id, prov.protocol_id, e) for e in entries])
-            if entries:
-                self.status_label.setText(f"Read {len(entries)} DTC(s) via {prov.protocol_id}.")
-            else:
-                self.status_label.setText(f"No DTCs stored ({prov.protocol_id}).")
+            msg = (
+                f"Read {len(entries)} DTC(s) via {prov.protocol_id}."
+                if entries
+                else f"No DTCs stored ({prov.protocol_id})."
+            )
+            self._apply_read_result([(prov.protocol_id, prov.protocol_id, e) for e in entries], msg)
             return list(entries)
 
         if self.is_scan_all_selected():
@@ -1116,18 +1215,21 @@ class DtcManagerDialog(QDialog):
             return []
         if not self._ensure_bus_available():
             return []
+        adapter = self._adapter_snapshot()
+        catalog = self._build_catalog()
         try:
             with self._busy():
                 rows, msg = self._run_read_single_target(
                     tgt,
-                    include_pending=self.pending_cb.isChecked(),
-                    include_permanent=self.permanent_cb.isChecked(),
+                    adapter,
+                    catalog,
+                    include_pending=include_pending,
+                    include_permanent=include_permanent,
                 )
         except Exception as exc:
             self.status_label.setText(f"Read DTCs failed ({tgt.name}): {exc}")
             return []
-        self._populate_dtc_table(rows)
-        self.status_label.setText(msg)
+        self._apply_read_result(rows, msg)
         return [entry for _mod, _pid, entry in rows]
 
     def _scan_all_targets(self) -> list[DtcEntry]:
@@ -1137,26 +1239,28 @@ class DtcManagerDialog(QDialog):
             return []
         if not self._ensure_bus_available():
             return []
+        adapter = self._adapter_snapshot()
+        catalog = self._build_catalog()
         try:
             with self._busy():
                 rows, msg = self._run_scan_all_targets(
                     targets,
+                    adapter,
+                    catalog,
                     include_pending=self.pending_cb.isChecked(),
                     include_permanent=self.permanent_cb.isChecked(),
                 )
         except Exception as exc:
             self.status_label.setText(f"Module scan failed: {exc}")
             return []
-        self._populate_dtc_table(rows)
-        self.status_label.setText(msg)
+        self._apply_read_result(rows, msg)
         return [entry for _mod, _pid, entry in rows]
 
     def read_freeze_frame(self) -> None:
         """Synchronously read Freeze Frame data for the selected session or module."""
-        selected: DtcEntry | None = None
-        row = self.dtc_table.currentRow()
-        if 0 <= row < len(self._entries):
-            selected = self._entries[row][1]
+        if self._worker_busy:
+            return
+        selected = self._selected_dtc_entry()
 
         prov = self._provider()
         if prov is not None:
@@ -1175,20 +1279,13 @@ class DtcManagerDialog(QDialog):
             return
         if not self._ensure_bus_available():
             return
+        adapter = self._adapter_snapshot()
+        catalog = self._build_catalog()
         try:
             with self._busy():
-                conn, owns = self._open_target_connection(tgt)
-                try:
-                    sess = self._create_target_session(tgt, conn)
-                    with sess:
-                        dprov = DiagnosticsProvider(sess, catalog=self._build_catalog(sess))
-                        snap = dprov.read_freeze_frame(dtc_entry=selected)
-                finally:
-                    if owns:
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
+                snap = self._run_on_target(
+                    tgt, adapter, catalog, lambda dprov: dprov.read_freeze_frame(dtc_entry=selected)
+                )
         except Exception as exc:
             self.status_label.setText(f"Read Freeze Frame failed ({tgt.name}): {exc}")
             return
@@ -1211,15 +1308,11 @@ class DtcManagerDialog(QDialog):
 
     def clear_dtcs(self) -> bool:
         """Synchronously clear DTCs after explicit operator confirmation."""
+        if self._worker_busy:
+            return False
         prov = self._provider()
         if prov is not None:
-            ok = self._ask_confirmation(
-                "Confirm Clear DTCs",
-                f"Clear all stored/pending DTCs and freeze frames on ECU ({prov.protocol_id})?\n\n"
-                "This mutates ECU diagnostic state and may also reset learned fuel trims and readiness monitors.",
-            )
-            if not ok:
-                self.status_label.setText("Clear DTCs cancelled by operator.")
+            if not self._confirm_clear_prompt(f"ECU ({prov.protocol_id})"):
                 return False
             try:
                 with self._busy():
@@ -1227,11 +1320,7 @@ class DtcManagerDialog(QDialog):
             except Exception as exc:
                 self.status_label.setText(f"Clear DTCs failed: {exc}")
                 return False
-            self._entries.clear()
-            self.dtc_table.setRowCount(0)
-            self.ff_table.setRowCount(0)
-            self.ff_header_label.setText("Freeze frame cleared.")
-            self.status_label.setText(f"DTCs cleared via {prov.protocol_id}.")
+            self._apply_clear_result(f"DTCs cleared via {prov.protocol_id}.")
             return True
 
         tgt = self.current_target()
@@ -1241,36 +1330,17 @@ class DtcManagerDialog(QDialog):
         if not tgt.supports_clear:
             self.status_label.setText(f"{tgt.name} does not support clearing DTCs.")
             return False
-        ok = self._ask_confirmation(
-            "Confirm Clear DTCs",
-            f"Clear all stored/pending DTCs and freeze frames on {tgt.name} ({tgt.protocol_id})?\n\n"
-            "This mutates module diagnostic state and may also reset learned fuel trims and readiness monitors.",
-        )
-        if not ok:
-            self.status_label.setText("Clear DTCs cancelled by operator.")
+        if not self._confirm_clear_prompt(f"{tgt.name} ({tgt.protocol_id})"):
             return False
         if not self._ensure_bus_available():
             return False
+        adapter = self._adapter_snapshot()
+        catalog = self._build_catalog()
         try:
             with self._busy():
-                conn, owns = self._open_target_connection(tgt)
-                try:
-                    sess = self._create_target_session(tgt, conn)
-                    with sess:
-                        dprov = DiagnosticsProvider(sess, catalog=self._build_catalog(sess))
-                        dprov.clear_dtcs(confirmed=True)
-                finally:
-                    if owns:
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
+                self._run_on_target(tgt, adapter, catalog, lambda dprov: dprov.clear_dtcs(confirmed=True))
         except Exception as exc:
             self.status_label.setText(f"Clear DTCs failed ({tgt.name}): {exc}")
             return False
-        self._entries.clear()
-        self.dtc_table.setRowCount(0)
-        self.ff_table.setRowCount(0)
-        self.ff_header_label.setText("Freeze frame cleared.")
-        self.status_label.setText(f"DTCs cleared on {tgt.name}.")
+        self._apply_clear_result(f"DTCs cleared on {tgt.name}.")
         return True
