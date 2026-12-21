@@ -905,7 +905,12 @@ def resolve_latest_release(
             notes=str(rel.get("body") or "").strip(),
             prerelease=is_pre or bool(sv.prerelease),
         )
-        if best is None or sv > best[0]:
+        if best is None or sv > best[0] or (
+            sv == best[0]
+            and bool(info.published_at)
+            and bool(best[1].published_at)
+            and info.published_at > best[1].published_at
+        ):
             best = (sv, info)
 
     if best is None:
@@ -1328,8 +1333,34 @@ def check_plugin_updates(
             )
             remote_sv = parse_semver(release.version)
             local_sv = parse_semver(installed_version)
+            is_update = remote_sv > local_sv
+            if not is_update and remote_sv == local_sv and meta is not None:
+                if (
+                    meta.release_tag
+                    and release.tag_name
+                    and meta.release_tag != release.tag_name
+                ):
+                    is_update = True
+                elif meta.sha256 and release.checksums_url:
+                    try:
+                        cs_bytes = _fetch_bytes(
+                            release.checksums_url,
+                            max_bytes=MAX_CHECKSUM_BYTES,
+                            timeout=timeout,
+                            allowed_hosts=ALLOWED_DOWNLOAD_HOSTS,
+                            urlopen_fn=urlopen_fn,
+                            label=release.checksums_name,
+                        )
+                        cs_map = parse_sha256sums(
+                            cs_bytes.decode("utf-8", errors="replace")
+                        )
+                        remote_sha = cs_map.get(release.asset_name, "").lower()
+                        if remote_sha and remote_sha != meta.sha256.lower():
+                            is_update = True
+                    except (PluginCatalogError, OSError, urllib.error.URLError, ValueError):
+                        pass
             status: UpdateStatus = (
-                "update_available" if remote_sv > local_sv else "up_to_date"
+                "update_available" if is_update else "up_to_date"
             )
             results.append(
                 PluginUpdateInfo(

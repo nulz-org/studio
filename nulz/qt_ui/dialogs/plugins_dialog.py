@@ -479,7 +479,14 @@ class PluginManagerDialog(QDialog):
             if upd is None:
                 upd_txt = "--"
             elif upd.status == "update_available":
-                upd_txt = f"v{upd.latest_version} available"
+                if (
+                    upd.installed_version == upd.latest_version
+                    and upd.release is not None
+                    and upd.release.tag_name
+                ):
+                    upd_txt = f"Update ({upd.release.tag_name})"
+                else:
+                    upd_txt = f"v{upd.latest_version} available"
             elif upd.status == "up_to_date":
                 upd_txt = "Up to date"
             else:
@@ -589,9 +596,18 @@ class PluginManagerDialog(QDialog):
         upd = self._update_info_by_id.get(pid_norm)
         if upd is not None:
             if upd.status == "update_available":
-                lines.append(
-                    f"Update available: v{upd.installed_version} -> v{upd.latest_version}"
-                )
+                if (
+                    upd.installed_version == upd.latest_version
+                    and upd.release is not None
+                    and upd.release.tag_name
+                ):
+                    lines.append(
+                        f"Update available: v{upd.latest_version} ({upd.release.tag_name})"
+                    )
+                else:
+                    lines.append(
+                        f"Update available: v{upd.installed_version} -> v{upd.latest_version}"
+                    )
             elif upd.status == "up_to_date":
                 lines.append(f"Update status: Up to date (v{upd.installed_version})")
             elif upd.error:

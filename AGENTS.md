@@ -39,7 +39,7 @@ Product: **`nulz studio`** (universal multi-ECU telemetry, ROM calibration, fail
   - **MAJOR**: Breaking changes to Plugin API (`PLUGIN_API_VERSION`), workspace/settings schemas, CLI flags, or MCP contracts.
   - **MINOR**: Backward-compatible workbench features, new widgets, core protocol additions, or additive Plugin API extensions.
   - **PATCH**: Bug fixes, performance improvements, and lock/build maintenance.
-- Independent plugins manage their own SemVer versions and declare `api_version = "1.0"` compatibility.
+- Independent plugins manage their own SemVer versions and declare `api_version = "1.0"` compatibility. Any behavior, contract, or bundled-data change in a plugin should bump its SemVer (`plugin.toml` `version` and manifest `version`); `check_plugin_updates()` also detects rolling build updates with identical SemVer via `release_tag` and `SHA256SUMS.txt` digest comparison.
 
 ---
 

@@ -446,7 +446,7 @@ def test_check_plugin_updates_and_safe_upgrade_with_rollback(tmp_path: Path) -> 
         asset_bytes=zip_a_v2,
     )
     zip_b_v1 = _build_valid_plugin_zip_bytes(
-        plugin_id="acme.beta", name="Acme Beta", version="1.0.0", marker_value="beta-v1"
+        plugin_id="acme.beta", name="Acme Beta", version="1.0.0", marker_value="acme.beta-v1"
     )
     rel_b_v1, umap_b = _make_release_payload(
         repo=entry_b.github_repo,
@@ -542,3 +542,81 @@ def test_check_plugin_updates_and_safe_upgrade_with_rollback(tmp_path: Path) -> 
     host = PluginHost()
     host.load_core(include_entry_points=False, plugin_dirs=(plugins_root,))
     assert host.get_plugin("acme.alpha").marker == "alpha-v2"
+
+
+def test_check_plugin_updates_detects_rolling_release_tag_and_sha256_at_same_semver(
+    tmp_path: Path,
+) -> None:
+    entry = CatalogEntry(
+        plugin_id="acme.rolling",
+        name="Acme Rolling",
+        github_repo="acme-org/acme-rolling",
+        asset_prefix="acme-rolling-",
+        asset_suffix=".zip",
+    )
+    plugins_root = tmp_path / "plugins"
+
+    zip_b1 = _build_valid_plugin_zip_bytes(
+        plugin_id="acme.rolling",
+        name="Acme Rolling",
+        version="1.0.0",
+        marker_value="build-1",
+    )
+    rel_b1, umap_install = _make_release_payload(
+        repo=entry.github_repo,
+        tag="build-20261221-100000-aaaa1111",
+        asset_name="acme-rolling-v1.0.0.zip",
+        asset_bytes=zip_b1,
+    )
+    rel_b1["published_at"] = "2026-12-21T10:00:00Z"
+    umap_install[f"https://api.github.com/repos/{entry.github_repo}/releases?per_page=30"] = (
+        json.dumps([rel_b1]).encode("utf-8")
+    )
+    urlopen_install, _ = _make_router_urlopen(umap_install)
+    res = install_from_catalog(entry, plugins_root, urlopen_fn=urlopen_install)
+    assert res.ok is True
+    assert res.meta.release_tag == "build-20261221-100000-aaaa1111"
+
+    # 1. Identical release_tag and SHA-256 -> up_to_date.
+    updates_same = check_plugin_updates(plugins_root, (entry,), urlopen_fn=urlopen_install)
+    assert len(updates_same) == 1
+    assert updates_same[0].status == "up_to_date"
+
+    # 2. Newer rolling release_tag with the same SemVer (1.0.0) -> update_available.
+    zip_b2 = _build_valid_plugin_zip_bytes(
+        plugin_id="acme.rolling",
+        name="Acme Rolling",
+        version="1.0.0",
+        marker_value="build-2",
+    )
+    rel_b2, umap_b2 = _make_release_payload(
+        repo=entry.github_repo,
+        tag="build-20261221-140000-bbbb2222",
+        asset_name="acme-rolling-v1.0.0.zip",
+        asset_bytes=zip_b2,
+    )
+    rel_b2["published_at"] = "2026-12-21T14:00:00Z"
+    umap_b2[f"https://api.github.com/repos/{entry.github_repo}/releases?per_page=30"] = (
+        json.dumps([rel_b1, rel_b2]).encode("utf-8")
+    )
+    urlopen_b2, _ = _make_router_urlopen(umap_b2)
+    updates_tag = check_plugin_updates(plugins_root, (entry,), urlopen_fn=urlopen_b2)
+    assert len(updates_tag) == 1
+    assert updates_tag[0].status == "update_available"
+    assert updates_tag[0].release is not None
+    assert updates_tag[0].release.tag_name == "build-20261221-140000-bbbb2222"
+
+    # 3. Re-uploaded asset under the same release_tag with different SHA-256 -> update_available.
+    rel_reupload, umap_reupload = _make_release_payload(
+        repo=entry.github_repo,
+        tag="build-20261221-100000-aaaa1111",
+        asset_name="acme-rolling-v1.0.0.zip",
+        asset_bytes=zip_b2,
+    )
+    umap_reupload[f"https://api.github.com/repos/{entry.github_repo}/releases?per_page=30"] = (
+        json.dumps([rel_reupload]).encode("utf-8")
+    )
+    urlopen_reupload, _ = _make_router_urlopen(umap_reupload)
+    updates_sha = check_plugin_updates(plugins_root, (entry,), urlopen_fn=urlopen_reupload)
+    assert len(updates_sha) == 1
+    assert updates_sha[0].status == "update_available"
