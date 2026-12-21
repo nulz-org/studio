@@ -2,6 +2,7 @@ PySide6-Essentials==6.11.2
 PySide6-QtAds==5.1.1
 libusb-package==1.0.26.3
 nulz-gsusb @ https://github.com/nulz-org/gs-usb/releases/download/v0.1.0/nulz_gsusb-0.1.0-py3-none-any.whl
+nulz-telemetry @ https://github.com/nulz-org/telemetry/releases/download/v0.1.1/nulz_telemetry-0.1.1-py3-none-any.whl
 pyserial==3.5
 python-can[pcan]==4.6.1
 pyusb==1.3.1

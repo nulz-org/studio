@@ -1,18 +1,19 @@
 """Universal toolkit-free declarative telemetry engine (Layers 0-2).
 
-Provides ``ChannelDef``, ``ValueCodec``, ``TelemetryDef`` v1,
-``TelemetryFrameDecoder``, ``DynamicSignalCatalog``, and ``DynamicWatchProvider``
-with zero GUI or third-party dependencies.
+Re-exports the shared ``nulz-telemetry`` package and provides workbench
+adapters converting ``ChannelDef`` / ``TelemetryDef`` into ``ChannelSpec``.
 """
 
 from __future__ import annotations
 
-from nulz.telemetry.codecs import (
+from nulz.channels import ChannelSpec
+from nulz_telemetry.codecs import (
     BitNumbering,
     BitmaskCodec,
     ByteOrder,
     ChannelDef,
     ChannelKind,
+    ChannelLookup,
     EnumCodec,
     ExprCodec,
     LinearCodec,
@@ -23,9 +24,10 @@ from nulz.telemetry.codecs import (
     channel_def_from_dict,
     codec_from_dict,
     codec_to_dict,
+    evaluate_scale_expression,
     extract_bits,
 )
-from nulz.telemetry.dynamic import (
+from nulz_telemetry.dynamic import (
     DynamicBinding,
     DynamicBindingKind,
     DynamicSignalCatalog,
@@ -41,7 +43,7 @@ from nulz.telemetry.dynamic import (
     load_dynamic_catalog,
     pack_dynamic_groups,
 )
-from nulz.telemetry.schema import (
+from nulz_telemetry.schema import (
     ControlSpec,
     DerivedChannelDef,
     FrameDef,
@@ -61,12 +63,54 @@ from nulz.telemetry.schema import (
     resolve_variant,
 )
 
+
+def channel_def_to_spec(
+    channel: ChannelDef,
+    *,
+    source: str = "telemetry",
+    raw_name: str = "",
+) -> ChannelSpec:
+    """Convert a ``nulz_telemetry.ChannelDef`` into a workbench ``ChannelSpec``."""
+    return ChannelSpec(
+        key=channel.key,
+        label=channel.label,
+        group=channel.group,
+        unit=channel.unit,
+        digits=channel.digits,
+        alias=channel.effective_alias,
+        numeric=channel.is_numeric,
+        hexadecimal=channel.hexadecimal,
+        description=channel.description,
+        source=source,
+        raw_name=raw_name or channel.key,
+        semantics=channel.semantics,
+        semantic_priority=channel.semantic_priority,
+        base_unit=channel.unit,
+        logparam=channel.logparam,
+        unit_choices=channel.unit_choices,
+    )
+
+
+def telemetry_def_channel_specs(
+    tdef: TelemetryDef,
+    *,
+    source: str = "telemetry",
+) -> tuple[ChannelSpec, ...]:
+    """Project all channels of a ``TelemetryDef`` v1 into workbench ``ChannelSpec`` entries."""
+    raw_names = tdef.raw_names_by_key()
+    return tuple(
+        channel_def_to_spec(ch, source=source, raw_name=raw_names.get(ch.key, ch.key))
+        for ch in tdef.all_channel_defs()
+    )
+
+
 __all__ = [
     "BitNumbering",
     "BitmaskCodec",
     "ByteOrder",
     "ChannelDef",
     "ChannelKind",
+    "ChannelLookup",
     "ControlSpec",
     "DerivedChannelDef",
     "DynamicBinding",
@@ -99,14 +143,17 @@ __all__ = [
     "VariantRule",
     "WireIdentitySpec",
     "channel_def_from_dict",
+    "channel_def_to_spec",
     "codec_from_dict",
     "codec_to_dict",
     "compute_wire_crc16",
     "crc16_ccitt_false",
     "decode_watch_group_payload",
+    "evaluate_scale_expression",
     "extract_bits",
     "load_dynamic_catalog",
     "load_telemetry_def",
     "pack_dynamic_groups",
     "resolve_variant",
+    "telemetry_def_channel_specs",
 ]

@@ -27,6 +27,7 @@ from nulz.sdk import (
     TELEMETRY_DEF_SCHEMA,
     TelemetryDefError,
     TelemetryFrameDecoder,
+    channel_def_to_spec,
     codec_from_dict,
     codec_to_dict,
     compute_wire_crc16,
@@ -646,12 +647,16 @@ class AdversarialRegressionTest(unittest.TestCase):
 
     def test_validation_guards_semantics_priority_and_variant_deep_merge(self):
         # Semantic priority sorting in ChannelCatalog
-        ch_stock = ChannelDef(
-            key="stock_rpm", label="Stock RPM", semantics=("engine_speed",), semantic_priority=100
-        ).to_channel_spec()
-        ch_ecu = ChannelDef(
-            key="ecu_rpm", label="ECU RPM", semantics=("engine_speed",), semantic_priority=10
-        ).to_channel_spec()
+        ch_stock = channel_def_to_spec(
+            ChannelDef(
+                key="stock_rpm", label="Stock RPM", semantics=("engine_speed",), semantic_priority=100
+            )
+        )
+        ch_ecu = channel_def_to_spec(
+            ChannelDef(
+                key="ecu_rpm", label="ECU RPM", semantics=("engine_speed",), semantic_priority=10
+            )
+        )
         cat = ChannelCatalog((ch_stock, ch_ecu))
         self.assertEqual(cat.find_by_semantic("engine_speed").key, "ecu_rpm")
         self.assertEqual([c.key for c in cat.by_semantic("engine_speed")], ["ecu_rpm", "stock_rpm"])
