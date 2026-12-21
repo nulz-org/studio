@@ -29,7 +29,8 @@ from nulz.rom.checksums import recalculate_checksums
 from nulz.rom.defs import RomDefinition, TableDef
 from nulz.rom.engine import RomSession, Transaction
 from nulz.rom.live_tuning import (
-    LiveSlotAllocation,
+    LiveAllocationItem,
+    LiveResourceUsage,
     LiveSyncState,
     LiveTuningError,
     LiveTuningManagerProtocol,
@@ -103,24 +104,23 @@ def _create_synthetic_live_roms_and_pack(
                 },
                 "live_tuning": {
                     "protocol": "sim_ramtune_v1",
-                    "pool_size": 1024,
-                    "max_slots": 8,
-                    "max_slot_length": 256,
-                    "staging_size": 64,
-                    "pool_base": 0x20004000,
                     "allowed_windows": [[0x0080, 0x0600]],
-                    "direct_scalars": [
-                        {
-                            "scalar_id": 0,
-                            "name": "fuel_trim_gain",
-                            "rom_addr": 0x0300,
-                            "shadow_off": 0x00,
-                            "width": 2,
-                            "total_bytes": 2,
-                            "allowed_sub_offs": [0],
-                            "reject_zero": True,
-                        }
-                    ],
+                    "capabilities": ["ram_overlay", "direct_scalar"],
+                    "protocol_meta": {
+                        "pool_size": 1024,
+                        "max_slots": 8,
+                        "max_slot_length": 256,
+                        "staging_size": 64,
+                        "pool_base": 0x20004000,
+                        "direct_scalars": [
+                            {
+                                "scalar_id": 0,
+                                "name": "fuel_trim_gain",
+                                "rom_addr": 0x0300,
+                                "width": 2,
+                            }
+                        ],
+                    },
                 },
                 "tables": [
                     {
@@ -156,7 +156,8 @@ def _create_synthetic_live_roms_and_pack(
                             },
                         },
                         "live_tuning": {
-                            "capability": "explicit_1d",
+                            "live_tunable": True,
+                            "mode": "ram_overlay",
                         },
                     },
                     {
@@ -192,7 +193,8 @@ def _create_synthetic_live_roms_and_pack(
                             },
                         },
                         "live_tuning": {
-                            "capability": "flash_only",
+                            "live_tunable": False,
+                            "mode": "flash_only",
                         },
                     },
                     {
@@ -243,7 +245,8 @@ def _create_synthetic_live_roms_and_pack(
                             },
                         },
                         "live_tuning": {
-                            "capability": "2d_finisher",
+                            "live_tunable": True,
+                            "mode": "ram_overlay",
                         },
                     },
                     {
@@ -265,9 +268,9 @@ def _create_synthetic_live_roms_and_pack(
                             "coarse": 10.0,
                         },
                         "live_tuning": {
-                            "capability": "direct_scalar",
-                            "scalar_id": 0,
-                            "sub_off": 0,
+                            "live_tunable": True,
+                            "mode": "direct_scalar",
+                            "protocol_meta": {"scalar_id": 0, "sub_off": 0},
                         },
                     },
                     {
@@ -289,7 +292,8 @@ def _create_synthetic_live_roms_and_pack(
                             "coarse": 10.0,
                         },
                         "live_tuning": {
-                            "capability": "flash_only",
+                            "live_tunable": False,
+                            "mode": "flash_only",
                         },
                     },
                 ],
@@ -415,15 +419,16 @@ class _MockLiveTuningManager:
         self._session = session
         self._controller = controller
         rom_meta = session.definition.live_tuning
-        self.max_slots: int = rom_meta.max_slots if rom_meta is not None else 8
-        self._pool_size: int = rom_meta.pool_size if rom_meta is not None else 1024
+        pm = rom_meta.protocol_meta if rom_meta is not None else {}
+        self.max_slots: int = int(pm.get("max_slots", 8))
+        self._pool_size: int = int(pm.get("pool_size", 1024))
         self._armed: bool = False
         self._locked_keep_ram: bool = False
         self._connected: bool = False
         self._ram_diverged: bool = False
         self._last_error: str = ""
         self._fingerprint_hex: str = "A1B2C3D4"
-        self._slots: dict[int, LiveSlotAllocation] = {}
+        self._slots: dict[str, LiveAllocationItem] = {}
         self._ram_bytes: dict[int, int] = {}
         self._cell_states: dict[int, LiveSyncState] = {}
         self._listeners: list[LiveTuningStateListener] = []
@@ -431,7 +436,7 @@ class _MockLiveTuningManager:
         self.revert_count: int = 0
         self.close_count: int = 0
         self.closed: bool = False
-        self.active_map_slot: int | None = None
+        self.telemetry_context: dict = {}
         self.ecu_reset_cleared: bool = False
         self.fail_lock_keep_ram: bool = False
         self.fail_next_live_write: str = ""
@@ -455,9 +460,11 @@ class _MockLiveTuningManager:
             locked_keep_ram=self._locked_keep_ram,
             connected=self._connected,
             ram_diverged=self._ram_diverged,
-            active_slots=ordered,
-            pool_used=pool_used,
-            pool_size=self._pool_size,
+            allocations=ordered,
+            resources=(
+                LiveResourceUsage("Slots", len(ordered), self.max_slots),
+                LiveResourceUsage("RAM Pool", pool_used, self._pool_size, "B"),
+            ),
             last_error=self._last_error,
             fingerprint_hex=self._fingerprint_hex,
         )
@@ -484,7 +491,7 @@ class _MockLiveTuningManager:
                     return tbl
         return None
 
-    def _slot_for_rom_addr(self, rom_addr: int) -> LiveSlotAllocation | None:
+    def _slot_for_rom_addr(self, rom_addr: int) -> LiveAllocationItem | None:
         for alloc in self._slots.values():
             if alloc.rom_addr == rom_addr:
                 return alloc
@@ -507,21 +514,22 @@ class _MockLiveTuningManager:
                 self._last_error = err
                 self._emit()
                 return
-            if meta.capability != "direct_scalar":
+            if meta.mode != "direct_scalar":
                 existing = self._slot_for_rom_addr(tbl.address)
                 if existing is None:
                     slot_idx = 0
-                    while slot_idx in self._slots:
+                    while f"slot:{slot_idx}" in self._slots:
                         slot_idx += 1
+                    item_id = f"slot:{slot_idx}"
                     pool_off = sum(s.length for s in self._slots.values())
-                    self._slots[slot_idx] = LiveSlotAllocation(
-                        slot=slot_idx,
-                        rom_addr=tbl.address,
-                        pool_off=pool_off,
-                        length=tbl.byte_length,
-                        flags=0,
-                        gen=1,
+                    self._slots[item_id] = LiveAllocationItem(
+                        item_id=item_id,
                         table_name=tbl.name,
+                        rom_addr=tbl.address,
+                        length=tbl.byte_length,
+                        state="active",
+                        detail=f"slot #{slot_idx}",
+                        protocol_meta={"slot": slot_idx, "pool_off": pool_off},
                     )
                     self.write_count += 1
                     for i in range(tbl.byte_length):
@@ -602,8 +610,8 @@ class _MockLiveTuningManager:
         self._emit()
         return self.status
 
-    def unmap_slot(self, slot: int) -> LiveTuningStatus:
-        alloc = self._slots.pop(slot, None)
+    def unmap_item(self, item_id: str) -> LiveTuningStatus:
+        alloc = self._slots.pop(str(item_id), None)
         if alloc is not None:
             for off in range(alloc.rom_addr, alloc.rom_addr + alloc.length):
                 self._cell_states.pop(off, None)
@@ -654,8 +662,11 @@ class _MockLiveTuningManager:
         self._last_error = "ECU reset detected; RAM overlays cleared"
         self._emit()
 
-    def on_active_map_slot_changed(self, map_slot: int | None) -> None:
-        self.active_map_slot = map_slot
+    def required_telemetry_semantics(self) -> frozenset[str]:
+        return frozenset({"active_map_slot"})
+
+    def on_telemetry_context(self, values) -> None:
+        self.telemetry_context = dict(values)
 
     def close(self) -> None:
         self._session.remove_transaction_listener(self._on_transaction)
@@ -890,25 +901,25 @@ def test_live_tuning_bus_lifecycle_disconnect_ecu_reset_map_slot_and_revert(
         card_live_2d = window.workspace_area.canvas._cards[spec_live_2d.id]
         assert isinstance(card_live_2d, Rom2DWidgetCard)
 
-        # Verify 1-based -> 0-based map_slot normalization via model.value("selected_map")
-        # and direct attribute access on map_slot_changed bus lifecycle events.
+        # Verify generic semantic telemetry context forwarding via model.value()
+        # and semantic catalog lookup on telemetry_context_changed events.
         with mock.patch.object(
             window.controller.model,
             "value",
-            side_effect=lambda k, default=None: 3 if k == "selected_map" else default,
+            side_effect=lambda k, default=None: 3 if k == "active_map_slot" else default,
         ):
-            window.controller.emit_bus_lifecycle("map_slot_changed")
+            window.controller.emit_bus_lifecycle("telemetry_context_changed")
             qt_app.processEvents()
-        assert mgr.active_map_slot == 2
+        assert mgr.telemetry_context == {"active_map_slot": 3}
 
-        window.controller.model.selected_map = 1  # type: ignore[attr-defined]
+        window.controller.model.active_map_slot = 1  # type: ignore[attr-defined]
         try:
-            window.controller.emit_bus_lifecycle("map_slot_changed")
+            window.controller.emit_bus_lifecycle("telemetry_context_changed")
             qt_app.processEvents()
-            assert mgr.active_map_slot == 0
+            assert mgr.telemetry_context == {"active_map_slot": 1}
         finally:
-            if hasattr(window.controller.model, "selected_map"):
-                delattr(window.controller.model, "selected_map")
+            if hasattr(window.controller.model, "active_map_slot"):
+                delattr(window.controller.model, "active_map_slot")
 
         plugin.arm_live_tuning()
         sc_live = session.active_scaling(live_2d.id)
@@ -932,7 +943,7 @@ def test_live_tuning_bus_lifecycle_disconnect_ecu_reset_map_slot_and_revert(
         plugin.arm_live_tuning()
         qt_app.processEvents()
         assert mgr.armed
-        assert len(mgr.status.active_slots) == 1
+        assert len(mgr.status.allocations) == 1
         assert plugin.live_status_pill.text() == "Live \u00b7 1/8"
 
         # Transient telemetry stall (ecu_reset while RAM intact) is ignored.
@@ -940,7 +951,7 @@ def test_live_tuning_bus_lifecycle_disconnect_ecu_reset_map_slot_and_revert(
         window.controller.emit_bus_lifecycle("ecu_reset")
         qt_app.processEvents()
         assert mgr.armed
-        assert len(mgr.status.active_slots) == 1
+        assert len(mgr.status.allocations) == 1
 
         # Real ECU reset clears RAM overlays, auto-disarms, and marks cells FAILED/Diverged.
         mgr.ecu_reset_cleared = True
@@ -948,7 +959,7 @@ def test_live_tuning_bus_lifecycle_disconnect_ecu_reset_map_slot_and_revert(
         qt_app.processEvents()
         assert not mgr.armed
         assert mgr.status.ram_diverged
-        assert mgr.status.active_slots == ()
+        assert mgr.status.allocations == ()
         assert plugin.live_status_pill.text() == "Live \u00b7 Diverged"
         assert card_live_2d.live_sync_badge.text() == "FAILED"
 
@@ -1359,16 +1370,16 @@ def test_live_tuning_popover_unmap_and_disable_choice_dialog(
         assert pop.header_label is not None and pop.header_label.text() == "Live Edit: Enabled"
         assert pop.pool_bar is not None and pop.pool_bar.value() == live_2d.byte_length
         assert pop.pool_summary_label is not None and "Slots: 1/8" in pop.pool_summary_label.text()
-        assert 0 in pop._slot_unmap_buttons
+        assert "slot:0" in pop._item_unmap_buttons
         assert pop.action_buttons["disable"].text() == "Disable Live Edit..."
         assert "verify" in pop.action_buttons
         assert "commit" in pop.action_buttons
         _assert_rendered_non_blank(_render_to_image(pop))
 
-        # Click Unmap button inside popover -> unmaps slot 0 and updates topbar & popover.
-        pop._slot_unmap_buttons[0].click()
+        # Click Unmap button inside popover -> unmaps slot:0 and updates topbar & popover.
+        pop._item_unmap_buttons["slot:0"].click()
         qt_app.processEvents()
-        assert mgr.status.active_slot_count == 0
+        assert mgr.status.active_allocation_count == 0
         assert plugin.live_status_pill.text() == "Live \u00b7 0/8"
         pop.close()
 
@@ -1828,8 +1839,8 @@ def test_live_popover_ram_active_unmap_disabled_autohide_toggle_and_cancel_menu_
         pop_texts = [lbl.text() for lbl in pop.findChildren(QLabel)]
         assert session.definition.rom_id.xmlid in pop_texts
         assert not any(txt.startswith("FP ") for txt in pop_texts)
-        assert 0 in pop._slot_unmap_buttons
-        assert not pop._slot_unmap_buttons[0].isEnabled()
+        assert "slot:0" in pop._item_unmap_buttons
+        assert not pop._item_unmap_buttons["slot:0"].isEnabled()
 
         # Simulate Qt Popup auto-hide on pill click: hide() records _last_hidden_at, immediate click stays closed.
         pop.hide()
@@ -1892,28 +1903,27 @@ def test_live_popover_ram_active_unmap_disabled_autohide_toggle_and_cancel_menu_
         plugin._on_live_pill_clicked()
         qt_app.processEvents()
         pop = plugin._live_popover
-        assert pop is not None and pop._slot_unmap_buttons[0].isEnabled()
+        assert pop is not None and pop._item_unmap_buttons["slot:0"].isEnabled()
 
         toasts: list[str] = []
         err_status = LiveTuningStatus(
             armed=True,
             connected=True,
-            active_slots=mgr.status.active_slots,
-            pool_used=mgr.status.pool_used,
-            pool_size=mgr.status.pool_size,
+            allocations=mgr.status.allocations,
+            resources=mgr.status.resources,
             last_error="slot unmap refused",
         )
         with (
-            mock.patch.object(mgr, "unmap_slot", return_value=err_status),
+            mock.patch.object(mgr, "unmap_item", return_value=err_status),
             mock.patch.object(window.toasts, "push", side_effect=lambda m, *a, **kw: toasts.append(m)),
         ):
-            plugin.live_unmap_slot(0, interactive=True)
-        assert not any("Unmapped ECU RAM slot" in m for m in toasts)
+            plugin.live_unmap_item("slot:0", interactive=True)
+        assert not any("Unmapped ECU RAM allocation" in m for m in toasts)
         assert any("slot unmap refused" in m for m in toasts)
 
         # Normal unmap emits status -> popover rebuilds once (not twice).
         gen_before = pop._rebuild_gen
-        pop._slot_unmap_buttons[0].click()
+        pop._item_unmap_buttons["slot:0"].click()
         qt_app.processEvents()
         assert pop._rebuild_gen == gen_before + 1
 

@@ -9,6 +9,7 @@ from typing import Literal, Mapping, Sequence
 
 from nulz.rom.engine import RomSession
 from nulz import units as dashboard_units
+from nulz_telemetry.scale_expr import evaluate_scale_expression
 
 TRAIL_LENGTH_CHOICES: tuple[int, ...] = (12, 24, 48)
 DEFAULT_TRAIL_LENGTH = 24
@@ -146,15 +147,44 @@ def convert_axis_live_value(
     return value, base_u
 
 
-def _infer_axis_binding(axis, scaling=None, *, axis_bindings=None) -> tuple[str | None, float]:
-    """Resolve an axis's telemetry channel and scale factor into base definition breakpoint units."""
+def _axis_scale_factor(axis) -> float:
+    expr = getattr(axis, "scale_expr", None)
+    if not expr:
+        return 1.0
+    try:
+        val = evaluate_scale_expression(str(expr), 1.0)
+        return val if math.isfinite(val) and val != 0.0 else 1.0
+    except ValueError:
+        return 1.0
+
+
+def _infer_axis_binding(
+    axis,
+    scaling=None,
+    *,
+    axis_bindings=None,
+    catalog=None,
+) -> tuple[str | None, float]:
+    """Resolve an axis's telemetry channel and scale factor into base definition breakpoint units.
+
+    Resolution priority:
+    1. Explicit ``axis.channel_key`` (with optional ``axis.scale_expr``).
+    2. Explicit ``axis.semantics`` tag lookup in the active ``ChannelCatalog``.
+    3. ``axis.logparam`` or plugin ``AxisBindingRegistry`` rules.
+    """
     if axis is None:
         return None, 1.0
     if axis.channel_key:
-        return axis.channel_key, 1.0
+        return axis.channel_key, _axis_scale_factor(axis)
+    semantics = getattr(axis, "semantics", ()) or ()
+    if semantics and catalog is not None and hasattr(catalog, "find_by_semantic"):
+        for tag in semantics:
+            spec = catalog.find_by_semantic(tag)
+            if spec is not None:
+                return spec.key, _axis_scale_factor(axis)
     logparam = getattr(axis, "logparam", None)
     if logparam and str(logparam).strip():
-        return str(logparam).strip(), 1.0
+        return str(logparam).strip(), _axis_scale_factor(axis)
     registry = axis_bindings
     if registry is None:
         from nulz.plugins import default_plugin_host
@@ -268,6 +298,9 @@ class RomLiveTracker:
     def hit_mode(self) -> HitMode:
         return self._hit_mode
 
+    def _active_catalog(self):
+        return getattr(self._controller, "catalog", None) if self._controller is not None else None
+
     def set_session(self, session: RomSession | None) -> None:
         self._session = session
         self._states.clear()
@@ -279,6 +312,7 @@ class RomLiveTracker:
         self._bp_cache_rev = -1
         if session is None:
             return
+        cat = self._active_catalog()
         for tbl in session.definition.tables:
             if not (tbl.is_3d or tbl.is_2d):
                 continue
@@ -286,12 +320,14 @@ class RomLiveTracker:
                 tbl.x_axis,
                 session.active_axis_scaling(tbl.id, "x"),
                 axis_bindings=self._axis_bindings,
+                catalog=cat,
             )
             y_ch, y_scale = (
                 _infer_axis_binding(
                     tbl.y_axis,
                     session.active_axis_scaling(tbl.id, "y"),
                     axis_bindings=self._axis_bindings,
+                    catalog=cat,
                 )
                 if tbl.is_3d
                 else (None, 1.0)
@@ -342,17 +378,20 @@ class RomLiveTracker:
             tbl = self._session.table(table_id)
         except KeyError:
             return None, 1.0
+        cat = self._active_catalog()
         if axis == "x":
             return _infer_axis_binding(
                 tbl.x_axis,
                 self._session.active_axis_scaling(tbl.id, "x"),
                 axis_bindings=self._axis_bindings,
+                catalog=cat,
             )
         if tbl.is_3d:
             return _infer_axis_binding(
                 tbl.y_axis,
                 self._session.active_axis_scaling(tbl.id, "y"),
                 axis_bindings=self._axis_bindings,
+                catalog=cat,
             )
         return None, 1.0
 
@@ -453,6 +492,7 @@ class RomLiveTracker:
         self.detach_controller()
         self._controller = controller
         controller.add_snapshot_listener(self._on_controller_snapshot)
+        self._refresh_auto_bindings()
 
     def detach_controller(self) -> None:
         if self._controller is not None:
@@ -467,6 +507,7 @@ class RomLiveTracker:
     def _refresh_auto_bindings(self) -> None:
         if self._session is None:
             return
+        cat = self._active_catalog()
         for tbl in self._session.definition.tables:
             if not (tbl.is_3d or tbl.is_2d):
                 continue
@@ -478,6 +519,7 @@ class RomLiveTracker:
                     tbl.x_axis,
                     self._session.active_axis_scaling(tbl.id, "x"),
                     axis_bindings=self._axis_bindings,
+                    catalog=cat,
                 )
             if tbl.id in self._custom_y_bindings and cur is not None:
                 y_ch, y_scale = cur.y_channel, cur.y_scale
@@ -486,6 +528,7 @@ class RomLiveTracker:
                     tbl.y_axis,
                     self._session.active_axis_scaling(tbl.id, "y"),
                     axis_bindings=self._axis_bindings,
+                    catalog=cat,
                 )
             else:
                 y_ch, y_scale = None, 1.0

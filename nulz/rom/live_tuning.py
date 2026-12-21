@@ -1,18 +1,25 @@
 """Toolkit-free, vendor-neutral Live Tuning (real-time RAM calibration) contracts.
 
-Defines the shared status models, sync-state enum, error type, and manager
-protocol implemented by ``LiveTuningProvider`` plugins without importing PySide6
-or any vendor-specific protocol constants.
+Defines the shared resource/allocation models, sync-state enum, error type,
+and manager protocol implemented by ``LiveTuningProvider`` plugins without
+importing PySide6 or any vendor-specific protocol constants.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Protocol, runtime_checkable
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 
 from nulz.rom.defs import TableDef
 from nulz.rom.engine import RomSession
+
+
+def _freeze_mapping(raw: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    if not raw:
+        return MappingProxyType({})
+    return MappingProxyType(dict(raw))
 
 
 class LiveSyncState(str, Enum):
@@ -33,16 +40,41 @@ class LiveTuningError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class LiveSlotAllocation:
-    """One active ROM-to-RAM redirect slot tracked in the ECU pool."""
+class LiveResourceUsage:
+    """One vendor-neutral resource meter reported by a Live Tuning backend."""
 
-    slot: int
-    rom_addr: int
-    pool_off: int
-    length: int
-    flags: int
-    gen: int
+    label: str
+    used: int
+    total: int
+    unit: str = ""
+
+    @property
+    def pct(self) -> int:
+        if self.total <= 0:
+            return 0
+        return max(0, min(100, int(round((100.0 * self.used) / self.total))))
+
+    def format_short(self) -> str:
+        suffix = f" {self.unit}" if self.unit else ""
+        if self.total > 0:
+            return f"{self.label}: {self.used}/{self.total}{suffix}"
+        return f"{self.label}: {self.used}{suffix}"
+
+
+@dataclass(frozen=True)
+class LiveAllocationItem:
+    """One active live-tuned table/overlay allocation reported by a backend."""
+
+    item_id: str
     table_name: str
+    rom_addr: int
+    length: int
+    state: str = "active"
+    detail: str = ""
+    protocol_meta: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "protocol_meta", _freeze_mapping(self.protocol_meta))
 
 
 @dataclass(frozen=True)
@@ -53,15 +85,14 @@ class LiveTuningStatus:
     locked_keep_ram: bool = False
     connected: bool = False
     ram_diverged: bool = False
-    active_slots: tuple[LiveSlotAllocation, ...] = ()
-    pool_used: int = 0
-    pool_size: int = 0
+    allocations: tuple[LiveAllocationItem, ...] = ()
+    resources: tuple[LiveResourceUsage, ...] = ()
     last_error: str = ""
     fingerprint_hex: str = ""
 
     @property
-    def active_slot_count(self) -> int:
-        return len(self.active_slots)
+    def active_allocation_count(self) -> int:
+        return len(self.allocations)
 
 
 LiveTuningStateListener = Callable[[LiveTuningStatus], None]
@@ -110,7 +141,7 @@ class LiveTuningManagerProtocol(Protocol):
     def reconnect_sync(self) -> LiveTuningStatus:
         ...
 
-    def unmap_slot(self, slot: int) -> LiveTuningStatus:
+    def unmap_item(self, item_id: str) -> LiveTuningStatus:
         ...
 
     def cell_state(self, rom_addr: int) -> LiveSyncState:
@@ -125,7 +156,10 @@ class LiveTuningManagerProtocol(Protocol):
     def on_ecu_reset(self) -> None:
         ...
 
-    def on_active_map_slot_changed(self, map_slot: int | None) -> None:
+    def required_telemetry_semantics(self) -> frozenset[str]:
+        ...
+
+    def on_telemetry_context(self, values: Mapping[str, Any]) -> None:
         ...
 
     def close(self) -> None:
@@ -135,7 +169,8 @@ class LiveTuningManagerProtocol(Protocol):
 LiveTuningSession = LiveTuningManagerProtocol
 
 __all__ = [
-    "LiveSlotAllocation",
+    "LiveAllocationItem",
+    "LiveResourceUsage",
     "LiveSyncState",
     "LiveTuningError",
     "LiveTuningManagerProtocol",
