@@ -3789,6 +3789,10 @@ class DashboardMainWindow(QMainWindow):
             on_toggle_state_changed=self._store_plugin_toggle_state,
             on_reload_plugins=self._reload_plugins_live,
             safety_check=self._plugin_update_safety_check,
+            include_prereleases=(
+                getattr(self.controller.settings, "update_channel", "stable")
+                == "prerelease"
+            ),
             get_dir=self.dialog_dir,
             remember_dir=self.remember_dialog_dir,
             parent=self,

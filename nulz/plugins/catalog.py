@@ -1324,15 +1324,18 @@ def check_plugin_updates(
         seen_ids.add(pid)
         installed_version = manifest.version
         try:
+            local_sv = parse_semver(installed_version)
+            effective_include_pre = bool(include_prereleases) or bool(
+                local_sv.prerelease
+            )
             release = resolve_latest_release(
                 entry,
                 urlopen_fn=urlopen_fn,
                 timeout=timeout,
-                include_prereleases=include_prereleases,
+                include_prereleases=effective_include_pre,
                 host_api_version=host_api_version,
             )
             remote_sv = parse_semver(release.version)
-            local_sv = parse_semver(installed_version)
             is_update = remote_sv > local_sv
             if not is_update and remote_sv == local_sv and meta is not None:
                 if (
@@ -1442,6 +1445,13 @@ def update_installed_plugin(
             f"no catalog entry or GitHub repository metadata found for plugin {pid!r}"
         )
 
+    local_prerelease = False
+    if manifest is not None:
+        try:
+            local_prerelease = bool(parse_semver(manifest.version).prerelease)
+        except ValueError:
+            local_prerelease = False
+
     return install_from_catalog(
         entry,
         root,
@@ -1449,7 +1459,7 @@ def update_installed_plugin(
         urlopen_fn=urlopen_fn,
         progress_cb=progress_cb,
         timeout=timeout,
-        include_prereleases=include_prereleases,
+        include_prereleases=bool(include_prereleases) or local_prerelease,
         host_api_version=host_api_version,
     )
 
