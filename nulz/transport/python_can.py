@@ -71,30 +71,9 @@ def reset_pcan_channel(channel: str) -> None:
 
 def ensure_pyusb_libusb_backend() -> bool:
     """Wire bundled ``libusb_package`` into ``pyusb``'s ``libusb1`` backend when installed."""
-    from nulz.transport.gs_usb_helpers import ensure_pyusb_libusb_backend as _ensure
+    from nulz.transport.gs_usb import ensure_pyusb_libusb_backend as _ensure
 
     return _ensure()
-
-
-def patch_gs_usb_macos_start() -> bool:
-    """Avoid ``libusb_reset_device()`` in ``gs_usb.GsUsb.start()`` on macOS."""
-    from nulz.transport.gs_usb_helpers import patch_gs_usb_macos_start as _patch
-
-    return _patch()
-
-
-def patch_gs_usb_recv_timeout() -> bool:
-    """Prevent sub-millisecond timeouts from rounding to 0 (infinite block) in ``GsUsbBus``."""
-    from nulz.transport.gs_usb_helpers import patch_gs_usb_recv_timeout as _patch
-
-    return _patch()
-
-
-def patch_gs_usb_batch_rx() -> bool:
-    """Enable adaptive Bulk IN frame coalescing when advertised by ``gs_usb`` firmware."""
-    from nulz.transport.gs_usb_helpers import patch_gs_usb_batch_rx as _patch
-
-    return _patch()
 
 
 _HARDWARE_LISTEN_ONLY_INTERFACES: frozenset[str] = frozenset(
@@ -130,10 +109,11 @@ def resolve_channel_display_name(interface: str, channel: str) -> str:
         return ch
     try:
         ensure_pyusb_libusb_backend()
-        from nulz.transport.gs_usb_helpers import find_gs_usb_devices
+        from nulz.transport.gs_usb import find_gs_usb_devices, read_usb_product_safe
         import usb.util
 
         for idx, dev in enumerate(find_gs_usb_devices()):
+            hung = False
             try:
                 bus_val = getattr(dev, "bus", None)
                 addr_val = getattr(dev, "address", None)
@@ -144,27 +124,15 @@ def resolve_channel_display_name(interface: str, channel: str) -> str:
                 )
                 if dev_ch != ch and str(idx) != ch:
                     continue
-                prod = ""
-                prev_timeout = getattr(dev, "default_timeout", None)
-                try:
-                    if prev_timeout is not None:
-                        dev.default_timeout = min(int(prev_timeout), 200)
-                    prod = str(getattr(dev, "product", "") or "").strip()
-                except Exception:
-                    prod = ""
-                finally:
-                    if prev_timeout is not None:
-                        try:
-                            dev.default_timeout = prev_timeout
-                        except Exception:
-                            pass
+                prod, hung = read_usb_product_safe(dev, timeout_ms=200)
                 if prod:
                     return format_gs_usb_label(prod, ch)
             finally:
-                try:
-                    usb.util.dispose_resources(dev)
-                except Exception:
-                    pass
+                if not hung:
+                    try:
+                        usb.util.dispose_resources(dev)
+                    except Exception:
+                        pass
     except Exception:
         pass
     return ch
@@ -261,20 +229,35 @@ class PythonCanConnection(TransportConnection):
     def open(self) -> None:
         if self._open:
             return
-        can_mod = self._import_can()
         iface = (self.config.interface or "pcan").strip().lower()
         if not self.config.channel.strip():
             raise TransportError(f"{iface} channel is empty")
+        if iface == "gs_usb" and self._can_module is None:
+            try:
+                from nulz.transport.gs_usb import NativeGsUsbBus
+
+                bus_opt = self.config.option("bus")
+                addr_opt = self.config.option("address")
+                self._bus = NativeGsUsbBus(
+                    channel=self.config.channel.strip(),
+                    bitrate=int(self.config.bitrate),
+                    bus=int(bus_opt) if bus_opt is not None else None,
+                    address=int(addr_opt) if addr_opt is not None else None,
+                    receive_own_messages=False,
+                )
+                self._open = True
+                return
+            except TransportError:
+                raise
+            except Exception as exc:
+                raise TransportError(f"gs_usb initialization failed: {exc}") from exc
+
+        can_mod = self._import_can()
         did_pcan_reset = False
         try:
             if iface == "pcan" and self.config.reset_channel:
                 self._reset_pcan_fn(self.config.channel)
                 did_pcan_reset = True
-            elif iface == "gs_usb":
-                ensure_pyusb_libusb_backend()
-                patch_gs_usb_macos_start()
-                patch_gs_usb_batch_rx()
-                patch_gs_usb_recv_timeout()
             kwargs = _build_python_can_kwargs(self.config, can_mod)
             self._bus = can_mod.Bus(**kwargs)
             self._open = True
@@ -297,15 +280,6 @@ class PythonCanConnection(TransportConnection):
                 bus.shutdown()
             except Exception as exc:
                 errors.append(f"shutdown failed: {exc}")
-            if (self.config.interface or "").strip().lower() == "gs_usb":
-                gs_dev = getattr(getattr(bus, "gs_usb", None), "gs_usb", None)
-                if gs_dev is not None:
-                    try:
-                        import usb.util
-
-                        usb.util.dispose_resources(gs_dev)
-                    except Exception:
-                        pass
         iface = (self.config.interface or "pcan").strip().lower()
         if was_open and iface == "pcan" and self.config.reset_channel:
             try:
@@ -381,6 +355,16 @@ class PythonCanConnection(TransportConnection):
             raise TransportError("CAN bus is not open")
         if self.config.listen_only:
             raise TransportError("cannot transmit in listen-only mode")
+        send_raw = getattr(bus, "send_frame", None)
+        if callable(send_raw):
+            send_raw(
+                int(can_id),
+                bytes(data),
+                is_extended_id=bool(is_extended_id),
+                is_remote_frame=bool(is_remote_frame),
+                timeout_s=timeout_s,
+            )
+            return
         can_mod = self._import_can()
         msg = can_mod.Message(
             arbitration_id=int(can_id),
@@ -492,13 +476,18 @@ class PythonCanTransport(TransportProvider):
 
         if can_mod is not None and hasattr(can_mod, "detect_available_configs"):
             # Probe safe local backends; skip slow or crash-prone vendor DLLs when absent.
+            # Real gs_usb adapters are discovered natively via pyusb below (skip gs_usb in
+            # python-can's scanner unless a mock can_module is injected for unit tests).
+            raw_probe_ifaces = (
+                ("pcan", "socketcan", "gs_usb", "kvaser", "vector")
+                if self._can_module is not None
+                else ("pcan", "socketcan", "kvaser", "vector")
+            )
             probe_ifaces = [
-                iface for iface in ("pcan", "socketcan", "gs_usb", "kvaser", "vector")
+                iface for iface in raw_probe_ifaces
                 if not (iface == "socketcan" and sys.platform != "linux")
             ]
             for iface in probe_ifaces:
-                if iface == "gs_usb" and self._can_module is None:
-                    ensure_pyusb_libusb_backend()
                 try:
                     cfgs = can_mod.detect_available_configs(interfaces=[iface])
                 except Exception:
@@ -522,32 +511,21 @@ class PythonCanTransport(TransportProvider):
                     if ch:
                         _add(iface, ch, f"{iface}: {label_suffix}", details=dict(cfg))
 
-        # Direct pyusb/libusb_package discovery for gs_usb / candleLight adapters
-        # (python-can 4.6's detect_available_configs does not always enumerate gs_usb).
+        # Native pyusb/libusb_package discovery for gs_usb / candleLight adapters.
         # Skip when a mock can_module is injected so unit tests never touch host USB.
         if self._can_module is None and not any(d.interface == "gs_usb" for d in found):
             try:
-                from nulz.transport.gs_usb_helpers import find_gs_usb_devices
+                from nulz.transport.gs_usb import find_gs_usb_devices, read_usb_product_safe
                 import usb.util
 
                 for idx, dev in enumerate(find_gs_usb_devices()):
+                    hung = False
                     try:
                         bus_val = getattr(dev, "bus", None)
                         addr_val = getattr(dev, "address", None)
-                        prod = ""
-                        prev_timeout = getattr(dev, "default_timeout", None)
-                        try:
-                            if prev_timeout is not None:
-                                dev.default_timeout = min(int(prev_timeout), 200)
-                            prod = str(getattr(dev, "product", "") or "").strip()
-                        except Exception:
-                            prod = ""
-                        finally:
-                            if prev_timeout is not None:
-                                try:
-                                    dev.default_timeout = prev_timeout
-                                except Exception:
-                                    pass
+                        prod, hung = read_usb_product_safe(dev, timeout_ms=200)
+                        if hung:
+                            continue
                         ch = (
                             f"{int(bus_val)}:{int(addr_val)}"
                             if bus_val is not None and addr_val is not None
@@ -567,10 +545,11 @@ class PythonCanTransport(TransportProvider):
                             },
                         )
                     finally:
-                        try:
-                            usb.util.dispose_resources(dev)
-                        except Exception:
-                            pass
+                        if not hung:
+                            try:
+                                usb.util.dispose_resources(dev)
+                            except Exception:
+                                pass
             except Exception:
                 pass
 

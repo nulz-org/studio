@@ -90,6 +90,11 @@ from nulz.transport.j2534 import (
     find_j2534_bridge_x86,
     read_pe_bitness,
 )
+from nulz.transport.gs_usb import (
+    GsUsbCapability,
+    GsUsbFrame,
+    NativeGsUsbBus,
+)
 from nulz.transport.python_can import (
     SUPPORTED_PYTHON_CAN_INTERFACES,
     PythonCanConnection,
@@ -135,6 +140,8 @@ __all__ = [
     "ExternalSensorParser",
     "ExternalSensorSample",
     "ExternalSensorTransport",
+    "GsUsbCapability",
+    "GsUsbFrame",
     "ISOTP_FS_CTS",
     "ISOTP_FS_OVERFLOW",
     "ISOTP_FS_WAIT",
@@ -174,6 +181,7 @@ __all__ = [
     "J2534_START_OF_MESSAGE",
     "J2534_STATUS_NOERROR",
     "J2534_TX_INDICATION",
+    "NativeGsUsbBus",
     "NmeaGpsParser",
     "PASSTHRU_MSG",
     "PythonCanConnection",

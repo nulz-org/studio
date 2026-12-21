@@ -1704,14 +1704,14 @@ class ExternalSensorsAndTimelineMergeTests(unittest.TestCase):
         # 1. Injected can_module must NOT touch host pyusb discovery or patch global libusb1.
         with (
             mock.patch("nulz.transport.python_can.ensure_pyusb_libusb_backend") as mock_ensure,
-            mock.patch("nulz.transport.gs_usb_helpers.find_gs_usb_devices") as mock_find,
+            mock.patch("nulz.transport.gs_usb.find_gs_usb_devices") as mock_find,
         ):
             prov = PythonCanTransport(can_module=_FakeCanModule)
             prov.discover()
         mock_ensure.assert_not_called()
         mock_find.assert_not_called()
 
-        # 2. Live fallback discovery (can_module=None) bounds dev.default_timeout and disposes handles.
+        # 2. Live native discovery (can_module=None) bounds dev.default_timeout and disposes handles.
         class _FakeUsbDev:
             def __init__(self) -> None:
                 self.bus = 128
@@ -1737,7 +1737,7 @@ class ExternalSensorsAndTimelineMergeTests(unittest.TestCase):
         with (
             mock.patch.dict("sys.modules", {"can": _FakeEmptyCan, "usb": fake_usb_mod, "usb.util": fake_usb_util}),
             mock.patch("nulz.transport.python_can.ensure_pyusb_libusb_backend", return_value=True),
-            mock.patch("nulz.transport.gs_usb_helpers.find_gs_usb_devices", return_value=[fake_dev]),
+            mock.patch("nulz.transport.gs_usb.find_gs_usb_devices", return_value=[fake_dev]),
         ):
             found = PythonCanTransport().discover()
         gs_devs = [d for d in found if d.interface == "gs_usb"]
@@ -1769,119 +1769,151 @@ class ExternalSensorsAndTimelineMergeTests(unittest.TestCase):
             self.assertEqual(resp, b"\x7E\x00")
             self.assertTrue(all(t > 0.0 for t in recv_timeouts), f"unexpected 0.0s recv: {recv_timeouts}")
 
-    def test_gs_usb_batch_rx_patch_unpacks_multiframe_and_preserves_stock(self) -> None:
+    def test_native_gs_usb_batch_rx_stock_fallback_ep1_recovery_and_hung_ep0(self) -> None:
         import struct
-        import types
-        from nulz.transport.gs_usb_helpers import (
+        from nulz.transport.gs_usb import (
+            CAN_EFF_FLAG,
             GS_CAN_FEATURE_BATCH_RX,
+            GS_CAN_MODE_HW_TIMESTAMP,
+            GS_CAN_MODE_RESET,
+            GS_CAN_MODE_START,
             GS_USB_BATCH_RX_READ_SIZE,
-            patch_gs_usb_batch_rx,
+            GS_USB_BREQ_BITTIMING,
+            GS_USB_BREQ_BT_CONST,
+            GS_USB_BREQ_HOST_FORMAT,
+            GS_USB_BREQ_MODE,
+            GS_USB_NONE_ECHO_ID,
+            NativeGsUsbBus,
         )
 
-        class _FakeUsbError(Exception):
-            pass
-
-        class _FakeFrame:
-            def __init__(self) -> None:
-                self.can_id = 0
-                self.data = b""
-                self.timestamp = 0
-
-            def __sizeof__(self, hw_ts: bool = False) -> int:
-                return 24 if hw_ts else 20
-
-            @staticmethod
-            def unpack_into(frame, data: bytes, hw_ts: bool) -> None:
-                echo, cid, dlc = struct.unpack_from("<IIB", data, 0)
-                frame.echo_id = echo
-                frame.can_id = cid
-                frame.data = data[12 : 12 + dlc]
-                frame.timestamp = struct.unpack_from("<I", data, 20)[0] if hw_ts else 0
+        class _FakeUsbTimeout(Exception):
+            errno = 60
 
         class _FakeUsbDev:
-            def __init__(self, payloads: list[bytes]) -> None:
-                self.payloads = list(payloads)
+            def __init__(self, feature: int, reads: list[bytes | Exception], *, bus: int = 128, address: int = 1) -> None:
+                self.bus = bus
+                self.address = address
+                self.feature = feature
+                self.reads = list(reads)
+                self.ctrl_log: list[tuple[int, int, bytes]] = []
                 self.read_sizes: list[int] = []
+                self.writes: list[bytes] = []
+                self.alt_resets: list[tuple[int, int]] = []
+                self.reset_called = False
 
-            def ctrl_transfer(self, _bm: int, _breq: int, _wv: int, _wi: int, data: bytes) -> int:
+            def reset(self) -> None:
+                self.reset_called = True
+
+            def ctrl_transfer(self, bm: int, breq: int, wval: int, _widx: int, data_or_len, timeout=None):
+                if bm == 0xC1 and breq == GS_USB_BREQ_BT_CONST:
+                    return struct.pack("<10I", self.feature, 48_000_000, 1, 16, 1, 8, 4, 1, 1024, 1)
+                self.ctrl_log.append((breq, wval, bytes(data_or_len)))
+                return len(data_or_len)
+
+            def read(self, _ep: int, size: int, timeout: int | None = None) -> bytes:
+                self.read_sizes.append(size)
+                if not self.reads:
+                    raise _FakeUsbTimeout("Operation timed out")
+                item = self.reads.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+            def write(self, _ep: int, data: bytes, timeout: int | None = None) -> int:
+                self.writes.append(bytes(data))
                 return len(data)
 
-            def read(self, _ep: int, size: int, _timeout: int) -> bytes:
-                self.read_sizes.append(size)
-                if not self.payloads:
-                    raise _FakeUsbError("timeout")
-                return self.payloads.pop(0)
+            def set_interface_altsetting(self, intf: int, alt: int) -> None:
+                self.alt_resets.append((intf, alt))
 
-        class _FakeGsUsb:
-            def __init__(self, dev: _FakeUsbDev, cap_feat: int) -> None:
-                self.gs_usb = dev
-                self.device_capability = types.SimpleNamespace(feature=cap_feat)
-                self.device_flags = 0
+        def _pack(cid: int, payload: bytes, ts_us: int, echo_id: int = GS_USB_NONE_ECHO_ID) -> bytes:
+            return struct.pack("<IIBBBB8sI", echo_id, cid, len(payload), 0, 0, 0, payload.ljust(8, b"\x00"), ts_us)
 
-            def start(self, flags: int = 0x10) -> None:
-                self.device_flags = flags & 0x1F & self.device_capability.feature
-
-            def stop(self) -> None:
-                pass
-
-            def read(self, frame, timeout_ms: int) -> bool:
-                hw_ts = bool(self.device_flags & 0x10)
-                try:
-                    data = self.gs_usb.read(0x81, frame.__sizeof__(hw_ts), timeout_ms)
-                except _FakeUsbError:
-                    return False
-                _FakeFrame.unpack_into(frame, data, hw_ts)
-                return True
-
-        def _pack(cid: int, payload: bytes, ts: int) -> bytes:
-            return struct.pack("<IIBBBB8sI", 0xFFFFFFFF, cid, len(payload), 0, 0, 0, payload.ljust(8, b"\x00"), ts)
-
-        batch_pkt = _pack(0x6FE, b"\x11\x22", 10) + _pack(0x160, b"\x33\x44", 20)
-        fake_usb_core = types.SimpleNamespace(USBError=_FakeUsbError)
-        fake_usb = types.SimpleNamespace(core=fake_usb_core)
-        fake_gs_mod = types.SimpleNamespace(
-            GS_CAN_MODE_HW_TIMESTAMP=0x10,
-            GS_CAN_MODE_NORMAL=0,
-            GS_CAN_MODE_START=1,
-            GsUsb=_FakeGsUsb,
+        # 1. Batch-capable firmware: requests BATCH_RX, skips TX echo, unpacks multi-frame URB, recovers EP1 IN on timeout.
+        batch_pkt = (
+            _pack(0x6FF, b"\xAA", 5, echo_id=0)
+            + _pack(0x6FE, b"\x11\x22", 10)
+            + _pack(0x12345678 | CAN_EFF_FLAG, b"\x33\x44\x55", 20)
         )
-        fake_frame_mod = types.SimpleNamespace(GsUsbFrame=_FakeFrame)
-        fake_struct_mod = types.SimpleNamespace(
-            DeviceMode=lambda mode, flags: types.SimpleNamespace(pack=lambda: struct.pack("<II", mode, flags))
+        dev_b = _FakeUsbDev(GS_CAN_MODE_HW_TIMESTAMP | GS_CAN_FEATURE_BATCH_RX, [batch_pkt, _FakeUsbTimeout("timeout")])
+        released: list[str] = []
+        bus_b = NativeGsUsbBus(
+            bitrate=500_000,
+            device=dev_b,
+            release_fn=lambda: released.append("b"),
+            macos_ep1_recover=True,
         )
+        self.assertFalse(dev_b.reset_called)
+        self.assertIs(bus_b.usb_dev, dev_b)
+        self.assertTrue(bus_b.batch_rx_enabled)
+        self.assertEqual(bus_b.device_flags, GS_CAN_MODE_HW_TIMESTAMP | GS_CAN_FEATURE_BATCH_RX)
+        self.assertEqual([c[0] for c in dev_b.ctrl_log], [GS_USB_BREQ_HOST_FORMAT, GS_USB_BREQ_MODE, GS_USB_BREQ_BITTIMING, GS_USB_BREQ_MODE])
+        self.assertEqual(struct.unpack("<II", dev_b.ctrl_log[1][2]), (GS_CAN_MODE_RESET, 0))
+        self.assertEqual(struct.unpack("<II", dev_b.ctrl_log[3][2]), (GS_CAN_MODE_START, GS_CAN_MODE_HW_TIMESTAMP | GS_CAN_FEATURE_BATCH_RX))
 
-        with mock.patch.dict(
-            "sys.modules",
-            {
-                "usb": fake_usb,
-                "usb.core": fake_usb_core,
-                "gs_usb": types.SimpleNamespace(),
-                "gs_usb.gs_usb": fake_gs_mod,
-                "gs_usb.gs_usb_frame": fake_frame_mod,
-                "gs_usb.gs_usb_structures": fake_struct_mod,
-            },
-        ):
-            self.assertTrue(patch_gs_usb_batch_rx())
-            self.assertTrue(patch_gs_usb_batch_rx())
+        f1 = bus_b.recv(timeout=0.05)
+        self.assertIsNotNone(f1)
+        assert f1 is not None
+        self.assertEqual((f1.arbitration_id, f1.data, f1.is_extended_id, f1.is_rx), (0x6FE, b"\x11\x22", False, True))
+        # timeout=0.0 drains queued frame from batch without issuing a 0ms USB read.
+        f2 = bus_b.recv(timeout=0.0)
+        self.assertIsNotNone(f2)
+        assert f2 is not None
+        self.assertEqual((f2.arbitration_id, f2.data, f2.is_extended_id), (0x12345678, b"\x33\x44\x55", True))
+        self.assertIsNone(bus_b.recv(timeout=0.0))
+        self.assertEqual(dev_b.read_sizes, [GS_USB_BATCH_RX_READ_SIZE])
 
-            dev_b = _FakeUsbDev([batch_pkt])
-            gs_b = _FakeGsUsb(dev_b, 0x10 | GS_CAN_FEATURE_BATCH_RX)
-            gs_b.start(0x10)
-            self.assertEqual(gs_b.device_flags, 0x10 | GS_CAN_FEATURE_BATCH_RX)
-            f1, f2 = _FakeFrame(), _FakeFrame()
-            self.assertTrue(gs_b.read(f1, 50))
-            self.assertTrue(gs_b.read(f2, 50))
-            self.assertEqual((f1.can_id, f1.data, f2.can_id, f2.data), (0x6FE, b"\x11\x22", 0x160, b"\x33\x44"))
-            self.assertEqual(dev_b.read_sizes, [GS_USB_BATCH_RX_READ_SIZE])
+        # Startup sync + idle timeout each trigger SET_INTERFACE(0, 0) on macOS.
+        self.assertIsNone(bus_b.recv(timeout=0.05))
+        self.assertEqual(dev_b.alt_resets, [(0, 0), (0, 0)])
 
-            dev_s = _FakeUsbDev([_pack(0x180, b"\x55", 30)])
-            gs_s = _FakeGsUsb(dev_s, 0x10)
-            gs_s.start(0x10)
-            self.assertEqual(gs_s.device_flags & GS_CAN_FEATURE_BATCH_RX, 0)
-            fs = _FakeFrame()
-            self.assertTrue(gs_s.read(fs, 50))
-            self.assertEqual(fs.can_id, 0x180)
-            self.assertEqual(dev_s.read_sizes, [24])
+        bus_b.send_frame(0x6FF, b"\x01\x02\x03")
+        self.assertEqual(len(dev_b.writes), 1)
+        self.assertEqual(len(dev_b.writes[0]), 24)
+
+        bus_b.shutdown()
+        bus_b.shutdown()  # idempotent
+        self.assertEqual(released, ["b"])
+        self.assertEqual(struct.unpack("<II", dev_b.ctrl_log[-1][2]), (GS_CAN_MODE_RESET, 0))
+
+        # 2. Stock firmware without BATCH_RX: stays on single-frame 24B Bulk IN reads.
+        dev_s = _FakeUsbDev(GS_CAN_MODE_HW_TIMESTAMP, [_pack(0x180, b"\x55", 30)])
+        bus_s = NativeGsUsbBus(bitrate=500_000, device=dev_s, macos_ep1_recover=False)
+        self.assertFalse(bus_s.batch_rx_enabled)
+        fs = bus_s.recv(timeout=0.05)
+        self.assertIsNotNone(fs)
+        assert fs is not None
+        self.assertEqual((fs.arbitration_id, fs.data), (0x180, b"\x55"))
+        self.assertEqual(dev_s.read_sizes, [24])
+        bus_s.shutdown()
+
+        # 3. Hung EP0 ghost handle is skipped without calling release(), falling through to live adapter.
+        release_calls: list[int] = []
+        hung_release_gate = threading.Event()
+
+        class _HungUsbDev:
+            bus = 128
+            address = 2
+
+            def ctrl_transfer(self, *_a, **_kw):
+                hung_release_gate.wait(timeout=2.0)
+                return b""
+
+        live_dev = _FakeUsbDev(GS_CAN_MODE_HW_TIMESTAMP | GS_CAN_FEATURE_BATCH_RX, [], bus=128, address=1)
+        try:
+            bus_live = NativeGsUsbBus(
+                channel="0",
+                bitrate=500_000,
+                find_fn=lambda **_kw: [_HungUsbDev(), live_dev],
+                claim_fn=lambda d: (lambda addr=d.address: release_calls.append(addr)),
+                ep0_hard_timeout_s=0.1,
+                macos_ep1_recover=False,
+            )
+            self.assertIs(bus_live.usb_dev, live_dev)
+            bus_live.shutdown()
+            self.assertEqual(release_calls, [1])  # ghost handle (addr=2) was NOT released while blocked
+        finally:
+            hung_release_gate.set()
 
     def test_isotp_invalid_sf_ff_preserves_active_rx_and_ncr_timeout_type(self) -> None:
         rx = IsoTpReceiver(require_exact_dlc=False, n_cr_timeout=0.5)
