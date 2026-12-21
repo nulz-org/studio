@@ -90,6 +90,13 @@ def patch_gs_usb_recv_timeout() -> bool:
     return _patch()
 
 
+def patch_gs_usb_batch_rx() -> bool:
+    """Enable adaptive Bulk IN frame coalescing when advertised by ``gs_usb`` firmware."""
+    from nulz.transport.gs_usb_helpers import patch_gs_usb_batch_rx as _patch
+
+    return _patch()
+
+
 _HARDWARE_LISTEN_ONLY_INTERFACES: frozenset[str] = frozenset(
     {"pcan", "kvaser", "slcan", "vector", "virtual"}
 )
@@ -266,6 +273,7 @@ class PythonCanConnection(TransportConnection):
             elif iface == "gs_usb":
                 ensure_pyusb_libusb_backend()
                 patch_gs_usb_macos_start()
+                patch_gs_usb_batch_rx()
                 patch_gs_usb_recv_timeout()
             kwargs = _build_python_can_kwargs(self.config, can_mod)
             self._bus = can_mod.Bus(**kwargs)
