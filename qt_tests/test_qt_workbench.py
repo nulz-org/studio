@@ -806,7 +806,8 @@ class QtWorkbenchShellTest(unittest.TestCase):
                 self.assertEqual(len(action_btns), 1)
                 self.assertEqual(action_btns[0].text(), "Update")
 
-                # Stacking transient toasts on top of the persistent toast must never overlap.
+                # Stacking transient toasts on top of the persistent toast must never overlap,
+                # and every toast (including transient ones) exposes a working close button.
                 win.toasts.push("Saved session", duration_ms=10_000)
                 win.toasts.push("Marker added", duration_ms=10_000)
                 self.app.processEvents()
@@ -814,10 +815,24 @@ class QtWorkbenchShellTest(unittest.TestCase):
                     f for f in win.toasts.findChildren(QFrame, "ToastItem") if f.isVisible()
                 ]
                 self.assertEqual(len(toast_frames), 3)
+                for frame in toast_frames:
+                    self.assertIsNotNone(frame.findChild(QToolButton, "ToastCloseBtn"))
                 ys = sorted((f.geometry().top(), f.geometry().bottom()) for f in toast_frames)
                 self.assertLess(ys[0][1], ys[1][0])
                 self.assertLess(ys[1][1], ys[2][0])
                 self.assertGreaterEqual(win.toasts.height(), ys[-1][1] + 1)
+
+                transient_frame = next(
+                    f for f in toast_frames if f.property("toast_key") != UPDATE_TOAST_KEY
+                )
+                transient_close = transient_frame.findChild(QToolButton, "ToastCloseBtn")
+                assert transient_close is not None
+                transient_close.click()
+                self.app.processEvents()
+                visible_after = [
+                    f for f in win.toasts.findChildren(QFrame, "ToastItem") if f.isVisible()
+                ]
+                self.assertEqual(len(visible_after), 2)
 
                 # Clicking Update while a modal widget is active keeps the persistent toast intact.
                 blocker_modal = QDialog(win)

@@ -431,7 +431,6 @@ class ToastStack(QWidget):
         self,
         message: str,
         *,
-        persistent: bool,
         toast_key: str | None,
     ) -> tuple[QFrame, QHBoxLayout, QLabel]:
         frame = QFrame(self)
@@ -440,7 +439,7 @@ class ToastStack(QWidget):
             frame.setProperty("toast_key", toast_key)
         frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         box = QHBoxLayout(frame)
-        box.setContentsMargins(10, 5, 8 if persistent else 10, 5)
+        box.setContentsMargins(10, 5, 8, 5)
         box.setSpacing(8)
         lbl = QLabel(message, frame)
         lbl.setTextFormat(Qt.TextFormat.PlainText)
@@ -540,11 +539,10 @@ class ToastStack(QWidget):
 
         frame, box, lbl = self._build_toast_frame(
             message,
-            persistent=persistent,
             toast_key=active_key,
         )
         has_action = action_label is not None and action_label != "" and on_action is not None
-        interactive = has_action or bool(persistent)
+        interactive = True
         entry_box: list[tuple[QFrame, QLabel, QPushButton | None, QToolButton | None]] = []
         remove_fn = self._make_toast_remover(
             frame,
@@ -554,9 +552,8 @@ class ToastStack(QWidget):
         )
         if active_key is not None:
             self._keyed_removers[active_key] = remove_fn
-        if interactive:
-            self._interactive_count += 1
-            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, on=False)
+        self._interactive_count += 1
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, on=False)
 
         action_btn: QPushButton | None = None
         if action_label is not None and action_label != "" and on_action is not None:
@@ -568,7 +565,7 @@ class ToastStack(QWidget):
                 remove_fn,
                 dismiss_on_action=dismiss_on_action,
             )
-        close_btn = self._add_toast_close_btn(frame, box, remove_fn) if persistent else None
+        close_btn = self._add_toast_close_btn(frame, box, remove_fn)
 
         entry = (frame, lbl, action_btn, close_btn)
         entry_box.append(entry)

@@ -469,6 +469,8 @@ class SettingsDialog(QDialog):
         pid = self._selected_provider_id()
         pref = preferred_interface.strip().lower()
         prev_id = pref or self._selected_interface_id()
+        if pid == "sm2" and prev_id == "iso15765":
+            prev_id = "can"
         with QSignalBlocker(self.interface_combo):
             self.interface_combo.setEditable(pid == "python-can")
             self.interface_combo.clear()
@@ -477,6 +479,9 @@ class SettingsDialog(QDialog):
                 ifaces = prov.supported_interfaces() or prov.live_can_interfaces()
             except KeyError:
                 ifaces = ("pcan",)
+            if pid == "sm2":
+                # SM2 flashers select hardware ISO 15765 automatically; keep Settings on bus mode.
+                ifaces = tuple(i for i in ifaces if i != "iso15765")
             for name in ifaces:
                 self.interface_combo.addItem(format_interface_label(pid, name), name)
             matched_idx = self.interface_combo.findData(prev_id) if prev_id else -1

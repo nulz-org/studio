@@ -30,6 +30,9 @@ def workspace_content_snapshot(workspace: Workspace) -> dict[str, object]:
     return doc
 
 
+_CONN_ERROR_TOAST_KEY = "connection_error"
+
+
 class _ShellSessionsMixin:
     """Session baseline/preset persistence and live transport, recording, and replay actions."""
 
@@ -280,6 +283,28 @@ class _ShellSessionsMixin:
             return Path(raw).expanduser()
         return dashboard_settings.default_logs_dir(PRODUCT_NAME)
 
+    def _open_connection_settings_from_toast(self: DashboardMainWindow) -> None:
+        self.open_settings_dialog(section="connection")
+
+    def _dismiss_connection_error_toast(self: DashboardMainWindow) -> None:
+        dismiss_fn = getattr(self.toasts, "dismiss", None)
+        if callable(dismiss_fn):
+            dismiss_fn(_CONN_ERROR_TOAST_KEY)
+
+    def _show_connection_error_toast(self: DashboardMainWindow, detail: str) -> None:
+        msg = (detail or "").strip() or "Unable to start live CAN connection"
+        if not msg.lower().startswith("connection failed"):
+            msg = f"Connection failed: {msg}"
+        self.toasts.push(
+            msg,
+            persistent=True,
+            toast_key=_CONN_ERROR_TOAST_KEY,
+            action_label="Settings...",
+            on_action=self._open_connection_settings_from_toast,
+            dismiss_on_action=True,
+        )
+        self.play_cue("error")
+
     def _effective_live_interface(self: DashboardMainWindow) -> str:
         pid = (self._transport_provider or "").strip().lower()
         iface = (self._transport_interface or "").strip().lower()
@@ -290,6 +315,7 @@ class _ShellSessionsMixin:
         return self._transport_interface
 
     def _start_live_transport(self: DashboardMainWindow) -> bool:
+        self._dismiss_connection_error_toast()
         ok = self.controller.start_pcan(
             self._channel,
             listen_only=not self._ack,
@@ -299,9 +325,7 @@ class _ShellSessionsMixin:
             transport_options=dict(self._transport_options),
         )
         if not ok:
-            detail = self.controller.source_detail or "Unable to start live CAN connection"
-            self.toasts.push(f"Connection failed: {detail}")
-            self.play_cue("error")
+            self._show_connection_error_toast(self.controller.source_detail)
         return ok
 
     def toggle_connect(self: DashboardMainWindow) -> None:
