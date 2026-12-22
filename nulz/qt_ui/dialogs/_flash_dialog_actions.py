@@ -304,6 +304,7 @@ def open_flash_settings_dialog(dlg: FlashDialog) -> None:
         provider_id=dlg._transport_provider or "python-can",  # noqa: SLF001
         interface=dlg._transport_interface or "pcan",  # noqa: SLF001
         bitrate=dlg._bitrate,  # noqa: SLF001
+        transport_options=dict(dlg._transport_options),  # noqa: SLF001
         transport_registry=dlg._transport_registry,  # noqa: SLF001
         initial_section="connection",
         parent=dlg,
@@ -316,6 +317,7 @@ def open_flash_settings_dialog(dlg: FlashDialog) -> None:
             channel=res.channel,
             bitrate=res.bitrate,
             channel_label=res.channel_label,
+            transport_options=res.transport_options,
         )
 
 

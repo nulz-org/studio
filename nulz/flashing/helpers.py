@@ -181,7 +181,9 @@ def _probe_live_vbat(
         if obj is None:
             continue
         cfg = getattr(obj, "config", None)
-        if getattr(cfg, "provider_id", "") == "j2534":
+        if getattr(obj, "supports_non_intrusive_vbatt", False) or getattr(
+            cfg, "provider_id", ""
+        ) in {"j2534", "sm2"}:
             fn = getattr(obj, "read_battery_voltage", None)
             if callable(fn):
                 now = time.monotonic()

@@ -128,6 +128,7 @@ class FlashDialog(FlashDialogFields, QDialog):
         default_channel_label: str = "",
         default_interface: str = "",
         default_bitrate: int = 500_000,
+        default_transport_options: Mapping[str, object] | None = None,
         default_reset_channel: bool = False,
         active_rom_bytes: bytes | None = None,
         active_rom_original_bytes: bytes | None = None,
@@ -157,6 +158,7 @@ class FlashDialog(FlashDialogFields, QDialog):
         self._channel: str = default_channel.strip()
         self._transport_interface: str = default_interface.strip()
         self._bitrate: int = int(default_bitrate) if default_bitrate else 500_000
+        self._transport_options: dict[str, object] = dict(default_transport_options or {})
         self._reset_channel: bool = bool(default_reset_channel)
         self._channel_label: str = default_channel_label.strip() if self._channel else ""
         self._rom_definition_resolver = rom_definition_resolver
@@ -223,7 +225,7 @@ class FlashDialog(FlashDialogFields, QDialog):
         self._checksum_verifier = verifier
         self._run_local_image_audit()
 
-    def sync_connection_settings(
+    def sync_connection_settings(  # noqa: PLR0913
         self,
         *,
         provider_id: str,
@@ -231,6 +233,7 @@ class FlashDialog(FlashDialogFields, QDialog):
         channel: str,
         bitrate: int | None = None,
         channel_label: str = "",
+        transport_options: Mapping[str, object] | None = None,
     ) -> None:
         """Apply updated adapter settings from the unified Settings -> Connection dialog."""
         self._transport_provider = provider_id.strip()
@@ -239,6 +242,8 @@ class FlashDialog(FlashDialogFields, QDialog):
         if bitrate is not None and int(bitrate) > 0:
             self._bitrate = int(bitrate)
         self._channel_label = channel_label.strip() if self._channel else ""
+        if transport_options is not None:
+            self._transport_options = dict(transport_options)
         self._refresh_bus_conflict_banner()
         self._refresh_connection_summary()
         self._run_local_image_audit()

@@ -25,7 +25,7 @@ from nulz.transport.isotp import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Generator, Sequence
 
 
 NRC_RESPONSE_PENDING = 0x78
@@ -260,6 +260,7 @@ class IsoTpRequestClient:
         self._sleep = sleep
         self._lock = threading.RLock()
         self._hw_fc_installed: set[tuple[int, int, bool]] = set()
+        self._hw_rx_dirty: bool = True
         if use_hardware_isotp is None:
             proto = (getattr(connection.config, "protocol", "") or "").strip().lower()
             iface = (getattr(connection.config, "interface", "") or "").strip().lower()
@@ -305,6 +306,30 @@ class IsoTpRequestClient:
         """Clear cached hardware ISO-TP filter state (e.g. when a connection closes)."""
         with self._lock:
             self._hw_fc_installed.clear()
+            self._hw_rx_dirty = True
+
+    @property
+    def hardware_isotp_max_pdu_size(self) -> int | None:
+        """Return the transport's hardware ISO-TP max PDU size when active."""
+        if not self.use_hardware_isotp:
+            return None
+        val = getattr(self.connection, "hardware_isotp_max_pdu_size", None)
+        return val if isinstance(val, int) and val >= 8 else None
+
+    @contextlib.contextmanager
+    def bulk_read_session(self) -> Generator[None]:
+        """Enter the transport's optional NRC-0x78-free bulk ISO-TP read mode."""
+        if not self.use_hardware_isotp:
+            yield
+            return
+        session_fn = getattr(self.connection, "bulk_isotp_read_session", None)
+        ctx = session_fn() if callable(session_fn) else contextlib.nullcontext()
+        try:
+            with ctx:
+                yield
+        finally:
+            with self._lock:
+                self._hw_rx_dirty = True
 
     def _ensure_hw_isotp_filter(self, tx_id: int) -> None:
         if not self.use_hardware_isotp:
@@ -332,6 +357,7 @@ class IsoTpRequestClient:
             eff_tx = self.tx_id if tx_id is None else int(tx_id)
             try:
                 if self.use_hardware_isotp:
+                    self._hw_rx_dirty = True
                     self._ensure_hw_isotp_filter(eff_tx)
                     self.connection.send_isotp(
                         eff_tx,
@@ -366,6 +392,61 @@ class IsoTpRequestClient:
             f"exceeded max NRC 0x78 pending limit ({self.max_pending})",
         )
 
+    @staticmethod
+    def _is_nrc78_response(resp: bytes, req_sid: int) -> bool:
+        return (
+            len(resp) >= 3
+            and resp[0] == 0x7F
+            and resp[1] == req_sid
+            and resp[2] == NRC_RESPONSE_PENDING
+        )
+
+    def _try_hw_isotp_request(
+        self,
+        payload: bytes,
+        *,
+        req_sid: int,
+        tx_id: int | None,
+        timeout_s: float,
+        handle_nrc78: bool,
+    ) -> bytes | None:
+        if not (
+            self.use_hardware_isotp
+            and bool(getattr(self.connection, "prefers_atomic_isotp_request", False))
+        ):
+            return None
+        req_isotp_fn = getattr(self.connection, "request_isotp", None)
+        if not callable(req_isotp_fn):
+            return None
+        self._hw_rx_dirty = True
+        eff_tx = self.tx_id if tx_id is None else int(tx_id)
+        resp = bytes(
+            req_isotp_fn(
+                eff_tx,
+                self.rx_id,
+                payload,
+                is_extended_id=self.is_extended_id,
+                timeout_s=timeout_s,
+            )
+        )
+        is_nrc78 = self._is_nrc78_response(resp, req_sid)
+        if handle_nrc78 and is_nrc78:
+            raise NegativeResponseError(
+                req_sid,
+                NRC_RESPONSE_PENDING,
+                "atomic ISO-TP mode cannot wait for NRC 0x78 ResponsePending",
+            )
+        if not is_nrc78 and eff_tx == self.tx_id:
+            self._hw_rx_dirty = False
+        return resp
+
+    def _prepare_rx_before_request(self) -> None:
+        if self.use_hardware_isotp:
+            if self._hw_rx_dirty:
+                self.connection.flush()
+        elif getattr(self.connection, "supports_nonblocking_burst_drain", True):
+            self._channel.drain_rx()
+
     def request(
         self,
         payload: bytes,
@@ -379,31 +460,35 @@ class IsoTpRequestClient:
         if not payload:
             raise ProtocolError("protocol request payload cannot be empty")
         req_sid = payload[0]
+        eff_tx = self.tx_id if tx_id is None else int(tx_id)
         with self._lock:
             if getattr(self.connection.config, "listen_only", False):
                 raise ProtocolError("cannot transmit in listen-only mode")
             try:
-                if self.use_hardware_isotp:
-                    self.connection.flush()
-                elif getattr(self.connection, "supports_nonblocking_burst_drain", True):
-                    self._channel.drain_rx()
+                cur_timeout = max(0.05, float(timeout_s))
+                direct = self._try_hw_isotp_request(
+                    payload,
+                    req_sid=req_sid,
+                    tx_id=tx_id,
+                    timeout_s=cur_timeout,
+                    handle_nrc78=handle_nrc78,
+                )
+                if direct is not None:
+                    return direct
+                self._prepare_rx_before_request()
                 self.send_only(payload, tx_id=tx_id)
                 pending_count = 0
-                cur_timeout = max(0.05, float(timeout_s))
                 while True:
                     resp = self._recv_one(cur_timeout)
-                    if (
-                        handle_nrc78
-                        and len(resp) >= 3
-                        and resp[0] == 0x7F
-                        and resp[1] == req_sid
-                        and resp[2] == NRC_RESPONSE_PENDING
-                    ):
+                    is_nrc78 = self._is_nrc78_response(resp, req_sid)
+                    if handle_nrc78 and is_nrc78:
                         pending_count += 1
                         if pending_count > self.max_pending:
                             self._raise_nrc78_limit(req_sid)
                         cur_timeout = max(cur_timeout, float(pending_timeout_s))
                         continue
+                    if self.use_hardware_isotp and not is_nrc78 and eff_tx == self.tx_id:
+                        self._hw_rx_dirty = False
                     return resp
             except NegativeResponseError:
                 raise

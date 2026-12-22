@@ -128,7 +128,9 @@ def _run_scan_loop(
     can_share = (
         len(compat) >= 2
         and {(t.transport_hint or "").strip().lower() for t in compat} == {"can"}
-        and not (snap.adapter.provider_id == "j2534" and snap.adapter.interface == "iso15765")
+        and not (
+            snap.adapter.provider_id in ("j2534", "sm2") and snap.adapter.interface == "iso15765"
+        )
     )
     shared_conn: TransportConnection | None = None
     try:

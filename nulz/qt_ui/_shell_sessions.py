@@ -287,6 +287,7 @@ class _ShellSessionsMixin:
             provider_id=self._transport_provider,
             interface=self._transport_interface,
             bitrate=self._bitrate,
+            transport_options=dict(self._transport_options),
         )
 
     def toggle_connect(self: DashboardMainWindow) -> None:

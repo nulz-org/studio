@@ -58,7 +58,7 @@ class _ShellLayoutMixin:
             return ""
         pid = (self._transport_provider or "").strip().lower()
         iface = (self._transport_interface or "").strip().lower()
-        if pid == "j2534":
+        if pid in {"j2534", "sm2"}:
             return (
                 self._channel_display_labels.get((pid, ch))
                 or self._channel_display_labels.get((iface, ch))
@@ -74,7 +74,7 @@ class _ShellLayoutMixin:
             return ch
         pid = (self._transport_provider or "").strip().lower()
         iface = (self._transport_interface or "").strip().lower()
-        if pid == "j2534":
+        if pid in {"j2534", "sm2"}:
             cached = self._cached_channel_display_label()
             if cached:
                 return cached

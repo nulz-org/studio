@@ -215,6 +215,7 @@ class _ShellFlashMixin:
             default_channel_label=self._cached_channel_display_label(),
             default_interface=self._transport_interface,
             default_bitrate=self._bitrate,
+            default_transport_options=dict(self._transport_options),
             default_reset_channel=bool(getattr(self.controller, "reset_channel", False)),
             active_rom_bytes=rom_ctx.active_bytes,
             active_rom_original_bytes=rom_ctx.active_original_bytes,

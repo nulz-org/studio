@@ -303,6 +303,7 @@ class DashboardController(
         self.protocol_registry: ProtocolRegistry = self.plugin_host.protocols
         self.transport_provider: str = "python-can"
         self.transport_interface: str = "pcan"
+        self.transport_options: dict[str, object] = {}
         self.pcan_channel = ""
         self.pcan_listen_only = True
 

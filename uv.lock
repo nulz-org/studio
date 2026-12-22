@@ -132,6 +132,7 @@ dev = [
     { name = "actionlint-py" },
     { name = "deptry" },
     { name = "nulz-gsusb" },
+    { name = "nulz-sm2" },
     { name = "pre-commit" },
     { name = "pytest" },
     { name = "pytest-xdist" },
@@ -150,6 +151,7 @@ dev = [
     { name = "actionlint-py", specifier = ">=1.7.12.25" },
     { name = "deptry", specifier = ">=0.25.1" },
     { name = "nulz-gsusb", url = "https://github.com/nulz-org/gs-usb/releases/download/v0.1.0/nulz_gsusb-0.1.0-py3-none-any.whl" },
+    { name = "nulz-sm2", url = "https://github.com/nulz-org/sm2/releases/download/v0.1.0/nulz_sm2-0.1.0-py3-none-any.whl" },
     { name = "pre-commit", specifier = ">=4.7.0" },
     { name = "pytest", specifier = ">=8.3,<9" },
     { name = "pytest-xdist", specifier = ">=3.6,<4" },
@@ -178,6 +180,25 @@ requires-dist = [
     { name = "pyusb", specifier = ">=1.2.1" },
 ]
 provides-extras = ["libusb", "dev"]
+
+[[package]]
+name = "nulz-sm2"
+version = "0.1.0"
+source = { url = "https://github.com/nulz-org/sm2/releases/download/v0.1.0/nulz_sm2-0.1.0-py3-none-any.whl" }
+dependencies = [
+    { name = "pyusb" },
+]
+wheels = [
+    { url = "https://github.com/nulz-org/sm2/releases/download/v0.1.0/nulz_sm2-0.1.0-py3-none-any.whl", hash = "sha256:abbf4f66c1ec1e624940e4df6723f4279bbad571e5bd320c228258bf59f923ad" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "libusb-package", marker = "extra == 'libusb'", specifier = ">=1.0.26.1" },
+    { name = "python-can", marker = "extra == 'can'", specifier = ">=4.3" },
+    { name = "pyusb", specifier = ">=1.2.1" },
+]
+provides-extras = ["can", "libusb"]
 
 [[package]]
 name = "nulz-telemetry"

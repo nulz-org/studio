@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import (
@@ -38,6 +38,8 @@ from nulz.qt_ui.dialogs._settings_dialog_pages import (
     build_connection_page,
     build_recording_page,
     build_updates_page,
+    collect_provider_options,
+    sync_provider_options_ui,
 )
 from nulz.settings import (
     DEFAULT_TOOLBAR_BUTTON_STYLE,
@@ -60,9 +62,9 @@ from nulz.transport import (
 from nulz.transport.python_can import _INTERFACE_DEFAULT_CHANNELS
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
-    from PySide6.QtWidgets import QCheckBox, QComboBox, QLineEdit, QRadioButton
+    from PySide6.QtWidgets import QCheckBox, QComboBox, QFormLayout, QLineEdit, QRadioButton
 
     from nulz.audio import AudioCuePlayer
 
@@ -103,6 +105,10 @@ class SettingsDialog(QDialog):
     scan_status_label: QLabel
     bitrate_combo: QComboBox
     conn_capability_label: QLabel
+    _conn_tab: QWidget
+    _conn_form: QFormLayout
+    _provider_option_widgets: dict[str, QWidget]
+    _provider_option_rows: list[QWidget]
     ack_check: QCheckBox
     demo_check: QCheckBox
     auto_connect_check: QCheckBox
@@ -131,6 +137,7 @@ class SettingsDialog(QDialog):
         provider_id: str = "python-can",
         interface: str = "pcan",
         bitrate: int = DEFAULT_BITRATE,
+        transport_options: Mapping[str, Any] | None = None,
         auto_connect: bool = False,
         transport_registry: TransportRegistry | None = None,
         ui_rate: int = DEFAULT_UI_RATE,
@@ -156,7 +163,7 @@ class SettingsDialog(QDialog):
         del ui_rate
         self.setWindowTitle("Settings")
         self.setMinimumWidth(820)
-        self.setMinimumHeight(440)
+        self.setMinimumHeight(520)
         self._initial_theme = normalize_theme(theme)
         self._initial_scale = normalize_ui_scale(ui_scale)
         self._initial_can_id = int(can_id) if can_id is not None else None
@@ -218,6 +225,7 @@ class SettingsDialog(QDialog):
             "connection",
         )
         self._sync_connection_mode_ui()
+        sync_provider_options_ui(self, initial_options=transport_options)
         self._add_page(
             build_recording_page(self, logs_dir=logs_dir, record_trc=record_trc),
             "Recording",
@@ -416,6 +424,8 @@ class SettingsDialog(QDialog):
         if le is not None:
             if pid == "j2534":
                 le.setPlaceholderText(r"e.g. C:\Program Files (x86)\Scanmatik\smj2534.dll")
+            elif pid == "sm2":
+                le.setPlaceholderText("e.g. 0 or 20:5 (USB bus:addr)")
             elif pid == "serial-kline":
                 le.setPlaceholderText("e.g. COM4 or /dev/ttyUSB0")
             else:
@@ -481,7 +491,7 @@ class SettingsDialog(QDialog):
         self._sync_connection_mode_ui()
         pid = self._selected_provider_id()
         iface = text.strip().lower()
-        if pid == "j2534":
+        if pid in {"j2534", "sm2"}:
             self._sync_j2534_default_bitrate(iface)
             return
         if pid != "python-can":
@@ -519,7 +529,12 @@ class SettingsDialog(QDialog):
             idx_10400 = self.bitrate_combo.findData(10_400)
             if idx_10400 >= 0:
                 self.bitrate_combo.setCurrentIndex(idx_10400)
-        elif pid in {"python-can", "j2534"}:
+        elif pid in {"j2534", "sm2"}:
+            self._sync_j2534_default_bitrate(self.interface_combo.currentText().strip().lower())
+            if pid == "sm2":
+                with QSignalBlocker(self.channel_combo):
+                    self.channel_combo.setCurrentText("0")
+        elif pid == "python-can":
             try:
                 cur_br = self._parse_bitrate()
             except ValueError:
@@ -530,6 +545,7 @@ class SettingsDialog(QDialog):
                     self.bitrate_combo.setCurrentIndex(idx_500k)
         self.scan_status_label.hide()
         self._sync_connection_mode_ui()
+        sync_provider_options_ui(self)
 
     def _repopulate_discovered_channels(
         self,
@@ -603,7 +619,7 @@ class SettingsDialog(QDialog):
         pid = self._selected_provider_id()
         if dev.provider_id != pid:
             return
-        if pid == "j2534" and self.interface_combo.currentText().strip().lower():
+        if pid in {"j2534", "sm2"} and self.interface_combo.currentText().strip().lower():
             self._sync_connection_mode_ui()
             return
         try:
@@ -690,6 +706,8 @@ class SettingsDialog(QDialog):
         if not channel:
             if provider_id == "python-can":
                 channel = _INTERFACE_DEFAULT_CHANNELS.get(interface, "")
+            elif provider_id == "sm2":
+                channel = "0"
             if not channel and not self.demo_check.isChecked():
                 self._show_section_error(
                     self._conn_tab_index,
@@ -757,8 +775,9 @@ class SettingsDialog(QDialog):
             ),
             dock_hover_open=self.dock_hover_check.isChecked(),
             channel_label=(
-                channel_label if (interface == "gs_usb" or provider_id == "j2534") else ""
+                channel_label if (interface == "gs_usb" or provider_id in {"j2534", "sm2"}) else ""
             ),
+            transport_options=collect_provider_options(self),
         )
         self._committed = True
         self.accept()

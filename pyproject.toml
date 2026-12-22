@@ -22,6 +22,7 @@ dev = [
   "actionlint-py>=1.7.12.25",
   "deptry>=0.25.1",
   "nulz-gsusb @ https://github.com/nulz-org/gs-usb/releases/download/v0.1.0/nulz_gsusb-0.1.0-py3-none-any.whl",
+  "nulz-sm2 @ https://github.com/nulz-org/sm2/releases/download/v0.1.0/nulz_sm2-0.1.0-py3-none-any.whl",
   "pre-commit>=4.7.0",
   "pytest>=8.3,<9",
   "pytest-xdist>=3.6,<4",
@@ -192,8 +193,8 @@ extend_exclude = [
 DEP001 = ["PySide6", "PySide6QtAds", "shiboken6", "can", "certifi", "serial"]
 # pyusb is a transitive dependency of nulz-gsusb.
 DEP003 = ["usb"]
-# Optional adapter dependency installed in dev group.
-DEP004 = ["nulz_gsusb"]
+# Optional adapter dependencies installed in dev group.
+DEP004 = ["nulz_gsusb", "nulz_sm2"]
 
 [tool.vulture]
 paths = ["nulz", "scripts"]

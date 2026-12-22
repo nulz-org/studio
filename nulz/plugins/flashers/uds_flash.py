@@ -150,7 +150,7 @@ class UdsFlashProvider:
             supports_recovery=True,
             write_hardware_qualified=bool(self.config.hardware_qualified),
             read_only_default=True,
-            supported_transports=("j2534", "python-can"),
+            supported_transports=("j2534", "sm2", "python-can"),
             expected_rom_sizes=(self.config.rom_size,) if self.config.rom_size > 0 else (),
             block_size=self.config.block_size,
             notes=(

@@ -1,0 +1,352 @@
+"""Headless Qt tests for Scanmatik 2 / 2 Pro (sm2) UI, Settings, Flasher, and DTC integration."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox
+
+from nulz import cli, settings
+from nulz.diagnostics import BUILTIN_OBD2_TARGET
+from nulz.flashing import FlashCapabilities, FlashEcuIdentity
+from nulz.plugins.api import FlashRegistry, FlashResult
+from nulz.protocols.base import ProtocolRegistry
+from nulz.qt_ui.agent.qt_bridge import QtWorkbenchBridge
+from nulz.qt_ui.dialogs.dtc_manager_dialog import DtcManagerDialog
+from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
+from nulz.qt_ui.dialogs.settings_dialog import SettingsDialog
+from nulz.qt_ui.shell import DashboardMainWindow
+from nulz.transport import (
+    J2534Transport,
+    Sm2Transport,
+    TransportConfig,
+    TransportConnection,
+    TransportRegistry,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def _ensure_qapp() -> QApplication:
+    app = QApplication.instance()
+    if not isinstance(app, QApplication):
+        app = QApplication([])
+    return app
+
+
+@dataclass
+class _FakeSm2UsbDev:
+    bus: int
+    address: int
+    idVendor: int = 0x20A2  # noqa: N815
+    idProduct: int = 0x0001  # noqa: N815
+
+
+class _StubSm2Conn(TransportConnection):
+    supports_non_intrusive_vbatt: bool = True
+
+    def __init__(self, config: TransportConfig, *, vbatt: float = 12.75) -> None:
+        super().__init__(config)
+        self._vbatt = vbatt
+
+    def open(self) -> None:
+        self._open = True
+
+    def close(self) -> None:
+        self._open = False
+
+    def read_battery_voltage(self) -> float:
+        return self._vbatt
+
+
+class _StubSm2FlashProvider:
+    provider_id = "stub.sm2.flash"
+    display_name = "Stub SM2 Flasher"
+    supported_ecus = ("TEST-ECU",)
+
+    def __init__(self, *, force_can_pins: str | None = None) -> None:
+        self.opened_configs: list[TransportConfig] = []
+        self.force_can_pins = force_can_pins
+
+    def capabilities(self) -> FlashCapabilities:
+        return FlashCapabilities(
+            supports_read=True,
+            supports_verify=False,
+            supports_write=False,
+            supported_transports=("sm2", "j2534"),
+            expected_rom_sizes=(4096,),
+            block_size=4096,
+        )
+
+    def preferred_transport_config(self, transport_id: str, channel: str) -> TransportConfig:
+        opts: dict[str, Any] = {"isotp_tx_id": 0x7E0, "isotp_rx_id": 0x7E8}
+        if self.force_can_pins is not None:
+            opts["can_pins"] = self.force_can_pins
+        return TransportConfig(
+            provider_id=transport_id,
+            interface="iso15765",
+            protocol="iso15765",
+            channel=channel,
+            bitrate=500_000,
+            options=opts,
+        )
+
+    def identify_ecu(self, connection: Any) -> FlashEcuIdentity:
+        self.opened_configs.append(connection.config)
+        vbatt = connection.read_battery_voltage()
+        return FlashEcuIdentity(
+            ecu_id="SM2-TEST-ECU",
+            rom_id="SM2ROM01",
+            mcu="TEST",
+            rom_size=4096,
+            protocol="iso15765",
+            battery_voltage=vbatt,
+        )
+
+    def read_rom(self, connection: Any, *, on_progress: Any = None) -> bytes:
+        self.opened_configs.append(connection.config)
+        if callable(on_progress):
+            on_progress(4096, 4096)
+        return b"\xaa" * 4096
+
+    def verify_rom(self, connection: Any, image: bytes) -> FlashResult:
+        del connection, image
+        return FlashResult(ok=True, detail="ok")
+
+    def write_rom(
+        self,
+        connection: Any,
+        image: bytes,
+        *,
+        confirmed: bool = False,
+        on_progress: Any = None,
+    ) -> FlashResult:
+        del connection, image, confirmed, on_progress
+        return FlashResult(ok=False, detail="write not supported in stub")
+
+
+def test_settings_dialog_sm2_discovery_and_session_only_options(tmp_path: Path) -> None:
+    _ensure_qapp()
+    sm2_prov = Sm2Transport(discover_fn=lambda: [_FakeSm2UsbDev(bus=20, address=5)])
+    reg = TransportRegistry((sm2_prov,))
+
+    dlg = SettingsDialog(
+        theme="dark",
+        channel="0",
+        ack=True,
+        demo=False,
+        record_trc=False,
+        provider_id="sm2",
+        interface="can",
+        bitrate=500_000,
+        transport_options={"can_pins": "6/14", "termination_120_ohm": True, "kline_pins": "7"},
+        transport_registry=reg,
+    )
+    try:
+        found = dlg.scan_adapters()
+        assert len(found) == 1
+        assert dlg.channel_combo.currentText() == "Scanmatik 2 Pro (20:5)"
+
+        pins_cb = dlg._provider_option_widgets["can_pins"]
+        term_chk = dlg._provider_option_widgets["termination_120_ohm"]
+        kline_cb = dlg._provider_option_widgets["kline_pins"]
+        assert isinstance(pins_cb, QComboBox)
+        assert isinstance(term_chk, QCheckBox)
+        assert isinstance(kline_cb, QComboBox)
+        assert term_chk.isEnabled() is True
+        assert term_chk.isChecked() is True
+
+        # Switching away from 6/14 disables and clears 120-ohm termination.
+        idx_3_11 = pins_cb.findData("3/11")
+        assert idx_3_11 >= 0
+        pins_cb.setCurrentIndex(idx_3_11)
+        assert term_chk.isEnabled() is False
+        assert term_chk.isChecked() is False
+
+        # Switching back to 6/14 re-enables 120-ohm termination.
+        idx_6_14 = pins_cb.findData("6/14")
+        pins_cb.setCurrentIndex(idx_6_14)
+        assert term_chk.isEnabled() is True
+        term_chk.setChecked(True)
+
+        dlg._on_apply()
+        assert dlg.result_value is not None
+        res = dlg.result_value
+        assert res.provider_id == "sm2"
+        assert res.channel == "20:5"
+        assert res.channel_label == "Scanmatik 2 Pro (20:5)"
+        assert res.transport_options == {
+            "can_pins": "6/14",
+            "termination_120_ohm": True,
+            "kline_pins": "7",
+        }
+    finally:
+        dlg.close()
+
+    # Verify DashboardMainWindow registers sm2 in its default plugin_host registry
+    # and never persists session-only SM2 options to settings.json.
+    settings_file = tmp_path / "settings.json"
+    plan = cli.parse_cli(["--demo", "--settings", str(settings_file)])
+    assert isinstance(plan, cli.LaunchDashboard)
+    win = DashboardMainWindow(plan)
+    try:
+        assert isinstance(win.controller.transport_registry.get("sm2"), Sm2Transport)
+        win._apply_settings_result(
+            res,
+            prev_demo=True,
+            prev_conn=("python-can", "pcan", "PCAN_USBBUS1", 500_000, False, ()),
+        )
+        assert win._transport_provider == "sm2"
+        assert win._transport_options == res.transport_options
+        # Controller is still on python-can until live SM2 starts: never pollute it with SM2 opts.
+        assert win.controller.transport_provider == "python-can"
+        assert win.controller.transport_options == {}
+        # When controller is already on sm2, session option edits sync immediately.
+        win.controller.transport_provider = "sm2"
+        win._apply_settings_result(
+            res,
+            prev_demo=True,
+            prev_conn=("sm2", "can", "20:5", 500_000, False, ()),
+        )
+        assert win.controller.transport_options == res.transport_options
+        qt_bridge = QtWorkbenchBridge(win)
+        qt_bridge.sync_source_mode(
+            provider_id="python-can",
+            interface="pcan",
+            channel="PCAN_USBBUS1",
+            transport_options={},
+        )
+        assert win._transport_options == {}
+        win.controller.wait_background(2.0)
+        raw = json.loads(settings_file.read_text(encoding="utf-8"))
+        for forbidden in (
+            "transport_options",
+            "can_pins",
+            "termination_120_ohm",
+            "kline_pins",
+            "vprog",
+        ):
+            assert forbidden not in raw
+            assert forbidden not in raw.get("connection", {})
+        for forbidden in settings.FORBIDDEN_PERSISTED_KEYS:
+            assert forbidden not in raw
+    finally:
+        win.close()
+
+
+def test_flash_dialog_sm2_merges_session_options_and_updates_vbat() -> None:
+    _ensure_qapp()
+    opened_conns: list[_StubSm2Conn] = []
+
+    class _MockSm2Provider(Sm2Transport):
+        def open(self, config: TransportConfig) -> Any:
+            conn = _StubSm2Conn(config, vbatt=12.88)
+            conn.open()
+            opened_conns.append(conn)
+            return conn
+
+    treg = TransportRegistry((_MockSm2Provider(),))
+    freg = FlashRegistry()
+    fprov = _StubSm2FlashProvider()
+    freg.register(fprov)
+
+    dlg = FlashDialog(
+        freg,
+        transport_registry=treg,
+        default_transport_provider="sm2",
+        default_interface="can",
+        default_channel="20:5",
+        default_channel_label="Scanmatik 2 Pro (20:5)",
+        default_bitrate=500_000,
+        default_transport_options={"can_pins": "3/11", "termination_120_ohm": False},
+    )
+    try:
+        assert "Scanmatik 2 Pro (20:5)" in dlg.connection_summary_label.text()
+        assert dlg.identify_btn.isEnabled() is True
+
+        dlg.start_identify()
+        dlg.wait_for_operation(timeout_s=5.0)
+        assert len(opened_conns) == 1
+        opened_cfg = opened_conns[0].config
+        assert opened_cfg.provider_id == "sm2"
+        assert opened_cfg.protocol == "iso15765"
+        assert opened_cfg.options["can_pins"] == "3/11"
+        assert opened_cfg.options["isotp_tx_id"] == 0x7E0
+        assert opened_cfg.options["isotp_rx_id"] == 0x7E8
+        assert "12.88 V" in dlg.ecu_vbat_badge.text()
+    finally:
+        dlg.close()
+
+    # If a flasher overrides can_pins to non-6/14, inherited termination_120_ohm is cleared.
+    freg_alt = FlashRegistry()
+    freg_alt.register(_StubSm2FlashProvider(force_can_pins="3/11"))
+    dlg_alt = FlashDialog(
+        freg_alt,
+        transport_registry=treg,
+        default_transport_provider="sm2",
+        default_interface="can",
+        default_channel="20:5",
+        default_bitrate=500_000,
+        default_transport_options={"can_pins": "6/14", "termination_120_ohm": True},
+    )
+    try:
+        dlg_alt.start_identify()
+        dlg_alt.wait_for_operation(timeout_s=5.0)
+        alt_cfg = opened_conns[-1].config
+        assert alt_cfg.options["can_pins"] == "3/11"
+        assert alt_cfg.options["termination_120_ohm"] is False
+    finally:
+        dlg_alt.close()
+
+
+def test_dtc_dialog_supports_sm2_transport_options() -> None:
+    _ensure_qapp()
+    treg = TransportRegistry((Sm2Transport(discover_fn=list),))
+    preg = ProtocolRegistry()
+    dlg = DtcManagerDialog(
+        object(),
+        transport_registry=treg,
+        protocol_registry=preg,
+        default_transport_provider="sm2",
+        default_interface="can",
+        default_channel="20:5",
+        default_channel_label="Scanmatik 2 Pro (20:5)",
+        default_transport_options={"can_pins": "6/14", "termination_120_ohm": True},
+    )
+    try:
+        snap = dlg._adapter_snapshot()
+        assert snap.provider_id == "sm2"
+        assert snap.transport_options == {"can_pins": "6/14", "termination_120_ohm": True}
+        assert dlg._target_compatibility_reason(BUILTIN_OBD2_TARGET) == ""
+    finally:
+        dlg.close()
+
+
+def test_settings_dialog_preserves_kline_baud_switching_j2534_to_sm2() -> None:
+    _ensure_qapp()
+    reg = TransportRegistry((J2534Transport(), Sm2Transport(discover_fn=list)))
+    dlg = SettingsDialog(
+        theme="dark",
+        channel="fake.dll",
+        ack=False,
+        demo=False,
+        record_trc=False,
+        provider_id="j2534",
+        interface="iso14230",
+        bitrate=10_400,
+        transport_registry=reg,
+    )
+    try:
+        idx_sm2 = dlg.provider_combo.findData("sm2")
+        assert idx_sm2 >= 0
+        dlg.provider_combo.setCurrentIndex(idx_sm2)
+        assert dlg.interface_combo.currentText() == "iso14230"
+        assert dlg._parse_bitrate() == 10_400
+    finally:
+        dlg.close()

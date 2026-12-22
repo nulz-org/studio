@@ -56,7 +56,7 @@ from nulz.qt_ui.dialogs._dtc_dialog_ui import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Generator, Mapping
 
     from PySide6.QtGui import QCloseEvent
     from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QPushButton, QTableWidget
@@ -108,6 +108,7 @@ class DtcManagerDialog(QDialog):
         default_channel: str = "",
         default_channel_label: str = "",
         default_bitrate: int = 500_000,
+        default_transport_options: Mapping[str, object] | None = None,
         default_reset_channel: bool = False,
         connection_factory: Callable[[DiagnosticTargetSpec], TransportConnection] | None = None,
         live_bus_conflict_provider: Callable[[], str] | None = None,
@@ -137,6 +138,7 @@ class DtcManagerDialog(QDialog):
         self._channel: str = (default_channel or "").strip()
         self._channel_label: str = (default_channel_label or "").strip()
         self._bitrate: int = int(default_bitrate or 500_000)
+        self._transport_options: dict[str, object] = dict(default_transport_options or {})
         self._reset_channel: bool = bool(default_reset_channel)
         self._connection_factory = connection_factory
         self._live_bus_conflict_provider = live_bus_conflict_provider
@@ -198,7 +200,7 @@ class DtcManagerDialog(QDialog):
                 self.session_combo.setCurrentIndex(idx)
                 return
 
-    def sync_connection_settings(
+    def sync_connection_settings(  # noqa: PLR0913
         self,
         *,
         provider_id: str,
@@ -206,6 +208,7 @@ class DtcManagerDialog(QDialog):
         channel: str,
         bitrate: int,
         channel_label: str = "",
+        transport_options: Mapping[str, object] | None = None,
     ) -> None:
         """Refresh adapter settings after the user edits Settings -> Connection."""
         prev_key = self._current_selection_key()
@@ -214,6 +217,8 @@ class DtcManagerDialog(QDialog):
         self._channel = (channel or "").strip()
         self._channel_label = (channel_label or "").strip()
         self._bitrate = int(bitrate or 500_000)
+        if transport_options is not None:
+            self._transport_options = dict(transport_options)
         self._update_adapter_label()
         with QSignalBlocker(self.session_combo):
             self._populate_sessions()
@@ -254,6 +259,7 @@ class DtcManagerDialog(QDialog):
             channel=self._channel,
             bitrate=self._bitrate,
             reset_channel=self._reset_channel,
+            transport_options=dict(self._transport_options),
         )
 
     def _request_close_or_defer(self) -> bool:

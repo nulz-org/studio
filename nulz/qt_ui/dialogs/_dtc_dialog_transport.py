@@ -126,9 +126,9 @@ def _build_target_transport_config(
     hint = (target.transport_hint or "").strip().lower()
     iface = snap.interface
     bitrate = snap.bitrate
-    options: dict[str, object] = {}
+    options: dict[str, object] = dict(snap.transport_options)
     if hint == "kline":
-        if snap.provider_id == "j2534" and iface not in {"iso14230", "iso9141"}:
+        if snap.provider_id in {"j2534", "sm2"} and iface not in {"iso14230", "iso9141"}:
             iface = "iso14230"
         elif snap.provider_id == "serial-kline" and not iface:
             iface = "kline"
@@ -136,11 +136,13 @@ def _build_target_transport_config(
             bitrate = 10_400
         protocol = iface if iface in {"iso14230", "iso9141"} else "kline"
     elif hint == "can":
-        if snap.provider_id == "j2534" and iface in {"iso14230", "iso9141"}:
+        if snap.provider_id in {"j2534", "sm2"} and iface in {"iso14230", "iso9141"}:
             iface = "can"
         if bitrate < 50_000:
             bitrate = 500_000
-        protocol = "iso15765" if (snap.provider_id == "j2534" and iface == "iso15765") else "can"
+        protocol = (
+            "iso15765" if (snap.provider_id in {"j2534", "sm2"} and iface == "iso15765") else "can"
+        )
         if protocol == "iso15765":
             tx_id = _opt_int(target.protocol_options, "tx_id")
             rx_id = _opt_int(target.protocol_options, "rx_id")
@@ -195,7 +197,7 @@ def can_share_scan_connection(
     snap = adapter if adapter is not None else dlg._adapter_snapshot()  # noqa: SLF001
     # J2534 hardware ISO15765 accumulates per-(tx,rx) FLOW_CONTROL_FILTER slots on the channel
     # without releasing them; opening per target avoids ERR_EXCEEDED_LIMIT on PassThru DLLs.
-    return not (snap.provider_id == "j2534" and snap.interface == "iso15765")
+    return not (snap.provider_id in {"j2534", "sm2"} and snap.interface == "iso15765")
 
 
 def create_target_session(

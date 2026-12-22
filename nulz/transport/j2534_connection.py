@@ -65,6 +65,8 @@ def _load_default_j2534_api(dll_path: str) -> Any:  # noqa: ANN401
 class J2534Connection(TransportConnection):
     """Active SAE J2534-1 PassThru connection supporting CAN, ISO15765, and ISO9141/K-Line."""
 
+    supports_non_intrusive_vbatt: bool = True
+
     def __init__(
         self,
         config: TransportConfig,
