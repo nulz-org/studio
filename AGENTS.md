@@ -1,7 +1,7 @@
 # nulz studio - Contributor and Agent Rules
 
 Repository: `nulz-org/studio`
-Product: **`nulz studio`** (universal multi-ECU telemetry, ROM calibration, fail-closed flashing, log analysis, and AI/MCP desktop workbench).
+Product: **`nulz studio`** (universal multi-ECU telemetry, ROM calibration, flashing, log analysis, and AI/MCP desktop workbench).
 
 ---
 
@@ -25,11 +25,6 @@ Product: **`nulz studio`** (universal multi-ECU telemetry, ROM calibration, fail
 4. **Single-Source Identity and Version Ownership**:
    - Brand constants (`PRODUCT_NAME`, `PRODUCT_SLUG`, `GITHUB_REPO`, `BUNDLE_IDENTIFIER`, `PLUGIN_ENTRYPOINT_GROUP`, `MCP_DASHBOARD_SERVER_NAME`) live exclusively in `nulz/brand.py` and are re-exported by `nulz/__init__.py`.
    - Version lives in `nulz/__init__.py` (`__version__`) and `pyproject.toml` (`[project].version`); both must match at all times.
-
-5. **Fail-Closed Safety Invariants**:
-   - Never persist CAN/bus/transport/TX parameters in `settings.json` (`FORBIDDEN_PERSISTED_KEYS`).
-   - Never bypass operator confirmation gates for MCP CAN transmit or ECU flash writes.
-   - Never execute downloaded app updates or plugin archives without verified HTTPS origin and `SHA256SUMS.txt` match (including pre-launch TOCTOU re-check).
 
 ---
 

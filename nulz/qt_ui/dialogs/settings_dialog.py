@@ -42,6 +42,7 @@ from nulz.qt_ui.dialogs._settings_dialog_pages import (
     format_interface_label,
     make_sm2_channel_device,
     sync_bitrate_options_ui,
+    sync_connection_mode_ui,
     sync_provider_options_ui,
 )
 from nulz.settings import (
@@ -113,7 +114,7 @@ class SettingsDialog(QDialog):
     _conn_form: QFormLayout
     _provider_option_widgets: dict[str, QWidget]
     _provider_option_rows: list[QWidget]
-    ack_check: QCheckBox
+    passive_can_check: QCheckBox
     demo_check: QCheckBox
     auto_connect_check: QCheckBox
     logs_dir_edit: QLineEdit
@@ -433,37 +434,7 @@ class SettingsDialog(QDialog):
                 self.channel_combo.setCurrentText(norm)
 
     def _sync_connection_mode_ui(self) -> None:
-        pid = self._selected_provider_id()
-        iface = self._selected_interface_id()
-        self.browse_dll_btn.setVisible(pid == "j2534")
-        le = self.channel_combo.lineEdit()
-        if le is not None:
-            if pid == "j2534":
-                le.setPlaceholderText(r"e.g. C:\Program Files (x86)\Scanmatik\smj2534.dll")
-            elif pid == "sm2":
-                le.setPlaceholderText("e.g. 0 or 20:5 (USB bus:addr)")
-            elif pid == "serial-kline":
-                le.setPlaceholderText("e.g. COM4 or /dev/ttyUSB0")
-            else:
-                le.setPlaceholderText("e.g. PCAN_USBBUS1")
-        live_can = False
-        try:
-            prov = self._transport_registry.get(pid)
-            live_ifaces = prov.live_can_interfaces()
-            live_can = bool(prov.capabilities.can_frames) and (
-                pid == "python-can" or (bool(live_ifaces) and iface in live_ifaces)
-            )
-        except KeyError:
-            live_can = pid == "python-can"
-        self.ack_check.setEnabled(live_can)
-        if not live_can:
-            self.conn_capability_label.setText(
-                "Note: this adapter/protocol is used by ECU Flasher and K-Line/ISO-TP tools "
-                "(live CAN telemetry requires a CAN interface)."
-            )
-            self.conn_capability_label.show()
-        else:
-            self.conn_capability_label.hide()
+        sync_connection_mode_ui(self)
 
     def _populate_interfaces_for_provider(self, *, preferred_interface: str = "") -> None:
         pid = self._selected_provider_id()
@@ -757,7 +728,7 @@ class SettingsDialog(QDialog):
             show_fps_overlay=self.fps_check.isChecked(),
             channel=channel,
             can_id=self._initial_can_id,
-            ack=self.ack_check.isChecked(),
+            ack=not self.passive_can_check.isChecked(),
             demo=self.demo_check.isChecked(),
             record_trc=self.trc_check.isChecked(),
             ui_rate=DEFAULT_UI_RATE,

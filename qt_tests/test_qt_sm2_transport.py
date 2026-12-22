@@ -175,12 +175,17 @@ def test_settings_dialog_sm2_discovery_and_session_only_options(tmp_path: Path) 
         assert term_chk.isEnabled() is True
         term_chk.setChecked(True)
 
+        assert dlg.passive_can_check.isHidden() is False
+        assert dlg.passive_can_check.isChecked() is False
+        dlg.passive_can_check.setChecked(True)
+
         dlg._on_apply()
         assert dlg.result_value is not None
         res = dlg.result_value
         assert res.provider_id == "sm2"
         assert res.channel == "20:5"
         assert res.channel_label == "Scanmatik 2 / 2 Pro (USB 20:5)"
+        assert res.ack is False
         assert res.transport_options == {
             "can_pins": "6/14",
             "termination_120_ohm": True,
@@ -189,8 +194,8 @@ def test_settings_dialog_sm2_discovery_and_session_only_options(tmp_path: Path) 
     finally:
         dlg.close()
 
-    # Verify DashboardMainWindow registers sm2 in its default plugin_host registry
-    # and never persists session-only SM2 options to settings.json.
+    # Verify DashboardMainWindow registers sm2 in its default plugin_host registry,
+    # persists adapter preferences under connection (excluding vprog/demo), and restores them.
     settings_file = tmp_path / "settings.json"
     plan = cli.parse_cli(["--demo", "--settings", str(settings_file)])
     assert isinstance(plan, cli.LaunchDashboard)
@@ -207,7 +212,7 @@ def test_settings_dialog_sm2_discovery_and_session_only_options(tmp_path: Path) 
         # Controller is still on python-can until live SM2 starts: never pollute it with SM2 opts.
         assert win.controller.transport_provider == "python-can"
         assert win.controller.transport_options == {}
-        # When controller is already on sm2, session option edits sync immediately.
+        # When controller is already on sm2, option edits sync immediately.
         win.controller.transport_provider = "sm2"
         win._apply_settings_result(
             res,
@@ -225,19 +230,38 @@ def test_settings_dialog_sm2_discovery_and_session_only_options(tmp_path: Path) 
         assert win._transport_options == {}
         win.controller.wait_background(2.0)
         raw = json.loads(settings_file.read_text(encoding="utf-8"))
-        for forbidden in (
-            "transport_options",
-            "can_pins",
-            "termination_120_ohm",
-            "kline_pins",
-            "vprog",
-        ):
-            assert forbidden not in raw
-            assert forbidden not in raw.get("connection", {})
         for forbidden in settings.FORBIDDEN_PERSISTED_KEYS:
             assert forbidden not in raw
+        conn_doc = raw.get("connection", {})
+        assert conn_doc["provider_id"] == "sm2"
+        assert conn_doc["channel"] == "20:5"
+        assert conn_doc["listen_only"] is True
+        assert conn_doc["options"] == {
+            "can_pins": "6/14",
+            "termination_120_ohm": True,
+            "kline_pins": "7",
+        }
+        assert "vprog" not in conn_doc
+        assert "vprog" not in conn_doc["options"]
+        assert "demo" not in conn_doc
     finally:
         win.close()
+
+    # Re-launching restores persisted SM2 options and passive CAN (listen_only) preference.
+    plan2 = cli.parse_cli(["--demo", "--settings", str(settings_file)])
+    assert isinstance(plan2, cli.LaunchDashboard)
+    win2 = DashboardMainWindow(plan2)
+    try:
+        assert win2._transport_provider == "sm2"
+        assert win2._channel == "20:5"
+        assert win2._ack is False
+        assert win2._transport_options == {
+            "can_pins": "6/14",
+            "termination_120_ohm": True,
+            "kline_pins": "7",
+        }
+    finally:
+        win2.close()
 
 
 def test_flash_dialog_sm2_merges_session_options_and_updates_vbat() -> None:
@@ -350,6 +374,8 @@ def test_settings_dialog_preserves_kline_baud_switching_j2534_to_sm2() -> None:
         assert dlg.interface_combo.currentText() == "ISO 14230 (KWP2000 K-Line)"
         assert dlg.channel_combo.currentText() == "Scanmatik 2 / 2 Pro (Auto)"
         assert dlg._parse_bitrate() == 10_400
+        # Passive CAN checkbox is completely hidden on non-CAN (K-Line) protocols.
+        assert dlg.passive_can_check.isHidden() is True
         # K-Line protocol shows only K-Line baud rates (no CAN bitrates mixed in).
         kline_rates = [dlg.bitrate_combo.itemData(i) for i in range(dlg.bitrate_combo.count())]
         assert 10_400 in kline_rates
@@ -368,6 +394,7 @@ def test_settings_dialog_preserves_kline_baud_switching_j2534_to_sm2() -> None:
         assert idx_can >= 0
         dlg.interface_combo.setCurrentIndex(idx_can)
         assert dlg.interface_combo.currentText() == "CAN (Live / Diagnostics / Flash)"
+        assert dlg.passive_can_check.isHidden() is False
         assert dlg._parse_bitrate() == 500_000
         can_rates = [dlg.bitrate_combo.itemData(i) for i in range(dlg.bitrate_combo.count())]
         assert 500_000 in can_rates

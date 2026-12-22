@@ -69,7 +69,7 @@ class _ShellDialogsMixin:
             except RuntimeError:
                 self._active_flash_dialog = None
 
-        # Persist display/recording preferences and last adapter address (never TX/ACK/demo flags).
+        # Persist display/recording preferences and adapter settings (never Vprog or demo).
         self.controller.store_settings(
             theme=res.theme,
             logs_dir=res.logs_dir,
@@ -93,6 +93,8 @@ class _ShellDialogsMixin:
                 channel=res.channel,
                 channel_label=res.channel_label,
                 bitrate=res.bitrate,
+                listen_only=not res.ack,
+                options=dict(res.transport_options),
             ),
         )
         self._apply_toolbar_button_style(res.toolbar_button_style)
