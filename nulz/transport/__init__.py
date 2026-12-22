@@ -107,6 +107,15 @@ from nulz.transport.serial_kline import (
     SerialKlineConnection,
     SerialKlineTransport,
 )
+from nulz.transport.sm2 import (
+    SM2_CAN_PIN_PAIR_CHOICES,
+    SM2_DEFAULT_KLINE_BAUDRATE,
+    SM2_KLINE_PIN_CHOICES,
+    SM2_USB_PID,
+    SM2_USB_VID,
+    Sm2Connection,
+    Sm2Transport,
+)
 
 
 def default_transport_registry() -> TransportRegistry:
@@ -114,6 +123,7 @@ def default_transport_registry() -> TransportRegistry:
     return TransportRegistry(
         (
             PythonCanTransport(),
+            Sm2Transport(),
             J2534Transport(),
             SerialKlineTransport(),
             ExternalSensorTransport(),
@@ -162,6 +172,11 @@ __all__ = [
     "SBYTE_ARRAY",
     "SCONFIG",
     "SCONFIG_LIST",
+    "SM2_CAN_PIN_PAIR_CHOICES",
+    "SM2_DEFAULT_KLINE_BAUDRATE",
+    "SM2_KLINE_PIN_CHOICES",
+    "SM2_USB_PID",
+    "SM2_USB_VID",
     "SUPPORTED_PYTHON_CAN_INTERFACES",
     "AemUegoSerialParser",
     "AemXSeriesCanParser",
@@ -192,6 +207,8 @@ __all__ = [
     "PythonCanTransport",
     "SerialKlineConnection",
     "SerialKlineTransport",
+    "Sm2Connection",
+    "Sm2Transport",
     "TransportCapabilities",
     "TransportConfig",
     "TransportConnection",

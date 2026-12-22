@@ -21,7 +21,7 @@ from nulz.rom.engine import RomSession
 from nulz.rom.tracker import RomLiveTracker
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from nulz.controller import DashboardController
     from nulz.raw_bus import RawBusMonitor
@@ -372,6 +372,7 @@ class WorkbenchBridge(Protocol):
         provider_id: str | None = None,
         interface: str | None = None,
         bitrate: int | None = None,
+        transport_options: Mapping[str, object] | None = None,
     ) -> None: ...
 
 
@@ -712,5 +713,6 @@ class HeadlessWorkbenchBridge:
         provider_id: str | None = None,
         interface: str | None = None,
         bitrate: int | None = None,
+        transport_options: Mapping[str, object] | None = None,
     ) -> None:
-        del channel, can_id, ack, demo, provider_id, interface, bitrate
+        del channel, can_id, ack, demo, provider_id, interface, bitrate, transport_options

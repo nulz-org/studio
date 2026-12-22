@@ -88,6 +88,11 @@ FORBIDDEN_PERSISTED_KEYS: frozenset[str] = frozenset(
         "serial_port",
         "baudrate",
         "external_sensors",
+        "transport_options",
+        "can_pins",
+        "termination_120_ohm",
+        "kline_pins",
+        "vprog",
     }
 )
 

@@ -313,6 +313,7 @@ class _ControllerSourcesMixin(_ControllerHost):
         self.control_active = not config.listen_only
         self.transport_provider = norm_provider
         self.transport_interface = norm_iface
+        self.transport_options = dict(config.options)
         self.pcan_channel = config.channel
         self.pcan_listen_only = config.listen_only
         self.source_gate = GateHolder(SourceGate(generation=self.generation))

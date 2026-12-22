@@ -162,11 +162,14 @@ class DashboardMainWindow(
             self._transport_provider = getattr(plan, "transport", "python-can") or "python-can"
         self._transport_interface: str = (
             "can"
-            if self._transport_provider == "j2534"
+            if self._transport_provider in {"j2534", "sm2"}
             else ("kline" if self._transport_provider == "serial-kline" else "pcan")
         )
+        self._transport_options: dict[str, Any] = {}
         self._channel: str = (
-            plan.channel if (channel_explicit or self._transport_provider == "python-can") else ""
+            plan.channel
+            if (channel_explicit or self._transport_provider == "python-can")
+            else ("0" if self._transport_provider == "sm2" else "")
         )
         same_saved_provider = (
             not saved_conn.provider_id or saved_conn.provider_id == self._transport_provider
@@ -177,7 +180,7 @@ class DashboardMainWindow(
             if not channel_explicit and saved_conn.channel:
                 self._channel = saved_conn.channel
                 if saved_conn.channel_label:
-                    if self._transport_provider == "j2534":
+                    if self._transport_provider in {"j2534", "sm2"}:
                         self._set_channel_display_label(
                             self._transport_provider, self._channel, saved_conn.channel_label
                         )

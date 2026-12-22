@@ -99,6 +99,13 @@ class ExternalSensorSample:
 class TransportConnection(ABC):
     """Active handle to an opened CAN, J2534, K-Line, or external sensor transport."""
 
+    supports_non_intrusive_vbatt: bool = False
+
+    @property
+    def hardware_isotp_max_pdu_size(self) -> int | None:
+        """Return max hardware ISO-TP PDU size in bytes when supported by the adapter."""
+        return None
+
     def __init__(self, config: TransportConfig) -> None:
         self.config = config
         self._open = False
@@ -159,6 +166,10 @@ class TransportConnection(ABC):
     ) -> bytes | None:
         raise NotImplementedError(f"{type(self).__name__} does not support native ISO-TP")
 
+    def bulk_isotp_read_session(self) -> contextlib.AbstractContextManager[None]:
+        """Optional context manager enabling faster NRC-0x78-free bulk ISO-TP reads."""
+        return contextlib.nullcontext()
+
     # -- Serial / K-Line byte operations ---------------------------------------
 
     def write_bytes(self, data: bytes, *, strip_echo: bool = True) -> int:
@@ -175,6 +186,24 @@ class TransportConnection(ABC):
 
     def five_baud_init(self, address: int) -> bytes:
         raise NotImplementedError(f"{type(self).__name__} does not support 5-baud init")
+
+    # -- Adapter voltage readout & programming voltage control -----------------
+
+    def read_battery_voltage(self) -> float | None:
+        """Return OBD pin-16 battery voltage in Volts when supported by the adapter."""
+        return None
+
+    def set_programming_voltage(self, pin: int, voltage_mv: int) -> None:
+        del pin, voltage_mv
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support programming voltage control"
+        )
+
+    def disable_programming_voltage(self, pin: int | None = None) -> None:
+        del pin
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support programming voltage control"
+        )
 
     # -- External sensor operations --------------------------------------------
 

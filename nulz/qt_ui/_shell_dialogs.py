@@ -38,13 +38,18 @@ class _ShellDialogsMixin:
         res: SettingsDialogResult,
         *,
         prev_demo: bool,
-        prev_conn: tuple[str, str, str, int, bool],
+        prev_conn: tuple[str, str, str, int, bool, tuple[tuple[str, object], ...]],
     ) -> None:
         self._transport_provider = res.provider_id
         self._transport_interface = res.interface
+        self._transport_options = dict(res.transport_options)
+        if (
+            self.controller.transport_provider or ""
+        ).strip().lower() == res.provider_id.strip().lower():
+            self.controller.transport_options = dict(self._transport_options)
         self._channel = res.channel
         if res.channel_label:
-            if res.provider_id == "j2534":
+            if res.provider_id in {"j2534", "sm2"}:
                 self._set_channel_display_label(res.provider_id, res.channel, res.channel_label)
             self._set_channel_display_label(res.interface, res.channel, res.channel_label)
         self._bitrate = res.bitrate
@@ -59,6 +64,7 @@ class _ShellDialogsMixin:
                     channel=self._channel,
                     bitrate=self._bitrate,
                     channel_label=self._cached_channel_display_label(),
+                    transport_options=dict(self._transport_options),
                 )
             except RuntimeError:
                 self._active_flash_dialog = None
@@ -117,7 +123,7 @@ class _ShellDialogsMixin:
         self: DashboardMainWindow,
         *,
         prev_demo: bool,
-        prev_conn: tuple[str, str, str, int, bool],
+        prev_conn: tuple[str, str, str, int, bool, tuple[tuple[str, object], ...]],
     ) -> None:
         if self._demo != prev_demo:
             if self._demo:
@@ -131,6 +137,7 @@ class _ShellDialogsMixin:
             self._channel,
             self._bitrate,
             self._ack,
+            tuple(sorted(self._transport_options.items())),
         )
         if (
             cur_conn != prev_conn
@@ -189,6 +196,7 @@ class _ShellDialogsMixin:
             provider_id=self._transport_provider,
             interface=self._transport_interface,
             bitrate=self._bitrate,
+            transport_options=dict(self._transport_options),
             auto_connect=bool(self.controller.settings.auto_connect),
             transport_registry=self.controller.transport_registry,
             ui_rate=self.controller.settings.ui_rate,
@@ -216,6 +224,7 @@ class _ShellDialogsMixin:
             self._channel,
             self._bitrate,
             self._ack,
+            tuple(sorted(self._transport_options.items())),
         )
         dlg_ref.append(dlg)
         if dlg.exec() != dlg.DialogCode.Accepted or dlg.result_value is None or self.closed:
@@ -245,6 +254,7 @@ class _ShellDialogsMixin:
                     channel=self._channel,
                     bitrate=self._bitrate,
                     channel_label=self._cached_channel_display_label(),
+                    transport_options=dict(self._transport_options),
                 )
             return changed
 
@@ -258,6 +268,7 @@ class _ShellDialogsMixin:
             default_interface=self._transport_interface,
             default_channel=self._channel,
             default_channel_label=self._cached_channel_display_label(),
+            default_transport_options=dict(self._transport_options),
             default_bitrate=self._bitrate,
             default_reset_channel=bool(getattr(self.controller, "reset_channel", False)),
             live_bus_conflict_provider=self._flash_bus_conflict_reason,

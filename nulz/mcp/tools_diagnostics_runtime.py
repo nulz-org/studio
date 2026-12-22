@@ -37,6 +37,7 @@ class _DiagAdapterInfo:
     reset_channel: bool
     live_bus_busy_reason: str
     source_generation: int
+    transport_options: tuple[tuple[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -68,7 +69,7 @@ def _transport_kind_for(provider_id: str, interface: str) -> str:
     iface = (interface or "").strip().lower()
     if pid == "serial-kline" or iface in ("kline", "iso9141", "iso14230"):
         return "kline"
-    if pid in ("python-can", "j2534") or iface in (
+    if pid in ("python-can", "j2534", "sm2") or iface in (
         "can",
         "iso15765",
         "pcan",
@@ -117,6 +118,12 @@ def _build_adapter_info(ctrl: object) -> _DiagAdapterInfo:
         busy_parts.append("previous live CAN worker is still shutting down")
     if bus_rec_active:
         busy_parts.append("active CAN bus recording")
+    raw_opts = getattr(ctrl, "transport_options", None)
+    opts_tuple = (
+        tuple(sorted((str(k), v) for k, v in raw_opts.items()))
+        if isinstance(raw_opts, Mapping)
+        else ()
+    )
     return _DiagAdapterInfo(
         provider_id=provider_id,
         interface=interface,
@@ -125,6 +132,7 @@ def _build_adapter_info(ctrl: object) -> _DiagAdapterInfo:
         reset_channel=reset_channel,
         live_bus_busy_reason=", ".join(busy_parts),
         source_generation=source_generation,
+        transport_options=opts_tuple,
     )
 
 
@@ -265,9 +273,9 @@ def _build_target_transport_config(
     hint = (target.transport_hint or "").strip().lower()
     iface = adapter.interface
     bitrate = adapter.bitrate
-    options: dict[str, Any] = {}
+    options: dict[str, Any] = dict(adapter.transport_options)
     if hint == "kline":
-        if adapter.provider_id == "j2534" and iface not in ("iso14230", "iso9141"):
+        if adapter.provider_id in ("j2534", "sm2") and iface not in ("iso14230", "iso9141"):
             iface = "iso14230"
         elif adapter.provider_id == "serial-kline" and not iface:
             iface = "kline"
@@ -275,11 +283,15 @@ def _build_target_transport_config(
             bitrate = 10_400
         protocol = iface if iface in ("iso14230", "iso9141") else "kline"
     elif hint == "can":
-        if adapter.provider_id == "j2534" and iface in ("iso14230", "iso9141"):
+        if adapter.provider_id in ("j2534", "sm2") and iface in ("iso14230", "iso9141"):
             iface = "can"
         if bitrate < 50_000:
             bitrate = 500_000
-        protocol = "iso15765" if (adapter.provider_id == "j2534" and iface == "iso15765") else "can"
+        protocol = (
+            "iso15765"
+            if (adapter.provider_id in ("j2534", "sm2") and iface == "iso15765")
+            else "can"
+        )
         if protocol == "iso15765":
             tx_id = _opt_int(target.protocol_options, "tx_id")
             rx_id = _opt_int(target.protocol_options, "rx_id")

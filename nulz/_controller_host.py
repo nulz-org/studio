@@ -116,6 +116,7 @@ class _ControllerHost:
         protocol_registry: ProtocolRegistry
         transport_provider: str
         transport_interface: str
+        transport_options: dict[str, object]
         pcan_channel: str
         pcan_listen_only: bool
 

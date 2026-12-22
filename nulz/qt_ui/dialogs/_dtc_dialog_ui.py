@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QObject, Signal
@@ -62,7 +62,7 @@ def _transport_kind_for(provider_id: str, interface: str) -> str:
     iface = (interface or "").strip().lower()
     if pid == "serial-kline" or iface in {"kline", "iso9141", "iso14230"}:
         return "kline"
-    if pid in {"python-can", "j2534"} or iface in {
+    if pid in {"python-can", "j2534", "sm2"} or iface in {
         "can",
         "iso15765",
         "pcan",
@@ -86,6 +86,7 @@ class _AdapterSnapshot:
     channel: str
     bitrate: int
     reset_channel: bool
+    transport_options: dict[str, object] = field(default_factory=dict)
 
 
 class _DtcWorkerSignals(QObject):

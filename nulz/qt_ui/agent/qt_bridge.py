@@ -629,6 +629,7 @@ class QtWorkbenchBridge(QObject):
         provider_id: str | None = None,
         interface: str | None = None,
         bitrate: int | None = None,
+        transport_options: Mapping[str, object] | None = None,
     ) -> None:
         del can_id
         updates: dict[str, object] = {}
@@ -644,6 +645,8 @@ class QtWorkbenchBridge(QObject):
             updates["_ack"] = bool(ack)
         if demo is not None:
             updates["_demo"] = bool(demo)
+        if transport_options is not None:
+            updates["_transport_options"] = dict(transport_options)
         for attr, value in updates.items():
             setattr(self.window, attr, value)
         self._sync_window_chrome(refresh_icons=True, force_icons=True)

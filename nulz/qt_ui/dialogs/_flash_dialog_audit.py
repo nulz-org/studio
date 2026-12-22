@@ -73,6 +73,35 @@ def transport_compatibility_error(dlg: FlashDialog, prov: FlashProvider | None =
     return _check_transport_registration(dlg, tid)
 
 
+def _merge_preferred_transport_config(
+    pref_cfg: TransportConfig,
+    session_opts: dict[str, object],
+    active_provider: str,
+) -> TransportConfig:
+    if not session_opts or pref_cfg.provider_id != active_provider:
+        return pref_cfg
+    pref_opts = dict(pref_cfg.options)
+    merged_opts = {**session_opts, **pref_opts}
+    if (
+        pref_cfg.provider_id == "sm2"
+        and "can_pins" in pref_opts
+        and "termination_120_ohm" not in pref_opts
+        and str(pref_opts["can_pins"]).strip().replace(" ", "") != "6/14"
+        and pref_opts["can_pins"] != (6, 14)
+    ):
+        merged_opts["termination_120_ohm"] = False
+    return TransportConfig(
+        provider_id=pref_cfg.provider_id,
+        interface=pref_cfg.interface,
+        channel=pref_cfg.channel,
+        bitrate=pref_cfg.bitrate,
+        listen_only=pref_cfg.listen_only,
+        reset_channel=pref_cfg.reset_channel,
+        protocol=pref_cfg.protocol,
+        options=merged_opts,
+    )
+
+
 def _build_transport_config(
     dlg: FlashDialog,
     prov: FlashProvider,
@@ -80,10 +109,11 @@ def _build_transport_config(
     ch: str,
 ) -> TransportConfig:
     can_bitrate = dlg._bitrate if dlg._bitrate >= 50_000 else 500_000  # noqa: SLF001
+    session_opts = dict(getattr(dlg, "_transport_options", {}) or {})
     pref_fn = getattr(prov, "preferred_transport_config", None)
     pref_cfg = pref_fn(tid, ch) if callable(pref_fn) else None
     if isinstance(pref_cfg, TransportConfig):
-        return pref_cfg
+        return _merge_preferred_transport_config(pref_cfg, session_opts, dlg._transport_provider)  # noqa: SLF001
     if tid == "serial-kline":
         return TransportConfig(
             provider_id=tid,
@@ -93,7 +123,7 @@ def _build_transport_config(
             bitrate=10_400,
             listen_only=False,
         )
-    if tid == "j2534":
+    if tid in {"j2534", "sm2"}:
         j_iface = dlg._transport_interface.strip().lower()  # noqa: SLF001
         if j_iface not in {"can", "iso15765"}:
             j_iface = "can"
@@ -104,6 +134,9 @@ def _build_transport_config(
             protocol=j_iface,
             bitrate=can_bitrate,
             listen_only=False,
+            options=(
+                session_opts if (tid == "sm2" and tid == dlg._transport_provider) else {}  # noqa: SLF001
+            ),
         )
     iface = dlg._transport_interface if tid == dlg._transport_provider else ""  # noqa: SLF001
     if tid == "python-can":

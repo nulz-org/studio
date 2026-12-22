@@ -25,6 +25,7 @@ from nulz.transport.external_sensors import ExternalSensorTransport
 from nulz.transport.j2534 import J2534Transport
 from nulz.transport.python_can import PythonCanTransport
 from nulz.transport.serial_kline import SerialKlineTransport
+from nulz.transport.sm2 import Sm2Transport
 
 
 class BuiltinCorePlugin:
@@ -49,6 +50,7 @@ class BuiltinCorePlugin:
     def register_core(self, ctx: PluginContext) -> None:
         for transport in (
             PythonCanTransport(),
+            Sm2Transport(),
             J2534Transport(),
             SerialKlineTransport(),
             ExternalSensorTransport(),

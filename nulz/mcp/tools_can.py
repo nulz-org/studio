@@ -181,6 +181,8 @@ def _validate_connect_params(
     ch = raw_channel
     if not ch and norm_prov == "python-can":
         ch = _DEFAULT_PYTHON_CAN_CHANNELS.get(norm_iface, "")
+    elif not ch and norm_prov == "sm2":
+        ch = "0"
     if not ch:
         raise McpToolError(f"{action} requires a non-empty 'channel' for {norm_prov}/{norm_iface}")
     can_id_val = args.get("can_id")
@@ -214,6 +216,12 @@ def _execute_can_connect(
     if bridge.is_flashing_active():
         raise McpToolError("Blocked while ECU flashing is active.")
     ctrl = bridge.controller()
+    prev_provider = str(getattr(ctrl, "transport_provider", "") or "").strip().lower()
+    preserved_opts = (
+        dict(getattr(ctrl, "transport_options", {}) or {})
+        if (params.is_reconnect and params.provider_id == prev_provider)
+        else {}
+    )
     if params.is_reconnect:
         ctrl.stop_source()
     ok = ctrl.start_pcan(
@@ -222,6 +230,7 @@ def _execute_can_connect(
         provider_id=params.provider_id,
         interface=params.interface,
         bitrate=params.bitrate_val,
+        transport_options=preserved_opts,
     )
     if ok:
         bridge.sync_source_mode(
@@ -232,6 +241,7 @@ def _execute_can_connect(
             provider_id=params.provider_id,
             interface=params.interface,
             bitrate=int(ctrl.bitrate),
+            transport_options=preserved_opts,
         )
     return {
         "action": params.action,
