@@ -947,8 +947,8 @@ def test_sm2_protocol_error_nrc78_dirty_kline_rollback_and_filter_flush() -> Non
     kl_conn.close()
 
 
-def test_sm2_bulk_isotp_read_session_and_max_pdu_size() -> None:
-    # 1. CAN0 ISO15765 advertises max PDU 4095, switches to sync_0b inside bulk_read_session(),
+def test_sm2_bulk_isotp_session_and_max_pdu_size() -> None:
+    # 1. CAN0 ISO15765 advertises max PDU 4095, switches to sync_0b inside bulk_transfer_session(),
     #    restores j2534_hw_fc on exit, and marks IsoTpRequestClient RX dirty for the next request.
     dev = _FakeSm2Device()
     conn = Sm2Connection(
@@ -960,7 +960,7 @@ def test_sm2_bulk_isotp_read_session_and_max_pdu_size() -> None:
     assert conn.hardware_isotp_max_pdu_size == 4095
     assert client.hardware_isotp_max_pdu_size == 4095
 
-    with client.bulk_read_session():
+    with client.bulk_transfer_session():
         assert conn.isotp_mode == "sync_0b"
         assert conn.prefers_atomic_isotp_request is True
         dev.isotp_rx_pdus.append(b"\xe8\x00\xde\xad")
@@ -990,7 +990,7 @@ def test_sm2_bulk_isotp_read_session_and_max_pdu_size() -> None:
     conn_alt._bus_idx = 1
     client_alt = IsoTpRequestClient(conn_alt, tx_id=0x7E0, rx_id=0x7E8)
     opened_before = len(dev_alt.open_isotp_calls)
-    with client_alt.bulk_read_session():
+    with client_alt.bulk_transfer_session():
         assert conn_alt.isotp_mode == "j2534_hw_fc"
     assert len(dev_alt.open_isotp_calls) == opened_before
     conn_alt.close()

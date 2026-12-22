@@ -490,8 +490,8 @@ class Sm2Connection(TransportConnection):
             ch.flush()
 
     @contextlib.contextmanager
-    def bulk_isotp_read_session(self) -> Generator[None]:
-        """Temporarily switch CAN0 ISO15765 to ``sync_0b`` for NRC-0x78-free bulk reads."""
+    def bulk_isotp_session(self) -> Generator[None]:
+        """Temporarily switch CAN0 ISO15765 to ``sync_0b`` for NRC-0x78-free bulk transfers."""
         prev_mode = self._isotp_mode
         switched = False
         if (

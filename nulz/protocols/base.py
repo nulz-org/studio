@@ -317,12 +317,12 @@ class IsoTpRequestClient:
         return val if isinstance(val, int) and val >= 8 else None
 
     @contextlib.contextmanager
-    def bulk_read_session(self) -> Generator[None]:
-        """Enter the transport's optional NRC-0x78-free bulk ISO-TP read mode."""
+    def bulk_transfer_session(self) -> Generator[None]:
+        """Enter the transport's optional NRC-0x78-free bulk ISO-TP transfer mode."""
         if not self.use_hardware_isotp:
             yield
             return
-        session_fn = getattr(self.connection, "bulk_isotp_read_session", None)
+        session_fn = getattr(self.connection, "bulk_isotp_session", None)
         ctx = session_fn() if callable(session_fn) else contextlib.nullcontext()
         try:
             with ctx:
