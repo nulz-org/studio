@@ -200,7 +200,7 @@ QFrame#ChannelCatalogDock, QFrame#RomTreeDock, QFrame#AgentChatDock {
 }
 """
     )
-    tab_bg = "#161616" if t.is_dark else "#f0f0f0"
+    tab_bg = t.bg
     tab_border = "#282828" if t.is_dark else "#d0d0d0"
     tab_hover = "#242424" if t.is_dark else "rgba(0, 0, 0, 0.06)"
     raw_qss = f"""

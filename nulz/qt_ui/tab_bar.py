@@ -104,7 +104,7 @@ class WorkspaceTabBar(QWidget):
 
     def _sync_tab_text_colors(self) -> None:
         active_color = QColor(self._theme.text)
-        inactive_color = QColor(self._theme.soft)
+        inactive_color = QColor(self._theme.muted)
         cur = self.qtabbar.currentIndex()
         for idx in range(self.qtabbar.count()):
             self.qtabbar.setTabTextColor(idx, active_color if idx == cur else inactive_color)
