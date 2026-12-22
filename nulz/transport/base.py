@@ -166,8 +166,8 @@ class TransportConnection(ABC):
     ) -> bytes | None:
         raise NotImplementedError(f"{type(self).__name__} does not support native ISO-TP")
 
-    def bulk_isotp_read_session(self) -> contextlib.AbstractContextManager[None]:
-        """Optional context manager enabling faster NRC-0x78-free bulk ISO-TP reads."""
+    def bulk_isotp_session(self) -> contextlib.AbstractContextManager[None]:
+        """Optional context manager enabling faster NRC-0x78-free bulk ISO-TP transfers."""
         return contextlib.nullcontext()
 
     # -- Serial / K-Line byte operations ---------------------------------------
