@@ -4,7 +4,7 @@
 
 # nulz studio
 
-**Open-source universal ECU tuning software for ROM calibration, live telemetry, flashing, and log analysis.**
+**Fair-source universal ECU tuning software for ROM calibration, live telemetry, flashing, and log analysis.**
 Edit multi-ROM calibrations side by side, stream and replay vehicle bus data, analyze pulls, and flash ECUs from one desktop workspace.
 
 <br>
@@ -119,18 +119,20 @@ See [docs/plugins.md](docs/plugins.md) for the complete user and developer guide
 
 ## License
 
-This project is **free for noncommercial use** under the
-[PolyForm Noncommercial License 1.0.0](LICENSE):
+This project is licensed under the
+[Functional Source License, Version 1.1, ALv2 Future License (FSL-1.1-ALv2)](LICENSE):
 
-- **You can** use, study, modify, and share the code for personal, hobby,
-  research, educational, charitable, or other noncommercial purposes.
-- **You must** include a copy of [LICENSE](LICENSE) (or its URL) and keep
-  existing notices whenever you distribute copies or derivative works.
-- **You can't** use, distribute, or bundle this project for commercial
-  purposes, sell builds or paid tuning/flashing services built from it, or
-  include it in a for-profit product without separate written permission.
+- **You can** use, study, modify, and redistribute the software for personal,
+  research, educational, internal business, and commercial tuning/service
+  purposes.
+- **You can't** make the software (or modifications or derivatives of it)
+  available to others in a competing commercial product or service.
+- **You must** include a copy of [LICENSE](LICENSE) (or a link to it) and keep
+  existing copyright notices when redistributing copies or derivatives.
+- **Future Apache-2.0 conversion:** Each version automatically converts to the
+  Apache License, Version 2.0 two years after its release date.
 
 Third-party libraries and reference materials remain subject to their respective
 terms.
 
-> Required Notice: Copyright 2026 Ivan Rudoy
+Copyright 2026 Ivan Rudoy
