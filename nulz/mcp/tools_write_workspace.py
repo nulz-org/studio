@@ -553,7 +553,8 @@ def register_write_workspace_tools(registry: ToolRegistry, bridge: WorkbenchBrid
                 "workspace, or open a ROM table widget. Types: instrument, scale, plot, table, "
                 "bars, timers, note, rom3d, rom2d, romparams. Key options: romparams={category}, "
                 "table={paired,extrema,mean,history}, plot={yMode,panes}, "
-                "note={markdown,images,image_paths}, alerts=[{channel,op,value}]."
+                "note={markdown,images,image_paths}, "
+                "alerts=[{channel,op,value,value_max?}], alert_mode=('any'|'all')."
             ),
             input_schema={
                 "type": "object",

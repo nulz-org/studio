@@ -13,6 +13,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPaintEvent, QPen, QPixmap, QResizeEvent
 from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
+from nulz.channels import numeric_alert_thresholds
 from nulz.events import SparklineData
 from nulz.qt_ui.card_base import display_threshold_value
 from nulz.qt_ui.grid import WidgetCardBase, WidgetRenderContext
@@ -128,6 +129,7 @@ class _NumberScaleCanvas(QWidget):
         self._show_sparkline: bool = True
         self._inactive_page: str | None = None
         self._alert_active: bool = False
+        self._alert_thresholds: tuple[float, ...] = ()
         self._min_val: float | None = None
         self._max_val: float | None = None
         self._seen_min: float | None = None
@@ -158,6 +160,7 @@ class _NumberScaleCanvas(QWidget):
         alert_active: bool,
         min_val: float | None = None,
         max_val: float | None = None,
+        alert_thresholds: tuple[float, ...] = (),
     ) -> None:
         if unit != self._last_spark_unit:
             self._last_spark_unit = unit
@@ -192,6 +195,7 @@ class _NumberScaleCanvas(QWidget):
             show_sparkline,
             inactive_page,
             alert_active,
+            alert_thresholds,
             min_val,
             max_val,
             series_sig,
@@ -207,6 +211,7 @@ class _NumberScaleCanvas(QWidget):
         self._show_sparkline = show_sparkline
         self._inactive_page = inactive_page
         self._alert_active = alert_active
+        self._alert_thresholds = alert_thresholds
         self._min_val = min_val
         self._max_val = max_val
         self.update()
@@ -462,6 +467,14 @@ class _NumberScaleCanvas(QWidget):
         for idx in range(1, segments):
             x = area.left() + idx * step
             painter.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()))
+        if self._alert_thresholds:
+            painter.setPen(QPen(QColor(t.red), 1.5))
+            for th in self._alert_thresholds:
+                if lo <= th <= hi:
+                    th_x = area.left() + ((th - lo) / (hi - lo)) * area.width()
+                    painter.drawLine(
+                        QPointF(th_x, area.top() - 2.0), QPointF(th_x, area.bottom() + 2.0)
+                    )
 
 
 class NumberWidgetCard(WidgetCardBase):
@@ -519,6 +532,8 @@ class NumberWidgetCard(WidgetCardBase):
             ctx.theme.name,
             round(current_ui_scale(), 2),
             alert,
+            self.spec.alerts,
+            self.spec.alert_mode,
             data_epoch,
             ctx.replay_active,
             paused_pos,
@@ -625,6 +640,8 @@ class ScaleWidgetCard(WidgetCardBase):
             ctx.theme.name,
             round(current_ui_scale(), 2),
             alert,
+            self.spec.alerts,
+            self.spec.alert_mode,
             data_epoch,
             ctx.replay_active,
             paused_pos,
@@ -659,6 +676,16 @@ class ScaleWidgetCard(WidgetCardBase):
                 max_v = display_threshold_value(ctrl, key, max_v)
         if min_v is None and max_v is None and key == "rpm":
             min_v, max_v = 0.0, 8000.0
+        alert_thresholds = (
+            tuple(
+                dict.fromkeys(
+                    display_threshold_value(ctrl, key, num)
+                    for _rule, num in numeric_alert_thresholds(self.spec.alerts, key)
+                )
+            )
+            if key
+            else ()
+        )
         color = ctx.theme.trace_color(ctx.colors.get(key))
         self.set_title_color(color.name())
         self._canvas.set_data(
@@ -672,4 +699,5 @@ class ScaleWidgetCard(WidgetCardBase):
             alert_active=alert,
             min_val=min_v,
             max_val=max_v,
+            alert_thresholds=alert_thresholds,
         )

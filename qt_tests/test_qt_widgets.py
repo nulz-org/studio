@@ -11,6 +11,7 @@ from PySide6.QtGui import QImage, QPainter
 from PySide6.QtWidgets import QApplication
 
 from nulz import cli, model, presets
+from nulz.channels import AlertRule
 from nulz.qt_ui.dialogs import (
     ColorPickerDialog,
     ColorsDialog,
@@ -294,6 +295,326 @@ class TelemetryWidgetsOffscreenTest(unittest.TestCase):
                 cp._reset_auto()
                 self.assertTrue(cp.reset_to_auto)
                 cp.close()
+            finally:
+                win.shutdown()
+                win.deleteLater()
+                self.app.processEvents()
+
+    def test_alert_range_operators_and_match_modes_in_widgets_and_editor(self) -> None:
+        ws = Workspace(
+            version=1,
+            active_tab_id="tab-alerts",
+            tabs=(
+                TabSpec(
+                    id="tab-alerts",
+                    name="Alert Rules",
+                    widgets=(
+                        WidgetSpec(
+                            id="w-afr-between",
+                            type="instrument",
+                            title="AFR Between",
+                            ids=("afr",),
+                            x=0,
+                            y=0,
+                            w=6,
+                            h=4,
+                            options={
+                                "alerts": [
+                                    {
+                                        "channel": "afr",
+                                        "op": "between",
+                                        "value": "15.5",
+                                        "value_max": "30",
+                                    }
+                                ],
+                            },
+                        ),
+                        WidgetSpec(
+                            id="w-afr-all",
+                            type="instrument",
+                            title="AFR Bounded ALL",
+                            ids=("afr",),
+                            x=6,
+                            y=0,
+                            w=6,
+                            h=4,
+                            options={
+                                "alerts": [
+                                    {"channel": "afr", "op": ">", "value": "15.5"},
+                                    {"channel": "afr", "op": "<", "value": "30"},
+                                ],
+                                "alert_mode": "all",
+                            },
+                        ),
+                        WidgetSpec(
+                            id="w-bars-all",
+                            type="bars",
+                            title="Multi ALL Bars",
+                            ids=("engine_rpm", "afr", "coolant_temp_c"),
+                            x=12,
+                            y=0,
+                            w=10,
+                            h=6,
+                            options={
+                                "orientation": "vertical",
+                                "scaleMode": "auto",
+                                "alerts": [
+                                    {
+                                        "channel": "afr",
+                                        "op": "between",
+                                        "value": "15.5",
+                                        "value_max": "30",
+                                    },
+                                    {"channel": "engine_rpm", "op": ">", "value": "3000"},
+                                ],
+                                "alert_mode": "all",
+                            },
+                        ),
+                        WidgetSpec(
+                            id="w-table-all",
+                            type="table",
+                            title="Multi ALL Table",
+                            ids=("engine_rpm", "afr", "coolant_temp_c"),
+                            x=0,
+                            y=4,
+                            w=12,
+                            h=6,
+                            options={
+                                "alerts": [
+                                    {"channel": "engine_rpm", "op": ">", "value": "3000"},
+                                    {"channel": "afr", "op": ">", "value": "15.5"},
+                                ],
+                                "alert_mode": "all",
+                            },
+                        ),
+                        WidgetSpec(
+                            id="w-scale-outside",
+                            type="scale",
+                            title="Battery Outside",
+                            ids=("battery_v",),
+                            x=12,
+                            y=6,
+                            w=6,
+                            h=4,
+                            options={
+                                "min": 10.0,
+                                "max": 16.0,
+                                "alerts": [
+                                    {
+                                        "channel": "battery_v",
+                                        "op": "outside",
+                                        "value": "12.0",
+                                        "value_max": "14.8",
+                                    }
+                                ],
+                            },
+                        ),
+                        WidgetSpec(
+                            id="w-plot-range",
+                            type="plot",
+                            title="AFR Plot",
+                            ids=("afr",),
+                            x=0,
+                            y=10,
+                            w=14,
+                            h=7,
+                            options={
+                                "alerts": [
+                                    {
+                                        "channel": "afr",
+                                        "op": "between",
+                                        "value": "15.5",
+                                        "value_max": "30",
+                                    }
+                                ],
+                            },
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            win = DashboardMainWindow(_make_plan(Path(td) / "settings.json", demo=False))
+            try:
+                win.commit_workspace(ws)
+                canvas = win.workspace_area.canvas
+                port = win.controller.allocate_source_port()
+                win.controller.set_source_status("connected", "test")
+                win.controller.model.clock = model.FrameClock(0.0)
+
+                def _push(t: float, **vals: float) -> None:
+                    port.post(
+                        model.SnapshotRecord(
+                            timestamp=t,
+                            values=vals,
+                            received_monotonic=t,
+                            decoded=True,
+                        )
+                    )
+                    win.controller.pump(now=t)
+                    win._paint_tick()
+
+                w_between = canvas.card("w-afr-between")
+                w_all = canvas.card("w-afr-all")
+                w_bars = canvas.card("w-bars-all")
+                w_table = canvas.card("w-table-all")
+                w_scale = canvas.card("w-scale-outside")
+                w_plot = canvas.card("w-plot-range")
+                assert isinstance(w_between, NumberWidgetCard)
+                assert isinstance(w_all, NumberWidgetCard)
+                assert isinstance(w_bars, CombinedBarsWidgetCard)
+                assert isinstance(w_table, ChannelTableWidgetCard)
+                assert isinstance(w_scale, ScaleWidgetCard)
+                assert isinstance(w_plot, TimePlotWidgetCard)
+
+                # 1) Normal AFR (14.7), low RPM (2000), normal battery (13.8): no alerts.
+                _push(0.1, afr=14.7, engine_rpm=2000.0, coolant_temp_c=88.0, battery_v=13.8)
+                self.assertFalse(w_between._alert_active)
+                self.assertFalse(w_all._alert_active)
+                self.assertFalse(w_bars._alert_active)
+                self.assertFalse(w_table._alert_active)
+                self.assertFalse(w_scale._alert_active)
+                self.assertFalse(w_plot._alert_active)
+
+                # 2) Lean AFR (16.5), still low RPM (2000), low battery (11.5):
+                #    single-channel AFR alerts & battery outside trigger, multi-channel ALL do not.
+                _push(0.2, afr=16.5, engine_rpm=2000.0, coolant_temp_c=88.0, battery_v=11.5)
+                self.assertTrue(w_between._alert_active)
+                self.assertTrue(w_all._alert_active)
+                self.assertFalse(w_bars._alert_active)
+                self.assertFalse(w_table._alert_active)
+                self.assertTrue(w_scale._alert_active)
+                self.assertTrue(w_plot._alert_active)
+                self.assertFalse(w_table._row_alert("afr", 16.5))
+                self.assertTrue(all(not item.alerted for item in w_bars._canvas._items))
+
+                # 3) Lean AFR (16.5) AND high RPM (4200): multi-channel ALL cards trigger.
+                _push(0.3, afr=16.5, engine_rpm=4200.0, coolant_temp_c=88.0, battery_v=13.9)
+                self.assertTrue(w_between._alert_active)
+                self.assertTrue(w_all._alert_active)
+                self.assertTrue(w_bars._alert_active)
+                self.assertTrue(w_table._alert_active)
+                self.assertFalse(w_scale._alert_active)
+                self.assertTrue(w_table._row_alert("afr", 16.5))
+                self.assertTrue(w_table._row_alert("engine_rpm", 4200.0))
+                self.assertFalse(w_table._row_alert("coolant_temp_c", 88.0))
+                bars_by_key = {item.key: item for item in w_bars._canvas._items}
+                self.assertTrue(bars_by_key["afr"].alerted)
+                self.assertTrue(bars_by_key["engine_rpm"].alerted)
+                self.assertFalse(bars_by_key["coolant_temp_c"].alerted)
+                self.assertEqual(bars_by_key["afr"].alert_thresholds, (15.5, 30.0))
+                self.assertIn("15.5..30", w_bars._canvas._threshold_badge)
+
+                # 4) Out-of-scope DFCO AFR (35.0) with high RPM (4200): bounded alerts stay off.
+                _push(0.4, afr=35.0, engine_rpm=4200.0, coolant_temp_c=88.0, battery_v=13.9)
+                self.assertFalse(w_between._alert_active)
+                self.assertFalse(w_all._alert_active)
+                self.assertFalse(w_bars._alert_active)
+                self.assertFalse(w_plot._alert_active)
+                # w-table-all has `afr > 15.5` (unbounded) + `rpm > 3000`, so it triggers.
+                self.assertTrue(w_table._alert_active)
+
+                # Threshold lines on plot and scale include both range bounds and paint cleanly.
+                self.assertEqual(w_plot._canvas._thresholds.get("afr"), (15.5, 30.0))
+                self.assertEqual(w_scale._canvas._alert_thresholds, (12.0, 14.8))
+                for wid in (
+                    "w-afr-between",
+                    "w-afr-all",
+                    "w-bars-all",
+                    "w-table-all",
+                    "w-scale-outside",
+                    "w-plot-range",
+                ):
+                    img = _render_to_image(canvas.card(wid))
+                    self.assertFalse(img.isNull())
+
+                # WidgetEditorDialog: range inputs toggle, validation, ALL mode roundtrip.
+                catalog = win.controller.catalog
+                assert catalog is not None
+                wed = WidgetEditorDialog(
+                    widget=w_bars.spec,
+                    catalog=catalog,
+                    widget_registry=win.widget_registry,
+                    colors={},
+                    theme=win.theme,
+                    parent=win,
+                )
+                self.assertEqual(wed.alert_mode_combo.currentData(), "all")
+                self.assertFalse(wed.alert_val_max_edit.isVisibleTo(wed))
+
+                between_idx = wed.alert_op_combo.findData("between")
+                self.assertGreaterEqual(between_idx, 0)
+                wed.alert_op_combo.setCurrentIndex(between_idx)
+                self.assertTrue(wed.alert_val_max_edit.isVisibleTo(wed))
+
+                # Reject inverted range (min > max).
+                before_count = len(wed._alerts)
+                wed.alert_val_edit.setText("30")
+                wed.alert_val_max_edit.setText("15.5")
+                wed._add_alert()
+                self.assertEqual(len(wed._alerts), before_count)
+                self.assertTrue(bool(wed.error_label.text()))
+
+                # Add valid outside range rule and save.
+                outside_idx = wed.alert_op_combo.findData("outside")
+                wed.alert_op_combo.setCurrentIndex(outside_idx)
+                wed.alert_val_edit.setText("12.0")
+                wed.alert_val_max_edit.setText("14.8")
+                wed._add_alert()
+                self.assertEqual(len(wed._alerts), before_count + 1)
+                self.assertEqual(wed.error_label.text(), "")
+                self.assertIn("outside 12.0..14.8", wed.alerts_list.item(before_count).text())
+
+                wed._on_save()
+                self.assertIsNotNone(wed.result_spec)
+                assert wed.result_spec is not None
+                self.assertEqual(wed.result_spec.alert_mode, "all")
+                self.assertIn(
+                    AlertRule(
+                        wed.result_spec.ids[0],
+                        "outside",
+                        "12.0",
+                        "14.8",
+                    ),
+                    wed.result_spec.alerts,
+                )
+                wed.close()
+
+                # Removing all rules drops alert_mode; switching to a non-alert type drops both.
+                wed_clear = WidgetEditorDialog(
+                    widget=w_bars.spec,
+                    catalog=catalog,
+                    widget_registry=win.widget_registry,
+                    colors={},
+                    theme=win.theme,
+                    parent=win,
+                )
+                while wed_clear._alerts:
+                    wed_clear.alerts_list.setCurrentRow(0)
+                    wed_clear._remove_alert()
+                wed_clear._on_save()
+                assert wed_clear.result_spec is not None
+                self.assertNotIn("alerts", wed_clear.result_spec.options)
+                self.assertNotIn("alert_mode", wed_clear.result_spec.options)
+                wed_clear.close()
+
+                wed_timers = WidgetEditorDialog(
+                    widget=w_bars.spec,
+                    catalog=catalog,
+                    widget_registry=win.widget_registry,
+                    colors={},
+                    theme=win.theme,
+                    parent=win,
+                )
+                timers_idx = wed_timers.type_combo.findData("timers")
+                self.assertGreaterEqual(timers_idx, 0)
+                wed_timers.type_combo.setCurrentIndex(timers_idx)
+                wed_timers._on_save()
+                assert wed_timers.result_spec is not None
+                self.assertNotIn("alerts", wed_timers.result_spec.options)
+                self.assertNotIn("alert_mode", wed_timers.result_spec.options)
+                wed_timers.close()
             finally:
                 win.shutdown()
                 win.deleteLater()

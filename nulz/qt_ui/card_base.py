@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from nulz.channels import ChannelCatalog, eval_alert_rule
+from nulz.channels import ChannelCatalog, evaluate_alert_rules
 from nulz.extensions import WidgetRegistry, default_widget_registry
 from nulz.qt_ui.docks import CHANNEL_MIME_TYPE
 from nulz.qt_ui.icons import render_icon
@@ -426,16 +426,12 @@ class WidgetCardBase(QFrame):
         self._update_title_color_only()
 
     def evaluate_alerts(self, ctx: WidgetRenderContext) -> bool:
-        alerts = self.spec.alerts
-        if not alerts:
-            return False
-        for rule in alerts:
-            targets = self.spec.ids if rule.channel == "*" else (rule.channel,)
-            for key in targets:
-                val = base_metric_value(ctx.controller, key)
-                if eval_alert_rule(rule, val):
-                    return True
-        return False
+        return evaluate_alert_rules(
+            self.spec.alerts,
+            lambda key: base_metric_value(ctx.controller, key),
+            widget_channels=self.spec.ids,
+            mode=self.spec.alert_mode,
+        )
 
     def refresh(self, ctx: WidgetRenderContext) -> None:
         """Override in subclasses to repaint live telemetry values."""

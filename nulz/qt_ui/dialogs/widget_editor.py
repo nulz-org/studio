@@ -29,8 +29,11 @@ from PySide6.QtWidgets import (
 
 from nulz.channels import (
     ALERT_OPS,
+    DEFAULT_ALERT_MODE,
+    RANGE_ALERT_OPS,
     AlertRule,
     ChannelCatalog,
+    format_alert_rule,
     sanitize_alerts,
 )
 from nulz.qt_ui.dialogs._widget_editor_pages import (
@@ -141,6 +144,7 @@ class WidgetEditorDialog(QDialog):
             else ([list(self._selected_ids)] if self._selected_ids else [])
         )
         self._alerts: list[AlertRule] = list(widget.alerts) if widget is not None else []
+        self._alert_mode: str = widget.alert_mode if widget is not None else DEFAULT_ALERT_MODE
         self._ranges: list[TimerRange] = (
             list(sanitize_timer_ranges(widget.options.get("ranges")))
             if widget is not None
@@ -232,6 +236,17 @@ class WidgetEditorDialog(QDialog):
     def _build_alerts_box(self) -> QGroupBox:
         self.alerts_box = QGroupBox("Alert Threshold Rules", self)
         abox = QVBoxLayout(self.alerts_box)
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(QLabel("Trigger when:"))
+        self.alert_mode_combo = QComboBox()
+        self.alert_mode_combo.addItem("ANY rule matches (OR)", "any")
+        self.alert_mode_combo.addItem("ALL rules match (AND)", "all")
+        mode_idx = self.alert_mode_combo.findData(self._alert_mode)
+        if mode_idx >= 0:
+            self.alert_mode_combo.setCurrentIndex(mode_idx)
+        mode_row.addWidget(self.alert_mode_combo)
+        mode_row.addStretch(1)
+        abox.addLayout(mode_row)
         self.alerts_list = QListWidget()
         self.alerts_list.setMaximumHeight(68)
         abox.addWidget(self.alerts_list)
@@ -243,8 +258,12 @@ class WidgetEditorDialog(QDialog):
         gt_idx = self.alert_op_combo.findData(">")
         if gt_idx >= 0:
             self.alert_op_combo.setCurrentIndex(gt_idx)
+        self.alert_op_combo.currentIndexChanged.connect(self._sync_alert_inputs)
         self.alert_val_edit = QLineEdit()
         self.alert_val_edit.setPlaceholderText("Threshold (e.g. 95 or ACTIVE)")
+        self._alert_range_sep = QLabel("..")
+        self.alert_val_max_edit = QLineEdit()
+        self.alert_val_max_edit.setPlaceholderText("Max (e.g. 30)")
         add_alert_btn = QPushButton("Add Rule")
         add_alert_btn.clicked.connect(self._add_alert)
         del_alert_btn = QPushButton("Remove")
@@ -252,10 +271,23 @@ class WidgetEditorDialog(QDialog):
         arow.addWidget(self.alert_ch_combo, 1)
         arow.addWidget(self.alert_op_combo)
         arow.addWidget(self.alert_val_edit, 1)
+        arow.addWidget(self._alert_range_sep)
+        arow.addWidget(self.alert_val_max_edit, 1)
         arow.addWidget(add_alert_btn)
         arow.addWidget(del_alert_btn)
         abox.addLayout(arow)
+        self._sync_alert_inputs()
         return self.alerts_box
+
+    def _sync_alert_inputs(self) -> None:
+        op = str(self.alert_op_combo.currentData() or ">")
+        is_range = op in RANGE_ALERT_OPS
+        self._alert_range_sep.setVisible(is_range)
+        self.alert_val_max_edit.setVisible(is_range)
+        if is_range:
+            self.alert_val_edit.setPlaceholderText("Min (e.g. 15.5)")
+        else:
+            self.alert_val_edit.setPlaceholderText("Threshold (e.g. 95 or ACTIVE)")
 
     def _build_dialog_buttons(self, widget: WidgetSpec | None) -> QDialogButtonBox:
         box = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel, self)
@@ -624,19 +656,26 @@ class WidgetEditorDialog(QDialog):
         self.alerts_list.clear()
         for rule in self._alerts:
             ch_lbl = "Any" if rule.channel == "*" else self._catalog.label_for(rule.channel)
-            self.alerts_list.addItem(f"{ch_lbl} {rule.op} {rule.value}")
+            self.alerts_list.addItem(format_alert_rule(rule, ch_lbl))
 
     def _add_alert(self) -> None:
         ch = str(self.alert_ch_combo.currentData() or "*")
         op = str(self.alert_op_combo.currentData() or ">")
         val = self.alert_val_edit.text().strip()
-        cleaned = sanitize_alerts([{"channel": ch, "op": op, "value": val}])
+        raw_rule: dict[str, str] = {"channel": ch, "op": op, "value": val}
+        if op in RANGE_ALERT_OPS:
+            raw_rule["value_max"] = self.alert_val_max_edit.text().strip()
+        cleaned = sanitize_alerts([raw_rule])
         if not cleaned:
-            self.error_label.setText("Enter a valid alert threshold value.")
+            if op in RANGE_ALERT_OPS:
+                self.error_label.setText("Enter valid numeric min and max bounds (min <= max).")
+            else:
+                self.error_label.setText("Enter a valid alert threshold value.")
             return
         self.error_label.setText("")
         self._alerts.append(cleaned[0])
         self.alert_val_edit.clear()
+        self.alert_val_max_edit.clear()
         self._rebuild_alerts()
 
     def _remove_alert(self) -> None:

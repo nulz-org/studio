@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QPoint, Signal
 from PySide6.QtWidgets import QMenu, QVBoxLayout, QWidget
 
-from nulz.channels import ChannelCatalog, parse_numeric
+from nulz.channels import ChannelCatalog, numeric_alert_thresholds
 from nulz.qt_ui.card_base import display_threshold_value
 from nulz.qt_ui.grid import WidgetCardBase, WidgetRenderContext
 from nulz.qt_ui.widgets._common import as_controller
@@ -188,9 +188,10 @@ class TimePlotWidgetCard(WidgetCardBase):
             if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
                 latest[key] = f"{val:.0f}" if d <= 0 else f"{val:.{d}f}"
             thresholds[key] = tuple(
-                display_threshold_value(ctrl, key, num)
-                for rule in alerts
-                if rule.channel in ("*", key) and (num := parse_numeric(rule.value)) is not None
+                dict.fromkeys(
+                    display_threshold_value(ctrl, key, num)
+                    for _rule, num in numeric_alert_thresholds(alerts, key)
+                )
             )
 
         y_mode = str(self.spec.options.get("yMode", self.spec.options.get("y_mode", "auto")))
