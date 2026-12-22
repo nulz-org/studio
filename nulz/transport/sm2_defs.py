@@ -163,6 +163,20 @@ def parse_sm2_channel(channel: str) -> dict[str, Any]:
     return {"serial": text}
 
 
+def format_sm2_channel_label(channel: str) -> str:
+    """Return a human-readable adapter label for an SM2 channel selector."""
+    text = str(channel or "").strip()
+    if text.lower().startswith("usb:"):
+        text = text[4:].strip()
+    if not text or text == "0":
+        return "Scanmatik 2 / 2 Pro (Auto)"
+    if ":" in text:
+        return f"Scanmatik 2 / 2 Pro (USB {text})"
+    if text.isdigit() and int(text) < 100:
+        return f"Scanmatik 2 / 2 Pro (#{int(text)})"
+    return f"Scanmatik 2 / 2 Pro (SN {text})"
+
+
 def _resolve_sm2_protocol(interface: str | None, protocol: str | None) -> str:
     iface_key = (interface or "").strip().lower()
     proto_raw = (protocol or "").strip().lower()
@@ -267,6 +281,7 @@ __all__ = [
     "_require_sm2",
     "_resolve_sm2_protocol",
     "_translate_sm2_error",
+    "format_sm2_channel_label",
     "parse_sm2_can_pins",
     "parse_sm2_channel",
     "parse_sm2_kline_pins",

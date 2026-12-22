@@ -309,11 +309,11 @@ def test_passive_discovery_and_graceful_unavailable(monkeypatch: pytest.MonkeyPa
     assert found[0].provider_id == "sm2"
     assert found[0].interface == "can"
     assert found[0].channel == "20:5"
-    assert found[0].label == "sm2: Scanmatik 2 Pro (20:5)"
+    assert found[0].label == "sm2: Scanmatik 2 / 2 Pro (USB 20:5)"
     assert found[0].details["bus"] == 20
     assert found[0].details["address"] == 5
     assert found[1].channel == "1"
-    assert found[1].label == "sm2: Scanmatik 2 Pro #1"
+    assert found[1].label == "sm2: Scanmatik 2 / 2 Pro (#1)"
 
     monkeypatch.setattr(sm2_defs_mod, "_sm2_cache", None)
     unavail_prov = Sm2Transport()

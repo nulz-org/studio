@@ -151,7 +151,7 @@ def test_settings_dialog_sm2_discovery_and_session_only_options(tmp_path: Path) 
     try:
         found = dlg.scan_adapters()
         assert len(found) == 1
-        assert dlg.channel_combo.currentText() == "Scanmatik 2 Pro (20:5)"
+        assert dlg.channel_combo.currentText() == "Scanmatik 2 / 2 Pro (USB 20:5)"
 
         pins_cb = dlg._provider_option_widgets["can_pins"]
         term_chk = dlg._provider_option_widgets["termination_120_ohm"]
@@ -180,7 +180,7 @@ def test_settings_dialog_sm2_discovery_and_session_only_options(tmp_path: Path) 
         res = dlg.result_value
         assert res.provider_id == "sm2"
         assert res.channel == "20:5"
-        assert res.channel_label == "Scanmatik 2 Pro (20:5)"
+        assert res.channel_label == "Scanmatik 2 / 2 Pro (USB 20:5)"
         assert res.transport_options == {
             "can_pins": "6/14",
             "termination_120_ohm": True,
@@ -346,7 +346,47 @@ def test_settings_dialog_preserves_kline_baud_switching_j2534_to_sm2() -> None:
         idx_sm2 = dlg.provider_combo.findData("sm2")
         assert idx_sm2 >= 0
         dlg.provider_combo.setCurrentIndex(idx_sm2)
-        assert dlg.interface_combo.currentText() == "iso14230"
+        assert dlg._selected_interface_id() == "iso14230"
+        assert dlg.interface_combo.currentText() == "ISO 14230 (KWP2000 K-Line)"
+        assert dlg.channel_combo.currentText() == "Scanmatik 2 / 2 Pro (Auto)"
         assert dlg._parse_bitrate() == 10_400
+        # K-Line protocol shows only K-Line baud rates (no CAN bitrates mixed in).
+        kline_rates = [dlg.bitrate_combo.itemData(i) for i in range(dlg.bitrate_combo.count())]
+        assert 10_400 in kline_rates
+        assert 500_000 not in kline_rates
+
+        # Switching to CAN shows uppercase protocol label with description and CAN bitrates only.
+        idx_can = dlg.interface_combo.findData("can")
+        assert idx_can >= 0
+        dlg.interface_combo.setCurrentIndex(idx_can)
+        assert dlg.interface_combo.currentText() == "CAN (Raw CAN / Live)"
+        assert dlg._parse_bitrate() == 500_000
+        can_rates = [dlg.bitrate_combo.itemData(i) for i in range(dlg.bitrate_combo.count())]
+        assert 500_000 in can_rates
+        assert 10_400 not in can_rates
+        assert 4_800 not in can_rates
     finally:
         dlg.close()
+
+    # Opening Settings directly with a raw USB bus:addr channel renders a human-readable SM2 label.
+    dlg_raw = SettingsDialog(
+        theme="dark",
+        channel="128:1",
+        ack=False,
+        demo=False,
+        record_trc=False,
+        provider_id="sm2",
+        interface="iso15765",
+        bitrate=500_000,
+        transport_registry=reg,
+    )
+    try:
+        assert dlg_raw.interface_combo.currentText() == "ISO 15765 (CAN ISO-TP)"
+        assert dlg_raw.channel_combo.currentText() == "Scanmatik 2 / 2 Pro (USB 128:1)"
+        dlg_raw._on_apply()
+        assert dlg_raw.result_value is not None
+        assert dlg_raw.result_value.channel == "128:1"
+        assert dlg_raw.result_value.channel_label == "Scanmatik 2 / 2 Pro (USB 128:1)"
+        assert dlg_raw.result_value.interface == "iso15765"
+    finally:
+        dlg_raw.close()

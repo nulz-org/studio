@@ -78,7 +78,15 @@ class _ShellLayoutMixin:
             cached = self._cached_channel_display_label()
             if cached:
                 return cached
-            return ch.replace("\\", "/").rsplit("/", 1)[-1] if ch.lower().endswith(".dll") else ch
+            if pid == "sm2":
+                from nulz.transport.sm2_defs import format_sm2_channel_label  # noqa: PLC0415
+
+                fallback = format_sm2_channel_label(ch)
+            else:
+                fallback = (
+                    ch.replace("\\", "/").rsplit("/", 1)[-1] if ch.lower().endswith(".dll") else ch
+                )
+            return fallback
         if iface != "gs_usb" or self._demo or self.plan.smoke_test:
             return ch
         key = (iface, ch)
