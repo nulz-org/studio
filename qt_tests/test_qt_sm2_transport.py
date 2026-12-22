@@ -390,3 +390,171 @@ def test_settings_dialog_preserves_kline_baud_switching_j2534_to_sm2() -> None:
         assert dlg_raw.result_value.interface == "iso15765"
     finally:
         dlg_raw.close()
+
+
+def test_flash_dialog_transfer_rate_live_vbat_and_notifications(tmp_path: object) -> None:
+    """Verify phase-based KB/s & ETA, live VBAT badge updates, and sound/push notifications."""
+    from pathlib import Path
+    from unittest import mock
+
+    from nulz import audio
+    from nulz.flashing import (
+        FlashCapabilities,
+        FlashProgress,
+        FlashSessionOutcome,
+    )
+    from nulz.flashing.simulator import SimulatedFlashProvider
+    from nulz.plugins.api import FlashRegistry, FlashResult
+    from nulz.qt_ui.dialogs._flash_dialog_eeprom import (
+        handle_eeprom_finished,
+        handle_eeprom_write_finished,
+    )
+    from nulz.qt_ui.dialogs._flash_dialog_ops import handle_op_finished
+    from nulz.qt_ui.dialogs._flash_dialog_ui import handle_progress
+    from nulz.qt_ui.dialogs.flash_dialog import FlashDialog
+
+    assert "flash_done" in audio.CUE_SPECS
+    assert any(k == "flash_done" for k, _ in audio.CUE_LABELS)
+
+    voltages = iter([11.58, 12.42, 13.10])
+
+    class _FakeSm2Conn:
+        supports_non_intrusive_vbatt = True
+
+        def read_battery_voltage(self) -> float:
+            return next(voltages, 13.10)
+
+    class _FakeEepProvider(SimulatedFlashProvider):
+        def __init__(self) -> None:
+            super().__init__(
+                b"\xaa" * 64,
+                provider_id="fake_sm2_flash",
+                display_name="Fake SM2 Flash",
+                ecu_id="1ME3B",
+                rom_id="1ME3B",
+                mcu="SH7059",
+                block_size=32,
+                chunk_size=32,
+                battery_voltage=11.58,
+            )
+
+        def capabilities(self) -> FlashCapabilities:
+            return FlashCapabilities(
+                supports_read=True,
+                supports_write=False,
+                supports_verify=False,
+                supports_eeprom=True,
+                eeprom_size=64,
+            )
+
+        def read_eeprom(self, _conn: object, on_progress: object = None) -> bytes:
+            if callable(on_progress):
+                on_progress(32, 64)
+                on_progress(64, 64)
+            return b"\x55" * 64
+
+    events: list[tuple[str, str, str]] = []
+    reg = FlashRegistry()
+    reg.register(_FakeEepProvider())
+    dlg = FlashDialog(
+        reg,
+        connection_factory=lambda _prov: _FakeSm2Conn(),
+        default_transport_provider="sm2",
+        default_channel="128:1",
+        on_notify=lambda title, body, cue: events.append((title, body, cue)),
+    )
+    try:
+        # 1. Phase-based transfer rate ignores preceding erase duration.
+        fake_now = [100.0]
+
+        def _fake_monotonic() -> float:
+            return fake_now[0]
+
+        with mock.patch(
+            "nulz.qt_ui.dialogs._flash_dialog_ui.time.monotonic", side_effect=_fake_monotonic
+        ):
+            dlg._op_started_at = 85.0  # 15s spent in preflight/erasing
+            handle_progress(
+                dlg,
+                FlashProgress(state="erasing", bytes_done=0, bytes_total=102_400),
+            )
+            fake_now[0] = 100.0
+            handle_progress(
+                dlg,
+                FlashProgress(
+                    state="writing",
+                    bytes_done=1024,
+                    bytes_total=102_400,
+                    block_index=1,
+                    block_total=100,
+                    battery_voltage=11.58,
+                ),
+            )
+            assert dlg.ecu_vbat_badge.text() == "VBAT: 11.58 V"
+            fake_now[0] = 101.0
+            handle_progress(
+                dlg,
+                FlashProgress(
+                    state="writing",
+                    bytes_done=7168,
+                    bytes_total=102_400,
+                    block_index=7,
+                    block_total=100,
+                    battery_voltage=12.42,
+                ),
+            )
+            # 6 KiB in 1.0 s -> 6.0 KB/s (ignores 15s erase); 93 KiB left -> 15.5 s -> 16s
+            assert "(6.0 KB/s, ETA 16s)" in dlg.progress_bar.format()
+            assert dlg.ecu_vbat_badge.text() == "VBAT: 12.42 V"
+
+            # Switching phase resets the transfer baseline cleanly.
+            fake_now[0] = 102.0
+            handle_progress(
+                dlg,
+                FlashProgress(
+                    state="verifying",
+                    bytes_done=2048,
+                    bytes_total=102_400,
+                    battery_voltage=13.10,
+                ),
+            )
+            assert "KB/s" not in dlg.progress_bar.format()
+            assert dlg.ecu_vbat_badge.text() == "VBAT: 13.10 V"
+
+        # 2. Notifications fire on complete/error and stay quiet on operator abort.
+        handle_op_finished(
+            dlg,
+            1,
+            FlashSessionOutcome(ok=True, operation="write", state="complete", detail="Done"),
+        )
+        handle_op_finished(
+            dlg,
+            2,
+            FlashSessionOutcome(ok=False, operation="write", state="error", error="Bus lost"),
+        )
+        handle_op_finished(
+            dlg,
+            3,
+            FlashSessionOutcome(ok=False, operation="read", state="aborted", error="Cancelled"),
+        )
+        handle_eeprom_finished(dlg, 4, b"\x00" * 64, str(Path(str(tmp_path)) / "eep.bin"), "")
+        handle_eeprom_write_finished(
+            dlg, 5, FlashResult(ok=False, detail="CRC mismatch"), "CRC mismatch"
+        )
+        assert [c for _, _, c in events] == ["flash_done", "error", "flash_done", "error"]
+        assert "ROM Write complete" in events[0][0]
+        assert "ROM Write failed" in events[1][0]
+        assert "EEPROM Read complete" in events[2][0]
+        assert "EEPROM Write failed" in events[3][0]
+
+        # 3. End-to-end live VBAT polling during EEPROM read updates badge via _probe_live_vbat.
+        events.clear()
+        eep_out = Path(str(tmp_path)) / "readback.eep"
+        data = dlg.run_read_eeprom(eep_out)
+        assert data == b"\x55" * 64
+        assert eep_out.read_bytes() == b"\x55" * 64
+        assert dlg.ecu_vbat_badge.text() == "VBAT: 11.58 V"
+        assert [c for _, _, c in events] == ["flash_done"]
+    finally:
+        dlg.cleanup_signals()
+        dlg.close()

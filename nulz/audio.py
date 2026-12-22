@@ -46,6 +46,7 @@ CUE_LABELS: tuple[tuple[str, str], ...] = (
     ("marker", "Manual Marker"),
     ("agent_done", "AI Agent Finished"),
     ("agent_wait", "AI Agent Needs Input"),
+    ("flash_done", "ECU Flash Finished"),
     ("error", "Error / Alert"),
 )
 
@@ -60,6 +61,7 @@ CUE_SPECS: dict[str, tuple[tuple[float, int, int], ...]] = {
     "marker": ((1046.50, 48, 0),),
     "agent_done": ((587.33, 45, 14), (783.99, 45, 14), (1046.50, 80, 0)),
     "agent_wait": ((659.25, 55, 22), (783.99, 75, 0)),
+    "flash_done": ((523.25, 45, 14), (659.25, 45, 14), (783.99, 45, 14), (1046.50, 95, 0)),
     "error": ((293.66, 65, 28), (246.94, 95, 0)),
 }
 
@@ -90,6 +92,7 @@ MACOS_DEFAULT_SOUNDS: dict[str, str] = {
     "marker": "Morse",
     "agent_done": "Hero",
     "agent_wait": "Purr",
+    "flash_done": "Hero",
     "error": "Basso",
 }
 
@@ -121,6 +124,7 @@ WINDOWS_DEFAULT_SOUNDS: dict[str, str] = {
     "marker": "Ding",
     "agent_done": "Tada",
     "agent_wait": "Notify Email",
+    "flash_done": "Tada",
     "error": "Critical Stop",
 }
 
@@ -146,6 +150,7 @@ LINUX_DEFAULT_SOUNDS: dict[str, str] = {
     "marker": "bell",
     "agent_done": "complete",
     "agent_wait": "message-new-instant",
+    "flash_done": "complete",
     "error": "dialog-error",
 }
 

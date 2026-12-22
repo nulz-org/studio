@@ -598,11 +598,29 @@ def _update_progress_bar(dlg: FlashDialog, prog: FlashProgress) -> None:
         if prog.block_index is not None and prog.block_total is not None and prog.block_total > 0
         else ""
     )
-    started_at = dlg._op_started_at  # noqa: SLF001
-    elapsed = time.monotonic() - started_at if started_at > 0 else 0.0
-    if elapsed >= 0.4 and 0 < prog.bytes_done < prog.bytes_total:
-        rate_kib = (prog.bytes_done / 1024.0) / elapsed
-        rem_s = max(0.0, (prog.bytes_total - prog.bytes_done) / (prog.bytes_done / elapsed))
+    now = time.monotonic()
+    if (
+        prog.state != dlg._transfer_state  # noqa: SLF001
+        or prog.bytes_done < dlg._transfer_start_bytes  # noqa: SLF001
+    ):
+        dlg._transfer_state = prog.state  # noqa: SLF001
+        if prog.bytes_done > 0:
+            dlg._transfer_started_at = now  # noqa: SLF001
+            dlg._transfer_start_bytes = prog.bytes_done  # noqa: SLF001
+        else:
+            dlg._transfer_started_at = 0.0  # noqa: SLF001
+            dlg._transfer_start_bytes = 0  # noqa: SLF001
+    elif dlg._transfer_started_at <= 0.0 and prog.bytes_done > 0:  # noqa: SLF001
+        dlg._transfer_started_at = now  # noqa: SLF001
+        dlg._transfer_start_bytes = prog.bytes_done  # noqa: SLF001
+
+    started_at = dlg._transfer_started_at  # noqa: SLF001
+    elapsed = now - started_at if started_at > 0.0 else 0.0
+    transferred = prog.bytes_done - dlg._transfer_start_bytes  # noqa: SLF001
+    if elapsed >= 0.4 and transferred > 0 and 0 < prog.bytes_done < prog.bytes_total:
+        rate_bps = transferred / elapsed
+        rate_kib = rate_bps / 1024.0
+        rem_s = max(0.0, (prog.bytes_total - prog.bytes_done) / rate_bps)
         rem_m, rem_sec = divmod(round(rem_s), 60)
         eta = f"{rem_m}m {rem_sec:02d}s" if rem_m > 0 else f"{rem_sec}s"
         dlg.progress_bar.setFormat(f"%p%{blk_suffix}  ({rate_kib:.1f} KB/s, ETA {eta})")

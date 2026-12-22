@@ -145,6 +145,7 @@ class FlashDialog(FlashDialogFields, QDialog):
         on_open_connection_settings: Callable[[], None] | None = None,
         on_flashing_active_changed: Callable[[bool], None] | None = None,
         on_rom_read: Callable[[bytes, Path | None], None] | None = None,
+        on_notify: Callable[[str, str, str], None] | None = None,
         get_dir: Callable[[str], str] | None = None,
         remember_dir: Callable[[str, str | Path], None] | None = None,
         parent: QWidget | None = None,
@@ -172,6 +173,7 @@ class FlashDialog(FlashDialogFields, QDialog):
         self._on_open_connection_settings = on_open_connection_settings
         self._on_flashing_active_changed = on_flashing_active_changed
         self._on_rom_read = on_rom_read
+        self._on_notify = on_notify
         self._get_dir = get_dir
         self._remember_dir = remember_dir
 
@@ -614,6 +616,12 @@ class FlashDialog(FlashDialogFields, QDialog):
 
     def _handle_reboot_finished(self, seq: int, result: FlashResult | None, err: str) -> None:
         handle_reboot_finished(self, seq, result, err)
+
+    def _notify_result(self, title: str, body: str, *, cue: str) -> None:
+        cb = self._on_notify
+        if callable(cb):
+            with contextlib.suppress(Exception):
+                cb(title, body, cue)
 
     def start_identify(self) -> bool:
         return start_identify_op(self)

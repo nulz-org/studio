@@ -120,6 +120,9 @@ class FlashDialogFields:
     _last_size_blocker: str
     _last_rom_id_warning: str
     _op_started_at: float
+    _transfer_state: FlashState | None
+    _transfer_started_at: float
+    _transfer_start_bytes: int
     _closed: bool
     _signals_cleaned: bool
     _defer_signal_delete: bool
@@ -202,6 +205,9 @@ def init_flash_rom_state(  # noqa: PLR0913
 
 def init_flash_worker_state(dlg: FlashDialog) -> None:
     dlg._op_started_at = 0.0  # noqa: SLF001
+    dlg._transfer_state = None  # noqa: SLF001
+    dlg._transfer_started_at = 0.0  # noqa: SLF001
+    dlg._transfer_start_bytes = 0  # noqa: SLF001
     dlg._closed = False  # noqa: SLF001
     dlg._signals_cleaned = False  # noqa: SLF001
     dlg._defer_signal_delete = False  # noqa: SLF001
